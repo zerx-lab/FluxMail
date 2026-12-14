@@ -16,14 +16,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fluxmail_engine::threading::{SUBJECT_WINDOW, SubjectKey};
 use fluxmail_engine::{StorageError, ThreadLinks};
-use fluxmail_proto::{AccountId, MessageId, MessageScope, ThreadId, ThreadSummary};
+use fluxmail_proto::{AccountId, MailboxRole, MessageId, MessageScope, ThreadId, ThreadSummary};
 use sea_orm::sea_query::Value;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::convert::{SummaryRow, role_text};
 use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query};
 use crate::entity::{message, message_link};
-use crate::messages::{summaries_of, summary_select};
+use crate::messages::{gmail_view_sql, summaries_of, summary_select};
 
 /// Every id the links name, the message's own included, once.
 fn named(links: &ThreadLinks) -> Vec<&str> {
@@ -230,6 +230,19 @@ fn scope_sql(scope: MessageScope, alias: &str) -> (String, String, Value) {
             format!("{alias}b.role = ? AND {alias}.snoozed_until IS NULL"),
             role_text(role).into(),
         ),
+        MessageScope::Gmail { all, view } => {
+            let folder = format!("{alias}b");
+            let all_role = role_text(MailboxRole::All);
+            let view_sql = gmail_view_sql(view, alias, &folder);
+            (
+                format!("JOIN mailboxes AS {folder} ON {folder}.id = {alias}.mailbox_id"),
+                format!(
+                    "{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL \
+                     AND {folder}.role = '{all_role}' AND {folder}.local = 0 AND {view_sql}"
+                ),
+                all.get().into(),
+            )
+        }
     }
 }
 

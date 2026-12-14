@@ -321,6 +321,20 @@ pub(crate) fn sized_icon_button(
         .child(glyph(Variant::Ghost, size, glyph_icon))
 }
 
+/// Keep focus and the hit target stable while an action reports its result.
+pub(super) fn feedback_icon_button(
+    glyph_icon: impl Fn() -> Icon + 'static,
+    name: impl Fn() -> String + Copy + 'static,
+) -> ButtonElement {
+    let size = ButtonSize::Md;
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, false)
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .when(is_desktop(), |button| {
+            button.tooltip(tip(name, Placement::Bottom))
+        })
+        .child(dynamic(move || glyph(Variant::Ghost, size, glyph_icon())))
+}
+
 /// A round command of a column's header (the message list's sync, outbox
 /// and compose): a ghost circle at the chrome's size showing `glyph`, named
 /// by the translation of `name` for screen readers and in a tooltip on the

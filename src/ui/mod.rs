@@ -77,6 +77,7 @@ pub(crate) mod theme;
 mod titlebar;
 mod tokens;
 mod tooltip;
+mod verification;
 mod workbench;
 
 pub(crate) use avatar::person_avatar;

@@ -14,6 +14,7 @@ use std::{
 use fluxmail_proto::{
     AccountId, ComposeId, Event, FlagChange, MailboxId, MailboxRole, MessageId, MessageScope,
     MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    VerificationCode,
 };
 use nsh_core::{
     notifications::{Notification, NotificationPermission},
@@ -62,6 +63,8 @@ pub(crate) struct IncomingMailAlert {
     pub(crate) subject: SharedString,
     pub(crate) preview: Option<SharedString>,
     pub(crate) is_vip: bool,
+    pub(crate) phishing: bool,
+    pub(crate) verification: Option<VerificationCode>,
 }
 
 impl IncomingMailAlert {
@@ -103,6 +106,8 @@ impl IncomingMailAlert {
             subject: SharedString::from(subject),
             preview,
             is_vip,
+            phishing: summary.phishing(),
+            verification: None,
         }
     }
 
@@ -122,6 +127,8 @@ impl IncomingMailAlert {
             subject: SharedString::from(nsh_core::t!("notifications.island.preview_subject")),
             preview: None,
             is_vip: false,
+            phishing: false,
+            verification: None,
         }
     }
 
@@ -343,6 +350,13 @@ impl MailAlerts {
             });
             return;
         }
+        self.show_alert(alert);
+    }
+
+    /// Show the header immediately. Only the visible alert needs a body; the
+    /// store shares this request with the reader without changing read flags.
+    fn show_alert(self, alert: IncomingMailAlert) {
+        let target = alert.message_id.filter(|_| !alert.phishing);
         let timer_gen = self.bump_timer();
         batch(|| {
             self.reply_draft.set(String::new());
@@ -350,6 +364,30 @@ impl MailAlerts {
             self.phase.set(IslandPhase::Compact);
         });
         self.schedule_auto_dismiss(timer_gen, COMPACT_AUTODISMISS);
+        let Some(id) = target else { return };
+        self.spawn_task(async move {
+            let body = match self.store.body(id).await {
+                Ok(body) => body,
+                Err(error) => {
+                    log::debug!("island verification lookup message={id} failed: {error:?}");
+                    return;
+                }
+            };
+            let Some(code) = body.verification_code.as_deref() else {
+                return;
+            };
+            if self.alert.with_untracked(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|a| a.message_id == Some(id) && !a.phishing)
+            }) {
+                self.alert.update(|current| {
+                    if let Some(alert) = current {
+                        alert.verification = Some(code.clone());
+                    }
+                });
+            }
+        });
     }
 
     /// Expands the Dynamic Island to show the quick-reply pill bar.
@@ -643,13 +681,7 @@ impl MailAlerts {
     fn close_now(self) {
         let next = self.pending.with(|state| state.queue.pop_front());
         if let Some(alert) = next {
-            let timer_id = self.bump_timer();
-            batch(|| {
-                self.reply_draft.set(String::new());
-                self.alert.set(Some(alert));
-                self.phase.set(IslandPhase::Compact);
-            });
-            self.schedule_auto_dismiss(timer_id, COMPACT_AUTODISMISS);
+            self.show_alert(alert);
         } else {
             batch(|| {
                 self.reply_draft.set(String::new());

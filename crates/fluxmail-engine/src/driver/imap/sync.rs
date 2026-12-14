@@ -179,6 +179,7 @@ pub(crate) fn sync_account(
         tolerated: None,
         touched: false,
         ended: false,
+        transfer_refetch: HashSet::new(),
         departed: HashMap::new(),
         departed_bytes: 0,
     };
@@ -214,6 +215,8 @@ struct Round<'r> {
     touched: bool,
     /// `between` ended the round.
     ended: bool,
+    /// Destinations whose accepted transfers had no usable UID mapping.
+    transfer_refetch: HashSet<MailboxId>,
     /// The raw messages expunged from a mailbox of this round that had an
     /// object id, by that id, for the mailbox they may have moved to.
     departed: HashMap<String, Vec<u8>>,
@@ -272,7 +275,15 @@ impl Round<'_> {
                 flag_check,
                 force_fetch,
             } => self.sync_all(*flag_check, *force_fetch),
-            Scope::Only(mailboxes) => self.sync_some(mailboxes),
+            Scope::Only(mailboxes) => {
+                self.sync_some(mailboxes)?;
+                for id in std::mem::take(&mut self.transfer_refetch) {
+                    if !mailboxes.contains(&id) {
+                        self.sync_some(&[id])?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -646,10 +657,10 @@ impl Round<'_> {
                 )
         });
         let fetched = u32::try_from(arrived.len()).unwrap_or(u32::MAX);
-        let reported_exists = status.map_or(selected.exists, |status| {
-            selected.exists.max(status.exists)
-        });
-        let missing_arrivals = if known.is_empty() {
+        let reported_exists =
+            status.map_or(selected.exists, |status| selected.exists.max(status.exists));
+        let first_window = known.is_empty() || before.is_none();
+        let missing_arrivals = if first_window {
             let expected = reported_exists.min(self.ctx.shared.options.sync_window);
             !arrivals_cover_growth(0, expected, fetched)
         } else {
@@ -670,8 +681,7 @@ impl Round<'_> {
         }
         // A mailbox read from its start has older messages exactly when it
         // holds more than were fetched; later syncs add newer messages only.
-        let has_older =
-            (known.is_empty() && !missing_arrivals).then_some(selected.exists > fetched);
+        let has_older = (first_window && !missing_arrivals).then_some(selected.exists > fetched);
         for item in &arrived {
             crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
         }
@@ -689,35 +699,36 @@ impl Round<'_> {
                 .or(status.and_then(|status| status.uid_next)),
             arrived_next,
         );
-        let recorded = status
-            .zip(uid_next)
-            .zip(mod_seq)
-            .and_then(|((status, uid_next), highest_mod_seq)| {
-                let uncounted_unseen = status.uid_next.map_or(0, |next| {
-                    arrived
-                        .iter()
-                        .filter(|message| message.uid >= next && !message.flags.seen)
-                        .count()
+        let recorded =
+            status
+                .zip(uid_next)
+                .zip(mod_seq)
+                .and_then(|((status, uid_next), highest_mod_seq)| {
+                    let uncounted_unseen = status.uid_next.map_or(0, |next| {
+                        arrived
+                            .iter()
+                            .filter(|message| message.uid >= next && !message.flags.seen)
+                            .count()
+                    });
+                    // The late arrivals are stored now: counting them keeps the
+                    // next round's expunge check honest about what is stored.
+                    let exists = selected
+                        .exists
+                        .saturating_add(u32::try_from(late).unwrap_or(u32::MAX));
+                    let unseen = status
+                        .unseen
+                        .saturating_add(u32::try_from(uncounted_unseen).unwrap_or(u32::MAX));
+                    // An earlier STATUS can include unseen mail expunged before
+                    // SELECT. Wait for a subsequent consistent pair of counts.
+                    (status.unseen <= status.exists && unseen <= exists).then_some(MailboxStatus {
+                        uid_validity: selected.uid_validity,
+                        uid_next,
+                        exists,
+                        unseen,
+                        highest_mod_seq,
+                        size: status.size,
+                    })
                 });
-                // The late arrivals are stored now: counting them keeps the
-                // next round's expunge check honest about what is stored.
-                let exists = selected
-                    .exists
-                    .saturating_add(u32::try_from(late).unwrap_or(u32::MAX));
-                let unseen = status
-                    .unseen
-                    .saturating_add(u32::try_from(uncounted_unseen).unwrap_or(u32::MAX));
-                // An earlier STATUS can include unseen mail expunged before
-                // SELECT. Wait for a subsequent consistent pair of counts.
-                (status.unseen <= status.exists && unseen <= exists).then_some(MailboxStatus {
-                    uid_validity: selected.uid_validity,
-                    uid_next,
-                    exists,
-                    unseen,
-                    highest_mod_seq,
-                    size: status.size,
-                })
-            });
         self.apply(
             stored.mailbox.id,
             messages,
@@ -807,8 +818,14 @@ impl Round<'_> {
                 .filter(|status| same_uid_epoch(Some(status.uid_validity), selected.uid_validity));
             return Ok((storage.newest_refs(id, window)?, before));
         }
-        let removed = storage.reset_mailbox(id, selected.uid_validity)?;
         self.touched = true;
+        if stored.uid_validity.is_none()
+            && storage.lowest_uid(id)?.is_none()
+            && storage.initialize_mailbox_uid_validity(id, selected.uid_validity)?
+        {
+            return Ok((Vec::new(), None));
+        }
+        let removed = storage.reset_mailbox(id, selected.uid_validity)?;
         if !removed.is_empty() {
             storage.publish(Event::MessagesRemoved { ids: removed });
         }
@@ -826,8 +843,10 @@ impl Round<'_> {
         force_fetch: bool,
     ) -> Result<Vec<RemoteMessage>, Error> {
         let nonempty = selected.exists > 0 || status.is_some_and(|status| status.exists > 0);
-        let arrived = match known.last() {
+        let arrived = match known.last().filter(|_| before.is_some()) {
             None if !nonempty => Vec::new(),
+            // COPYUID may already have settled some rows in this epoch.
+            // They do not establish the mailbox's initial window.
             None => self
                 .session
                 .fetch_newest(self.ctx.shared.options.sync_window)?,

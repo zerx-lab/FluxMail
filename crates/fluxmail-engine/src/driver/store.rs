@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-use fluxmail_proto::{Event, MailboxId, MessageId, MessageScope, MessageSummary};
+use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary};
 
 use super::{Between, Driver, Listen, Placement, Reply, Request, Scope, Serve};
 use crate::ops::{self, Op};
@@ -120,6 +120,9 @@ impl Driver for StoreDriver {
                 if let Some(index) = remaining.iter().position(|stored| match preferred {
                     Some(MessageScope::Mailbox(id)) => stored.mailbox.id == id,
                     Some(MessageScope::Role(role)) => stored.mailbox.role == role,
+                    Some(MessageScope::Gmail { all, .. }) => {
+                        stored.mailbox.id == all && stored.mailbox.role == MailboxRole::All
+                    }
                     None => false,
                 }) && let Some(prefix) = remaining.get_mut(..=index)
                 {

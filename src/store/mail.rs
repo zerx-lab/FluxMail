@@ -420,8 +420,13 @@ impl Store {
         .await
     }
 
-    async fn send_mail(self, command: Command) -> Result<(), Message> {
-        self.send(command).await.map_err(mail_failure)
+    pub(super) async fn send_mail(self, command: Command) -> Result<(), Message> {
+        let moving = matches!(command, Command::MoveMessages { .. });
+        self.send(command).await.map_err(|error| match error {
+            Message::Conflict if moving => Message::Label("mail.move.syncing"),
+            Message::NotFound if moving => Message::Label("mail.move.missing"),
+            other => mail_failure(other),
+        })
     }
 }
 

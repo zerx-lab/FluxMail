@@ -13,8 +13,8 @@ mod pointer;
 pub(super) use conversation::conversation;
 
 use fluxmail_proto::{
-    Correspondent, Event, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary,
-    SyncState,
+    Correspondent, Event, FailureKind, GmailView, Mailbox as Folder, MailboxId, MailboxRole,
+    MessageId, MessageScope, MessageSummary, SyncState,
 };
 use nsh_core::prelude::*;
 
@@ -22,7 +22,7 @@ use crate::{
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
-    store::{ColumnLayout, Load, Message, Store, use_store},
+    store::{ColumnLayout, Load, Message, Store, use_preferences, use_store},
     ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
 
@@ -50,7 +50,32 @@ impl Filter {
 #[derive(Clone, PartialEq)]
 enum Source {
     Mailbox(MessageScope),
+    Archives(Rc<[ArchiveSource]>),
     Search(SharedString),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ArchiveSource {
+    Folder(MailboxId),
+    Gmail(MailboxId),
+}
+
+impl ArchiveSource {
+    fn id(self) -> MailboxId {
+        match self {
+            Self::Folder(id) | Self::Gmail(id) => id,
+        }
+    }
+
+    fn scope(self) -> MessageScope {
+        match self {
+            Self::Folder(id) => MessageScope::Mailbox(id),
+            Self::Gmail(all) => MessageScope::Gmail {
+                all,
+                view: GmailView::Archive,
+            },
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -101,7 +126,7 @@ impl Page {
                     if new == row {
                         return RowChange::Keep;
                     }
-                    if matches!(self.source, Source::Mailbox(_)) && new.snoozed_until.is_some() {
+                    if !matches!(self.source, Source::Search(_)) && new.snoozed_until.is_some() {
                         return RowChange::Remove;
                     }
                     if new.mailbox != row.mailbox
@@ -163,6 +188,8 @@ impl Source {
         match self {
             Self::Mailbox(MessageScope::Mailbox(id)) => folder.id == *id,
             Self::Mailbox(MessageScope::Role(role)) => folder.role == *role,
+            Self::Mailbox(MessageScope::Gmail { all, .. }) => folder.id == *all,
+            Self::Archives(sources) => sources.iter().any(|source| source.id() == folder.id),
             Self::Search(_) => true,
         }
     }
@@ -254,15 +281,51 @@ impl MailList {
         let search = signal(None::<SharedString>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
-        let mailbox_scope = computed(move || {
-            nav.folder().map_or_else(
-                || MessageScope::Role(nav.mailbox().role()),
-                MessageScope::Mailbox,
-            )
-        });
-        let source = computed(move || match search.get() {
-            Some(term) => Source::Search(term),
-            None => Source::Mailbox(mailbox_scope.get()),
+        let mailbox_scope =
+            computed(move || {
+                nav.folder().map_or_else(
+                    || MessageScope::Role(nav.mailbox().role()),
+                    |id| {
+                        nav.gmail_view().map_or(MessageScope::Mailbox(id), |view| {
+                            MessageScope::Gmail { all: id, view }
+                        })
+                    },
+                )
+            });
+        let prefs = use_preferences();
+        let source = computed(move || {
+            if let Some(term) = search.get() {
+                return Source::Search(term);
+            }
+            let scope = mailbox_scope.get();
+            if scope == MessageScope::Role(MailboxRole::Archive) {
+                let folders = store.mailboxes();
+                let gmail = |f: &Folder| {
+                    f.role == MailboxRole::All
+                        && f.selectable
+                        && store
+                            .folder_support(f.account)
+                            .is_some_and(|support| support.labels)
+                };
+                if folders.iter().any(|f| {
+                    gmail(f) || (f.role != MailboxRole::Archive && prefs.is_archive_folder(f))
+                }) {
+                    let sources = folders
+                        .iter()
+                        .filter_map(|f| {
+                            if gmail(f) {
+                                Some(ArchiveSource::Gmail(f.id))
+                            } else {
+                                prefs
+                                    .is_archive_folder(f)
+                                    .then_some(ArchiveSource::Folder(f.id))
+                            }
+                        })
+                        .collect();
+                    return Source::Archives(sources);
+                }
+            }
+            Source::Mailbox(scope)
         });
         let limit = signal(PAGE_SIZE);
         let selection = signal(None);
@@ -384,7 +447,7 @@ impl MailList {
                     });
                     const PREFIX: usize = PAGE_SIZE as usize;
                     let prefix =
-                        if matches!(page.source, Source::Mailbox(_)) && page.rows.len() > PREFIX {
+                        if !matches!(page.source, Source::Search(_)) && page.rows.len() > PREFIX {
                             Rc::new(Page {
                                 source: page.source.clone(),
                                 rows: page.rows.iter().take(PREFIX).cloned().collect(),
@@ -664,43 +727,71 @@ async fn load(
     limit: u32,
     previous: Option<&Page>,
 ) -> Result<Page, Message> {
-    let (rows, more) = match &source {
-        Source::Search(term) => (
-            store
+    let mut rows = previous.map_or_else(Vec::new, |page| page.rows.clone());
+    let prefix = rows.len();
+    let remaining = limit
+        .saturating_add(1)
+        .saturating_sub(u32::try_from(prefix).unwrap_or(u32::MAX));
+    match &source {
+        Source::Search(term) => {
+            let rows = store
                 .search(term.as_ref())
                 .await?
                 .into_iter()
                 .map(Rc::new)
-                .collect(),
-            false,
-        ),
-        Source::Mailbox(scope) => {
-            // Reuse the current prefix on pagination. An engine event invalidates it.
-            let mut rows = previous.map_or_else(Vec::new, |page| page.rows.clone());
-            let mut remaining = limit
-                .saturating_add(1)
-                .saturating_sub(u32::try_from(rows.len()).unwrap_or(u32::MAX));
-            while remaining > 0 {
-                // The engine caps each request at 500. Its stored cursor breaks date ties.
-                let size = remaining.min(500);
-                let next = store
-                    .messages(*scope, rows.last().map(|row| row.id), size)
-                    .await?;
-                let full = u32::try_from(next.len()) == Ok(size);
-                rows.extend(next.into_iter().map(Rc::new));
-                if !full {
-                    break;
-                }
-                remaining -= size;
-            }
-            let more = u32::try_from(rows.len()).is_ok_and(|count| count > limit);
-            if more {
-                rows.pop();
-            }
-            (rows, more)
+                .collect();
+            return Ok(Page {
+                source,
+                rows,
+                more: false,
+            });
         }
-    };
+        Source::Mailbox(scope) => {
+            let before = rows.last().map(|row| row.id);
+            append_page(store, *scope, before, remaining, &mut rows).await?;
+        }
+        Source::Archives(sources) => {
+            // A cursor belongs to its folder. Merge only the suffix beyond
+            // the displayed prefix, retaining the engine's date/id order.
+            for &archive in sources.iter() {
+                let before = rows
+                    .iter()
+                    .take(prefix)
+                    .rev()
+                    .find(|r| r.mailbox == archive.id())
+                    .map(|r| r.id);
+                append_page(store, archive.scope(), before, remaining, &mut rows).await?;
+            }
+            if let Some(suffix) = rows.get_mut(prefix..) {
+                suffix.sort_unstable_by_key(|row| Reverse((row.date, row.id)));
+            }
+        }
+    }
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
     Ok(Page { source, rows, more })
+}
+
+async fn append_page(
+    store: Store,
+    scope: MessageScope,
+    mut before: Option<MessageId>,
+    mut remaining: u32,
+    rows: &mut Vec<Rc<MessageSummary>>,
+) -> Result<(), Message> {
+    while remaining > 0 {
+        let size = remaining.min(500);
+        let next = store.messages(scope, before, size).await?;
+        let full = u32::try_from(next.len()) == Ok(size);
+        before = next.last().map(|row| row.id);
+        rows.extend(next.into_iter().map(Rc::new));
+        if !full {
+            break;
+        }
+        remaining -= size;
+    }
+    Ok(())
 }
 
 pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<bool>) -> AnyElement {
@@ -816,6 +907,9 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         clear,
     ));
     ui::pane(PaneSurface::Mailbox, move || {
+        if let Some(view) = nav.gmail_view() {
+            return nsh_core::t!(crate::nav::gmail_view_label(view));
+        }
         list.folder.with(|folder| {
             folder.as_ref().map_or_else(
                 || nsh_core::t!(nav.mailbox().label()),
@@ -825,8 +919,8 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     })
     .subtitle(move || match list.source.get() {
         Source::Search(_) => nsh_core::t!("mail.search_scope"),
-        Source::Mailbox(_) if syncing.get() => nsh_core::t!("mail.syncing"),
-        Source::Mailbox(_) => list.folder.with(|folder| {
+        _ if syncing.get() => nsh_core::t!("mail.syncing"),
+        _ => list.folder.with(|folder| {
             folder
                 .as_ref()
                 .and_then(|folder| {
@@ -877,7 +971,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                         folder.as_ref().is_some_and(|folder| {
                             list.with_page(|page| {
                                 page.is_some_and(|page| {
-                                    matches!(page.source, Source::Mailbox(_))
+                                    matches!(page.source, Source::Mailbox(MessageScope::Mailbox(_)))
                                         && !page.more
                                         && usize::try_from(folder.total)
                                             .is_ok_and(|total| total > page.rows.len())
@@ -1032,7 +1126,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
         if let Some((title, hint)) = state {
             return ui::pane_placeholder(mailbox.glyph(), tr(title), tr(hint)).into_element();
         }
-        let concrete = matches!(source, Source::Mailbox(MessageScope::Mailbox(_)));
+        let concrete = nav.folder().is_some();
         let hint = if concrete {
             "mail.folder_empty"
         } else {

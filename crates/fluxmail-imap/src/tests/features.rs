@@ -5,8 +5,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    BearerMechanism, BodyPart, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect,
-    QresyncState, sasl,
+    BearerMechanism, BodyPart, CopyUid, Namespace, Namespaces, Notified, PartEncoding,
+    QresyncSelect, QresyncState, sasl,
 };
 use fluxmail_proto::QuotaResource;
 
@@ -371,7 +371,10 @@ mod moving {
         session.select("INBOX").unwrap();
         assert_eq!(
             session.move_messages(&[101, 102], "Archive").unwrap(),
-            [(101, 7), (102, 8)]
+            Some(CopyUid {
+                uid_validity: 42,
+                pairs: vec![(101, 7), (102, 8)],
+            })
         );
         drop(session);
         server.finish();
@@ -393,7 +396,10 @@ mod moving {
         after_login(steps, |session| {
             assert_eq!(
                 session.move_messages(&[103, 101], "Archive").unwrap(),
-                [(101, 7), (103, 8)]
+                Some(CopyUid {
+                    uid_validity: 42,
+                    pairs: vec![(101, 7), (103, 8)],
+                })
             );
         });
     }
@@ -412,7 +418,7 @@ mod moving {
         let mut session = session_of(&server);
         session.select("INBOX").unwrap();
         session.expunge(&[]).unwrap();
-        assert!(session.move_messages(&[], "Archive").unwrap().is_empty());
+        assert!(session.move_messages(&[], "Archive").unwrap().is_none());
         // Message 9 is marked \Deleted too: a plain EXPUNGE would take it.
         let error = session.expunge(&[5]).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
@@ -455,7 +461,13 @@ mod moving {
         let mut session = session_of(&server);
         session.select("INBOX").unwrap();
         session.expunge(&[5]).unwrap();
-        assert_eq!(session.move_messages(&[6], "Archive").unwrap(), [(6, 7)]);
+        assert_eq!(
+            session.move_messages(&[6], "Archive").unwrap(),
+            Some(CopyUid {
+                uid_validity: 42,
+                pairs: vec![(6, 7)],
+            })
+        );
         drop(session);
         server.finish();
     }
@@ -493,7 +505,10 @@ mod moving {
             session.select("INBOX").unwrap();
             assert_eq!(
                 session.move_messages(&[101], "Archive").unwrap(),
-                [(101, 7)]
+                Some(CopyUid {
+                    uid_validity: 42,
+                    pairs: vec![(101, 7)],
+                })
             );
             session.expunge(&[103]).unwrap();
             drop(session);
@@ -548,7 +563,13 @@ mod moving {
             ),
         ];
         after_login(steps, |session| {
-            assert_eq!(session.copy_messages(&[3], "Backup").unwrap(), [(3, 40)]);
+            assert_eq!(
+                session.copy_messages(&[3], "Backup").unwrap(),
+                Some(CopyUid {
+                    uid_validity: 9,
+                    pairs: vec![(3, 40)],
+                })
+            );
             session.expunge(&[7]).unwrap();
         });
     }

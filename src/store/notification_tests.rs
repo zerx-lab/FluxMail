@@ -34,6 +34,29 @@ struct ScriptedBackend {
 
 impl Backend for ScriptedBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Query::ReaderBody {
+            id,
+            local_only: false,
+        } = query
+        {
+            return Box::pin(async move {
+                let code = match id.get() {
+                    42 => Some("010196"),
+                    43 => None,
+                    44 => {
+                        timer(Duration::from_millis(500)).await;
+                        Some("991122")
+                    }
+                    _ => panic!("unexpected body {id}"),
+                };
+                let body = serde_json::from_value(serde_json::json!({
+                    "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": [],
+                    "verification_code": code.map(|code| serde_json::json!({"code": code}))
+                }))
+                .unwrap();
+                Ok(Response::ReaderBody(Some(body)))
+            });
+        }
         Box::pin(ready(Ok(match query {
             Query::Accounts => Response::Accounts(vec![Account {
                 id: ACCOUNT,
@@ -192,6 +215,14 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
             None,
         );
     });
+    on_host_event("island-code", move |value| {
+        let id = value.as_i64().unwrap();
+        alerts.present_alert(IncomingMailAlert {
+            message_id: Some(MessageId::new(id)),
+            subject: format!("Message {id}").into(),
+            ..IncomingMailAlert::preview_sample()
+        });
+    });
     let modal = signal(false);
     view()
         .flex_1()
@@ -311,6 +342,58 @@ fn opening_mail_from_the_island_restores_the_hidden_main_window() -> Result<(), 
     assert!(!app.window_state("main")?.unwrap().visible);
     app.send_host_event("open-island-message", nsh_core::JsonValue::Null)?;
     assert!(app.window_state("main")?.unwrap().visible);
+    Ok(())
+}
+
+#[test]
+fn island_copies_the_visible_code_and_ignores_late_results() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("island-code", 44.into())?;
+    app.wait_for("Message 44")?;
+    app.send_host_event("island-code", 42.into())?;
+    app.wait_for("Message 42")?;
+    app.wait_for("role:button[Copy verification code]")?;
+    app.run_for(Duration::from_millis(600))?;
+    app.press("role:button[Copy verification code]")?;
+    app.wait_for("role:button[Copied]")?;
+    if app.screen().clipboard() != Some("010196") {
+        return Err("The clipboard did not contain the current notification's code".into());
+    }
+    app.wait_for("Message 42")?;
+    app.send_host_event("island-code", 43.into())?;
+    app.wait_for("Message 43")?;
+    if app
+        .screen()
+        .matches("id:dynamic-island-copy-verification-code")?
+    {
+        return Err("The next notification inherited the copy action".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn island_copy_keeps_draft_and_clears_action_on_queue_advance() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Incoming mail")?;
+    app.wait_for("role:button[Copy verification code]")?;
+    app.press("id:dynamic-island-copy-verification-code")?;
+    app.wait_for("role:button[Copied]")?;
+    if app.screen().clipboard() != Some("010196") {
+        return Err("The clipboard did not contain the current notification's code".into());
+    }
+    if app.screen().input_text("id:dynamic-island-input")? != Some("Unsent reply") {
+        return Err("Copying a code changed the quick reply draft".into());
+    }
+    app.press("id:dynamic-island-dismiss")?;
+    app.wait_for("Queued message")?;
+    if app
+        .screen()
+        .matches("id:dynamic-island-copy-verification-code")?
+    {
+        return Err("The next notification inherited the copy action".into());
+    }
     Ok(())
 }
 

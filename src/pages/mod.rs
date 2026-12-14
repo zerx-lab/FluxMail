@@ -15,6 +15,7 @@ mod account_form;
 mod accounts;
 mod add_account;
 mod appearance;
+mod archive;
 mod compose;
 mod contact_editor;
 mod contacts;

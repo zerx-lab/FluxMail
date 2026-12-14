@@ -34,6 +34,12 @@ fn translation_settings_view() -> impl IntoElement {
             tr("translation.target.title"),
             target_language(prefs),
         ))
+        .child(ui::switch_row(
+            "translation.show_button",
+            Some("translation.show_button_hint"),
+            move || prefs.show_translation_button(),
+            move |show| prefs.set_show_translation_button(show),
+        ))
         .child(extensions.render_slot(SlotId::SettingsTranslationAfter))
 }
 

@@ -2,8 +2,8 @@
 //! changes only when the engine publishes a new snapshot.
 
 use fluxmail_proto::{
-    AccountId, Command, FailureKind, Mailbox, MailboxColor, MailboxId, MailboxRole, Query, Quota,
-    Response, ServerSettings,
+    AccountId, Command, Event, FailureKind, Mailbox, MailboxColor, MailboxId, MailboxRole, Query,
+    Quota, Response, ServerSettings,
 };
 
 use super::{Message, Store, describe};
@@ -39,6 +39,70 @@ pub(crate) struct FolderActions {
     pub(crate) mark_read: bool,
     pub(crate) subscribe: bool,
     pub(crate) color: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ArchiveTarget {
+    #[default]
+    Unavailable,
+    Already,
+    Choose(AccountId),
+    Move(MailboxId),
+}
+
+pub(crate) fn archive_candidate(folder: &Mailbox) -> bool {
+    folder.role == MailboxRole::Other
+        && !folder.shared
+        && folder.selectable
+        && folder.rights.is_none_or(|rights| rights.insert)
+}
+
+/// A device preference never changes the server's special-use roles.
+/// Recheck the account, role and ACL every time the folder snapshot changes.
+pub(crate) fn archive_target(
+    folders: &[Mailbox],
+    source: &Mailbox,
+    preferred: Option<MailboxId>,
+) -> ArchiveTarget {
+    let account = source.account;
+    let own = |folder: &&Mailbox| folder.account == account;
+    let target = preferred
+        .and_then(|id| {
+            folders
+                .iter()
+                .filter(own)
+                .find(|f| f.id == id && archive_candidate(f))
+        })
+        .or_else(|| {
+            folders.iter().filter(own).find(|f| {
+                f.role == MailboxRole::Archive && f.selectable && f.rights.is_none_or(|r| r.insert)
+            })
+        });
+    if source.role == MailboxRole::Archive || target.is_some_and(|f| f.id == source.id) {
+        return ArchiveTarget::Already;
+    }
+    if !source.selectable || !source.rights.is_none_or(|r| r.read && r.delete) {
+        return ArchiveTarget::Unavailable;
+    }
+    if let Some(folder) = target {
+        return ArchiveTarget::Move(folder.id);
+    }
+    // Moving a custom Gmail label to All Mail would remove that label,
+    // not the Inbox label. Only offer this shortcut in the inbox.
+    if let Some(all) = folders
+        .iter()
+        .filter(own)
+        .find(|f| f.role == MailboxRole::All)
+    {
+        return match source.role {
+            MailboxRole::All => ArchiveTarget::Already,
+            MailboxRole::Inbox if all.selectable && all.rights.is_none_or(|r| r.insert) => {
+                ArchiveTarget::Move(all.id)
+            }
+            _ => ArchiveTarget::Unavailable,
+        };
+    }
+    ArchiveTarget::Choose(account)
 }
 
 impl Store {
@@ -138,6 +202,44 @@ impl Store {
             role: None,
         })
         .await
+    }
+
+    /// CreateMailbox acknowledges the command without returning an ID.
+    /// Register first: its local snapshot can arrive before the acknowledgement.
+    pub(crate) async fn create_archive_folder(
+        self,
+        account: AccountId,
+        name: String,
+    ) -> Result<MailboxId, Message> {
+        let (send, recv) = async_channel::bounded(1);
+        let path = [name.clone()];
+        let listener = self.subscribe_events(move |event| {
+            if let Event::MailboxesChanged {
+                account: owner,
+                mailboxes,
+            } = event
+                && *owner == account
+                && let Some(folder) = mailboxes.iter().find(|f| f.path == path)
+                && send.try_send(folder.id).is_ok()
+            {
+                // Later snapshots must not replace the first matching ID.
+                send.close();
+            }
+        });
+        let result = match self.create_folder(account, None, name).await {
+            Ok(()) => {
+                if recv.is_empty() {
+                    let deadline = recv.clone();
+                    nsh_core::prelude::set_timeout(std::time::Duration::from_secs(5), move || {
+                        deadline.close();
+                    });
+                }
+                recv.recv().await.map_err(|_| Message::MailOperation)
+            }
+            Err(error) => Err(error),
+        };
+        self.unsubscribe_event(listener);
+        result
     }
 
     pub(crate) async fn rename_folder(self, id: MailboxId, name: String) -> Result<(), Message> {

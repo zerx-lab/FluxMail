@@ -108,13 +108,13 @@ pub use keys::{
 };
 pub use mail::{
     AbuseKind, AccountSync, Attachment, BLOCKED_IMAGE_SRC, Correspondent, CryptoScheme,
-    DeliveryAction, FlagChange, FollowUp, JunkState, KEYWORD_JUNK, KEYWORD_MDN_SENT,
+    DeliveryAction, FlagChange, FollowUp, GmailView, JunkState, KEYWORD_JUNK, KEYWORD_MDN_SENT,
     KEYWORD_NOT_JUNK, KEYWORD_PHISHING, KeywordColor, KeywordHue, ListInfo, Mailbox, MailboxColor,
     MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId,
     MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders,
     ReceiptDisposition, ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient,
     Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
-    reader_image_sources,
+    VerificationCode, reader_image_sources,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,

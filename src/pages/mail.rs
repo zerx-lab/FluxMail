@@ -6,7 +6,7 @@
 
 mod folders;
 
-use fluxmail_proto::{Account, AccountId, Mailbox as Folder, MailboxRole};
+use fluxmail_proto::{Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -22,7 +22,9 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
-    store::{ColumnLayout, Store, folders::visible_in_sidebar, use_store},
+    store::{
+        ColumnLayout, Preferences, Store, folders::visible_in_sidebar, use_preferences, use_store,
+    },
     ui::{
         self, ButtonSize, Icon, PaneSurface, TabsVariant, Variant, danger_menu_item, menu_item,
         menu_trigger, tab_item,
@@ -91,7 +93,7 @@ fn folder_glyph(role: MailboxRole) -> Icon {
 
 /// The unread messages of every account's folders of `mailbox`'s kind
 /// (tracked). Drafts and sent mail count none: they are the person's own.
-fn unread(store: Store, mailbox: Mailbox) -> u32 {
+fn unread(store: Store, prefs: Preferences, mailbox: Mailbox) -> u32 {
     if matches!(mailbox, Mailbox::Drafts | Mailbox::Sent) {
         return 0;
     }
@@ -99,7 +101,13 @@ fn unread(store: Store, mailbox: Mailbox) -> u32 {
     store
         .mailboxes()
         .iter()
-        .filter(|folder| folder.role == role)
+        .filter(|folder| {
+            if role == MailboxRole::Archive {
+                prefs.is_archive_folder(folder)
+            } else {
+                folder.role == role
+            }
+        })
         .fold(0, |sum, folder| sum.saturating_add(folder.unread))
 }
 
@@ -126,11 +134,12 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
             .iter()
             .any(|account| account.settings.is_some())
     };
+    let prefs = use_preferences();
     let mailboxes: Vec<_> = Mailbox::ALL
         .into_iter()
         .map(|mailbox| {
             tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
-                .badge(move || unread(store, mailbox))
+                .badge(move || unread(store, prefs, mailbox))
         })
         .collect();
     let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"));
@@ -230,11 +239,9 @@ fn account_section(
             })
             .into_element(),
             ui::menu_separator().into_element(),
-            danger_menu_item(
-                Some(Icon::Trash),
-                tr("accounts.list.remove"),
-                move || confirm_remove_account(store, account.get_untracked()),
-            )
+            danger_menu_item(Some(Icon::Trash), tr("accounts.list.remove"), move || {
+                confirm_remove_account(store, account.get_untracked())
+            })
             .into_element(),
         ]
     };
@@ -286,10 +293,67 @@ fn account_section(
                 view().ps_3().gap_0p5().child(each(
                     folders,
                     |folder: &Folder| folder.id,
-                    move |folder, _| folder_item(nav, folder),
+                    move |folder, _| {
+                        let gmail = move || {
+                            folder.with(|f| f.role == MailboxRole::All)
+                                && store.folder_support(account_id).is_some_and(|s| s.labels)
+                        };
+                        let id = folder.with_untracked(|f| f.id);
+                        view()
+                            .child(when(gmail, move || gmail_row(nav, id, GmailView::Archive)))
+                            .child(folder_item(nav, folder))
+                            .child(when(gmail, move || gmail_categories(nav, id)))
+                    },
                 ))
             },
         ))
+}
+
+fn gmail_row(nav: Nav, all: MailboxId, filter: GmailView) -> impl IntoElement {
+    let glyph = match filter {
+        GmailView::Archive => Icon::Archive,
+        GmailView::Important => Icon::CircleAlert,
+        GmailView::Starred => Icon::Star,
+        GmailView::Personal => Icon::Account,
+        GmailView::Social => Icon::Contacts,
+        GmailView::Promotions => Icon::AtSign,
+        GmailView::Updates => Icon::Bell,
+        GmailView::Forums => Icon::Quote,
+    };
+    ui::sidebar_row(glyph, tr(crate::nav::gmail_view_label(filter)), move || {
+        nav.folder() == Some(all) && nav.gmail_view() == Some(filter)
+    })
+    .on_press(move || nav.select_folder_view(all, Some(filter)))
+}
+
+fn gmail_categories(nav: Nav, all: MailboxId) -> impl IntoElement {
+    let expanded = signal(
+        nav.folder() == Some(all)
+            && nav
+                .gmail_view()
+                .is_some_and(|filter| filter != GmailView::Archive),
+    );
+    view()
+        .child(
+            ui::sidebar_row(Icon::List, tr("mail.gmail.categories"), || false)
+                .child(ui::disclosure_chevron(move || expanded.get()))
+                .on_press(move || expanded.update(|open| *open = !*open)),
+        )
+        .child(when(expanded, move || {
+            view().ps_3().gap_0p5().children(
+                [
+                    GmailView::Important,
+                    GmailView::Starred,
+                    GmailView::Personal,
+                    GmailView::Social,
+                    GmailView::Promotions,
+                    GmailView::Updates,
+                    GmailView::Forums,
+                ]
+                .into_iter()
+                .map(move |filter| gmail_row(nav, all, filter)),
+            )
+        }))
 }
 
 /// A folder of an account: its role's glyph, its path, and its unread
@@ -305,7 +369,7 @@ fn folder_item(nav: Nav, folder: ReadSignal<Folder>) -> impl IntoElement {
             })
         }),
         move || folder.with(crate::nav::folder_display_name),
-        move || nav.folder() == Some(id()),
+        move || nav.folder() == Some(id()) && nav.gmail_view().is_none(),
     )
     .accessibility_value(move || ui::unread_value(unread()))
     .child(ui::count_badge(std::rc::Rc::new(unread)))

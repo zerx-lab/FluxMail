@@ -363,6 +363,25 @@ pub(crate) fn set_status(
     Ok(updated.rows_affected > 0)
 }
 
+pub(crate) fn initialize_uid_validity(
+    db: &impl ConnectionTrait,
+    id: MailboxId,
+    uid_validity: u32,
+) -> Result<bool, StorageError> {
+    use mailbox::Column;
+
+    let updated = mailbox::Entity::update_many()
+        .set(mailbox::ActiveModel {
+            uid_validity: Set(Some(uid_validity)),
+            ..Default::default()
+        })
+        .filter(Column::Id.eq(id.get()))
+        .filter(Column::UidValidity.is_null())
+        .exec(db)
+        .map_err(backend)?;
+    Ok(updated.rows_affected > 0)
+}
+
 pub(crate) fn reset(
     db: &DatabaseConnection,
     id: MailboxId,

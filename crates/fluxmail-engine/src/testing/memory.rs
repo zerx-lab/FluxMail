@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ContactId, ContactSource,
-    ContactSummary, Correspondent, CryptoScheme, Directory, DirectoryId, Identity, IdentityFields,
-    IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver, Mailbox, MailboxId,
-    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
-    OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule,
-    SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope, ServerSettings, ThreadId,
-    ThreadSummary, TrustedCertificate,
+    ContactSummary, Correspondent, CryptoScheme, Directory, DirectoryId, GmailView, Identity,
+    IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver,
+    Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
+    NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy,
+    RemoteContentRule, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope,
+    ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
 };
 
 use super::locked;
@@ -495,14 +495,55 @@ impl StorageData {
         threads
     }
 
-    fn in_scope(&self, scope: MessageScope, summary: &MessageSummary) -> bool {
+    fn in_scope(&self, scope: MessageScope, message: &StoredMessage) -> bool {
+        let summary = &message.summary;
         summary.snoozed_until.is_none()
             && match scope {
                 MessageScope::Mailbox(id) => summary.mailbox == id,
-                MessageScope::Role(role) => self.mailboxes.iter().any(|mailbox| {
-                    mailbox.mailbox.id == summary.mailbox && mailbox.mailbox.role == role
-                }),
+                MessageScope::Role(role) => self
+                    .mailbox(summary.mailbox)
+                    .is_some_and(|mailbox| mailbox.mailbox.role == role),
+                MessageScope::Gmail { all, view } => {
+                    summary.mailbox == all
+                        && self.mailbox(all).is_some_and(|folder| {
+                            folder.mailbox.role == MailboxRole::All && !folder.local
+                        })
+                        && self.in_gmail_view(view, message)
+                }
             }
+    }
+
+    fn in_gmail_view(&self, view: GmailView, message: &StoredMessage) -> bool {
+        let summary = &message.summary;
+        let keyword = match view {
+            GmailView::Archive => {
+                return !summary.flags.draft
+                    && !message.remote_id.as_ref().is_some_and(|remote| {
+                        self.messages.iter().any(|copy| {
+                            copy.remote_id.as_ref() == Some(remote)
+                                && self.mailbox(copy.summary.mailbox).is_some_and(|folder| {
+                                    folder.mailbox.account == summary.account
+                                        && matches!(
+                                            folder.mailbox.role,
+                                            MailboxRole::Inbox
+                                                | MailboxRole::Sent
+                                                | MailboxRole::Drafts
+                                                | MailboxRole::Junk
+                                                | MailboxRole::Trash
+                                        )
+                                })
+                        })
+                    });
+            }
+            GmailView::Starred => return summary.flags.flagged,
+            GmailView::Important => "IMPORTANT",
+            GmailView::Personal => "CATEGORY_PERSONAL",
+            GmailView::Social => "CATEGORY_SOCIAL",
+            GmailView::Promotions => "CATEGORY_PROMOTIONS",
+            GmailView::Updates => "CATEGORY_UPDATES",
+            GmailView::Forums => "CATEGORY_FORUMS",
+        };
+        summary.keywords.iter().any(|label| label == keyword)
     }
 
     /// Whether `a` and `b` belong to one account.
@@ -1004,6 +1045,23 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn initialize_mailbox_uid_validity(
+        &mut self,
+        id: MailboxId,
+        uid_validity: u32,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(mailbox) = data.mailbox_mut(id) else {
+            return Ok(false);
+        };
+        if mailbox.uid_validity.is_some() {
+            return Ok(false);
+        }
+        mailbox.uid_validity = Some(uid_validity);
+        data.writes += 1;
+        Ok(true)
+    }
+
     fn reset_mailbox(
         &mut self,
         id: MailboxId,
@@ -1120,8 +1178,8 @@ impl Storage for MemoryStorage {
         let mut found: Vec<&MessageSummary> = data
             .messages
             .iter()
+            .filter(|message| data.in_scope(scope, message))
             .map(|message| &message.summary)
-            .filter(|summary| data.in_scope(scope, summary))
             .collect();
         found.sort_by_key(|summary| std::cmp::Reverse((summary.date, summary.id)));
         if let Some(before) = before {
@@ -2018,7 +2076,7 @@ impl Storage for MemoryStorage {
         let data = locked(&self.0);
         let mut groups: HashMap<ThreadId, Vec<&MessageSummary>> = HashMap::new();
         for message in &data.messages {
-            if data.in_scope(scope, &message.summary) {
+            if data.in_scope(scope, message) {
                 groups
                     .entry(message.summary.thread)
                     .or_default()

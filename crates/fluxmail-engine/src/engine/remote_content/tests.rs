@@ -115,12 +115,13 @@ fn reader_html_only_exposes_consented_https_resource_surfaces() {
     };
 
     assert_eq!((body.blocked_remote, body.remote_allowed), (7, false));
-    assert_eq!(
-        blocked.matches(crate::sanitize::PLACEHOLDER).count(),
-        2
-    );
+    assert_eq!(blocked.matches(crate::sanitize::PLACEHOLDER).count(), 2);
     assert_eq!(allowed.matches(crate::sanitize::PLACEHOLDER).count(), 1);
-    for host in ["image.example", "background.example", "inline-style.example"] {
+    for host in [
+        "image.example",
+        "background.example",
+        "inline-style.example",
+    ] {
         assert!(!blocked.contains(host), "{blocked}");
         assert!(allowed.contains(host), "{allowed}");
     }
@@ -136,7 +137,10 @@ fn reader_html_only_exposes_consented_https_resource_surfaces() {
         }
         assert!(html.contains("cid:logo"), "{html}");
         assert!(html.contains("color:red"), "{html}");
-        assert!(html.contains("@media screen{#fluxmail-root .card{color:blue}}"), "{html}");
+        assert!(
+            html.contains("@media screen{#fluxmail-root .card{color:blue}}"),
+            "{html}"
+        );
     }
 }
 

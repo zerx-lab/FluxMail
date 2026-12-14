@@ -39,6 +39,6 @@
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 拒绝 blob:null 与非 http/https 主帧 base_url(PDF 须用 base_url=None + 静态 iframe 走自定义 url_scheme,零 JS);nsh_base::Tree 在 GUI 下不传 render_item 只画裸文本(无缩进无箭头)且内置滚动不可外包 scroll
 - [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn，却可能复用原生滚动视图；跨重建任务用稳定父 Owner，独立文档用 key
 - [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 标志的白色折面不要过渡到薄荷绿，用户认为两侧会显得变色
-- [reader-direct-actions](entries/reader-direct-actions.md) · preference · 阅读操作靠左，删除用红色，原文与正文格式分开；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右，支持回顶与下拉同步
-- [reader-html-first](entries/reader-html-first.md) · preference · HTML 邮件首屏直接显示安全 HTML，不以纯文本过渡，也不等图片全部加载才显示正文
+- [reader-direct-actions](entries/reader-direct-actions.md) · preference · 首屏直接显示安全 HTML；阅读操作靠左，关键操作用颜色区分，删除红色，归档可配置或隐藏，Gmail 显示虚拟归档和分类；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右，支持回顶与下拉同步
+- [verification-logging](entries/verification-logging.md) · preference · 邮件验证码识别要记录清楚判定过程，允许日志包含命中的验证码
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面账户与签名设置参照网易邮箱大师，OAuth 失效应能从异常位置直接重新授权

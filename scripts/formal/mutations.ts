@@ -67,6 +67,12 @@ def allowSheetImages (surface : sanitize.Surface) (target : sanitize.Target)
 def cssUseLastTarget (_ incoming : sanitize.Target) : RustM sanitize.Target :=
   .ok incoming
 
+def codeBelowThreshold (intent inBody : Bool) (score runnerUp : U16) : RustM Bool :=
+  .ok (decide (intent = true ∧ inBody = true ∧ 59 ≤ score.val ∧ runnerUp.val + 15 ≤ score.val))
+
+def codeAllowTie (intent inBody : Bool) (score runnerUp : U16) : RustM Bool :=
+  .ok (decide (intent = true ∧ inBody = true ∧ 60 ≤ score.val ∧ runnerUp.val ≤ score.val))
+
 def snapshotTrustStatus (_ status selected : Engine.Spec.ModSeqReport) :
     RustM (CoreModels.core.option.Option Engine.Spec.ModSeqReport) :=
   match selected with
@@ -237,6 +243,14 @@ const cases = [
   { spec: "Engine.Spec.css_resource_sequence_spec", target: "fluxmail_engine.sanitize.merge_css_targets",
     replacement: "cssUseLastTarget", proof: `have e := h false .Allow .Inline [.RemoteInsecure, .Inline]
   simp [cssUseLastTarget, List.foldlM_cons, List.foldlM_nil, pure_tc_eq, sanitize.resource_action, sanitize.load_image, Engine.Spec.retainsResource, Engine.Spec.allowsCssTarget] at e` },
+  { spec: "Engine.Spec.accept_code_spec", target: "fluxmail_engine.verification.accept_code",
+    replacement: "codeBelowThreshold", proof: `have e := h true true 59#u16 44#u16
+  change RustM.ok true = .ok false at e
+  simp [RustM.ok.injEq] at e` },
+  { spec: "Engine.Spec.accept_code_spec", target: "fluxmail_engine.verification.accept_code",
+    replacement: "codeAllowTie", proof: `have e := h true true 60#u16 60#u16
+  change RustM.ok true = .ok false at e
+  simp [RustM.ok.injEq] at e` },
   { spec: "Engine.Spec.imap_snapshot_mod_seq_spec", target: "fluxmail_engine.driver.imap.sync.snapshot_mod_seq",
     replacement: "snapshotTrustStatus", proof: `have e := (h.1 (.Some 1#u64) (.Some 2#u64) .None).2 (by simp [Engine.Spec.snapshot_mod_seq_admissible])
   simp [snapshotTrustStatus, RustM.ok.injEq] at e` },

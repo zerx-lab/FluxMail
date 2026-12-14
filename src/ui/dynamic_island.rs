@@ -406,15 +406,35 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
                 view()
                     .flex_row()
                     .gap_1()
+                    .child(dynamic(move || {
+                        let alert = alerts.current_alert()?;
+                        let id = alert.message_id?;
+                        let code = alert.verification?;
+                        Some(super::verification::while_valid(code, move |action| {
+                            header_action(
+                                "dynamic-island-copy-verification-code",
+                                move || action.glyph(),
+                                move || action.label(),
+                                move || {
+                                    if alerts.accepts_actions()
+                                        && alerts.current_alert().and_then(|a| a.message_id)
+                                            == Some(id)
+                                    {
+                                        action.copy();
+                                    }
+                                },
+                            )
+                        }))
+                    }))
                     .child(header_action(
                         "dynamic-island-mark-read",
-                        Icon::MailOpen,
+                        || Icon::MailOpen,
                         tr("mail.reader.mark_read"),
                         move || alerts.mark_current_read(),
                     ))
                     .child(header_action(
                         "dynamic-island-dismiss",
-                        Icon::Close,
+                        || Icon::Close,
                         tr("notifications.island.dismiss"),
                         move || alerts.dismiss(),
                     ))
@@ -424,7 +444,7 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
 
 fn header_action(
     id: &'static str,
-    glyph: Icon,
+    glyph: impl Fn() -> Icon + Copy + 'static,
     label: impl Fn() -> String + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -448,7 +468,9 @@ fn header_action(
         .accessibility_label(move || Some(SharedString::from(label())))
         .tooltip(tip(label, Placement::Bottom))
         .on_press(on_press)
-        .child(icon(glyph, IconSize::Md).text_color(island_fg))
+        .child(dynamic(move || {
+            icon(glyph(), IconSize::Md).text_color(island_fg)
+        }))
 }
 
 fn action_pill_slot(alerts: MailAlerts, progress: AnimatedValue) -> impl IntoElement {

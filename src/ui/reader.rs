@@ -19,7 +19,7 @@ use super::{
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
-    menu::{check_menu_item, popover, trailing_menu},
+    menu::{check_menu_item, menu_trigger, popover, trailing_menu},
     motion::{
         FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, fade_in, rise_in,
         spinner_animation, swap_in,
@@ -103,7 +103,14 @@ pub(crate) fn toolbar_button(
             let entrance = motion().entering(swap_in());
             view().bind_motion(&entrance).child(
                 icon(glyph, IconSize::Md)
-                    .text_color(move || tint.unwrap_or_else(|| theme().foreground))
+                    .text_color(move || {
+                        tint.or_else(|| match glyph {
+                            Icon::Archive => theme().color("success"),
+                            Icon::Junk | Icon::ShieldAlert => theme().color("folder-orange"),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| theme().foreground)
+                    })
                     .when(!reduced && glyph == Icon::Loader, |glyph| {
                         glyph.animation(spinner_animation())
                     }),
@@ -632,6 +639,20 @@ pub(crate) fn phishing_banner() -> impl IntoElement {
         )
 }
 
+pub(crate) fn notice_row(
+    privacy: Option<AnyElement>,
+    verification: Option<fluxmail_proto::VerificationCode>,
+) -> impl IntoElement {
+    let narrow = signal(true);
+    view()
+        .flex_row()
+        .justify_end()
+        .gap_2()
+        .on_layout(move |bounds: &Bounds<Points>| narrow.set(bounds.size.width < px(400.0)))
+        .child(privacy)
+        .child(verification.map(|code| super::verification::card(code, narrow)))
+}
+
 /// Compact, low-profile privacy bar sitting in the envelope header zone above
 /// the hairline trust boundary. Informs the user about blocked remote content
 /// or stripped tracking pixels, lets advanced users inspect the raw blocked
@@ -663,153 +684,89 @@ pub(crate) fn remote_content_banner(
             nsh_core::t!("mail.reader.hidden_images_blocked", count = hidden_images)
         }
     };
-    view()
+    let description = move || {
+        let mut label = summary();
+        if blocked > 0 && trackers > 0 {
+            label.push_str(" · ");
+            label.push_str(&nsh_core::t!(
+                "mail.reader.trackers_detected",
+                count = trackers
+            ));
+        } else if blocked == 0 && trackers > 0 && hidden_images > 0 {
+            label.push_str(" · ");
+            label.push_str(&nsh_core::t!(
+                "mail.reader.hidden_images_blocked",
+                count = hidden_images
+            ));
+        }
+        label
+    };
+    let once_label = move || {
+        if loading() {
+            nsh_core::t!("mail.reader.loading_remote")
+        } else {
+            nsh_core::t!("mail.reader.load_remote_once")
+        }
+    };
+    let actions = view()
         .flex_row()
-        .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap_2()
-        .px_3()
-        .py_1p5()
-        .rounded(small_radius)
-        .bg(move || theme().muted.opacity(0.5))
+        .gap_1()
+        .child(can_inspect.then(move || {
+            toolbar_button(
+                || (Icon::Code, theme().color("inspect")),
+                tr("mail.reader.inspect_blocked"),
+            )
+            .on_press(on_inspect)
+        }))
+        .child((blocked > 0).then(move || {
+            toolbar_button(
+                move || {
+                    let glyph = if loading() { Icon::Loader } else { Icon::Eye };
+                    (glyph, theme().color("success"))
+                },
+                once_label,
+            )
+            .disabled(loading)
+            .on_press(on_load_once)
+        }))
+        .child((blocked > 0 && can_allow_sender).then(move || {
+            toolbar_button(
+                || (Icon::ShieldCheck, theme().color("persistent-permission")),
+                tr("mail.reader.always_allow_sender"),
+            )
+            .disabled(loading)
+            .on_press(on_always_allow)
+        }));
+    view()
+        .test_id("reader-privacy-bar")
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .px_1()
+        .py_1()
+        .min_h(control_height() + px(8.0))
+        .rounded(move || theme().radius)
+        .bg(move || theme().muted)
         .child(
-            view()
+            text(description)
                 .flex_1()
-                .min_w(px(180.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    icon(Icon::ShieldCheck, IconSize::Sm)
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text(summary)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child((blocked > 0 && trackers > 0).then(move || {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            text("·")
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                nsh_core::t!("mail.reader.trackers_detected", count = trackers)
-                            })
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().destructive),
-                        )
-                }))
-                .child(
-                    (blocked == 0 && trackers > 0 && hidden_images > 0).then(move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                text("·")
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(
-                                text(move || {
-                                    nsh_core::t!(
-                                        "mail.reader.hidden_images_blocked",
-                                        count = hidden_images
-                                    )
-                                })
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                            )
-                    }),
-                ),
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground)
+                .when(is_desktop(), |label| {
+                    label.tooltip(tip(description, Placement::Bottom))
+                }),
         )
-        // Each command wraps on its own, so none runs past a narrow pane.
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .items_center()
-                .gap_1()
-                .child(can_inspect.then(move || {
-                    sized_icon_label_button(
-                        Variant::Ghost,
-                        ButtonSize::Sm,
-                        Icon::Code,
-                        tr("mail.reader.inspect_blocked"),
-                    )
-                    .on_press(on_inspect)
-                }))
-                .child((blocked > 0).then(move || {
-                    sized_button(Variant::Outline, ButtonSize::Sm, move || {
-                        if loading() {
-                            nsh_core::t!("mail.reader.loading_remote")
-                        } else {
-                            nsh_core::t!("mail.reader.load_remote_once")
-                        }
-                    })
-                    .disabled(loading)
-                    .on_press(on_load_once)
-                }))
-                .child((blocked > 0 && can_allow_sender).then(move || {
-                    sized_button(
-                        Variant::Ghost,
-                        ButtonSize::Sm,
-                        tr("mail.reader.always_allow_sender"),
-                    )
-                    .disabled(loading)
-                    .on_press(on_always_allow)
-                })),
-        )
+        .child(scroll().horizontal().flex_shrink(1.0).child(actions))
 }
 
-/// Pill-styled action button shown below the message header only when the
-/// loaded message's language differs from the user's configured target
-/// language.
-pub(crate) fn translate_action_bar(on_translate: impl Fn() + 'static) -> impl IntoElement {
-    let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
-    view()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .bind_motion(&entrance)
-        .child(
-            button()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .h(px(30.0))
-                .px_3()
-                .rounded_full()
-                .bg(move || theme().card)
-                .border_1()
-                .border_color(move || theme().border)
-                .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
-                .active(|s| s.bg(move || theme().accent))
-                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                .on_press(on_translate)
-                .child(
-                    icon(Icon::Languages, IconSize::Sm).text_color(move || theme().card_foreground),
-                )
-                .child(
-                    text(tr("mail.reader.translate"))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().card_foreground),
-                ),
-        )
+pub(crate) fn reading_options_trigger() -> View {
+    let name = tr("mail.reader.reading_options");
+    menu_trigger(ButtonSize::Sm, Icon::More, name).when(is_desktop(), |trigger| {
+        trigger.tooltip(tip(name, Placement::Bottom))
+    })
 }
 
 /// Compact bar shown above the message body while translating or displaying a

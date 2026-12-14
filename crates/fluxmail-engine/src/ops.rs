@@ -12,9 +12,9 @@
 //! each message had on the server when the change was queued ([`Origin`]):
 //! storage has moved it by the time the driver replays, and a driver cannot
 //! ask where it was. A message that a queued operation still has to place
-//! is *busy*: another structural change to it is refused until the server
-//! has caught up ([`busy`]), so no operation ever names a place that only
-//! exists here.
+//! is *busy*: an exact inverse can cancel one unsent move, but other
+//! structural changes wait until the server has caught up ([`busy`]), so
+//! no operation ever names a place that only exists here.
 
 use std::collections::HashSet;
 
@@ -314,7 +314,11 @@ impl Op {
     /// Claims a cancellable move before doing anything with it. The
     /// checkpoint both closes the undo window durably and detects an undo
     /// that already removed the entry after the worker listed the queue.
-    pub(crate) fn claim_move(&mut self, storage: &mut dyn Storage, id: OpId) -> Result<bool, Error> {
+    pub(crate) fn claim_move(
+        &mut self,
+        storage: &mut dyn Storage,
+        id: OpId,
+    ) -> Result<bool, Error> {
         if let Self::Move { can_cancel, .. } = self
             && std::mem::take(can_cancel)
         {
@@ -409,9 +413,18 @@ pub(crate) fn queued(
 /// The account's messages that a queued operation has yet to place on the
 /// server.
 pub(crate) fn busy(storage: &dyn Storage, account: AccountId) -> Result<HashSet<MessageId>, Error> {
+    busy_except(storage, account, None)
+}
+
+pub(crate) fn busy_except(
+    storage: &dyn Storage,
+    account: AccountId,
+    except: Option<OpId>,
+) -> Result<HashSet<MessageId>, Error> {
     Ok(storage
         .queued_ops(account)?
         .iter()
+        .filter(|entry| Some(entry.id) != except)
         .filter_map(Op::decode)
         .flat_map(|op| op.places())
         .collect())

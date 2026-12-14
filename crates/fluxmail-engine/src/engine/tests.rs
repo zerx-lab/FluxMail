@@ -497,7 +497,11 @@ fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_
         })
         .unwrap();
     assert_eq!(
-        storage.message_location(message.id).unwrap().unwrap().mailbox,
+        storage
+            .message_location(message.id)
+            .unwrap()
+            .unwrap()
+            .mailbox,
         junk
     );
     let [batch, entry]: [QueuedOp; 2] = storage.queued_ops(account).unwrap().try_into().unwrap();
@@ -1373,6 +1377,39 @@ fn message_pages_are_limited_and_continue_from_the_last_message() {
     };
     assert_eq!(next.len(), 20);
     assert_eq!(next[0].subject, "m20");
+}
+
+#[test]
+fn verification_code_on_message_reads() {
+    let fx = Fixture::new();
+    fx.configured_account("ada@example.com");
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.deliver_raw(
+        "INBOX",
+        b"Subject: Your Link verification code: 010 196\r\n\
+          From: Link <auth@example.org>\r\n\
+          Content-Type: text/html; charset=utf-8\r\n\r\n\
+          <p hidden>999999</p><h1>010&nbsp;196</h1>",
+        unseen(),
+    );
+    let (engine, events) = start(&fx, manual_sync(50));
+    wait_for(&events, is_idle);
+    let id = inbox_messages(&engine, 1).first().unwrap().id;
+    let cached = Query::ReaderBody {
+        id,
+        local_only: true,
+    };
+    assert_eq!(
+        engine.query(cached.clone()).unwrap(),
+        Response::ReaderBody(None)
+    );
+    let body = body_of(&engine, id).unwrap();
+    assert_eq!(body.verification_code.as_ref().unwrap().code, "010196");
+    assert_eq!(
+        engine.query(cached).unwrap(),
+        Response::ReaderBody(Some(body))
+    );
+    assert_eq!(fx.server.raw_fetches(), 1);
 }
 
 #[test]

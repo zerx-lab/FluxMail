@@ -196,6 +196,15 @@ pub trait Storage: Send {
         status: &MailboxStatus,
     ) -> Result<bool, StorageError>;
 
+    /// Records the first UIDVALIDITY, preserving pending rows. The caller
+    /// must establish the epoch before storing any server UIDs. `Ok(false)`
+    /// when the mailbox is gone or already has a UIDVALIDITY.
+    fn initialize_mailbox_uid_validity(
+        &mut self,
+        id: MailboxId,
+        uid_validity: u32,
+    ) -> Result<bool, StorageError>;
+
     /// Deletes every message of the mailbox, forgets its status and its sync
     /// state and records its new UIDVALIDITY. Returns the ids deleted.
     fn reset_mailbox(

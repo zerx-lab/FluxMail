@@ -51,7 +51,11 @@ use crate::{
         visible_attachments,
     },
     nav::{ComposeRequest, Nav, ensure_nav},
-    store::{Message, MoveReceipt, Store, TranslationTarget, use_preferences, use_store},
+    store::{
+        Message, MoveReceipt, Store, TranslationTarget,
+        folders::{ArchiveTarget, archive_target},
+        use_preferences, use_store,
+    },
     ui::{
         self, CopyDone, CopyState, Icon, PaneSurface,
         reader::{self as styled, AttachmentCardData, PreviewSnapshot, PreviewStage},
@@ -140,7 +144,16 @@ fn selected_message(
     let show_translated = signal(false);
     let translating = signal(false);
     let translation_seq = signal(0u64);
+    let can_translate = computed(move || {
+        !body.loading()
+            && body.with(|b| {
+                b.is_some_and(|b| b.id == id && (b.text.is_some() || b.safe_html.is_some()))
+            })
+    });
     let needs_translate = computed(move || {
+        if !prefs.show_translation_button() || !can_translate.get() {
+            return false;
+        }
         let target_code = prefs.translation().target.resolved_code();
         let body_text = body.with(|b| b.and_then(extract_translatable_text));
         let Some(body_text) = body_text else {
@@ -312,10 +325,13 @@ fn selected_message(
                     account,
                     source,
                     store.mail_configured(account),
+                    prefs.archive_folder(account),
                 )
             })
     });
     let moving = signal(false);
+    let choosing_archive = signal(None);
+    let creating_archive = signal(false);
     let pending = signal(None::<Action>);
 
     // Wait for the picker to close before dispatch. Once started,
@@ -354,7 +370,7 @@ fn selected_message(
             pending.try_set(None);
         });
     });
-    let busy = move || pending.with(Option::is_some);
+    let busy = move || creating_archive.get() || pending.with(Option::is_some);
     let flag_disabled = move || busy() || !folders.with(|folders| folders.flags);
     let start = move |action| {
         if pending.with_untracked(Option::is_none) {
@@ -502,7 +518,7 @@ fn selected_message(
             }
         });
     });
-    let archive = move || folders.with(FolderActions::archive);
+    let archive = move || folders.with(|f| f.archive);
     let deletion = move || folders.with(FolderActions::deletion);
     let respond = styled::toolbar_group()
         .child(
@@ -514,15 +530,18 @@ fn selected_message(
                 .on_press(move || nav.open_compose(ComposeRequest::Forward(id))),
         );
     let file = styled::toolbar_group()
-        .child(
-            styled::toolbar_button(|| (Icon::Archive, None), tr("mail.reader.archive"))
-                .disabled(move || busy() || archive().is_none())
-                .on_press(move || {
-                    if let Some(to) = archive() {
-                        start(Action::Archive(to));
-                    }
-                }),
-        )
+        .child(when(
+            move || matches!(archive(), ArchiveTarget::Move(_) | ArchiveTarget::Choose(_)),
+            move || {
+                styled::toolbar_button(|| (Icon::Archive, None), tr("mail.reader.archive"))
+                    .disabled(busy)
+                    .on_press(move || match archive() {
+                        ArchiveTarget::Move(to) => start(Action::Archive(to)),
+                        ArchiveTarget::Choose(account) => choosing_archive.set(Some(account)),
+                        _ => {}
+                    })
+            },
+        ))
         .child(
             styled::toolbar_button(|| (Icon::MoveTo, None), tr("mail.reader.move"))
                 .disabled(move || busy() || folders.with(|folders| folders.destinations.is_empty()))
@@ -556,6 +575,44 @@ fn selected_message(
                 .disabled(flag_disabled)
                 .on_press(move || start(Action::Star(!starred.get_untracked()))),
         );
+    let translate_now = move || trigger_translate(prefs.translation().target.resolved_code());
+    let has_translation = move || translated.with(Option::is_some);
+    let reading_options = ui::trailing_menu(styled::reading_options_trigger())
+        .child(
+            ui::menu_item(
+                Some(Icon::Languages),
+                move || {
+                    nsh_core::t!(if translating.get() {
+                        "mail.reader.translating"
+                    } else if !has_translation() {
+                        "mail.reader.translate_message"
+                    } else if show_translated.get() {
+                        "mail.reader.show_original"
+                    } else {
+                        "mail.reader.show_translation"
+                    })
+                },
+                move || {
+                    if has_translation() {
+                        show_translated.update(|show| *show = !*show);
+                    } else {
+                        translate_now();
+                    }
+                },
+            )
+            .disabled(move || translating.get() || !can_translate.get()),
+        )
+        .child(ui::menu_item(
+            None,
+            move || {
+                nsh_core::t!(if prefs.show_translation_button() {
+                    "translation.hide_button"
+                } else {
+                    "translation.show_button"
+                })
+            },
+            move || prefs.set_show_translation_button(!prefs.show_translation_button()),
+        ));
     let inspect = styled::toolbar_group()
         .child(dynamic(move || {
             folders.with(|f| f.junk_action).map(|junk| {
@@ -584,7 +641,15 @@ fn selected_message(
         .child(
             styled::toolbar_button(|| (Icon::Code, None), tr("mail.reader.view_source"))
                 .on_press(move || viewing_source.set(true)),
-        );
+        )
+        .child(when(
+            move || needs_translate.get() && !translating.get() && !has_translation(),
+            move || {
+                styled::toolbar_button(|| (Icon::Languages, None), tr("mail.reader.translate"))
+                    .on_press(translate_now)
+            },
+        ))
+        .child(reading_options);
     let message_ctx = move || {
         selected.with(|msg| match msg {
             Some(m) => MessageContext {
@@ -665,7 +730,6 @@ fn selected_message(
                             translated,
                             show_translated,
                             translating,
-                            needs_translate,
                             prefs.translation().target.resolved_code(),
                             trigger_translate,
                             dismiss_translation,
@@ -722,6 +786,17 @@ fn selected_message(
         .child(when(viewing_source, move || {
             message_source_dialog(store, id, move || viewing_source.set(false))
         }))
+        .child(super::archive::picker(
+            store,
+            choosing_archive,
+            creating_archive,
+            move || {
+                location
+                    .get()
+                    .map_or_else(Vec::new, |(_, source)| vec![(id, source)])
+            },
+            move |to| start(Action::Archive(to)),
+        ))
         .child(when(moving, move || {
             folder_picker(
                 folders,
@@ -1100,7 +1175,6 @@ fn message_notices(
     translated: Signal<Option<TranslatedMessage>>,
     show_translated: Signal<bool>,
     translating: Signal<bool>,
-    needs_translate: Memo<bool>,
     default_target_code: String,
     on_retranslate: impl Fn(String) + Copy + 'static,
     on_dismiss_translation: impl Fn() + Copy + 'static,
@@ -1110,6 +1184,11 @@ fn message_notices(
     if is_phishing.get() {
         notices.push(styled::phishing_banner().into_element());
     }
+    let verification = body.with(|body| {
+        body.filter(|data| data.id == id && !is_phishing.get())
+            .and_then(|data| data.verification_code.as_deref().cloned())
+    });
+    let mut privacy = None;
 
     let body_meta = body.with(|b| {
         b.map(|data| {
@@ -1144,7 +1223,7 @@ fn message_notices(
             let sender = sender_address.get();
             let can_allow = sender.is_some();
             let sender_for_allow = sender;
-            notices.push(
+            privacy = Some(
                 styled::remote_content_banner(
                     effective_blocked,
                     trackers_shown,
@@ -1196,6 +1275,10 @@ fn message_notices(
         }
     }
 
+    if privacy.is_some() || verification.is_some() {
+        notices.push(styled::notice_row(privacy, verification).into_element());
+    }
+
     let is_translating = translating.get();
     let current_translation = translated.get();
     if is_translating || current_translation.is_some() {
@@ -1242,11 +1325,6 @@ fn message_notices(
                 on_dismiss_translation,
             )
             .into_element(),
-        );
-    } else if needs_translate.get() {
-        notices.push(
-            styled::translate_action_bar(move || on_retranslate(default_target_code.clone()))
-                .into_element(),
         );
     }
 
@@ -2470,6 +2548,7 @@ fn addresses<'a>(
 
 #[derive(Default, PartialEq)]
 struct FolderActions {
+    archive: ArchiveTarget,
     flags: bool,
     delete: bool,
     source_role: Option<MailboxRole>,
@@ -2485,10 +2564,16 @@ impl FolderActions {
         account: AccountId,
         source: MailboxId,
         configured: bool,
+        preferred: Option<MailboxId>,
     ) -> Self {
         let current = mailboxes
             .iter()
             .find(|folder| folder.account == account && folder.id == source);
+        let archive = current
+            .filter(|_| configured)
+            .map_or(ArchiveTarget::Unavailable, |folder| {
+                archive_target(&mailboxes, folder, preferred)
+            });
         let rights = current.and_then(|folder| folder.rights);
         let flags = rights.is_none_or(|rights| rights.write);
         let delete = rights.is_none_or(|rights| rights.delete);
@@ -2535,6 +2620,7 @@ impl FolderActions {
             mailboxes.clear();
         }
         Self {
+            archive,
             flags,
             delete,
             source_role,
@@ -2553,15 +2639,6 @@ impl FolderActions {
             .iter()
             .find(|folder| folder.role == role)
             .map(|folder| folder.id)
-    }
-
-    fn archive(&self) -> Option<MailboxId> {
-        if self.source_role == Some(MailboxRole::Archive) {
-            return None;
-        }
-        // Gmail exposes its archive as All Mail, as in the engine's retention rules.
-        self.destination(MailboxRole::Archive)
-            .or_else(|| self.destination(MailboxRole::All))
     }
 
     fn deletion(&self) -> Option<Action> {
@@ -2665,7 +2742,7 @@ impl Action {
     fn available(self, folders: &FolderActions) -> bool {
         match self {
             Self::Seen(_) | Self::Star(_) => folders.flags,
-            Self::Archive(to) => folders.archive() == Some(to),
+            Self::Archive(to) => folders.archive == ArchiveTarget::Move(to),
             Self::Move(to) => folders.destinations.iter().any(|folder| folder.id == to),
             Self::Delete => folders.permanent_delete(),
             Self::Junk(junk) => folders.junk_action == Some(junk),
@@ -2902,6 +2979,7 @@ mod tests {
             inbox.account,
             inbox.id,
             true,
+            None,
         );
         assert_eq!(folders.destination(MailboxRole::Trash), None);
         assert!(!folders.permanent_delete());
@@ -2929,7 +3007,8 @@ mod tests {
             (read_only, junk.clone(), true),
             (inbox.clone(), denied, true),
         ] {
-            let folders = FolderActions::new(vec![from, to], inbox.account, inbox.id, configured);
+            let folders =
+                FolderActions::new(vec![from, to], inbox.account, inbox.id, configured, None);
             assert!(!Action::Junk(true).available(&folders));
             assert!(!Action::ReportPhishing.available(&folders));
         }
@@ -2938,10 +3017,12 @@ mod tests {
             inbox.account,
             inbox.id,
             true,
+            None,
         );
         assert!(Action::Junk(true).available(&folders));
         assert!(Action::ReportPhishing.available(&folders));
-        let folders = FolderActions::new(vec![inbox, junk.clone()], junk.account, junk.id, true);
+        let folders =
+            FolderActions::new(vec![inbox, junk.clone()], junk.account, junk.id, true, None);
         assert!(Action::Junk(false).available(&folders));
         assert!(!Action::Junk(true).available(&folders));
     }
@@ -2952,12 +3033,65 @@ mod tests {
         let all = folder(2, 1, MailboxRole::All, true);
         let folders = vec![inbox.clone(), all.clone()];
         assert_eq!(
-            FolderActions::new(folders.clone(), inbox.account, inbox.id, true).archive(),
-            Some(all.id),
+            FolderActions::new(folders.clone(), inbox.account, inbox.id, true, None).archive,
+            ArchiveTarget::Move(all.id),
         );
         assert_eq!(
-            FolderActions::new(folders, all.account, all.id, true).archive(),
-            None
+            FolderActions::new(folders, all.account, all.id, true, None).archive,
+            ArchiveTarget::Already
+        );
+    }
+
+    #[test]
+    fn archive_preferences_require_a_private_writable_folder_in_this_account() {
+        use fluxmail_proto::MailboxRights;
+        let inbox = folder(1, 1, MailboxRole::Inbox, true);
+        let personal = folder(2, 1, MailboxRole::Other, true);
+        let mut shared = personal.clone();
+        shared.shared = true;
+        let mut denied = personal.clone();
+        denied.rights = Some(MailboxRights {
+            insert: false,
+            ..MailboxRights::ALL
+        });
+        for target in [
+            shared,
+            denied,
+            folder(2, 2, MailboxRole::Other, true),
+            folder(2, 1, MailboxRole::Trash, true),
+            folder(2, 1, MailboxRole::Other, false),
+        ] {
+            assert_eq!(
+                archive_target(&[target], &inbox, Some(personal.id)),
+                ArchiveTarget::Choose(inbox.account)
+            );
+        }
+        let folders = [inbox.clone(), personal.clone()];
+        assert_eq!(
+            archive_target(&folders, &inbox, Some(personal.id)),
+            ArchiveTarget::Move(personal.id)
+        );
+        assert_eq!(
+            archive_target(&folders, &personal, Some(personal.id)),
+            ArchiveTarget::Already
+        );
+        assert_eq!(
+            archive_target(&folders, &inbox, Some(MailboxId::new(99))),
+            ArchiveTarget::Choose(inbox.account)
+        );
+        let mut locked = inbox;
+        locked.rights = Some(MailboxRights {
+            delete: false,
+            ..MailboxRights::ALL
+        });
+        assert_eq!(
+            archive_target(&folders, &locked, Some(personal.id)),
+            ArchiveTarget::Unavailable
+        );
+        let all = folder(3, 1, MailboxRole::All, true);
+        assert_eq!(
+            archive_target(&[all], &personal, None),
+            ArchiveTarget::Unavailable
         );
     }
 

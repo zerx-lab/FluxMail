@@ -231,6 +231,10 @@ impl Engine {
         }
         self.track_invitation(account, &mut body)?;
         self.protect_html(id, &mut body)?;
+        body.verification_code = crate::verification::recognize(&body, || {
+            self.message_summary(id).map(|summary| summary.subject)
+        })
+        .map(Box::new);
         if !body.attachments.is_empty() {
             let storage = self.shared.lock()?;
             let has_raw = storage.body_state(id)? == Some(BodyState::Complete);

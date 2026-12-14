@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    AppendMessage, Appended, BodyPart, CatenatePart, FlagState, FlagUpdate, IdleOutcome, Interrupt,
-    MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace, Namespaces, Notified,
-    PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox,
-    RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess,
+    AppendMessage, Appended, BodyPart, CatenatePart, CopyUid, FlagState, FlagUpdate, IdleOutcome,
+    Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace, Namespaces,
+    Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind,
+    RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess,
 };
 use fluxmail_proto::{
     AclEntry, AclRights, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota, QuotaLimit,
@@ -482,7 +482,7 @@ so mailbox names cannot be exchanged with it",
 
     /// `COPYUID` of an answer: the code of an untagged `OK` (what `MOVE`
     /// sends) or of the tagged completion (`COPY`).
-    fn copied(answer: &Answer) -> Vec<(Uid, Uid)> {
+    fn copied(answer: &Answer) -> Option<CopyUid> {
         let from_untagged = answer.untagged.iter().find_map(|line| {
             match response::parse(line) {
                 Some(Response::State(completion)) => completion.code,
@@ -491,9 +491,45 @@ so mailbox names cannot be exchanged with it",
             .filter(|code| matches!(code, Code::CopyUid { .. }))
         });
         match from_untagged.or_else(|| answer.completion.code.clone()) {
-            Some(Code::CopyUid { from, to, .. }) => pairs(&from, &to),
-            _ => Vec::new(),
+            Some(Code::CopyUid {
+                uid_validity,
+                from,
+                to,
+            }) => {
+                let pairs = pairs(&from, &to);
+                (uid_validity != 0 && !pairs.is_empty()).then_some(CopyUid {
+                    uid_validity,
+                    pairs,
+                })
+            }
+            _ => None,
         }
+    }
+
+    fn transfer_uids(
+        &mut self,
+        command: &str,
+        sets: &[String],
+        to: &str,
+    ) -> Result<Option<CopyUid>, RemoteError> {
+        let mut mapped: Option<CopyUid> = None;
+        let mut conflicting = false;
+        for set in sets {
+            let answer = self.exec_or_create(&Command::new(command).arg(set).mailbox(to)?, to)?;
+            let Some(mut next) = Self::copied(&answer) else {
+                continue;
+            };
+            match &mut mapped {
+                Some(first) if first.uid_validity == next.uid_validity => {
+                    first.pairs.append(&mut next.pairs);
+                }
+                Some(_) => conflicting = true,
+                None => mapped = Some(next),
+            }
+        }
+        // A destination recreated between commands has no single UID space
+        // covering the whole operation.
+        Ok(mapped.filter(|_| !conflicting))
     }
 
     /// Makes sure that expunging exactly `uids` is possible before anything
@@ -1428,9 +1464,9 @@ impl MailSession for ImapSession {
         .map(drop)
     }
 
-    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
         if uids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let command = if self.features.uid_move {
             "UID MOVE"
@@ -1440,11 +1476,7 @@ impl MailSession for ImapSession {
             "UID COPY"
         };
         let sets = uid_sets(uids);
-        let mut moved = Vec::new();
-        for set in &sets {
-            let answer = self.exec_or_create(&Command::new(command).arg(set).mailbox(to)?, to)?;
-            moved.extend(Self::copied(&answer));
-        }
+        let moved = self.transfer_uids(command, &sets, to)?;
         if !self.features.uid_move {
             // Nothing is deleted unless all copies worked.
             self.delete_marked(&sets)?;
@@ -1452,14 +1484,8 @@ impl MailSession for ImapSession {
         Ok(moved)
     }
 
-    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
-        let mut copied = Vec::new();
-        for set in uid_sets(uids) {
-            let answer =
-                self.exec_or_create(&Command::new("UID COPY").arg(&set).mailbox(to)?, to)?;
-            copied.extend(Self::copied(&answer));
-        }
-        Ok(copied)
+    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
+        self.transfer_uids("UID COPY", &uid_sets(uids), to)
     }
 
     fn expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {

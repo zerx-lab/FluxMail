@@ -1,0 +1,265 @@
+//! Local, read-time one-time code detection. Scan the representation the reader
+//! uses, never both HTML and its text alternative. No I/O during parsing.
+
+use fluxmail_proto::{MessageBody, MessageId, VerificationCode};
+use regex::Regex;
+
+use crate::Error;
+use semantics::Context;
+
+mod candidate;
+mod html;
+mod semantics;
+#[cfg(test)]
+mod tests;
+
+const MAX_BYTES: usize = 256 * 1024;
+const MAX_CANDIDATES: usize = 32;
+
+fn pattern(source: &str) -> Option<Regex> {
+    Regex::new(source)
+        .map_err(|error| log::error!("verification regex: {error}"))
+        .ok()
+}
+
+/// Thresholds are evidence points, not probabilities. Require a clear winner.
+pub(crate) fn accept_code(intent: bool, in_body: bool, score: u16, runner_up: u16) -> bool {
+    intent && in_body && score >= 60 && score >= runner_up && score - runner_up >= 15
+}
+
+#[derive(Debug, Default)]
+struct Evidence {
+    local_auth: bool,
+    standalone: bool,
+    prominent: bool,
+    subject_match: bool,
+    grouped: bool,
+    excluded: bool,
+}
+
+struct Candidate {
+    code: String,
+    evidence: Evidence,
+}
+
+impl Candidate {
+    fn score(&self, subject: Context, expiry: bool) -> (bool, u16) {
+        let e = &self.evidence;
+        if e.excluded || (subject.other && !e.local_auth) {
+            return (false, 0);
+        }
+        // A prominent isolated group repeated in the subject can identify a
+        // code even in a language absent from the vocabulary.
+        let structural = e.subject_match && e.standalone && (e.prominent || e.grouped);
+        let intent = e.local_auth || subject.auth || structural;
+        let base = if self.code.len() == 6 { 15 } else { 10 };
+        let score = base
+            + 50 * u16::from(e.local_auth)
+            + 35 * u16::from(subject.auth)
+            + 30 * u16::from(e.subject_match)
+            + 15 * u16::from(e.standalone)
+            + 10 * u16::from(e.prominent || e.grouped)
+            + 5 * u16::from(expiry);
+        (intent, score)
+    }
+}
+
+#[derive(Default)]
+struct Scan {
+    candidates: Vec<Candidate>,
+    previous: Context,
+    history: bool,
+    overflow: bool,
+    expiry: bool,
+    deadline: Option<i64>,
+    conflicting_deadlines: bool,
+}
+
+impl Scan {
+    fn line(&mut self, text: &str, prominent: bool) {
+        let text = text.trim();
+        if self.history || self.overflow || text.is_empty() || text.starts_with('>') {
+            return;
+        }
+        if semantics::history(text) {
+            self.history = true;
+            return;
+        }
+        let line = candidate::normalize(text);
+        let context = Context::read(&line);
+        if context.expiry {
+            self.expiry = true;
+            if let Some(time) = semantics::deadline(&line) {
+                self.conflicting_deadlines |= self.deadline.is_some_and(|prior| prior != time);
+                self.deadline = Some(time);
+            }
+        }
+        let mut found = false;
+        candidate::scan(&line, |code, before, after| {
+            found = true;
+            let alone = before.trim().is_empty() && after.trim().is_empty();
+            let local = if alone {
+                self.previous
+            } else {
+                Context::local(before, after)
+            };
+            let candidate =
+                if let Some(existing) = self.candidates.iter_mut().find(|v| v.code == code) {
+                    existing
+                } else {
+                    if self.candidates.len() >= MAX_CANDIDATES {
+                        self.overflow = true;
+                        return;
+                    }
+                    self.candidates.push(Candidate {
+                        code: code.to_owned(),
+                        evidence: Evidence::default(),
+                    });
+                    let Some(last) = self.candidates.last_mut() else {
+                        return;
+                    };
+                    last
+                };
+            let e = &mut candidate.evidence;
+            e.excluded |= local.other;
+            e.local_auth |= local.auth;
+            e.standalone |= alone;
+            e.prominent |= prominent;
+            e.grouped |= line.len() > before.len() + code.len() + after.len();
+        });
+        // A label on its own line applies to the following block, not to all
+        // later numbers in a receipt or a footer.
+        self.previous = if found { Context::default() } else { context };
+    }
+
+    fn select(mut self, id: MessageId, subject: &str) -> Option<VerificationCode> {
+        let subject = candidate::normalize(subject);
+        let context = Context::read(&subject);
+        let mut subject_code = false;
+        candidate::scan(&subject, |code, before, after| {
+            let local = Context::local(before, after);
+            subject_code |= local.auth && !local.other;
+            if let Some(item) = self.candidates.iter_mut().find(|v| v.code == code) {
+                item.evidence.subject_match = true;
+                item.evidence.grouped |= subject.len() > before.len() + code.len() + after.len();
+            }
+        });
+        let mut winner = None;
+        let mut best = 0;
+        let mut second = 0;
+        for (index, item) in self.candidates.into_iter().enumerate() {
+            let (intent, score) = item.score(context, self.expiry);
+            log::debug!(
+                "message={id:?} candidate={index} length={} evidence={:?} subject={context:?} expiry={} intent={intent} score={score}",
+                item.code.len(),
+                item.evidence,
+                self.expiry
+            );
+            if score > best {
+                second = best;
+                best = score;
+                winner = Some((index, item, intent));
+            } else {
+                second = second.max(score);
+            }
+        }
+        let Some((index, item, intent)) = winner else {
+            log::debug!("message={id:?} decision=reject reason=excluded_context");
+            return None;
+        };
+        // A code stated explicitly in the subject must also occur in the body.
+        let corroborated = !subject_code || item.evidence.subject_match;
+        if !accept_code(intent, corroborated, best, second) {
+            let reason = if !corroborated {
+                "subject_conflict"
+            } else if !intent {
+                "no_intent"
+            } else if best < 60 {
+                "low_score"
+            } else {
+                "ambiguous"
+            };
+            log::debug!(
+                "message={id:?} decision=reject reason={reason} best={best} runner_up={second}"
+            );
+            return None;
+        }
+        let expires_at = if self.conflicting_deadlines {
+            None
+        } else {
+            self.deadline
+        };
+        log::info!(
+            "message={id:?} decision=accept candidate={index} score={best} runner_up={second} expires_at={expires_at:?}"
+        );
+        log::debug!("message={id:?} verification_code={}", item.code);
+        Some(VerificationCode {
+            code: item.code,
+            expires_at,
+        })
+    }
+}
+
+pub(crate) fn recognize(
+    body: &MessageBody,
+    subject: impl FnOnce() -> Result<String, Error>,
+) -> Option<VerificationCode> {
+    let id = body.id;
+    let html = body.html.as_deref();
+    let content = html.or(body.text.as_deref()).unwrap_or_default();
+    // Character references for decimal digits also contain ASCII digits.
+    // Skip both the HTML tree and regexes on messages without any numbers.
+    log::debug!(
+        "message={id:?} html={} bytes={}",
+        html.is_some(),
+        content.len()
+    );
+    if content.len() > MAX_BYTES {
+        log::debug!("message={id:?} decision=reject reason=body_limit");
+        return None;
+    }
+    if !content.chars().any(char::is_numeric) {
+        log::debug!("message={id:?} decision=reject reason=no_digits");
+        return None;
+    }
+    let mut scan = Scan::default();
+    if let Some(html) = html {
+        html::blocks(html, |line, prominent| scan.line(line, prominent));
+    } else {
+        for line in content.lines() {
+            scan.line(line, false);
+        }
+    }
+    if scan.overflow || scan.candidates.is_empty() {
+        let reason = if scan.overflow {
+            "candidate_limit"
+        } else {
+            "no_candidate"
+        };
+        log::debug!(
+            "message={id:?} decision=reject reason={reason} history={}",
+            scan.history
+        );
+        return None;
+    }
+    // Don't require an extra storage lookup on mail without a candidate.
+    let subject = match body
+        .protected_headers
+        .as_ref()
+        .and_then(|h| h.subject.as_deref())
+    {
+        Some(inner) => std::borrow::Cow::Borrowed(inner),
+        None => match subject() {
+            Ok(value) => std::borrow::Cow::Owned(value),
+            Err(err) => {
+                log::warn!("message={id:?} decision=reject reason=subject_unavailable error={err}");
+                return None;
+            }
+        },
+    };
+    if subject.len() > 4096 {
+        log::debug!("message={id:?} decision=reject reason=subject_limit");
+        return None;
+    }
+    scan.select(id, &subject)
+}

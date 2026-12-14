@@ -6,6 +6,9 @@
 //! [`Preferences`] owns the values; `ui::appearance` applies them to the
 //! surface (color scheme, locale, tokens, window attributes).
 
+use std::collections::BTreeMap;
+
+use fluxmail_proto::{AccountId, MailboxId};
 use nsh_core::{element::os, platform::Os, prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
 
@@ -271,6 +274,7 @@ pub(crate) struct TranslationPreferences {
     #[serde(default = "default_translation_provider")]
     pub(crate) provider: String,
     pub(crate) target: TranslationTarget,
+    pub(crate) show_button: bool,
 }
 
 impl Default for TranslationPreferences {
@@ -278,6 +282,7 @@ impl Default for TranslationPreferences {
         Self {
             provider: default_translation_provider(),
             target: TranslationTarget::default(),
+            show_button: true,
         }
     }
 }
@@ -330,6 +335,7 @@ struct Saved {
     translation: TranslationPreferences,
     mail_notification: MailNotificationMode,
     close_action: CloseAction,
+    archive_folders: BTreeMap<AccountId, MailboxId>,
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -345,6 +351,7 @@ pub(crate) struct Preferences {
     translation: Signal<TranslationPreferences>,
     mail_notification: Signal<MailNotificationMode>,
     close_action: Signal<CloseAction>,
+    archive_folders: Signal<BTreeMap<AccountId, MailboxId>>,
 }
 
 /// Returns the ambient [`Preferences`], or loads and provides them when a
@@ -380,6 +387,7 @@ impl Preferences {
             translation: signal(saved.translation),
             mail_notification: signal(saved.mail_notification),
             close_action: signal(saved.close_action),
+            archive_folders: signal(saved.archive_folders),
         }
     }
 
@@ -484,6 +492,20 @@ impl Preferences {
         );
     }
 
+    pub(crate) fn show_translation_button(self) -> bool {
+        self.translation.with(|prefs| prefs.show_button)
+    }
+
+    pub(crate) fn set_show_translation_button(self, show_button: bool) {
+        self.change(
+            self.translation,
+            TranslationPreferences {
+                show_button,
+                ..self.translation.get_untracked()
+            },
+        );
+    }
+
     pub(crate) fn set_translation_target(self, target: TranslationTarget) {
         self.change(
             self.translation,
@@ -496,6 +518,28 @@ impl Preferences {
 
     pub(crate) fn set_mail_notification(self, mode: MailNotificationMode) {
         self.change(self.mail_notification, mode);
+    }
+
+    pub(crate) fn archive_folder(self, account: AccountId) -> Option<MailboxId> {
+        self.archive_folders
+            .with(|folders| folders.get(&account).copied())
+    }
+
+    pub(crate) fn is_archive_folder(self, folder: &fluxmail_proto::Mailbox) -> bool {
+        folder.role == fluxmail_proto::MailboxRole::Archive
+            || (self.archive_folder(folder.account) == Some(folder.id)
+                && super::folders::archive_candidate(folder))
+    }
+
+    pub(crate) fn set_archive_folder(self, account: AccountId, folder: Option<MailboxId>) {
+        self.archive_folders.update(|folders| {
+            if let Some(id) = folder {
+                folders.insert(account, id);
+            } else {
+                folders.remove(&account);
+            }
+        });
+        self.save();
     }
 
     pub(crate) fn set_close_action(self, action: CloseAction) {
@@ -520,6 +564,7 @@ impl Preferences {
             translation: self.translation.get_untracked(),
             mail_notification: self.mail_notification.get_untracked(),
             close_action: self.close_action.get_untracked(),
+            archive_folders: self.archive_folders.get_untracked(),
         };
         match serde_json::to_string(&saved) {
             Ok(json) => {

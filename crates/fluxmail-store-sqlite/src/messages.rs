@@ -12,7 +12,8 @@ use fluxmail_engine::{
     ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    AccountId, FollowUp, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary,
+    AccountId, FollowUp, GmailView, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
+    MessageSummary,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
@@ -142,12 +143,40 @@ pub(crate) fn summaries_in_order(
         .collect())
 }
 
+/// The view predicate shared by message and thread lists. The outer aliases
+/// name the All Mail message and its mailbox.
+pub(crate) fn gmail_view_sql(view: GmailView, message: &str, mailbox: &str) -> String {
+    let keyword = match view {
+        GmailView::Archive => {
+            // A cached copy in a system folder is evidence of membership.
+            // Use the account's mailbox key and (mailbox_id, remote_id) index.
+            return format!(
+                "{message}.draft = 0 AND NOT EXISTS (
+                     SELECT 1 FROM mailboxes AS labels
+                     JOIN messages AS copies ON copies.mailbox_id = labels.id
+                     WHERE labels.account_id = {mailbox}.account_id
+                       AND labels.role IN ('inbox', 'sent', 'drafts', 'junk', 'trash')
+                       AND copies.remote_id = {message}.remote_id
+                 )"
+            );
+        }
+        GmailView::Starred => return format!("{message}.flagged = 1"),
+        GmailView::Important => "IMPORTANT",
+        GmailView::Personal => "CATEGORY_PERSONAL",
+        GmailView::Social => "CATEGORY_SOCIAL",
+        GmailView::Promotions => "CATEGORY_PROMOTIONS",
+        GmailView::Updates => "CATEGORY_UPDATES",
+        GmailView::Forums => "CATEGORY_FORUMS",
+    };
+    format!("EXISTS (SELECT 1 FROM json_each({message}.keywords) AS k WHERE k.value = '{keyword}')")
+}
+
 /// The page query: messages of `scope` sorting after `cursor`, a message's
 /// `(date, id)`, newest first.
 ///
 /// The cursor is compared as a row value, so the page is an index range scan
-/// in order: `messages_by_mailbox_date` for a folder, `messages_by_date` for
-/// a role.
+/// in order: `messages_by_mailbox_date` for a folder or Gmail view,
+/// `messages_by_date` for a role.
 pub(crate) fn page_query(
     scope: MessageScope,
     cursor: Option<(i64, i64)>,
@@ -162,6 +191,11 @@ pub(crate) fn page_query(
         MessageScope::Role(role) => {
             summary_select().filter(mailbox::Column::Role.eq(role_text(role)))
         }
+        MessageScope::Gmail { all, view } => summary_select()
+            .filter(Column::MailboxId.eq(all.get()))
+            .filter(mailbox::Column::Role.eq(role_text(MailboxRole::All)))
+            .filter(mailbox::Column::Local.eq(false))
+            .filter(Expr::cust(gmail_view_sql(view, "messages", "mailboxes"))),
     };
     newest_first(query.filter(Column::SnoozedUntil.is_null()), cursor, limit)
 }

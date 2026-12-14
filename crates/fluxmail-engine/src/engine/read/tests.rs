@@ -1,11 +1,11 @@
 use fluxmail_proto::{
-    Failure, FailureKind, MailboxRole, MessageId, Query, RemoteSearch, Response, Search,
-    SearchCriteria, SearchResult, SearchScope,
+    Failure, FailureKind, GmailView, MailboxRole, MessageId, MessageScope, Query, RemoteSearch,
+    Response, Search, SearchCriteria, SearchResult, SearchScope,
 };
 
 use crate::engine::rig::{Rig, server};
-use crate::testing::{Call, seen, unseen};
-use crate::{Error, MessageText, Storage};
+use crate::testing::{Call, Fixture, manual_sync, seen, unseen};
+use crate::{Engine, Error, MessageText, NewMessage, Storage};
 
 fn message(subject: &str, date: &str) -> Vec<u8> {
     format!(
@@ -72,6 +72,63 @@ fn pages(rig: &Rig, first: Search) -> Vec<Vec<String>> {
         }
         assert!(all.len() < 50, "the pages never end: {all:?}");
     }
+}
+
+#[test]
+fn gmail_archive_queries_use_cached_membership_of_the_selected_account() {
+    let fx = Fixture::new();
+    let owner = fx.account("ada@example.com").id;
+    let other = fx.account("bob@example.com").id;
+    let mut storage = fx.storage.clone();
+    let all = storage.seed_mailbox(owner, "All Mail", MailboxRole::All, 1);
+    let inbox = storage.seed_mailbox(owner, "INBOX", MailboxRole::Inbox, 1);
+    let other_inbox = storage.seed_mailbox(other, "INBOX", MailboxRole::Inbox, 1);
+    let remote = |id: &str, date| NewMessage {
+        remote_id: Some(id.to_owned()),
+        date,
+        ..NewMessage::default()
+    };
+    let archived = storage
+        .insert_messages(all, vec![remote("archived", 10), remote("incoming", 20)])
+        .unwrap()
+        .added
+        .remove(0);
+    storage
+        .insert_messages(inbox, vec![remote("incoming", 20)])
+        .unwrap();
+    storage
+        .insert_messages(other_inbox, vec![remote("archived", 10)])
+        .unwrap();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+
+    let scope = MessageScope::Gmail {
+        all,
+        view: GmailView::Archive,
+    };
+    assert_eq!(
+        engine
+            .query(Query::Messages {
+                scope,
+                before: None,
+                limit: 10,
+            })
+            .unwrap(),
+        Response::Messages(vec![archived.clone()])
+    );
+    let Response::Threads(threads) = engine
+        .query(Query::Threads {
+            scope,
+            before: None,
+            limit: 10,
+        })
+        .unwrap()
+    else {
+        panic!("expected conversations");
+    };
+    let [thread] = threads.as_slice() else {
+        panic!("expected one conversation");
+    };
+    assert_eq!((&thread.latest, thread.count), (&archived, 1));
 }
 
 #[test]

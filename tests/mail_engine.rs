@@ -122,6 +122,66 @@ fn cached_message(uid: u32, subject: &str, body: &str) -> NewMessage {
 }
 
 #[test]
+fn verification_card_copies_current_code_and_disappears_on_switch_and_expiry() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let mut phishing = cached_message(2, "Suspicious", "Your verification code is 654321");
+        phishing.keywords.push("$Phishing".to_owned());
+        storage
+            .insert_messages(
+                inbox,
+                vec![
+                    cached_message(1, "Receipt", "Order number 010196"),
+                    phishing,
+                    cached_message(
+                        3,
+                        "Temporary",
+                        "验证码：a7K9B2，expires at 1970-01-01T00:01:00Z",
+                    ),
+                    cached_message(
+                        4,
+                        "Your Link verification code: 010 196",
+                        "Verification code: 010 196",
+                    ),
+                ],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let copy = "role:button[Copy verification code]";
+    let card = "id:reader-verification-code";
+    app.wait_for(copy)?;
+    app.wait_for("id:reader-verification-code >> label:010196")?;
+    app.press(copy)?;
+    app.wait_for("role:button[Copied]")?;
+    if app.screen().clipboard() != Some("010196") {
+        return Err("Copy must preserve the leading zero and remove grouping".into());
+    }
+    app.press("id:pane-mailbox >> text:Receipt")?;
+    app.wait_for_gone(card, GONE)?;
+    app.press("id:pane-mailbox >> text:Suspicious")?;
+    app.wait_for(
+        "This message is marked as phishing. Avoid clicking links or opening attachments.",
+    )?;
+    if app.screen().matches(card)? {
+        return Err("Phishing mail must not offer a verification shortcut".into());
+    }
+    app.press("id:pane-mailbox >> text:Temporary")?;
+    app.wait_for(copy)?;
+    app.press(copy)?;
+    app.wait_for("role:button[Copied]")?;
+    if app.screen().clipboard() != Some("a7K9B2") {
+        return Err("Copy must preserve letter case after switching messages".into());
+    }
+    app.run_for(Duration::from_secs(61))?;
+    app.wait_for_gone(card, GONE)
+}
+
+#[test]
 fn sender_card_saves_the_exact_address_and_reopens_correspondence() -> Result<(), String> {
     let dir = tempdir().unwrap();
     {
@@ -590,6 +650,57 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() -
 }
 
 #[test]
+fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "Ada", "ada@example.org");
+        db.set_account_settings(owner, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        let inbox = mailbox(&mut db, owner, "INBOX", MailboxRole::Inbox);
+        let all = mailbox(&mut db, owner, "ALL", MailboxRole::All);
+        let mut current = cached_message(1, "Still in inbox", "Inbox copy.");
+        current.remote_id = Some("first".to_owned());
+        current.keywords = vec!["CATEGORY_SOCIAL".to_owned()];
+        let mut saved = cached_message(2, "Filed letter", "Saved copy.");
+        saved.remote_id = Some("second".to_owned());
+        saved.keywords = vec!["IMPORTANT".to_owned(), "CATEGORY_UPDATES".to_owned()];
+        saved.flags.flagged = true;
+        db.insert_messages(inbox, vec![current.clone()]).unwrap();
+        db.insert_messages(all, vec![current, saved]).unwrap();
+    }
+    const CURRENT: &str = "id:pane-mailbox >> text:Still in inbox";
+    const SAVED: &str = "id:pane-mailbox >> text:Filed letter";
+    let mut app = desktop(dir.path());
+    app.wait_for(CURRENT)?;
+    app.press("id:pane-sidebar >> role:button[Archive]")?;
+    app.wait_for(SAVED)?;
+    if app.screen().matches(CURRENT)? {
+        return Err("Gmail archive included a message still in Inbox".into());
+    }
+    app.press("role:button[All Mail]")?;
+    app.wait_for(CURRENT)?;
+    app.wait_for(SAVED)?;
+    app.press("role:button[Categories]")?;
+    app.press("id:pane-sidebar >> role:button[Social]")?;
+    app.wait_for_gone(SAVED, GONE)?;
+    app.wait_for(CURRENT)?;
+    for label in ["Updates", "Important", "Starred"] {
+        app.press(&format!("id:pane-sidebar >> role:button[{label}]"))?;
+        app.wait_for(SAVED)?;
+        app.wait_for_gone(CURRENT, GONE)?;
+    }
+    app.press("role:tab[Archive]")?;
+    app.wait_for(SAVED)?;
+    app.wait_for_gone(CURRENT, GONE)?;
+    app.press("role:button[Move to…]")?;
+    app.press("role:option[Inbox]")?;
+    app.wait_for_gone(SAVED, GONE)?;
+    app.press(INBOX)?;
+    app.wait_for(SAVED)
+}
+
+#[test]
 fn reader_actions_follow_the_selected_accounts_spam_folder() -> Result<(), String> {
     let dir = tempdir().unwrap();
     {
@@ -1039,11 +1150,27 @@ fn switching_translation_target_language_from_banner_finishes_cleanly() -> Resul
     app.press(SUBJECT)?;
     app.wait_for(BODY)?;
 
-    // 1. Message is in Chinese while the UI locale (Auto target) is English,
-    // so the on-demand pill Translate button appears below the header.
-    // BODY can already match the list excerpt while the reader is loading.
-    app.wait_for("role:button[Translate]")?;
-    app.press("role:button[Translate]")?;
+    // Hiding the foreign-language shortcut must not disable manual translation.
+    let shortcut = "role:button[Translate]";
+    let options = "role:button[More reading options]";
+    app.wait_for(shortcut)?;
+    assert!(
+        !app.screen()
+            .matches("id:reader-scroll >> role:button[Translate]")?
+    );
+    app.press(options)?;
+    app.press("Hide Translate button")?;
+    app.wait_for_gone(shortcut, GONE)?;
+    app.press(options)?;
+    app.press("Translate this message")?;
+    app.wait_for(&format!("[en] {BODY}"))?;
+    app.press("role:button[Close translation]")?;
+    app.wait_for_gone("role:button[Target language]", GONE)?;
+    assert!(!app.screen().matches(shortcut)?);
+    app.press(options)?;
+    app.press("Show Translate button")?;
+    app.wait_for(shortcut)?;
+    app.press(shortcut)?;
     app.wait_for(&format!("[en] {BODY}"))?;
 
     // 2. Switch target language to Japanese from the banner's dropdown menu.
@@ -1061,6 +1188,47 @@ fn switching_translation_target_language_from_banner_finishes_cleanly() -> Resul
     app.press("Chinese (Simplified)")?;
     app.wait_for(&format!("[zh-CN] {BODY}"))?;
     app.wait_for_gone("Translating…", GONE)
+}
+
+#[test]
+fn hidden_translate_shortcut_survives_restart_and_can_be_restored_in_settings() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![cached_message(
+                    1,
+                    "构建成功",
+                    "构建已成功，请查看详细信息。",
+                )],
+            )
+            .unwrap();
+    }
+    let shortcut = "role:button[Translate]";
+    let options = "role:button[More reading options]";
+    {
+        let mut app = desktop(dir.path());
+        app.wait_for(shortcut)?;
+        app.press(options)?;
+        app.press("Hide Translate button")?;
+        app.wait_for_gone(shortcut, GONE)?;
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(options)?;
+    app.press(options)?;
+    app.wait_for("Show Translate button")?;
+    app.press_key("escape")?;
+    app.press_key("Meta+,")?;
+    app.wait_for("role:tab[Translation]")?;
+    app.press("role:tab[Translation]")?;
+    app.press("role:switch[Show Translate button]")?;
+    app.press_key("Meta+w")?;
+    app.wait_for(shortcut)
 }
 
 #[test]
@@ -1091,6 +1259,8 @@ fn same_language_message_hides_translate_button() -> Result<(), String> {
     app.press(SUBJECT)?;
     app.wait_for(BODY)?;
 
+    app.press("role:button[More reading options]")?;
+    app.wait_for("Translate this message")?;
     if app.screen().matches("role:button[Translate]")? {
         return Err(
             "Translate button should not appear when message language matches target language"

@@ -40,7 +40,26 @@ impl Engine {
         messages: Vec<MessageId>,
         to: MailboxId,
     ) -> Result<(), Error> {
-        let (own, foreign) = self.split_by_account(messages, to, true)?;
+        let mut storage = self.shared.lock()?;
+        let placed = place(&*storage, messages)?;
+        let account = target_account(&*storage, to)?;
+        if placed
+            .iter()
+            .all(|message| message.location.account == account)
+        {
+            let push = |account| self.shared.push_flags(account);
+            return relocate(
+                &self.shared,
+                &push,
+                &mut storage,
+                placed,
+                to,
+                &FlagChange::default(),
+                MoveMode::Command,
+            );
+        }
+        let (own, foreign) = Self::split_by_account(&*storage, placed, to, account, true)?;
+        drop(storage);
         self.carry_over(foreign, to, true)?;
         let mut storage = self.shared.lock()?;
         let placed = place(&*storage, own)?;
@@ -85,10 +104,7 @@ impl Engine {
         }
 
         vet_rights(&*storage, std::iter::once(&placed), from, true)?;
-        if let Some((queued, origin)) =
-            cancellable_move(&*storage, account, message, from, to, restore_keywords)?
-        {
-            cancel_move(&mut storage, &queued, origin, &placed, &retag)?;
+        if cancel_inverse(&mut storage, &placed, from, &retag, restore_keywords)? {
             self.shared.push_flags(account);
             return Ok(());
         }
@@ -112,7 +128,12 @@ impl Engine {
         messages: Vec<MessageId>,
         to: MailboxId,
     ) -> Result<(), Error> {
-        let (own, foreign) = self.split_by_account(messages, to, false)?;
+        let (own, foreign) = {
+            let storage = self.shared.lock()?;
+            let placed = place(&*storage, messages)?;
+            let account = target_account(&*storage, to)?;
+            Self::split_by_account(&*storage, placed, to, account, false)?
+        };
         self.carry_over(foreign, to, false)?;
         let mut storage = self.shared.lock()?;
         let placed = place(&*storage, own)?;
@@ -126,25 +147,23 @@ impl Engine {
     /// change or the target rule it out. `removing`: the messages leave
     /// their folders (a move).
     fn split_by_account(
-        &self,
-        messages: Vec<MessageId>,
+        storage: &dyn Storage,
+        placed: Vec<Placed>,
         to: MailboxId,
+        account: AccountId,
         removing: bool,
     ) -> Result<(Vec<MessageId>, Vec<MessageId>), Error> {
-        let storage = self.shared.lock()?;
-        let placed = place(&*storage, messages)?;
-        let account = target_account(&*storage, to)?;
         let (own, foreign): (Vec<Placed>, Vec<Placed>) = placed
             .into_iter()
             .partition(|message| message.location.account == account);
         if !foreign.is_empty() {
-            import_target(&*storage, to)?;
+            import_target(storage, to)?;
         }
         let leaving = own
             .iter()
             .chain(&foreign)
             .filter(|message| message.location.mailbox != to);
-        vet(&*storage, leaving, to, removing)?;
+        vet(storage, leaving, to, removing)?;
         let ids = |placed: Vec<Placed>| -> Vec<MessageId> {
             placed.into_iter().map(|message| message.id).collect()
         };
@@ -359,22 +378,23 @@ fn restore_junk_keywords(
     })
 }
 
-/// Finds the exact unsent operation to take back. A batch remains intact,
-/// as do moves already claimed by the worker or of a different kind.
-fn cancellable_move(
-    storage: &dyn Storage,
-    account: AccountId,
-    message: MessageId,
+/// Cancels an exact inverse of an unsent move after checking mailbox rights.
+/// Other operations still block the change, including moves to another account.
+fn cancel_inverse(
+    storage: &mut Locked<'_>,
+    placed: &Placed,
     from: MailboxId,
-    to: MailboxId,
+    retag: &FlagChange,
     restore_keywords: bool,
-) -> Result<Option<(QueuedOp, Origin)>, Error> {
+) -> Result<bool, Error> {
+    let account = placed.location.account;
+    let to = placed.location.mailbox;
     for entry in storage.queued_ops(account)? {
         if entry.discarded || entry.kind != crate::OpKind::Move {
             continue;
         }
         let Some(Op::Move {
-            mut items,
+            items,
             to: target,
             add_keywords,
             remove_keywords,
@@ -386,14 +406,17 @@ fn cancellable_move(
         let had_keywords = !add_keywords.is_empty() || !remove_keywords.is_empty();
         if target == to
             && restore_keywords == had_keywords
-            && let [origin] = items.as_slice()
-            && origin.id == message
+            && items.len() == 1
+            && let Some(origin) = items.into_iter().next()
+            && origin.id == placed.id
             && origin.mailbox == from
         {
-            return Ok(items.pop().map(|origin| (entry, origin)));
+            ensure_settled_except(&**storage, std::iter::once(placed), Some(entry.id))?;
+            cancel_move(storage, &entry, origin, placed, retag)?;
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Takes an unsent move off the queue and restores its server identity.
@@ -470,12 +493,22 @@ pub(super) fn move_after_copies(
     to: MailboxId,
     retag: &FlagChange,
 ) -> Result<(), Error> {
-    relocate(shared, push, storage, placed, to, retag, MoveMode::AfterCopies)
+    relocate(
+        shared,
+        push,
+        storage,
+        placed,
+        to,
+        retag,
+        MoveMode::AfterCopies,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MoveMode {
     Settled,
+    /// A plain one-message command can cancel its unsent inverse.
+    Command,
     AfterCopies,
     /// Preserve newer flag changes as dirty when applying the inverse retag.
     Undo,
@@ -491,6 +524,7 @@ fn relocate(
     mode: MoveMode,
 ) -> Result<(), Error> {
     let account = target_account(&**storage, to)?;
+    let can_cancel_inverse = mode == MoveMode::Command && placed.len() == 1;
     let moving: Vec<Placed> = placed
         .into_iter()
         .filter(|message| message.location.mailbox != to)
@@ -501,6 +535,13 @@ fn relocate(
     // A move reads the messages, deletes them from where they were and
     // adds them to `to`.
     vet_rights(&**storage, moving.iter(), to, true)?;
+    if can_cancel_inverse
+        && let [message] = moving.as_slice()
+        && cancel_inverse(storage, message, to, retag, false)?
+    {
+        push(account);
+        return Ok(());
+    }
     if mode != MoveMode::AfterCopies {
         ensure_settled(&**storage, moving.iter())?;
     }
@@ -692,13 +733,21 @@ pub(super) fn ensure_settled<'a>(
     storage: &dyn Storage,
     placed: impl Iterator<Item = &'a Placed> + Clone,
 ) -> Result<(), Error> {
+    ensure_settled_except(storage, placed, None)
+}
+
+fn ensure_settled_except<'a>(
+    storage: &dyn Storage,
+    placed: impl Iterator<Item = &'a Placed> + Clone,
+    except: Option<crate::OpId>,
+) -> Result<(), Error> {
     let accounts: BTreeSet<AccountId> = placed
         .clone()
         .map(|message| message.location.account)
         .collect();
     let mut busy = ops::in_flight(storage)?;
     for account in accounts {
-        busy.extend(ops::busy(storage, account)?);
+        busy.extend(ops::busy_except(storage, account, except)?);
     }
     match placed
         .into_iter()

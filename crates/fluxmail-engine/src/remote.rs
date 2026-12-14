@@ -15,6 +15,14 @@ use crate::Login;
 /// An IMAP UID: a message's number within one UIDVALIDITY of its mailbox.
 pub type Uid = u32;
 
+/// The destination UIDVALIDITY and the (source, destination) UID pairs
+/// reported by an IMAP COPYUID response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyUid {
+    pub uid_validity: u32,
+    pub pairs: Vec<(Uid, Uid)>,
+}
+
 /// Opens logged-in sessions to IMAP servers.
 pub trait Connector: Send + Sync {
     /// Connects to `server` (TLS or STARTTLS as it says) and logs in. Blocks
@@ -194,12 +202,12 @@ pub trait MailSession: Send {
     /// Moves messages of the selected mailbox to mailbox `to` (a server
     /// name). Uses MOVE when offered, or COPY followed by UID EXPUNGE.
     /// When neither can target these messages exactly, refuses before
-    /// copying. Returns the `(old uid, new uid)` pairs reported by the server.
-    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError>;
+    /// copying. Returns the UID mapping when the server reports one.
+    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError>;
 
     /// Copies messages of the selected mailbox to mailbox `to`. Returns the
-    /// `(old uid, new uid)` pairs the server reported (UIDPLUS).
-    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError>;
+    /// UID mapping when the server reports one.
+    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError>;
 
     /// Removes exactly these UIDs for good. Refuses before marking any
     /// message deleted when the server lacks targeted expunge.

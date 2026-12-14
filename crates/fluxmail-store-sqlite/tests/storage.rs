@@ -18,13 +18,13 @@ use fluxmail_engine::{
 use fluxmail_proto::{
     Account, AccountId, Auth, CardDavSettings, CertificateInfo, CertificatePin, Command, ComposeId,
     Contact, ContactEmail, ContactFields, ContactId, ContactSource, Correspondent, CryptoScheme,
-    EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId, ImapSettings,
-    InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
-    MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId,
-    Participant, ParticipantRole, ParticipationStatus, Proxy, ProxyKind, Query, ReplyReminder,
-    Response, RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId, Scheduled, Search,
-    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, Template, TemplateDraft,
-    TemplateId, ThreadId, TrustedCertificate,
+    EmailAddress, Endpoint, Event, Failure, FailureKind, GmailView, IdentityFields, IdentityId,
+    ImapSettings, InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights,
+    MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind,
+    OutboxState, PartId, Participant, ParticipantRole, ParticipationStatus, Proxy, ProxyKind,
+    Query, ReplyReminder, Response, RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId,
+    Scheduled, Search, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, Template,
+    TemplateDraft, TemplateId, ThreadId, TrustedCertificate,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -1671,6 +1671,180 @@ fn remote_message(remote_id: &str, date: i64) -> NewMessage {
     }
 }
 
+#[test]
+fn gmail_archive_uses_account_membership_and_pages_within_all_mail() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let all = add_mailbox(&mut storage, ada.id, "all", MailboxRole::All);
+    let bob_all = add_mailbox(&mut storage, bob.id, "all", MailboxRole::All);
+    let bob_inbox = add_mailbox(&mut storage, bob.id, "INBOX", MailboxRole::Inbox);
+    let custom = add_mailbox(&mut storage, ada.id, "Receipts", MailboxRole::Other);
+    let excluded = [
+        (inbox, "inbox-item"),
+        (
+            add_mailbox(&mut storage, ada.id, "Sent", MailboxRole::Sent),
+            "sent-item",
+        ),
+        (
+            add_mailbox(&mut storage, ada.id, "Drafts", MailboxRole::Drafts),
+            "drafts-item",
+        ),
+        (
+            add_mailbox(&mut storage, ada.id, "Junk", MailboxRole::Junk),
+            "junk-item",
+        ),
+        (
+            add_mailbox(&mut storage, ada.id, "Trash", MailboxRole::Trash),
+            "trash-item",
+        ),
+    ];
+
+    for (folder, remote) in excluded {
+        storage
+            .insert_messages(folder, vec![remote_message(remote, 100)])
+            .unwrap();
+    }
+    for folder in [custom, bob_inbox, bob_all] {
+        storage
+            .insert_messages(folder, vec![remote_message("archive-recent", 100)])
+            .unwrap();
+    }
+
+    let conversation = |remote, date, flags| NewMessage {
+        links: ThreadLinks {
+            server_thread: Some("conversation".to_owned()),
+            ..ThreadLinks::default()
+        },
+        flags,
+        ..remote_message(remote, date)
+    };
+    let added = storage
+        .insert_messages(
+            all,
+            vec![
+                conversation(
+                    "archive-old",
+                    20,
+                    MessageFlags {
+                        seen: true,
+                        flagged: true,
+                        ..MessageFlags::default()
+                    },
+                ),
+                conversation("archive-recent", 50, MessageFlags::default()),
+                remote_message("different-thread", 50),
+                conversation("inbox-item", 80, MessageFlags::default()),
+                remote_message("sent-item", 81),
+                remote_message("drafts-item", 82),
+                remote_message("junk-item", 83),
+                remote_message("trash-item", 84),
+                NewMessage {
+                    flags: MessageFlags {
+                        draft: true,
+                        ..MessageFlags::default()
+                    },
+                    ..message(500, 85)
+                },
+                remote_message("snoozed", 90),
+                message(501, 10),
+            ],
+        )
+        .unwrap()
+        .added;
+    let [old, recent, different, .., snoozed, unknown_id] = added.as_slice() else {
+        panic!("missing fixture messages");
+    };
+    storage.set_snoozed(&[snoozed.id], Some(1_000)).unwrap();
+
+    let scope = MessageScope::Gmail {
+        all,
+        view: GmailView::Archive,
+    };
+    let first = storage.messages(scope, None, 2).unwrap();
+    assert_eq!(ids(&first), [different.id, recent.id]);
+    let next = storage.messages(scope, Some(recent.id), 10).unwrap();
+    assert_eq!(ids(&next), [old.id, unknown_id.id]);
+
+    let first = storage.threads(scope, None, 1).unwrap();
+    assert_eq!(thread_ids(&first), [different.thread]);
+    let next = storage.threads(scope, Some(first[0].id), 1).unwrap();
+    let thread = &next[0];
+    assert_eq!(thread.latest.id, recent.id);
+    assert_eq!((thread.count, thread.unread, thread.flagged), (2, 1, true));
+    let last = storage.threads(scope, Some(thread.id), 10).unwrap();
+    assert_eq!(thread_ids(&last), [unknown_id.thread]);
+}
+
+#[test]
+fn gmail_classifications_match_exact_all_mail_keywords_or_the_star_flag() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, ada.id, "all", MailboxRole::All);
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let bob_all = add_mailbox(&mut storage, bob.id, "all", MailboxRole::All);
+    let categories = [
+        (GmailView::Important, "IMPORTANT"),
+        (GmailView::Personal, "CATEGORY_PERSONAL"),
+        (GmailView::Social, "CATEGORY_SOCIAL"),
+        (GmailView::Promotions, "CATEGORY_PROMOTIONS"),
+        (GmailView::Updates, "CATEGORY_UPDATES"),
+        (GmailView::Forums, "CATEGORY_FORUMS"),
+    ];
+    let mut almost = vec!["STARRED".to_owned()];
+    for (_, label) in categories {
+        almost.extend([label.to_ascii_lowercase(), format!("{label}_EXTRA")]);
+    }
+    let matches = categories.map(|(_, label)| NewMessage {
+        keywords: vec![label.to_owned()],
+        ..remote_message(label, 20)
+    });
+    for folder in [inbox, bob_all] {
+        storage.insert_messages(folder, matches.to_vec()).unwrap();
+    }
+    let starred = NewMessage {
+        flags: MessageFlags {
+            flagged: true,
+            ..MessageFlags::default()
+        },
+        ..remote_message("starred-item", 10)
+    };
+    let mut candidates = matches.to_vec();
+    candidates.extend([
+        starred,
+        NewMessage {
+            keywords: almost,
+            ..remote_message("near-miss", 30)
+        },
+    ]);
+    let added = storage.insert_messages(all, candidates).unwrap().added;
+    for (index, view) in categories
+        .map(|(view, _)| view)
+        .into_iter()
+        .chain([GmailView::Starred])
+        .enumerate()
+    {
+        let scope = MessageScope::Gmail { all, view };
+        assert_eq!(
+            ids(&storage.messages(scope, None, 10).unwrap()),
+            [added[index].id]
+        );
+        let threads = storage.threads(scope, None, 10).unwrap();
+        assert_eq!(thread_ids(&threads), [added[index].thread]);
+        assert_eq!(threads[0].latest.id, added[index].id);
+        assert_eq!(threads[0].count, 1);
+    }
+
+    let invalid = MessageScope::Gmail {
+        all: inbox,
+        view: GmailView::Important,
+    };
+    assert!(storage.messages(invalid, None, 10).unwrap().is_empty());
+    assert!(storage.threads(invalid, None, 10).unwrap().is_empty());
+}
+
 /// A message with the headers that link it to others.
 fn linked(message_id: &str, date: i64, in_reply_to: &[&str], references: &[&str]) -> NewMessage {
     NewMessage {
@@ -2713,7 +2887,13 @@ fn a_pending_move_shows_in_lists_but_not_to_sync_until_the_server_answers() {
         "a placeholder from the top of the range"
     );
 
-    // The server answered with COPYUID: the messages settle under its uids.
+    // The first COPYUID establishes the epoch without dropping pending rows.
+    assert!(storage.initialize_mailbox_uid_validity(archive, 7).unwrap());
+    assert!(!storage.initialize_mailbox_uid_validity(archive, 8).unwrap());
+    assert_eq!(
+        storage.mailbox(archive).unwrap().unwrap().uid_validity,
+        Some(7)
+    );
     let settled = storage
         .relocate_messages(&[
             Relocation {

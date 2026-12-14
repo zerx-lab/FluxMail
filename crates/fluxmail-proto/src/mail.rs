@@ -366,6 +366,16 @@ pub fn reader_image_sources(persistent: bool, one_view: bool) -> &'static str {
     }
 }
 
+/// A one-time code inferred from the displayed message. It conveys no sender trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationCode {
+    /// Grouping removed, case and leading zeros preserved.
+    pub code: String,
+    /// Unix seconds, only when the message specifies an unambiguous deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
 /// A message's content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {
@@ -404,6 +414,9 @@ pub struct MessageBody {
     /// same reason as `report`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_headers: Option<Box<ProtectedHeaders>>,
+    /// Computed on read. Missing for ambiguous or unsupported messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_code: Option<Box<VerificationCode>>,
     /// The HTML body as the client may show it: scripts, event handlers,
     /// forms, frames, dangerous links and styles are gone, and every
     /// resource that lives on a remote server (images, background images,
@@ -757,6 +770,24 @@ pub enum MessageScope {
     Mailbox(MailboxId),
     /// Every account's folders of this role together (all inboxes).
     Role(MailboxRole),
+    /// A virtual view of one Gmail account's real All Mail folder.
+    Gmail { all: MailboxId, view: GmailView },
+}
+
+/// How to filter the messages cached in Gmail's All Mail folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GmailView {
+    /// Non-drafts without a cached copy in the account's Inbox, Sent, Drafts,
+    /// Junk or Trash.
+    Archive,
+    Important,
+    Starred,
+    Personal,
+    Social,
+    Promotions,
+    Updates,
+    Forums,
 }
 
 /// A change to the flags and keywords of a set of messages. `None` leaves a

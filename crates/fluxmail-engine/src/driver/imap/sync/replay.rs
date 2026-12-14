@@ -15,9 +15,10 @@ use fluxmail_proto::{Event, MailboxId, MessageId, MessageSummary};
 use super::Round;
 use crate::engine::moves::release_sources;
 use crate::ops::{self, Copied, Op, Origin, Sourced};
+use crate::shared::Locked;
 use crate::{
-    AppendMessage, Error, FlagUpdate, MailboxUpdate, NewMessage, OpId, QueuedOp, Relocation,
-    RemoteError, RemoteErrorKind, StorageError, StoredMailbox, Uid, parse,
+    AppendMessage, CopyUid, Error, FlagUpdate, MailboxUpdate, NewMessage, OpId, QueuedOp,
+    Relocation, RemoteError, RemoteErrorKind, StorageError, StoredMailbox, Uid, parse,
 };
 
 /// An error that says the server refused a request.
@@ -45,11 +46,6 @@ fn settled_uid(stored: &StoredMailbox, appended: Option<(u32, Uid)>) -> Option<U
         .map(|(_, uid)| uid)
 }
 
-/// The uids a server move or copy reported, by the uid they had.
-fn new_uids(pairs: &[(Uid, Uid)]) -> HashMap<Uid, Uid> {
-    pairs.iter().copied().collect()
-}
-
 impl Round<'_> {
     /// Carries out the account's queued operations in order. A refused one
     /// is taken back (together with the later ones that cannot stand
@@ -68,8 +64,13 @@ impl Round<'_> {
             if self.pause() {
                 break;
             }
-            if matches!(op, Op::Move { can_cancel: true, .. })
-                && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
+            if matches!(
+                op,
+                Op::Move {
+                    can_cancel: true,
+                    ..
+                }
+            ) && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
             {
                 continue;
             }
@@ -79,9 +80,7 @@ impl Round<'_> {
                 continue;
             }
             match self.carry_out(entry, op) {
-                Ok(()) => {
-                    ops::finish(&mut self.ctx.lock()?, entry)?;
-                }
+                Ok(()) => {}
                 Err(Error::Remote(refusal)) if refusal.is_refusal() => {
                     log::warn!(
                         "account {account}: the server refused a queued {:?}: {refusal}",
@@ -123,8 +122,8 @@ impl Round<'_> {
                 add_keywords,
                 remove_keywords,
                 ..
-            } => self.replay_move(items, *to, add_keywords, remove_keywords),
-            Op::Copy { items, to } => self.replay_copy(items, *to),
+            } => return self.replay_move(entry, items, *to, add_keywords, remove_keywords),
+            Op::Copy { items, to } => return self.replay_copy(entry, items, *to),
             Op::Append {
                 mailbox,
                 items,
@@ -154,7 +153,8 @@ impl Round<'_> {
                 subscribed,
             } => self.replay_subscribe(*mailbox, *subscribed),
             Op::SetColor { mailbox, color, .. } => self.replay_set_color(*mailbox, color.as_ref()),
-        }
+        }?;
+        ops::finish(&mut self.ctx.lock()?, entry)
     }
 
     /// Selects the mailbox messages came from. `false` when it is gone, or
@@ -184,16 +184,18 @@ impl Round<'_> {
 
     fn replay_move(
         &mut self,
+        entry: &QueuedOp,
         items: &[Origin],
         to: MailboxId,
         add: &[String],
         remove: &[String],
     ) -> Result<(), Error> {
         let (Some(first), Some(target)) = (items.first(), self.target(to)?) else {
-            return Ok(());
+            return ops::finish(&mut self.ctx.lock()?, entry);
         };
+        let placed = || items.iter().map(|origin| (origin.id, origin.uid));
         if !self.enter_origin(first.mailbox)? {
-            return self.discard(items.iter().map(|origin| origin.id));
+            return self.settle_transfer(entry, to, None, placed());
         }
         let uids: Vec<Uid> = items.iter().map(|origin| origin.uid).collect();
         if !add.is_empty() || !remove.is_empty() {
@@ -208,30 +210,26 @@ impl Round<'_> {
                 .collect();
             self.session.store_flags(&updates)?;
         }
-        let moved = new_uids(&self.session.move_messages(&uids, &target)?);
-        self.settle(
-            to,
-            items
-                .iter()
-                .map(|origin| (origin.id, moved.get(&origin.uid).copied())),
-        )
+        let moved = self.session.move_messages(&uids, &target)?;
+        self.settle_transfer(entry, to, moved, placed())
     }
 
-    fn replay_copy(&mut self, items: &[Copied], to: MailboxId) -> Result<(), Error> {
+    fn replay_copy(
+        &mut self,
+        entry: &QueuedOp,
+        items: &[Copied],
+        to: MailboxId,
+    ) -> Result<(), Error> {
         let (Some(first), Some(target)) = (items.first(), self.target(to)?) else {
-            return Ok(());
+            return ops::finish(&mut self.ctx.lock()?, entry);
         };
+        let placed = || items.iter().map(|copied| (copied.copy, copied.origin.uid));
         if !self.enter_origin(first.origin.mailbox)? {
-            return self.discard(items.iter().map(|copied| copied.copy));
+            return self.settle_transfer(entry, to, None, placed());
         }
         let uids: Vec<Uid> = items.iter().map(|copied| copied.origin.uid).collect();
-        let copied = new_uids(&self.session.copy_messages(&uids, &target)?);
-        self.settle(
-            to,
-            items
-                .iter()
-                .map(|made| (made.copy, copied.get(&made.origin.uid).copied())),
-        )
+        let copied = self.session.copy_messages(&uids, &target)?;
+        self.settle_transfer(entry, to, copied, placed())
     }
 
     fn replay_delete(&mut self, items: &[Origin]) -> Result<(), Error> {
@@ -425,11 +423,51 @@ impl Round<'_> {
         Ok(())
     }
 
-    /// Settles messages the server moved or copied: each takes the uid the
-    /// server gave it. A message whose uid the server did not report (no
-    /// UIDPLUS) is dropped here; the mailbox's sync finds it again.
-    fn settle(
+    /// Applies only mappings in the mailbox's UID epoch. For a new mailbox
+    /// COPYUID supplies the first epoch without deleting pending messages.
+    /// Settlement and removing the queue entry share the storage lock.
+    fn settle_transfer(
         &mut self,
+        entry: &QueuedOp,
+        to: MailboxId,
+        mapping: Option<CopyUid>,
+        placed: impl Iterator<Item = (MessageId, Uid)>,
+    ) -> Result<(), Error> {
+        let mut storage = self.ctx.lock()?;
+        let mut uids = HashMap::new();
+        if let Some(mapping) = mapping
+            && let Some(target) = storage.mailbox(to)?
+        {
+            let compatible = match target.uid_validity {
+                Some(epoch) => epoch == mapping.uid_validity,
+                // A cache written before this code could already contain
+                // settled UIDs with no recorded epoch. Let sync rebuild it.
+                None if storage.lowest_uid(to)?.is_none() => {
+                    storage.initialize_mailbox_uid_validity(to, mapping.uid_validity)?
+                }
+                None => false,
+            };
+            if compatible {
+                uids.extend(mapping.pairs);
+            }
+        }
+        let mut incomplete = false;
+        let placed = placed.map(|(id, uid)| {
+            let mapped = uids.get(&uid).copied();
+            incomplete |= mapped.is_none();
+            (id, mapped)
+        });
+        Self::settle(&mut storage, to, placed)?;
+        if incomplete {
+            self.transfer_refetch.insert(to);
+        }
+        self.touched = true;
+        ops::finish(&mut storage, entry)
+    }
+
+    /// Messages without an exact UID mapping come back through sync.
+    fn settle(
+        storage: &mut Locked<'_>,
         to: MailboxId,
         placed: impl Iterator<Item = (MessageId, Option<Uid>)>,
     ) -> Result<(), Error> {
@@ -446,7 +484,6 @@ impl Round<'_> {
                 None => lost.push(id),
             }
         }
-        let mut storage = self.ctx.lock()?;
         let mut removed = lost;
         if !removed.is_empty() {
             storage.delete_messages(&removed)?;
@@ -461,17 +498,6 @@ impl Round<'_> {
         if !removed.is_empty() {
             storage.publish(Event::MessagesRemoved { ids: removed });
         }
-        self.touched = true;
-        Ok(())
-    }
-
-    /// Deletes messages that are not on the server any more.
-    fn discard(&mut self, ids: impl Iterator<Item = MessageId>) -> Result<(), Error> {
-        let ids: Vec<MessageId> = ids.collect();
-        let mut storage = self.ctx.lock()?;
-        storage.delete_messages(&ids)?;
-        storage.publish(Event::MessagesRemoved { ids });
-        self.touched = true;
         Ok(())
     }
 
@@ -510,8 +536,13 @@ impl Round<'_> {
                     if !dependent.needs(*mailbox) || !taken_back.insert(entry.id) {
                         continue;
                     }
-                    if matches!(dependent, Op::Move { can_cancel: true, .. })
-                        && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
+                    if matches!(
+                        dependent,
+                        Op::Move {
+                            can_cancel: true,
+                            ..
+                        }
+                    ) && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
                     {
                         continue;
                     }
@@ -720,7 +751,8 @@ impl Round<'_> {
                     .iter()
                     .zip(appended.stored)
                     .map(|(import, uid)| (import.summary.id, settled_uid(stored, uid)));
-                self.settle(stored.mailbox.id, placed)?;
+                Self::settle(&mut self.ctx.lock()?, stored.mailbox.id, placed)?;
+                self.touched = true;
                 Ok(Some(batch.iter().map(|import| import.summary.id).collect()))
             }
             Some(failure) if failure.is_refusal() => {
@@ -748,10 +780,12 @@ impl Round<'_> {
             Some(summary.date),
         ) {
             Ok(appended) => {
-                self.settle(
+                Self::settle(
+                    &mut self.ctx.lock()?,
                     stored.mailbox.id,
                     std::iter::once((summary.id, settled_uid(stored, appended))),
                 )?;
+                self.touched = true;
                 Ok(true)
             }
             Err(refusal) if refusal.is_refusal() => {

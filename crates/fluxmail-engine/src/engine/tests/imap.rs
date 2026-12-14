@@ -1283,6 +1283,231 @@ fn undo_an_unsent_imap_move_restores_the_original_uid_without_sending_the_move()
     );
 }
 
+fn create_archive(engine: &Engine, account: AccountId) -> MailboxId {
+    engine
+        .execute(Command::CreateMailbox {
+            account,
+            parent: None,
+            name: "Archive".to_owned(),
+            role: None,
+        })
+        .unwrap();
+    mailbox(engine, &["Archive"]).id
+}
+
+#[test]
+fn move_back_cancels_an_unsent_move_to_a_new_archive() {
+    let fx = Fixture::new();
+    let (engine, _, account) = super::synced(&fx, &["Keep"]);
+    let id = inbox_messages(&engine, 10)[0].id;
+    let original = fx.storage.message_location(id).unwrap().unwrap();
+    drop(engine);
+
+    fx.server.clear_calls();
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    let archive = create_archive(&engine, account);
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![id],
+            to: archive,
+        })
+        .unwrap();
+    assert_eq!(messages(&engine, archive)[0].id, id);
+
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![id],
+            to: original.mailbox,
+        })
+        .unwrap();
+    assert_eq!(
+        fx.storage.message_location(id).unwrap(),
+        Some(original.clone())
+    );
+    assert_eq!(mailbox(&engine, &["INBOX"]).total, 1);
+    assert_eq!(mailbox(&engine, &["Archive"]).total, 0);
+    assert!(messages(&engine, archive).is_empty());
+
+    release.send(()).unwrap();
+    wait_for(&events, is_idle);
+    assert_eq!(fx.server.uids_of("INBOX"), [original.uid]);
+    assert!(fx.server.uids_of("Archive").is_empty());
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+    assert!(!changes_to_the_server(&fx));
+}
+
+#[test]
+fn a_claimed_first_archive_move_keeps_its_id_through_sync_then_can_move_back() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    let (engine, _, account) = super::synced(&fx, &["Keep", "Also keep"]);
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let rows = inbox_messages(&engine, 10);
+    let id = rows[0].id;
+    let other = rows[1].id;
+    let body = body_of(&engine, id).unwrap();
+    drop(engine);
+
+    let connect = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    let (release, reached) = fx.server.hold_next_move();
+    let archive = create_archive(&engine, account);
+    let move_to = |message, to| Command::MoveMessages {
+        messages: vec![message],
+        to,
+    };
+    engine.execute(move_to(id, archive)).unwrap();
+    engine.execute(move_to(other, archive)).unwrap();
+    connect.send(()).unwrap();
+    reached
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    // The server has the new mailbox. Another client may deliver to it
+    // before the first sync fetches the mailbox's initial window.
+    fx.server.deliver("Archive", "Older arrival", seen());
+    assert!(matches!(
+        engine.execute(move_to(id, inbox)),
+        Err(Error::MessageBusy(message)) if message == id
+    ));
+    release.send(()).unwrap();
+    let round = wait_for(&events, is_idle);
+    assert!(!round.iter().any(|event| matches!(
+        event, Event::MessagesRemoved { ids } if ids.contains(&id) || ids.contains(&other)
+    )));
+    let archived = messages(&engine, archive);
+    assert!(archived.iter().any(|row| row.id == id));
+    assert!(archived.iter().any(|row| row.id == other));
+    assert!(archived.iter().any(|row| row.subject == "Older arrival"));
+    assert_eq!(body_of(&engine, id).unwrap(), body);
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+
+    engine.execute(move_to(id, inbox)).unwrap();
+    flush(&engine, &events, account);
+    assert_eq!(inbox_messages(&engine, 10)[0].id, id);
+    assert!(messages(&engine, archive).iter().all(|row| row.id != id));
+    assert_eq!(fx.server.uids_of("Archive").len(), 2);
+    assert_eq!(fx.server.uids_of("INBOX").len(), 1);
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+}
+
+#[test]
+fn an_unsent_batch_move_cannot_be_partly_cancelled() {
+    let fx = Fixture::new();
+    let (engine, _, account) = super::synced(&fx, &["One", "Two"]);
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let ids: Vec<_> = inbox_messages(&engine, 10)
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    drop(engine);
+
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    let archive = create_archive(&engine, account);
+    engine
+        .execute(Command::MoveMessages {
+            messages: ids.clone(),
+            to: archive,
+        })
+        .unwrap();
+    let id = ids[0];
+    assert!(matches!(
+        engine.execute(Command::MoveMessages {
+            messages: vec![id],
+            to: inbox,
+        }),
+        Err(Error::MessageBusy(message)) if message == id
+    ));
+
+    release.send(()).unwrap();
+    wait_for(&events, is_idle);
+    assert_eq!(fx.server.uids_of("Archive").len(), 2);
+    assert!(fx.server.uids_of("INBOX").is_empty());
+}
+
+#[test]
+fn a_move_without_copyuid_refreshes_the_new_archive_during_the_push() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| {
+        features.uidplus = false;
+        features.uid_move = true;
+    });
+    let (engine, events, account) = super::synced(&fx, &["Keep"]);
+    let original = inbox_messages(&engine, 10)[0].id;
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let archive = create_archive(&engine, account);
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![original],
+            to: archive,
+        })
+        .unwrap();
+
+    let round = wait_for(&events, |event| {
+        matches!(
+            event,
+            Event::MessagesUpserted(rows) if rows.iter().any(|row| row.mailbox == archive
+                && row.subject == "Keep" && row.id != original)
+        )
+    });
+    let Some(Event::MessagesUpserted(rows)) = round.last() else {
+        panic!("archive refresh did not upsert the destination message");
+    };
+    let recovered = rows.iter().find(|row| row.mailbox == archive).unwrap().id;
+    let uid = fx.storage.message_location(recovered).unwrap().unwrap().uid;
+    assert_eq!(fx.server.uids_of("Archive"), [uid]);
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![recovered],
+            to: inbox,
+        })
+        .unwrap();
+    wait_for(&events, |event| {
+        matches!(
+            event,
+            Event::MessagesUpserted(rows) if rows.iter().any(|row| row.mailbox == inbox
+                && row.subject == "Keep" && row.id != recovered)
+        )
+    });
+    assert_eq!(fx.server.uids_of("INBOX").len(), 1);
+    assert!(fx.server.uids_of("Archive").is_empty());
+}
+
+#[test]
+fn move_does_not_settle_a_uid_in_the_destination_ahead_of_an_epoch_reset() {
+    let (fx, engine, _, _, id, archive) = synced_with_a_message_to_archive();
+    drop(engine);
+    fx.server.renumber("Archive", 2);
+    fx.server.deliver("Archive", "Unrelated", seen());
+
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![id],
+            to: archive,
+        })
+        .unwrap();
+    pending(&events);
+    release.send(()).unwrap();
+    let round = wait_for(&events, is_idle);
+
+    assert!(!round.iter().any(|event| matches!(
+        event, Event::MessagesUpserted(rows) if rows.iter().any(|row| row.id == id)
+    )));
+    assert!(fx.storage.message_location(id).unwrap().is_none());
+    let archived = messages(&engine, archive);
+    assert_eq!(archived.len(), 2);
+    assert!(archived.iter().any(|row| row.subject == "Unrelated"));
+    assert!(archived.iter().any(|row| row.subject == "Keep"));
+}
+
 #[test]
 fn only_a_failed_queued_operation_can_be_given_up() {
     let (fx, engine, _events, _account, id, archive) = synced_with_a_message_to_archive();

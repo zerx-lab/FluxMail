@@ -12,7 +12,11 @@ use super::folder_glyph;
 use crate::{
     i18n::tr,
     nav::{folder_display_name, folder_sort_rank},
-    store::{Message, Store, folders::FolderSupport},
+    store::{
+        Message, Store,
+        folders::{FolderSupport, archive_candidate},
+        use_preferences,
+    },
     ui::{self, Icon, ModalPlacement, Variant},
 };
 
@@ -271,6 +275,12 @@ impl Panel {
     ) -> impl IntoElement {
         let id = move || selected.get_untracked();
         let folder = computed(move || selected.get().and_then(|id| self.store.managed_folder(id)));
+        let prefs = use_preferences();
+        let is_archive = move || {
+            selected
+                .get()
+                .is_some_and(|id| prefs.archive_folder(self.account) == Some(id))
+        };
         let actions = computed(move || {
             selected
                 .get()
@@ -322,6 +332,30 @@ impl Panel {
                     || folder.with(|folder| folder.as_ref().is_none_or(|entry| entry.unread == 0))
             }),
         )
+        .child(when(
+            move || {
+                support.configured
+                    && (is_archive() || folder.with(|f| f.as_ref().is_some_and(archive_candidate)))
+            },
+            move || {
+                ui::menu_item(
+                    Some(Icon::Archive),
+                    move || {
+                        nsh_core::t!(if is_archive() {
+                            "mail.archive.reset"
+                        } else {
+                            "mail.archive.use"
+                        })
+                    },
+                    move || {
+                        if let Some(id) = id() {
+                            prefs.set_archive_folder(self.account, (!is_archive()).then_some(id));
+                        }
+                    },
+                )
+                .disabled(disabled)
+            },
+        ))
         .when(support.subscriptions, |menu| {
             menu.child(
                 ui::menu_item(

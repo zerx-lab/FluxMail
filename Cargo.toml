@@ -54,6 +54,9 @@ mail-parser = { version = "1", features = ["full_encoding"] }
 mail-builder = { version = "2", default-features = false }
 # fluxmail-engine: HTML sanitizing of message bodies (pure Rust, html5ever based, builds for every target).
 ammonia = "4"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 csv = "1"
 encoding_rs = "0.8"
 tar = "0.4"

@@ -255,7 +255,9 @@ fn resource_action(surface: Surface, target: Target, remote: Remote) -> Resource
 fn merge_css_targets(previous: Target, next: Target) -> Target {
     match (previous, next) {
         (Target::Other, _) | (_, Target::Other) => Target::Other,
-        (Target::UnsupportedRemote, _) | (_, Target::UnsupportedRemote) => Target::UnsupportedRemote,
+        (Target::UnsupportedRemote, _) | (_, Target::UnsupportedRemote) => {
+            Target::UnsupportedRemote
+        }
         (Target::RemoteInsecure, _) | (_, Target::RemoteInsecure) => Target::RemoteInsecure,
         (Target::RemoteHttps, _) | (_, Target::RemoteHttps) => Target::RemoteHttps,
         (Target::Inline, Target::Inline) => Target::Inline,
@@ -871,7 +873,10 @@ mod tests {
         let allowed = clean(html, Remote::Allow);
         assert!(allowed.html.contains("attribute.example"));
         for out in [blocked, allowed] {
-            assert!(out.html.contains("<style>#fluxmail-root p{color:red}</style>"));
+            assert!(
+                out.html
+                    .contains("<style>#fluxmail-root p{color:red}</style>")
+            );
             assert!(out.html.contains("color:blue"));
             assert!(!out.html.contains("sheet.example"));
             assert!(!out.html.contains(r#"id="fluxmail-root""#));

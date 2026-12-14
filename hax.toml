@@ -30,6 +30,7 @@ include = [
     "fluxmail_engine::engine::backup::backup_identity_action",
     "fluxmail_engine::driver::imap::sync::same_uid_epoch",
     "fluxmail_engine::driver::imap::sync::recorded_uid_next",
+    "fluxmail_engine::verification::accept_code",
 ]
 output-dir = "../../proofs/engine"
 

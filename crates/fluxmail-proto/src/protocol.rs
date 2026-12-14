@@ -2028,6 +2028,42 @@ mod tests {
     }
 
     #[test]
+    fn gmail_message_scope_uses_snake_case_view_names() {
+        use crate::GmailView;
+
+        let all = MailboxId::new(3);
+        for (view, name) in [
+            (GmailView::Archive, "archive"),
+            (GmailView::Important, "important"),
+            (GmailView::Starred, "starred"),
+            (GmailView::Personal, "personal"),
+            (GmailView::Social, "social"),
+            (GmailView::Promotions, "promotions"),
+            (GmailView::Updates, "updates"),
+            (GmailView::Forums, "forums"),
+        ] {
+            let scope = MessageScope::Gmail { all, view };
+            let json = serde_json::json!({ "type": "gmail", "data": { "all": 3, "view": name } });
+            assert_eq!(serde_json::to_value(scope).unwrap(), json);
+            assert_eq!(serde_json::from_value::<MessageScope>(json).unwrap(), scope);
+        }
+        let scope = MessageScope::Gmail {
+            all,
+            view: GmailView::Archive,
+        };
+        round_trip(&Query::Messages {
+            scope,
+            before: Some(MessageId::new(9)),
+            limit: 20,
+        });
+        round_trip(&Query::Threads {
+            scope,
+            before: Some(ThreadId::new(4)),
+            limit: 20,
+        });
+    }
+
+    #[test]
     fn every_query_and_response_survives_json() {
         let id = MessageId::new(9);
         let account = AccountId::new(7);
@@ -2284,6 +2320,10 @@ mod tests {
         round_trip(&Response::ExportMessages(Bytes(b"From a b\n".to_vec())));
         round_trip(&Response::MessageBody(MessageBody {
             id,
+            verification_code: Some(Box::new(crate::VerificationCode {
+                code: "012345".into(),
+                expires_at: Some(1_800_000_000),
+            })),
             cc: Vec::new(),
             bcc: Vec::new(),
             reply_to: Vec::new(),

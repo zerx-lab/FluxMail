@@ -13,7 +13,11 @@ use super::MailList;
 use crate::{
     i18n::tr,
     nav::{Nav, Tab, folder_display_name, folder_sort_rank},
-    store::{Message, Store},
+    store::{
+        Message, Preferences, Store,
+        folders::{ArchiveTarget, archive_target},
+        use_preferences,
+    },
     ui::{self, ButtonSize, Icon, Variant, reader as toolbar},
 };
 
@@ -25,6 +29,7 @@ pub(super) struct Selection {
     anchor: Stored<Option<MessageId>>,
     explicit: Stored<bool>,
     picker: Signal<Option<bool>>,
+    choosing_archive: Signal<Option<AccountId>>,
 }
 
 impl Selection {
@@ -36,6 +41,7 @@ impl Selection {
             anchor: stored(None),
             explicit: stored(false),
             picker: signal(None),
+            choosing_archive: signal(None),
         }
     }
 
@@ -46,6 +52,7 @@ impl Selection {
             self.explicit.replace(false);
             self.ids.set(HashSet::new());
             self.picker.set(None);
+            self.choosing_archive.set(None);
         });
     }
 
@@ -154,6 +161,7 @@ struct Actions {
     messages: Vec<Rc<MessageSummary>>,
     mailboxes: Vec<Mailbox>,
     accounts: Vec<Account>,
+    archives: BTreeMap<MailboxId, ArchiveTarget>,
 }
 
 impl Actions {
@@ -266,18 +274,21 @@ impl Actions {
         })
     }
 
+    fn archive_setup(&self) -> Option<AccountId> {
+        let account = self.messages.first()?.account;
+        self.archives
+            .values()
+            .all(|target| *target == ArchiveTarget::Choose(account))
+            .then_some(account)
+    }
+
     fn archive(&self) -> Option<Plan> {
         let mut moves = BTreeMap::<MailboxId, Vec<MessageId>>::new();
         for message in &self.messages {
-            let from = self.source(message)?;
-            if from.role == MailboxRole::Archive {
-                continue;
-            }
-            let to = self
-                .role(message.account, MailboxRole::Archive)
-                .or_else(|| self.role(message.account, MailboxRole::All))?;
-            if to.id != from.id {
-                move_message(&mut moves, from, to, message.id)?;
+            match *self.archives.get(&message.mailbox)? {
+                ArchiveTarget::Move(to) => moves.entry(to).or_default().push(message.id),
+                ArchiveTarget::Already => continue,
+                _ => return None,
             }
         }
         (!moves.is_empty()).then(|| Plan {
@@ -365,7 +376,7 @@ fn move_commands(moves: BTreeMap<MailboxId, Vec<MessageId>>) -> Vec<Command> {
         .collect()
 }
 
-fn selected_actions(store: Store, list: MailList) -> Actions {
+fn selected_actions(store: Store, list: MailList, prefs: Preferences) -> Actions {
     let messages: Vec<_> = list.batch.ids.with(|ids| {
         if ids.is_empty() {
             return Vec::new();
@@ -382,10 +393,23 @@ fn selected_actions(store: Store, list: MailList) -> Actions {
     } else {
         (store.mailboxes(), store.accounts())
     };
+    let mut archives = BTreeMap::new();
+    for message in &messages {
+        archives.entry(message.mailbox).or_insert_with(|| {
+            mailboxes
+                .iter()
+                .find(|f| f.id == message.mailbox && f.account == message.account)
+                .filter(|_| store.mail_configured(message.account))
+                .map_or(ArchiveTarget::Unavailable, |source| {
+                    archive_target(&mailboxes, source, prefs.archive_folder(message.account))
+                })
+        });
+    }
     Actions {
         messages,
         mailboxes,
         accounts,
+        archives,
     }
 }
 
@@ -407,7 +431,8 @@ pub(super) fn select_button(list: MailList) -> impl IntoElement {
 pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     let selection = list.batch;
     let outcome = Owner::current();
-    let actions = computed(move || selected_actions(store, list));
+    let prefs = use_preferences();
+    let actions = computed(move || selected_actions(store, list, prefs));
     let count = computed(move || actions.with(|actions| actions.messages.len()));
     let visible_count = computed(move || list.visible.with(Vec::len));
     let picker = selection.picker;
@@ -506,6 +531,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
             on_key_with("mod+a", hotkey, move |_| {
                 if nav.active() == Tab::Mail
                     && picker.get_untracked().is_none()
+                    && selection.choosing_archive.get_untracked().is_none()
                     && !selection.busy.get_untracked()
                 {
                     selection.ids.set(
@@ -517,6 +543,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
             on_key_with("escape", hotkey, move |_| {
                 if nav.active() == Tab::Mail
                     && picker.get_untracked().is_none()
+                    && selection.choosing_archive.get_untracked().is_none()
                     && !selection.busy.get_untracked()
                 {
                     selection.clear();
@@ -593,10 +620,27 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         })
                         .disabled(move || no_target(false)),
                     )
-                    .child(command(
-                        Icon::Archive,
-                        "mail.reader.archive",
-                        Action::Archive,
+                    .child(when(
+                        move || {
+                            actions.with(|a| {
+                                a.archive_setup().is_some() || a.plan(Action::Archive).is_some()
+                            })
+                        },
+                        move || {
+                            ui::menu_item(
+                                Some(Icon::Archive),
+                                tr("mail.reader.archive"),
+                                move || {
+                                    if let Some(account) =
+                                        actions.with_untracked(Actions::archive_setup)
+                                    {
+                                        selection.choosing_archive.set(Some(account));
+                                    } else {
+                                        start(Action::Archive);
+                                    }
+                                },
+                            )
+                        },
                     ))
                     .child(command(
                         Icon::Junk,
@@ -666,6 +710,21 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         .on_press(move || selection.clear()),
                 )
         }))
+        .child(crate::pages::archive::picker(
+            store,
+            selection.choosing_archive,
+            selection.busy,
+            move || actions.with(|a| a.messages.iter().map(|m| (m.id, m.mailbox)).collect()),
+            move |to| {
+                if actions
+                    .with_untracked(|a| a.archives.values().all(|t| *t == ArchiveTarget::Move(to)))
+                {
+                    start(Action::Archive);
+                } else {
+                    store.report("notifications.message_action", Message::MailOperation);
+                }
+            },
+        ))
         .child(dynamic(move || {
             picker
                 .get()

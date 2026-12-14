@@ -14,11 +14,13 @@ async-channel.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+html5ever.workspace = true
 http.workspace = true
 jiff.workspace = true
 log.workspace = true
 mail-builder.workspace = true
 mail-parser.workspace = true
+markup5ever_rcdom.workspace = true
 md-5.workspace = true
 md4.workspace = true
 percent-encoding.workspace = true
@@ -31,6 +33,7 @@ sha2.workspace = true
 stringprep.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
+unicode-properties.workspace = true
 
 [lints]
 workspace = true

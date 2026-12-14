@@ -416,6 +416,129 @@ fn gmail_folder_color_survives_reopening_and_can_be_cleared() {
     );
 }
 
+fn seed_archive_setup(dir: &Path) {
+    let mut cache = storage(dir);
+    let ada = account(
+        &mut cache,
+        "Ada",
+        "ada@example.org",
+        ServerSettings::Imap(ImapSettings {
+            incoming: endpoint(993),
+            outgoing: endpoint(465),
+            username: "ada@example.org".to_owned(),
+            auth: Auth::Password,
+            sieve: None,
+        }),
+    );
+    for (name, role) in [
+        ("INBOX", MailboxRole::Inbox),
+        ("Projects", MailboxRole::Other),
+        ("Trash", MailboxRole::Trash),
+    ] {
+        let folder = cache
+            .insert_mailbox(
+                ada,
+                &MailboxRecord {
+                    remote: name.to_owned(),
+                    path: vec![name.to_owned()],
+                    role,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap()
+            .mailbox
+            .id;
+        if role == MailboxRole::Inbox {
+            add_unread(&mut cache, folder, "Project letter");
+        }
+    }
+}
+
+#[test]
+fn archive_chooses_once_and_can_be_reset_in_folder_management() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_archive_setup(dir.path());
+    let archive = "id:pane-reader >> role:button[Archive]";
+    let chooser = "label:Choose an archive folder";
+    let mut app = desktop(dir.path());
+    app.wait_for("Local mail.")?;
+    app.press(archive)?;
+    app.wait_for(chooser)?;
+    if app.screen().matches("role:option[Trash]")? {
+        return Err("Trash was offered as an archive destination".into());
+    }
+    app.press_key("escape")?;
+    app.wait_for_gone(chooser, GONE)?;
+    app.wait_for("Local mail.")?;
+    app.press(archive)?;
+    app.press("role:option[Projects]")?;
+    app.wait_for("Message archived")?;
+    app.press("role:button[Undo]")?;
+    app.wait_for("Local mail.")?;
+    drop(app);
+
+    let mut app = desktop(dir.path());
+    app.wait_for("Local mail.")?;
+    app.press(archive)?;
+    app.wait_for("Message archived")?;
+    app.press("role:button[View]")?;
+    app.wait_for("Local mail.")?;
+    if app.screen().matches(archive)? {
+        return Err("The reader offered to archive a message into its own folder".into());
+    }
+    manage(&mut app);
+    actions(&mut app, "Projects");
+    app.press("text:Reset archive folder")?;
+    actions(&mut app, "Projects");
+    app.press("text:Use as archive folder")?;
+    actions(&mut app, "Projects");
+    app.wait_for("text:Reset archive folder")
+}
+
+#[test]
+fn move_back_to_inbox_immediately_after_creating_an_imap_archive() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_archive_setup(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for("Local mail.")?;
+    app.press("id:pane-reader >> role:button[Archive]")?;
+    app.press("role:option[Create “Archive” and archive here]")?;
+    app.wait_for("Message archived")?;
+    app.press("id:pane-sidebar >> role:button[Archive]")?;
+    app.wait_for("Local mail.")?;
+    app.press("role:button[Move to…]")?;
+    app.press("role:option[Inbox]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Project letter", GONE)?;
+    app.press("role:tab[Inbox]")?;
+    app.wait_for("id:pane-mailbox >> text:Project letter")?;
+    app.wait_for("Local mail.")
+}
+
+#[test]
+fn batch_archive_creates_a_folder_and_moves_the_selection() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_archive_setup(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for("Local mail.")?;
+    app.press("role:button[Select messages]")?;
+    app.press("id:pane-mailbox >> role:button[Select all]")?;
+    app.press("label:Actions for selected messages")?;
+    app.press("role:menuitem[Archive]")?;
+    app.press("role:option[Create “Archive” and archive here]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Project letter", GONE)?;
+    app.press("role:tab[Archive]")?;
+    app.wait_for("Local mail.")?;
+    if app
+        .screen()
+        .matches("id:pane-reader >> role:button[Archive]")?
+    {
+        return Err("The newly created archive was not remembered".into());
+    }
+    Ok(())
+}
+
 #[test]
 fn imap_quota_can_be_opened_and_retried_when_the_account_needs_credentials() {
     let dir = tempdir().unwrap();

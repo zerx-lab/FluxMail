@@ -324,6 +324,15 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::set_status(db, id, &status))
     }
 
+    fn initialize_mailbox_uid_validity(
+        &mut self,
+        id: MailboxId,
+        uid_validity: u32,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| mailboxes::initialize_uid_validity(db, id, uid_validity))
+    }
+
     fn reset_mailbox(
         &mut self,
         id: MailboxId,

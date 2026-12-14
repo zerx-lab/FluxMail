@@ -2856,6 +2856,7 @@ fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
         report: None,
         invitation: None,
         protected_headers: None,
+        verification_code: None,
         safe_html: None,
         blocked_remote: 0,
         remote_allowed: false,

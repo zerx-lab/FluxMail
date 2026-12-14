@@ -51,6 +51,7 @@ mod submit;
 mod testing;
 pub mod threading;
 pub mod vcard;
+mod verification;
 mod worker;
 
 pub use clock::{Clock, SystemClock};
@@ -85,10 +86,11 @@ pub use oauth::{
 };
 pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
-    AppendMessage, Appended, BodyPart, CatenatePart, Connector, Disposition, FlagState, FlagUpdate,
-    IdleOutcome, Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace,
-    Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind,
-    RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess, cut,
+    AppendMessage, Appended, BodyPart, CatenatePart, Connector, CopyUid, Disposition, FlagState,
+    FlagUpdate, IdleOutcome, Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl,
+    Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError,
+    RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid,
+    UrlAccess, cut,
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};

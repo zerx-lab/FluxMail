@@ -187,7 +187,10 @@ fn a_whole_sync_sends_no_message_number() {
         assert_eq!(session.search_newest(&unread(), 1).unwrap(), [105]);
         assert_eq!(
             session.move_messages(&[104], "Archive").unwrap(),
-            [(104, 7)]
+            Some(fluxmail_engine::CopyUid {
+                uid_validity: 42,
+                pairs: vec![(104, 7)],
+            })
         );
     });
     assert_eq!(seen[5], SELECT_INBOX_CONDSTORE);

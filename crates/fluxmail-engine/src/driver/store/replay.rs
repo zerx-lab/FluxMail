@@ -27,8 +27,13 @@ impl Round<'_, '_, '_> {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
-            if matches!(op, Op::Move { can_cancel: true, .. })
-                && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
+            if matches!(
+                op,
+                Op::Move {
+                    can_cancel: true,
+                    ..
+                }
+            ) && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
             {
                 continue;
             }
@@ -662,8 +667,13 @@ impl Round<'_, '_, '_> {
                 let queued = ops::queued(&mut *self.ctx.lock()?, self.ctx.account)?;
                 for (entry, mut dependent) in queued {
                     if dependent.needs(*mailbox) && cancelled.insert(entry.id) {
-                        if matches!(dependent, Op::Move { can_cancel: true, .. })
-                            && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
+                        if matches!(
+                            dependent,
+                            Op::Move {
+                                can_cancel: true,
+                                ..
+                            }
+                        ) && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
                         {
                             continue;
                         }

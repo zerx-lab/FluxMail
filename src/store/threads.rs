@@ -73,7 +73,7 @@ impl Store {
 
     pub(crate) async fn run_mail_batch(self, commands: Vec<Command>) -> Result<(), Message> {
         for command in commands {
-            self.send(command).await.map_err(mail_error)?;
+            self.send_mail(command).await?;
         }
         Ok(())
     }

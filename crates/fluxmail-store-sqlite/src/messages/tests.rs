@@ -59,6 +59,23 @@ fn a_role_page_walks_the_date_index_without_sorting() {
 }
 
 #[test]
+fn gmail_archive_page_walks_all_mail_and_probes_remote_ids_by_mailbox() {
+    let storage = storage();
+    let scope = MessageScope::Gmail {
+        all: MailboxId::new(1),
+        view: GmailView::Archive,
+    };
+    for cursor in [None, Some((1_700_000_000, 42))] {
+        let plan = plan(&storage, &page_query(scope, cursor, 50));
+
+        assert!(plan.contains("messages_by_mailbox_date"), "{plan}");
+        assert!(plan.contains("messages_by_remote"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        assert!(!plan.contains("message_bodies"), "{plan}");
+    }
+}
+
+#[test]
 fn the_dirty_listing_reads_only_the_partial_index() {
     let storage = storage();
 

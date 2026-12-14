@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId};
+use fluxmail_proto::{AccountId, GmailView, MailboxId, MailboxRole, MessageId};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -147,6 +147,19 @@ impl Mailbox {
             Self::Junk => Icon::Junk,
             Self::Trash => Icon::Trash,
         }
+    }
+}
+
+pub(crate) fn gmail_view_label(view: GmailView) -> &'static str {
+    match view {
+        GmailView::Archive => "mailbox.archive",
+        GmailView::Starred => "mailbox.flagged",
+        GmailView::Important => "mailbox.important",
+        GmailView::Personal => "mail.gmail.personal",
+        GmailView::Social => "mail.gmail.social",
+        GmailView::Promotions => "mail.gmail.promotions",
+        GmailView::Updates => "mail.gmail.updates",
+        GmailView::Forums => "mail.gmail.forums",
     }
 }
 
@@ -331,7 +344,7 @@ pub(crate) struct MailRoute {
 #[derive(Clone, Copy)]
 pub(crate) struct Nav {
     mailbox: Signal<Mailbox>,
-    folder: Signal<Option<MailboxId>>,
+    folder: Signal<Option<(MailboxId, Option<GmailView>)>>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     tabs: Signal<Vec<Tab>>,
@@ -393,13 +406,21 @@ impl Nav {
     }
 
     pub(crate) fn folder(self) -> Option<MailboxId> {
-        self.folder.get()
+        self.folder.get().map(|(id, _)| id)
+    }
+
+    pub(crate) fn gmail_view(self) -> Option<GmailView> {
+        self.folder.get().and_then(|(_, view)| view)
     }
 
     pub(crate) fn select_folder(self, folder: MailboxId) {
+        self.select_folder_view(folder, None);
+    }
+
+    pub(crate) fn select_folder_view(self, folder: MailboxId, view: Option<GmailView>) {
         batch(|| {
             self.clear_pending_message();
-            self.folder.set(Some(folder));
+            self.folder.set(Some((folder, view)));
             self.show_message_list();
             self.extension_page.set(None);
             self.active.set(Tab::Mail);
@@ -424,7 +445,7 @@ impl Nav {
         batch(|| {
             self.dismiss_standalone_pages();
             match mailbox {
-                Some(folder) => self.folder.set(Some(folder)),
+                Some(folder) => self.folder.set(Some((folder, None))),
                 None => {
                     self.folder.set(None);
                     self.mailbox.set(Mailbox::Inbox);

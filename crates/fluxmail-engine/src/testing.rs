@@ -17,8 +17,8 @@ use fluxmail_proto::{
 
 use crate as engine;
 use crate::{
-    Authority, Clock, Connector, Credential, Discovery, DiscoveryError, EngineOptions, IdleOutcome,
-    Interrupt, Login, MailSession, MailboxStatus, Network, NetworkConfig, RemoteError,
+    Authority, Clock, Connector, CopyUid, Credential, Discovery, DiscoveryError, EngineOptions,
+    IdleOutcome, Interrupt, Login, MailSession, MailboxStatus, Network, NetworkConfig, RemoteError,
     RemoteErrorKind, RemoteMailbox, RemoteMessage, SecretSlot, Secrets, SecretsError,
     SelectedMailbox, Services, SessionFeatures, Storage, Uid,
 };
@@ -425,6 +425,7 @@ struct ServerData {
     calls: Vec<Call>,
     hold_connect: Option<mpsc::Receiver<()>>,
     hold_list: Option<mpsc::Receiver<()>>,
+    hold_move: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     logouts: mpsc::Sender<()>,
     logged_out: Arc<Mutex<mpsc::Receiver<()>>>,
 }
@@ -682,6 +683,7 @@ impl FakeServer {
                 calls: Vec::new(),
                 hold_connect: None,
                 hold_list: None,
+                hold_move: None,
                 logouts,
                 logged_out: Arc::new(Mutex::new(logged_out)),
             }),
@@ -1155,6 +1157,14 @@ impl FakeServer {
         release
     }
 
+    /// Signals when the next MOVE reaches the session, then waits for release.
+    pub(crate) fn hold_next_move(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        let (reached, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        self.update(|data| data.hold_move = Some((reached, held)));
+        (release, ready)
+    }
+
     /// Waits until a session logs out.
     pub(crate) fn wait_for_logout(&self) {
         let logged_out = Arc::clone(&self.data().logged_out);
@@ -1367,15 +1377,15 @@ impl FakeSession {
             .ok_or_else(|| protocol("no mailbox selected".to_owned()))
     }
 
-    /// Copies messages of the selected mailbox to mailbox `to`; the
-    /// `(old uid, new uid)` pairs, and with `remove` the source loses them.
+    /// Copies messages of the selected mailbox to mailbox `to`, returning
+    /// the COPYUID mapping. With `remove` the source loses them.
     fn transfer(
         &self,
         call: Call,
         uids: &[Uid],
         to: &str,
         remove: bool,
-    ) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+    ) -> Result<Option<CopyUid>, RemoteError> {
         let from = self.selected_name()?.to_owned();
         self.run(Some(call), |data| {
             let features = data.features;
@@ -1403,7 +1413,10 @@ impl FakeSession {
                 }
                 data.mailboxes[source].remove(&gone, features.qresync);
             }
-            Ok(if features.uidplus { pairs } else { Vec::new() })
+            Ok((features.uidplus && !pairs.is_empty()).then(|| CopyUid {
+                uid_validity: data.mailboxes[target].uid_validity,
+                pairs,
+            }))
         })
     }
 
@@ -2129,7 +2142,12 @@ impl MailSession for FakeSession {
         })
     }
 
-    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
+        let held = self.server.data().hold_move.take();
+        if let Some((reached, held)) = held {
+            reached.send(()).ok();
+            held.recv().ok();
+        }
         let call = Call::Move {
             from: self.selected_name()?.to_owned(),
             to: to.to_owned(),
@@ -2138,7 +2156,7 @@ impl MailSession for FakeSession {
         self.transfer(call, uids, to, true)
     }
 
-    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
         let call = Call::Copy {
             from: self.selected_name()?.to_owned(),
             to: to.to_owned(),
@@ -3202,8 +3220,9 @@ mod fake_server_tests {
         let mut session = open(&server);
         session.select("INBOX").unwrap();
 
-        let pairs = session.move_messages(&[1, 3], "Archive").unwrap();
-        assert_eq!(pairs, [(1, 2), (3, 3)]);
+        let mapping = session.move_messages(&[1, 3], "Archive").unwrap().unwrap();
+        assert_eq!(mapping.uid_validity, 1);
+        assert_eq!(mapping.pairs, [(1, 2), (3, 3)]);
         assert_eq!(uids(&server, "INBOX"), [2]);
         assert_eq!(uids(&server, "Archive"), [1, 2, 3]);
 
@@ -3211,8 +3230,7 @@ mod fake_server_tests {
             features.uid_move = false;
             features.uidplus = false;
         });
-        let pairs = session.move_messages(&[2], "Archive").unwrap();
-        assert!(pairs.is_empty());
+        assert!(session.move_messages(&[2], "Archive").unwrap().is_none());
         assert_eq!(uids(&server, "Archive"), [1, 2, 3, 4]);
     }
 
@@ -3264,8 +3282,8 @@ mod fake_server_tests {
             ..FlagUpdate::default()
         };
         session.store_flags(&[update]).unwrap();
-        let pairs = session.copy_messages(&[1], "Archive").unwrap();
-        assert_eq!(pairs, [(1, 1)]);
+        let mapping = session.copy_messages(&[1], "Archive").unwrap().unwrap();
+        assert_eq!(mapping.pairs, [(1, 1)]);
         assert_eq!(uids(&server, "INBOX"), [1]);
         assert_eq!(server.flags_of("Archive", 1), Some(seen()));
         assert_eq!(

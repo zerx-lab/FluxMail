@@ -123,6 +123,12 @@ a batch separately. A per-user quota error applies to this account in the OAuth 
 Cloud project. Check the project's effective limits in the
 [Gmail API quota console](https://console.cloud.google.com/apis/api/gmail.googleapis.com/quotas).
 
+For Gmail REST accounts, open **Archive** beside **All Mail**, or expand **Categories**
+for Important, Starred, Primary, Social, Promotions, Updates and Forums. These views use
+synced messages and do not create labels. Archive excludes messages found in the same
+account's Inbox, Sent, Drafts, Spam or Trash. Results can change while folders sync.
+To include older mail, open **All Mail** and choose **Download older messages**.
+
 Contacts sync with the account's own server when it keeps them and no CardDAV server is configured:
 JMAP Contacts (RFC 9610), Google People for Gmail, and Outlook contacts for Microsoft Graph. Gmail
 needs the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com) enabled
