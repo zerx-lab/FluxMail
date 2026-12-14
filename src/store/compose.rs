@@ -6,8 +6,7 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    AccountId, Command, ComposeId, Draft, Identity, IdentityId, OutboxId, Query, QuoteRequest,
-    Response,
+    AccountId, Command, ComposeId, Draft, IdentityId, OutboxId, Query, QuoteRequest, Response,
 };
 use nsh_core::prelude::SharedString;
 
@@ -28,22 +27,23 @@ pub(crate) struct ComposeSender {
 }
 
 impl Store {
-    /// The account defaults offered for a new message, in account order.
+    /// Configured accounts in account order, with each account's default first.
     pub(crate) async fn compose_senders(self) -> Result<Vec<ComposeSender>, Message> {
-        let identities = self.compose_identities().await?;
+        let mut identities = self.identities().await?;
+        identities.sort_by_key(|identity| !identity.is_default);
         Ok(self.accounts.with(|accounts| {
             accounts
                 .iter()
                 .filter(|account| account.settings.is_some())
-                .filter_map(|account| {
-                    let identity = identities
+                .flat_map(|account| {
+                    identities
                         .iter()
-                        .find(|identity| identity.account == account.id && identity.is_default)?;
-                    Some(ComposeSender {
-                        account: account.id,
-                        identity: identity.id,
-                        address: Arc::<str>::from(identity.address.as_str()).into(),
-                    })
+                        .filter(move |identity| identity.account == account.id)
+                        .map(|identity| ComposeSender {
+                            account: identity.account,
+                            identity: identity.id,
+                            address: Arc::<str>::from(identity.address.as_str()).into(),
+                        })
                 })
                 .collect()
         }))
@@ -54,12 +54,9 @@ impl Store {
         self,
         request: QuoteRequest,
     ) -> Result<(Draft, ComposeSender), Message> {
-        let Response::QuotedDraft(draft) = self.request(Query::QuotedDraft { request }).await?
-        else {
-            return Err(Message::Internal("expected a quoted draft".to_owned()));
-        };
+        let draft = self.quoted_draft(request).await?;
         let identity = self
-            .compose_identities()
+            .identities()
             .await?
             .into_iter()
             .find(|identity| draft.identity == Some(identity.id))
@@ -72,10 +69,10 @@ impl Store {
         Ok((draft, sender))
     }
 
-    async fn compose_identities(self) -> Result<Vec<Identity>, Message> {
-        match self.request(Query::Identities).await? {
-            Response::Identities(identities) => Ok(identities),
-            _ => Err(Message::Internal("expected sending identities".to_owned())),
+    pub(crate) async fn quoted_draft(self, request: QuoteRequest) -> Result<Draft, Message> {
+        match self.request(Query::QuotedDraft { request }).await? {
+            Response::QuotedDraft(draft) => Ok(draft),
+            _ => Err(Message::Internal("expected a quoted draft".to_owned())),
         }
     }
 

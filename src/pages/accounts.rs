@@ -4,6 +4,8 @@
 //! It reads the store and sends commands through it; the list changes when
 //! the engine's events arrive, never when a button is pressed.
 
+mod identities;
+
 use fluxmail_proto::{Account, AccountId, FailureKind, SyncState};
 use nsh_core::prelude::*;
 
@@ -111,10 +113,16 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountDialog {
+    Servers,
+    Identities,
+}
+
 /// The added accounts, or what to do when there are none, and the button
 /// that adds one.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
-    let selected = signal(None::<AccountId>);
+    let selected = signal(None::<(AccountId, AccountDialog)>);
     let rows = move || {
         each(
             move || store.accounts(),
@@ -122,6 +130,15 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             move |account, index| account_row(store, selected, account, index),
         )
     };
+    let account_for = move |dialog| {
+        selected
+            .get()
+            .filter(|(_, active)| *active == dialog)
+            .and_then(|(id, _)| store.server_settings_account(id))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let close = move || selected.set(None);
     view()
         .gap_3()
         .child(
@@ -137,15 +154,14 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
                 .on_press(move || nav.open_add_account(AddStep::Choose)),
         )
         .child(each(
-            move || {
-                selected
-                    .get()
-                    .and_then(|id| store.server_settings_account(id))
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            },
+            move || account_for(AccountDialog::Servers),
             |account: &Account| account.id,
-            move |account, _| server_settings_dialog(store, account, move || selected.set(None)),
+            move |account, _| server_settings_dialog(store, account, close),
+        ))
+        .child(each(
+            move || account_for(AccountDialog::Identities),
+            |account: &Account| account.id,
+            move |account, _| identities::identities_dialog(store, account, close),
         ))
 }
 
@@ -153,7 +169,7 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
 /// account signal, and removing asks first.
 fn account_row(
     store: Store,
-    selected: Signal<Option<AccountId>>,
+    selected: Signal<Option<(AccountId, AccountDialog)>>,
     account: ReadSignal<Account>,
     index: ReadSignal<usize>,
 ) -> impl IntoElement {
@@ -199,8 +215,26 @@ fn account_row(
                             }
                         })
                         .on_press(move || {
-                            selected.set(Some(account.with_untracked(|account| account.id)))
+                            selected.set(Some((
+                                account.with_untracked(|account| account.id),
+                                AccountDialog::Servers,
+                            )))
                         }),
+                    )
+                    .child(
+                        ui::button(Variant::Outline, tr("accounts.identities.open"))
+                            .accessibility_label(move || {
+                                Some(SharedString::from(nsh_core::t!(
+                                    "accounts.identities.open_label",
+                                    address = account.with(|account| account.address.to_string())
+                                )))
+                            })
+                            .on_press(move || {
+                                selected.set(Some((
+                                    account.with_untracked(|account| account.id),
+                                    AccountDialog::Identities,
+                                )))
+                            }),
                     ),
             )
             .child(

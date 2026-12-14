@@ -12,6 +12,7 @@ mod contact_tools;
 mod contacts;
 pub(crate) mod folders;
 mod gmail;
+pub(crate) mod identities;
 mod mail;
 mod mail_alerts;
 mod message;
