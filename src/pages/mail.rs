@@ -218,26 +218,26 @@ fn account_section(
             address = account.with(|account| account.address.to_string())
         )
     };
-    let actions = ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name))
-        .child(menu_item(
-            Some(Icon::Folder),
-            tr("mailbox.manage.open"),
-            move || {
-                managing.set(Some(account.with_untracked(|account| account.id)));
-            },
-        ))
-        .child(menu_item(
-            Some(Icon::Settings),
-            tr("accounts.settings"),
-            move || nav.open_settings(SettingsSection::Accounts),
-        ))
-        .child(ui::menu_separator())
-        .child(danger_menu_item(
-            Some(Icon::Trash),
-            tr("accounts.list.remove"),
-            move || confirm_remove_account(store, account.get_untracked()),
-        ))
-        .into_element();
+    let account_id = account.with_untracked(|account| account.id);
+    let actions = move || {
+        [
+            menu_item(Some(Icon::Folder), tr("mailbox.manage.open"), move || {
+                managing.set(Some(account_id));
+            })
+            .into_element(),
+            menu_item(Some(Icon::Settings), tr("accounts.settings"), move || {
+                nav.open_account_settings(account_id);
+            })
+            .into_element(),
+            ui::menu_separator().into_element(),
+            danger_menu_item(
+                Some(Icon::Trash),
+                tr("accounts.list.remove"),
+                move || confirm_remove_account(store, account.get_untracked()),
+            )
+            .into_element(),
+        ]
+    };
     let folders = move || {
         let id = account.with(|account| account.id);
         let mut folders = store.account_folders(id);
@@ -258,26 +258,27 @@ fn account_section(
             .filter(|folder| folder.account == id && folder.role == MailboxRole::Inbox)
             .fold(0_u32, |sum, folder| sum.saturating_add(folder.unread))
     };
+    let row = ui::sidebar_row_with_leading(
+        ui::provider_badge(
+            move || account.with(|account| account.address.to_string()),
+            px(16.0),
+        ),
+        label,
+        || false,
+    )
+    .child(ui::count_badge(std::rc::Rc::new(account_unread)))
+    .child(ui::disclosure_chevron(move || expanded.get()))
+    .on_press(move || expanded.update(|open| *open = !*open));
     view()
         .child(
             view()
                 .flex_row()
                 .items_center()
+                .child(ui::context_menu(row).flex_1().children(actions()))
                 .child(
-                    ui::sidebar_row_with_leading(
-                        ui::provider_badge(
-                            move || account.with(|account| account.address.to_string()),
-                            px(16.0),
-                        ),
-                        label,
-                        || false,
-                    )
-                    .flex_1()
-                    .child(ui::count_badge(std::rc::Rc::new(account_unread)))
-                    .child(ui::disclosure_chevron(move || expanded.get()))
-                    .on_press(move || expanded.update(|open| *open = !*open)),
-                )
-                .child(actions),
+                    ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name))
+                        .children(actions()),
+                ),
         )
         .child(when(
             move || expanded.get(),

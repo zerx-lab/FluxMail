@@ -3,9 +3,9 @@
 //! of the side its trigger is on, and leaves the same way.
 
 use nsh_base::{
-    MenuElement, MenuItemElement, MenuSeparatorElement, PopoverElement, menu as base_menu,
-    menu_item as base_menu_item, menu_separator as base_menu_separator, popover as base_popover,
-    theme,
+    ContextMenuElement, MenuElement, MenuItemElement, MenuSeparatorElement, PopoverElement,
+    context_menu as base_context_menu, menu as base_menu, menu_item as base_menu_item,
+    menu_separator as base_menu_separator, popover as base_popover, theme,
 };
 use nsh_core::{
     element::{IntoChild, Style, StyleRefinement},
@@ -85,6 +85,18 @@ fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElem
         .backdrop_style(|s: StyleRefinement| s.bg(scrim))
         .popup_starting_style(move |s: StyleRefinement| popup_away(s, !opens_up, align))
         .popup_ending_style(move |s: StyleRefinement| popup_away(s, !opens_up, align))
+        .trigger(trigger)
+}
+
+/// A menu at the pointer that preserves the trigger's primary action.
+pub(crate) fn context_menu(trigger: impl IntoElement) -> ContextMenuElement {
+    let reduced = reduce_motion();
+    base_context_menu()
+        .offset(px(4.0))
+        .popup_style(move |s: StyleRefinement| popup_motion(surface(s), reduced))
+        .backdrop_style(|s: StyleRefinement| s.bg(scrim))
+        .popup_starting_style(|s: StyleRefinement| popup_away(s, true, Align::Start))
+        .popup_ending_style(|s: StyleRefinement| popup_away(s, true, Align::Start))
         .trigger(trigger)
 }
 

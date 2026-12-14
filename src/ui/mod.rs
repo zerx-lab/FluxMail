@@ -107,8 +107,8 @@ pub(crate) use mail_row::{
     star_color,
 };
 pub(crate) use menu::{
-    check_menu_item, danger_menu_item, dropdown_field_trigger, menu, menu_button, menu_item,
-    menu_separator, menu_trigger, popover, trailing_menu,
+    check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
+    menu_item, menu_separator, menu_trigger, popover, trailing_menu,
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
 pub(crate) use notifications::notification_layer;

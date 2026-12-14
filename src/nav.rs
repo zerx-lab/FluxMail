@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use fluxmail_proto::{MailboxId, MailboxRole, MessageId};
+use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -337,6 +337,7 @@ pub(crate) struct Nav {
     tabs: Signal<Vec<Tab>>,
     active: Signal<Tab>,
     section: Signal<SettingsSection>,
+    settings_account: Signal<Option<AccountId>>,
     settings_page: Signal<bool>,
     extension_page: Signal<Option<ExtensionId>>,
     add_account: Signal<Option<AddStep>>,
@@ -372,6 +373,7 @@ impl Nav {
             tabs: signal(vec![Tab::Mail]),
             active: signal(Tab::Mail),
             section: signal(SettingsSection::default()),
+            settings_account: signal(None),
             settings_page: signal(false),
             extension_page: signal(None),
             add_account: signal(None),
@@ -781,6 +783,23 @@ impl Nav {
                 self.extension_page.set(None);
                 self.settings_page.set(true);
             }
+        });
+    }
+
+    /// The requested account in the desktop settings inspector (tracked).
+    pub(crate) fn settings_account(self) -> Option<AccountId> {
+        self.settings_account.get()
+    }
+
+    pub(crate) fn select_settings_account(self, account: Option<AccountId>) {
+        self.settings_account.set(account);
+    }
+
+    /// Opens account settings with the given account selected on desktop.
+    pub(crate) fn open_account_settings(self, account: AccountId) {
+        batch(|| {
+            self.select_settings_account(Some(account));
+            self.open_settings(SettingsSection::Accounts);
         });
     }
 

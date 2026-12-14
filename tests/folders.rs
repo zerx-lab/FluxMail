@@ -147,6 +147,51 @@ fn create(app: &mut Headless, name: &str) {
 }
 
 #[test]
+fn right_clicking_an_account_routes_each_action_to_that_account() {
+    const ADA: &str = "id:pane-sidebar >> text:Ada";
+    const GRACE: &str = "id:pane-sidebar >> text:Grace";
+    const GRACE_FOLDER: &str = "id:pane-sidebar >> text:Receipts";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let grace = account(&mut cache, "Grace", "grace@example.org", pop());
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        local_folder(&mut cache, grace, "Receipts", MailboxRole::Other);
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(GRACE_FOLDER).unwrap();
+    app.right_click(GRACE).unwrap();
+    app.press("text:Manage folders…").unwrap();
+    app.wait_for(&folder("Receipts")).unwrap();
+    assert!(!app.screen().matches(&folder("Projects")).unwrap());
+    app.press(CLOSE).unwrap();
+    app.wait_for(GRACE_FOLDER).unwrap();
+
+    app.press(GRACE).unwrap();
+    app.wait_for_gone(GRACE_FOLDER, GONE).unwrap();
+    app.press(GRACE).unwrap();
+    app.wait_for(GRACE_FOLDER).unwrap();
+
+    app.right_click(GRACE).unwrap();
+    app.press("text:Account settings").unwrap();
+    app.wait_for("role:button[Remove grace@example.org]")
+        .unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for(GRACE).unwrap();
+
+    app.on_dialog(|dialog| {
+        assert_eq!(dialog.title.as_deref(), Some("Remove grace@example.org?"));
+        DialogAnswer::Press("Remove".to_owned())
+    });
+    app.right_click(GRACE).unwrap();
+    app.press("text:Remove").unwrap();
+    app.wait_for_gone(GRACE, GONE).unwrap();
+    app.wait_for(ADA).unwrap();
+}
+
+#[test]
 fn account_menu_manages_nested_folders_and_keeps_a_renamed_child_under_its_parent() {
     let dir = tempdir().unwrap();
     let ada = {

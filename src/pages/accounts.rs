@@ -121,11 +121,9 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
 
 fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let accounts = computed(move || store.accounts());
-    let selection = signal(None::<AccountId>);
     let selected = computed(move || {
         accounts.with(|items| {
-            selection
-                .get()
+            nav.settings_account()
                 .filter(|id| items.iter().any(|a| a.id == *id))
                 .or_else(|| items.first().map(|a| a.id))
         })
@@ -145,7 +143,7 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
         .child(when(move || id().is_some_and(|id| {
             matches!(store.account_sync(id).map(|s| s.state), Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited)
         }), ui::accounts::error_mark))
-        .on_press(move || selection.set(id()))
+        .on_press(move || nav.select_settings_account(id()))
     })
     .keys(move || accounts.with(|items| items.iter().map(|a| a.id.get()).collect::<Vec<_>>()))
     .estimated_item_size(px(28.0))
