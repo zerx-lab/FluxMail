@@ -9,6 +9,7 @@ use fluxmail_proto::{Account, Endpoint, OutboxId, ServerSettings};
 
 use crate::driver::credentials;
 use crate::shared::Ctx;
+use crate::submit::smtp_retry_safe;
 use crate::{Envelope, Error, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures};
 
 /// How long a kept session may sit unused, in seconds, and still be trusted
@@ -145,7 +146,7 @@ impl Relay {
                         self.close();
                     }
                     return Err(Failed {
-                        safe_to_retry: error.kind != RemoteErrorKind::Unreachable,
+                        safe_to_retry: smtp_retry_safe(error.kind),
                         error: error.into(),
                     });
                 }

@@ -367,6 +367,9 @@ fn a_lost_burl_reply_keeps_the_stored_copy_and_the_retry_reuses_it() {
     ));
     // The message may have been sent, and the copy says so.
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    sync(&engine, &events, account);
+    assert_eq!(url_sends(&smtp), 1);
+    assert_eq!(wire_sends(&smtp), 0);
 
     engine.execute(Command::RetryOutgoing { id }).unwrap();
     until(

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures, sasl,
+    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, SmtpFinalReply, SmtpTransfer, Submission,
+    SubmissionFeatures, sasl, smtp_final_reply,
 };
 use fluxmail_net::{ClientIdentity, Network, Timeouts, Transport};
 use fluxmail_proto::{Endpoint, Security};
@@ -229,11 +230,11 @@ impl SmtpSession {
     /// for the next message when the server only refused this one, or ends.
     fn settle(&mut self, outcome: Result<(), RemoteError>) -> Result<(), RemoteError> {
         match &outcome {
-            Ok(()) => self.used = true,
+            Ok(()) if !self.wire.is_poisoned() => self.used = true,
             // A refusal of this message leaves the session ready for the
             // next, unless the conversation fell out of step.
             Err(error) if keeps_session(error.kind) && !self.wire.is_poisoned() => {}
-            Err(_) => self.quit(),
+            _ => self.quit(),
         }
         outcome
     }
@@ -276,15 +277,10 @@ impl SmtpSession {
             self.open_in_turn(&plan)?
         };
         self.check_opening(&plan, &opening)?;
-        self.wire
-            .write_with(|out| write!(out, "BURL {url} LAST\r\n"))?;
-        let reply = self.read_delivery_reply()?;
-        if reply.is_positive() {
-            return Ok(());
-        }
-        let error = url_refusal(&reply);
-        self.reset();
-        Err(error)
+        let written = self
+            .wire
+            .write_with(|out| write!(out, "BURL {url} LAST\r\n"));
+        self.finish_delivery(written, SmtpTransfer::Burl)
     }
 
     /// Sends the sender, the recipients and, when `with_data`, `DATA` in
@@ -403,17 +399,8 @@ impl SmtpSession {
             self.reset();
             return Err(error);
         }
-        self.wire.write_with(|out| body.write_data(out))?;
-        let reply = self.read_delivery_reply()?;
-        if reply.is_positive() {
-            Ok(())
-        } else {
-            Err(transaction_refusal(
-                "the server refused the message",
-                &reply,
-                Stage::Message,
-            ))
-        }
+        let written = self.wire.write_with(|out| body.write_data(out));
+        self.finish_delivery(written, SmtpTransfer::Data)
     }
 
     /// `BDAT` (RFC 3030): the message in chunks as it is, with no
@@ -433,16 +420,16 @@ impl SmtpSession {
     /// One `BDAT` command with its chunk, and the reply to it. The reply
     /// to the last one is the delivery reply.
     fn send_chunk(&mut self, chunk: &[u8], last: bool) -> Result<(), RemoteError> {
-        self.wire.write_with(|out| {
+        let written = self.wire.write_with(|out| {
             let end = if last { " LAST" } else { "" };
             write!(out, "BDAT {}{end}\r\n", chunk.len())?;
             out.write_all(chunk)
-        })?;
-        let reply = if last {
-            self.read_delivery_reply()?
-        } else {
-            self.wire.read_reply()?
-        };
+        });
+        if last {
+            return self.finish_delivery(written, SmtpTransfer::Bdat);
+        }
+        written?;
+        let reply = self.wire.read_reply()?;
         if reply.is_positive() {
             return Ok(());
         }
@@ -453,15 +440,58 @@ impl SmtpSession {
         Err(error)
     }
 
+    /// A write failure can occur after the server has received the final
+    /// bytes. Only a complete positive or negative reply resolves the handoff.
+    fn finish_delivery(
+        &mut self,
+        written: Result<(), RemoteError>,
+        transfer: SmtpTransfer,
+    ) -> Result<(), RemoteError> {
+        let observed = written
+            .and_then(|()| self.read_delivery_reply())
+            .map(|reply| (reply.code, reply));
+        match smtp_final_reply(observed, transfer) {
+            SmtpFinalReply::Accepted => Ok(()),
+            SmtpFinalReply::Refused(reply) => {
+                let error =
+                    transaction_refusal("the server refused the message", &reply, Stage::Message);
+                if !matches!(transfer, SmtpTransfer::Data) {
+                    self.reset();
+                }
+                Err(error)
+            }
+            SmtpFinalReply::UrlRefused(reply) => {
+                let error = url_refusal(&reply);
+                self.reset();
+                Err(error)
+            }
+            SmtpFinalReply::Unconfirmed(kind, reason) => {
+                self.wire.poison();
+                let detail = match reason {
+                    Ok(reply) => format!("unexpected final reply: {reply}"),
+                    Err(error) => error.message,
+                };
+                Err(RemoteError::new(
+                    kind,
+                    format!("delivery could not be confirmed: {detail}"),
+                ))
+            }
+        }
+    }
+
     /// The reply to the end of a message, which a server may take minutes
     /// to give.
     fn read_delivery_reply(&mut self) -> Result<Reply, RemoteError> {
         let timeouts = self.wire.timeouts();
         self.wire
             .set_read_timeout(timeouts.io.saturating_mul(DELIVERY_TIMEOUT_MULTIPLIER))?;
-        let reply = self.wire.read_reply();
-        self.wire.set_read_timeout(timeouts.io)?;
-        reply
+        let reply = self.wire.read_final_reply()?;
+        if !self.wire.is_poisoned() {
+            // A failure restoring the timeout closes the session. The
+            // final reply still determines the result of this transaction.
+            drop(self.wire.set_read_timeout(timeouts.io));
+        }
+        Ok(reply)
     }
 
     /// `RSET`, after a failed transaction. A server that does not answer

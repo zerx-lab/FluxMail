@@ -149,22 +149,15 @@ pub(crate) fn transaction_refusal(what: &str, reply: &Reply, stage: Stage) -> Re
     )
 }
 
-/// The reply to `BURL ... LAST` (RFC 4468 section 4) when it refuses. The
-/// server's 554 says it cannot fetch the URL or does not trust the IMAP
-/// server it names: it refused nothing of the message, so sending the text
-/// itself may work, which is [`RemoteErrorKind::Unsupported`]. Any other
-/// refusal answers the message, as at the end of `DATA`.
+/// Reports an observed 554 from `BURL ... LAST` (RFC 4468 section 4).
+/// The server declined the URL, so sending the text itself may work.
 pub(crate) fn url_refusal(reply: &Reply) -> RemoteError {
-    if reply.code == 554 {
-        with_status_of(
-            unsupported(format!(
-                "the server cannot take the message from its URL: {reply}"
-            )),
-            reply,
-        )
-    } else {
-        transaction_refusal("the server refused the message", reply, Stage::Message)
-    }
+    with_status_of(
+        unsupported(format!(
+            "the server cannot take the message from its URL: {reply}"
+        )),
+        reply,
+    )
 }
 
 /// The enhanced status code (RFC 3463) the reply leads with, as the text

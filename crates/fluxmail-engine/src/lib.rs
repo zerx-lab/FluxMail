@@ -108,4 +108,7 @@ pub use store_remote::{
     BackfillPage, Delta, PubSub, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits,
     ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
 };
-pub use submit::{Envelope, FutureRelease, StoredPart, Submission, SubmissionFeatures, Submitter};
+pub use submit::{
+    Envelope, FutureRelease, SmtpFinalReply, SmtpTransfer, StoredPart, Submission,
+    SubmissionFeatures, Submitter, smtp_final_reply,
+};

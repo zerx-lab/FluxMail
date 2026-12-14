@@ -154,6 +154,55 @@ pub trait Submitter: Send + Sync {
     ) -> Result<Box<dyn Submission>, RemoteError>;
 }
 
+/// SMTP commands that can hand the completed message to the server.
+#[derive(Debug, Clone, Copy)]
+pub enum SmtpTransfer {
+    Data,
+    Bdat,
+    Burl,
+}
+
+/// What the client could observe at the final SMTP handoff.
+pub enum SmtpFinalReply<R, E> {
+    Accepted,
+    Refused(R),
+    UrlRefused(R),
+    Unconfirmed(RemoteErrorKind, Result<R, E>),
+}
+
+/// Classifies a complete reply or a failure while writing the final transfer
+/// or waiting for its reply. Such a failure leaves acceptance unconfirmed.
+#[expect(
+    clippy::manual_range_contains,
+    reason = "hax extracts scalar comparisons directly"
+)]
+pub fn smtp_final_reply<R, E>(
+    observed: Result<(u16, R), E>,
+    transfer: SmtpTransfer,
+) -> SmtpFinalReply<R, E> {
+    match observed {
+        Ok((code, reply)) => {
+            if 200 <= code && code < 300 {
+                SmtpFinalReply::Accepted
+            } else if 400 <= code && code < 600 {
+                match transfer {
+                    SmtpTransfer::Burl if code == 554 => SmtpFinalReply::UrlRefused(reply),
+                    _ => SmtpFinalReply::Refused(reply),
+                }
+            } else {
+                SmtpFinalReply::Unconfirmed(RemoteErrorKind::Unreachable, Ok(reply))
+            }
+        }
+        Err(error) => SmtpFinalReply::Unconfirmed(RemoteErrorKind::Unreachable, Err(error)),
+    }
+}
+
+/// Whether the SMTP session's failure leaves acceptance known to be absent.
+/// This does not override recipient checkpoints or decide when to retry.
+pub(crate) fn smtp_retry_safe(kind: RemoteErrorKind) -> bool {
+    !matches!(kind, RemoteErrorKind::Unreachable)
+}
+
 /// One signed-in submission connection. Calls block on the network; a call
 /// that fails with [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable),
 /// [`Rejected`](crate::RemoteErrorKind::Rejected) or
@@ -177,9 +226,9 @@ pub trait Submission: Send {
     /// sends a longer list in groups, and connects again when the server's
     /// [`max_transactions`](SubmissionFeatures::max_transactions) is used up.
     ///
-    /// Either every recipient takes the message or none does. A refusal
-    /// fails the call, naming each refused recipient, and nothing is
-    /// delivered. The kind says what the server answered:
+    /// The recipients are submitted together. A refusal names each refused
+    /// recipient, and the server takes no responsibility for the transaction.
+    /// The kind says what the server answered:
     /// [`InvalidInput`](crate::RemoteErrorKind::InvalidInput) for an
     /// address it found wrong, [`Unsupported`](crate::RemoteErrorKind::Unsupported)
     /// for an envelope that asks for what the server or the connection
@@ -188,8 +237,10 @@ pub trait Submission: Send {
     /// for a temporary refusal, [`Protocol`](crate::RemoteErrorKind::Protocol)
     /// for any other final one. All of these mean the server did not take
     /// the message, so sending it again is safe once the cause is gone.
-    /// [`Unreachable`](crate::RemoteErrorKind::Unreachable) means the
-    /// connection was lost: whether the message arrived is unknown.
+    /// [`Unreachable`](crate::RemoteErrorKind::Unreachable) covers a lost
+    /// connection or an unconfirmed final handoff. The caller must preserve
+    /// its in-flight checkpoint, since the server may have taken the message.
+    /// A successful call confirms the server's positive reply to the handoff.
     /// [`OverQuota`](crate::RemoteErrorKind::OverQuota) is a server whose
     /// storage is full, and [`Denied`](crate::RemoteErrorKind::Denied) one
     /// whose policy forbids this sender or message. A message over the

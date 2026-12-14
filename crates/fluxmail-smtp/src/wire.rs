@@ -130,14 +130,24 @@ impl Wire {
 
     /// Reads one reply, however many lines it has.
     pub(crate) fn read_reply(&mut self) -> Result<Reply, RemoteError> {
-        let (code, mut last, text) = self.read_reply_line()?;
+        self.read_reply_framed(false)
+    }
+
+    /// Reads the final handoff reply. Each line needs its complete CRLF
+    /// terminator before its code can resolve acceptance.
+    pub(crate) fn read_final_reply(&mut self) -> Result<Reply, RemoteError> {
+        self.read_reply_framed(true)
+    }
+
+    fn read_reply_framed(&mut self, require_crlf: bool) -> Result<Reply, RemoteError> {
+        let (code, mut last, text) = self.read_reply_line(require_crlf)?;
         let mut size = text.len();
         let mut lines = vec![text];
         while !last {
             if lines.len() >= MAX_LINES || size >= MAX_REPLY {
                 return Err(self.malformed("the server sent an over-long reply"));
             }
-            let (line_code, line_last, text) = self.read_reply_line()?;
+            let (line_code, line_last, text) = self.read_reply_line(require_crlf)?;
             if line_code != code {
                 return Err(self.malformed("the server mixed reply codes in one reply"));
             }
@@ -157,8 +167,8 @@ impl Wire {
         self.reader.get_mut().close();
     }
 
-    fn read_reply_line(&mut self) -> Result<(u16, bool, String), RemoteError> {
-        let mut line = self.read_line()?;
+    fn read_reply_line(&mut self, require_crlf: bool) -> Result<(u16, bool, String), RemoteError> {
+        let mut line = self.read_line(require_crlf)?;
         let Some((code, last, skip)) = split_line(&line) else {
             return Err(self.malformed("the server sent a reply line that is not SMTP"));
         };
@@ -167,12 +177,15 @@ impl Wire {
         Ok((code, last, line))
     }
 
-    fn read_line(&mut self) -> Result<String, RemoteError> {
+    fn read_line(&mut self, require_crlf: bool) -> Result<String, RemoteError> {
         let mut line = Vec::new();
         let read = Read::take(&mut self.reader, MAX_LINE).read_until(b'\n', &mut line);
         match read {
             Ok(0) => Err(self.lost(no_connection("the server closed the connection"))),
             Ok(_) if line.ends_with(b"\n") => {
+                if require_crlf && !line.ends_with(b"\r\n") {
+                    return Err(self.malformed("the final reply line did not end with CRLF"));
+                }
                 let text = String::from_utf8_lossy(&line);
                 Ok(text.trim_end_matches(['\r', '\n']).to_owned())
             }

@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
     ClientCertificate, Credential, DsnNotify, DsnRequest, DsnReturn, Envelope, Login, RemoteError,
-    RemoteErrorKind, Submission, SubmissionFeatures, Submitter, sasl,
+    RemoteErrorKind, SmtpTransfer, Submission, SubmissionFeatures, Submitter, sasl,
 };
 use fluxmail_net::{Network, NetworkConfig, Pin};
 use fluxmail_proto::{Endpoint, OAuthSasl, Security};
@@ -844,6 +844,106 @@ mod transactions {
 
     fn burl() -> String {
         format!("BURL {URL} LAST")
+    }
+
+    fn final_handoff(transfer: SmtpTransfer, reply: &str) -> Vec<Step> {
+        let mut steps = sign_in(match transfer {
+            SmtpTransfer::Data => &[],
+            SmtpTransfer::Bdat => &["CHUNKING"],
+            SmtpTransfer::Burl => &["BURL imap"],
+        });
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        match transfer {
+            SmtpTransfer::Data => {
+                steps.push(expect("DATA", GO_AHEAD));
+                steps.push(data(reply));
+            }
+            SmtpTransfer::Bdat => steps.push(bdat(reply)),
+            SmtpTransfer::Burl => steps.push(expect(&burl(), reply)),
+        }
+        steps
+    }
+
+    fn send_final(session: &mut dyn Submission, transfer: SmtpTransfer) -> Result<(), RemoteError> {
+        if matches!(transfer, SmtpTransfer::Burl) {
+            session.send_url(&envelope(&[BOB]), URL, MESSAGE)
+        } else {
+            session.send(&envelope(&[BOB]), MESSAGE)
+        }
+    }
+
+    #[test]
+    fn only_burl_can_fall_back_on_an_observed_554_at_handoff() {
+        for transfer in [SmtpTransfer::Data, SmtpTransfer::Bdat, SmtpTransfer::Burl] {
+            let mut steps = final_handoff(transfer, "554 5.7.0 Delivery refused\r\n");
+            if !matches!(transfer, SmtpTransfer::Data) {
+                steps.push(expect("RSET", OK));
+            }
+            steps.push(quit());
+            let (server, mut session) = session(steps);
+            let error = send_final(session.as_mut(), transfer).unwrap_err();
+            let kind = if matches!(transfer, SmtpTransfer::Burl) {
+                RemoteErrorKind::Unsupported
+            } else {
+                RemoteErrorKind::Denied
+            };
+            assert_eq!(error.kind, kind, "{transfer:?}");
+            assert_eq!(error.status.as_deref(), Some("5.7.0"), "{transfer:?}");
+            session.quit();
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn nonfinal_and_malformed_replies_leave_the_handoff_unconfirmed() {
+        for transfer in [SmtpTransfer::Data, SmtpTransfer::Bdat, SmtpTransfer::Burl] {
+            for reply in [
+                "199 Unexpected\r\n",
+                GO_AHEAD,
+                "250-2.0.0 Accepted\r\n554 5.7.0 Refused\r\n",
+                "554 5.7.0 Missing CRLF\n",
+                "600 Unknown\r\n",
+            ] {
+                let (server, mut session) = session(final_handoff(transfer, reply));
+                let error = send_final(session.as_mut(), transfer).unwrap_err();
+                assert_eq!(
+                    error.kind,
+                    RemoteErrorKind::Unreachable,
+                    "{transfer:?}: {reply:?}"
+                );
+                assert!(error.message.contains("could not be confirmed"), "{error}");
+                let again = send_final(session.as_mut(), transfer).unwrap_err();
+                assert!(again.message.contains("closed"), "{again}");
+                // The script rejects a reset, quit, or any repeated transaction.
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn interrupting_a_final_multiline_reply_leaves_the_handoff_unconfirmed() {
+        for transfer in [SmtpTransfer::Data, SmtpTransfer::Bdat, SmtpTransfer::Burl] {
+            let (ready, waiting) = mpsc::channel();
+            let mut steps = final_handoff(transfer, "250-2.0.0 Accepted\r\n");
+            steps.push(Step::Notify(ready));
+            let (server, mut session) = session(steps);
+            let interrupter = session.interrupter().unwrap();
+            let waker = std::thread::spawn(move || {
+                waiting.recv().unwrap();
+                interrupter.interrupt();
+            });
+            let error = send_final(session.as_mut(), transfer).unwrap_err();
+            waker.join().unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{transfer:?}");
+            assert!(error.message.contains("interrupted"), "{error}");
+            let transcript = server.finish();
+            if matches!(transfer, SmtpTransfer::Burl) {
+                assert_eq!(transcript.commands.last(), Some(&burl()));
+            } else {
+                assert_eq!(transcript.bodies, [MESSAGE.to_vec()]);
+            }
+        }
     }
 
     #[test]
