@@ -22,11 +22,16 @@ test("the dynamic shell can restore quick reply without reopening the app", asyn
     height: 760,
   });
   await app.waitFor("Welcome to FluxMail");
-  await app.keyboard.press("mod+k");
+  // Extension commands can be outside the palette's virtualized window.
+  const findQuickReply = async () => {
+    await app.keyboard.press("mod+k");
+    await app.type("text:Type a command", "quick reply");
+  };
+  await findQuickReply();
   await app.press("Hide quick reply");
-  await app.keyboard.press("mod+k");
+  await findQuickReply();
   await app.press("Show quick reply");
-  await app.keyboard.press("mod+k");
+  await findQuickReply();
   await app.waitFor("Hide quick reply");
 });
 
@@ -57,6 +62,7 @@ test("TSX extensions inject slots, workspaces, commands and hot-swap surfaces", 
 
   // Dynamic CommandExt appears in Cmd+K palette and executes its TSX handler.
   await app.keyboard.press("mod+k");
+  await app.type("text:Type a command", "Triage");
   await app.waitFor("Run Triage Bot");
   await app.press("Run Triage Bot");
   await app.waitFor("Triage Count: 1");

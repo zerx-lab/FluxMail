@@ -332,6 +332,10 @@ fn protection_failure_names_the_missing_key_and_keeps_the_draft() {
 
 #[test]
 fn templates_can_be_saved_renamed_applied_and_removed_without_silent_replacement() {
+    // The editor already contains the typed name. Wait for the saved row,
+    // which also announces its subject, before pressing or closing it.
+    const ORIGINAL: &str = "label:Shift greeting, Shift for {{name}}";
+    const RENAMED: &str = "label:Night shift greeting, Shift for {{name}}";
     let dir = tempdir().unwrap();
     let mut app = start(dir.path(), "UTC");
     app.type_text(TO, "team@example.org").unwrap();
@@ -343,16 +347,18 @@ fn templates_can_be_saved_renamed_applied_and_removed_without_silent_replacement
     app.press("role:button[Save draft as template…]").unwrap();
     app.type_text(NAME, "Shift greeting").unwrap();
     app.press("role:button[Save template]").unwrap();
-    app.press("text:Shift greeting").unwrap();
+    app.wait_for(ORIGINAL).unwrap();
+    app.press(ORIGINAL).unwrap();
     app.press("role:button[Rename…]").unwrap();
     replace(&mut app, NAME, "Night shift greeting");
     app.press("role:button[Save template]").unwrap();
-    app.wait_for("text:Night shift greeting").unwrap();
+    app.wait_for(RENAMED).unwrap();
     app.press("label:Close").unwrap();
     replace(&mut app, SUBJECT, "Unfinished notes");
 
     app.press(TEMPLATES).unwrap();
-    app.press("text:Night shift greeting").unwrap();
+    app.wait_for(RENAMED).unwrap();
+    app.press(RENAMED).unwrap();
     app.press("role:button[Use template…]").unwrap();
     app.type_text("label:name", "Grace").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
@@ -379,7 +385,8 @@ fn templates_can_be_saved_renamed_applied_and_removed_without_silent_replacement
 
     // Replace the saved content from the current draft, then delete the template.
     app.press(TEMPLATES).unwrap();
-    app.press("text:Night shift greeting").unwrap();
+    app.wait_for(RENAMED).unwrap();
+    app.press(RENAMED).unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Replace template content".to_owned()));
     app.press("role:button[Replace template content…]").unwrap();
     app.wait_for("label:Night shift greeting, Shift for Grace")
