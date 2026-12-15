@@ -13,8 +13,8 @@ mod pointer;
 pub(super) use conversation::conversation;
 
 use fluxmail_proto::{
-    Correspondent, Event, FailureKind, GmailView, Mailbox as Folder, MailboxId, MailboxRole,
-    MessageId, MessageScope, MessageSummary, SyncState,
+    AccountId, Correspondent, Event, FailureKind, GmailView, Mailbox as Folder, MailboxId,
+    MailboxRole, MessageId, MessageScope, MessageSummary, SyncState,
 };
 use nsh_core::prelude::*;
 
@@ -51,7 +51,8 @@ impl Filter {
 enum Source {
     Mailbox(MessageScope),
     Archives(Rc<[ArchiveSource]>),
-    Search(SharedString),
+    Empty(AccountId),
+    Search(SharedString, Option<AccountId>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,7 +127,7 @@ impl Page {
                     if new == row {
                         return RowChange::Keep;
                     }
-                    if !matches!(self.source, Source::Search(_)) && new.snoozed_until.is_some() {
+                    if !matches!(self.source, Source::Search(..)) && new.snoozed_until.is_some() {
                         return RowChange::Remove;
                     }
                     if new.mailbox != row.mailbox
@@ -190,7 +191,8 @@ impl Source {
             Self::Mailbox(MessageScope::Role(role)) => folder.role == *role,
             Self::Mailbox(MessageScope::Gmail { all, .. }) => folder.id == *all,
             Self::Archives(sources) => sources.iter().any(|source| source.id() == folder.id),
-            Self::Search(_) => true,
+            Self::Empty(_) => false,
+            Self::Search(_, account) => account.is_none_or(|id| folder.account == id),
         }
     }
 }
@@ -204,6 +206,7 @@ struct Snapshot {
 #[derive(Clone, Copy)]
 pub(super) struct MailList {
     layout: Option<ColumnLayout>,
+    account: Memo<Option<AccountId>>,
     folder: Memo<Option<Folder>>,
     draft: Signal<String>,
     source: Memo<Source>,
@@ -274,16 +277,16 @@ pub(crate) fn mail_list_surface() -> AnyElement {
 
 impl MailList {
     fn new(store: Store, nav: Nav, layout: Option<ColumnLayout>) -> Self {
-        let folder = computed(move || {
-            let id = nav.folder()?;
-            store.mailboxes().into_iter().find(|folder| folder.id == id)
-        });
+        let account = computed(move || nav.mail_account(store));
+        let folder_id = computed(move || nav.folder(store));
+        let folder = computed(move || store.managed_folder(folder_id.get()?));
+        let scoped_search = nav.has_account_rail();
         let search = signal(None::<SharedString>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
         let mailbox_scope =
             computed(move || {
-                nav.folder().map_or_else(
+                folder_id.get().map_or_else(
                     || MessageScope::Role(nav.mailbox().role()),
                     |id| {
                         nav.gmail_view().map_or(MessageScope::Mailbox(id), |view| {
@@ -295,7 +298,13 @@ impl MailList {
         let prefs = use_preferences();
         let source = computed(move || {
             if let Some(term) = search.get() {
-                return Source::Search(term);
+                return Source::Search(term, if scoped_search { account.get() } else { None });
+            }
+            // An account without folders must never fall through to the unified inbox.
+            if let Some(id) = account.get()
+                && folder_id.get().is_none()
+            {
+                return Source::Empty(id);
             }
             let scope = mailbox_scope.get();
             if scope == MessageScope::Role(MailboxRole::Archive) {
@@ -335,7 +344,7 @@ impl MailList {
         let selection_batch = batch::Selection::new();
         // Switching folders must not retain selection, search or page depth.
         effect(move || {
-            let _scope = mailbox_scope.get();
+            let _scope = (account.get(), mailbox_scope.get());
             batch(|| {
                 draft.set(String::new());
                 search.set(None);
@@ -447,7 +456,7 @@ impl MailList {
                     });
                     const PREFIX: usize = PAGE_SIZE as usize;
                     let prefix =
-                        if !matches!(page.source, Source::Search(_)) && page.rows.len() > PREFIX {
+                        if !matches!(page.source, Source::Search(..)) && page.rows.len() > PREFIX {
                             Rc::new(Page {
                                 source: page.source.clone(),
                                 rows: page.rows.iter().take(PREFIX).cloned().collect(),
@@ -553,6 +562,7 @@ impl MailList {
         });
         let list = Self {
             layout,
+            account,
             folder,
             draft,
             source,
@@ -747,9 +757,10 @@ async fn load(
         .saturating_add(1)
         .saturating_sub(u32::try_from(prefix).unwrap_or(u32::MAX));
     match &source {
-        Source::Search(term) => {
+        Source::Empty(_) => {}
+        Source::Search(term, account) => {
             let rows = store
-                .search(term.as_ref())
+                .search(term.as_ref(), *account)
                 .await?
                 .into_iter()
                 .map(Rc::new)
@@ -814,9 +825,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     let backfill_busy = signal(false);
     let refresh_busy = signal(false);
     let syncing = computed(move || {
-        let account = list
-            .folder
-            .with(|folder| folder.as_ref().map(|folder| folder.account));
+        let account = list.account.get();
         store.sync_states().iter().any(|state| {
             account.is_none_or(|id| state.account == id) && state.state == SyncState::Syncing
         })
@@ -851,9 +860,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         if refreshing() || !can_send() {
             return;
         }
-        let account = list
-            .folder
-            .with_untracked(|folder| folder.as_ref().map(|folder| folder.account));
+        let account = list.account.get_untracked();
         refresh_busy.set(true);
         store.run_operation(async move {
             if let Err(error) = store.sync_mail(account).await {
@@ -912,8 +919,8 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         .child(
             extensions.render_slot_with(SlotId::MailboxActions, move || MailboxContext {
                 mailbox: SharedString::from(nav.mailbox().key()),
-                folder_id: nav.folder().map(fluxmail_proto::MailboxId::get),
-                account_id: list.folder.with(|f| f.as_ref().map(|m| m.account.get())),
+                folder_id: nav.folder(store).map(MailboxId::get),
+                account_id: list.account.get().map(AccountId::get),
             }),
         );
     let filter_bar = filter_pills(nav, list);
@@ -936,22 +943,18 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         })
     })
     .subtitle(move || match list.source.get() {
-        Source::Search(_) => nsh_core::t!("mail.search_scope"),
+        Source::Search(_, None) => nsh_core::t!("mail.search_scope"),
+        Source::Search(_, Some(id)) => nsh_core::t!(
+            "mail.search_account_scope",
+            address = store.folder_account_address(id)
+        ),
         _ if syncing.get() => nsh_core::t!("mail.syncing"),
-        _ => list.folder.with(|folder| {
-            folder
-                .as_ref()
-                .and_then(|folder| {
-                    store
-                        .accounts()
-                        .into_iter()
-                        .find(|account| account.id == folder.account)
-                })
-                .map_or_else(
-                    || nsh_core::t!("mail.all_accounts"),
-                    |account| account.address.to_string(),
-                )
-        }),
+        _ => list
+            .account
+            .get()
+            .map_or_else(tr("mail.all_accounts"), |id| {
+                store.folder_account_address(id)
+            }),
     })
     .actions(actions)
     .back("nav.back", move || {
@@ -967,8 +970,8 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .child(
                 extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
                     mailbox: SharedString::from(nav.mailbox().key()),
-                    folder_id: nav.folder().map(fluxmail_proto::MailboxId::get),
-                    account_id: list.folder.with(|f| f.as_ref().map(|m| m.account.get())),
+                    folder_id: nav.folder(store).map(MailboxId::get),
+                    account_id: list.account.get().map(AccountId::get),
                 }),
             )
             .child(batch::controls(store, nav, list))
@@ -1114,7 +1117,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
             return ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element();
         }
         let source = list.source.get();
-        if matches!(source, Source::Search(_)) {
+        if matches!(source, Source::Search(..)) {
             return ui::pane_placeholder(
                 Icon::Search,
                 tr("mail.no_results"),
@@ -1123,9 +1126,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
             .into_element();
         }
         let mailbox = nav.mailbox();
-        let account = list
-            .folder
-            .with(|folder| folder.as_ref().map(|folder| folder.account));
+        let account = list.account.get();
         let states = store.sync_states();
         let scoped = || {
             states
@@ -1144,16 +1145,25 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
         if let Some((title, hint)) = state {
             return ui::pane_placeholder(mailbox.glyph(), tr(title), tr(hint)).into_element();
         }
-        let concrete = nav.folder().is_some();
+        let concrete = account.is_some();
         let hint = if concrete {
             "mail.folder_empty"
         } else {
             mailbox.empty_hint()
         };
-        let needs_setup = store
-            .accounts()
-            .iter()
-            .all(|account| account.settings.is_none());
+        let needs_setup = account.map_or_else(
+            || {
+                store
+                    .accounts()
+                    .iter()
+                    .all(|account| account.settings.is_none())
+            },
+            |id| {
+                store
+                    .folder_support(id)
+                    .is_some_and(|support| !support.configured)
+            },
+        );
         view()
             .flex_1()
             .child(ui::pane_placeholder(
@@ -1165,7 +1175,10 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                 ui::button(Variant::Outline, tr("mail.configure"))
                     .m_2()
                     .self_center()
-                    .on_press(move || nav.open_settings(SettingsSection::Accounts))
+                    .on_press(move || match account {
+                        Some(id) => nav.open_account_settings(id),
+                        None => nav.open_settings(SettingsSection::Accounts),
+                    })
             }))
             .into_element()
     })
@@ -1173,8 +1186,8 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
 
 /// What a row shows of `message`: whom it is from (or to, in sent mail and
 /// drafts), its date, subject and state. Split rows also show the start of the
-/// message text with whitespace runs folded. Search spans every account and
-/// folder, so its rows carry the account and follow each message's folder role.
+/// message text with whitespace runs folded. Search can span several folders;
+/// follow each result's role and show its account only in cross-account lists.
 fn row_data(
     store: Store,
     nav: Nav,
@@ -1184,15 +1197,18 @@ fn row_data(
 ) -> ui::MessageRowData {
     let searching = list
         .source
-        .with(|source| matches!(source, Source::Search(_)));
-    let show_account = searching || nav.folder().is_none();
+        .with(|source| matches!(source, Source::Search(..)));
+    let show_account = list.account.get().is_none()
+        || list
+            .source
+            .with(|source| matches!(source, Source::Search(_, None)));
     let sent = if searching {
         store
             .mailboxes()
             .into_iter()
             .find(|folder| folder.id == message.mailbox && folder.account == message.account)
             .is_some_and(|folder| matches!(folder.role, MailboxRole::Sent | MailboxRole::Drafts))
-    } else if nav.folder().is_some() {
+    } else if list.account.get().is_some() {
         list.folder.with_untracked(|folder| {
             folder.as_ref().is_some_and(|folder| {
                 matches!(folder.role, MailboxRole::Sent | MailboxRole::Drafts)

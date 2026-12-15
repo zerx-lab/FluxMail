@@ -10,7 +10,7 @@ use super::{
     add_account::add_account_dialog,
     compose::{ComposeTabCache, compose_tab},
     contacts::contacts_surface,
-    mail::mail_surface,
+    mail::{account_rail, mail_surface},
     settings::settings_tab_surface,
     tasks::task_bell,
     welcome::welcome_panel_surface,
@@ -179,6 +179,7 @@ fn workbench_view() -> impl IntoElement {
                 .child(ui::activity_bar(
                     "workbench.places",
                     top_activities,
+                    account_rail(store, nav),
                     rail_tools,
                     bottom_activities,
                     move || nav.active(),

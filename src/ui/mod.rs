@@ -129,6 +129,7 @@ pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tokens::{DIALOG_WIDTH, GUTTER};
 pub(crate) use workbench::{
-    Activity, StripTab, activity, activity_bar, notification_bell_trigger, sidebar_toggle,
-    tab_strip, theme_toggle_pill, titlebar as window_titlebar,
+    Activity, StripTab, account_switcher, account_tab, activity, activity_bar,
+    notification_bell_trigger, sidebar_toggle, tab_strip, theme_toggle_pill,
+    titlebar as window_titlebar,
 };

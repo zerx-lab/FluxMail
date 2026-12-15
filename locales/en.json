@@ -172,6 +172,7 @@
   "mail.layout_split": "Switch to split layout",
   "mail.clear_search": "Clear search",
   "mail.search_scope": "On this device · up to 100 results",
+  "mail.search_account_scope": "%{address} · up to 100 results",
   "mail.no_results": "No matching messages",
   "mail.no_results_hint": "Try a different search. Only mail stored on this device is searched.",
   "mail.thread.title": "Conversation",

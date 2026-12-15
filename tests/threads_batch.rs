@@ -595,6 +595,7 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     app.press("role:option[Research]").unwrap();
     app.wait_for(SELECT).unwrap();
     wait_for_inbox(&mut app);
+    app.press("role:tab[owner@example.org]").unwrap();
     app.press("role:button[Research]").unwrap();
     wait_for_inbox(&mut app);
     select_both(&mut app);
@@ -602,6 +603,7 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
         .unwrap();
     app.press("role:option[Sent]").unwrap();
     wait_for_empty(&mut app);
+    app.press("role:tab[All accounts]").unwrap();
     app.press(SENT).unwrap();
     wait_for_inbox(&mut app);
     app.press(INBOX).unwrap();
@@ -658,7 +660,7 @@ fn revisiting_a_cached_folder_drops_moved_and_deleted_messages() {
 }
 
 #[test]
-fn searching_from_a_folder_keeps_account_labels_on_every_result() {
+fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
     {
@@ -685,8 +687,21 @@ fn searching_from_a_folder_keeps_account_labels_on_every_result() {
     }
     let mut app = desktop(dir.path());
     wait_for_inbox(&mut app);
+    app.wait_for("Quarterly survey").unwrap();
+    app.press("role:tab[owner@example.org]").unwrap();
+    app.wait_for_gone("Quarterly survey", Duration::from_secs(3))
+        .unwrap();
     app.press("id:pane-sidebar >> text:Research").unwrap();
     app.wait_for_gone(FIRST, Duration::from_secs(3)).unwrap();
+    app.type_text("label:Search mail", "survey").unwrap();
+    app.submit("label:Search mail").unwrap();
+    app.wait_for("owner@example.org · up to 100 results")
+        .unwrap();
+    app.wait_for(FIRST).unwrap();
+    assert!(!app.screen().shows("Quarterly survey"));
+    app.press("role:tab[All accounts]").unwrap();
+    app.wait_for("Quarterly survey").unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
     app.type_text("label:Search mail", "survey").unwrap();
     app.submit("label:Search mail").unwrap();
     app.wait_for("On this device · up to 100 results").unwrap();

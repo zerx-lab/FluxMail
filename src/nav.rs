@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     extensions::{ExtensionId, Extensions},
-    store::{AddMethod, next_compose_id},
+    store::{AddMethod, Store, next_compose_id},
     ui::{Icon, UiLabel},
 };
 
@@ -339,12 +339,19 @@ pub(crate) struct MailRoute {
     origin: Option<Tab>,
 }
 
+/// An account is a destination even before its first folder snapshot arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MailTarget {
+    Unified(Mailbox),
+    Account(AccountId),
+    Folder(MailboxId, Option<GmailView>),
+}
+
 /// A `Copy` handle to where the person is: the root makes it and hands it
 /// to the surfaces that read or change it.
 #[derive(Clone, Copy)]
 pub(crate) struct Nav {
-    mailbox: Signal<Mailbox>,
-    folder: Signal<Option<(MailboxId, Option<GmailView>)>>,
+    mail_target: Signal<MailTarget>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     tabs: Signal<Vec<Tab>>,
@@ -379,8 +386,7 @@ pub(crate) fn ensure_nav() -> Nav {
 impl Nav {
     pub(crate) fn new() -> Self {
         Self {
-            mailbox: signal(Mailbox::default()),
-            folder: signal(None),
+            mail_target: signal(MailTarget::Unified(Mailbox::Inbox)),
             mail_sidebar_open: signal(true),
             columns: signal(ColumnVisibility::All),
             tabs: signal(vec![Tab::Mail]),
@@ -402,15 +408,37 @@ impl Nav {
     }
     /// The mailbox shown (tracked).
     pub(crate) fn mailbox(self) -> Mailbox {
-        self.mailbox.get()
+        match self.mail_target.get() {
+            MailTarget::Unified(mailbox) => mailbox,
+            _ => Mailbox::Inbox,
+        }
     }
 
-    pub(crate) fn folder(self) -> Option<MailboxId> {
-        self.folder.get().map(|(id, _)| id)
+    pub(crate) fn mail_account(self, store: Store) -> Option<AccountId> {
+        match self.mail_target.get() {
+            MailTarget::Unified(_) => None,
+            MailTarget::Account(id) => Some(id),
+            MailTarget::Folder(id, _) => store.folder_account(id),
+        }
+    }
+
+    pub(crate) fn folder(self, store: Store) -> Option<MailboxId> {
+        match self.mail_target.get() {
+            MailTarget::Unified(_) => None,
+            MailTarget::Account(id) => store.first_visible_folder(id),
+            MailTarget::Folder(id, _) => Some(id),
+        }
     }
 
     pub(crate) fn gmail_view(self) -> Option<GmailView> {
-        self.folder.get().and_then(|(_, view)| view)
+        match self.mail_target.get() {
+            MailTarget::Folder(_, view) => view,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select_mail_account(self, id: AccountId) {
+        self.select_target(MailTarget::Account(id));
     }
 
     pub(crate) fn select_folder(self, folder: MailboxId) {
@@ -418,21 +446,18 @@ impl Nav {
     }
 
     pub(crate) fn select_folder_view(self, folder: MailboxId, view: Option<GmailView>) {
-        batch(|| {
-            self.clear_pending_message();
-            self.folder.set(Some((folder, view)));
-            self.show_message_list();
-            self.extension_page.set(None);
-            self.active.set(Tab::Mail);
-        });
+        self.select_target(MailTarget::Folder(folder, view));
     }
-    /// Shows `mailbox`, turning the workbench to the mail. Where one column
-    /// shows at a time, its list comes forward in place of the sidebar.
+
     pub(crate) fn select_mailbox(self, mailbox: Mailbox) {
+        self.select_target(MailTarget::Unified(mailbox));
+    }
+
+    /// Where one column shows at a time, the list replaces the sidebar.
+    fn select_target(self, target: MailTarget) {
         batch(|| {
             self.clear_pending_message();
-            self.folder.set(None);
-            self.mailbox.set(mailbox);
+            self.mail_target.set(target);
             self.extension_page.set(None);
             self.active.set(Tab::Mail);
             self.show_message_list();
@@ -444,13 +469,10 @@ impl Nav {
     pub(crate) fn open_message(self, mailbox: Option<MailboxId>, message: MessageId) {
         batch(|| {
             self.dismiss_standalone_pages();
-            match mailbox {
-                Some(folder) => self.folder.set(Some((folder, None))),
-                None => {
-                    self.folder.set(None);
-                    self.mailbox.set(Mailbox::Inbox);
-                }
-            }
+            self.mail_target.set(match mailbox {
+                Some(folder) => MailTarget::Folder(folder, None),
+                None => MailTarget::Unified(Mailbox::Inbox),
+            });
             self.extension_page.set(None);
             self.settings_page.set(false);
             self.active.set(Tab::Mail);
@@ -465,6 +487,10 @@ impl Nav {
         cleanup(move || {
             self.workbench.replace(false);
         });
+    }
+
+    pub(crate) fn has_account_rail(self) -> bool {
+        self.workbench.with(|attached| *attached)
     }
 
     pub(crate) fn open_reader(self, id: MessageId, title: SharedString) {
@@ -1014,26 +1040,46 @@ mod tests {
         config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).unwrap();
 
+        app.wait_for("role:tab[ada@example.org]")?;
+        app.press("role:tab[ada@example.org]")?;
         app.wait_for(&format!("role:button[{FOLDER}]"))?;
         app.press(&format!("role:button[{FOLDER}]"))?;
         app.wait_for("A newer starred message")?;
         app.press("text:Starred")?;
-        assert!(!app.screen().shows(SUBJECT));
+        if app.screen().shows(SUBJECT) {
+            return Err("The unstarred destination was not filtered out".into());
+        }
 
         app.press(TRIGGER)?;
         app.wait_for(BODY)?;
-        app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))?;
+        // The split reader opens the exact message without replacing the
+        // visible page. Only the list-only layout pins the detached row.
+        if !app.screen().selected("role:tab[ada@example.org]")?
+            || !app
+                .screen()
+                .matches("id:pane-mailbox >> text:A newer starred message")?
+            || app
+                .screen()
+                .matches(&format!("id:pane-mailbox >> text:{SUBJECT}"))?
+        {
+            return Err("The split reader changed the account or replaced the visible page".into());
+        }
 
         app.press("role:button[Switch to list layout]")?;
         app.wait_for_gone(BODY, TIMEOUT)?;
-        app.press("role:tab[Inbox]")?;
+        app.press("role:tab[All accounts]")?;
+        app.wait_for("role:tab[Inbox]")?;
 
         app.press(TRIGGER)?;
         app.wait_for(&format!("role:tab[{SUBJECT}]"))?;
         app.wait_for(BODY)?;
         app.press(&format!("role:button[Close {SUBJECT}]"))?;
         app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))?;
-        assert!(app.screen().selected(&format!("role:button[{FOLDER}]"))?);
+        if !app.screen().selected("role:tab[ada@example.org]")?
+            || !app.screen().selected(&format!("role:button[{FOLDER}]"))?
+        {
+            return Err("The jump from All accounts did not select the destination folder".into());
+        }
         Ok(())
     }
 

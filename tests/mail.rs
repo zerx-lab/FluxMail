@@ -126,12 +126,21 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
     app.wait_for("No messages").unwrap();
     assert!(app.screen().shows("No message selected"));
     // The sidebar, the mailbox (with filter bar) and the reader side by side;
-    // the account appears in the sidebar.
+    // account switching stays left of the folder pane.
     assert!(app.screen().shows("All accounts"));
     assert!(app.screen().shows("New message"));
     assert!(app.screen().shows("Unread"));
     assert!(app.screen().shows("Starred"));
-    assert!(app.screen().matches("text:grace@example.org").unwrap());
+    assert!(app.screen().selected("role:tab[All accounts]").unwrap());
+    let account = bounds(app.screen(), "role:tab[grace@example.org]");
+    assert!(
+        account.origin.x + account.size.width <= bounds(app.screen(), "id:pane-sidebar").origin.x
+    );
+    assert!(
+        !app.screen()
+            .matches("id:pane-sidebar >> text:grace@example.org")
+            .unwrap()
+    );
 }
 
 #[test]
@@ -173,12 +182,23 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     assert!(app.screen().selected(SENT).unwrap());
     assert!(!app.screen().selected(INBOX).unwrap());
 
-    // Tab passes through the title bar, activity rail, and New message button,
-    // then stops at the selected mailbox; arrows move within that group.
-    app.press_keys(&[
-        "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab",
-    ])
-    .unwrap();
+    // The account group and the mailbox group each have one Tab stop.
+    app.press_keys(&["tab", "tab", "tab", "tab", "tab", "tab"])
+        .unwrap();
+    app.press_key("down").unwrap();
+    assert!(
+        app.screen()
+            .selected("role:tab[grace@example.org]")
+            .unwrap()
+    );
+    app.press_key("up").unwrap();
+    app.wait_for(INBOX).unwrap();
+    app.press_keys(&["tab", "tab", "tab", "tab", "tab"])
+        .unwrap();
+    app.press_key("down").unwrap();
+    assert!(app.screen().selected("role:tab[Drafts]").unwrap());
+    app.press_key("down").unwrap();
+    assert!(app.screen().selected(SENT).unwrap());
     app.press_key("down").unwrap();
     app.wait_for("Messages you archive are kept here, out of your inbox.")
         .unwrap();
@@ -244,11 +264,27 @@ fn unified_spam_combines_accounts_and_excludes_inbox() -> Result<(), String> {
     }
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     app.wait_for("Inbox only")?;
+    if !app.screen().selected("role:tab[All accounts]")?
+        || app.screen().count("id:pane-mailbox >> text:Inbox only")? != 2
+    {
+        return Err("The default inbox did not include both accounts".into());
+    }
+    app.press("role:tab[ada@example.org]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Spam]")?;
+    app.press("id:pane-sidebar >> role:button[Spam]")?;
+    app.wait_for("Ada’s spam")?;
+    if app.screen().shows("Grace’s spam") {
+        return Err("Another account's spam appeared in Ada's folder".into());
+    }
+    app.press("role:tab[All accounts]")?;
+    app.wait_for(INBOX)?;
     app.press(JUNK)?;
     app.wait_for("Ada’s spam")?;
     app.wait_for("Grace’s spam")?;
     app.wait_for_gone("Inbox only", GONE)?;
-    assert!(app.screen().selected(JUNK)?);
+    if !app.screen().selected(JUNK)? {
+        return Err("The unified Spam folder was not selected".into());
+    }
     Ok(())
 }
 
@@ -288,7 +324,8 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
         Some(false)
     );
     assert!(!app.screen().matches(SENT).unwrap());
-    assert!(!app.screen().matches("role:button[Add account]").unwrap());
+    assert!(app.screen().matches("role:button[Add account]").unwrap());
+    assert!(app.screen().matches("role:tab[grace@example.org]").unwrap());
     assert!(app.screen().shows("Messages you send show up here."));
 
     app.hover(SHOW_SIDEBAR).unwrap();
@@ -399,7 +436,7 @@ fn the_command_palette_runs_a_command_and_closes() {
 }
 
 #[test]
-fn the_sidebar_adds_an_account_through_the_dialog() {
+fn the_activity_rail_adds_an_account_through_the_dialog() {
     let dir = tempdir().unwrap();
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     add_first_account(&mut app);
@@ -409,9 +446,10 @@ fn the_sidebar_adds_an_account_through_the_dialog() {
     app.type_text(ADDRESS, "ada@example.org").unwrap();
     app.press(ADD).unwrap();
 
-    app.wait_for("text:ada@example.org").unwrap();
+    app.wait_for("role:tab[ada@example.org]").unwrap();
     app.wait_for_gone(ADDRESS, GONE).unwrap();
-    assert!(app.screen().matches("text:grace@example.org").unwrap());
+    assert!(app.screen().matches("role:tab[grace@example.org]").unwrap());
+    assert!(app.screen().selected("role:tab[All accounts]").unwrap());
 }
 
 #[test]

@@ -67,15 +67,18 @@ impl Store {
         }
     }
 
-    /// Up to 100 local text matches across accounts, newest first. A blank
-    /// term has no matches. Body text is searchable once downloaded.
-    pub(crate) async fn search(self, term: &str) -> Result<Vec<MessageSummary>, Message> {
+    /// Apply the account scope before limiting local text matches to the newest 100.
+    pub(crate) async fn search(
+        self,
+        term: &str,
+        account: Option<AccountId>,
+    ) -> Result<Vec<MessageSummary>, Message> {
         let term = term.trim();
         if term.is_empty() {
             return Ok(Vec::new());
         }
         let search = Search {
-            scope: SearchScope::All,
+            scope: account.map_or(SearchScope::All, SearchScope::Account),
             criteria: SearchCriteria {
                 text: Some(term.to_owned()),
                 ..SearchCriteria::default()

@@ -135,6 +135,40 @@ impl Store {
         })
     }
 
+    pub(crate) fn folder_account(self, id: MailboxId) -> Option<AccountId> {
+        self.mailboxes.with(|folders| {
+            folders
+                .iter()
+                .find(|folder| folder.id == id)
+                .map(|folder| folder.account)
+        })
+    }
+
+    pub(crate) fn first_visible_folder(self, account: AccountId) -> Option<MailboxId> {
+        self.mailboxes.with(|folders| {
+            folders
+                .iter()
+                .filter(|folder| folder.account == account && visible_in_sidebar(folder))
+                .min_by_key(|folder| {
+                    (
+                        crate::nav::folder_sort_rank(folder),
+                        &folder.path,
+                        folder.id,
+                    )
+                })
+                .map(|folder| folder.id)
+        })
+    }
+
+    pub(crate) fn inbox_unread(self, account: AccountId) -> u32 {
+        self.mailboxes.with(|folders| {
+            folders
+                .iter()
+                .filter(|folder| folder.account == account && folder.role == MailboxRole::Inbox)
+                .fold(0_u32, |sum, folder| sum.saturating_add(folder.unread))
+        })
+    }
+
     pub(crate) fn managed_folder(self, id: MailboxId) -> Option<Mailbox> {
         self.mailboxes
             .with(|folders| folders.iter().find(|folder| folder.id == id).cloned())

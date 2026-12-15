@@ -449,45 +449,157 @@ pub(crate) fn theme_toggle_pill(
         )
 }
 
+/// A second, independent roving group for mail scope. Only this part scrolls.
+pub(crate) fn account_switcher(
+    unified: impl Fn() -> bool + Copy + 'static,
+    on_unified: impl Fn() + 'static,
+    accounts: impl IntoElement,
+    on_add: impl Fn() + 'static,
+) -> impl IntoElement {
+    let all = rail_tab(tr("mail.all_accounts"), unified, on_unified)
+        .tooltip(tip(tr("mail.all_accounts"), Placement::Right))
+        .child(icon(Icon::Inbox, IconSize::Nav).text_color(move || {
+            if unified() {
+                theme().sidebar_primary
+            } else {
+                theme().muted_foreground
+            }
+        }));
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .mt_1()
+        .pt_1()
+        .border_t(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .items_center()
+                    .gap_1()
+                    .child(rail_tabs("sidebar.accounts").child(all).child(accounts))
+                    .child(
+                        sized_icon_button(ButtonSize::Md, Icon::Plus, tr("accounts.add"))
+                            .size(ACTIVITY_ITEM)
+                            .tooltip(tip(tr("accounts.add"), Placement::Right))
+                            .on_press(on_add),
+                    ),
+            ),
+        )
+}
+
+pub(crate) fn account_tab(
+    label: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    unread: impl Fn() -> u32 + Copy + 'static,
+    on_select: impl Fn() + 'static,
+    actions: impl IntoIterator<Item = AnyElement>,
+) -> impl IntoElement {
+    // Keep the tab itself in the roving group, not in the menu's trigger slot.
+    let open = signal(false);
+    let menu = super::context_menu(super::provider_badge(label, px(20.0)))
+        .open(move || Some(open.get()))
+        .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
+            if let nsh_base::ContextMenuEvents::OpenChange(next, _) = event {
+                open.set(*next);
+            }
+        })
+        .children(actions);
+    let reduced = reduce_motion();
+    rail_tab(label, selected, on_select)
+        .on_context_menu(move |_: &nsh_core::ContextMenuEvent| open.set(true))
+        .tooltip(tip(
+            move || {
+                let count = unread();
+                if count == 0 {
+                    label()
+                } else {
+                    format!(
+                        "{} · {}",
+                        label(),
+                        nsh_core::t!("mail.unread_count", count = count)
+                    )
+                }
+            },
+            Placement::Right,
+        ))
+        .accessibility_value(move || super::unread_value(unread()))
+        .child(menu)
+        .child(settle(
+            view()
+                .absolute()
+                .right(px(2.0))
+                .top(px(2.0))
+                .size(super::tokens::UNREAD_DOT)
+                .rounded_full()
+                .bg(move || theme().primary)
+                .accessibility_elements_hidden(true)
+                .opacity(move || if unread() > 0 { 1.0_f32 } else { 0.0 }),
+            reduced,
+        ))
+}
+
+fn rail_tabs(name: &'static str) -> nsh_base::TabsElement {
+    tabs()
+        .orientation(Axis::Vertical)
+        .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
+        .w(ACTIVITY_ITEM)
+        .gap_1()
+        .indicator_style(|s: StyleRefinement| {
+            s.left(px(0.0))
+                .right(px(0.0))
+                .rounded(move || theme().radius)
+                .bg(move || theme().sidebar_accent)
+        })
+}
+
+fn rail_tab(
+    label: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    settle(
+        tab()
+            .selected(selected)
+            .on_press(on_select)
+            .accessibility_label(move || Some(SharedString::from(label())))
+            .size(ACTIVITY_ITEM)
+            .items_center()
+            .justify_center()
+            .rounded(move || theme().radius)
+            .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+            .active(|s| s.bg(move || theme().sidebar_accent))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+        reduce_motion(),
+    )
+}
+
 /// The activity bar: `top` places from the window's top, `tools` utility
 /// controls above `bottom` places at its foot.
 pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     name: &'static str,
     top: impl IntoReactive<Vec<Activity<T>>>,
+    middle: impl IntoElement,
     tools: impl IntoElement,
     bottom: impl IntoReactive<Vec<Activity<T>>>,
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
     let prefs = use_preferences();
-    let reduced = reduce_motion();
     let make_row = move |entry: ReadSignal<Activity<T>>| {
         let Activity { value, glyph, .. } = entry.get_untracked();
         let current = move || selected() == value;
-        let label_for_a11y = move || Some(entry.with(|a| a.label.resolve()));
-        let label_for_tip = move || entry.with(|a| a.label.resolve().to_string());
-        settle(
-            tab()
-                .selected(current)
-                .on_press(move |_: &()| on_select(value))
-                .accessibility_label(label_for_a11y)
-                .tooltip(tip(label_for_tip, Placement::Right))
-                .size(ACTIVITY_ITEM)
-                .items_center()
-                .justify_center()
-                .rounded(move || theme().radius)
-                .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
-                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
-            reduced,
-        )
-        .child(icon(glyph, IconSize::Nav).text_color(move || {
-            if current() {
-                theme().sidebar_primary
-            } else {
-                theme().muted_foreground
-            }
-        }))
-        .into_element()
+        let label = move || entry.with(|a| a.label.resolve().to_string());
+        rail_tab(label, current, move || on_select(value))
+            .tooltip(tip(label, Placement::Right))
+            .child(icon(glyph, IconSize::Nav).text_color(move || {
+                if current() {
+                    theme().sidebar_primary
+                } else {
+                    theme().muted_foreground
+                }
+            }))
+            .into_element()
     };
     view()
         .w(ACTIVITY_BAR_WIDTH)
@@ -499,24 +611,14 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
         .border_r(HAIRLINE)
         .border_color(move || theme().border)
         .child(
-            tabs()
-                .orientation(Axis::Vertical)
-                .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
+            rail_tabs(name)
                 .flex_1()
-                .w(ACTIVITY_ITEM)
-                .gap_1()
-                .indicator_style(|s: StyleRefinement| {
-                    s.left(px(0.0))
-                        .right(px(0.0))
-                        .rounded(move || theme().radius)
-                        .bg(move || theme().sidebar_accent)
-                })
                 .child(each(
                     top,
                     |item: &Activity<T>| item.value,
                     move |entry, _| make_row(entry),
                 ))
-                .child(view().flex_1())
+                .child(middle)
                 .child(tools)
                 .child(each(
                     bottom,
