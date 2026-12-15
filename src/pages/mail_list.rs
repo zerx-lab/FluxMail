@@ -862,6 +862,10 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     let compact = untracked(|| list.mail_list_only());
     // The header's commands share one capsule, like the reader's toolbar.
     let actions = ui::reader::toolbar_group()
+        .flex_wrap()
+        .justify_end()
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
         .child(batch::select_button(list))
         .child(list.layout.map(|layout| {
             let (glyph, label) = if compact {

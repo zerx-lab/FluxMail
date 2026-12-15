@@ -11,12 +11,13 @@ use fluxmail_proto::{
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
-    Size,
+    Bounds, Points, Size,
+    geometry::point,
     platform::{Idiom, Os},
     prelude::px,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DialogAnswer, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use tempfile::tempdir;
 
 const ACCOUNT_MENU: &str = "role:button[Actions for ada@example.org]";
@@ -100,7 +101,7 @@ fn local_folder(
         .id
 }
 
-fn pop_inbox(cache: &mut SqliteStorage, account: AccountId) {
+fn pop_inbox(cache: &mut SqliteStorage, account: AccountId) -> MailboxId {
     cache
         .insert_mailbox(
             account,
@@ -113,7 +114,9 @@ fn pop_inbox(cache: &mut SqliteStorage, account: AccountId) {
                 parent_remote: None,
             },
         )
-        .unwrap();
+        .unwrap()
+        .mailbox
+        .id
 }
 
 fn add_unread(cache: &mut SqliteStorage, folder: MailboxId, subject: &str) {
@@ -155,6 +158,22 @@ fn create(app: &mut Headless, name: &str) {
     app.type_text(NAME, name).unwrap();
     app.press("role:button[Create folder]").unwrap();
     app.wait_for(MANAGE).unwrap();
+}
+
+fn bounds(app: &Headless, selector: &str) -> Bounds<Points> {
+    app.screen().layout(selector).unwrap().unwrap().bounds
+}
+
+fn add_unread_messages(cache: &mut SqliteStorage, folder: MailboxId, count: u32) {
+    let messages = (0..count)
+        .map(|index| NewMessage {
+            uid: index + 1,
+            subject: format!("A note {}", index + 1),
+            ..NewMessage::default()
+        })
+        .collect();
+    cache.insert_messages(folder, messages).unwrap();
+    cache.set_mailbox_counts(folder, count, count).unwrap();
 }
 
 #[test]
@@ -451,6 +470,19 @@ fn gmail_folder_color_survives_reopening_and_can_be_cleared() {
     actions(&mut app, "Projects");
     assert!(!app.screen().matches("text:Unsubscribe").unwrap());
     app.press("text:Folder color…").unwrap();
+    app.press_key("right").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("role:radio[Red]")
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for(MANAGE).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Folder color…").unwrap();
+    app.press("text:Folder color…").unwrap();
     app.press("role:radio[Green]").unwrap();
     app.press("role:button[Save color]").unwrap();
     app.wait_for(MANAGE).unwrap();
@@ -470,19 +502,6 @@ fn gmail_folder_color_survives_reopening_and_can_be_cleared() {
     actions(&mut app, "Projects");
     app.press("text:Folder color…").unwrap();
     assert_eq!(
-    app.press_key("right").unwrap();
-    assert_eq!(
-        app.screen()
-            .accessibility_state("role:radio[Red]")
-            .unwrap()
-            .checked,
-        Some(nsh_core::Checked::True)
-    );
-    app.press_key("escape").unwrap();
-    app.wait_for(MANAGE).unwrap();
-    app.press_key("enter").unwrap();
-    app.wait_for("text:Folder color…").unwrap();
-    app.press("text:Folder color…").unwrap();
         app.screen()
             .accessibility_state("role:radio[Green]")
             .unwrap()
@@ -648,13 +667,166 @@ fn imap_quota_can_be_opened_and_retried_when_the_account_needs_credentials() {
     app.wait_for("role:header[Storage quota]").unwrap();
     let error = "id:folder-quota >> text:The account needs its password again.";
     app.wait_for(error).unwrap();
-    app.press("role:button[Refresh quota]").unwrap();
-    app.wait_for(error).unwrap();
-    app.press("role:button[Back to folders]").unwrap();
-    app.wait_for(MANAGE).unwrap();
-}
     app.press_key("enter").unwrap();
     app.wait_for(MANAGE).unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("role:header[Storage quota]").unwrap();
     app.wait_for(error).unwrap();
+    app.press("role:button[Refresh quota]").unwrap();
+    app.wait_for(error).unwrap();
+    app.press("role:button[Back to folders]").unwrap();
+    app.wait_for(MANAGE).unwrap();
+}
+
+#[test]
+fn account_row_exposes_expansion_and_unread_and_keeps_its_menu_when_collapsed() {
+    const LONG: &str = "Ada Lovelace Senior Correspondent";
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, LONG, "ada@example.org", pop());
+        let inbox = pop_inbox(&mut cache, ada);
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        add_unread_messages(&mut cache, inbox, 4);
+    }
+    let mut app = desktop(dir.path());
+    let row = format!("id:pane-sidebar >> role:button[{LONG}]");
+    app.wait_for(&row).unwrap();
+
+    let state = app.screen().accessibility_state(&row).unwrap();
+    assert_eq!(state.expanded, Some(true));
+    let node = app
+        .screen()
+        .accessibility(Some(row.as_str()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(node.name, LONG);
+    assert_eq!(node.value.as_deref(), Some("4 unread"));
+
+    app.press(&row).unwrap();
+    app.wait_for_gone(PROJECTS, GONE).unwrap();
+    let state = app.screen().accessibility_state(&row).unwrap();
+    assert_eq!(state.expanded, Some(false));
+    let node = app
+        .screen()
+        .accessibility(Some(row.as_str()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(node.value.as_deref(), Some("4 unread"));
+
+    app.press(ACCOUNT_MENU).unwrap();
+    app.wait_for("text:Manage folders…").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:Manage folders…", GONE).unwrap();
+    app.press(&row).unwrap();
+    app.wait_for(PROJECTS).unwrap();
+    let state = app.screen().accessibility_state(&row).unwrap();
+    assert_eq!(state.expanded, Some(true));
+}
+
+#[test]
+fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
+    const LONG: &str = "Ada Lovelace Senior Correspondent";
+    const SIDEBAR: &str = "id:pane-sidebar";
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+    const SIDEBAR_HANDLE: &str = "role:adjustable[Column width] >> nth=0";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, LONG, "ada@example.org", pop());
+        let inbox = pop_inbox(&mut cache, ada);
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        add_unread_messages(&mut cache, inbox, 4);
+    }
+    let mut app = desktop(dir.path());
+    let row = format!("id:pane-sidebar >> role:button[{LONG}]");
+    let count = format!("{row} >> text:4");
+    app.wait_for(&row).unwrap();
+
+    app.drag(
+        SIDEBAR_HANDLE,
+        point(px(-400.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_until("the sidebar reaches its minimum width", GONE, |screen| {
+        screen
+            .layout(SIDEBAR)
+            .ok()
+            .flatten()
+            .is_some_and(|layout| layout.bounds.size.width.0 <= 168.5)
+    })
+    .unwrap();
+
+    let sidebar = bounds(&app, SIDEBAR);
+    assert!((sidebar.size.width.0 - 168.0).abs() < 0.5);
+    let row_bounds = bounds(&app, &row);
+    let more_bounds = bounds(&app, ACCOUNT_MENU);
+    let count_bounds = bounds(&app, &count);
+    let sidebar_left = sidebar.origin.x.0;
+    let sidebar_right = sidebar_left + sidebar.size.width.0;
+    let row_left = row_bounds.origin.x.0;
+    let row_right = row_left + row_bounds.size.width.0;
+    let more_left = more_bounds.origin.x.0;
+    let more_right = more_left + more_bounds.size.width.0;
+    let count_left = count_bounds.origin.x.0;
+    let count_right = count_left + count_bounds.size.width.0;
+    assert!(row_left >= sidebar_left - 0.5);
+    assert!(row_right <= sidebar_right + 0.5);
+    assert!(row_right <= more_left + 0.5);
+    assert!(more_right <= sidebar_right + 0.5);
+    assert!(count_left >= row_left - 0.5);
+    assert!(count_right <= row_right - 30.0);
+
+    app.press(ACCOUNT_MENU).unwrap();
+    app.wait_for("text:Manage folders…").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:Manage folders…", GONE).unwrap();
+    app.press(&row).unwrap();
+    app.wait_for_gone(PROJECTS, GONE).unwrap();
+}
+
+#[test]
+fn gmail_categories_disclosure_exposes_expanded_state() {
+    const CATEGORIES: &str = "id:pane-sidebar >> role:button[Categories]";
+    const IMPORTANT: &str = "id:pane-sidebar >> role:button[Important]";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(
+            &mut cache,
+            "Ada",
+            "ada@example.org",
+            ServerSettings::Gmail(GmailSettings::default()),
+        );
+        cache
+            .insert_mailbox(
+                ada,
+                &MailboxRecord {
+                    remote: "ALL".to_owned(),
+                    path: vec!["All Mail".to_owned()],
+                    role: MailboxRole::All,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(CATEGORIES).unwrap();
+    let state = app.screen().accessibility_state(CATEGORIES).unwrap();
+    assert_eq!(state.expanded, Some(false));
+    app.press(CATEGORIES).unwrap();
+    let state = app.screen().accessibility_state(CATEGORIES).unwrap();
+    assert_eq!(state.expanded, Some(true));
+    app.wait_for(IMPORTANT).unwrap();
+    app.press(CATEGORIES).unwrap();
+    let state = app.screen().accessibility_state(CATEGORIES).unwrap();
+    assert_eq!(state.expanded, Some(false));
+    app.wait_for_gone(IMPORTANT, GONE).unwrap();
+}

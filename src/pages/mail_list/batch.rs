@@ -560,6 +560,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .min_w(px(0.0))
                 .flex_shrink(1.0)
                 .child(
                     ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
@@ -654,7 +655,10 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                     ));
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
                         .gap_0p5()
                         .child(
                             toolbar::read_button(move || seen.get())

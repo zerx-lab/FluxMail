@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use nsh_base::{
-    ColumnVisibility, HandleEdge, PANEL_MIN_SIZE, ResizeHandleContext,
+    ColumnVisibility, HandleEdge, ResizeHandleContext,
     dock::{DockAreaLayout, DockLayout, DockNode, DockPanel},
     dock_area, resize_handle, split_view,
 };
@@ -34,6 +34,14 @@ const LIST: &str = "list";
 const DETAIL: &str = "detail";
 /// Class for column resize handle grips: hidden until hovered or dragged.
 const HANDLE_THUMB_CLASS: &str = "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
+/// The least width the desktop mail sidebar keeps while dragged: enough for
+/// an account row's provider mark, a readable part of its name, its unread
+/// count, disclosure chevron and actions menu trigger.
+const SIDEBAR_MIN_WIDTH: Points = px(168.0);
+/// Leave space for the list controls and a complete attachment card with
+/// reader gutters. The dock's 100pt default cannot fit either.
+const LIST_MIN_WIDTH: Points = px(248.0);
+const DETAIL_MIN_WIDTH: Points = px(280.0);
 
 /// Platform split view on mobile: the platform owns how the columns
 /// present themselves, and the page follows its visibility changes.
@@ -66,6 +74,7 @@ pub(crate) fn desktop_columns(
         layout,
         sidebar_open,
         sidebar,
+        || true,
         desktop_dock(layout, list, detail),
     )
 }
@@ -82,6 +91,7 @@ pub(crate) fn desktop_mail_columns(
         layout,
         sidebar_open,
         sidebar,
+        move || !layout.mail_list_only(),
         when(
             move || layout.mail_list_only(),
             move || view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(list()),
@@ -94,6 +104,7 @@ fn desktop_shell(
     layout: ColumnLayout,
     sidebar_open: impl Fn() -> bool + Copy + 'static,
     sidebar: impl Fn() -> AnyElement + 'static,
+    split: impl Fn() -> bool + Copy + 'static,
     center: impl IntoElement,
 ) -> AnyElement {
     let reduced = reduce_motion();
@@ -102,12 +113,20 @@ fn desktop_shell(
     let sidebar_ref = element_ref();
     let mounted = follow_sidebar_open(sidebar_open, sidebar_ref);
 
+    let sidebar_width = move |raw| {
+        let reserve = if split() {
+            LIST_MIN_WIDTH + DETAIL_MIN_WIDTH
+        } else {
+            LIST_MIN_WIDTH
+        };
+        fit_column(raw, SIDEBAR_MIN_WIDTH, area_width.get(), reserve)
+    };
     let expanded_width = move || {
         let raw = match drag.get() {
             Some((_, raw)) => raw,
             None => layout.widths().sidebar.map_or(SIDEBAR_WIDTH, px),
         };
-        clamp_sidebar_width(raw, area_width.get())
+        sidebar_width(raw)
     };
 
     let sidebar_handle = move || {
@@ -135,7 +154,7 @@ fn desktop_shell(
                     return;
                 };
                 drag.set(None);
-                let width = clamp_sidebar_width(from + *offset, area_width.get_untracked());
+                let width = untracked(|| sidebar_width(from + *offset));
                 let previous = untracked(|| layout.widths());
                 layout.set_widths(ColumnWidths {
                     sidebar: Some(width.0),
@@ -192,9 +211,14 @@ fn desktop_dock(
     detail: impl Fn() -> AnyElement + 'static,
 ) -> impl IntoElement {
     let base = desktop_layout();
-    let shown = computed(move || at_list_width(&base, layout.widths().list));
+    let width = signal(Points::ZERO);
+    let fit_list = move |raw| fit_column(raw, LIST_MIN_WIDTH, width.get(), DETAIL_MIN_WIDTH);
+    let shown = computed(move || {
+        let list = fit_list(layout.widths().list.map_or(LIST_WIDTH, px));
+        at_list_width(&base, list)
+    });
     let reduced = reduce_motion();
-    dock_area()
+    let dock = dock_area()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
@@ -220,9 +244,15 @@ fn desktop_dock(
             let previous = untracked(|| layout.widths());
             layout.set_widths(ColumnWidths {
                 sidebar: previous.sidebar,
-                list: list_size(&next.center).map(|width| width.0),
+                list: list_size(&next.center).map(|raw| untracked(|| fit_list(raw)).0),
             });
-        })
+        });
+    view()
+        .flex_1()
+        .min_w(Points::ZERO)
+        .min_h(Points::ZERO)
+        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width))
+        .child(dock)
 }
 
 /// Keeps the sidebar mounted while its closing width reveal animates, and
@@ -262,16 +292,14 @@ fn follow_sidebar_open(
     mounted
 }
 
-/// Clamps the sidebar width to `PANEL_MIN_SIZE` and leaves at least
-/// `PANEL_MIN_SIZE` for the center panes.
-fn clamp_sidebar_width(raw: Points, area_width: Points) -> Points {
-    let min = PANEL_MIN_SIZE;
-    let max = if area_width > Points::ZERO {
-        (area_width - PANEL_MIN_SIZE).max(min)
+/// Window resizes constrain the visible width without overwriting the
+/// preferred one. Only an explicit drag saves a new width.
+fn fit_column(raw: Points, min: Points, available: Points, reserve: Points) -> Points {
+    if available > Points::ZERO {
+        raw.clamp(min, (available - reserve).max(min))
     } else {
         raw.max(min)
-    };
-    raw.clamp(min, max)
+    }
 }
 
 /// The desktop center layout at the default widths. Its ids are assigned once
@@ -284,10 +312,10 @@ fn desktop_layout() -> DockAreaLayout {
 }
 
 /// `base` with the saved list width applied.
-fn at_list_width(base: &DockAreaLayout, list_width: Option<f32>) -> DockAreaLayout {
+fn at_list_width(base: &DockAreaLayout, list_width: Points) -> DockAreaLayout {
     let mut layout = base.clone();
-    if let (Some(size), Some(width)) = (list_size_mut(&mut layout.center), list_width) {
-        *size = Some(px(width));
+    if let Some(size) = list_size_mut(&mut layout.center) {
+        *size = Some(list_width);
     }
     layout
 }

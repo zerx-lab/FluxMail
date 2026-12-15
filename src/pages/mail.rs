@@ -312,6 +312,8 @@ fn account_section(
         label,
         || false,
     )
+    .expanded(move || Some(expanded()))
+    .accessibility_value(move || ui::unread_value(account_unread()))
     .child(ui::count_badge(std::rc::Rc::new(account_unread)))
     .child(ui::disclosure_chevron(expanded))
     .on_press(toggle_expanded);
@@ -372,6 +374,7 @@ fn gmail_categories(nav: Nav, all: MailboxId) -> impl IntoElement {
     view()
         .child(
             ui::sidebar_row(Icon::List, tr("mail.gmail.categories"), || false)
+                .expanded(move || Some(expanded.get()))
                 .child(ui::disclosure_chevron(move || expanded.get()))
                 .on_press(move || expanded.update(|open| *open = !*open)),
         )

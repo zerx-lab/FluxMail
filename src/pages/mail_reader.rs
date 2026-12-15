@@ -612,6 +612,8 @@ fn selected_message(
             move || prefs.set_show_translation_button(!prefs.show_translation_button()),
         ));
     let inspect = styled::toolbar_group()
+        .max_w(percentage(1.0))
+        .flex_wrap()
         .child(dynamic(move || {
             folders.with(|f| f.junk_action).map(|junk| {
                 let (icon, label) = if junk {
@@ -2520,6 +2522,7 @@ fn recipient_cards(recipients: &[Correspondent]) -> Option<AnyElement> {
                 Some(
                     view()
                         .min_w(px(0.0))
+                        .max_w(percentage(1.0))
                         .flex_row()
                         .items_center()
                         .child(person_card(person.clone()))

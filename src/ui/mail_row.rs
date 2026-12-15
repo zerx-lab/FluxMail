@@ -120,7 +120,9 @@ fn desktop_message_row(
                         )
                         .child(
                             text(move || data.with(|data| data.date.clone()))
-                                .flex_shrink(0.0)
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0)
+                                .truncate()
                                 .text_xs()
                                 .tabular_nums()
                                 .text_color(move || theme().muted_foreground),
@@ -189,8 +191,10 @@ fn desktop_message_row(
                                         data.with(|data| data.account.clone().unwrap_or_default())
                                     })
                                     .max_w(ACCOUNT_WIDTH)
-                                    .flex_shrink(0.0)
-                                    .truncate()
+                                    .min_w(px(0.0))
+                                    .flex_shrink(1.0)
+                                    .number_of_lines(1u32)
+                                    .text_overflow(nsh_core::EllipsizeMode::Middle)
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground.opacity(0.75))
                                 },
@@ -253,7 +257,9 @@ fn touch_message_row(
                         )
                         .child(
                             text(move || data.with(|data| data.date.clone()))
-                                .flex_shrink(0.0)
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0)
+                                .truncate()
                                 .text_xs()
                                 .tabular_nums()
                                 .text_color(move || theme().muted_foreground),
@@ -299,7 +305,8 @@ fn touch_message_row(
                     move || data.with(|data| data.account.is_some()),
                     move || {
                         text(move || data.with(|data| data.account.clone().unwrap_or_default()))
-                            .truncate()
+                            .number_of_lines(1u32)
+                            .text_overflow(nsh_core::EllipsizeMode::Middle)
                             .text_xs()
                             .text_color(move || theme().muted_foreground.opacity(0.8))
                     },
@@ -376,6 +383,7 @@ pub(crate) fn mail_row_selection(
 
 const COLUMN_GAP: Points = px(8.0);
 const CORRESPONDENT_WIDTH: Points = px(144.0);
+const SUBJECT_BASE_WIDTH: Points = px(120.0);
 const ACCOUNT_WIDTH: Points = px(96.0);
 const DATE_WIDTH: Points = px(96.0);
 const STATUS_ICON_WIDTH: Points = px(16.0);
@@ -422,7 +430,8 @@ fn column_message_row(
         .child(
             text(move || data.with(|data| data.correspondent.clone()))
                 .w(CORRESPONDENT_WIDTH)
-                .flex_shrink(0.0)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
                 .truncate()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
@@ -431,8 +440,10 @@ fn column_message_row(
         )
         .child(
             text(move || data.with(|data| data.subject.clone()))
-                .flex_1()
+                .w(SUBJECT_BASE_WIDTH)
                 .min_w(px(0.0))
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
                 .truncate()
                 .text_sm()
                 .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
@@ -444,8 +455,10 @@ fn column_message_row(
                 move || {
                     text(account)
                         .w(ACCOUNT_WIDTH)
-                        .flex_shrink(0.0)
-                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .number_of_lines(1u32)
+                        .text_overflow(nsh_core::EllipsizeMode::Middle)
                         .text_xs()
                         .text_color(move || theme().muted_foreground)
                 },
@@ -467,7 +480,8 @@ fn column_message_row(
         .child(
             text(move || data.with(|data| data.date.clone()))
                 .w(DATE_WIDTH)
-                .flex_shrink(0.0)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
                 .truncate()
                 .text_xs()
                 .text_right()
@@ -504,8 +518,10 @@ fn column_message_row(
                 .child(
                     text(account)
                         .w(CORRESPONDENT_WIDTH)
-                        .flex_shrink(0.0)
-                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .number_of_lines(1u32)
+                        .text_overflow(nsh_core::EllipsizeMode::Middle)
                         .text_xs(),
                 )
                 .child(text(preview).flex_1().min_w(px(0.0)).truncate().text_xs())

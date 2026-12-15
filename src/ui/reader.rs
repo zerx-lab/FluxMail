@@ -144,8 +144,12 @@ pub(crate) fn delete_button(name: impl Fn() -> String + Copy + 'static) -> Butto
     toolbar_button(|| (Icon::Trash, Some(theme().destructive)), name)
 }
 
-/// One scroll owner holds the envelope, header-level security notices, hairline
-/// trust boundary, body and conversation, centered at a comfortable width.
+fn reading_column() -> View {
+    view().w_full().max_w(READING_MAX_WIDTH).self_center()
+}
+
+/// One vertical scroll owner for the whole message. Only the sender's HTML
+/// can use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents.
 pub(crate) fn message(
     hovered: Signal<Option<SharedString>>,
@@ -158,23 +162,21 @@ pub(crate) fn message(
         view()
             .w_full()
             .flex_grow(1.0)
-            .max_w(READING_MAX_WIDTH)
-            .self_center()
             .gap_4()
-            .px_8()
+            .px(GUTTER)
             .pt_6()
             .pb_safe_area_plus(px(32.0))
             .when(!reduce_motion(), |column| {
                 column.bind_motion(&motion().entering(fade_in(FAST_MS)))
             })
-            .child(view().gap_3().child(envelope).child(notices))
+            .child(reading_column().gap_3().child(envelope).child(notices))
             .child(view().h(HAIRLINE).bg(move || theme().border))
             .child(
                 view()
                     .flex_grow(1.0)
                     .gap_4()
                     .child(body)
-                    .child(conversation),
+                    .child(reading_column().child(conversation)),
             ),
     );
     view()
@@ -491,14 +493,16 @@ pub(crate) fn person_copy_button(on_copy: impl Fn(CopyDone) + 'static) -> Button
 /// MIME text is passed straight to the native text element, with no markup or
 /// automatic links. Make the whole body selectable and leave line breaks intact.
 pub(crate) fn plain_text(value: SharedString) -> impl IntoElement {
-    text(value)
-        .text_base()
-        .line_height(LineHeight::Multiple(1.6))
-        .selectable(true)
-        .text_color(move || theme().card_foreground)
+    reading_column().child(
+        text(value)
+            .text_base()
+            .line_height(LineHeight::Multiple(1.6))
+            .selectable(true)
+            .text_color(move || theme().card_foreground),
+    )
 }
 
-/// The reply bar's send button, with a pointer.
+/// The reply bar's open-composer button, with a pointer.
 const QUICK_REPLY_BUTTON: Points = px(26.0);
 
 /// The download button at the end of an attachment's card.
@@ -831,6 +835,7 @@ pub(crate) fn translation_banner(
                 )
                 .child(
                     text(summary)
+                        .flex_shrink(1.0)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().card_foreground),
@@ -912,17 +917,19 @@ pub(crate) fn attachments_section(
             )
         }
     };
-    view()
+    reading_column()
         .gap_2p5()
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     view()
                         .flex_row()
+                        .flex_shrink(1.0)
                         .items_center()
                         .gap_1p5()
                         .child(
@@ -931,6 +938,7 @@ pub(crate) fn attachments_section(
                         )
                         .child(
                             text(heading)
+                                .flex_shrink(1.0)
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .tabular_nums()
@@ -1041,8 +1049,9 @@ pub(crate) fn attachment_card(
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1p5()
+                        .gap_x_1p5()
                         .child(
                             text(data.size_text)
                                 .text_xs()
@@ -1118,6 +1127,7 @@ pub(crate) fn attachment_card(
         .flex_row()
         .items_center()
         .w(ATTACHMENT_CARD_WIDTH)
+        .max_w(percentage(1.0))
         // Where one column shows at a time a card is alone on its line,
         // and takes it.
         .flex_grow(move || {

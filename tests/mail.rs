@@ -473,6 +473,58 @@ fn the_columns_open_again_at_the_widths_they_were_dragged_to() {
 }
 
 #[test]
+fn oversized_drag_and_window_resize_keep_both_center_columns_usable() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    add_first_account(&mut app);
+    let list = "id:pane-mailbox";
+    let reader = "id:pane-reader";
+    let drag = |app: &mut Headless, index: usize, dx: f32| {
+        app.drag(
+            &format!("{COLUMN_HANDLE} >> nth={index}"),
+            point(px(dx), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+    };
+    drag(&mut app, 1, 200.0);
+    let preferred = bounds(app.screen(), list).size.width;
+    assert!(preferred > px(500.0));
+    app.set_viewport(Size::new(px(900.0), px(800.0))).unwrap();
+    app.wait_until("room for the reader", GONE, |s| {
+        bounds(s, list).size.width < preferred && bounds(s, reader).size.width >= px(279.0)
+    })
+    .unwrap();
+    app.set_viewport(Size::new(px(1200.0), px(800.0))).unwrap();
+    app.wait_until("restore preferred width", GONE, |s| {
+        bounds(s, list).size.width == preferred
+    })
+    .unwrap();
+    drag(&mut app, 1, -800.0);
+    app.wait_until("list controls remain usable", GONE, |s| {
+        let width = bounds(s, list).size.width;
+        width < preferred && width >= px(247.0)
+    })
+    .unwrap();
+    drag(&mut app, 0, 900.0);
+    app.wait_until("sidebar leaves room for both panes", GONE, |s| {
+        bounds(s, "id:pane-sidebar").size.width > px(500.0)
+            && bounds(s, list).size.width >= px(247.0)
+            && bounds(s, reader).size.width >= px(279.0)
+    })
+    .unwrap();
+    let field = bounds(app.screen(), "label:Search mail");
+    let mailbox = bounds(app.screen(), list);
+    assert!(field.size.width > px(100.0));
+    assert!(field.origin.x + field.size.width <= mailbox.origin.x + mailbox.size.width);
+    app.type_text("label:Search mail", "observatory").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Search mail").unwrap(),
+        Some("observatory")
+    );
+}
+
+#[test]
 fn a_phone_shows_one_column_and_the_way_back() {
     let dir = tempdir().unwrap();
     let mut app = phone(dir.path());
