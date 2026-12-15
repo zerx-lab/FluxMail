@@ -1108,8 +1108,21 @@ pub(crate) fn html_body(
     let wide = computed(move || viewport.get() > 0.0 && limit.get() > 0.0);
     let animated = !reduce_motion();
     let page = move |direction: f32| {
-        let step = viewport.get_untracked() * 0.9;
-        let x = (offset.get_untracked() + direction * step).clamp(0.0, limit.get_untracked());
+        // Keep some context between pages, but don't require a separate
+        // press for a last sliver narrower than the reading margin.
+        let width = viewport.get_untracked();
+        let step = width * 0.9;
+        let current = offset.get_untracked();
+        let edge = if direction > 0.0 {
+            limit.get_untracked()
+        } else {
+            0.0
+        };
+        let x = if (edge - current).abs() <= (step + GUTTER.0).min(width) {
+            edge
+        } else {
+            current + direction * step
+        };
         scroller.scroll_to(point(px(x), Points::ZERO), animated);
     };
     let document = web_view_html(html_doc, None)

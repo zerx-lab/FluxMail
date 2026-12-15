@@ -268,7 +268,16 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     app.set_viewport(Size::new(px(900.0), px(800.0))).unwrap();
     layout(&app, 1056, 360);
     app.wait_for(RIGHT).unwrap();
-    assert_eq!(bounds(&app, HTML).origin.x, bounds(&app, VIEWPORT).origin.x);
+    let narrow = bounds(&app, VIEWPORT);
+    assert_eq!(bounds(&app, HTML).origin.x, narrow.origin.x);
+    app.press(RIGHT).unwrap();
+    app.wait_until("next page of chart", GONE, |screen| {
+        screen.enabled(LEFT).unwrap_or(false)
+    })
+    .unwrap();
+    let next = bounds(&app, HTML);
+    assert!(app.screen().enabled(RIGHT).unwrap());
+    assert!(next.left() < narrow.left() && next.left() + narrow.size.width > narrow.left());
     app.engine().control().dispatch_event(
         web,
         EventKind::Error,
