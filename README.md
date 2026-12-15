@@ -141,11 +141,16 @@ working; only its contacts fail until the person signs in again. Graph has no co
 
 Discovery can send a domain to a DNS-over-HTTPS resolver and the full email address to Microsoft
 Autodiscover. Microsoft discovery runs after the domain-based lookups.
-The reader waits until you request an unsubscribe before looking up the list's DKIM key.
-One-click unsubscribe verifies the original message's DKIM signature over both unsubscribe headers.
-If verification changes the method you confirmed, FluxMail stops and asks you to review it again.
-The native verifier looks up the signing domain's public key using DNS-over-HTTPS. Ordinary list URLs
-and mailto options remain available when verification fails.
+Sync saves only a hint about the advertised unsubscribe method in the message summary, not the
+recipient's link. The reader checks the original message's DKIM signature over both unsubscribe
+headers only when you request one-click unsubscribe. A failed request never sends mail or opens a
+page automatically. Review and confirm each alternative separately, including all copied recipients.
+FluxMail blocks local destinations and does not offer a blocked link as a browser fallback.
+
+On direct connections, if DNS returns proxy-style addresses in `198.18.0.0/15`, FluxMail asks
+the same DNS-over-HTTPS service used for DKIM for the destination hostname, not the link or token.
+It connects only to checked public addresses and still verifies TLS for the original host.
+With an explicit proxy, the proxy resolves hostnames instead.
 
 If submission loses its connection before the server's answer reaches the client, the outbox keeps
 the message for manual review. Retrying it can deliver another copy. After SMTP confirms acceptance,
