@@ -1,16 +1,14 @@
 //! Compact person rows and contact details, shared by the address book panes.
 
-use nsh_base::{ButtonElement, button, theme};
+use nsh_base::{ButtonElement, theme};
 use nsh_core::{element::set_clipboard_text, prelude::*};
 
 use super::{
     ButtonSize, Icon, IconSize,
     avatar::sender_avatar,
     button::{CopyFeedback, CopyState, copy_button},
-    icon,
-    motion::settle,
-    person_avatar, star_color,
-    tokens::{HAIRLINE, RING_WIDTH},
+    icon, person_avatar, star_color,
+    tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE},
 };
 use crate::i18n::tr;
 
@@ -20,15 +18,14 @@ pub(crate) fn row(
     selected: impl Fn() -> bool + Copy + 'static,
     favorite: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
-    let row = button()
+    super::list::selectable_row(selected)
         .flex_row()
         .items_center()
         .justify_start()
         .gap_3()
-        .px_3()
-        .py_2p5()
-        .rounded(move || theme().radius)
-        .selected(selected)
+        .px_2()
+        .py_2()
+        .when(!is_desktop(), |row| row.py_2p5())
         .accessibility_label(move || {
             let detail = secondary();
             Some(
@@ -40,19 +37,6 @@ pub(crate) fn row(
                 .into(),
             )
         })
-        .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.10)))
-        .hover(move |s| {
-            s.bg(move || {
-                if selected() {
-                    theme().primary.opacity(0.14)
-                } else {
-                    theme().muted.opacity(0.65)
-                }
-            })
-        })
-        .active(|s| s.bg(move || theme().primary.opacity(0.18)))
-        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
-    settle(row, reduce_motion())
         .child(person_avatar(name))
         .child(
             view()
@@ -63,8 +47,9 @@ pub(crate) fn row(
                     text(name)
                         .truncate()
                         .text_sm()
+                        .when(!is_desktop(), |name| name.text_base())
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().card_foreground),
+                        .text_color(move || theme().foreground),
                 )
                 .child(when(
                     move || !secondary().is_empty(),
@@ -86,20 +71,23 @@ pub(crate) fn identity(
     line: String,
     photo: Option<&fluxmail_proto::ContactPhoto>,
 ) -> impl IntoElement {
-    let avatar = name.clone();
+    let avatar = photo.and_then(contact_photo).unwrap_or_else(|| {
+        let initials = name.clone();
+        sender_avatar(move || initials.clone()).into_element()
+    });
     view()
+        .flex_auto()
+        .basis(move || px(208.0 * font_scale()))
         .flex_row()
-        .items_center()
+        .items_start()
         .gap_3()
-        .child(
-            photo
-                .and_then(contact_photo)
-                .unwrap_or_else(|| sender_avatar(move || avatar.clone()).into_element()),
-        )
+        .child(avatar)
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .min_h(ENVELOPE_AVATAR_SIZE)
+                .justify_center()
                 .gap_1()
                 .child(
                     text(name)
@@ -121,8 +109,8 @@ pub(crate) fn contact_photo(photo: &fluxmail_proto::ContactPhoto) -> Option<AnyE
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(
         image(ImageSrc::from(format!("data:{media};base64,{data}")))
-            .size(super::tokens::ENVELOPE_AVATAR_SIZE)
-            .rounded_full()
+            .size(ENVELOPE_AVATAR_SIZE)
+            .rounded(px(ENVELOPE_AVATAR_SIZE.0 * 0.25))
             .overflow_hidden()
             .flex_shrink_0()
             .accessibility_elements_hidden(true)
@@ -149,7 +137,8 @@ pub(crate) fn photo_type(bytes: &[u8]) -> Option<&'static str> {
 
 pub(crate) fn muted(value: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(value)
-        .text_sm()
+        .text_xs()
+        .when(!is_desktop(), |value| value.text_sm())
         .text_color(move || theme().muted_foreground)
 }
 
@@ -165,7 +154,7 @@ pub(crate) fn block(content: impl IntoElement) -> impl IntoElement {
 pub(crate) fn field(
     label: impl IntoReactive<SharedString>,
     value: String,
-    actions: impl IntoElement,
+    actions: View,
 ) -> impl IntoElement {
     let feedback = CopyFeedback::new();
     let copy = copy_button(ButtonSize::Sm, tr("book.copy"), move || feedback.state(())).on_press({
@@ -180,26 +169,44 @@ pub(crate) fn field(
             });
         }
     });
+    // Wrap the value and then its actions independently as the pane narrows.
     view()
-        .gap_1()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .gap_x_4()
+        .gap_y_1()
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    text(label)
-                        .flex_1()
-                        .truncate()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(actions)
-                .child(copy),
+            text(label)
+                .w(px(96.0))
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
         )
         .child(
-            text(value)
-                .text_sm()
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_auto()
+                .basis(move || px(216.0 * font_scale()))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_x_2()
+                .gap_y_1()
+                .child(
+                    text(value)
+                        .flex_auto()
+                        .basis(move || px(160.0 * font_scale()))
+                        .text_sm()
+                        .when(!is_desktop(), |value| value.text_base())
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    actions
+                        .flex_row()
+                        .flex_wrap()
+                        .flex_shrink(1.0)
+                        .items_center()
+                        .gap_1()
+                        .child(copy),
+                ),
         )
 }

@@ -14,7 +14,7 @@ crates/fluxmail-autoconfig  服务器设置发现(内置预设 + Mozilla autocon
 
 src/backend/   Backend trait(协议级,与传输无关)+ LocalBackend(进程内引擎)+ Keychain(系统钥匙串里的账户密码)
 src/store/     Store:唯一的共享状态所有者(signal 私有);Preferences:外观与语言偏好;ColumnLayout:桌面分栏宽度(均存本机 NSH storage)
-src/ui/        令牌、主题分层、标题栏、窗口玻璃、工作台外壳(标签条、活动栏、状态栏)与带样式的控件(nsh_base 行为 + theme() 颜色)
+src/ui/        令牌、主题分层、标题栏、窗口玻璃、工作台外壳(标签条、活动栏)与带样式的控件(nsh_base 行为 + theme() 颜色)
 src/pages/     页面:桌面工作台(邮件 / 联系人 / 设置标签)、邮件分栏、欢迎、设置(账户 / 外观分区)、添加账户对话框;只用 ui 控件,只经 Store / Preferences 读写
 src/commands.rs 命令表:命令面板与快捷键共用的每个动作(标题、分组、快捷键、是否可用、执行)
 src/i18n.rs    locales/ 编进二进制的翻译表与 tr();src/nav.rs 工作台打开的标签与当前标签、当前邮箱、紧凑时显示哪几栏、设置分区、添加账户对话框与命令面板是否打开
@@ -45,57 +45,61 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 (`primary`、`primary-foreground`、`ring`、`sidebar-*`,light / dark 各一份),由 `ui::theme::app_theme` 逐对象合并后
 `set_tokens`。新语义色先写进 `theme.json`,再用 `theme().color("name")`。
 
-桌面标题栏、活动栏、侧栏、列表和设置各自只绘制一层背景，避免叠加不透明度。阅读栏始终使用实色 `card`，
-确保正文对比度。栏间用发丝线分隔。
+桌面用纸白与石墨灰两套中性表面。标题栏、活动栏、侧栏、列表和设置各自只绘制一层背景，玻璃只改变底色的不透明度。
+阅读栏始终使用实色 `card`，不改变发件人的 HTML。栏之间由一侧画一条发丝线，不给并排的栏叠阴影。
+同层内容按 16pt 起始边对齐；图标、日期、未读数各占固定位置。颜色优先用于身份、未读和需要处理的状态，
+不靠满屏高饱和色块区分层级。列表的当前项用浅色整面选区，悬停不冲淡选区，键盘焦点另有外环。
 
 | 角色 | 令牌 | 用在 |
 |---|---|---|
 | 页面底 / 文字 | `background` / `foreground` | 内容栏、页头、标题、选中的标签条标签 |
-| 侧边栏 / 外壳 | `sidebar`、`sidebar_foreground`、`sidebar_accent`(选中底)、`sidebar_primary`(图标) | 邮件侧边栏、设置分区栏、标题栏、活动栏、状态栏 |
+| 侧边栏 / 外壳 | `sidebar`、`sidebar_foreground`、`sidebar_accent`(中性选中底)、`sidebar_primary`(当前图标) | 邮件侧边栏、设置分区栏、活动栏 |
 | 卡片 | `card` / `border` | 欢迎页的选择卡片 |
 | 浮层 | `popover` / `popover_foreground` | 对话框、命令面板、菜单、提示 |
 | 遮罩 | `scrim`(浅色黑 × 0.32,深色黑 × 0.6:两种外观都压暗窗口) | 对话框背后的窗口 |
 | 列表行 | `card` / `card_foreground` | 行底与行标题 |
 | 次要信息 | `muted_foreground` | 地址行、占位符、说明、快捷键、未选中的标签与活动栏图标 |
-| 主操作 | `primary` / `primary_foreground` | Add 按钮;账户头像(`primary` × 0.12 底) |
+| 主操作 | `primary` / `primary_foreground` | 提交按钮、未读点、列表选区 |
+| 身份 | `avatar-1` 至 `avatar-6`、`avatar-sheen`、`avatar-foreground` | 无照片时按姓名或地址选底色，左上角局部提亮，已读邮件不降低首字母对比度 |
 | 悬停洗色 | `accent` | Outline / Ghost 按钮、菜单行、面板高亮行 |
 | 破坏性与错误 | `destructive` | Remove 文字与色调、行内错误文字 |
 | 边界 | `border`、`input`、`ring` | 列表行间的内缩分隔线、外壳发丝线、输入框 / 按钮边框、键盘焦点环 |
 
 | 尺寸令牌 | 值 | 说明 |
 |---|---|---|
-| 圆角 | `theme().radius`(0.625rem) | 按钮、输入框、列表容器、状态面板共用一档 |
+| 圆角 | 控件 6pt、紧凑部件 4pt、面板 10pt | 按钮、输入框、列表选区保持同形；浮层和容器用大一档圆角 |
 | 控件最小高度 | 指针 28pt / 触屏 44pt(Android 48dp) | `tokens::control_height()`,触屏取 `touch_target()`;文字变大时控件随内容变高 |
 | 页面内边距 `GUTTER` | 16pt | 页面、页头、栏内容 |
 | 内容最大宽度 | 560pt | 宽窗口下的阅读栏(设置) |
 | 欢迎栏最大宽度 `WELCOME_MAX_WIDTH` | 400pt | 欢迎页的问候与选择 |
 | 占位说明最大宽度 `PLACEHOLDER_MAX_WIDTH` | 280pt | 空栏的说明文字换行宽度 |
 | 欢迎图标 `HERO_TILE` | 56pt | 欢迎页顶部的彩色应用图标，不随强调色变化 |
-| 标题栏高 `TITLE_BAR_HEIGHT` | 40pt | 工作台标题栏(标签条 + 搜索),系统窗口按钮在其中垂直居中 |
-| 活动栏 `ACTIVITY_BAR_WIDTH` / `ACTIVITY_ITEM` | 48pt / 36pt | 活动栏宽与每个位置的方块 |
-| 状态栏高 `STATUS_BAR_HEIGHT` | 24pt | 一行 `text_xs` |
-| 标签 `TAB_HEIGHT` / `TAB_MAX_WIDTH` | 28pt / 200pt | 标签条的标签,超宽截断 |
-| 搜索按钮最大宽 `SEARCH_MAX_WIDTH` | 320pt | 标题栏右侧打开命令面板的按钮 |
+| 标题栏高 `TITLE_BAR_HEIGHT` | 38pt | 工作台标题栏(标签条 + 搜索)，系统窗口按钮垂直居中 |
+| 活动栏 `ACTIVITY_BAR_WIDTH` / `ACTIVITY_ITEM` | 52pt / 32pt | 导航、账户与工具分组，共用一条中线 |
+| 标签 `TAB_HEIGHT` / `TAB_MAX_WIDTH` | 28pt / 208pt | 工作区标题与关闭按钮，超宽截断 |
+| 搜索按钮宽 `SEARCH_WIDTH` | 200pt | 标题栏右侧打开命令面板的按钮 |
 | 主窗口最小尺寸 | 900 × 560pt | 活动栏 + 侧边栏 + 邮件列表 + 阅读栏都放得下;之后按上次的大小、位置与模式打开 |
 | 分栏初始宽度 `SIDEBAR_WIDTH` / `LIST_WIDTH` | 232pt / 332pt | 桌面侧边栏、列表、阅读栏分别至少留 168pt、248pt、280pt。拖动后记住，缩小窗口只临时收窄，放大后恢复 |
 | 设置分区栏 `SETTINGS_NAV_WIDTH` | 220pt | 设置标签左侧的分区列表 |
-| 对话框 `DIALOG_WIDTH` / `PALETTE_WIDTH` | 440pt / 560pt | 添加账户对话框;命令面板(列表最高 `PALETTE_LIST_HEIGHT` 360pt 后滚动) |
+| 对话框 `DIALOG_WIDTH` / `PALETTE_WIDTH` | 440pt / 560pt | 添加账户对话框；命令面板列表达到 `PALETTE_LIST_HEIGHT` 388pt 后滚动 |
 | 通知最大宽度 | 400pt | 桌面右下角，窄屏收至安全区内两侧各 16pt |
-| 头像 `AVATAR_SIZE` | 24pt | 侧边栏与账户设置中的账户行 |
+| 分栏页头 `PANE_HEADER_HEIGHT` | 最小 56pt | 邮件列表与阅读工具栏对齐，工具组可换行 |
+| 邮件行 `MESSAGE_ROW_HEIGHT` | 桌面最小 80pt | 三栏布局，虚拟列表初始估高与行高共用一个值 |
+| 头像 `LIST_AVATAR_SIZE` / `ENVELOPE_AVATAR_SIZE` | 32pt / 36pt | 邮件与联系人列表、信头与名片，圆角为边长的四分之一 |
 | 焦点环宽度 | 2pt | 画在边框外侧,`focus_visible` |
 | 分隔线 | 1pt | 列表行之间、外壳之间的发丝线 |
 
 间距沿用 NSH 的 4pt 步进:标签与控件 `gap_1`(4);标签与 “Optional” `gap_2`(8);行内元素与分区标题到内容 `gap_3`(12);
-表单字段组 `gap_4`(16);分区之间 `gap_6`(24)。字号:设置分区标题 `text_2xl`、对话框标题 `text_lg`、页标题 `text_lg`,均半粗;分区标题
-默认字号 + 半粗;控件、行与说明 `text_sm`;“Optional”、快捷键、侧边栏分组标题、状态栏 `text_xs`。
+表单字段组 `gap_4`(16);分区之间 `gap_6`(24)。字号：设置页与邮件主题 `text_xl`，对话框标题 `text_lg`，分栏标题 `text_base`，均半粗。
+控件、行与说明 `text_sm`，快捷键、侧边栏分组标题、日期、未读数 `text_xs`。
 
-按钮尺寸(`ButtonSize`):`Xs` 20pt(标签内的关闭、状态栏)、`Sm` 26pt(标题栏、侧边栏分组标题的动作、对话框关闭)、`Md` 为控件高度。
+按钮尺寸(`ButtonSize`):`Xs` 20pt(标签内的关闭、侧栏分组菜单)、`Sm` 26pt(标题栏开关、栏头图标、对话框关闭)、`Md` 为控件高度。
 `Xs` / `Sm` 是指针尺寸:触屏上按钮一律按控件高度绘制。按钮不窄于自身高度。`Inset` 在所有平台都是 20pt(收件人与附件标签内的移除按钮)。
 
-触控目标 `touch_target()`:iOS 44pt / Android 48dp。画得比它小的控件(`Inset` 按钮、分段选项、筛选药丸、附件下载、快速回复发送)用 `touch_slop()` 把按压范围四边补足。
+触控目标 `touch_target()`:iOS 44pt / Android 48dp。画得比它小的控件(`Inset` 按钮、分段选项、附件下载、快速回复发送)用 `touch_slop()` 把按压范围四边补足。
 排成一条的图标命令(阅读栏工具组、格式栏)在触屏上画 36pt(`strip_button()`),只在上下补足(`touch_slop_across()`),左右相邻的命令互不抢按压。
 
-小控件、标签与菜单行用半档圆角 `small_radius()`(主题圆角的一半)。
+小控件、标签与菜单行用紧凑圆角 `small_radius()`，大面板用 `surface_radius()`。
 
 ## 3. 动效令牌
 
@@ -124,7 +128,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 
 | 控件 | 说明 |
 |---|---|
-| `button(Variant, label)` | `Primary`(表单的默认提交)、`Outline`(普通动作)、`Danger`(破坏性:destructive 文字 + 10% / 20% / 40% 色调)、`Ghost`(页头动作:悬停才有底色)、`Subtle`(状态栏:Ghost + `muted_foreground` 内容)。休息 / 悬停 / 按下 / 焦点环 / 禁用(`DISABLED_OPACITY` 0.5)齐全;调用方加 `on_press`、`busy`、`disabled`、`accessibility_label` 与布局。`sized_icon_button` / `sized_icon_label_button` 按 `ButtonSize` 取高度、图标与字号 |
+| `button(Variant, label)` | `Primary` 提交、`Outline` 细边普通动作、`Danger` 红字与浅红底、`Ghost` 悬停才有底色。调用方加 `on_press`、`busy`、`disabled`、`accessibility_label` 与布局。`sized_icon_button` / `sized_icon_label_button` 按 `ButtonSize` 取高度、图标与字号 |
 | `search_button(label, keys)` / `option_button(icon, title, detail)` | 标题栏里形如输入框的命令面板入口(放大镜 + 文字 + 快捷键);通向下一步的整行选项(图标底块 + 标题 + 说明 + 箭头) |
 | `kbd(keys)` | 快捷键,按平台书写(`⌘K` / `Ctrl+K`),`text_xs`、等宽数字、`muted_foreground` |
 | `modal(name, width, placement, on_close, content)` / `dialog_header(title, on_close)` / `dialog_body()` / `dialog_footer(content)` | 窗口内的对话框:`nsh_base` 的 `dialog`(`ModalAnimation::None`,动效由应用画);遮罩淡入、面板上浮并从 `ENTER_SCALE` 长大;Escape 与按遮罩运行 `on_close`。`Center`(短表单)、`Top`(命令面板,向下生长)或 `Fill`(占满窗口,留出安全区并停在键盘之上,无圆角:手机上的写信)。页头为标题(`role=header`)+ 关闭按钮;正文与页头标题、页脚同一条 20pt 起始边;页脚是正文滚动时留在原位的一条(发丝线 + `muted` × 32% 底),放表单错误与提交动作 |
@@ -139,27 +143,27 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | `empty_state` / `loading_state` / `loading_banner` / `error_state` / `note` | 空、居中加载(`busy`,柔底圆盘 + 旋转弧 + 柔和扩散光圈)、行内紧凑加载条、失败(`destructive` 警示字形、标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
 | 错误通知 | 应用窗口和当前对话框共用通知队列。桌面右下角，手机在键盘与安全区上方。一次显示一条，按到达顺序查看；关闭按钮可用键盘操作，通知由屏幕阅读器播报，不主动移动焦点。通知不占用 Escape:它不持有焦点，Escape 留给正在使用的命令面板、对话框与搜索框。 |
 | `confirm_destructive(title, consequence, action)` | 平台 AlertDialog:取消 + 破坏性动作;只有该动作返回 `true` |
-| `choice(label_key, options, selected, on_select)` / `option(value, key).swatch(color)` | 分段单选:`radio_group`,一个 Tab 停靠点,方向键移动并选中;选中项为 `background` 底 + 阴影,可带色块。`.disabled()` 整组禁用 |
+| `choice(label_key, options, selected, on_select)` / `option(value, key).swatch(color)` | 分段单选：`radio_group`，一个 Tab 停靠点，方向键移动并选中。选中项用 `card` 底和细边，切换时不改变宽度，可带色块。`.disabled()` 整组禁用 |
 | `switch_row(label, hint, checked, on_change)` | 整行可按的开关:标签 + 可选说明在前,开关在行尾;无障碍名称只用标签,说明作为 hint |
 | `slider_row(label, (min, max, step), value, shown, on_change)` | 标签与当前值在上、滑杆在下;方向键步进,Page Up / Down 大步,Home / End 到两端。`.disabled()` |
 | `page(title).back(..).content(..)` / `reading_column(content)` / `section(title, content)` | 叠在导航栈上的页面(手机 / 平板的设置):`nav_page` 外壳(iOS / Android 用系统页头,桌面与 Web 用应用页头,含返回)+ 居中滚动栏;页面与系统页头同用 `background`(不沿用系统的页面底色,iOS 深色下那是纯黑);分区标题为 `role=header` |
-| `columns` | 邮件三栏。桌面可收起邮箱侧栏，拖动分隔手柄可调整侧栏和邮件列表宽度，再次展开时恢复侧栏宽度；侧栏边缘的手柄只在悬停时显示握柄，列表与阅读栏之间的手柄画发丝线(`render_handle`)。其他平台使用 `split_view`，紧凑宽度下一次显示一栏。 |
-| `pane(surface, title).subtitle(..).actions(..).back(..).footer(..).untitled().over(..).content(..)` | 桌面 `Sidebar` 为浮动面板(见第 2 节);`Mailbox` 页头无分隔线:标题 `text_base` 半粗与行尾动作共用一条中线,副标题 `text_xs`;`Content` 页头带发丝线;`Reader` 使用实色。其他平台由导航栈显示系统页头，`over` 可推入叠加页;系统页头已有标题与返回,栏内页头不重复它们:`Mailbox` 只留副标题(`text_sm`)与行尾动作,`Content` 没有副标题和动作时整条省略。系统页头取所在栏的表面色,标题与按钮取 `foreground`(`system_header`),页头与栏内容读作同一张纸。 |
-| `nav_columns(side, main)` | 工作台标签内的固定两栏(设置):左侧 `SETTINGS_NAV_WIDTH` 宽的侧边栏表面,右侧内容表面 |
-| `sidebar_heading(title, action)` | 侧边栏分组标题:`text_xs` 半粗、`muted_foreground`、`role=header`,末尾可放一个小动作或菜单;每个账户以自己的名字作分组标题,行尾是账户菜单 |
-| `tab_list(variant, label, items, selected, on_select)` / `tab_item(value, icon, key).badge(..)` | `nsh_base` 的 Tabs:一个 Tab 停靠点,方向键移动并选中;一块选中底色原生弹簧滑到当前项(减少动效时直接到位)。`Sidebar`(整行 32pt,图标恒为 `sidebar_primary`,行尾未读数 `text_xs` 等宽数字)与 `Segmented`(居中分段) |
-| `sidebar_row(icon, label, selected).badge(..)` | 侧边栏里可按、但不属于 Tabs 组的行(账户文件夹、添加账户):与 `Sidebar` Tabs 行同高、同内边距、同图标槽与圆角,选中为 `sidebar_accent` 底 |
-| `message_row(MessageRowData, selected, separated)` | 桌面三栏按发件人与时间、主题、单行摘要扫读；统一收件箱保留账户辨识。弱化头像，未读加重，选中行用强调色浅底和边标。触屏保留较宽松的行距。读状态作为无障碍值播报 |
-| `search_field(label, value, clearable, on_submit, on_clear)` | 列表顶部的搜索框:无可见标签(无障碍名称为标签,占位符同文),`foreground` × 5% 底、主题圆角、前置放大镜,获得焦点时整框焦点环;有内容或正在搜索时行尾淡入圆形清除按钮;Return 提交 |
+| `columns` | 桌面可收起邮箱侧栏，拖动边缘调宽，重新展开时恢复。侧栏画右边线，阅读栏画左边线，拖动手柄悬停才显现。其他平台使用 `split_view`，紧凑宽度一次显示一栏 |
+| `pane(surface, title)` | 侧栏用分组标题。内容栏标题与范围上下排列，工具靠末端，搜索与筛选下方一条分隔线。阅读栏使用实色。手机与平板由系统导航栈显示标题和返回，栏内不重复 |
+| `nav_columns(side, main)` | 工作台设置的固定两栏，左侧 `SETTINGS_NAV_WIDTH`，右侧为当前内容 |
+| `sidebar_heading(title, action)` | 12pt 中字重、`muted_foreground`、`role=header`。保留账户名称原始大小写，长名称截断，末端菜单保持可用 |
+| `tab_list(variant, label, items, selected, on_select)` | 原生 Tabs，每组一个 Tab 停靠点，方向键移动并选中。`Sidebar` 使用中性选中底，`Underline` 为账户详情的下划线标签，`Segmented` 用在紧凑切换区 |
+| `sidebar_row(icon, label, selected)` | 账户文件夹和普通导航行与 `Sidebar` 标签共用 32pt 最小高度和图标槽。计数使用等宽数字，零时隐藏，无障碍值播报未读数 |
+| `message_row(MessageRowData, selected, separated)` | 三栏按发件人与时间、主题与标记、摘要与账户扫读。未读加重，选中用强调色浅底，内缩分隔线到选区边缘即止。触屏可显示两行摘要 |
+| `search_field` / `filter_bar` | 搜索框使用 `input` 细边、前置放大镜、整框焦点环与清除按钮，Return 提交。筛选项随文字与计数定宽，当前项单独铺浅底，窄栏按完整项换行 |
 | `header_button(icon, name, spinning)` | 列页头的 Ghost 图标按钮。选择邮件、布局、同步、发件箱、写邮件按平台共用扁平工具组；桌面带提示；`spinning` 时图标旋转(减少动效时不转) |
 | `toolbar_group()` / `toolbar_button(glyph, name)` | 阅读栏工具栏靠左，组间留白，窄栏按组换行。回复 / 转发；绿色归档 / 移动 / 红色删除；读状态 / 星标；橙色垃圾邮件与钓鱼邮件举报 / 查看邮件原文。不支持的垃圾邮件操作隐藏；废纸篓内删除须确认。图标按钮带提示、焦点环和无障碍名称。 |
-| `envelope(subject, sender, address, date, fields)` / `envelope_fields(fields)` / `message(envelope, body)` | 阅读栏:主题 `text_2xl` 粗体在上;36pt 头像 + 发件人名(半粗)/ 地址,日期在行尾;一行放不下时日期换到下一行,仍放不下则地址换到名字下方,各自截断而不互相覆盖。收件人等字段(`text_xs`)排成两列网格,字段名一列取最宽者,各语言下值都从同一条边起。左右各留 `GUTTER`，信头、纯文本、附件、会话与快速回复在 `READING_MAX_WIDTH` 740pt 内居中；纯文本 `text_base`、1.6 倍行高。HTML 使用栏内全部可用宽度 |
+| `envelope` / `envelope_fields` / `message` | 20pt 半粗主题，36pt 头像旁显示姓名和地址，日期在行尾，窄栏可换行。收件人等字段名与值分列对齐。信头、纯文本、附件、会话与快速回复在 `READING_MAX_WIDTH` 740pt 内居中。纯文本桌面 14pt、触屏 16pt。HTML 使用栏内全部可用宽度 |
 | `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作；卡片默认 248pt，窄栏内缩至可用宽度，手机上一行一张并占满整行)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截；原文和译文共用当前图片授权；被拦截的远程图(`BLOCKED_IMAGE_SRC`)邮件给了高度就保留占位，没给就不占位)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
-| `splash(content, over)` / `centered_panel(content)` / `hero(title, lead, animate)` / `card(content)` | 没有分栏时的整窗(标题栏 + 居中栏;桌面普通列,其他平台导航栈的一页,`over` 叠在其上);工作台标签里的同款居中栏;顶部应用图标与问候;带边框阴影的卡片 |
+| `splash(content, over)` / `centered_panel(content)` / `hero(title, lead, animate)` / `card(content)` | 没有分栏时的整窗或工作台标签中的居中栏，应用图标与问候下方是细边选择卡片 |
 | `pane_placeholder(icon, title, hint)` | 空栏的字形、标题和说明居中，切页时立即可读 |
-| `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC),`currentColor` 随文字色(实心星标为填充版);四档 `Sm` 14 / `Md` 16 / `Nav` 20 / `Lg` 28pt;图标对屏幕阅读器隐藏,名称在所属控件上 |
+| `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC)，`currentColor` 随文字色。四档 `Sm` 14 / `Md` 16 / `Nav` 18 / `Lg` 28pt，24 单位画布上 1.75 线宽。图标对屏幕阅读器隐藏，名称在所属控件上 |
 | `titlebar()` | 无分栏窗口(状态、手机与平板的欢迎)的自绘标题栏(见第 6 节) |
-| `window_titlebar(start, end)` / `tab_strip(name, items, selected, on_select, on_close)` / `activity_bar(name, top, bottom, selected, on_select)` / `status_bar(start, end)` | 工作台外壳(仅桌面):40pt 标题栏(避开系统窗口按钮,其余区域拖动窗口,全屏时保留);标签条(一个 Tab 停靠点,方向键移动并显示,选中底为 `background` + 阴影原生滑动,可关闭的标签末尾有 `Close <标签>`,新标签淡入;空间不足时以内容命名的标签(草稿主题)先收窄并截断,到 `TAB_MIN_WIDTH` 后固定文案的标签才让宽;只有以内容命名的标签带提示,读出完整标题);活动栏(纵向 Tabs,位置为图标 + 提示,选中图标为 `sidebar_primary`,选中底滑动);状态栏(两端各一组小控件)。三者都是 `sidebar` 色 × 玻璃不透明度,与内容之间一条发丝线 |
+| `window_titlebar` / `tab_strip` / `activity_bar` | 桌面标题栏避开系统窗口按钮，空白区拖动，全屏时保留。工作区标签与活动栏均用原生滑动选区。内容命名的标签先收窄并截断，悬停读完整标题；到 `TAB_MIN_WIDTH` 后固定文案的标签才让宽。活动栏上下分组，账户可独立滚动 |
 
 控件展示页(gallery)等真有需要时再建,避免只为展示而存在的代码。
 
@@ -179,9 +183,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 │ ✉  │  通讯录与分组 │ 搜索、联系人列表 │ 名片、联系方式、往来邮件              │
 │ 👥 │  设置:分区栏 │ 分区内容                                                  │
 │ ⚙  │                                                                          │
-├────┴──────────────────────────────────────────────────────────────────────────┤
-│ 状态栏:[👤 1 account]                                                 [主题 ▾] │
-└───────────────────────────────────────────────────────────────────────────────┘
+└────┴──────────────────────────────────────────────────────────────────────────┘
 ```
 
   - **标签**(`nav::Tab`):`Mail` 常驻第一、不可关闭;`Contacts`、`Settings` 按需打开,追加到标签条末尾,可关闭。
@@ -200,10 +202,10 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
   - **联系人标签**:按保存状态、账户与分组找人，列表选择后在详情核对地址、编辑、写信或查看往来。手机从列表进入名片再返回，读信与写信从当前地址打开人物卡，保留真实地址。表单草稿属于编辑器，列表按联系人 ID 维护选择，保存由通讯录事件刷新；方向键浏览、回车选择，弹层关闭归还焦点。
     - 动效清单：侧栏、列表选择与行按压沿用 sidebar/list 的洗色；换人仅更新详情，不移动列表；滚动回收与搜索结果不做逐行入场。收藏切换使用按钮选中态。地址选择、排序菜单和人物卡随触发点展开，编辑、分组与选择器沿用 modal 进退场；窄屏沿用系统栈返回，减少动态效果时遵循共享控件的降级策略。载入、失败与无匹配在当前栏反馈。
   - **设置标签**:左侧分区栏(`Accounts` / `General`(仅桌面)/ `Appearance`,`Sidebar` 样式的 Tabs),右侧阅读栏:分区名(大标题)+ 分区内容。
-  - **状态栏**:起始端账户数(按下打开账户设置),末端主题菜单(跟随系统 / 浅 / 深,图标随当前模式)。
+  - **活动栏底部**：浅色与深色快捷切换、外观设置和设置入口。跟随系统时两种手动模式均不选中。
   - **命令面板**:标题栏的搜索按钮或 `⌘K` / `Ctrl+K` 打开;列出 `commands::Command` 中当前可用的命令,按组(Go to / Accounts / Settings / Theme / View)。
     新增命令 = `Command` 加一个变体(标题、分组、可选快捷键、执行),面板与快捷键自动获得它。快捷键:`⌘,` 设置、`⌘W` 关闭标签(没有可关闭的标签时关闭窗口，见 7.6)、`⇧⌘W` 关闭窗口、`⌘K` 面板;Windows / Linux 用 `Ctrl`。
-  - 桌面邮件列表与阅读栏共用实色 `card` 底层，侧栏是其上的浮动面板;侧栏开合时始终保留这层纸面。
+  - 桌面邮件列表与侧栏各自显示一层窗口材质。阅读区保持实色 `card`，侧栏开合时不改变其底色。
 - **手机 / 平板**(Ready):无账户时是欢迎整窗;有账户时 `ui::columns`(紧凑时一次一栏:选邮箱进入列表(`DoubleColumn`),返回回到侧边栏;
   iOS 的 `UISplitViewController` 自己处理),侧边栏底部 `Settings`。设置是叠在侧边栏(或欢迎页)上的页面,顶部分段标签,系统返回关闭。
 - **欢迎**:应用字形、`Welcome to FluxMail` 与一句说明,下方卡片里是添加方式(`Google`、`Other email`,各自打开对话框的表单),
@@ -225,7 +227,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 
 键盘与无障碍:
 
-- 工作台的键盘顺序依次为可用的侧栏开关、标签条、搜索、活动栏、当前标签内容和状态栏。
+- 工作台的键盘顺序依次为可用的侧栏开关、标签条、搜索、任务通知、活动栏和当前标签内容。
   标签条与活动栏用方向键移动并显示;侧边栏邮箱、设置分区同样是一组 tab。
 - 对话框:打开时焦点进入。Escape、系统返回或按遮罩由当前对话框处理：文件夹子页返回列表并恢复焦点；需要确认放弃时，取消确认保留编辑内容。命令面板的输入框持有焦点，方向键移动高亮，Return 执行，输入为空时 Escape 关闭。
 - 菜单:触发器 Space / Return 打开,方向键移动,Escape 关闭;触发器名称说明对象(`Actions for <address>`、`Theme`)。
@@ -260,7 +262,9 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | 文件夹、身份签名、规则与自动回复 | 管理入口复用菜单与对话框动效，保存时禁用对应操作，确认与错误就地显示 | 直接显隐 |
 | 定时发送、加密、模板 | 选项沿用菜单和对话框入场，选择结果就地更新，发送沿用忙碌反馈 | 直接切换 |
 | 退订与会议回复 | 有可用方式时在阅读器更多菜单显示“退订”，不占信头一行；选择后在正文上方显示进度，拦截与失败提示以 `RISE_SM`、`FAST_MS` 淡入上浮，替代方式行直接出现；确认弹窗复用遮罩 `BASE_MS` 与面板 `RISE_MD`、`ENTER_SCALE`、`SLOW_MS` 入场，关闭后在原处更新结果或错误 | 无按压缩放和过渡，提示、错误与替代方式直接切换，弹窗直接出现 |
-| 邮件行悬停、按下、选中 | 行底色过渡(`settle`,`FAST_MS`、`SOFT_SETTLE`):悬停洗色、按下加深、选中转为 `selection` 底;行不缩放 | 颜色直接切换 |
+| 邮件与联系人行悬停、按下、选中 | 行底色过渡(`settle`、`FAST_MS`、`SOFT_SETTLE`)：悬停洗色、按下加深、选中用浅色面；行不缩放，头像与正文位置不变 | 颜色直接切换 |
+| 邮件筛选与账户详情标签 | 筛选按钮沿用 `settle` 洗色，未读数原地更新。详情标签使用 Tabs 原生下划线随焦点滑动，不平移详情内容 | 颜色和指示线直接到位 |
+| 侧栏与工具栏 | `settle` 区分悬停、按下与选中；数值、角标和同步状态就地更新。调整栏宽导致的换行不播放入场动画 | 即时更新 |
 | 未读圆点(读状态切换) | 圆点常驻其槽，透明度与缩放过渡到 0 / 1(`settle`),文字不移动 | 直接显隐 |
 | 邮箱消息到达、星标变化 | 虚拟行按消息 ID 原地更新，保留列表位置；分隔线随选中行隐藏 | 同左 |
 | 侧栏未读数变化 | 数字原地替换(数据刷新，不加动效) | — |
@@ -300,11 +304,11 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 
 ## 6. 窗口外壳:标题栏、主题、语言、玻璃
 
-**标题栏**(仅桌面):窗口 `TitleBarStyle::Hidden`,高 `TITLE_BAR_HEIGHT`(40pt)。系统仍画窗口按钮(macOS 红绿灯在左,
+**标题栏**(仅桌面):窗口 `TitleBarStyle::Hidden`,高 `TITLE_BAR_HEIGHT`(38pt)。系统仍画窗口按钮(macOS 红绿灯在左,
 Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::title_bar` 让内容避开它们,其余区域拖动窗口。
 工作台的标题栏放标签条与搜索,全屏时保留(标签在其中);状态与手机 / 平板的欢迎用 `titlebar()`:标题 `app.name`,macOS 居中,
 其余平台靠起始边,`muted_foreground`、`text_sm` 中粗,全屏时系统不留标题栏区域则不渲染。标题栏底色是外壳 / 所在表面的底色,开玻璃时材质同样透过它。
-邮箱侧栏开关在系统窗口控件之后，与系统控件预留区、标签组各隔 8pt。按钮热区 28 × 28pt。有账户且邮件标签打开时可用，其他标签保留同宽拖动空间，标签位置稳定。
+邮箱侧栏开关在系统窗口控件之后，与系统控件预留区、标签组各隔 8pt。按钮热区 26 × 26pt。有账户且邮件标签打开时可用，其他标签保留同宽拖动空间，标签位置稳定。
 
 **偏好**(`store::Preferences`):主题模式(跟随系统 / 浅 / 深)、强调色(Neutral / Blue / Violet / Emerald)、
 语言(跟随系统 / English / 简体中文)、玻璃(开关、背景不透明度 40–100%、模糊模式和自定义强度 0–100%，步进均为 1%)。

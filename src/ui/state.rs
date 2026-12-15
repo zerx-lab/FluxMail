@@ -16,9 +16,9 @@ use super::{
 };
 use crate::i18n::tr;
 
-/// The bordered, centered surface the states share.
+/// The centered column the states share.
 fn surface() -> View {
-    view().items_center().gap_1().py_6().px_4()
+    view().items_center().gap_2().py_6().px_4()
 }
 
 fn heading(title: &'static str) -> Text {
@@ -62,7 +62,17 @@ pub(crate) fn pane_placeholder(
         .justify_center()
         .gap_3()
         .p_6()
-        .child(icon(glyph, IconSize::Lg).text_color(move || theme().muted_foreground.opacity(0.75)))
+        .child(
+            view()
+                .size(px(48.0))
+                .items_center()
+                .justify_center()
+                .rounded(super::tokens::surface_radius)
+                .border(HAIRLINE)
+                .border_color(move || theme().border)
+                .bg(move || theme().muted)
+                .child(icon(glyph, IconSize::Lg).text_color(move || theme().muted_foreground)),
+        )
         .child(
             view()
                 .items_center()
@@ -71,7 +81,8 @@ pub(crate) fn pane_placeholder(
                 .child(
                     text(title)
                         .text_center()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_base()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
                 .child(body(hint)),

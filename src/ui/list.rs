@@ -1,16 +1,43 @@
-//! A grouped list with a shared surface and inset dividers.
+//! Selectable virtual rows and grouped lists with inset dividers.
 
 use std::rc::Rc;
 
-use super::tokens::HAIRLINE;
-use nsh_base::theme;
+use nsh_base::{ButtonElement, button, theme};
 use nsh_core::prelude::*;
+
+use super::{
+    motion::settle,
+    tokens::{HAIRLINE, RING_WIDTH, surface_radius},
+};
+
+/// The same row keeps its selection under the pointer and keyboard focus.
+/// Hovering a selected row deepens the fill instead of replacing it with gray.
+pub(super) fn selectable_row(selected: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
+    settle(
+        button()
+            .selected(selected)
+            .rounded(move || theme().radius)
+            .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.10)))
+            .hover(move |s| {
+                s.bg(move || {
+                    if selected() {
+                        theme().primary.opacity(0.14)
+                    } else {
+                        theme().foreground.opacity(0.045)
+                    }
+                })
+            })
+            .active(|s| s.bg(move || theme().primary.opacity(0.18)))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+        reduce_motion(),
+    )
+}
 
 /// Horizontal insets align the dividers with the row content.
 pub(crate) fn list(rows: impl IntoElement) -> impl IntoElement {
     view()
         .px_4()
-        .rounded(move || theme().radius)
+        .rounded(surface_radius)
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .bg(move || theme().card)
@@ -28,6 +55,12 @@ pub(crate) fn list_row(
     trailing: impl IntoElement,
     actions: impl IntoElement,
 ) -> impl IntoElement {
+    let desktop = is_desktop();
+    let (beside, below) = if desktop {
+        (Some(trailing), None)
+    } else {
+        (None, Some(trailing))
+    };
     let detail = Rc::new(detail);
     let has_detail = {
         let detail = Rc::clone(&detail);
@@ -50,9 +83,10 @@ pub(crate) fn list_row(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
+                        .gap_1()
                         .child(
                             text(title)
-                                .truncate()
+                                .when(desktop, |text| text.truncate())
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().card_foreground),
@@ -60,12 +94,13 @@ pub(crate) fn list_row(
                         .child(when(has_detail, move || {
                             let detail = Rc::clone(&detail);
                             text(move || detail().unwrap_or_default())
-                                .truncate()
+                                .when(desktop, |text| text.truncate())
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground)
-                        })),
+                        }))
+                        .child(below),
                 )
-                .child(trailing),
+                .child(beside),
         )
         .child(actions)
 }

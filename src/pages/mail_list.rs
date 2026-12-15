@@ -881,7 +881,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         }
     });
     let compact = untracked(|| list.mail_list_only());
-    // The header's commands share one capsule, like the reader's toolbar.
+    // Keep the same command spacing and wrap behavior as the reader.
     let actions = ui::reader::toolbar_group()
         .flex_wrap()
         .justify_end()
@@ -923,14 +923,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 account_id: list.account.get().map(AccountId::get),
             }),
         );
-    let filter_bar = filter_pills(nav, list);
-    let search = view().px_4().pb_2().child(ui::search_field(
-        "mail.search_label",
-        draft,
-        clearable,
-        submit,
-        clear,
-    ));
+    let search = ui::search_field("mail.search_label", draft, clearable, submit, clear);
     ui::pane(PaneSurface::Mailbox, move || {
         if let Some(view) = nav.gmail_view() {
             return nsh_core::t!(crate::nav::gmail_view_label(view));
@@ -965,8 +958,11 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         view()
             .flex_1()
             .min_h(px(0.0))
-            .child(filter_bar)
-            .child(search)
+            .child(
+                ui::list_tools()
+                    .child(search)
+                    .child(filter_pills(nav, list)),
+            )
             .child(
                 extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
                     mailbox: SharedString::from(nav.mailbox().key()),
@@ -1062,7 +1058,7 @@ fn filter_pills(nav: Nav, list: MailList) -> impl IntoElement {
             count: Some(Rc::new(move || counts.get().1)),
         },
     ];
-    view().px_4().pb_2().child(ui::filter_bar(
+    ui::filter_bar(
         items,
         move || list.filter.get(),
         move |kind| {
@@ -1071,7 +1067,7 @@ fn filter_pills(nav: Nav, list: MailList) -> impl IntoElement {
                 list.set_filter(kind);
             });
         },
-    ))
+    )
 }
 
 fn results(

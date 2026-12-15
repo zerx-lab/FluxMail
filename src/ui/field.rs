@@ -182,9 +182,14 @@ impl IntoElement for TextField {
                 }
             })
             .masked(masked)
-            .when(keyboard_type != KeyboardType::Default || masked, |control| {
-                control.auto_capitalize(AutoCapitalize::None).auto_correct(false)
-            })
+            .when(
+                keyboard_type != KeyboardType::Default || masked,
+                |control| {
+                    control
+                        .auto_capitalize(AutoCapitalize::None)
+                        .auto_correct(false)
+                },
+            )
             .min_h(control_height())
             .when(multiline, |control| control.min_h(px(96.0)).py_2())
             .px_3()
@@ -192,7 +197,8 @@ impl IntoElement for TextField {
             .text_color(move || theme().foreground)
             .placeholder_color(move || color(theme().muted_foreground))
             .rounded(move || theme().radius)
-            .border_1()
+            .bg(move || theme().card)
+            .border(HAIRLINE)
             .border_color(move || theme().input)
             .transition_colors()
             .duration(INSTANT_MS)
@@ -245,20 +251,21 @@ pub(crate) fn search_with_ref(
         .on_change(move |next: &str| value.set(next.to_owned()))
         .on_submit(move |_: &str| on_submit())
         .auto_correct(false)
-        .text_xs()
+        .text_sm()
         .text_color(move || theme().foreground)
         .placeholder_color(move || color(theme().muted_foreground));
     view()
         .flex_row()
         .items_center()
-        .gap_1p5()
-        .min_h(control_height())
+        .gap_2()
+        .min_h(control_height().max(px(32.0)))
         .ps_2p5()
         .pe_1()
         .rounded(move || theme().radius)
-        .bg(move || theme().muted.opacity(0.6))
+        .bg(move || theme().card.opacity(0.7))
         .border(HAIRLINE)
-        .border_color(move || theme().border.opacity(0.55))
+        .border_color(move || theme().input)
+        .hover(|s| s.border_color(move || theme().muted_foreground.opacity(0.45)))
         .transition_colors()
         .duration(INSTANT_MS)
         .focus_within(|s| {
@@ -266,13 +273,12 @@ pub(crate) fn search_with_ref(
                 .ring(RING_WIDTH)
                 .ring_color(move || theme().ring)
         })
-        .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
+        .child(icon(Icon::Search, IconSize::Md).text_color(move || theme().muted_foreground))
         .child(control)
         .child(when(clearable, move || {
             let on_clear = on_clear.clone();
             let entrance = motion().entering(fade_in(INSTANT_MS));
             sized_icon_button(ButtonSize::Xs, Icon::Close, tr("mail.clear_search"))
-                .rounded_full()
                 .bind_motion(&entrance)
                 .on_press(on_clear)
         }))

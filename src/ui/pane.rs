@@ -3,9 +3,8 @@
 //!
 //! On the desktops the window's title bar belongs to the workbench, so a
 //! column's header is a plain band under it: a content column shows its
-//! title there; a sidebar shows none (its sections say what it holds) and
-//! floats as a rounded panel over the window's paper. iOS and Android show
-//! the system's header instead, titled the same.
+//! title there; a sidebar uses its section headings instead. iOS and
+//! Android show the system's header instead, titled the same.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -22,14 +21,15 @@ use super::{
     button::icon_button,
     icon::{Icon, IconSize, icon},
     motion::settle,
-    tokens::{GUTTER, HAIRLINE, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height, row_height},
+    tokens::{
+        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, sidebar_row_height,
+    },
 };
 use crate::store::{Preferences, use_preferences};
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
-    /// Places to go: a floating panel on the desktops, the sidebar's color
-    /// over the window's glass elsewhere.
+    /// Places to go, on a neutral wash over the window's glass.
     Sidebar,
     /// The message list: the desktop dock's paper, a large title without a
     /// divider under it.
@@ -137,25 +137,25 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
         // way back: the column's band keeps only what that header lacks,
         // and is left out with nothing to hold.
         let desktop = is_desktop();
-        let header = (titled && surface != PaneSurface::Sidebar)
-            .then(|| match surface {
-                PaneSurface::Mailbox => Some(large_header(title, subtitle, actions)),
-                _ if !desktop && subtitle.is_none() && actions.is_none() => None,
-                _ => Some(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .min_h(row_height())
-                        .px_2()
-                        .py_2()
+        let header = (titled
+            && surface != PaneSurface::Sidebar
+            && (desktop || subtitle.is_some() || actions.is_some()))
+        .then(|| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_h(PANE_HEADER_HEIGHT)
+                .px(GUTTER)
+                .py_2()
+                .when(surface == PaneSurface::Reader, |header| {
+                    header
                         .border_b(HAIRLINE)
                         .border_color(move || theme().border)
-                        .child(header_titles(desktop.then_some(title), subtitle))
-                        .child(actions),
-                ),
-            })
-            .flatten();
+                })
+                .child(header_titles(desktop.then_some(title), subtitle))
+                .child(actions)
+        });
         let body = view()
             .flex_1()
             .min_h(px(0.0))
@@ -186,8 +186,8 @@ fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
     }
 }
 
-/// Paints the pane's surface, with a hairline between it and the column
-/// before it; the sidebar, the first column, has none.
+/// The two outer panes own the seams. Closing the sidebar takes its line
+/// with it, so the rail and the mailbox never have a double border.
 fn paint(surface: PaneSurface, column: View) -> View {
     let prefs = use_preferences();
     let column = column
@@ -197,12 +197,15 @@ fn paint(surface: PaneSurface, column: View) -> View {
             PaneSurface::Reader => "pane-reader",
         })
         .bg(move || surface_color(surface, prefs));
-    if surface == PaneSurface::Sidebar {
-        return column;
+    match surface {
+        PaneSurface::Sidebar => column
+            .border_r(HAIRLINE)
+            .border_color(move || theme().sidebar_border),
+        PaneSurface::Reader => column
+            .border_l(HAIRLINE)
+            .border_color(move || theme().border),
+        PaneSurface::Mailbox => column,
     }
-    column
-        .border_l(HAIRLINE)
-        .border_color(move || theme().border)
 }
 
 /// The system's header of `page` (iOS and Android) in the app's colors:
@@ -241,70 +244,17 @@ pub(super) fn window_page(
         .into_element()
 }
 
-/// The message list's header. On the desktops a large title sharing its
-/// line with the commands at its end, what it covers under it, and no
-/// divider: the list's rows start right below. Elsewhere the page's own
-/// header holds the title, so the line says what the list covers, beside
-/// the commands.
-fn large_header<T: Fn() -> String + Copy + 'static>(
-    title: T,
-    subtitle: Option<Rc<dyn Fn() -> String>>,
-    actions: Option<AnyElement>,
-) -> View {
-    let covers = |subtitle: Rc<dyn Fn() -> String>| {
-        text(move || subtitle())
-            .truncate()
-            .text_color(move || theme().muted_foreground)
-    };
-    let (lead, under) = if is_desktop() {
-        (
-            text(title)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground)
-                .into_element(),
-            subtitle.map(|subtitle| covers(subtitle).text_xs()),
-        )
-    } else {
-        (
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(subtitle.map(|subtitle| covers(subtitle).text_sm()))
-                .into_element(),
-            None,
-        )
-    };
-    view()
-        .px(GUTTER)
-        .pt_2p5()
-        .pb_1p5()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .min_h(control_height())
-                .child(lead)
-                .child(actions),
-        )
-        .child(under)
-}
-
 /// The title (where the band shows one) and subtitle of a content
 /// column's header band.
 fn header_titles<T: Fn() -> String + Copy + 'static>(
     title: Option<T>,
     subtitle: Option<Rc<dyn Fn() -> String>>,
 ) -> impl IntoElement {
+    let desktop = title.is_some();
     view()
         .flex_1()
         .min_w(px(0.0))
-        .px_2()
+        .gap_0p5()
         .child(title.map(|title| {
             text(title)
                 .truncate()
@@ -314,11 +264,25 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
                 .text_color(move || theme().foreground)
         }))
         .child(subtitle.map(|subtitle| {
-            text(move || subtitle())
+            let line = text(move || subtitle())
                 .truncate()
-                .text_xs()
-                .text_color(move || theme().muted_foreground)
+                .text_color(move || theme().muted_foreground);
+            if desktop {
+                line.text_xs()
+            } else {
+                line.text_sm()
+            }
         }))
+}
+
+/// Search and optional filters stay above scrolling rows, on the pane's surface.
+pub(crate) fn list_tools() -> View {
+    view()
+        .px(GUTTER)
+        .gap_2()
+        .pb_2()
+        .border_b(HAIRLINE)
+        .border_color(move || theme().border)
 }
 
 /// A band at a column's foot, a hairline over it, holding one centered
@@ -343,20 +307,32 @@ pub(crate) fn sidebar_heading(
         .flex_row()
         .items_center()
         .gap_1()
-        .min_h(px(26.0))
-        .ps_2p5()
+        .ps_2()
         .pe_1()
-        .pt_3()
+        .pt_4()
+        .pb_1p5()
         .child(
-            text(move || title().to_uppercase())
+            text(title)
                 .flex_1()
+                .min_w(px(0.0))
                 .truncate()
                 .role(AccessibilityRole::Header)
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().muted_foreground),
         )
         .child(action)
+}
+
+/// Native tabs and standalone folder buttons use the same icon and text columns.
+pub(super) fn sidebar_layout<S: Styled>(row: S) -> S {
+    row.flex_row()
+        .items_center()
+        .justify_start()
+        .gap_2p5()
+        .min_h(sidebar_row_height())
+        .px_2()
+        .rounded(move || theme().radius)
 }
 
 /// A place of a sidebar outside its tab list (an account's folder, adding
@@ -368,7 +344,13 @@ pub(crate) fn sidebar_row(
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
     sidebar_row_with_leading(
-        icon(glyph, IconSize::Sm).text_color(move || theme().sidebar_primary),
+        icon(glyph, IconSize::Md).text_color(move || {
+            if selected() {
+                theme().sidebar_primary
+            } else {
+                theme().muted_foreground
+            }
+        }),
         label,
         selected,
     )
@@ -381,19 +363,19 @@ pub(crate) fn sidebar_row_with_leading(
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
     let reduced = reduce_motion();
-    let row = button()
-        .flex_row()
-        .items_center()
-        .justify_start()
-        .gap_2()
-        .min_h(control_height())
-        .ps_2()
-        .pe_2p5()
-        .rounded(move || theme().radius)
+    let row = sidebar_layout(button())
         .selected(selected)
         .style_when(selected, |s| s.bg(move || theme().sidebar_accent))
-        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
-        .active(|s| s.bg(move || theme().sidebar_accent))
+        .hover(move |s| {
+            s.bg(move || {
+                if selected() {
+                    theme().foreground.opacity(0.09)
+                } else {
+                    theme().sidebar_accent.opacity(0.6)
+                }
+            })
+        })
+        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
     settle(row, reduced)
         .child(leading)
@@ -421,13 +403,23 @@ pub(crate) fn count_badge(count: Rc<dyn Fn() -> u32>) -> impl IntoElement {
         move || shown() > 0,
         move || {
             let count = Rc::clone(&count);
-            text(move || SharedString::from(count().to_string()))
+            view()
                 .flex_shrink(0.0)
-                .text_xs()
-                .tabular_nums()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground)
+                .min_w(px(18.0))
+                .min_h(px(18.0))
+                .px_1p5()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(move || theme().foreground.opacity(0.065))
                 .accessibility_elements_hidden(true)
+                .child(
+                    text(move || SharedString::from(count().to_string()))
+                        .text_xs()
+                        .tabular_nums()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().secondary_foreground),
+                )
         },
     )
 }

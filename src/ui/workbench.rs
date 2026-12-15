@@ -1,4 +1,4 @@
-//! The workbench's chrome on the desktops: a crisp borderless title bar
+//! The workbench's chrome on the desktops: a compact title bar
 //! (holding the sidebar toggle, open workspace tabs, and compact command search),
 //! and a slim activity rail down the start edge (Mail / Contacts navigation,
 //! light/dark toggle pill, appearance palette and settings).
@@ -19,8 +19,8 @@ use super::{
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     tokens::{
-        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, HAIRLINE, RING_WIDTH, TAB_HEIGHT, TAB_MAX_WIDTH,
-        TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
+        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_INSET, HAIRLINE, RING_WIDTH, TAB_HEIGHT,
+        TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, UNREAD_DOT,
     },
     tooltip::tip,
 };
@@ -172,35 +172,30 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .on_press(move |_: &()| on_select(value))
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(TAB_HEIGHT)
                 .max_w(TAB_MAX_WIDTH)
                 .overflow_hidden()
                 .ps_2p5()
-                .rounded(px(7.0))
-                .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+                .rounded(move || theme().radius)
+                .hover(|s| s.bg(move || theme().foreground.opacity(0.045)))
+                .active(|s| s.bg(move || theme().foreground.opacity(0.085)))
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                .transition_colors()
-                .duration(INSTANT_MS)
-                .child(
-                    icon(glyph, IconSize::Sm)
-                        .flex_shrink(0.0)
-                        .text_color(move || {
-                            if current() {
-                                theme().primary
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                )
+                .child(icon(glyph, IconSize::Md).text_color(move || {
+                    if current() {
+                        theme().foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                }))
                 .child(
                     text(display)
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
                             if current() {
@@ -238,8 +233,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .min_w(if closable { TAB_MIN_WIDTH } else { px(0.0) })
                 .max_w(TAB_MAX_WIDTH)
                 .flex_shrink(shrink)
-                .overflow_hidden()
-                .rounded(px(7.0))
+                .rounded(move || theme().radius)
                 // A title can be cut, and its tooltip reads it out whole;
                 // a fixed label always shows whole, so it has none.
                 .tooltip(
@@ -278,12 +272,10 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
         .overflow_hidden()
         .gap_1()
         .indicator_style(|s: StyleRefinement| {
-            s.top(px(0.0))
-                .bottom(px(0.0))
-                .rounded(px(7.0))
-                .bg(move || theme().secondary)
-                .border(HAIRLINE)
-                .border_color(move || theme().border)
+            s.top_0()
+                .bottom_0()
+                .rounded(move || theme().radius)
+                .bg(move || theme().sidebar_accent)
         })
         .child(strip)
 }
@@ -309,9 +301,9 @@ pub(crate) fn notification_bell_trigger(
         .min_h(ButtonSize::Sm.height())
         .flex_shrink(0.0)
         .px_1p5()
-        .rounded(px(7.0))
-        .hover(|s| s.bg(move || theme().secondary))
-        .active(|s| s.bg(move || theme().secondary.opacity(0.75)))
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
         .expanded_style(Style::from(
             StyleRefinement::default().bg(move || theme().secondary),
         ))
@@ -319,13 +311,13 @@ pub(crate) fn notification_bell_trigger(
         .transition_colors()
         .duration(INSTANT_MS)
         .tooltip(tip(label, Placement::Bottom).disabled(popup_open))
-        .child(icon(Icon::Bell, IconSize::Sm).text_color(move || {
+        .child(icon(Icon::Bell, IconSize::Md).text_color(move || {
             if has_failed() {
                 theme().destructive
             } else if active_count() > 0 {
                 theme().primary
             } else {
-                theme().foreground.opacity(0.75)
+                theme().secondary_foreground
             }
         }))
         .child(when(
@@ -355,8 +347,15 @@ pub(crate) fn notification_bell_trigger(
                             }
                         })
                         .text_xs()
+                        .tabular_nums()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().primary_foreground),
+                        .text_color(move || {
+                            if has_failed() {
+                                theme().background
+                            } else {
+                                theme().primary_foreground
+                            }
+                        }),
                     )
             },
         ))
@@ -384,69 +383,57 @@ pub(crate) fn theme_toggle_pill(
     on_change: impl Fn(ThemeMode) + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
-    let is_light = move || mode() == ThemeMode::Light;
-    let is_dark = move || mode() == ThemeMode::Dark;
+    let option = move |value, glyph, label, hint| {
+        let selected = move || mode() == value;
+        let label = tr(label);
+        settle(
+            button()
+                .size(px(24.0))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .selected(selected)
+                .accessibility_label(move || Some(SharedString::from(label())))
+                .tooltip(tip(tr(hint), Placement::Right))
+                .style_when(selected, |s| s.bg(move || theme().card).shadow_xs())
+                .hover(|s| s.bg(move || theme().card.opacity(0.7)))
+                .active(|s| s.bg(move || theme().card))
+                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+                .on_press(move || on_change(value)),
+            reduced,
+        )
+        .child(icon(glyph, IconSize::Sm).text_color(move || {
+            if selected() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        }))
+    };
     view()
-        .p(px(2.0))
+        .p(GROUP_INSET)
         .gap_0p5()
         .rounded_full()
-        .bg(move || theme().sidebar_accent.opacity(0.7))
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .child(
-            settle(
-                button()
-                    .size(px(22.0))
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .accessibility_label(move || {
-                        Some(SharedString::from(nsh_core::t!(
-                            "appearance.mode.toggle_light"
-                        )))
-                    })
-                    .tooltip(tip(tr("appearance.mode.light"), Placement::Right))
-                    .style_when(is_light, |s| s.bg(move || theme().card).shadow_xs())
-                    .hover(|s| s.bg(move || theme().card.opacity(0.6)))
-                    .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                    .on_press(move || on_change(ThemeMode::Light)),
-                reduced,
-            )
-            .child(icon(Icon::Sun, IconSize::Sm).text_color(move || {
-                if is_light() {
-                    theme().foreground
-                } else {
-                    theme().muted_foreground
-                }
-            })),
-        )
-        .child(
-            settle(
-                button()
-                    .size(px(22.0))
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .accessibility_label(move || {
-                        Some(SharedString::from(nsh_core::t!(
-                            "appearance.mode.toggle_dark"
-                        )))
-                    })
-                    .tooltip(tip(tr("appearance.mode.dark"), Placement::Right))
-                    .style_when(is_dark, |s| s.bg(move || theme().card).shadow_xs())
-                    .hover(|s| s.bg(move || theme().card.opacity(0.6)))
-                    .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                    .on_press(move || on_change(ThemeMode::Dark)),
-                reduced,
-            )
-            .child(icon(Icon::Moon, IconSize::Sm).text_color(move || {
-                if is_dark() {
-                    theme().foreground
-                } else {
-                    theme().muted_foreground
-                }
-            })),
-        )
+        .bg(move || theme().sidebar_accent)
+        .child(option(
+            ThemeMode::Light,
+            Icon::Sun,
+            "appearance.mode.toggle_light",
+            "appearance.mode.light",
+        ))
+        .child(option(
+            ThemeMode::Dark,
+            Icon::Moon,
+            "appearance.mode.toggle_dark",
+            "appearance.mode.dark",
+        ))
+}
+
+/// Utility buttons line up with the places but don't participate in tab selection.
+pub(crate) fn rail_tool(glyph: Icon, label: &'static str) -> nsh_base::ButtonElement {
+    sized_icon_button(ButtonSize::Md, glyph, tr(label))
+        .size(ACTIVITY_ITEM)
+        .tooltip(tip(tr(label), Placement::Right))
 }
 
 /// A second, independent roving group for mail scope. Only this part scrolls.
@@ -468,22 +455,17 @@ pub(crate) fn account_switcher(
     view()
         .flex_1()
         .min_h(px(0.0))
-        .mt_1()
-        .pt_1()
+        .mt_2()
+        .pt_3()
         .border_t(HAIRLINE)
-        .border_color(move || theme().border)
+        .border_color(move || theme().sidebar_border)
         .child(
             scroll().flex_1().child(
                 view()
                     .items_center()
                     .gap_1()
                     .child(rail_tabs("sidebar.accounts").child(all).child(accounts))
-                    .child(
-                        sized_icon_button(ButtonSize::Md, Icon::Plus, tr("accounts.add"))
-                            .size(ACTIVITY_ITEM)
-                            .tooltip(tip(tr("accounts.add"), Placement::Right))
-                            .on_press(on_add),
-                    ),
+                    .child(rail_tool(Icon::Plus, "accounts.add").on_press(on_add)),
             ),
         )
 }
@@ -528,10 +510,12 @@ pub(crate) fn account_tab(
         .child(settle(
             view()
                 .absolute()
-                .right(px(2.0))
-                .top(px(2.0))
-                .size(super::tokens::UNREAD_DOT)
+                .right_0()
+                .top_0()
+                .size(UNREAD_DOT)
                 .rounded_full()
+                .border(HAIRLINE)
+                .border_color(move || theme().sidebar)
                 .bg(move || theme().primary)
                 .accessibility_elements_hidden(true)
                 .opacity(move || if unread() > 0 { 1.0_f32 } else { 0.0 }),
@@ -604,12 +588,10 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     view()
         .w(ACTIVITY_BAR_WIDTH)
         .items_center()
-        .pt_1p5()
-        .pb_2p5()
-        .gap_1p5()
+        .py_3()
         .bg(move || sidebar_surface(prefs))
         .border_r(HAIRLINE)
-        .border_color(move || theme().border)
+        .border_color(move || theme().sidebar_border)
         .child(
             rail_tabs(name)
                 .flex_1()

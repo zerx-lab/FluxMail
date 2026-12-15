@@ -102,7 +102,7 @@ fn page_header<T: Fn() -> String + Copy + 'static>(
 pub(crate) fn page_title(title: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(title)
         .role(AccessibilityRole::Header)
-        .text_2xl()
+        .text_xl()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(move || theme().foreground)
 }

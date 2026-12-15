@@ -23,7 +23,7 @@ use crate::{
     i18n::tr,
     nav::{ComposeRequest, MailPage, Nav, SettingsSection, Tab, ensure_nav},
     store::{ColumnLayout, Store, try_use_residency, use_preferences, use_store},
-    ui::{self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, Variant, activity},
+    ui::{self, Activity, Icon, PaletteItem, StripTab, UiLabel, activity},
 };
 
 /// Standalone hot-swappable desktop workbench surface.
@@ -81,19 +81,8 @@ fn workbench_view() -> impl IntoElement {
             move |mode| prefs.set_theme_mode(mode),
         ))
         .child(
-            ui::sized_icon_label_button(
-                Variant::Ghost,
-                ButtonSize::Sm,
-                Icon::Palette,
-                SharedString::default,
-            )
-            .size(px(30.0))
-            .px_0()
-            .gap_0()
-            .accessibility_label(move || {
-                Some(SharedString::from(nsh_core::t!("settings.appearance")))
-            })
-            .on_press(move || nav.open_settings(SettingsSection::Appearance)),
+            ui::rail_tool(Icon::Palette, "settings.appearance")
+                .on_press(move || nav.open_settings(SettingsSection::Appearance)),
         );
     let top_activities = move || {
         let mut list = vec![

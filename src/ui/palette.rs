@@ -12,6 +12,7 @@ use nsh_core::{element::StyleRefinement, prelude::*};
 use super::{
     dialog::{ModalPlacement, modal},
     icon::{Icon, IconSize, icon},
+    kbd::kbd,
     tokens::{HAIRLINE, PALETTE_LIST_HEIGHT, PALETTE_WIDTH, row_height, small_radius},
 };
 
@@ -113,12 +114,7 @@ pub(crate) fn palette(
                 .child(entry.checked.then(|| {
                     icon(Icon::Check, IconSize::Md).text_color(move || theme().muted_foreground)
                 }))
-                .child(entry.shortcut_label.clone().map(|keys| {
-                    text(keys)
-                        .text_xs()
-                        .tabular_nums()
-                        .text_color(move || theme().muted_foreground)
-                }))
+                .child(entry.shortcut_label.clone().map(kbd))
         })
         .empty(
             text(empty)

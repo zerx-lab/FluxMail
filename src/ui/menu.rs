@@ -18,7 +18,7 @@ use super::{
     dialog::scrim,
     icon::{Icon, IconSize, icon},
     motion::{INSTANT_MS, popup_away, popup_motion},
-    tokens::{HAIRLINE, RING_WIDTH, control_height, row_height, small_radius},
+    tokens::{HAIRLINE, RING_WIDTH, control_height, row_height, small_radius, surface_radius},
 };
 
 /// The narrowest a menu's popup is: room for an icon, a label and a gap.
@@ -51,7 +51,7 @@ fn surface(style: StyleRefinement) -> StyleRefinement {
         style
             .min_w(MENU_MIN_WIDTH)
             .p_1()
-            .rounded(move || theme().radius)
+            .rounded(surface_radius)
             .border(HAIRLINE)
     }
 }
@@ -118,7 +118,7 @@ pub(crate) fn popover(
         .popup_style(move |s: StyleRefinement| {
             popup_motion(
                 s.w(width)
-                    .rounded(move || theme().radius)
+                    .rounded(surface_radius)
                     .border(HAIRLINE)
                     .border_color(move || theme().border)
                     .bg(move || theme().popover)
@@ -216,7 +216,7 @@ pub(crate) fn menu_trigger(
             s.bg(move || theme().accent)
                 .text_color(move || theme().foreground)
         })
-        .active(|s| s.bg(move || theme().accent.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
         .expanded_style(Style::from(
             StyleRefinement::default()
                 .bg(move || theme().accent)
@@ -245,11 +245,11 @@ pub(crate) fn menu_button(
         .px_3()
         .rounded(move || theme().radius)
         .border(HAIRLINE)
-        .border_color(move || theme().border)
+        .border_color(move || theme().input)
         .bg(move || theme().card)
-        .text_color(move || theme().foreground)
+        .text_color(move || theme().secondary_foreground)
         .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.bg(move || theme().accent.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
         .expanded_style(Style::from(
             StyleRefinement::default().bg(move || theme().accent),
         ))
@@ -271,7 +271,7 @@ fn row(item: MenuItemElement) -> MenuItemElement {
         .rounded(small_radius)
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
-        .active(|s| s.bg(move || theme().accent.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
 }
 
 /// A fixed slot at the row's start, so labels keep one edge whether a row

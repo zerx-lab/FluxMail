@@ -10,7 +10,7 @@ use super::{
     button::{ButtonSize, sized_icon_button},
     icon::Icon,
     motion::{BASE_MS, RISE_MD, fade_in, pop_in},
-    tokens::{GUTTER, HAIRLINE},
+    tokens::{GUTTER, HAIRLINE, surface_radius},
 };
 use crate::{
     i18n::tr,
@@ -80,7 +80,7 @@ pub(crate) fn modal(
     } else {
         panel
             .max_w(width)
-            .rounded_lg()
+            .rounded(surface_radius)
             .border(HAIRLINE)
             .border_color(move || theme().border)
             .shadow_lg()

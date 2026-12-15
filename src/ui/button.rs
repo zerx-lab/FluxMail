@@ -38,7 +38,7 @@ pub(crate) enum Variant {
 /// change together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ButtonSize {
-    /// 20pt with a pointer: inside a tab or a status bar.
+    /// 20pt with a pointer: inside a tab or a compact row.
     Xs,
     /// 26pt with a pointer: the window's chrome, a sidebar section's header.
     Sm,
@@ -80,7 +80,7 @@ impl ButtonSize {
 fn content_color(variant: Variant) -> AdaptiveColor {
     match variant {
         Variant::Primary => theme().primary_foreground,
-        Variant::Outline | Variant::Ghost => theme().foreground,
+        Variant::Outline | Variant::Ghost => theme().secondary_foreground,
         Variant::Danger => theme().destructive,
     }
 }
@@ -316,7 +316,7 @@ pub(crate) fn sized_icon_button(
     glyph_icon: Icon,
     name: impl Fn() -> String + 'static,
 ) -> ButtonElement {
-    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, false)
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
         .accessibility_label(move || Some(SharedString::from(name())))
         .child(glyph(Variant::Ghost, size, glyph_icon))
 }
@@ -327,7 +327,7 @@ pub(super) fn feedback_icon_button(
     name: impl Fn() -> String + Copy + 'static,
 ) -> ButtonElement {
     let size = ButtonSize::Md;
-    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, false)
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
         .accessibility_label(move || Some(SharedString::from(name())))
         .when(is_desktop(), |button| {
             button.tooltip(tip(name, Placement::Bottom))
@@ -335,8 +335,8 @@ pub(super) fn feedback_icon_button(
         .child(dynamic(move || glyph(Variant::Ghost, size, glyph_icon())))
 }
 
-/// A round command of a column's header (the message list's sync, outbox
-/// and compose): a ghost circle at the chrome's size showing `glyph`, named
+/// A command in a column's header (the message list's sync, outbox
+/// and compose): a compact ghost button showing `glyph`, named
 /// by the translation of `name` for screen readers and in a tooltip on the
 /// desktops. Its glyph turns while `spinning` holds (a sync running), and
 /// stays still with reduced motion.
@@ -347,7 +347,7 @@ pub(crate) fn header_button(
 ) -> ButtonElement {
     let size = ButtonSize::Sm;
     let reduced = reduce_motion();
-    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, true)
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .when(is_desktop(), |button| {
             button.tooltip(tip(tr(name), Placement::Bottom))
@@ -369,26 +369,26 @@ pub(crate) fn search_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: &'static str,
 ) -> ButtonElement {
-    styled(Variant::Ghost, ButtonSize::Sm)
+    styled(Variant::Ghost, ButtonSize::Md)
         .accessibility_label(move || Some(SharedString::from(label_text())))
         .w(SEARCH_WIDTH)
         .min_w(px(0.0))
         .flex_shrink(1.0)
-        .gap_1p5()
-        .px_2p5()
-        .rounded(move || theme().radius)
-        .bg(move || theme().muted.opacity(0.65))
+        .gap_2()
+        .ps_2()
+        .pe_1()
+        .bg(move || theme().card.opacity(0.7))
         .border(HAIRLINE)
-        .border_color(move || theme().border.opacity(0.6))
+        .border_color(move || theme().border)
         .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
         .child(
             text(label_text)
                 .flex_1()
                 .truncate()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(kbd(keys))
+        .child(kbd(key_label(keys)))
 }
 
 /// What an option's tile shows: one of the app's glyphs, or a mail
@@ -423,16 +423,15 @@ pub(crate) fn option_button(
         .self_stretch()
         .justify_start()
         .gap_3()
-        .ps_2p5()
-        .pe_3()
-        .py_2p5()
+        .px_3()
+        .py_3()
         .child(
             view()
                 .size(OPTION_TILE)
                 .flex_shrink(0.0)
                 .items_center()
                 .justify_center()
-                .rounded(small_radius)
+                .rounded(move || theme().radius)
                 .bg(move || theme().muted)
                 .child(mark),
         )
@@ -459,15 +458,10 @@ pub(crate) fn option_button(
 /// The frame every button shares: its height, corners, focus ring,
 /// disabled look, the variant's colors and the press.
 fn styled(variant: Variant, size: ButtonSize) -> ButtonElement {
-    styled_with(variant, size, PRESS_SCALE, false)
+    styled_with(variant, size, PRESS_SCALE)
 }
 
-fn styled_with(
-    variant: Variant,
-    size: ButtonSize,
-    press_scale: f32,
-    full_round: bool,
-) -> ButtonElement {
+fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonElement {
     let [x1, y1, x2, y2] = SOFT_SETTLE;
     // Never narrower than tall: a short label (`Cc`) keeps a square's worth
     // of target, and an icon alone is a square.
@@ -484,15 +478,9 @@ fn styled_with(
     } else {
         button
     };
-    let button = if full_round {
-        // Keep circular buttons static-only: a reactive `.rounded(fn)` binding
-        // evaluates after static entries and would overwrite `.rounded_full()`.
-        button.rounded_full()
-    } else {
-        match size.drawn() {
-            ButtonSize::Md => button.rounded(move || theme().radius),
-            ButtonSize::Xs | ButtonSize::Sm | ButtonSize::Inset => button.rounded(small_radius),
-        }
+    let button = match size.drawn() {
+        ButtonSize::Md | ButtonSize::Sm => button.rounded(move || theme().radius),
+        ButtonSize::Xs | ButtonSize::Inset => button.rounded(small_radius),
     };
     let button = match variant {
         Variant::Primary => button
@@ -502,17 +490,16 @@ fn styled_with(
         Variant::Outline => button
             .bg(move || theme().card)
             .border(HAIRLINE)
-            .border_color(move || theme().border)
-            .shadow_xs()
+            .border_color(move || theme().input)
             .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.bg(move || theme().accent.opacity(0.7))),
+            .active(|s| s.bg(move || theme().secondary)),
         Variant::Danger => button
-            .bg(move || theme().destructive.opacity(0.1))
-            .hover(|s| s.bg(move || theme().destructive.opacity(0.2)))
-            .active(|s| s.bg(move || theme().destructive.opacity(0.4))),
+            .bg(move || theme().destructive.opacity(0.06))
+            .hover(|s| s.bg(move || theme().destructive.opacity(0.10)))
+            .active(|s| s.bg(move || theme().destructive.opacity(0.14))),
         Variant::Ghost => button
             .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.bg(move || theme().accent.opacity(0.7))),
+            .active(|s| s.bg(move || theme().secondary)),
     };
     let reduced = reduce_motion();
     button.when(!reduced, |button| {

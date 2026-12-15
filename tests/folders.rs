@@ -737,7 +737,7 @@ fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
     app.wait_for(ADA).unwrap();
     app.press(ADA).unwrap();
     app.wait_for(PROJECTS).unwrap();
-    let row = format!("id:pane-sidebar >> role:header[{}]", LONG.to_uppercase());
+    let row = format!("id:pane-sidebar >> role:header[{LONG}]");
 
     app.drag(
         SIDEBAR_HANDLE,

@@ -106,10 +106,10 @@ pub(crate) enum IconSize {
 impl IconSize {
     fn points(self) -> Points {
         match self {
-            IconSize::Sm => px(13.5),
-            IconSize::Md => px(15.0),
-            IconSize::Nav => px(17.0),
-            IconSize::Lg => px(26.0),
+            IconSize::Sm => px(14.0),
+            IconSize::Md => px(16.0),
+            IconSize::Nav => px(18.0),
+            IconSize::Lg => px(28.0),
         }
     }
 }
@@ -321,7 +321,7 @@ fn paths(icon: Icon) -> &'static str {
 /// The whole SVG document of `icon`.
 fn markup(icon: Icon) -> String {
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
         paths(icon)
     )
 }

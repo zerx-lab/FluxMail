@@ -30,12 +30,13 @@ pub(crate) const HAIRLINE: Points = px(1.0);
 pub(crate) const TITLE_BAR_HEIGHT: Points = px(38.0);
 
 /// The workbench's activity bar: its width, and the square of each place.
-pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(44.0);
-pub(crate) const ACTIVITY_ITEM: Points = px(30.0);
+pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(52.0);
+pub(crate) const ACTIVITY_ITEM: Points = px(32.0);
+
 /// A tab of the title bar's strip: its height, the widest its label runs
 /// before it truncates, and the least a closable one keeps where the strip
 /// runs out of room (its glyph, the start of its label, its close button).
-pub(crate) const TAB_HEIGHT: Points = px(24.0);
+pub(crate) const TAB_HEIGHT: Points = px(28.0);
 pub(crate) const TAB_MAX_WIDTH: Points = px(208.0);
 pub(crate) const TAB_MIN_WIDTH: Points = px(84.0);
 
@@ -74,10 +75,22 @@ pub(crate) const SHORT_FIELD_WIDTH: Points = px(112.0);
 /// a row, never on a divider, so a cut row says the list goes on.
 pub(crate) const PALETTE_LIST_HEIGHT: Points = px(388.0);
 
+/// The mailbox heading and the adjacent reader's first band share a baseline.
+pub(crate) const PANE_HEADER_HEIGHT: Points = px(56.0);
+
+/// The sidebar's navigation rows align across mail, contacts and settings.
+pub(crate) fn sidebar_row_height() -> Points {
+    if is_desktop() {
+        px(32.0)
+    } else {
+        touch_target()
+    }
+}
+
 /// The desktop mailbox row's least height: compact sender and date, subject,
 /// and one line of excerpt. The virtual list reserves this height before it
 /// measures a row.
-pub(crate) const MESSAGE_ROW_HEIGHT: Points = px(72.0);
+pub(crate) const MESSAGE_ROW_HEIGHT: Points = px(80.0);
 
 /// A sender's avatar in a message list row.
 pub(crate) const LIST_AVATAR_SIZE: Points = px(32.0);
@@ -88,13 +101,10 @@ pub(crate) const ENVELOPE_AVATAR_SIZE: Points = px(36.0);
 /// The dot marking an unread message, overlaid on the row's avatar.
 pub(crate) const UNREAD_DOT: Points = px(8.0);
 
-/// The accent bar on the leading edge of a selected message row.
-pub(crate) const SELECTION_BAR_WIDTH: Points = px(3.0);
-
 /// The widest a message's text runs in the reading pane before it wraps.
 pub(crate) const READING_MAX_WIDTH: Points = px(740.0);
 
-/// The padding between a toolbar group's edge and its round buttons.
+/// The space between a compact group and its controls.
 pub(crate) const GROUP_INSET: Points = px(2.0);
 
 /// A round button inside a toolbar group, with a pointer.
@@ -192,14 +202,12 @@ fn touch_reach(drawn: Points) -> Points {
     }
 }
 
-/// The corners of small controls and the rows of popups: half the theme's
-/// radius (tracked), so a theme that squares its corners squares them too.
+/// Tight controls sit one inset inside the standard control curve.
 pub(crate) fn small_radius() -> Points {
-    px(theme().radius.0 / 2.0)
+    px((theme().radius.0 - GROUP_INSET.0).max(0.0))
 }
 
-/// The corners of compact floating tooltips: three-quarters of the theme's
-/// radius (6pt at the default 8pt radius, floored at 4pt).
-pub(crate) fn tooltip_radius() -> Points {
-    px((theme().radius.0 * 0.75).max(4.0))
+/// A panel enclosing standard controls has the broader of the two curves.
+pub(crate) fn surface_radius() -> Points {
+    px(theme().radius.0 + 4.0)
 }

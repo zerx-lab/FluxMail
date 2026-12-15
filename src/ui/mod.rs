@@ -116,8 +116,8 @@ pub(crate) use notifications::notification_layer;
 pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
-    PaneSurface, count_badge, disclosure_chevron, foot_bar, nav_columns, pane, sidebar_heading,
-    sidebar_row, sidebar_row_with_leading, unread_value,
+    PaneSurface, count_badge, disclosure_chevron, foot_bar, list_tools, nav_columns, pane,
+    sidebar_heading, sidebar_row, sidebar_row_with_leading, unread_value,
 };
 pub(crate) use provider::{EmailProvider, provider_badge};
 pub(crate) use slider::slider_row;
@@ -127,9 +127,9 @@ pub(crate) use state::{
 };
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
-pub(crate) use tokens::{DIALOG_WIDTH, GUTTER};
+pub(crate) use tokens::{DIALOG_WIDTH, GUTTER, sidebar_row_height};
 pub(crate) use workbench::{
     Activity, StripTab, account_switcher, account_tab, activity, activity_bar,
-    notification_bell_trigger, sidebar_toggle, tab_strip, theme_toggle_pill,
+    notification_bell_trigger, rail_tool, sidebar_toggle, tab_strip, theme_toggle_pill,
     titlebar as window_titlebar,
 };

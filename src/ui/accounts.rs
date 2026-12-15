@@ -4,7 +4,10 @@ use fluxmail_proto::AccountId;
 use nsh_base::{text_view, theme};
 use nsh_core::prelude::*;
 
-use super::{ButtonSize, Icon, IconSize, Variant, icon, sized_icon_label_button, tokens::HAIRLINE};
+use super::{
+    ButtonSize, Icon, IconSize, Variant, icon, provider_badge, sized_icon_label_button,
+    tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE, surface_radius},
+};
 use crate::{i18n::tr, store::Store};
 
 pub(crate) fn inspector(
@@ -16,15 +19,17 @@ pub(crate) fn inspector(
         .flex_1()
         .min_h(px(0.0))
         .flex_row()
-        .rounded(move || theme().radius)
+        .rounded(surface_radius)
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .overflow_hidden()
         .child(
             view()
-                .w(move || px((window().width.0 * 0.19).clamp(166.0, 264.0)))
-                .bg(move || theme().muted.opacity(0.38))
+                .w(relative(0.32))
+                .min_w(px(168.0))
+                .max_w(px(264.0))
+                .bg(move || theme().sidebar)
                 .border_r(HAIRLINE)
                 .border_color(move || theme().border)
                 .child(
@@ -47,28 +52,77 @@ pub(crate) fn inspector(
         .child(view().flex_1().min_w(px(0.0)).child(detail))
 }
 
-pub(crate) fn property(label: &'static str, value: impl IntoElement) -> impl IntoElement {
+pub(crate) fn identity(
+    name: impl IntoReactive<SharedString>,
+    address: impl Fn() -> String + Copy + 'static,
+    has_name: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
     view()
         .flex_row()
-        .items_center()
+        .items_start()
         .gap_3()
-        .py_3()
+        .py_5()
+        .mb_2()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
-        .child(
-            text(tr(label))
-                .w(px(100.0))
-                .text_sm()
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(provider_badge(address, ENVELOPE_AVATAR_SIZE))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .min_h(ENVELOPE_AVATAR_SIZE)
+                .justify_center()
+                .gap_1()
+                .child(
+                    text(name)
+                        .role(AccessibilityRole::Header)
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(when(has_name, move || {
+                    text(address)
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
+                })),
+        )
+}
+
+pub(crate) fn property(label: &'static str, value: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .gap_x_4()
+        .gap_y_1()
+        .py_2()
+        .child(
+            text(tr(label))
+                .w(px(96.0))
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            // Wrap the whole value under its label before squeezing the picker.
+            view()
+                .flex_auto()
+                .basis(move || px(216.0 * font_scale()))
                 .items_start()
-                .gap_2()
                 .child(value),
         )
+}
+
+pub(crate) fn status(
+    label: impl IntoReactive<SharedString>,
+    failed: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
+    text(label).text_sm().text_color(move || {
+        if failed() {
+            theme().destructive
+        } else {
+            theme().card_foreground
+        }
+    })
 }
 
 pub(crate) fn error_mark() -> impl IntoElement {

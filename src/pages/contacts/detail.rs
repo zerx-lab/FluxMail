@@ -114,6 +114,7 @@ fn content(
     let actions = view()
         .flex_row()
         .flex_wrap()
+        .flex_shrink(1.0)
         .items_center()
         .gap_2()
         .child(
@@ -122,14 +123,19 @@ fn content(
         .child(edit_button)
         .child(star)
         .child(remove);
-    let mut profile = view()
-        .gap_4()
-        .child(identity(name, affiliation, fields.photo.as_ref()))
-        .child(actions);
+    let mut profile = view().gap_4().child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(identity(name, affiliation, fields.photo.as_ref()))
+            .child(actions),
+    );
     if !addresses.is_empty() {
         profile = profile.child(when(move || !can_send(), || muted(tr("book.add_account"))));
     }
-    let mut entries = view().gap_3();
+    let mut entries = view().gap_2();
     let multiple = addresses.len() > 1;
     for email in &fields.emails {
         let address = email.address.clone();
@@ -152,16 +158,11 @@ fn content(
         let name = fields.name.clone();
         let write = address.clone();
         let valid = usable_address(&address);
-        let actions = view()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .child(primary)
-            .child((multiple && valid).then(|| {
-                ui::header_button(Icon::Compose, "contacts.compose", || false)
-                    .disabled(move || !can_send())
-                    .on_press(move || compose(nav, &name, &write))
-            }));
+        let actions = view().child(primary).child((multiple && valid).then(|| {
+            ui::header_button(Icon::Compose, "contacts.compose", || false)
+                .disabled(move || !can_send())
+                .on_press(move || compose(nav, &name, &write))
+        }));
         entries = entries.child(field(label, address, actions));
     }
     for phone in &fields.phones {
@@ -284,7 +285,12 @@ fn write_action(
             let valid = usable_address(&email.address);
             let address = email.address.clone();
             let name = fields.name.clone();
-            return ui::icon_label_button(Variant::Primary, Icon::Compose, tr("contacts.compose"))
+            let variant = if is_desktop() {
+                Variant::Outline
+            } else {
+                Variant::Primary
+            };
+            return ui::icon_label_button(variant, Icon::Compose, tr("contacts.compose"))
                 .disabled(move || !valid || !can_send())
                 .on_press(move || compose(nav, &name, &address))
                 .into_element();

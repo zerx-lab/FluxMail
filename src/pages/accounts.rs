@@ -146,7 +146,7 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
         .on_press(move || nav.select_settings_account(id()))
     })
     .keys(move || accounts.with(|items| items.iter().map(|a| a.id.get()).collect::<Vec<_>>()))
-    .estimated_item_size(px(28.0))
+    .estimated_item_size(ui::sidebar_row_height())
     .flex_1();
     let details = view()
         .flex_1()
@@ -158,8 +158,8 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
         .child(when(
             move || selected.get().is_some(),
             move || {
-                view().py_3().child(ui::tab_list(
-                    ui::TabsVariant::Segmented,
+                ui::tab_list(
+                    ui::TabsVariant::Underline,
                     "settings.accounts",
                     || {
                         vec![
@@ -169,7 +169,7 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     },
                     move || signatures.get(),
                     move |value| signatures.set(value),
-                ))
+                )
             },
         ))
         .child(each(
@@ -215,27 +215,11 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
         view()
             .px_5()
             .pb_5()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .py_4()
-                    .child(ui::provider_badge(
-                        move || account.with(|a| a.address.to_string()),
-                        px(32.0),
-                    ))
-                    .child(
-                        view()
-                            .flex_1()
-                            .gap_1()
-                            .child(ui::caption(move || account.with(|a| a.label().to_owned())))
-                            .child(when(
-                                move || account.with(|a| !a.display_name.is_empty()),
-                                move || ui::note(move || account.with(|a| a.address.to_string())),
-                            )),
-                    ),
-            )
+            .child(ui::accounts::identity(
+                move || account.with(|a| a.label().to_owned()),
+                move || account.with(|a| a.address.to_string()),
+                move || account.with(|a| !a.display_name.is_empty()),
+            ))
             .child(ui::accounts::property(
                 "accounts.service",
                 ui::caption(service),
@@ -243,8 +227,9 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
             .child(ui::accounts::property(
                 "accounts.status",
                 view()
+                    .w_full()
                     .gap_1()
-                    .child(ui::list_status(
+                    .child(ui::accounts::status(
                         move || account.with(|a| sync_status(store, a)),
                         move || account.with(|a| sync_failed(store, a)),
                     ))

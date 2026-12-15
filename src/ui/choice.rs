@@ -10,12 +10,11 @@ use nsh_core::prelude::*;
 use super::{
     UiLabel,
     motion::settle,
-    tokens::{DISABLED_OPACITY, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height, touch_slop},
+    tokens::{
+        DISABLED_OPACITY, GROUP_INSET, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height,
+        small_radius, touch_slop,
+    },
 };
-
-/// The padding between the group's edge and its options: the options'
-/// corners are the group's, less it, so the two curves stay concentric.
-const INSET: f32 = 2.0;
 
 /// One option: its value, its label's key, and a swatch of its color where
 /// the option is one.
@@ -101,6 +100,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
         } = self;
         let reduced = reduce_motion();
         let disabled_for_group = Rc::clone(&disabled);
+        let height = px(control_height().0 - 2.0 * GROUP_INSET.0);
         let items = options.into_iter().map(move |option| {
             let ChoiceOption {
                 value,
@@ -130,16 +130,16 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .min_h(px(control_height().0 - 2.0 * INSET))
-                .hit_slop(touch_slop(px(control_height().0 - 2.0 * INSET)))
+                .min_h(height)
+                .hit_slop(touch_slop(height))
                 .px_2p5()
-                .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
+                .rounded(small_radius)
+                .border(HAIRLINE)
+                .border_color(AdaptiveColor::TRANSPARENT)
                 .hover(|s| s.bg(move || theme().card.opacity(0.5)))
                 .checked_style(|s| {
                     s.bg(move || theme().card)
-                        .border(HAIRLINE)
-                        .border_color(move || theme().border.opacity(0.5))
-                        .shadow_xs()
+                        .border_color(move || theme().border)
                 })
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
             settle(item, reduced)
@@ -169,11 +169,9 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             .flex_wrap()
             .self_start()
             .gap_0p5()
-            .p(px(INSET))
+            .p(GROUP_INSET)
             .rounded(move || theme().radius)
-            .bg(move || theme().muted.opacity(0.85))
-            .border(HAIRLINE)
-            .border_color(move || theme().border.opacity(0.6))
+            .bg(move || theme().muted)
             .opacity(move || {
                 if disabled_for_group() {
                     DISABLED_OPACITY

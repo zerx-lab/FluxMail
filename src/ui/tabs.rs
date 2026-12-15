@@ -1,7 +1,7 @@
 //! A list of places, exactly one current: a sidebar's mailboxes, the
 //! settings' tabs. `nsh_base`'s tab list: one Tab stop, the arrows move
 //! between the items and select the one they reach, Space and Return press;
-//! each item is a tab named by its label. One selection background slides
+//! each item is a tab named by its label. One selection indicator slides
 //! to the current item natively (a spring; at once with reduced motion).
 
 use std::{hash::Hash, rc::Rc};
@@ -13,8 +13,8 @@ use super::{
     UiLabel,
     icon::{Icon, IconSize, icon},
     motion::settle,
-    pane::{count_badge, unread_value},
-    tokens::{HAIRLINE, RING_WIDTH, control_height, touch_slop},
+    pane::{count_badge, sidebar_layout, unread_value},
+    tokens::{GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop},
 };
 use crate::i18n::tr;
 
@@ -26,11 +26,9 @@ pub(crate) enum TabsVariant {
     Sidebar,
     /// A segmented row above the content it switches, centered.
     Segmented,
+    /// An inspector's sections, with a moving rule under the active section.
+    Underline,
 }
-
-/// The padding between a segmented list's edge and its items: the items'
-/// corners are the list's less it, so the two curves stay concentric.
-const INSET: f32 = 2.0;
 
 /// Reactive unread count callback with pointer equality so `TabItem` works in `each`.
 #[derive(Clone)]
@@ -102,23 +100,31 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
             let item = tab()
                 .selected(current.clone())
                 .on_press(move |_: &()| on_select(value))
-                .flex_row()
-                .items_center()
-                .gap_2()
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
             let item = match variant {
-                TabsVariant::Sidebar => item
-                    .min_h(control_height())
-                    .ps_2()
-                    .pe_2p5()
-                    .rounded(move || theme().radius)
-                    .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6))),
-                TabsVariant::Segmented => item
-                    .min_h(px(control_height().0 - 2.0 * INSET))
-                    .hit_slop(touch_slop(px(control_height().0 - 2.0 * INSET)))
-                    .px_2p5()
-                    .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
-                    .hover(|s| s.bg(move || theme().card.opacity(0.5))),
+                TabsVariant::Sidebar => sidebar_layout(item)
+                    .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+                    .active(|s| s.bg(move || theme().sidebar_accent)),
+                TabsVariant::Segmented => {
+                    let height = px(control_height().0 - 2.0 * GROUP_INSET.0);
+                    item.flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_h(height)
+                        .hit_slop(touch_slop(height))
+                        .px_2p5()
+                        .rounded(small_radius)
+                        .hover(|s| s.bg(move || theme().card.opacity(0.5)))
+                }
+                TabsVariant::Underline => item
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink(1.0)
+                    .gap_2()
+                    .px_1()
+                    .min_h(px(44.0))
+                    .hover(|s| s.bg(move || theme().foreground.opacity(0.035)))
+                    .active(|s| s.bg(move || theme().foreground.opacity(0.07))),
             };
             let item = match &badge {
                 Some(BadgeFn(count)) => {
@@ -131,32 +137,40 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                 let current = current.clone();
                 move || match variant {
                     TabsVariant::Sidebar if current() => theme().sidebar_primary,
-                    TabsVariant::Sidebar => theme().muted_foreground,
-                    TabsVariant::Segmented if current() => theme().foreground,
-                    TabsVariant::Segmented => theme().muted_foreground,
+                    TabsVariant::Segmented | TabsVariant::Underline if current() => {
+                        theme().foreground
+                    }
+                    _ => theme().muted_foreground,
                 }
             };
             let label_color = move || match variant {
                 TabsVariant::Sidebar if current() => theme().sidebar_accent_foreground,
                 TabsVariant::Sidebar => theme().sidebar_foreground,
-                TabsVariant::Segmented if current() => theme().foreground,
-                TabsVariant::Segmented => theme().muted_foreground,
-            };
-            let weight = match variant {
-                TabsVariant::Sidebar => FontWeight::NORMAL,
-                TabsVariant::Segmented => FontWeight::MEDIUM,
+                _ if current() => theme().foreground,
+                _ => theme().muted_foreground,
             };
             let label_text = text(move || entry.with(|tab| tab.label.resolve()))
-                .flex_1()
                 .truncate()
-                .font_weight(weight)
                 .text_color(label_color);
-            let label_text = match variant {
-                TabsVariant::Sidebar => label_text.text_sm(),
-                TabsVariant::Segmented => label_text.text_xs(),
+            let (label_text, size) = match variant {
+                TabsVariant::Sidebar => (label_text.flex_1().text_sm(), IconSize::Md),
+                TabsVariant::Segmented => (
+                    label_text
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM),
+                    IconSize::Sm,
+                ),
+                TabsVariant::Underline => (
+                    label_text
+                        .flex_shrink(1.0)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM),
+                    IconSize::Md,
+                ),
             };
             settle(item, reduced)
-                .child(icon(glyph, IconSize::Sm).text_color(glyph_color))
+                .child(icon(glyph, size).text_color(glyph_color))
                 .child(label_text)
                 .child(badge.map(|BadgeFn(count)| count_badge(count)))
                 .into_element()
@@ -174,24 +188,35 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                     .bg(move || theme().sidebar_accent)
             })
             .child(rows),
+        TabsVariant::Underline => list
+            .orientation(Axis::Horizontal)
+            .flex_row()
+            .gap_4()
+            .px_4()
+            .border_b(HAIRLINE)
+            .border_color(move || theme().border)
+            .indicator_style(|s| {
+                s.bottom_0()
+                    .mx_1()
+                    .h(px(2.0))
+                    .bg(move || theme().foreground)
+            })
+            .child(rows),
         TabsVariant::Segmented => list
             .orientation(Axis::Horizontal)
             .flex_row()
             .self_center()
             .gap_0p5()
-            .p(px(INSET))
+            .p(GROUP_INSET)
             .rounded(move || theme().radius)
-            .bg(move || theme().muted.opacity(0.85))
-            .border(HAIRLINE)
-            .border_color(move || theme().border.opacity(0.6))
+            .bg(move || theme().muted)
             .indicator_style(|s| {
-                s.top(px(INSET))
-                    .bottom(px(INSET))
-                    .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
+                s.top(GROUP_INSET)
+                    .bottom(GROUP_INSET)
+                    .rounded(small_radius)
                     .bg(move || theme().card)
                     .border(HAIRLINE)
-                    .border_color(move || theme().border.opacity(0.5))
-                    .shadow_xs()
+                    .border_color(move || theme().border)
             })
             .child(rows),
     }
@@ -204,90 +229,74 @@ pub(crate) struct FilterTab<T> {
     pub(crate) count: Option<Rc<dyn Fn() -> u32>>,
 }
 
-/// A filter pill's height: compact with a pointer; where fingers press, the
-/// control height less the bar's padding, so the bar is one control tall.
-fn pill_height() -> Points {
-    if is_desktop() {
-        px(22.0)
-    } else {
-        px(control_height().0 - 2.0 * INSET)
-    }
-}
-
-/// A compact segmented pill bar (e.g. All / Unread / Starred) above a list.
+/// Content-sized filters. The short "All" gives the counted filters room;
+/// long translations wrap as units rather than separating a label from its count.
 pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
     items: Vec<FilterTab<T>>,
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
-    let pills: Vec<AnyElement> = items
-        .into_iter()
-        .map(
-            |FilterTab {
-                 value,
-                 label,
-                 count,
-             }| {
-                let active = move || selected() == value;
-                button()
-                    .flex_1()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .min_h(pill_height())
-                    .hit_slop(touch_slop(pill_height()))
-                    .px_2()
-                    .rounded(move || px((theme().radius.0 - 2.0).max(0.0)))
-                    .selected(active)
-                    .style_when(active, |s| {
-                        s.bg(move || theme().card)
-                            .border(HAIRLINE)
-                            .border_color(move || theme().border.opacity(0.5))
-                            .shadow_xs()
+    let reduced = reduce_motion();
+    let filters = items.into_iter().map(
+        move |FilterTab {
+                  value,
+                  label,
+                  count,
+              }| {
+            let active = move || selected() == value;
+            let item = button()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_h(control_height())
+                .px_1p5()
+                .rounded(move || theme().radius)
+                .selected(active)
+                .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if active() {
+                            theme().secondary
+                        } else {
+                            theme().accent
+                        }
                     })
-                    .hover(|s| s.bg(move || theme().card.opacity(0.5)))
-                    .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                    .on_press(move || on_select(value))
-                    .child(
-                        text(tr(label))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
-                            .text_color(move || {
-                                if active() {
-                                    theme().foreground
-                                } else {
-                                    theme().muted_foreground
-                                }
-                            }),
+                })
+                .active(|s| s.bg(move || theme().secondary))
+                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+                .on_press(move || on_select(value));
+            settle(item, reduced)
+                .child(
+                    text(tr(label))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                )
+                .child(count.map(|count| {
+                    let shown = Rc::clone(&count);
+                    when(
+                        move || shown() > 0,
+                        move || {
+                            let count = Rc::clone(&count);
+                            text(move || SharedString::from(count().to_string()))
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground)
+                        },
                     )
-                    .child(count.map(|count| {
-                        let shown = Rc::clone(&count);
-                        when(
-                            move || shown() > 0,
-                            move || {
-                                let count = Rc::clone(&count);
-                                text(move || SharedString::from(count().to_string()))
-                                    .text_xs()
-                                    .tabular_nums()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().muted_foreground)
-                            },
-                        )
-                    }))
-                    .into_element()
-            },
-        )
-        .collect();
+                }))
+        },
+    );
     view()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap_0p5()
-        .p(px(2.0))
-        .rounded(move || theme().radius)
-        .bg(move || theme().muted.opacity(0.85))
-        .border(HAIRLINE)
-        .border_color(move || theme().border.opacity(0.6))
-        .children(pills)
+        .gap_1()
+        .children(filters)
 }

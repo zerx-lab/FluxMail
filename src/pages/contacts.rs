@@ -623,7 +623,7 @@ fn directory(
     let body = view()
         .flex_1()
         .min_h(px(0.0))
-        .child(view().px_4().pb_2().child(search))
+        .child(ui::list_tools().child(search))
         .child(when(
             move || book.place.get() == Place::Collected,
             move || history_settings(store),

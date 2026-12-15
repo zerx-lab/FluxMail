@@ -4,10 +4,9 @@
 //! `assets/providers/`; custom domains fall back to a rounded initial badge
 //! using the deterministic semantic avatar palette.
 
-use nsh_base::theme;
 use nsh_core::{element::ImageSrc, prelude::*};
 
-use super::avatar::avatar_color;
+use super::avatar::{avatar_color, avatar_foreground, lit_tile};
 
 /// Known email providers recognized from an account's domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,12 +79,6 @@ impl EmailProvider {
     }
 }
 
-fn badge_foreground() -> AdaptiveColor {
-    theme()
-        .color("avatar-foreground")
-        .unwrap_or(theme().primary_foreground)
-}
-
 fn fallback_initial(address: &str) -> SharedString {
     let source = address
         .rsplit_once('@')
@@ -129,7 +122,7 @@ pub(crate) fn provider_badge(
             if let Some(markup) = provider.brand_svg() {
                 svg(ImageSrc::svg_markup(markup)).size(size).into_element()
             } else {
-                view()
+                lit_tile(view())
                     .size(size)
                     .rounded(radius)
                     .items_center()
@@ -138,8 +131,8 @@ pub(crate) fn provider_badge(
                     .child(
                         text(fallback_initial(&addr))
                             .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(badge_foreground),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(avatar_foreground),
                     )
                     .into_element()
             }

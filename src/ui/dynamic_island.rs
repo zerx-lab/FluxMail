@@ -30,7 +30,7 @@ use nsh_core::{
 };
 
 use super::{
-    avatar::avatar_color,
+    avatar::{avatar_color, avatar_foreground},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE, fade_in},
     tokens::{HAIRLINE, RING_WIDTH},
@@ -701,11 +701,7 @@ fn island_avatar(name: impl Fn() -> String + Copy + 'static) -> impl IntoElement
                 .bg(move || avatar_color(&name()))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    theme()
-                        .color("avatar-foreground")
-                        .unwrap_or(theme().primary_foreground)
-                })
+                .text_color(avatar_foreground)
         })
 }
 

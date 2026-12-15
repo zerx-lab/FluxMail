@@ -11,7 +11,7 @@ use super::{
     motion::{RISE_MD, SLOW_MS, rise_in, wave_delay_ms},
     pane::{system_header, window_page},
     titlebar::titlebar,
-    tokens::{GUTTER, HAIRLINE, HERO_TILE, WELCOME_MAX_WIDTH},
+    tokens::{GUTTER, HAIRLINE, HERO_TILE, WELCOME_MAX_WIDTH, surface_radius},
 };
 use crate::{i18n::tr, store::use_preferences};
 
@@ -66,16 +66,21 @@ pub(crate) fn hero(title: &'static str, lead: &'static str, animate: bool) -> im
         })
         .items_center()
         .gap_4()
-        .child(image(asset!("icon/square.png")).size(HERO_TILE))
+        .child(
+            image(asset!("icon/square.png"))
+                .size(HERO_TILE)
+                .rounded(px(HERO_TILE.0 * 0.22))
+                .overflow_hidden(),
+        )
         .child(
             view()
                 .items_center()
-                .gap_1()
+                .gap_2()
                 .child(
                     text(tr(title))
                         .role(AccessibilityRole::Header)
                         .text_center()
-                        .text_xl()
+                        .text_2xl()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
@@ -99,7 +104,7 @@ pub(crate) fn card(content: impl IntoElement, animate: bool) -> impl IntoElement
             content.bind_motion(&entrance)
         })
         .p_5()
-        .rounded_lg()
+        .rounded(surface_radius)
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .bg(move || theme().card)

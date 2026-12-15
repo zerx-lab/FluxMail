@@ -21,15 +21,15 @@ use super::{
     icon::{Icon, IconSize, icon},
     menu::{check_menu_item, menu_trigger, popover, trailing_menu},
     motion::{
-        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, fade_in, rise_in,
+        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
     },
     state::loading_state,
     tabs::{TabsVariant, tab_item, tab_list},
     tokens::{
-        DIALOG_WIDTH, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, GUTTER, HAIRLINE,
-        READING_MAX_WIDTH, RING_WIDTH, control_height, small_radius, strip_button, touch_slop,
-        touch_slop_across,
+        DIALOG_WIDTH, DISABLED_OPACITY, ENVELOPE_AVATAR_SIZE, GROUP_BUTTON, GROUP_INSET, GUTTER,
+        HAIRLINE, PANE_HEADER_HEIGHT, READING_MAX_WIDTH, RING_WIDTH, control_height, small_radius,
+        strip_button, surface_radius, touch_slop, touch_slop_across,
     },
     tooltip::tip,
 };
@@ -40,15 +40,18 @@ use crate::{
         READER_BRIDGE_JS, RemoteResourcePolicy, format_file_size,
     },
 };
+
 /// Keep each action group intact as the reading column narrows.
 pub(crate) fn toolbar() -> View {
     view()
         .flex_row()
         .flex_wrap()
         .items_center()
+        .content_center()
         .gap_2()
         .px(GUTTER)
-        .py_2p5()
+        .py_2()
+        .when(is_desktop(), |bar| bar.min_h(PANE_HEADER_HEIGHT))
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
 }
@@ -58,53 +61,49 @@ pub(crate) fn toolbar_group() -> View {
     view().flex_row().items_center().gap_0p5().p(GROUP_INSET)
 }
 
-/// A round button of a toolbar group showing `glyph` (tracked: a toggle's
+/// An icon button of a toolbar group showing `glyph` (tracked: a toggle's
 /// glyph follows its state, the new one growing in), named `name` for
 /// screen readers and its tooltip.
 pub(crate) fn toolbar_button(
     glyph: impl Fn() -> (Icon, Option<AdaptiveColor>) + 'static,
     name: impl Fn() -> String + Copy + 'static,
 ) -> ButtonElement {
-    let [x1, y1, x2, y2] = SOFT_SETTLE;
     let reduced = reduce_motion();
-    button()
+    settle(button(), reduced)
         .items_center()
         .justify_center()
         .size(strip_button(GROUP_BUTTON))
         .hit_slop(touch_slop_across(strip_button(GROUP_BUTTON)))
         .rounded(small_radius)
         .accessibility_label(move || Some(SharedString::from(name())))
-        .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
-        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .disabled_style(|s| s.opacity(DISABLED_OPACITY))
         .when(!reduced, |button| {
-            button
-                .transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE_ICON))
+            button.active(|s| s.scale(PRESS_SCALE_ICON))
         })
         .when(is_desktop(), |button| {
             button.tooltip(tip(name, Placement::Bottom))
         })
         .child(dynamic(move || {
             let (glyph, tint) = glyph();
-            let entrance = motion().entering(swap_in());
-            view().bind_motion(&entrance).child(
-                icon(glyph, IconSize::Md)
-                    .text_color(move || {
-                        tint.or_else(|| match glyph {
-                            Icon::Archive => theme().color("success"),
-                            Icon::Junk | Icon::ShieldAlert => theme().color("folder-orange"),
-                            _ => None,
+            view()
+                .when(!reduced, |v| v.bind_motion(&motion().entering(swap_in())))
+                .child(
+                    icon(glyph, IconSize::Md)
+                        .text_color(move || {
+                            tint.or_else(|| match glyph {
+                                Icon::Archive => theme().color("success"),
+                                Icon::Junk | Icon::ShieldAlert => theme().color("folder-orange"),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| theme().secondary_foreground)
                         })
-                        .unwrap_or_else(|| theme().foreground)
-                    })
-                    .when(!reduced && glyph == Icon::Loader, |glyph| {
-                        glyph.animation(spinner_animation())
-                    }),
-            )
+                        .when(!reduced && glyph == Icon::Loader, |glyph| {
+                            glyph.animation(spinner_animation())
+                        }),
+                )
         }))
 }
 
@@ -164,7 +163,7 @@ pub(crate) fn message(
             .flex_grow(1.0)
             .gap_4()
             .px(GUTTER)
-            .pt_6()
+            .pt_4()
             .pb_safe_area_plus(px(32.0))
             .when(!reduce_motion(), |column| {
                 column.bind_motion(&motion().entering(fade_in(FAST_MS)))
@@ -219,11 +218,11 @@ pub(crate) fn envelope(
     fields: impl IntoElement,
 ) -> impl IntoElement {
     view()
-        .gap_4()
+        .gap_3()
         .child(
             text(subject)
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
                 .role(AccessibilityRole::Header)
                 .selectable(true)
                 .text_color(move || theme().card_foreground),
@@ -231,62 +230,52 @@ pub(crate) fn envelope(
         .child(
             view()
                 .flex_row()
-                .items_start()
+                .items_center()
                 .gap_3()
                 .child(sender_avatar(move || initials.to_string()))
                 .child(
+                    // Give the sender spare space; wrap the date below the
+                    // identity before truncating either line.
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap_1()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_2()
+                        .gap_y_0p5()
                         .child(
-                            // One line while it fits: who it is from grows, so
-                            // the date ends the line. Else the date goes under
-                            // them, and the address under the name when those
-                            // two do not fit either; each is cut before it runs
-                            // past the column.
                             view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_x_2()
-                                .child(
-                                    view()
-                                        .flex_grow(1.0)
-                                        .flex_shrink(1.0)
-                                        .min_w(px(0.0))
-                                        .items_start()
-                                        .child(sender),
-                                )
-                                .child(date.map(|date| {
-                                    text(date)
-                                        .flex_shrink(1.0)
-                                        .truncate()
-                                        .text_xs()
-                                        .tabular_nums()
-                                        .text_color(move || theme().muted_foreground)
-                                })),
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .items_start()
+                                .child(sender),
                         )
-                        .child(fields),
+                        .child(date.map(|date| {
+                            text(date)
+                                .flex_shrink(1.0)
+                                .truncate()
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground)
+                        })),
                 ),
         )
+        .child(fields)
 }
 
-/// The sender's name and address wrap independently when space is tight.
+/// Keep the mailbox on its own line below the sender's display name.
 pub(crate) fn envelope_sender(
     sender: SharedString,
     address: Option<SharedString>,
     selectable: bool,
 ) -> View {
     view()
-        .flex_row()
-        .flex_wrap()
         .min_w(px(0.0))
-        .items_center()
-        .gap_x_2()
+        .max_w(percentage(1.0))
         .child(
             text(sender)
-                .flex_shrink(1.0)
                 .truncate()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -295,7 +284,6 @@ pub(crate) fn envelope_sender(
         )
         .child(address.map(|address| {
             text(address)
-                .flex_shrink(1.0)
                 .truncate()
                 .text_xs()
                 .selectable(selectable)
@@ -307,26 +295,27 @@ pub(crate) fn envelope_sender(
 pub(crate) fn envelope_address(value: SharedString, selectable: bool) -> Text {
     text(value)
         .flex_shrink(1.0)
-        .text_xs()
+        .text_sm()
         .selectable(selectable)
         .text_color(move || theme().card_foreground)
 }
 
 /// The lines of the envelope under the sender, each what it is (a key) and
-/// who. The names share one column, as wide as the longest of them, so the
-/// values start on one edge in every language.
+/// who. Start values on the sender's leading edge, widening the avatar
+/// column only when a translated field name needs the extra space.
 pub(crate) fn envelope_fields(
     fields: impl IntoIterator<Item = (&'static str, AnyElement)>,
 ) -> impl IntoElement {
     view()
-        .pt_1()
         .grid()
         .grid_template_columns(SharedString::from("auto minmax(0px, 1fr)"))
-        .gap_x_1p5()
+        .gap_x_3()
         .gap_y_0p5()
         .children(fields.into_iter().flat_map(|(name, value)| {
             [
                 view()
+                    .self_start()
+                    .min_w(ENVELOPE_AVATAR_SIZE)
                     .min_h(person_trigger_height())
                     .justify_center()
                     .child(
@@ -351,8 +340,8 @@ fn person_trigger_height() -> Points {
 /// The focusable semantic trigger of a person popover. The popover installs
 /// its own press handler and expanded state on this native element.
 pub(crate) fn person_trigger(label: SharedString, content: impl IntoElement) -> View {
-    let [x1, y1, x2, y2] = SOFT_SETTLE;
-    view()
+    let reduced = reduce_motion();
+    settle(view(), reduced)
         .role(AccessibilityRole::Button)
         .label(label)
         .focusable(true)
@@ -361,19 +350,13 @@ pub(crate) fn person_trigger(label: SharedString, content: impl IntoElement) -> 
         .min_w(px(0.0))
         .justify_center()
         .rounded(small_radius)
-        .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
-        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
         .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().foreground.opacity(0.12)),
+            StyleRefinement::default().bg(move || theme().secondary),
         ))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .when(!reduce_motion(), |trigger| {
-            trigger
-                .transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE))
-        })
+        .when(!reduced, |trigger| trigger.active(|s| s.scale(PRESS_SCALE)))
         .child(content)
 }
 
@@ -402,22 +385,22 @@ pub(crate) fn person_popover(
 /// Identity at the top of a contextual person card. Keep the message's
 /// actual mailbox legible and selectable, including when cards match it.
 pub(crate) fn person_identity(name: SharedString, address: SharedString) -> View {
-    let initials = if name.is_empty() {
-        address.clone()
-    } else {
+    let has_name = !name.is_empty();
+    let initials = if has_name {
         name.clone()
+    } else {
+        address.clone()
     };
     view()
         .flex_row()
-        .items_start()
+        .items_center()
         .gap_3()
         .child(sender_avatar(move || initials.to_string()))
         .child(
             view()
                 .min_w(px(0.0))
                 .flex_1()
-                .gap_0p5()
-                .child((!name.is_empty()).then(|| {
+                .child(has_name.then(|| {
                     text(name)
                         .role(AccessibilityRole::Header)
                         .text_sm()
@@ -429,7 +412,12 @@ pub(crate) fn person_identity(name: SharedString, address: SharedString) -> View
                     text(address)
                         .selectable(true)
                         .text_sm()
-                        .text_color(move || theme().popover_foreground),
+                        .text_color(move || theme().popover_foreground)
+                        .when(has_name, |address| {
+                            address
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground)
+                        }),
                 ),
         )
 }
@@ -460,15 +448,15 @@ pub(crate) fn person_match(
 
 /// A full-width saved-card choice in the add-to-existing picker.
 pub(crate) fn person_picker_row(label: SharedString, content: impl IntoElement) -> ButtonElement {
-    button()
+    settle(button(), reduce_motion())
         .accessibility_label(label)
         .min_h(control_height())
         .justify_center()
         .px_2()
-        .py_1()
-        .rounded(small_radius)
+        .py_2()
+        .rounded(move || theme().radius)
         .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .active(|s| s.bg(move || theme().secondary))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .disabled_style(|s| s.opacity(DISABLED_OPACITY))
         .child(content)
@@ -495,7 +483,8 @@ pub(crate) fn person_copy_button(on_copy: impl Fn(CopyDone) + 'static) -> Button
 pub(crate) fn plain_text(value: SharedString) -> impl IntoElement {
     reading_column().child(
         text(value)
-            .text_base()
+            .text_sm()
+            .when(!is_desktop(), |body| body.text_base())
             .line_height(LineHeight::Multiple(1.6))
             .selectable(true)
             .text_color(move || theme().card_foreground),
@@ -518,8 +507,7 @@ pub(crate) fn quick_reply_bar(
     on_submit: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
-    let [x1, y1, x2, y2] = SOFT_SETTLE;
-    let submit_btn = button()
+    let submit_btn = settle(button(), reduced)
         .size(strip_button(QUICK_REPLY_BUTTON))
         .hit_slop(touch_slop(strip_button(QUICK_REPLY_BUTTON)))
         .flex_shrink(0.0)
@@ -533,34 +521,25 @@ pub(crate) fn quick_reply_bar(
         .accessibility_label(move || {
             Some(SharedString::from(nsh_core::t!("mail.reader.send_reply")))
         })
-        .when(!reduced, |btn| {
-            btn.transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE_ICON))
-        })
+        .when(!reduced, |btn| btn.active(|s| s.scale(PRESS_SCALE_ICON)))
         .when(is_desktop(), |btn| {
             btn.tooltip(tip(tr("mail.reader.send_reply"), Placement::Top))
         })
         .on_press(on_submit)
         .child(icon(Icon::ArrowRight, IconSize::Sm).text_color(move || theme().primary_foreground));
-    view().px(GUTTER).pb_safe_area_plus(px(12.0)).pt_2().child(
-        reading_column()
+    view().px(GUTTER).pb_safe_area_plus(GUTTER).pt_2().child(
+        settle(reading_column(), reduced)
             .flex_row()
             .items_center()
             .gap_2()
             .ps_3()
             .pe_1p5()
             .py_1p5()
-            .rounded(move || theme().radius)
-            .bg(move || theme().muted.opacity(0.45))
+            .rounded(surface_radius)
+            .bg(move || theme().card)
             .border(HAIRLINE)
-            .border_color(move || theme().border)
-            .focus_within(|s| {
-                s.bg(move || theme().card)
-                    .ring(RING_WIDTH)
-                    .ring_color(move || theme().ring)
-            })
+            .border_color(move || theme().input)
+            .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
             .child(icon(Icon::Reply, IconSize::Sm).text_color(move || theme().muted_foreground))
             .child(
                 input()
@@ -573,7 +552,8 @@ pub(crate) fn quick_reply_bar(
                     .on_change(move |next: &str| draft.set(next.to_owned()))
                     .on_submit(move |_: &str| on_submit())
                     .text_sm()
-                    .text_color(move || theme().foreground)
+                    .when(!is_desktop(), |input| input.text_base())
+                    .text_color(move || theme().card_foreground)
                     .placeholder_color(move || color(theme().muted_foreground)),
             )
             .child(submit_btn),
@@ -762,15 +742,19 @@ pub(crate) fn translation_banner(
 ) -> impl IntoElement {
     let reduced = reduce_motion();
     let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
-    let lang_trigger = view()
+    let lang_trigger = settle(view(), reduced)
         .flex_row()
         .items_center()
         .gap_1()
+        .min_h(ButtonSize::Sm.height())
         .px_2()
         .py_1()
         .rounded(small_radius)
-        .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
-        .active(|s| s.bg(move || theme().accent))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().secondary),
+        ))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .role(AccessibilityRole::Button)
         .label(move || SharedString::from(nsh_core::t!("mail.reader.change_language")))
@@ -804,7 +788,7 @@ pub(crate) fn translation_banner(
         .gap_2()
         .px_3()
         .py_1p5()
-        .rounded(small_radius)
+        .rounded(move || theme().radius)
         .bg(move || theme().muted.opacity(0.5))
         .bind_motion(&entrance)
         .accessibility_state(move || AccessibilityState {
@@ -829,7 +813,7 @@ pub(crate) fn translation_banner(
                         },
                         IconSize::Sm,
                     )
-                    .text_color(move || theme().primary)
+                    .text_color(move || theme().muted_foreground)
                     .when(!reduced && loading, |glyph| {
                         glyph.animation(spinner_animation())
                     }),
@@ -906,7 +890,7 @@ pub(crate) fn attachments_section(
         }
     };
     reading_column()
-        .gap_2p5()
+        .gap_2()
         .child(
             view()
                 .flex_row()
@@ -935,7 +919,7 @@ pub(crate) fn attachments_section(
                 )
                 .child((count >= 2).then(move || {
                     sized_icon_label_button(
-                        Variant::Ghost,
+                        Variant::Outline,
                         ButtonSize::Sm,
                         Icon::Download,
                         tr("mail.reader.attachment_save_all"),
@@ -956,48 +940,35 @@ pub(crate) fn attachment_card(
     on_download: impl Fn() + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
-    let [x1, y1, x2, y2] = SOFT_SETTLE;
-    let (glyph, tint_kind) = match data.kind {
-        AttachmentKind::Pdf => (Icon::FileText, 0u8),
-        AttachmentKind::Image => (Icon::Image, 1u8),
-        AttachmentKind::Video => (Icon::Film, 1u8),
-        AttachmentKind::Audio => (Icon::Music, 3u8),
-        AttachmentKind::Spreadsheet => (Icon::Table, 5u8),
-        AttachmentKind::Document => (Icon::FileText, 1u8),
-        AttachmentKind::Archive => (Icon::FileArchive, 2u8),
-        AttachmentKind::Email => (Icon::Mail, 1u8),
-        AttachmentKind::Calendar => (Icon::Calendar, 5u8),
-        AttachmentKind::Text => (Icon::Code, 3u8),
-        AttachmentKind::Other => (Icon::File, 4u8),
-    };
-    let tint = move || {
-        let t = theme();
-        match tint_kind {
-            0 => t.destructive,
-            1 => t.primary,
-            2 => t.color("star").unwrap_or(t.primary),
-            3 => t.color("avatar-3").unwrap_or(t.primary),
-            5 => t.color("avatar-2").unwrap_or(t.primary),
-            _ => t.muted_foreground,
-        }
+    let glyph = match data.kind {
+        AttachmentKind::Pdf | AttachmentKind::Document => Icon::FileText,
+        AttachmentKind::Image => Icon::Image,
+        AttachmentKind::Video => Icon::Film,
+        AttachmentKind::Audio => Icon::Music,
+        AttachmentKind::Spreadsheet => Icon::Table,
+        AttachmentKind::Archive => Icon::FileArchive,
+        AttachmentKind::Email => Icon::Mail,
+        AttachmentKind::Calendar => Icon::Calendar,
+        AttachmentKind::Text => Icon::Code,
+        AttachmentKind::Other => Icon::File,
     };
     let preview_name = data.name.clone();
     let download_name = data.name.clone();
     let download_tip_name = data.name.clone();
     let dangerous = data.dangerous;
     let is_remote = !data.location.is_local();
-    let preview_area = button()
+    let preview_area = settle(button(), reduced)
         .flex_1()
         .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .gap_2p5()
-        .ps_2p5()
+        .gap_2()
+        .ps_3()
         .pe_1p5()
         .py_2()
         .rounded_l(small_radius)
-        .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
-        .active(|s| s.bg(move || theme().accent))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .accessibility_label(move || {
             Some(SharedString::from(nsh_core::t!(
@@ -1005,23 +976,15 @@ pub(crate) fn attachment_card(
                 name = preview_name.as_ref()
             )))
         })
-        .when(!reduced, |btn| {
-            btn.transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE))
-        })
+        .when(!reduced, |btn| btn.active(|s| s.scale(PRESS_SCALE)))
         .on_press(on_preview)
-        .child(
-            view()
-                .size(px(32.0))
-                .flex_shrink(0.0)
-                .items_center()
-                .justify_center()
-                .rounded(small_radius)
-                .bg(move || tint().opacity(0.12))
-                .child(icon(glyph, IconSize::Md).text_color(tint)),
-        )
+        .child(icon(glyph, IconSize::Nav).text_color(move || {
+            if dangerous {
+                theme().destructive
+            } else {
+                theme().secondary_foreground
+            }
+        }))
         .child(
             view()
                 .flex_1()
@@ -1030,7 +993,7 @@ pub(crate) fn attachment_card(
                 .child(
                     text(data.name)
                         .truncate()
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().card_foreground),
                 )
@@ -1047,10 +1010,8 @@ pub(crate) fn attachment_card(
                                 .text_color(move || theme().muted_foreground),
                         )
                         .child(is_remote.then(|| {
-                            view().flex_row().items_center().gap_1().child(
-                                icon(Icon::Cloud, IconSize::Sm)
-                                    .text_color(move || theme().muted_foreground),
-                            )
+                            icon(Icon::Cloud, IconSize::Sm)
+                                .text_color(move || theme().muted_foreground)
                         }))
                         .child(dangerous.then(|| {
                             view()
@@ -1072,7 +1033,7 @@ pub(crate) fn attachment_card(
                 ),
         );
 
-    let download_btn = button()
+    let download_btn = settle(button(), reduced)
         .size(ATTACHMENT_ACTION)
         .hit_slop(touch_slop(ATTACHMENT_ACTION))
         .me_1p5()
@@ -1081,7 +1042,7 @@ pub(crate) fn attachment_card(
         .justify_center()
         .rounded(small_radius)
         .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.bg(move || theme().accent.opacity(0.85)))
+        .active(|s| s.bg(move || theme().secondary))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .disabled(downloading)
         .disabled_style(|s| s.opacity(DISABLED_OPACITY))
@@ -1091,12 +1052,7 @@ pub(crate) fn attachment_card(
                 name = download_name.as_ref()
             )))
         })
-        .when(!reduced, |btn| {
-            btn.transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE_ICON))
-        })
+        .when(!reduced, |btn| btn.active(|s| s.scale(PRESS_SCALE_ICON)))
         .when(is_desktop(), |btn| {
             btn.tooltip(tip(
                 move || {
@@ -1109,7 +1065,7 @@ pub(crate) fn attachment_card(
             ))
         })
         .on_press(on_download)
-        .child(icon(Icon::Download, IconSize::Sm).text_color(move || theme().muted_foreground));
+        .child(icon(Icon::Download, IconSize::Md).text_color(move || theme().secondary_foreground));
 
     view()
         .flex_row()
@@ -1129,7 +1085,6 @@ pub(crate) fn attachment_card(
         .bg(move || theme().card)
         .border(HAIRLINE)
         .border_color(move || theme().border)
-        .shadow_xs()
         .child(preview_area)
         .child(download_btn)
 }

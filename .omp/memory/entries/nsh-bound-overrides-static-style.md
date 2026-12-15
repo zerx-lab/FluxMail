@@ -2,8 +2,8 @@
 id: nsh-bound-overrides-static-style
 kind: gotcha
 summary: NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
-anchors: [src/ui/button.rs, src/ui/reader.rs]
-verified: 2026-12-14
+anchors: [src/ui/button.rs, src/ui/workbench.rs]
+verified: 2026-12-15
 ---
 
 ## 结论
@@ -14,4 +14,4 @@ verified: 2026-12-14
 
 ## 证据
 - `nsh-core-0.9.0/src/element/style.rs` `bind_value` 与 `resolved()`。
-- `src/ui/reader.rs::toolbar_button` 直接设静态圆角，`src/ui/button.rs` 将圆形与响应式圆角分支分开，避免悬停时退回 4pt 圆角矩形。
+- `src/ui/workbench.rs::theme_toggle_pill` 直接给原生按钮设静态圆角。`src/ui/button.rs::styled_with` 已有响应式圆角，不能靠外部静态样式改为圆形。

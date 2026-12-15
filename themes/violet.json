@@ -1,20 +1,20 @@
 {
   "cssVars": {
     "light": {
-      "primary": "oklch(0.541 0.281 293.009)",
-      "primary-foreground": "oklch(0.969 0.016 293.756)",
-      "ring": "oklch(0.606 0.25 292.717)",
-      "sidebar-primary": "oklch(0.541 0.281 293.009)",
-      "sidebar-primary-foreground": "oklch(0.969 0.016 293.756)",
-      "sidebar-ring": "oklch(0.606 0.25 292.717)"
+      "primary": "#6940C5",
+      "primary-foreground": "#FFFFFF",
+      "ring": "#8562D8",
+      "sidebar-primary": "#6940C5",
+      "sidebar-primary-foreground": "#FFFFFF",
+      "sidebar-ring": "#8562D8"
     },
     "dark": {
-      "primary": "oklch(0.606 0.25 292.717)",
-      "primary-foreground": "oklch(0.969 0.016 293.756)",
-      "ring": "oklch(0.702 0.183 293.541)",
-      "sidebar-primary": "oklch(0.606 0.25 292.717)",
-      "sidebar-primary-foreground": "oklch(0.969 0.016 293.756)",
-      "sidebar-ring": "oklch(0.702 0.183 293.541)"
+      "primary": "#BFA5FF",
+      "primary-foreground": "#281841",
+      "ring": "#AA8BF5",
+      "sidebar-primary": "#BFA5FF",
+      "sidebar-primary-foreground": "#281841",
+      "sidebar-ring": "#AA8BF5"
     }
   }
 }

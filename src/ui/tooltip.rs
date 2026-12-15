@@ -5,10 +5,7 @@
 use nsh_base::{TooltipElement, theme, tooltip};
 use nsh_core::prelude::*;
 
-use super::{
-    motion::{INSTANT_MS, RISE_SM},
-    tokens::tooltip_radius,
-};
+use super::motion::{INSTANT_MS, RISE_SM};
 
 /// A tooltip saying `label` (tracked), on the side `placement` of its
 /// control. Uses shadcn's high-contrast inverted surface (`foreground` on
@@ -31,7 +28,7 @@ pub(crate) fn tip(label: impl Fn() -> String + 'static, placement: Placement) ->
         .ending_style(away)
         .px_2p5()
         .py_1()
-        .rounded(tooltip_radius)
+        .rounded(move || theme().radius)
         .bg(move || theme().foreground)
         .shadow_sm()
         .when(!reduced, |tip| {

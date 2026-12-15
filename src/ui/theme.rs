@@ -55,7 +55,7 @@ pub(crate) fn folder_glyph(
     glyph: Icon,
     paint: impl Fn() -> Option<AdaptiveColor> + 'static,
 ) -> impl IntoElement {
-    icon(glyph, IconSize::Sm).text_color(move || paint().unwrap_or_else(|| theme().sidebar_primary))
+    icon(glyph, IconSize::Md).text_color(move || paint().unwrap_or_else(|| theme().sidebar_primary))
 }
 
 /// The theme file of a palette: only the tokens it changes.

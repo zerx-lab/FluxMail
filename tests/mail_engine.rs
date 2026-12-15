@@ -476,6 +476,82 @@ fn cached_mail_opens_and_selection_clears_on_folder_and_search_changes() -> Resu
 }
 
 #[test]
+fn narrow_inbox_keeps_date_and_account_beside_readable_message_text() {
+    use nsh_core::geometry::point;
+    use nsh_testing::DragOptions;
+
+    const OWNER: &str = "Observatory Research and Scheduling Department";
+    const SUBJECT: &str = "天文台联合观测项目新一轮排期与值班交接说明";
+    const PREVIEW: &str = "The revised schedule and calibration results are available.";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut storage, OWNER, "schedule@example.org");
+        let inbox = mailbox(&mut storage, owner, "INBOX", MailboxRole::Inbox);
+        let messages = (1..=12)
+            .map(|uid| {
+                let mut message = if uid == 12 {
+                    cached_message(uid, SUBJECT, PREVIEW)
+                } else {
+                    summary(uid, "Earlier schedule")
+                };
+                message.flags.seen = false;
+                message.flags.flagged = true;
+                message
+            })
+            .collect();
+        storage.insert_messages(inbox, messages).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(&format!("id:pane-mailbox >> text:{PREVIEW}"))
+        .unwrap();
+    app.drag(
+        "role:adjustable[Column width] >> nth=1",
+        point(px(-600.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_until("narrow mailbox", GONE, |screen| {
+        screen
+            .layout("id:pane-mailbox")
+            .ok()
+            .flatten()
+            .is_some_and(|node| node.bounds.size.width <= px(249.0))
+    })
+    .unwrap();
+
+    let screen = app.screen();
+    let pane = screen.layout("id:pane-mailbox").unwrap().unwrap().bounds;
+    let line = |text: &str| {
+        screen
+            .layout(&format!("id:pane-mailbox >> text:{text} >> nth=0"))
+            .unwrap()
+            .unwrap()
+            .bounds
+    };
+    let sender = line("Observatory");
+    let date = line("Nov 14, 2023");
+    let subject = line(SUBJECT);
+    let preview = line(PREVIEW);
+    let account = line(OWNER);
+    assert!(sender.right() <= date.left() && date.right() <= pane.right());
+    assert!(sender.bottom() <= subject.top() && subject.bottom() <= preview.top());
+    assert!(subject.left() == sender.left() && preview.left() == sender.left());
+    assert!(account.right() <= pane.right() && preview.right() <= account.left());
+    assert!(preview.size.width >= account.size.width && account.size.width > px(0.0));
+    for filter in ["Unread 12", "Starred 12"] {
+        let target = screen
+            .layout(&format!("role:button[{filter}]"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(target.left() >= pane.left() && target.right() <= pane.right());
+        assert!(target.bottom() <= sender.top());
+    }
+}
+
+#[test]
 fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(), String> {
     let dir = tempdir().unwrap();
     {

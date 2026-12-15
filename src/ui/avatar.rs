@@ -1,5 +1,5 @@
 //! A person's or an account's avatar: their picture where there is one,
-//! else their initials on a deterministic semantic palette disc.
+//! else their initials on a softly lit tile, stable across the app.
 
 use std::rc::Rc;
 
@@ -25,40 +25,34 @@ pub(crate) fn avatar_color(key: &str) -> AdaptiveColor {
     theme().color(token).unwrap_or(theme().primary)
 }
 
-fn avatar_foreground() -> AdaptiveColor {
+pub(super) fn avatar_foreground() -> AdaptiveColor {
     theme()
         .color("avatar-foreground")
         .unwrap_or(theme().primary_foreground)
 }
 
+/// Light only the leading corner. Initials keep full contrast even on read mail.
+pub(super) fn lit_tile<S: Styled>(tile: S) -> S {
+    tile.bg_linear(deg(145.0))
+        .gradient_from(move || {
+            theme()
+                .color("avatar-sheen")
+                .unwrap_or(AdaptiveColor::TRANSPARENT)
+        })
+        .gradient_to(AdaptiveColor::TRANSPARENT)
+}
+
 /// A message row's avatar with an optional unread dot overlaid at its top-left corner.
 pub(crate) fn list_avatar(
-    name: impl Fn() -> String + Copy + 'static,
+    name: impl Fn() -> SharedString + 'static,
     unread: impl Fn() -> bool + Copy + 'static,
-) -> impl IntoElement {
-    list_avatar_styled(name, unread, false)
-}
-
-/// The quieter avatar on a desktop mailbox row: the unread dot stays clear,
-/// while the disc itself steps back and reads especially softly when read.
-pub(crate) fn quiet_list_avatar(
-    name: impl Fn() -> String + Copy + 'static,
-    unread: impl Fn() -> bool + Copy + 'static,
-) -> impl IntoElement {
-    list_avatar_styled(name, unread, true)
-}
-
-fn list_avatar_styled(
-    name: impl Fn() -> String + Copy + 'static,
-    unread: impl Fn() -> bool + Copy + 'static,
-    quiet: bool,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
     let dot = settle(
         view()
             .absolute()
-            .top(px(-1.0))
-            .left(px(-1.0))
+            .top(px(-2.0))
+            .left(px(-2.0))
             .size(UNREAD_DOT)
             .rounded_full()
             .bg(move || theme().primary)
@@ -68,18 +62,11 @@ fn list_avatar_styled(
             .scale(move || if unread() { 1.0_f32 } else { 0.4 }),
         reduced,
     );
-    let avatar = if quiet {
-        sized_with_weight(name, LIST_AVATAR_SIZE, FontWeight::MEDIUM)
-            .opacity(move || if unread() { 0.88_f32 } else { 0.62_f32 })
-            .into_element()
-    } else {
-        sized(name, LIST_AVATAR_SIZE).into_element()
-    };
     view()
         .relative()
         .size(LIST_AVATAR_SIZE)
         .flex_shrink(0.0)
-        .child(avatar)
+        .child(sized(name, LIST_AVATAR_SIZE))
         .child(dot)
 }
 
@@ -94,33 +81,27 @@ pub(crate) fn sender_avatar(name: impl Fn() -> String + 'static) -> AvatarElemen
     sized(name, ENVELOPE_AVATAR_SIZE)
 }
 
-fn sized(name: impl Fn() -> String + 'static, size: Points) -> AvatarElement {
-    sized_with_weight(name, size, FontWeight::SEMIBOLD)
-}
-
-fn sized_with_weight(
-    name: impl Fn() -> String + 'static,
+fn sized<S: Into<SharedString> + AsRef<str> + 'static>(
+    name: impl Fn() -> S + 'static,
     size: Points,
-    weight: FontWeight,
 ) -> AvatarElement {
     let large = size >= ENVELOPE_AVATAR_SIZE;
-    let name: Rc<dyn Fn() -> String> = Rc::new(name);
+    let name = Rc::new(name);
     let name_for_bg = Rc::clone(&name);
     base_avatar()
-        .name(move || Some(SharedString::from(name())))
+        .name(move || Some(name().into()))
         .accessibility_label(|| Some(SharedString::default()))
         .size(size)
         .flex_shrink(0.0)
-        .rounded_full()
+        .rounded(px(size.0 / 4.0))
         .overflow_hidden()
         .fallback_style(move |s: nsh_core::element::StyleRefinement| {
             let name_for_bg = Rc::clone(&name_for_bg);
-            let s = s
-                .size_full()
+            let s = lit_tile(s)
                 .items_center()
                 .justify_center()
-                .bg(move || avatar_color(&name_for_bg()))
-                .font_weight(weight)
+                .bg(move || avatar_color(name_for_bg().as_ref()))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(avatar_foreground);
             if large { s.text_sm() } else { s.text_xs() }
         })

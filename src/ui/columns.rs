@@ -229,7 +229,7 @@ fn desktop_dock(
         // A column is not a tab: no tab bar shows.
         .tab_bar_style(|s: StyleRefinement| s.hidden())
         .dock_class(Some(SharedString::from("overflow-visible")))
-        // Floating cards carry their own borders; handles stay invisible until hovered.
+        // The panes own their seams; handles stay invisible until hovered.
         .render_handle(move |_: &ResizeHandleContext| view().absolute().inset_0().into_element())
         .handle_thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
         .handle_thumb_style(move |s: StyleRefinement| settle(s, reduced))

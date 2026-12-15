@@ -4,11 +4,16 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-/// The chord `keys` (`keymap` notation, `mod+k`), quiet and small, at the
-/// end of the control or row whose command it runs.
-pub(crate) fn kbd(keys: &'static str) -> Text {
-    text(key_label(keys))
+use super::tokens::small_radius;
+
+/// The platform-formatted chord at the end of a control or command row.
+pub(super) fn kbd(label: impl IntoReactive<SharedString>) -> Text {
+    text(label)
         .flex_shrink(0.0)
+        .px_1()
+        .py(px(1.0))
+        .rounded(small_radius)
+        .bg(move || theme().foreground.opacity(0.055))
         .text_xs()
         .tabular_nums()
         .text_color(move || theme().muted_foreground)
