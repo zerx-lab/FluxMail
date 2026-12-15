@@ -131,20 +131,31 @@ fn history(
                 {
                     return;
                 }
-                if let Some(anchor) = after.get_untracked() {
-                    rows.update(|rows| {
-                        rows.retain(|old| !changes.iter().any(|row| row.id == old.id));
-                        rows.extend(
-                            changes
-                                .iter()
-                                .filter(|row| {
-                                    matches(row) && (row.date, row.id) >= (anchor.date, anchor.id)
-                                })
-                                .cloned(),
-                        );
+                // Even the page being refetched stays clickable. Apply moves
+                // and security flags now; only insert unseen rows before
+                // the cursor, where the refresh won't reach them.
+                let anchor = after.get_untracked();
+                rows.update(|rows| {
+                    let mut reorder = false;
+                    for row in changes {
+                        if let Some(index) = rows.iter().position(|old| old.id == row.id) {
+                            if !matches(row) {
+                                rows.remove(index);
+                            } else if let Some(old) = rows.get_mut(index) {
+                                reorder |= old.date != row.date;
+                                old.clone_from(row);
+                            }
+                        } else if anchor.is_some_and(|a| (row.date, row.id) >= (a.date, a.id))
+                            && matches(row)
+                        {
+                            rows.push(row.clone());
+                            reorder = true;
+                        }
+                    }
+                    if reorder {
                         rows.sort_unstable_by_key(|row| Reverse((row.date, row.id)));
-                    });
-                }
+                    }
+                });
             }
             Event::MessagesRemoved { ids } => {
                 if !page.loading()

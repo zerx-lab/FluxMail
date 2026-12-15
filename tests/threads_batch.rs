@@ -658,6 +658,78 @@ fn revisiting_a_cached_folder_drops_moved_and_deleted_messages() {
 }
 
 #[test]
+fn searching_from_a_folder_keeps_account_labels_on_every_result() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let beta = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Beta".to_owned(),
+                address: EmailAddress::parse("grace@example.org").unwrap(),
+            })
+            .unwrap()
+            .0
+            .id;
+        let inbox = folder(&mut db, beta, MailboxRole::Inbox, "INBOX");
+        db.insert_messages(
+            inbox,
+            vec![message(
+                3,
+                "Quarterly survey",
+                "Reply from the second account.",
+                true,
+            )],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press("id:pane-sidebar >> text:Research").unwrap();
+    app.wait_for_gone(FIRST, Duration::from_secs(3)).unwrap();
+    app.type_text("label:Search mail", "survey").unwrap();
+    app.submit("label:Search mail").unwrap();
+    app.wait_for("On this device · up to 100 results").unwrap();
+    app.wait_for(FIRST).unwrap();
+    app.wait_for("Quarterly survey").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:pane-mailbox >> text:Beta")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .matches("id:pane-mailbox >> text:owner@example.org")
+            .unwrap()
+    );
+}
+
+#[test]
+fn moving_the_selected_batch_message_advances_the_split_reader() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.wait_for("Results from night two.").unwrap();
+    app.press(SELECT).unwrap();
+    app.press("role:checkbox[/Second survey/]").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+    app.press("id:pane-mailbox >> role:button[Move to…]")
+        .unwrap();
+    app.press("role:option[Research]").unwrap();
+    app.wait_for_gone(
+        "id:pane-mailbox >> text:Second survey",
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for(SELECT).unwrap();
+    app.wait_for("id:pane-reader >> text:Results from night one.")
+        .unwrap();
+    app.wait_for("id:mail-sender-history >> role:button[Second survey]")
+        .unwrap();
+}
+
+#[test]
 fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());

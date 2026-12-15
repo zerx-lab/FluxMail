@@ -568,6 +568,20 @@ impl MailList {
             visible,
             batch: selection_batch,
         };
+        // A row removed from the current page (moved, deleted, or gone with
+        // its account) must not leave the reader pointing at a stale id.
+        effect(move || {
+            let Some(selected) = selection.get() else {
+                return;
+            };
+            let gone = displayed.with(|page| {
+                page.as_ref()
+                    .is_some_and(|page| !page.rows.iter().any(|row| row.id == selected))
+            });
+            if gone {
+                list.set_selection(None);
+            }
+        });
         // Auto-select the first loaded message on desktop so the reader pane
         // shows content immediately without requiring an extra click. Mark it
         // as auto-selected so unread mail is not silently marked read until
@@ -1158,13 +1172,39 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
 }
 
 /// What a row shows of `message`: whom it is from (or to, in sent mail and
-/// drafts across accounts), its date, subject and state. Split rows also show
-/// the start of the message text with whitespace runs folded.
-fn row_data(store: Store, nav: Nav, message: &MessageSummary, compact: bool) -> ui::MessageRowData {
-    let show_account = nav.folder().is_none();
-    let address = match nav.mailbox() {
-        Mailbox::Sent | Mailbox::Drafts if show_account => message.to.first(),
-        _ => message.from.as_ref(),
+/// drafts), its date, subject and state. Split rows also show the start of the
+/// message text with whitespace runs folded. Search spans every account and
+/// folder, so its rows carry the account and follow each message's folder role.
+fn row_data(
+    store: Store,
+    nav: Nav,
+    list: MailList,
+    message: &MessageSummary,
+    compact: bool,
+) -> ui::MessageRowData {
+    let searching = list
+        .source
+        .with(|source| matches!(source, Source::Search(_)));
+    let show_account = searching || nav.folder().is_none();
+    let sent = if searching {
+        store
+            .mailboxes()
+            .into_iter()
+            .find(|folder| folder.id == message.mailbox && folder.account == message.account)
+            .is_some_and(|folder| matches!(folder.role, MailboxRole::Sent | MailboxRole::Drafts))
+    } else if nav.folder().is_some() {
+        list.folder.with_untracked(|folder| {
+            folder.as_ref().is_some_and(|folder| {
+                matches!(folder.role, MailboxRole::Sent | MailboxRole::Drafts)
+            })
+        })
+    } else {
+        matches!(nav.mailbox(), Mailbox::Sent | Mailbox::Drafts)
+    };
+    let address = if sent {
+        message.to.first().or(message.from.as_ref())
+    } else {
+        message.from.as_ref()
     };
     let preview = if compact {
         None
@@ -1307,7 +1347,7 @@ fn rows(
                     value
                         .as_deref()
                         .map_or_else(ui::MessageRowData::default, |message| {
-                            row_data(store, nav, message, compact)
+                            row_data(store, nav, list, message, compact)
                         })
                 })
             });
