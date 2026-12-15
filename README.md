@@ -83,8 +83,9 @@ The engine also exposes server filters through ManageSieve and supports OpenPGP 
 Filter rules and the automatic reply go through the same protocol on every account whose server runs them:
 a Sieve script that FluxMail writes (and never overwrites if somebody else wrote the active one), or the
 server's own rules API.
-Open a message to see its conversation, respond to a meeting invitation or review a mailing list's
-unsubscribe method. The reader keeps the sender's HTML layout and typography without applying the
+Open a message to see its conversation or respond to a meeting invitation. For mailing lists,
+choose **More reading options → Unsubscribe** to review and confirm the request.
+The reader keeps the sender's HTML layout and typography without applying the
 app theme to the message. Wide messages scale down to fit the pane. For very wide tables, scroll
 sideways or use the left and right buttons above the message.
 Scripts and tracking pixels stay blocked. Remote images require permission.

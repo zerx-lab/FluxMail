@@ -22,9 +22,13 @@ use tempfile::tempdir;
 
 const EDITOR_ADDRESS: &str = "ada@example.org";
 const ORGANIZER: &str = "grace@example.org";
-const CHECK_ONE_CLICK: &str = "role:button[Check one-click unsubscribe…]";
-const MAIL_ACTION: &str = "role:button[Unsubscribe by email…]";
-const OPEN_PAGE: &str = "role:button[Open unsubscribe page…]";
+const OPTIONS: &str = "role:button[More reading options]";
+const UNSUBSCRIBE: &str = "text:Unsubscribe";
+
+fn unsubscribe(app: &mut Headless) {
+    app.press(OPTIONS).unwrap();
+    app.press(UNSUBSCRIBE).unwrap();
+}
 const GONE: Duration = Duration::from_secs(3);
 
 fn desktop(data_dir: &Path) -> Headless {
@@ -137,11 +141,11 @@ fn unsigned_one_click_falls_back_to_the_confirmed_unsubscribe_email() {
     );
     let mut app = desktop(dir.path());
     app.wait_for("List news.").unwrap();
-    app.wait_for(CHECK_ONE_CLICK).unwrap();
+    assert!(!app.screen().matches(UNSUBSCRIBE).unwrap());
     assert!(outbox(dir.path()).is_empty());
     assert!(app.screen().opened_urls().is_empty());
 
-    app.press(CHECK_ONE_CLICK).unwrap();
+    unsubscribe(&mut app);
     app.wait_for("Send an unsubscribe email?").unwrap();
     app.wait_for("text:leave+list@example.org").unwrap();
     app.wait_for("text:archive@example.org").unwrap();
@@ -151,7 +155,7 @@ fn unsigned_one_click_falls_back_to_the_confirmed_unsubscribe_email() {
         .unwrap();
     assert!(outbox(dir.path()).is_empty());
 
-    app.press(CHECK_ONE_CLICK).unwrap();
+    unsubscribe(&mut app);
     app.wait_for("role:button[Send unsubscribe email]").unwrap();
     app.press("role:button[Send unsubscribe email]").unwrap();
     app.wait_for("Unsubscribe email queued.").unwrap();
@@ -301,10 +305,10 @@ fn an_unsubscribe_page_opens_only_after_confirmation() {
     );
     let mut app = desktop(dir.path());
     app.wait_for("List updates.").unwrap();
-    app.wait_for(OPEN_PAGE).unwrap();
+    assert!(!app.screen().matches(UNSUBSCRIBE).unwrap());
     assert!(app.screen().opened_urls().is_empty());
 
-    app.press(OPEN_PAGE).unwrap();
+    unsubscribe(&mut app);
     app.wait_for("Open the unsubscribe page?").unwrap();
     app.wait_for("This link uses unencrypted HTTP instead of HTTPS.")
         .unwrap();
@@ -315,7 +319,7 @@ fn an_unsubscribe_page_opens_only_after_confirmation() {
         .unwrap();
     assert!(app.screen().opened_urls().is_empty());
 
-    app.press(OPEN_PAGE).unwrap();
+    unsubscribe(&mut app);
     app.wait_for("role:button[Open unsubscribe page]").unwrap();
     app.press("role:button[Open unsubscribe page]").unwrap();
     app.wait_for("Unsubscribe page opened in your browser.")
@@ -340,15 +344,11 @@ fn a_statically_blocked_one_click_list_offers_only_its_unsubscribe_email() {
     );
     let mut app = desktop(dir.path());
     app.wait_for("Blocked list body.").unwrap();
-    app.wait_for(MAIL_ACTION).unwrap();
-    app.wait_for("FluxMail blocked this unsubscribe link because it points to a non-public or unsafe address.")
-        .unwrap();
-    assert!(!app.screen().matches(CHECK_ONE_CLICK).unwrap());
-    assert!(!app.screen().matches(OPEN_PAGE).unwrap());
+    app.wait_for("Unsafe unsubscribe link blocked.").unwrap();
     assert!(outbox(dir.path()).is_empty());
     assert!(app.screen().opened_urls().is_empty());
 
-    app.press(MAIL_ACTION).unwrap();
+    unsubscribe(&mut app);
     app.wait_for("Send an unsubscribe email?").unwrap();
     app.wait_for("text:leave+blocked@example.org").unwrap();
     app.wait_for("text:copy@example.org").unwrap();
@@ -358,7 +358,7 @@ fn a_statically_blocked_one_click_list_offers_only_its_unsubscribe_email() {
         .unwrap();
     assert!(outbox(dir.path()).is_empty());
 
-    app.press(MAIL_ACTION).unwrap();
+    unsubscribe(&mut app);
     app.wait_for("role:button[Send unsubscribe email]").unwrap();
     app.press("role:button[Send unsubscribe email]").unwrap();
     app.wait_for("Unsubscribe email queued.").unwrap();
@@ -388,8 +388,8 @@ fn failed_mail_requires_fresh_consent_before_opening_the_page() {
         )],
     );
     let mut app = desktop(dir.path());
-    app.wait_for(MAIL_ACTION).unwrap();
-    app.press(MAIL_ACTION).unwrap();
+    app.wait_for("Digest.").unwrap();
+    unsubscribe(&mut app);
     app.wait_for("role:button[Send unsubscribe email]").unwrap();
     app.press("role:button[Send unsubscribe email]").unwrap();
     let alternative = "role:button[Use unsubscribe page instead…]";
@@ -424,11 +424,9 @@ fn a_blocked_list_without_an_unsubscribe_email_offers_no_action() {
     );
     let mut app = desktop(dir.path());
     app.wait_for("Blocked page body.").unwrap();
-    app.wait_for("FluxMail blocked this unsubscribe link because it points to a non-public or unsafe address.")
-        .unwrap();
-    assert!(!app.screen().matches(CHECK_ONE_CLICK).unwrap());
-    assert!(!app.screen().matches(MAIL_ACTION).unwrap());
-    assert!(!app.screen().matches(OPEN_PAGE).unwrap());
+    app.wait_for("Unsafe unsubscribe link blocked.").unwrap();
+    app.press(OPTIONS).unwrap();
+    assert!(!app.screen().matches(UNSUBSCRIBE).unwrap());
     assert!(app.screen().opened_urls().is_empty());
 }
 
@@ -446,10 +444,8 @@ fn a_message_without_list_unsubscribe_offers_no_entry() {
     );
     let mut app = desktop(dir.path());
     app.wait_for("Just a message.").unwrap();
-    assert!(!app.screen().matches("text:Mailing list").unwrap());
-    assert!(!app.screen().matches(CHECK_ONE_CLICK).unwrap());
-    assert!(!app.screen().matches(MAIL_ACTION).unwrap());
-    assert!(!app.screen().matches(OPEN_PAGE).unwrap());
+    app.press(OPTIONS).unwrap();
+    assert!(!app.screen().matches(UNSUBSCRIBE).unwrap());
 }
 
 #[test]

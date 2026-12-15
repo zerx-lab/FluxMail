@@ -13,20 +13,17 @@ use crate::{
     ui::{self, ButtonSize, Variant},
 };
 
-pub(super) fn notices(store: Store, id: MessageId, body: BodyHandle) -> impl IntoElement {
-    view()
-        .gap_2()
-        .child(invitation_notice(store, id, body))
-        .child(unsubscribe_notice(store, id, body))
-}
-
 #[derive(Clone, PartialEq)]
 struct UnsubscribeChoice {
     method: UnsubscribeMethod,
     warnings: Vec<LinkWarning>,
 }
 
-fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl IntoElement {
+pub(super) fn notices(
+    store: Store,
+    id: MessageId,
+    body: BodyHandle,
+) -> (impl IntoElement, impl IntoElement) {
     use UnsubscribeHint::{Mail, OneClick, Web};
 
     let owner = Owner::current();
@@ -146,38 +143,27 @@ fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Int
         });
     };
 
-    when(
-        move || body.with(|b| b.is_some_and(|b| b.unsubscribe.is_some())),
+    let unsubscribe = dynamic(move || {
+        let route = primary()?;
+        done.get().is_none().then(|| {
+            ui::menu_item(None, tr("mail.reader.unsubscribe.confirm"), move || {
+                review(route)
+            })
+            .disabled(disabled)
+        })
+    });
+    let feedback = when(
+        move || {
+            blocked()
+                || busy()
+                || pending.with(Option::is_some)
+                || done.with(Option::is_some)
+                || failure.with(Option::is_some)
+        },
         move || {
             view()
                 .gap_1()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(ui::note(tr("mail.reader.unsubscribe.list")))
-                        .child(dynamic(move || {
-                            if done.get().is_some() {
-                                return None;
-                            }
-                            let route = primary()?;
-                            let label = match route {
-                                OneClick => "mail.reader.unsubscribe.check_one_click",
-                                Mail => "mail.reader.unsubscribe.mail_action",
-                                Web => "mail.reader.unsubscribe.web_action",
-                            };
-                            Some(
-                                ui::sized_button(Variant::Outline, ButtonSize::Sm, move || {
-                                    nsh_core::t!(progress.get().unwrap_or(label))
-                                })
-                                .busy(busy)
-                                .disabled(disabled)
-                                .on_press(move || review(route)),
-                            )
-                        })),
-                )
+                .child(dynamic(move || progress.get().map(|key| ui::note(tr(key)))))
                 .child(when(
                     move || blocked() && done.get().is_none(),
                     || ui::inline_error(tr("mail.reader.unsubscribe.blocked")),
@@ -232,7 +218,12 @@ fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Int
                     })
                 }))
         },
-    )
+    );
+    let notices = view()
+        .gap_2()
+        .child(invitation_notice(store, id, body))
+        .child(feedback);
+    (unsubscribe, notices)
 }
 
 fn unsubscribe_choice(method: UnsubscribeMethod) -> Result<UnsubscribeChoice, Message> {
