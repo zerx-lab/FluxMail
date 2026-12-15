@@ -96,6 +96,7 @@ pub(super) fn editor(panel: Panel, id: MailboxId) -> impl IntoElement {
                         issue.set(None);
                     },
                 )
+                .auto_focus()
                 .disabled(move || panel.busy.get()),
             )
             .child(ui::note(tr("mailbox.manage.color_help"))),

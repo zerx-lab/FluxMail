@@ -84,6 +84,11 @@ fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
     app.wait_for("role:button[Remove from favorites]")?;
     app.press("role:button[Edit contact…]")?;
     app.type_text("label:Organization", "Analytical Engines")?;
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press_key("escape")?;
+    if app.screen().input_text("label:Organization")? != Some("Analytical Engines") {
+        return Err("Canceling discard lost the edited organization".into());
+    }
     app.press("role:button[Save contact]")?;
     app.wait_for_gone("role:button[Save contact]", Duration::from_secs(5))?;
     app.wait_for("Analytical Engines")?;

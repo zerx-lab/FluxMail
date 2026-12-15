@@ -56,6 +56,7 @@ pub(crate) struct Choice<T> {
     selected: Rc<dyn Fn() -> T>,
     on_select: Rc<dyn Fn(T)>,
     disabled: Rc<dyn Fn() -> bool>,
+    auto_focus: bool,
 }
 
 pub(crate) fn choice<T: Copy + PartialEq + 'static>(
@@ -70,10 +71,17 @@ pub(crate) fn choice<T: Copy + PartialEq + 'static>(
         selected: Rc::new(selected),
         on_select: Rc::new(on_select),
         disabled: Rc::new(|| false),
+        auto_focus: false,
     }
 }
 
 impl<T: Copy + PartialEq + 'static> Choice<T> {
+    /// Start keyboard navigation on the currently selected option.
+    pub(crate) fn auto_focus(mut self) -> Self {
+        self.auto_focus = is_desktop();
+        self
+    }
+
     /// Takes no input while `disabled` holds.
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Rc::new(disabled);
@@ -89,6 +97,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             selected,
             on_select,
             disabled,
+            auto_focus,
         } = self;
         let reduced = reduce_motion();
         let disabled_for_group = Rc::clone(&disabled);
@@ -105,6 +114,16 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             let on_select = Rc::clone(&on_select);
             let disabled = Rc::clone(&disabled);
             let item = radio()
+                .when(auto_focus && untracked(&picked), |item| {
+                    let initial = element_ref();
+                    let pending = stored(true);
+                    item.element_ref(&initial)
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if pending.replace(false) {
+                                initial.focus();
+                            }
+                        })
+                })
                 .checked(picked.clone())
                 .disabled(move || disabled())
                 .on_change(move |_: &bool| on_select(value))

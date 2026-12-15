@@ -40,10 +40,10 @@ pub(super) fn scrim() -> AdaptiveColor {
 
 /// A panel `width` wide at most over the window, holding `content`, named
 /// `name` (tracked) for screen readers. The window dims behind it; Escape
-/// and a press on the dimmed window run `on_close`, which takes the dialog
-/// out of the view. The scrim fades in while the panel rises and grows
-/// into place (at once with reduced motion); it leaves at once, as the
-/// task it held is done.
+/// and a press on the dimmed window run `on_close`, which can go back a
+/// step or confirm a discard before removing the dialog. The scrim fades
+/// in while the panel rises and grows into place (at once with reduced
+/// motion). Both leave at once when the task is done.
 pub(crate) fn modal(
     name: impl Fn() -> String + 'static,
     width: Points,
@@ -99,6 +99,9 @@ pub(crate) fn modal(
     dialog()
         .label(move || SharedString::from(name()))
         .animation(ModalAnimation::None)
+        // Escape and Android Back still send on_cancel. Only the owner
+        // knows whether that request actually closes the dialog.
+        .close_on_escape(false)
         .on_cancel(move || cancel())
         .child(layer)
         .child(super::notification_layer(

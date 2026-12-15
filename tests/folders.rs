@@ -470,6 +470,19 @@ fn gmail_folder_color_survives_reopening_and_can_be_cleared() {
     actions(&mut app, "Projects");
     app.press("text:Folder color…").unwrap();
     assert_eq!(
+    app.press_key("right").unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state("role:radio[Red]")
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for(MANAGE).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Folder color…").unwrap();
+    app.press("text:Folder color…").unwrap();
         app.screen()
             .accessibility_state("role:radio[Green]")
             .unwrap()
@@ -640,3 +653,8 @@ fn imap_quota_can_be_opened_and_retried_when_the_account_needs_credentials() {
     app.press("role:button[Back to folders]").unwrap();
     app.wait_for(MANAGE).unwrap();
 }
+    app.press_key("enter").unwrap();
+    app.wait_for(MANAGE).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:header[Storage quota]").unwrap();
+    app.wait_for(error).unwrap();

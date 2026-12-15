@@ -102,10 +102,33 @@ impl Panel {
                     Mode::Quota => Some(quota::view(self).into_element()),
                 })
             }));
-        ui::modal(title, ui::DIALOG_WIDTH, placement, close, content)
+        let back = move || match self.mode.get_untracked() {
+            Mode::Browse => close(),
+            _ if !self.busy.get_untracked() => self.mode.set(Mode::Browse),
+            _ => {}
+        };
+        ui::modal(title, ui::DIALOG_WIDTH, placement, back, content)
     }
 
     fn browse(self) -> View {
+        let create = element_ref();
+        let quota = element_ref();
+        let actions = element_ref();
+        if is_desktop() {
+            let previous = stored(Mode::Browse);
+            effect(move || {
+                let mode = self.mode.get();
+                let from = previous.replace(mode);
+                if mode == Mode::Browse {
+                    match from {
+                        Mode::Browse => {}
+                        Mode::Name(NameEdit::Create(None)) => create.focus(),
+                        Mode::Quota => quota.focus(),
+                        Mode::Color(_) | Mode::Name(_) => actions.focus(),
+                    }
+                }
+            });
+        }
         let support = computed(move || self.store.folder_support(self.account).unwrap_or_default());
         let folders = computed(move || {
             let mut folders = self.store.account_folders(self.account);
@@ -177,6 +200,7 @@ impl Panel {
                             Icon::Plus,
                             tr("mailbox.manage.new_menu"),
                         )
+                        .element_ref(&create)
                         .disabled(move || {
                             self.busy.get() || !support.with(|support| support.configured)
                         })
@@ -186,6 +210,7 @@ impl Panel {
                         move || support.with(|support| support.quota),
                         move || {
                             ui::button(Variant::Ghost, tr("mailbox.manage.quota_menu"))
+                                .element_ref(&quota)
                                 .disabled(self.busy)
                                 .on_press(move || self.mode.set(Mode::Quota))
                         },
@@ -199,7 +224,9 @@ impl Panel {
                                     .and_then(|id| self.store.managed_folder(id))
                                     .is_some_and(|folder| folder.role == MailboxRole::Trash)
                             });
-                            dynamic(move || self.actions_menu(selected, support.get(), trash.get()))
+                            dynamic(move || {
+                                self.actions_menu(selected, support.get(), trash.get(), actions)
+                            })
                         },
                     )),
             ))
@@ -272,6 +299,7 @@ impl Panel {
         selected: Memo<Option<MailboxId>>,
         support: FolderSupport,
         trash: bool,
+        trigger: ElementRef,
     ) -> impl IntoElement {
         let id = move || selected.get_untracked();
         let folder = computed(move || selected.get().and_then(|id| self.store.managed_folder(id)));
@@ -292,10 +320,10 @@ impl Panel {
         let can_mark = move || actions.with(|actions| actions.mark_read);
         let can_empty = move || actions.with(|actions| actions.empty);
         let can_delete = move || actions.with(|actions| actions.delete);
-        ui::trailing_menu(ui::menu_button(
-            tr("mailbox.manage.actions"),
-            tr("mailbox.manage.actions"),
-        ))
+        ui::trailing_menu(
+            ui::menu_button(tr("mailbox.manage.actions"), tr("mailbox.manage.actions"))
+                .element_ref(&trigger),
+        )
         .child(
             ui::menu_item(
                 Some(Icon::Plus),

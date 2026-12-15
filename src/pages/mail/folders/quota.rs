@@ -10,6 +10,8 @@ use crate::{
 };
 
 pub(super) fn view(panel: Panel) -> impl IntoElement {
+    let back = element_ref();
+    let focus_back = stored(is_desktop());
     let quotas = resource(
         move || Some(panel.account),
         move |account, _| async move { panel.store.folder_quota(account).await },
@@ -66,6 +68,12 @@ pub(super) fn view(panel: Panel) -> impl IntoElement {
                 .gap_2()
                 .child(
                     ui::button(Variant::Ghost, tr("mailbox.manage.back"))
+                        .element_ref(&back)
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if focus_back.replace(false) {
+                                back.focus();
+                            }
+                        })
                         .on_press(move || panel.mode.set(Mode::Browse)),
                 )
                 .child(
