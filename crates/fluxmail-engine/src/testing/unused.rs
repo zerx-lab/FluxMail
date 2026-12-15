@@ -325,7 +325,11 @@ impl AddressBookConnector for UnusedService {
 }
 
 impl UnsubscribeHttp for UnusedService {
-    fn post_one_click(&self, _url: &str) -> Result<(), RemoteError> {
+    fn allows_url(&self, _: &str) -> bool {
+        true
+    }
+
+    fn post_one_click(&self, _url: &str) -> Result<(), fluxmail_proto::UnsubscribeError> {
         unexpected("UnsubscribeHttp::post_one_click")
     }
 }

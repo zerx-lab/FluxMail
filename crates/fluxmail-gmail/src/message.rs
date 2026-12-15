@@ -20,6 +20,7 @@ pub(crate) const METADATA_QUERY: &str = concat!(
     "?format=metadata&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To",
     "&metadataHeaders=References&metadataHeaders=Subject&metadataHeaders=From",
     "&metadataHeaders=To&metadataHeaders=Cc",
+    "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post",
 );
 
 #[derive(Deserialize)]
@@ -200,6 +201,7 @@ impl Message {
             in_reply_to: listing.in_reply_to,
             references: listing.references,
             subject: listing.subject,
+            unsubscribe_hint: listing.unsubscribe.as_ref().map(|list| list.hint()),
             from: listing.from,
             to: listing.to,
             cc: listing.cc,
@@ -604,6 +606,7 @@ mod tests {
                 "/messages/m%2F1?format=metadata&metadataHeaders=Message-ID",
                 "&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=Subject",
                 "&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc",
+                "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post",
             ),
             200,
             json!({
@@ -611,6 +614,7 @@ mod tests {
                 "sizeEstimate":250, "labelIds":["INBOX", "UNREAD"], "snippet":"Short preview",
                 "payload":{"headers":[
                     {"name":"Subject", "value":"=?UTF-8?Q?Caf=C3=A9?="},
+                    {"name":"List-Unsubscribe", "value":"<mailto:leave@example.org>"},
                     {"name":"Message-ID", "value":"<m@example.org>"},
                     {"name":"In-Reply-To", "value":"<root@example.org>"}
                 ]}
@@ -619,6 +623,10 @@ mod tests {
         let rows = get_many(&http, &["m/1"]).unwrap();
         let item = rows.first().unwrap().as_ref().unwrap().as_ref().unwrap();
         assert_eq!(item.subject, "Café");
+        assert_eq!(
+            item.unsubscribe_hint,
+            Some(fluxmail_proto::UnsubscribeHint::Mail)
+        );
         assert_eq!(item.message_id.as_deref(), Some("m@example.org"));
         assert_eq!(item.in_reply_to, ["root@example.org"]);
         assert_eq!(item.date, 1_700_000_001);

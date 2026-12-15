@@ -3,7 +3,7 @@
 use fluxmail_engine::{MailboxStatus, OpKind, StorageError, StoredMailbox};
 use fluxmail_proto::{
     Account, AccountId, Correspondent, EmailAddress, FollowUp, Mailbox, MailboxId, MailboxRole,
-    MessageFlags, MessageId, MessageSummary, Priority, Sensitivity, ThreadId,
+    MessageFlags, MessageId, MessageSummary, Priority, Sensitivity, ThreadId, UnsubscribeHint,
 };
 use sea_orm::FromQueryResult;
 use serde::Serialize;
@@ -282,6 +282,7 @@ pub(crate) struct SummaryRow {
     priority: Option<i64>,
     sensitivity: Option<i64>,
     list_id: Option<String>,
+    unsubscribe_hint: Option<i64>,
     follow_up_due: Option<i64>,
     follow_up_done: Option<i64>,
 }
@@ -314,6 +315,12 @@ impl SummaryRow {
             priority: priority_of(self.priority),
             sensitivity: sensitivity_of(self.sensitivity),
             list_id: self.list_id,
+            unsubscribe_hint: match self.unsubscribe_hint {
+                Some(1) => Some(UnsubscribeHint::OneClick),
+                Some(2) => Some(UnsubscribeHint::Mail),
+                Some(3) => Some(UnsubscribeHint::Web),
+                _ => None,
+            },
             follow_up: follow_up_of(self.follow_up_due, self.follow_up_done),
         })
     }
@@ -326,6 +333,14 @@ pub(crate) fn follow_up_of(due: Option<i64>, done: Option<i64>) -> Option<Follow
         due,
         completed: done,
     })
+}
+
+pub(crate) fn unsubscribe_code(hint: UnsubscribeHint) -> i64 {
+    match hint {
+        UnsubscribeHint::OneClick => 1,
+        UnsubscribeHint::Mail => 2,
+        UnsubscribeHint::Web => 3,
+    }
 }
 
 /// How `messages.priority` stores a message's urgency.

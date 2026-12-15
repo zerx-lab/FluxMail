@@ -1,13 +1,24 @@
 //! The native transport for one-click unsubscribe (RFC 8058).
 
-use std::{io::ErrorKind, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io::ErrorKind,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
-use fluxmail_engine::{RemoteError, RemoteErrorKind, UnsubscribeHttp};
-use fluxmail_net::{Network, http::restricted_agent};
+use fluxmail_engine::UnsubscribeHttp;
+use fluxmail_mailauth::Dns;
+use fluxmail_net::{
+    Allow, ConnectError, Network,
+    http::{DirectResolver, restricted_agent, restricted_agent_with_resolver},
+};
+use fluxmail_proto::UnsubscribeError;
 use ureq::{
     Agent, Error,
     http::{Uri, uri::Scheme},
 };
+use url::{Host, Url};
 
 const FORM: &str = "List-Unsubscribe=One-Click";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,27 +33,69 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// resolves the name (looking it up here would go around the proxy), so
 /// only a URL that is itself an address can be checked: what a name reaches
 /// is up to the proxy the person chose.
+///
+/// A local proxy that maps every name to `198.18.0.0/15` (Fake-IP) gets a
+/// second check through the engine's DNS-over-HTTPS resolver. Only when the
+/// system lookup consists of that slice and public addresses is the name
+/// looked up again, and only public answers are dialed, locked to that
+/// lookup. The request host, TLS name and Host header stay those of the URL,
+/// and a failed check never retries the POST.
 pub(super) struct OneClickHttp {
     network: Network,
+    dns: Arc<dyn Dns>,
 }
 
 impl OneClickHttp {
-    pub(super) fn new(network: Network) -> Self {
-        Self { network }
+    pub(super) fn new(network: Network, dns: Arc<dyn Dns>) -> Self {
+        Self { network, dns }
     }
 }
 
 impl UnsubscribeHttp for OneClickHttp {
-    fn post_one_click(&self, url: &str) -> Result<(), RemoteError> {
-        let uri = https_endpoint(url)?;
-        if uri.host().is_some_and(is_local_name) {
-            return Err(unsafe_endpoint());
+    fn post_one_click(&self, url: &str) -> Result<(), UnsubscribeError> {
+        let endpoint = match endpoint(url, true) {
+            Ok(endpoint) => endpoint,
+            Err(reason) => {
+                log::warn!("one-click unsubscribe blocked: {reason}");
+                return Err(UnsubscribeError::Blocked);
+            }
+        };
+        let dns = Arc::clone(&self.dns);
+        let resolver: Arc<DirectResolver> =
+            Arc::new(move |host, port, timeout| resolve_direct(&*dns, host, port, timeout));
+        send_post(
+            &self.network,
+            endpoint.uri,
+            &endpoint.host,
+            Arc::new(is_public_ip),
+            Some(resolver),
+        )
+    }
+
+    fn allows_url(&self, url: &str) -> bool {
+        match endpoint(url, false) {
+            Ok(_) => true,
+            Err(reason) => {
+                log::debug!("unsubscribe link blocked: {reason}");
+                false
+            }
         }
-        post(&self.network, uri, Arc::new(is_public_ip))
     }
 }
 
-fn post(network: &Network, uri: Uri, allow: Arc<fluxmail_net::Allow>) -> Result<(), RemoteError> {
+struct Endpoint {
+    uri: Uri,
+    /// Canonical, validated host for diagnostics: never a path or query.
+    host: String,
+}
+
+fn send_post(
+    network: &Network,
+    uri: Uri,
+    host: &str,
+    allow: Arc<Allow>,
+    resolver: Option<Arc<DirectResolver>>,
+) -> Result<(), UnsubscribeError> {
     let config = Agent::config_builder()
         .https_only(true)
         .max_redirects(0)
@@ -50,53 +103,244 @@ fn post(network: &Network, uri: Uri, allow: Arc<fluxmail_net::Allow>) -> Result<
         .timeout_global(Some(REQUEST_TIMEOUT));
     // A new agent per request cannot attach cookies from another one, even
     // if a dependency enables ureq's cookie jar through feature unification.
-    let agent = restricted_agent(network, allow, config);
+    let agent = match resolver {
+        Some(resolver) => restricted_agent_with_resolver(network, allow, resolver, config),
+        None => restricted_agent(network, allow, config),
+    };
     let response = agent
         .post(uri)
         .header("content-type", "application/x-www-form-urlencoded")
         .send(FORM)
-        .map_err(|error| match error {
-            Error::Io(error) if error.kind() == ErrorKind::PermissionDenied => unsafe_endpoint(),
-            // The URL can carry an opaque recipient token. Do not include
-            // library errors, which may contain the URL, in user-visible failures.
-            _ => RemoteError::new(
-                RemoteErrorKind::Unreachable,
-                "could not reach the one-click unsubscribe endpoint",
-            ),
+        .map_err(|error| {
+            let (failure, reason) = transport_failure(&error);
+            // The URL can carry an opaque recipient token. Log and report
+            // only the validated host, a static reason and the status.
+            log::warn!("one-click unsubscribe to {host} failed: {reason}");
+            failure
         })?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
+    let status = response.status().as_u16();
+    if response.status().is_success() {
+        log::debug!("one-click unsubscribe to {host} succeeded: HTTP {status}");
+        Ok(())
+    } else {
+        log::warn!("one-click unsubscribe to {host} rejected: HTTP {status}");
+        Err(UnsubscribeError::Rejected)
     }
-    Err(RemoteError::new(
-        RemoteErrorKind::Protocol,
-        format!("the unsubscribe endpoint returned HTTP {}", status.as_u16()),
-    ))
 }
 
-fn https_endpoint(url: &str) -> Result<Uri, RemoteError> {
-    let invalid = || {
-        RemoteError::new(
-            RemoteErrorKind::Protocol,
-            "one-click unsubscribe requires an HTTPS URL without userinfo",
-        )
-    };
-    let uri: Uri = url.parse().map_err(|_| invalid())?;
-    let authority = uri.authority().ok_or_else(invalid)?;
-    if uri.scheme() != Some(&Scheme::HTTPS)
-        || authority.as_str().contains('@')
-        || authority.host().is_empty()
+fn transport_failure(error: &Error) -> (UnsubscribeError, &'static str) {
+    if let Some(connect) = fluxmail_net::http::connect_error(error) {
+        return match connect {
+            ConnectError::Forbidden { .. } => (UnsubscribeError::Blocked, "destination blocked"),
+            ConnectError::Recheck { .. } => {
+                (UnsubscribeError::Resolution, "DNS verification failed")
+            }
+            _ => (UnsubscribeError::Unreachable, "transport failed"),
+        };
+    }
+    match error {
+        Error::Io(error) if error.kind() == ErrorKind::PermissionDenied => {
+            (UnsubscribeError::Blocked, "destination blocked")
+        }
+        Error::RequireHttpsOnly(_) | Error::BadUri(_) => (UnsubscribeError::Blocked, "unsafe URL"),
+        Error::Timeout(_) => (UnsubscribeError::Unreachable, "timed out"),
+        _ => (UnsubscribeError::Unreachable, "transport failed"),
+    }
+}
+
+fn endpoint(url: &str, https_only: bool) -> Result<Endpoint, &'static str> {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        || url.contains('\\')
     {
-        return Err(invalid());
+        return Err("invalid URL");
     }
-    Ok(uri)
+    let parsed = Url::parse(url).map_err(|_| "invalid URL")?;
+    let scheme = parsed.scheme();
+    let expected = match scheme {
+        "https" => Scheme::HTTPS,
+        "http" if !https_only => Scheme::HTTP,
+        "http" => return Err("HTTPS is required"),
+        _ => return Err("unsupported URL scheme"),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL has userinfo");
+    }
+    let uri: Uri = url.parse().map_err(|_| "invalid URL")?;
+    let authority = uri.authority().ok_or("URL has no host")?;
+    if authority.as_str().contains('@') || uri.scheme() != Some(&expected) {
+        return Err("ambiguous URL");
+    }
+    let uri_host = uri.host().ok_or("URL has no host")?;
+    let unbracketed = uri_host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(uri_host);
+    if unbracketed.is_empty() {
+        return Err("URL has no host");
+    }
+    let host = match parsed.host().ok_or("URL has no host")? {
+        Host::Ipv4(ip) => {
+            if unbracketed != ip.to_string() {
+                return Err("ambiguous IPv4 host");
+            }
+            if !is_public_ip(IpAddr::V4(ip)) {
+                return Err("destination is not public");
+            }
+            ip.to_string()
+        }
+        Host::Ipv6(ip) => {
+            let uri_ip: Ipv6Addr = unbracketed.parse().map_err(|_| "ambiguous IPv6 host")?;
+            if uri_ip != ip {
+                return Err("ambiguous IPv6 host");
+            }
+            if !is_public_ip(IpAddr::V6(ip)) {
+                return Err("destination is not public");
+            }
+            ip.to_string()
+        }
+        Host::Domain(domain) => {
+            let name = dns_query_name(domain).ok_or("invalid host name")?;
+            if is_local_name(&name) || is_common_local_name(&name) {
+                return Err("local host name");
+            }
+            if !unbracketed
+                .strip_suffix('.')
+                .unwrap_or(unbracketed)
+                .eq_ignore_ascii_case(&name)
+            {
+                return Err("ambiguous host name");
+            }
+            name
+        }
+    };
+    Ok(Endpoint { uri, host })
 }
 
-fn unsafe_endpoint() -> RemoteError {
-    RemoteError::new(
-        RemoteErrorKind::Protocol,
-        "one-click unsubscribe requires a public network destination",
-    )
+/// A host name safe to pass to the DNS resolver: lowercase DNS labels
+/// (`letters`, digits and `-`), one trailing dot allowed, at least one dot.
+fn dns_query_name(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    host.split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        .then(|| host.to_ascii_lowercase())
+}
+
+/// Chooses direct addresses before dialing: locks the dial to addresses
+/// already checked, and rechecks Fake-IP system answers through DNS.
+fn resolve_direct(
+    dns: &dyn Dns,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    // `endpoint` already validated the authority. The network resolver
+    // returns address literals unchanged without a lookup.
+    let system = fluxmail_net::resolve_system(host, port, timeout)?;
+    recheck_addresses(dns, host, port, system, is_public_ip)
+}
+
+fn recheck_addresses(
+    dns: &dyn Dns,
+    host: &str,
+    port: u16,
+    system: Vec<SocketAddr>,
+    allowed: impl Fn(IpAddr) -> bool,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    if host.parse::<IpAddr>().is_ok() {
+        // An address literal never falls back through DNS.
+        return Ok(system);
+    }
+    let Some(name) = dns_query_name(host) else {
+        return Err(ConnectError::Forbidden {
+            host: host.to_owned(),
+        });
+    };
+    if is_local_name(&name) || is_common_local_name(&name) {
+        return Err(ConnectError::Forbidden {
+            host: host.to_owned(),
+        });
+    }
+    if system.is_empty() {
+        return Err(ConnectError::NoAddress {
+            host: host.to_owned(),
+        });
+    }
+    let mut has_fake = false;
+    for address in &system {
+        let ip = address.ip();
+        if is_fake_ip(ip) {
+            has_fake = true;
+        } else if !allowed(ip) {
+            log::warn!("one-click unsubscribe to {name} blocked: non-public system address {ip}");
+            return Err(ConnectError::Forbidden { host: name });
+        }
+    }
+    if !has_fake {
+        log::debug!("one-click unsubscribe to {name} resolved to {system:?}");
+        return Ok(system);
+    }
+    log::debug!("one-click unsubscribe to {name} saw possible Fake-IP {system:?}; checking DNS");
+    let ipv4 = dns.a(&name).map_err(|_| {
+        log::warn!("one-click unsubscribe to {name} failed: DNS A lookup failed");
+        ConnectError::Recheck {
+            host: host.to_owned(),
+        }
+    })?;
+    let ipv6 = dns.aaaa(&name).map_err(|_| {
+        log::warn!("one-click unsubscribe to {name} failed: DNS AAAA lookup failed");
+        ConnectError::Recheck {
+            host: host.to_owned(),
+        }
+    })?;
+    if ipv4.is_empty() && ipv6.is_empty() {
+        log::warn!("one-click unsubscribe to {name} failed: DNS returned no addresses");
+        return Err(ConnectError::Recheck {
+            host: host.to_owned(),
+        });
+    }
+    let mut addresses = Vec::with_capacity(ipv4.len().saturating_add(ipv6.len()));
+    for ip in ipv4
+        .into_iter()
+        .map(IpAddr::V4)
+        .chain(ipv6.into_iter().map(IpAddr::V6))
+    {
+        if !allowed(ip) {
+            log::warn!(
+                "one-click unsubscribe to {name} blocked: DNS returned non-public address {ip}"
+            );
+            return Err(ConnectError::Forbidden {
+                host: host.to_owned(),
+            });
+        }
+        addresses.push(SocketAddr::new(ip, port));
+    }
+    log::debug!("one-click unsubscribe to {name} locked to {addresses:?}");
+    Ok(addresses)
+}
+
+fn is_fake_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
 pub(super) fn is_local_name(host: &str) -> bool {
@@ -114,6 +358,16 @@ pub(super) fn is_local_name(host: &str) -> bool {
                 .rsplit('.')
                 .next()
                 .is_some_and(|label| label.eq_ignore_ascii_case("home")))
+}
+
+/// Local suffixes common on home and office networks. Kept out of
+/// [`is_local_name`] so certificate downloads keep their existing policy.
+fn is_common_local_name(name: &str) -> bool {
+    name.rsplit('.').next().is_some_and(|suffix| {
+        ["localdomain", "lan", "home", "corp", "intranet"]
+            .iter()
+            .any(|local| suffix.eq_ignore_ascii_case(local))
+    })
 }
 
 pub(super) fn is_public_ip(ip: IpAddr) -> bool {
@@ -150,21 +404,132 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{Ipv4Addr, TcpListener},
+        sync::Mutex,
         thread,
     };
 
+    use fluxmail_engine::{RemoteError, RemoteErrorKind};
     use fluxmail_net::{NetworkConfig, Pin, sha256};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
     use rustls::{
         ServerConfig, ServerConnection, StreamOwned,
         crypto::ring,
-        pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     };
 
     use super::*;
 
+    struct FakeDns {
+        a: Result<Vec<Ipv4Addr>, ()>,
+        aaaa: Result<Vec<Ipv6Addr>, ()>,
+        queries: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl FakeDns {
+        fn new(a: Result<Vec<Ipv4Addr>, ()>, aaaa: Result<Vec<Ipv6Addr>, ()>) -> Arc<Self> {
+            Arc::new(Self {
+                a,
+                aaaa,
+                queries: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn queries(&self) -> Vec<(&'static str, String)> {
+            self.queries.lock().unwrap().clone()
+        }
+    }
+
+    impl Dns for FakeDns {
+        fn txt(&self, _: &str) -> Result<Vec<String>, RemoteError> {
+            Err(RemoteError::new(RemoteErrorKind::Unreachable, "unused"))
+        }
+
+        fn a(&self, name: &str) -> Result<Vec<Ipv4Addr>, RemoteError> {
+            self.queries.lock().unwrap().push(("a", name.to_owned()));
+            self.a
+                .clone()
+                .map_err(|()| RemoteError::new(RemoteErrorKind::Unreachable, "lookup failed"))
+        }
+
+        fn aaaa(&self, name: &str) -> Result<Vec<Ipv6Addr>, RemoteError> {
+            self.queries.lock().unwrap().push(("aaaa", name.to_owned()));
+            self.aaaa
+                .clone()
+                .map_err(|()| RemoteError::new(RemoteErrorKind::Unreachable, "lookup failed"))
+        }
+
+        fn mx(&self, _: &str) -> Result<Vec<String>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn ptr(&self, _: IpAddr) -> Result<Vec<String>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn exists(&self, _: &str) -> Result<bool, RemoteError> {
+            Ok(true)
+        }
+    }
+
+    fn public_v4() -> Ipv4Addr {
+        Ipv4Addr::new(93, 184, 216, 34)
+    }
+
+    fn fake_v4() -> Ipv4Addr {
+        Ipv4Addr::new(198, 18, 0, 7)
+    }
+
     #[test]
-    fn rejects_cleartext_userinfo_and_private_destinations() {
-        let http = OneClickHttp::new(Network::new());
+    fn allows_url_allows_public_http_pages_and_blocks_unsafe_destinations() {
+        let http = OneClickHttp::new(Network::new(), FakeDns::new(Ok(Vec::new()), Ok(Vec::new())));
+        for url in [
+            "http://example.com/unsubscribe?token=1",
+            "https://example.com/page",
+            "https://93.184.216.34/unsubscribe",
+            "https://[2606:4700::1111]/unsubscribe",
+        ] {
+            assert!(http.allows_url(url), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>",
+            "ftp://example.com/unsubscribe",
+            "//example.com/unsubscribe",
+            "/unsubscribe",
+            "http://user@example.com/unsubscribe",
+            "https://user:password@example.com/unsubscribe",
+            "https://@example.com/unsubscribe",
+            "https://printer/unsubscribe",
+            "https://subdomain.localhost./unsubscribe",
+            "https://printer.local/unsubscribe",
+            "https://mail.internal/unsubscribe",
+            "https://foo.home.arpa/unsubscribe",
+            "https://router.lan/unsubscribe",
+            "http://127.0.0.1/unsubscribe",
+            "http://10.0.0.1/unsubscribe",
+            "http://169.254.169.254/unsubscribe",
+            "http://192.168.1.1/unsubscribe",
+            "https://[::1]/unsubscribe",
+            "https://[::ffff:127.0.0.1]/unsubscribe",
+            "http://2130706433/unsubscribe",
+            "http://0x7f000001/unsubscribe",
+            "http://0177.0.0.1/unsubscribe",
+            "http://127.1/unsubscribe",
+            "http://0x7f.0.0.1/unsubscribe",
+            "https://example.com\\@127.0.0.1/unsubscribe",
+            "https://example.com/ path",
+            "https://exa\tmple.com/unsubscribe",
+            "https://example.com:99999/unsubscribe",
+        ] {
+            assert!(!http.allows_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn post_blocks_unsafe_urls_before_dns_or_connecting() {
+        let fake = FakeDns::new(Ok(vec![public_v4()]), Ok(Vec::new()));
+        let http = OneClickHttp::new(Network::new(), Arc::clone(&fake) as Arc<dyn Dns>);
         for url in [
             "http://example.com/unsubscribe",
             "https://user:password@example.com/unsubscribe",
@@ -174,10 +539,212 @@ mod tests {
             "https://127.0.0.1/unsubscribe",
             "https://[::1]/unsubscribe",
             "https://10.0.0.1/unsubscribe",
+            "https://2130706433/unsubscribe",
+            "https://0x7f000001/unsubscribe",
+            "https://0177.0.0.1/unsubscribe",
+            "https://127.1/unsubscribe",
+            "https://example.com\\@127.0.0.1/unsubscribe",
         ] {
-            let error = http.post_one_click(url).unwrap_err();
-            assert_eq!(error.kind, RemoteErrorKind::Protocol, "{url}");
+            assert!(
+                matches!(http.post_one_click(url), Err(UnsubscribeError::Blocked)),
+                "{url}"
+            );
         }
+        assert!(fake.queries().is_empty());
+    }
+
+    #[test]
+    fn fake_ip_system_resolution_falls_back_to_locked_public_addresses() {
+        let dns = FakeDns::new(
+            Ok(vec![public_v4()]),
+            Ok(vec![Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)]),
+        );
+        let system = vec![
+            SocketAddr::new(IpAddr::V4(fake_v4()), 443),
+            SocketAddr::new(IpAddr::V4(public_v4()), 443),
+        ];
+        let addresses =
+            recheck_addresses(&*dns, "UnSub.Example.COM.", 443, system, is_public_ip).unwrap();
+        assert_eq!(
+            addresses,
+            vec![
+                SocketAddr::new(IpAddr::V4(public_v4()), 443),
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)),
+                    443
+                ),
+            ]
+        );
+        assert_eq!(
+            dns.queries(),
+            vec![
+                ("a", "unsub.example.com".to_owned()),
+                ("aaaa", "unsub.example.com".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_resolution_without_fake_ip_is_locked_without_dns() {
+        let dns = FakeDns::new(Err(()), Err(()));
+        let system = vec![SocketAddr::new(IpAddr::V4(public_v4()), 443)];
+        let addresses = recheck_addresses(
+            &*dns,
+            "unsubscribe.example.com",
+            443,
+            system.clone(),
+            is_public_ip,
+        )
+        .unwrap();
+        assert_eq!(addresses, system);
+        assert!(dns.queries().is_empty());
+    }
+
+    #[test]
+    fn mixed_fake_and_private_system_answers_are_blocked_without_dns() {
+        let dns = FakeDns::new(Ok(vec![public_v4()]), Ok(Vec::new()));
+        for system in [
+            vec![
+                SocketAddr::new(IpAddr::V4(fake_v4()), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
+            ],
+            vec![
+                SocketAddr::new(IpAddr::V4(fake_v4()), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 443),
+            ],
+        ] {
+            assert!(matches!(
+                recheck_addresses(&*dns, "example.com", 443, system, is_public_ip),
+                Err(ConnectError::Forbidden { .. })
+            ));
+        }
+        assert!(dns.queries().is_empty());
+    }
+
+    #[test]
+    fn address_literals_never_fall_back_to_dns() {
+        let dns = FakeDns::new(Ok(vec![public_v4()]), Ok(Vec::new()));
+        for host in ["198.18.0.7", "93.184.216.34", "2606:4700::1111"] {
+            let system = vec![SocketAddr::new(IpAddr::V4(fake_v4()), 443)];
+            let addresses =
+                recheck_addresses(&*dns, host, 443, system.clone(), is_public_ip).unwrap();
+            assert_eq!(addresses, system, "{host}");
+        }
+        let literal = resolve_direct(&*dns, "198.18.0.7", 443, Duration::from_secs(1)).unwrap();
+        assert_eq!(literal, vec![SocketAddr::new(IpAddr::V4(fake_v4()), 443)]);
+        assert!(dns.queries().is_empty());
+    }
+
+    #[test]
+    fn invalid_hosts_are_never_passed_to_dns() {
+        let dns = FakeDns::new(Ok(vec![public_v4()]), Ok(Vec::new()));
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let hosts = [
+            "",
+            "evil.example/../x",
+            "bad host",
+            "ex_ample.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "a..example.com",
+            "example.com..",
+            "example.com\n",
+            "εxample.com",
+            "0x7f.0.0.1",
+            "127.1",
+            "123.456",
+            "localhost",
+            "printer.local",
+            "router.lan",
+            long_label.as_str(),
+        ];
+        for host in hosts {
+            let system = vec![SocketAddr::new(IpAddr::V4(fake_v4()), 443)];
+            assert!(
+                matches!(
+                    recheck_addresses(&*dns, host, 443, system, is_public_ip),
+                    Err(ConnectError::Forbidden { .. })
+                ),
+                "{host:?}"
+            );
+        }
+        assert!(dns.queries().is_empty());
+    }
+
+    #[test]
+    fn dns_lookup_failure_or_empty_answer_is_a_resolution_failure() {
+        let system = || vec![SocketAddr::new(IpAddr::V4(fake_v4()), 443)];
+        let failed_a = FakeDns::new(Err(()), Ok(Vec::new()));
+        assert!(matches!(
+            recheck_addresses(&*failed_a, "example.com", 443, system(), is_public_ip),
+            Err(ConnectError::Recheck { .. })
+        ));
+        let failed_aaaa = FakeDns::new(Ok(vec![public_v4()]), Err(()));
+        assert!(matches!(
+            recheck_addresses(&*failed_aaaa, "example.com", 443, system(), is_public_ip),
+            Err(ConnectError::Recheck { .. })
+        ));
+        let empty = FakeDns::new(Ok(Vec::new()), Ok(Vec::new()));
+        assert!(matches!(
+            recheck_addresses(&*empty, "example.com", 443, system(), is_public_ip),
+            Err(ConnectError::Recheck { .. })
+        ));
+        assert_eq!(
+            empty.queries(),
+            vec![
+                ("a", "example.com".to_owned()),
+                ("aaaa", "example.com".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_answers_with_any_non_public_address_are_blocked() {
+        let system = || vec![SocketAddr::new(IpAddr::V4(fake_v4()), 443)];
+        let cases = [
+            FakeDns::new(
+                Ok(vec![public_v4(), Ipv4Addr::new(10, 0, 0, 1)]),
+                Ok(Vec::new()),
+            ),
+            FakeDns::new(
+                Ok(vec![public_v4()]),
+                Ok(vec![Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)]),
+            ),
+            FakeDns::new(Ok(vec![fake_v4()]), Ok(Vec::new())),
+            FakeDns::new(Ok(Vec::new()), Ok(vec![Ipv6Addr::LOCALHOST])),
+        ];
+        for dns in cases {
+            assert!(matches!(
+                recheck_addresses(&*dns, "example.com", 443, system(), is_public_ip),
+                Err(ConnectError::Forbidden { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn transport_failures_keep_blocked_resolution_and_unreachable_distinct() {
+        let blocked = Error::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            ConnectError::Forbidden {
+                host: "example.com".to_owned(),
+            },
+        ));
+        assert!(matches!(
+            transport_failure(&blocked),
+            (UnsubscribeError::Blocked, _)
+        ));
+        let resolution = Error::Io(std::io::Error::other(ConnectError::Recheck {
+            host: "example.com".to_owned(),
+        }));
+        assert!(matches!(
+            transport_failure(&resolution),
+            (UnsubscribeError::Resolution, _)
+        ));
+        let unreachable = Error::Timeout(ureq::Timeout::Connect);
+        assert!(matches!(
+            transport_failure(&unreachable),
+            (UnsubscribeError::Unreachable, _)
+        ));
     }
 
     #[test]
@@ -189,6 +756,8 @@ mod tests {
             "169.254.169.254",
             "172.31.0.1",
             "192.168.0.1",
+            "198.18.0.1",
+            "198.19.255.255",
             "203.0.113.1",
             "224.0.0.1",
             "255.255.255.255",
@@ -211,7 +780,152 @@ mod tests {
     }
 
     #[test]
-    fn posts_the_form_and_does_not_follow_a_malicious_redirect() {
+    fn fake_ip_prefix_is_exactly_the_benchmark_slice() {
+        assert!(is_fake_ip("198.18.0.0".parse().unwrap()));
+        assert!(is_fake_ip("198.18.255.255".parse().unwrap()));
+        assert!(is_fake_ip("198.19.0.0".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.255".parse().unwrap()));
+        assert!(!is_fake_ip("198.17.255.255".parse().unwrap()));
+        assert!(!is_fake_ip("198.20.0.0".parse().unwrap()));
+        assert!(!is_fake_ip("2606:4700::1111".parse().unwrap()));
+    }
+
+    fn issued_leaf(name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, &ca_key);
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec![name.to_owned()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        (
+            ca.der().to_vec(),
+            leaf.der().to_vec(),
+            leaf_key.serialize_der(),
+        )
+    }
+
+    #[test]
+    fn fake_ip_fallback_uses_the_locked_dial_with_the_original_host_once() {
+        let host = "unsubscribe.example.test";
+        let (ca, leaf, key) = issued_leaf(host);
+        let server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let tls = ServerConnection::new(Arc::new(server)).unwrap();
+            let mut stream = BufReader::new(StreamOwned::new(tls, socket));
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            assert_eq!(line, "POST /unsubscribe?token=fixture HTTP/1.1\r\n");
+            let mut host_header = None;
+            let mut content_type = None;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                let name = name.to_ascii_lowercase();
+                assert!(!matches!(
+                    name.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie"
+                ));
+                match name.as_str() {
+                    "host" => host_header = Some(value.trim().to_owned()),
+                    "content-type" => content_type = Some(value.trim().to_owned()),
+                    _ => {}
+                }
+            }
+            let expected_host = format!("{host}:{port}");
+            assert_eq!(host_header.as_deref(), Some(expected_host.as_str()));
+            assert_eq!(
+                content_type.as_deref(),
+                Some("application/x-www-form-urlencoded")
+            );
+            const EXPECTED: &[u8] = b"List-Unsubscribe=One-Click";
+            let mut body = [0; EXPECTED.len()];
+            stream.read_exact(&mut body).unwrap();
+            assert_eq!(&body, EXPECTED);
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.get_mut().flush().unwrap();
+        });
+        let network = Network::new();
+        network.configure(NetworkConfig {
+            authorities: vec![ca],
+            ..NetworkConfig::default()
+        });
+        let dns = FakeDns::new(Ok(vec![Ipv4Addr::LOCALHOST]), Ok(Vec::new()));
+        let allow: Arc<Allow> = Arc::new(|ip: IpAddr| ip.is_loopback() || is_public_ip(ip));
+        let resolver_dns = Arc::clone(&dns);
+        let resolver_allow = Arc::clone(&allow);
+        let resolver: Arc<DirectResolver> =
+            Arc::new(move |host: &str, port: u16, _timeout: Duration| {
+                let system = vec![SocketAddr::new(IpAddr::V4(fake_v4()), port)];
+                recheck_addresses(&*resolver_dns, host, port, system, &*resolver_allow)
+            });
+        let uri: Uri = format!("https://{host}:{port}/unsubscribe?token=fixture")
+            .parse()
+            .unwrap();
+        send_post(&network, uri, host, allow, Some(resolver)).unwrap();
+        served.join().unwrap();
+        assert_eq!(
+            dns.queries(),
+            vec![("a", host.to_owned()), ("aaaa", host.to_owned()),]
+        );
+    }
+
+    #[test]
+    fn a_failed_fake_ip_recheck_never_sends_the_post() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let dns = FakeDns::new(Err(()), Ok(Vec::new()));
+        let resolver: Arc<DirectResolver> =
+            Arc::new(move |host: &str, port: u16, _timeout: Duration| {
+                let system = vec![SocketAddr::new(IpAddr::V4(fake_v4()), port)];
+                recheck_addresses(&*dns, host, port, system, is_public_ip)
+            });
+        let uri: Uri = format!("https://unsubscribe.example.test:{port}/unsubscribe?token=secret")
+            .parse()
+            .unwrap();
+        let result = send_post(
+            &Network::new(),
+            uri,
+            "unsubscribe.example.test",
+            Arc::new(|ip: IpAddr| ip.is_loopback()),
+            Some(resolver),
+        );
+        assert!(matches!(result, Err(UnsubscribeError::Resolution)));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn posts_the_form_once_and_does_not_follow_a_malicious_redirect() {
         let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let redirect = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let origin_port = origin.local_addr().unwrap().port();
@@ -284,9 +998,15 @@ mod tests {
         let uri = format!("https://localhost:{origin_port}/unsubscribe?token=fixture")
             .parse()
             .unwrap();
-        let error = post(&network, uri, Arc::new(|ip: IpAddr| ip.is_loopback())).unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Protocol);
-        assert_eq!(error.message, "the unsubscribe endpoint returned HTTP 307");
+        let error = send_post(
+            &network,
+            uri,
+            "localhost",
+            Arc::new(|ip: IpAddr| ip.is_loopback()),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, UnsubscribeError::Rejected));
         origin.join().unwrap();
         redirect.set_nonblocking(true).unwrap();
         assert_eq!(redirect.accept().unwrap_err().kind(), ErrorKind::WouldBlock);

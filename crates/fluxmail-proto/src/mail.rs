@@ -303,6 +303,10 @@ pub struct MessageSummary {
     /// angle brackets.
     #[serde(default)]
     pub list_id: Option<String>,
+    /// A header-only hint, never authorization to submit a request. Older
+    /// summaries and servers that omit these headers have no hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsubscribe_hint: Option<UnsubscribeHint>,
     /// The due and completion dates of the message's follow-up flag, when
     /// the server keeps them (Outlook's flag). `None` when it has none.
     #[serde(default)]
@@ -608,17 +612,43 @@ pub enum CryptoScheme {
     Smime,
 }
 
+/// The preferred method advertised by a listing, without a URL or recipient token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsubscribeHint {
+    OneClick,
+    Mail,
+    Web,
+}
+
 /// How to leave a mailing list (`List-Unsubscribe`, RFC 2369 and 8058).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsubscribe {
-    /// The list accepts a one-click unsubscribe (RFC 8058):
-    /// [`Command::Unsubscribe`](crate::Command::Unsubscribe) completes it
-    /// without a browser.
+    /// The original DKIM signature has been verified. Always false for
+    /// listings and `ReaderBody`, which never look up a list key.
     pub one_click: bool,
-    /// An `https` page to open, when one-click is not offered.
+    /// The list advertises RFC 8058. This alone never permits a POST.
+    #[serde(default)]
+    pub advertised_one_click: bool,
+    /// The URL fails the host's offline destination policy. Mail remains independent.
+    #[serde(default)]
+    pub blocked: bool,
+    /// The HTTP(S) target, for manual review or a verified one-click POST.
     pub url: Option<String>,
     /// An address to mail; the command sends that mail itself.
     pub mailto: Option<String>,
+}
+
+impl Unsubscribe {
+    pub fn hint(&self) -> UnsubscribeHint {
+        if self.advertised_one_click {
+            UnsubscribeHint::OneClick
+        } else if self.mailto.is_some() {
+            UnsubscribeHint::Mail
+        } else {
+            UnsubscribeHint::Web
+        }
+    }
 }
 
 /// How [`Command::Unsubscribe`](crate::Command::Unsubscribe) would leave a
@@ -969,6 +999,7 @@ mod tests {
             priority: None,
             sensitivity: None,
             list_id: None,
+            unsubscribe_hint: None,
             follow_up: None,
         }
     }

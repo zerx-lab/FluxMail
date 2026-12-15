@@ -66,7 +66,7 @@ pub(crate) const FOLDER_SELECT: &str =
     "id,displayName,parentFolderId,totalItemCount,unreadItemCount,isHidden";
 
 /// The message properties FluxMail reads.
-const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification,importance";
+const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification,importance,internetMessageHeaders";
 
 /// The MAPI properties that carry what the message resource lacks: size,
 /// reply and forward state, and the threading headers.
@@ -174,6 +174,8 @@ pub(crate) struct WireMessage {
     importance: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     single_value_extended_properties: Vec<ExtendedProperty>,
+    #[serde(default, deserialize_with = "or_default")]
+    internet_message_headers: Vec<MessageHeader>,
 }
 
 #[derive(Deserialize)]
@@ -241,6 +243,23 @@ impl WireMessage {
             .map_or(0, |size| u32::try_from(size.max(0)).unwrap_or(u32::MAX));
         let in_reply_to = self.property(PROP_IN_REPLY_TO).map(message_ids);
         let references = self.property(PROP_REFERENCES).map(message_ids);
+        let mut list_headers = self
+            .internet_message_headers
+            .iter()
+            .filter_map(|header| {
+                let name = header.name.as_deref()?;
+                (name.eq_ignore_ascii_case("List-Unsubscribe")
+                    || name.eq_ignore_ascii_case("List-Unsubscribe-Post"))
+                .then_some((name, header.value.as_deref()?))
+            })
+            .peekable();
+        let unsubscribe_hint = if list_headers.peek().is_some() {
+            parse::header_fields(&parse::header_block(list_headers))
+                .unsubscribe
+                .map(|list| list.hint())
+        } else {
+            None
+        };
 
         let flags = MessageFlags {
             seen: self.is_read.unwrap_or(false),
@@ -301,6 +320,7 @@ impl WireMessage {
                 _ => None,
             },
             priority,
+            unsubscribe_hint,
             follow_up,
             preview: self.body_preview.filter(|text| !text.is_empty()),
             id: self.id,
@@ -691,6 +711,17 @@ mod tests {
         serde_json::from_value::<WireMessage>(body)
             .unwrap()
             .into_item("inbox-id")
+    }
+
+    #[test]
+    fn listing_extracts_an_unsubscribe_hint_from_internet_headers() {
+        let item = item_of(json!({"internetMessageHeaders": [
+            {"name": "list-unsubscribe", "value": "<https://example.org/leave>"}
+        ]}));
+        assert_eq!(
+            item.unsubscribe_hint,
+            Some(fluxmail_proto::UnsubscribeHint::Web)
+        );
     }
 
     #[test]

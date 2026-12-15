@@ -13,11 +13,7 @@ use crate::ConnectError;
 /// lookup. A lookup that outlasts `timeout` fails with
 /// [`ConnectError::ResolveTimeout`]; its thread ends when the system
 /// resolver gives up.
-pub(crate) fn resolve(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-) -> Result<Vec<SocketAddr>, ConnectError> {
+pub fn resolve(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, ConnectError> {
     resolve_with(host, port, timeout, |host, port| {
         Ok((host, port).to_socket_addrs()?.collect())
     })

@@ -235,6 +235,7 @@ mod tests {
             preview: None,
             focused: None,
             priority: None,
+            unsubscribe_hint: None,
             follow_up: None,
         };
         let want = SearchCriteria {

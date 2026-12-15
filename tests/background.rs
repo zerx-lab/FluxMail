@@ -114,7 +114,10 @@ fn the_tray_offers_the_window_and_quitting_and_follows_the_language() {
     let dir = tempdir().unwrap();
     let mut app = start(Os::MacOs, Idiom::Desktop, dir.path());
     let shown = tray(app.screen()).expect("the app sets a tray on the desktops");
-    assert!(shown.icon.is_some(), "the menu bar icon is the app's own template");
+    assert!(
+        shown.icon.is_some(),
+        "the menu bar icon is the app's own template"
+    );
     assert_ne!(shown.click, 0, "primary click must not open the menu");
     assert_eq!(
         tray_items(&shown),
@@ -136,7 +139,10 @@ fn the_tray_offers_the_window_and_quitting_and_follows_the_language() {
         .into_iter()
         .map(|(label, _)| label)
         .collect();
-    assert_eq!(labels, ["打开 FluxMail", "写邮件", "收取新邮件", "退出 FluxMail"]);
+    assert_eq!(
+        labels,
+        ["打开 FluxMail", "写邮件", "收取新邮件", "退出 FluxMail"]
+    );
 }
 
 #[test]

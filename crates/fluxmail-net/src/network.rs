@@ -347,9 +347,35 @@ impl Network {
         timeouts: Timeouts,
         allow: &Allow,
     ) -> Result<TcpStream, ConnectError> {
+        self.connect_where_with(host, port, timeouts, allow, &dns::resolve)
+    }
+
+    /// Like [`connect_where`](Self::connect_where), with the addresses of a
+    /// direct connection chosen by `resolve`. Through a proxy, the proxy
+    /// resolves the name and `resolve` is not called.
+    pub(crate) fn connect_where_with(
+        &self,
+        host: &str,
+        port: u16,
+        timeouts: Timeouts,
+        allow: &Allow,
+        resolve: &crate::http::DirectResolver,
+    ) -> Result<TcpStream, ConnectError> {
         let Some(proxy) = self.route(host)? else {
-            return dial::connect(host, port, timeouts, allow);
+            let addresses = resolve(host, port, timeouts.resolve)?;
+            return dial::connect_addresses(host, port, addresses, timeouts, allow);
         };
+        self.connect_through_proxy(proxy, host, port, timeouts, allow)
+    }
+
+    fn connect_through_proxy(
+        &self,
+        proxy: Proxy,
+        host: &str,
+        port: u16,
+        timeouts: Timeouts,
+        allow: &Allow,
+    ) -> Result<TcpStream, ConnectError> {
         if let Some(ip) = dns::literal(host)
             && !allow(ip)
         {

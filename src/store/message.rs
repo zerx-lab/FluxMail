@@ -5,7 +5,7 @@
 //! it inside a closure ([`Message::text`]), so a message that stays on screen
 //! follows a change of language.
 
-use fluxmail_proto::{AddressError, Failure, FailureKind};
+use fluxmail_proto::{AddressError, Failure, FailureKind, UnsubscribeError};
 use nsh_core::prelude::SharedString;
 
 /// Why a request failed, in what the screen needs to word it.
@@ -18,6 +18,7 @@ pub(crate) enum Message {
     Conflict,
     NotFound,
     MailOperation,
+    Unsubscribe(UnsubscribeError),
     Label(&'static str),
     Server(SharedString),
     RateLimited,
@@ -52,6 +53,14 @@ impl Message {
             Self::Conflict => "errors.failure.conflict",
             Self::NotFound => "errors.failure.not_found",
             Self::MailOperation => "errors.mail.operation",
+            Self::Unsubscribe(reason) => match reason {
+                UnsubscribeError::Blocked => "mail.reader.unsubscribe.blocked",
+                UnsubscribeError::Resolution => "mail.reader.unsubscribe.resolution",
+                UnsubscribeError::Unreachable => "mail.reader.unsubscribe.unreachable",
+                UnsubscribeError::Rejected => "mail.reader.unsubscribe.rejected",
+                UnsubscribeError::Verification => "mail.reader.unsubscribe.verification",
+                UnsubscribeError::Changed => "mail.reader.unsubscribe.changed",
+            },
             Self::Label(key) => key,
             Self::Server(_) => "errors.failure.invalid",
             Self::RateLimited => "errors.failure.rate_limited",
@@ -102,6 +111,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::Unavailable | FailureKind::Unsupported | FailureKind::UntrustedCertificate => {
             Message::Unavailable(failure.message.clone())
         }
+        FailureKind::Unsubscribe(reason) => Message::Unsubscribe(reason),
         FailureKind::Internal => Message::Internal(failure.message.clone()),
     }
 }

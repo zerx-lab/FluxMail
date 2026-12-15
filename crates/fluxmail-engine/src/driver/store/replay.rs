@@ -788,6 +788,7 @@ impl Round<'_, '_, '_> {
         let restored = NewMessage {
             remote_id: Some(remote.clone()),
             subject: listing.subject,
+            unsubscribe_hint: listing.unsubscribe.as_ref().map(|list| list.hint()),
             from: listing.from,
             to: listing.to,
             cc: listing.cc,

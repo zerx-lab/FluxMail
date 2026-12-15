@@ -215,7 +215,8 @@ fn dynamic_workspaces_settings_and_commands_integrate_with_workbench_and_palette
     // Trigger dynamic command via Cmd+K palette.
     app.press("role:button[Search commands]").unwrap();
     app.wait_for("text:Type a command").unwrap();
-    app.type_text("text:Type a command", "Sync Calendar").unwrap();
+    app.type_text("text:Type a command", "Sync Calendar")
+        .unwrap();
     app.wait_for("Sync Calendar Now").unwrap();
     app.press("Sync Calendar Now").unwrap();
     app.press("Refresh Count").unwrap();

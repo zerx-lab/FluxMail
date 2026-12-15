@@ -850,6 +850,7 @@ fn item(id: &str, date: i64) -> RemoteItem {
         preview: None,
         focused: None,
         priority: None,
+        unsubscribe_hint: None,
         follow_up: None,
     }
 }

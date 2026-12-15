@@ -10,7 +10,7 @@ use fluxmail_proto::{
     Account, AccountId, AttachmentContent, ComposeId, Correspondent, DeliverBy, DeliverByMode,
     Draft, DraftHeader, EmailAddress, Event, Identity, IdentityFields, IdentityId, MailboxRole,
     MessageId, OutboxId, OutboxItem, OutboxKind, OutboxState, Participant, ParticipantRole,
-    ParticipationStatus, ServerSettings, SignaturePosition, UnsubscribeMethod,
+    ParticipationStatus, ServerSettings, SignaturePosition, UnsubscribeError, UnsubscribeMethod,
 };
 use mail_parser::html_to_text;
 
@@ -83,6 +83,12 @@ fn select_way_out<U, M, E>(
         }),
         (None, None, _) => Ok(WayOut::Nothing),
     }
+}
+
+/// A mail-only review may not silently turn into a POST or page visit,
+/// even when the original message has a valid one-click signature.
+fn eligible_list_url<U>(url: Option<U>, mail_only: bool, allowed: bool) -> Option<U> {
+    if mail_only || !allowed { None } else { url }
 }
 
 /// How a send waits before it goes out.
@@ -644,8 +650,11 @@ impl Engine {
         message: MessageId,
         approved: Option<UnsubscribeMethod>,
     ) -> Result<(), Error> {
-        let source = self.message_source(message)?;
-        let way = self.way_out(&source.raw)?;
+        // An explicit mail confirmation selects that route, not an implicit
+        // fallback: re-read its exact fields without depending on DKIM DNS.
+        let mail_only = matches!(approved, Some(UnsubscribeMethod::Mailto { .. }));
+        let _scope = self.unsubscribe_scope(message)?;
+        let way = self.way_out(&self.message_source(message)?.raw, mail_only)?;
         if let Some(method) = approved {
             let matches = match (&way, method) {
                 (WayOut::OneClick(_), UnsubscribeMethod::OneClick) => true,
@@ -666,7 +675,7 @@ impl Engine {
                 _ => false,
             };
             if !matches {
-                return Err(invalid("the unsubscribe method changed; review it again"));
+                return Err(UnsubscribeError::Changed.into());
             }
         }
         match way {
@@ -687,8 +696,31 @@ impl Engine {
         &self,
         message: MessageId,
     ) -> Result<UnsubscribeMethod, Error> {
+        let _scope = self.unsubscribe_scope(message)?;
+        self.review_unsubscribe(message, false)
+    }
+
+    fn unsubscribe_scope(&self, message: MessageId) -> Result<Box<dyn std::any::Any>, Error> {
+        let account = self
+            .shared
+            .lock()?
+            .message_location(message)?
+            .ok_or(Error::MessageNotFound(message))?
+            .account;
+        Ok(self.shared.network.enter(account))
+    }
+
+    pub(super) fn unsubscribe_mail(&self, message: MessageId) -> Result<UnsubscribeMethod, Error> {
+        self.review_unsubscribe(message, true)
+    }
+
+    fn review_unsubscribe(
+        &self,
+        message: MessageId,
+        mail_only: bool,
+    ) -> Result<UnsubscribeMethod, Error> {
         let source = self.message_source(message)?;
-        Ok(match self.way_out(&source.raw)? {
+        Ok(match self.way_out(&source.raw, mail_only)? {
             WayOut::OneClick(_) => UnsubscribeMethod::OneClick,
             WayOut::Mail(mail) => UnsubscribeMethod::Mailto {
                 address: mail.address,
@@ -705,12 +737,25 @@ impl Engine {
     /// engine can use: a one-click request only when the message's DKIM
     /// signature covers it (which asks DNS), else the list's address, else
     /// its page. A DNS failure that leaves no other way out is an error.
-    fn way_out(&self, raw: &[u8]) -> Result<WayOut, Error> {
+    fn way_out(&self, raw: &[u8], mail_only: bool) -> Result<WayOut, Error> {
         let Some(unsub) = parse::list_unsubscribe(raw) else {
             return Ok(WayOut::Nothing);
         };
-        let verification = if unsub.one_click && unsub.url.is_some() {
-            self.shared.list_verifier.permits_one_click(raw)
+        let allowed = mail_only
+            || unsub
+                .url
+                .as_deref()
+                .is_none_or(|url| self.shared.unsubscribe_http.allows_url(url));
+        if !allowed && unsub.mailto.is_none() {
+            return Err(UnsubscribeError::Blocked.into());
+        }
+        let url = eligible_list_url(unsub.url, mail_only, allowed);
+        let click = unsub.advertised_one_click && url.is_some();
+        let verification = if click {
+            self.shared
+                .list_verifier
+                .permits_one_click(raw)
+                .map_err(|_| UnsubscribeError::Verification)
         } else {
             Ok(false)
         };
@@ -719,21 +764,12 @@ impl Engine {
         } else {
             unsub.mailto.as_deref().and_then(parse::mailto)
         };
-        Ok(select_way_out(
-            unsub.one_click,
-            unsub.url,
-            mail,
-            verification,
-        )?)
+        Ok(select_way_out(click, url, mail, verification)?)
     }
 
     /// Queues the mail that leaves a list, from the identity that received
     /// the message.
     fn unsubscribe_by_mail(&self, message: MessageId, mail: parse::Mailto) -> Result<(), Error> {
-        validate_address(&mail.address)?;
-        for address in &mail.cc {
-            validate_address(address)?;
-        }
         let (account, from) = self.received_sender(message)?;
         let date = self.shared.clock.now();
         let outgoing = Outgoing {
@@ -989,7 +1025,7 @@ pub(super) fn sender(identity: &Identity) -> Correspondent {
     }
 }
 
-pub(super) fn validate_address(address: &str) -> Result<(), Error> {
+pub(crate) fn validate_address(address: &str) -> Result<(), Error> {
     let valid = EmailAddress::parse(address).is_ok()
         && address.trim().split_once('@').is_some_and(|(local, _)| {
             local.split('.').all(|atom| {

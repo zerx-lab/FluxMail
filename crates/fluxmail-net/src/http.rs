@@ -8,8 +8,9 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -38,7 +39,7 @@ pub fn agent(
     identity: Option<&ClientIdentity>,
     config: ureq::config::ConfigBuilder<AgentScope>,
 ) -> Agent {
-    build(network, identity, Arc::new(|_| true), config)
+    build(network, identity, Arc::new(|_| true), None, config)
 }
 
 /// Like [`agent`], for URLs chosen by someone else (no client certificate):
@@ -51,13 +52,31 @@ pub fn restricted_agent(
     allow: Arc<Allow>,
     config: ureq::config::ConfigBuilder<AgentScope>,
 ) -> Agent {
-    build(network, None, allow, config)
+    build(network, None, allow, None, config)
+}
+
+/// Chooses the addresses of a direct connection before it is dialed.
+pub type DirectResolver =
+    dyn Fn(&str, u16, Duration) -> Result<Vec<SocketAddr>, ConnectError> + Send + Sync + 'static;
+
+/// Like [`restricted_agent`], with the addresses of a direct connection
+/// chosen by `resolve` instead of the system resolver. Through a proxy the
+/// proxy resolves the name and `resolve` is not called. The request's host,
+/// TLS server name and Host header stay those of the URL.
+pub fn restricted_agent_with_resolver(
+    network: &Network,
+    allow: Arc<Allow>,
+    resolve: Arc<DirectResolver>,
+    config: ureq::config::ConfigBuilder<AgentScope>,
+) -> Agent {
+    build(network, None, allow, Some(resolve), config)
 }
 
 fn build(
     network: &Network,
     identity: Option<&ClientIdentity>,
     allow: Arc<Allow>,
+    resolve: Option<Arc<DirectResolver>>,
     config: ureq::config::ConfigBuilder<AgentScope>,
 ) -> Agent {
     let config: Config = config.proxy(None).build();
@@ -67,6 +86,7 @@ fn build(
             network: network.clone(),
             identity: identity.cloned(),
             allow,
+            resolve,
         },
         NoResolver,
     )
@@ -79,6 +99,15 @@ pub fn untrusted_certificate(error: &Error) -> Option<&UntrustedCertificate> {
         Error::Rustls(error) => crate::untrusted_in(error),
         _ => None,
     }
+}
+
+/// The network-layer refusal behind a failed connection, if that is why a
+/// request failed.
+pub fn connect_error(error: &Error) -> Option<&ConnectError> {
+    let Error::Io(error) = error else {
+        return None;
+    };
+    error.get_ref()?.downcast_ref::<ConnectError>()
 }
 
 /// Names are resolved when dialing, by [`Network`], so ureq has nothing to
@@ -101,6 +130,7 @@ struct NetConnector {
     network: Network,
     identity: Option<ClientIdentity>,
     allow: Arc<Allow>,
+    resolve: Option<Arc<DirectResolver>>,
 }
 
 impl fmt::Debug for NetConnector {
@@ -140,10 +170,16 @@ impl Connector<()> for NetConnector {
             connect: budget.unwrap_or(defaults.connect),
             io: defaults.io,
         };
-        let stream = self
-            .network
-            .connect_where(host, port, timeouts, &*self.allow)
-            .map_err(dial_failure)?;
+        let stream = match &self.resolve {
+            Some(resolve) => {
+                self.network
+                    .connect_where_with(host, port, timeouts, &*self.allow, &**resolve)
+            }
+            None => self
+                .network
+                .connect_where(host, port, timeouts, &*self.allow),
+        }
+        .map_err(dial_failure)?;
         let stream = Arc::new(stream);
         let handle: Weak<dyn ShutdownHandle> = Arc::downgrade(&stream) as _;
         (details.register_shutdown)(handle)?;

@@ -27,7 +27,28 @@ pub(crate) fn connect(
     timeouts: Timeouts,
     allow: &Allow,
 ) -> Result<TcpStream, ConnectError> {
-    let addresses = admit(host, dns::resolve(host, port, timeouts.resolve)?, allow)?;
+    let addresses = dns::resolve(host, port, timeouts.resolve)?;
+    connect_addresses(host, port, addresses, timeouts, allow)
+}
+
+/// Connects to exactly `addresses`, on `port`, after checking every address
+/// against `allow`. No name lookup happens here.
+pub(crate) fn connect_addresses(
+    host: &str,
+    port: u16,
+    addresses: Vec<SocketAddr>,
+    timeouts: Timeouts,
+    allow: &Allow,
+) -> Result<TcpStream, ConnectError> {
+    if addresses.is_empty() {
+        return Err(ConnectError::NoAddress {
+            host: host.to_owned(),
+        });
+    }
+    let mut addresses = admit(host, addresses, allow)?;
+    for address in &mut addresses {
+        address.set_port(port);
+    }
     let connect_timeout = timeouts.connect;
     let tcp = race(
         interleave(addresses),

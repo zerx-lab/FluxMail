@@ -136,6 +136,9 @@ impl Engine {
             Query::UnsubscribeMethod { message } => self
                 .unsubscribe_method(message)
                 .map(Response::UnsubscribeMethod),
+            Query::UnsubscribeMail { message } => self
+                .unsubscribe_mail(message)
+                .map(Response::UnsubscribeMail),
             Query::ExportMessages { messages, format } => self
                 .export_messages(&messages, format)
                 .map(Response::ExportMessages),

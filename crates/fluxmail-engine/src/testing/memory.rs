@@ -1327,6 +1327,7 @@ impl Storage for MemoryStorage {
                 priority: new.priority,
                 sensitivity: new.sensitivity,
                 list_id: new.list_id,
+                unsubscribe_hint: new.unsubscribe_hint,
                 follow_up: new.follow_up,
             };
             let subject = subject_key(&summary.subject, &new.links);

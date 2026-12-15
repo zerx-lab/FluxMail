@@ -136,8 +136,15 @@ impl Submission for Smtp {
 struct Http(Arc<Mutex<Vec<String>>>);
 
 impl UnsubscribeHttp for Http {
-    fn post_one_click(&self, url: &str) -> Result<(), RemoteError> {
+    fn allows_url(&self, url: &str) -> bool {
+        !url.starts_with("https://localhost/")
+    }
+
+    fn post_one_click(&self, url: &str) -> Result<(), fluxmail_proto::UnsubscribeError> {
         self.0.lock().unwrap().push(url.to_owned());
+        if url.ends_with("/blocked") {
+            return Err(fluxmail_proto::UnsubscribeError::Blocked);
+        }
         Ok(())
     }
 }

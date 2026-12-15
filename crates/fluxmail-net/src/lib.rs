@@ -37,6 +37,7 @@ pub use cert::{
     sha256, spki_sha256, split_der,
 };
 pub use dial::Allow;
+pub use dns::resolve as resolve_system;
 pub use inspect::Upgrade;
 pub use network::{Network, NetworkConfig, Pin, ProxyChoice, RevocationPolicy};
 pub use proxy::{Proxy, ProxyCredentials, ProxyKind};
@@ -67,6 +68,13 @@ pub enum ConnectError {
     #[error("{host} has no address")]
     NoAddress {
         /// Host passed to the resolver.
+        host: String,
+    },
+    /// The addresses of a direct destination could not be checked again after
+    /// a local proxy address was seen.
+    #[error("cannot verify the addresses of {host}")]
+    Recheck {
+        /// Host whose addresses could not be verified.
         host: String,
     },
     /// The host is not a destination the caller allows connecting to.

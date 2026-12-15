@@ -1001,7 +1001,13 @@ fn partial_body_verifies_original_list_headers_and_preserves_ordinary_options_on
     let events = engine.subscribe();
     release.send(()).unwrap();
     wait_for(&events, is_idle);
-    let id = inbox_messages(&engine, 10).first().unwrap().id;
+    let messages = inbox_messages(&engine, 10);
+    let summary = messages.first().unwrap();
+    assert_eq!(
+        summary.unsubscribe_hint,
+        Some(fluxmail_proto::UnsubscribeHint::OneClick)
+    );
+    let id = summary.id;
 
     assert_eq!(
         engine
@@ -1024,7 +1030,9 @@ fn partial_body_verifies_original_list_headers_and_preserves_ordinary_options_on
     assert!(
         display
             .unsubscribe
-            .is_some_and(|list| !list.one_click && list.mailto.is_some())
+            .is_some_and(|list| list.advertised_one_click
+                && !list.one_click
+                && list.mailto.is_some())
     );
     assert_eq!(fx.server.raw_fetches(), 0);
     let body = body_of(&engine, id).unwrap();

@@ -489,6 +489,7 @@ fn new_message(item: RemoteItem) -> NewMessage {
         preview: item.preview,
         focused: item.focused,
         priority: item.priority,
+        unsubscribe_hint: item.unsubscribe_hint,
         follow_up: item.follow_up,
         size: item.size,
         links: ThreadLinks {

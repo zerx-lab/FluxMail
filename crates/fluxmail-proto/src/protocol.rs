@@ -82,6 +82,9 @@ pub enum Query {
     /// act on it now. Reads the source and, for a one-click offer, checks the
     /// message's DKIM signature (which asks DNS).
     UnsubscribeMethod { message: MessageId },
+    /// Review only the original mailto alternative, even if POST is available.
+    /// Returns `None` as the method when there is no valid mailto.
+    UnsubscribeMail { message: MessageId },
     /// The raw sources of `messages`, in the order given, as one file:
     /// [`MessageFormat::Mbox`] holds them all, [`MessageFormat::Eml`]
     /// exactly one message (more are refused with
@@ -375,6 +378,7 @@ pub enum Response {
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),
     UnsubscribeMethod(UnsubscribeMethod),
+    UnsubscribeMail(UnsubscribeMethod),
     ExportMessages(Bytes),
     MessageBody(MessageBody),
     ReaderBody(Option<MessageBody>),
@@ -768,8 +772,9 @@ pub enum Command {
     Unsubscribe {
         message: MessageId,
     },
-    /// Leaves the list only if the verified method still agrees with
-    /// the user's confirmation, including all recipients and mail fields.
+    /// Checks the selected method against the original source. A confirmed
+    /// mail alternative must match every recipient and field, even when
+    /// one-click is available. A POST always requires a fresh signature check.
     UnsubscribeConfirmed {
         id: MessageId,
         method: UnsubscribeMethod,
@@ -1788,6 +1793,7 @@ mod tests {
             priority: Some(crate::Priority::High),
             sensitivity: Some(crate::Sensitivity::Private),
             list_id: Some("dev.lists.example.org".to_owned()),
+            unsubscribe_hint: Some(crate::UnsubscribeHint::OneClick),
             follow_up: Some(crate::FollowUp {
                 due: Some(1_764_600_000),
                 completed: None,
@@ -2093,6 +2099,12 @@ mod tests {
             limit: 20,
         });
         round_trip(&Query::UnsubscribeMethod { message: id });
+        round_trip(&Query::UnsubscribeMail { message: id });
+        round_trip(&Response::UnsubscribeMail(UnsubscribeMethod::None));
+        round_trip(&crate::Failure::new(
+            crate::FailureKind::Unsubscribe(crate::UnsubscribeError::Blocked),
+            "blocked",
+        ));
         round_trip(&Query::ExportMessages {
             messages: vec![id],
             format: MessageFormat::Mbox,
@@ -2352,6 +2364,8 @@ mod tests {
             receipt_to: Some(person("bob@example.org")),
             unsubscribe: Some(Unsubscribe {
                 one_click: true,
+                advertised_one_click: true,
+                blocked: false,
                 url: Some("https://list.example.org/u/1".to_owned()),
                 mailto: None,
             }),

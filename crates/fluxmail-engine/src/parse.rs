@@ -398,6 +398,7 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
         priority: listing.priority,
         sensitivity: listing.sensitivity,
         list_id: listing.list_id,
+        unsubscribe_hint: listing.unsubscribe.as_ref().map(Unsubscribe::hint),
         ..NewMessage::default()
     }
 }
@@ -707,7 +708,16 @@ pub fn mailto(target: &str) -> Option<Mailto> {
             _ => {}
         }
     }
-    Some(mailto)
+    let valid = |address: &str| {
+        address.trim() == address && crate::engine::outgoing::validate_address(address).is_ok()
+    };
+    (valid(&mailto.address)
+        && mailto.cc.iter().all(|address| valid(address))
+        && !mailto
+            .subject
+            .as_deref()
+            .is_some_and(|subject| subject.contains(['\r', '\n', '\0'])))
+    .then_some(mailto)
 }
 
 /// The start of `text` for a list: whitespace runs collapsed to one space,
@@ -1312,8 +1322,7 @@ fn ids(list: Option<mail_parser::TextList<'_>>) -> Vec<String> {
     })
 }
 
-/// Reads the outer list opt-out options. `one_click` is a syntax candidate
-/// until the verifier authenticates the complete original message.
+/// Reads only advertised options. A POST requires the verified original.
 pub(crate) fn list_unsubscribe(raw: &[u8]) -> Option<Unsubscribe> {
     unsubscribe(&PARSER.parse_headers(raw)?.headers())
 }
@@ -1336,7 +1345,7 @@ fn unsubscribe(headers: &Headers<'_>) -> Option<Unsubscribe> {
             http.get_or_insert(target);
         } else if let Some(address) = strip_scheme(&target, "mailto:")
             && mail.is_none()
-            && !address.is_empty()
+            && mailto(address).is_some()
         {
             mail = Some(address.to_owned());
         }
@@ -1354,7 +1363,9 @@ fn unsubscribe(headers: &Headers<'_>) -> Option<Unsubscribe> {
         && posts.next().is_none();
     let url = https.or(http);
     (url.is_some() || mail.is_some()).then_some(Unsubscribe {
-        one_click,
+        advertised_one_click: one_click,
+        blocked: false,
+        one_click: false,
         url,
         mailto: mail,
     })
@@ -1777,7 +1788,9 @@ mod tests {
         assert_eq!(
             listing.unsubscribe,
             Some(Unsubscribe {
-                one_click: true,
+                advertised_one_click: true,
+                blocked: false,
+                one_click: false,
                 url: Some("https://example.com/u?id=1".to_owned()),
                 mailto: Some("leave@example.com?subject=unsubscribe".to_owned()),
             })
@@ -1843,6 +1856,8 @@ mod tests {
         assert_eq!(
             read("<https://a.example/u>", None),
             Some(Unsubscribe {
+                advertised_one_click: false,
+                blocked: false,
                 one_click: false,
                 url: Some("https://a.example/u".to_owned()),
                 mailto: None,
@@ -1850,7 +1865,7 @@ mod tests {
         );
         // One-click needs the post header and an https target.
         assert_eq!(
-            read("<https://a.example/u>", Some(one_click)).map(|u| u.one_click),
+            read("<https://a.example/u>", Some(one_click)).map(|u| u.advertised_one_click),
             Some(true)
         );
         assert_eq!(
@@ -1859,7 +1874,9 @@ mod tests {
                 Some(one_click),
             ),
             Some(Unsubscribe {
-                one_click: true,
+                advertised_one_click: true,
+                blocked: false,
+                one_click: false,
                 url: Some("https://a.example/u".into()),
                 mailto: Some("leave@a.example".into()),
             })
@@ -1873,7 +1890,7 @@ mod tests {
             ("<https://user@a.example/u>", one_click),
         ] {
             assert_eq!(
-                read(list, Some(post)).map(|options| options.one_click),
+                read(list, Some(post)).map(|options| options.advertised_one_click),
                 Some(false)
             );
         }
@@ -1886,11 +1903,16 @@ mod tests {
                  List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
                  {duplicate}\r\n\r\n"
             );
-            assert!(list_unsubscribe(raw.as_bytes()).is_some_and(|options| !options.one_click));
+            assert!(
+                list_unsubscribe(raw.as_bytes())
+                    .is_some_and(|options| !options.advertised_one_click)
+            );
         }
         assert_eq!(
             read("<http://a.example/u>", Some(one_click)),
             Some(Unsubscribe {
+                advertised_one_click: false,
+                blocked: false,
                 one_click: false,
                 url: Some("http://a.example/u".to_owned()),
                 mailto: None,
@@ -1899,6 +1921,8 @@ mod tests {
         assert_eq!(
             read("<mailto:stop@a.example>", Some(one_click)),
             Some(Unsubscribe {
+                advertised_one_click: false,
+                blocked: false,
                 one_click: false,
                 url: None,
                 mailto: Some("stop@a.example".to_owned()),
@@ -1913,6 +1937,8 @@ mod tests {
                 None
             ),
             Some(Unsubscribe {
+                advertised_one_click: false,
+                blocked: false,
                 one_click: false,
                 url: Some("HTTPS://a.example/secure".to_owned()),
                 mailto: Some("a@a.example".to_owned()),
@@ -1925,6 +1951,13 @@ mod tests {
         // Nothing usable.
         assert_eq!(read("<ftp://a.example/u>", Some(one_click)), None);
         assert_eq!(read("<mailto:>", None), None);
+        assert_eq!(read("<mailto:bad>", None), None);
+        assert_eq!(read("<mailto:a@b.org?cc=bad>", None), None);
+        assert_eq!(read("<mailto:a@b.org?subject=x%0Abcc:y@b.org>", None), None);
+        assert_eq!(
+            read("<mailto:bad>, <mailto:valid@b.org>", None).and_then(|u| u.mailto),
+            Some("valid@b.org".into())
+        );
         assert_eq!(read("not in brackets", None), None);
         assert_eq!(listing(b"Subject: x\r\n\r\n").unsubscribe, None);
         // The post header alone says nothing.

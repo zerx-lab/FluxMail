@@ -99,6 +99,7 @@ pub(crate) fn summary_select() -> Select<message::Entity> {
             Column::Priority,
             Column::Sensitivity,
             Column::ListId,
+            Column::UnsubscribeHint,
             Column::FollowUpDue,
             Column::FollowUpDone,
         ])
@@ -590,6 +591,9 @@ pub(crate) fn insert(
                         priority: Set(priority_code(new.priority)),
                         sensitivity: Set(sensitivity_code(new.sensitivity)),
                         list_id: Set(new.list_id.clone()),
+                        unsubscribe_hint: Set(new
+                            .unsubscribe_hint
+                            .map(crate::convert::unsubscribe_code)),
                         follow_up_due: Set(new.follow_up.and_then(|follow_up| follow_up.due)),
                         follow_up_done: Set(new
                             .follow_up

@@ -98,7 +98,7 @@ pub use contacts::{
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, NewDirectory,
 };
-pub use failure::{Failure, FailureKind};
+pub use failure::{Failure, FailureKind, UnsubscribeError};
 pub use junk::JunkFilter;
 pub use keys::{
     AddressVerification, KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
@@ -113,8 +113,8 @@ pub use mail::{
     MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId,
     MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders,
     ReceiptDisposition, ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient,
-    Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
-    VerificationCode, reader_image_sources,
+    Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeHint,
+    UnsubscribeMethod, VerificationCode, reader_image_sources,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,

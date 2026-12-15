@@ -594,6 +594,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "ALTER TABLE messages ADD COLUMN sender_address TEXT COLLATE NOCASE
         GENERATED ALWAYS AS (CASE WHEN json_valid(sender) THEN json_extract(sender, '$.address') END) VIRTUAL;
      CREATE INDEX messages_by_sender_date ON messages (sender_address, date, id) WHERE draft = 0;",
+    "ALTER TABLE messages ADD COLUMN unsubscribe_hint INTEGER;",
 ];
 
 /// Schema step of the transfer slice (backup, export and new mail

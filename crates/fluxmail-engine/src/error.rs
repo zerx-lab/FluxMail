@@ -220,6 +220,8 @@ pub enum Error {
     /// A translation request that cannot be carried out as given.
     #[error("{0}")]
     InvalidTranslation(String),
+    #[error("{0}")]
+    Unsubscribe(#[from] fluxmail_proto::UnsubscribeError),
     /// The translation service failed a request.
     #[error("translation failed: {0}")]
     Translation(RemoteError),
@@ -315,6 +317,7 @@ impl From<Error> for Failure {
             | Error::InvalidRetention(_)
             | Error::InvalidTranslation(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
+            Error::Unsubscribe(reason) => FailureKind::Unsubscribe(*reason),
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::PermissionDenied,
             Error::Auth(error) => match error.kind {

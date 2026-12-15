@@ -13,6 +13,10 @@ theorem unsubscribe_spec : Spec.unsubscribe_spec := by
     cases click <;> cases url <;> cases mail <;>
       exact ⟨_, rfl, by simp [Policy.unsubscribe]⟩
 
+theorem eligible_list_url_spec : Spec.eligible_list_url_spec := by
+  intro U url mailOnly allowed
+  cases mailOnly <;> cases allowed <;> rfl
+
 theorem image_spec : Spec.image_spec := by
   intro https allowed once
   cases https <;> cases allowed <;> cases once <;>

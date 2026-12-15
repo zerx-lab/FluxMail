@@ -6,6 +6,7 @@ include = [
     "fluxmail_engine::submit::release_allowed",
     "fluxmail_engine::engine::contacts::recency_weight",
     "fluxmail_engine::engine::outgoing::select_way_out",
+    "fluxmail_engine::engine::outgoing::eligible_list_url",
     "fluxmail_engine::sanitize::remote_mode",
     "fluxmail_engine::sanitize::load_image",
     "fluxmail_engine::submit::smtp_final_reply",

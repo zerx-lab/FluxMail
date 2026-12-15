@@ -237,6 +237,13 @@ fn a_restricted_agent_dials_only_destinations_that_pass() {
         matches!(&error, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
+    assert!(
+        matches!(
+            connect_error(&error),
+            Some(crate::ConnectError::Forbidden { .. })
+        ),
+        "{error:?}"
+    );
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -276,4 +283,115 @@ fn a_proxy_cannot_be_checked_for_names_but_is_for_addresses() {
         proxy.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn a_custom_direct_resolver_locks_the_dial_and_keeps_the_host() {
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(tcp);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut host = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("host") {
+                host = Some(value.trim().to_owned());
+            }
+        }
+        reader.get_mut().write_all(OK).unwrap();
+        (first.trim().to_owned(), host)
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver_calls = Arc::clone(&calls);
+    let resolver: Arc<DirectResolver> = Arc::new(
+        move |host: &str,
+              port: u16,
+              _timeout: std::time::Duration|
+              -> Result<Vec<SocketAddr>, crate::ConnectError> {
+            assert_eq!(host, "unsubscribe.example.test");
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            )])
+        },
+    );
+    let agent = restricted_agent_with_resolver(
+        &Network::new(),
+        Arc::new(|ip: IpAddr| ip.is_loopback()),
+        resolver,
+        builder(),
+    );
+    let mut response = agent
+        .get(&format!(
+            "http://unsubscribe.example.test:{port}/unsubscribe?token=1"
+        ))
+        .call()
+        .unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (line, host) = served.join().unwrap();
+    assert_eq!(line, "GET /unsubscribe?token=1 HTTP/1.1");
+    let expected_host = format!("unsubscribe.example.test:{port}");
+    assert_eq!(host.as_deref(), Some(expected_host.as_str()));
+}
+
+#[test]
+fn a_custom_direct_resolver_is_not_called_through_a_proxy() {
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        let (mut tcp, _) = proxy.accept().unwrap();
+        let connect = request_line(&mut tcp);
+        tcp.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        let request = request_line(&mut tcp);
+        tcp.write_all(OK).unwrap();
+        (connect, request)
+    });
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_owned(),
+            port: proxy_port,
+            credentials: None,
+        }),
+        ..NetworkConfig::default()
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver_calls = Arc::clone(&calls);
+    let resolver: Arc<DirectResolver> = Arc::new(
+        move |host: &str,
+              _port: u16,
+              _timeout: std::time::Duration|
+              -> Result<Vec<SocketAddr>, crate::ConnectError> {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::ConnectError::Forbidden {
+                host: host.to_owned(),
+            })
+        },
+    );
+    let agent =
+        restricted_agent_with_resolver(&network, Arc::new(|_: IpAddr| true), resolver, builder());
+    let mut response = agent.get("http://mail.invalid:8080/p").call().unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (connect, request) = served.join().unwrap();
+    assert_eq!(connect, "CONNECT mail.invalid:8080 HTTP/1.1");
+    assert_eq!(request, "GET /p HTTP/1.1");
 }

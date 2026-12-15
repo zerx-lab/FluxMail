@@ -86,6 +86,9 @@ pub struct Model {
     /// The `List-Id` of the mailing list the message came through.
     #[sea_orm(column_type = "Text")]
     pub list_id: Option<String>,
+    /// Advertised route only: 1 one-click candidate, 2 mail, 3 web.
+    #[sea_orm(column_type = "Integer")]
+    pub unsubscribe_hint: Option<i64>,
     /// Until when the follow-up flag asks the message to be dealt with,
     /// seconds since the Unix epoch; `NULL` when it has no due date.
     #[sea_orm(column_type = "Integer")]

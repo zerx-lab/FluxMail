@@ -197,6 +197,8 @@ pub struct RemoteItem {
     /// How urgent the server calls the message (Graph's `importance`);
     /// `None` is normal, or the server did not say.
     pub priority: Option<fluxmail_proto::Priority>,
+    /// From the listing headers; never proof that one-click is authorized.
+    pub unsubscribe_hint: Option<fluxmail_proto::UnsubscribeHint>,
     /// The follow-up flag's due and completion dates, when the server keeps
     /// them (Graph's `flag`). `None` when it has none.
     pub follow_up: Option<fluxmail_proto::FollowUp>,

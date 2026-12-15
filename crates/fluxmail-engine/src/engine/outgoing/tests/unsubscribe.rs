@@ -112,14 +112,17 @@ fn a_verified_post_requires_the_confirmed_method() {
     let id = by_subject(&engine, "one-click");
     let mail = UnsubscribeMethod::Mailto {
         address: "list@example.org".into(),
-        subject: Some("remove".into()),
+        subject: Some("changed".into()),
         body: None,
         cc: vec![],
     };
     let error = engine
         .execute(Command::UnsubscribeConfirmed { id, method: mail })
         .unwrap_err();
-    assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
+    assert_eq!(
+        Failure::from(error).kind,
+        FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Changed)
+    );
     assert!(http.0.lock().unwrap().is_empty());
     engine
         .execute(Command::UnsubscribeConfirmed {
@@ -129,6 +132,55 @@ fn a_verified_post_requires_the_confirmed_method() {
         .unwrap();
     assert_eq!(*http.0.lock().unwrap(), ["https://lists.example.org/u/abc"]);
     assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn blocked_post_needs_separate_consent_for_the_original_mail_alternative() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"Subject: blocked\r\nList-Unsubscribe: <https://lists.example.org/blocked>, <mailto:leave@example.org?cc=copy@example.org&subject=remove>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody",
+        unseen(),
+    );
+    let http = Http::default();
+    let (engine, events) = start(&fixture, &smtp, http.clone());
+    let id = by_subject(&engine, "blocked");
+    let failed = engine
+        .execute(Command::UnsubscribeConfirmed {
+            id,
+            method: method_of(&engine, "blocked"),
+        })
+        .unwrap_err();
+    assert_eq!(
+        Failure::from(failed).kind,
+        FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Blocked)
+    );
+    let Response::UnsubscribeMail(method) = engine
+        .query(Query::UnsubscribeMail { message: id })
+        .unwrap()
+    else {
+        panic!("missing mail alternative");
+    };
+    assert_eq!(
+        engine.query(Query::Outbox).unwrap(),
+        Response::Outbox(vec![])
+    );
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    engine
+        .execute(Command::UnsubscribeConfirmed { id, method })
+        .unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let sends = smtp.0.lock().unwrap();
+    let (envelope, wire) = sends.sends.first().unwrap();
+    assert_eq!(
+        envelope.recipients,
+        ["leave@example.org", "copy@example.org"]
+    );
+    assert_eq!(parse::listing(wire).subject, "remove");
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        ["https://lists.example.org/blocked"]
+    );
 }
 
 #[test]
@@ -150,7 +202,10 @@ fn a_confirmed_post_cannot_turn_into_mail_or_add_a_recipient() {
         let err = engine
             .execute(Command::UnsubscribeConfirmed { id, method })
             .unwrap_err();
-        assert_eq!(Failure::from(err).kind, FailureKind::InvalidInput);
+        assert_eq!(
+            Failure::from(err).kind,
+            FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Changed)
+        );
     }
     assert_eq!(
         engine.query(Query::Outbox).unwrap(),

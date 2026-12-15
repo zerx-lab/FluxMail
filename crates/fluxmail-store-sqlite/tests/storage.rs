@@ -7885,6 +7885,7 @@ fn what_a_message_says_about_its_urgency_privacy_and_list_survives_storage() {
                 priority: Some(fluxmail_proto::Priority::High),
                 sensitivity: Some(fluxmail_proto::Sensitivity::CompanyConfidential),
                 list_id: Some("dev.lists.example.org".to_owned()),
+                unsubscribe_hint: Some(fluxmail_proto::UnsubscribeHint::OneClick),
                 ..message(1, 10)
             }],
         )
@@ -7906,14 +7907,23 @@ fn what_a_message_says_about_its_urgency_privacy_and_list_survives_storage() {
         Some(fluxmail_proto::Sensitivity::CompanyConfidential)
     );
     assert_eq!(read.list_id.as_deref(), Some("dev.lists.example.org"));
+    assert_eq!(
+        read.unsubscribe_hint,
+        Some(fluxmail_proto::UnsubscribeHint::OneClick)
+    );
     let [read] = storage
         .summaries(&[plain[0].id])
         .unwrap()
         .try_into()
         .unwrap();
     assert_eq!(
-        (read.priority, read.sensitivity, read.list_id),
-        (None, None, None)
+        (
+            read.priority,
+            read.sensitivity,
+            read.list_id,
+            read.unsubscribe_hint
+        ),
+        (None, None, None, None)
     );
 }
 

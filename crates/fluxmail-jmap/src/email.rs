@@ -15,7 +15,7 @@ use crate::api::nullable;
 
 /// What `Email/get` fetches for a listing: everything a [`RemoteItem`]
 /// holds, and the blob a later download needs.
-pub(crate) const LIST_PROPERTIES: [&str; 17] = [
+pub(crate) const LIST_PROPERTIES: [&str; 19] = [
     "id",
     "blobId",
     "threadId",
@@ -33,6 +33,8 @@ pub(crate) const LIST_PROPERTIES: [&str; 17] = [
     "size",
     "hasAttachment",
     "preview",
+    "header:List-Unsubscribe",
+    "header:List-Unsubscribe-Post",
 ];
 
 /// What `Email/get` fetches for a structured body without downloading
@@ -141,6 +143,10 @@ pub(crate) struct EmailDoc {
     has_attachment: Option<bool>,
     #[serde(default)]
     preview: Option<String>,
+    #[serde(rename = "header:List-Unsubscribe")]
+    list_unsubscribe: Option<String>,
+    #[serde(rename = "header:List-Unsubscribe-Post")]
+    list_unsubscribe_post: Option<String>,
 }
 
 impl EmailDoc {
@@ -179,6 +185,16 @@ impl EmailDoc {
             keywords,
             has_attachments: self.has_attachment,
             preview: self.preview.filter(|preview| !preview.is_empty()),
+            unsubscribe_hint: self.list_unsubscribe.as_deref().and_then(|list| {
+                let headers = std::iter::once(("List-Unsubscribe", list)).chain(
+                    self.list_unsubscribe_post
+                        .as_deref()
+                        .map(|post| ("List-Unsubscribe-Post", post)),
+                );
+                parse::header_fields(&parse::header_block(headers))
+                    .unsubscribe
+                    .map(|list| list.hint())
+            }),
             focused: None,
             priority: None,
             follow_up: None,
@@ -921,6 +937,8 @@ mod tests {
             "receivedAt": "2023-11-14T22:13:20Z",
             "sentAt": "2023-11-15T06:00:00+08:00",
             "size": 5000000000u64,
+            "header:List-Unsubscribe": "<https://example.org/leave>",
+            "header:List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
             "hasAttachment": true,
             "preview": ""
         }))
@@ -929,6 +947,10 @@ mod tests {
         assert!(!doc.in_folder("m2"));
         let item = doc.into_item();
         assert_eq!(item.folders, ["m1", "m3"]);
+        assert_eq!(
+            item.unsubscribe_hint,
+            Some(fluxmail_proto::UnsubscribeHint::OneClick)
+        );
         assert_eq!(item.thread.as_deref(), Some("t1"));
         assert_eq!(item.message_id.as_deref(), Some("a@x"));
         assert_eq!(item.in_reply_to, ["p@x"]);

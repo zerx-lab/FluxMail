@@ -201,7 +201,7 @@ impl Engine {
                         && body
                             .unsubscribe
                             .as_ref()
-                            .is_some_and(|options| options.one_click))
+                            .is_some_and(|options| options.advertised_one_click))
                 {
                     match self.message_source(id) {
                         Ok(source) => {
@@ -210,21 +210,19 @@ impl Engine {
                             self.received_body(account, &source.raw, body, verify_list)?
                         }
                         Err(error) if inline => return Err(error),
-                        Err(_) => {
-                            if let Some(options) = &mut body.unsubscribe {
-                                options.one_click = false;
-                            }
-                            body
-                        }
+                        Err(_) => body,
                     }
                 } else {
                     body
                 }
             }
         };
-        if !verify_list && let Some(options) = &mut body.unsubscribe {
-            // An advertised endpoint is not permission to POST.
-            options.one_click = false;
+        if let Some(options) = &mut body.unsubscribe {
+            options.blocked = options
+                .url
+                .as_deref()
+                .is_some_and(|url| !self.shared.unsubscribe_http.allows_url(url));
+            options.one_click &= verify_list && !options.blocked;
         }
         if body.receipt_to.is_some() && !outgoing::receipt_pending(&*self.shared.lock()?, id)? {
             body.receipt_to = None;
@@ -260,8 +258,13 @@ impl Engine {
     ) -> Result<MessageBody, Error> {
         if verify_list
             && let Some(options) = &mut body.unsubscribe
-            && options.one_click
+            && options.advertised_one_click
+            && options
+                .url
+                .as_deref()
+                .is_some_and(|url| self.shared.unsubscribe_http.allows_url(url))
         {
+            let _scope = self.shared.network.enter(account);
             options.one_click = self
                 .shared
                 .list_verifier

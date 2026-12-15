@@ -1509,6 +1509,8 @@ pub struct NewMessage {
     /// The `List-Id` of the mailing list the message came through, without
     /// angle brackets.
     pub list_id: Option<String>,
+    /// Only the advertised route, not the list's recipient-specific URL.
+    pub unsubscribe_hint: Option<fluxmail_proto::UnsubscribeHint>,
     /// The due and completion dates of the message's follow-up flag.
     pub follow_up: Option<fluxmail_proto::FollowUp>,
     /// The whole message, when it is at hand (a message made here).

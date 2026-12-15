@@ -427,6 +427,7 @@ mod tests {
                 priority: None,
                 sensitivity: None,
                 list_id: None,
+                unsubscribe_hint: None,
                 follow_up: None,
             },
             ThreadLinks {

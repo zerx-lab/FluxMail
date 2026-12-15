@@ -10,7 +10,11 @@ use crate::{
 
 /// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
 pub trait UnsubscribeHttp: Send + Sync {
-    fn post_one_click(&self, url: &str) -> Result<(), RemoteError>;
+    /// Offline check for a page or POST target. The transport must still
+    /// enforce its address policy on the actual connection.
+    fn allows_url(&self, url: &str) -> bool;
+
+    fn post_one_click(&self, url: &str) -> Result<(), fluxmail_proto::UnsubscribeError>;
 }
 
 /// Checks whether a DKIM signature authenticates the one-click list headers.

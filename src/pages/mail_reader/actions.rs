@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     EventStatus, EventTime, EventZone, Invitation, InvitationMethod, InvitationResponse, MessageId,
-    UnsubscribeMethod,
+    UnsubscribeError, UnsubscribeHint, UnsubscribeMethod,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::{element::open_url, prelude::*};
@@ -21,35 +21,82 @@ pub(super) fn notices(store: Store, id: MessageId, body: BodyHandle) -> impl Int
 }
 
 #[derive(Clone, PartialEq)]
-enum UnsubscribeStatus {
-    Idle,
-    Checking,
-    Submitting,
-    Done(&'static str),
-    Failed(Message),
-}
-
-#[derive(Clone, PartialEq)]
 struct UnsubscribeChoice {
     method: UnsubscribeMethod,
     warnings: Vec<LinkWarning>,
 }
 
 fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl IntoElement {
+    use UnsubscribeHint::{Mail, OneClick, Web};
+
     let owner = Owner::current();
-    let status = signal(UnsubscribeStatus::Idle);
     let pending = signal(None::<UnsubscribeChoice>);
-    let check = move || {
-        status.set(UnsubscribeStatus::Checking);
+    let progress = signal(None::<&'static str>);
+    let done = signal(None::<&'static str>);
+    let failure = signal(None::<(UnsubscribeHint, Message)>);
+    // A failed network check must not be bypassed by opening the same URL
+    // in the browser, even if the user subsequently tries mail and it fails.
+    let web_blocked = signal(false);
+    let blocked = move || {
+        body.with(|b| {
+            b.and_then(|b| b.unsubscribe.as_ref())
+                .is_some_and(|u| u.blocked)
+        })
+    };
+    let primary = move || {
+        body.with(|b| {
+            let list = b?.unsubscribe.as_ref()?;
+            if list.blocked {
+                list.mailto.as_ref().map(|_| Mail)
+            } else {
+                Some(list.hint())
+            }
+        })
+    };
+    let busy = move || progress.with(Option::is_some);
+    let disabled = move || busy() || pending.with(Option::is_some);
+    let fail = move |attempted, error| {
+        if matches!(
+            error,
+            Message::Unsubscribe(UnsubscribeError::Blocked | UnsubscribeError::Resolution)
+        ) {
+            web_blocked.try_set(true);
+        }
+        failure.try_set(Some((attempted, error)));
+    };
+    let review = move |route| {
+        if untracked(disabled) {
+            return;
+        }
+        progress.set(Some("mail.reader.unsubscribe.checking"));
         owner.run(|| {
             spawn(async move {
-                match unsubscribe_choice(store, id).await {
-                    Ok(choice) => batch(|| {
-                        pending.set(Some(choice));
-                        status.set(UnsubscribeStatus::Idle);
+                let method = match route {
+                    OneClick => store.unsubscribe_method(id).await,
+                    Mail => store.unsubscribe_mail(id).await,
+                    Web => body.with(|b| {
+                        let url = b
+                            .and_then(|b| b.unsubscribe.as_ref())
+                            .and_then(|u| u.url.as_ref());
+                        url.map(|url| UnsubscribeMethod::Web { url: url.clone() })
+                            .ok_or(Message::Label("mail.reader.unsubscribe.unavailable"))
                     }),
-                    Err(error) => status.set(UnsubscribeStatus::Failed(error)),
-                }
+                };
+                let choice = method.and_then(|method| {
+                    if matches!(method, UnsubscribeMethod::Web { .. })
+                        && (blocked() || web_blocked.get_untracked())
+                    {
+                        return Err(Message::Unsubscribe(UnsubscribeError::Blocked));
+                    }
+                    unsubscribe_choice(method)
+                });
+                batch(|| {
+                    progress.set(None);
+                    match choice {
+                        Ok(choice) => pending.set(Some(choice)),
+                        Err(error) => fail(route, error),
+                    }
+                });
             });
         });
     };
@@ -58,43 +105,49 @@ fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Int
             return;
         };
         batch(|| {
-            status.set(UnsubscribeStatus::Submitting);
+            progress.set(Some("mail.reader.unsubscribe.submitting"));
             pending.set(None);
+            failure.set(None);
         });
         store.run_operation(async move {
-            let outcome = match choice.method {
-                UnsubscribeMethod::Web { url } => open_url(url)
-                    .await
-                    .then_some("mail.reader.unsubscribe.page_opened")
-                    .ok_or(Message::Label("mail.reader.unsubscribe.page_failed")),
-                method => {
-                    let success = match method {
-                        UnsubscribeMethod::OneClick => "mail.reader.unsubscribe.request_sent",
-                        _ => "mail.reader.unsubscribe.mail_queued",
-                    };
-                    store
-                        .confirm_unsubscribe(id, method)
+            let (route, outcome) = match choice.method {
+                UnsubscribeMethod::Web { url } => (
+                    Web,
+                    open_url(url)
                         .await
-                        .map(|()| success)
+                        .then_some("mail.reader.unsubscribe.page_opened")
+                        .ok_or(Message::Label("mail.reader.unsubscribe.page_failed")),
+                ),
+                method => {
+                    let (route, success) = match method {
+                        UnsubscribeMethod::OneClick => {
+                            (OneClick, "mail.reader.unsubscribe.request_sent")
+                        }
+                        _ => (Mail, "mail.reader.unsubscribe.mail_queued"),
+                    };
+                    (
+                        route,
+                        store
+                            .confirm_unsubscribe(id, method)
+                            .await
+                            .map(|()| success),
+                    )
                 }
             };
-            status.try_set(match outcome {
-                Ok(key) => UnsubscribeStatus::Done(key),
-                Err(error) => UnsubscribeStatus::Failed(error),
+            batch(|| {
+                progress.try_set(None);
+                match outcome {
+                    Ok(key) => {
+                        done.try_set(Some(key));
+                    }
+                    Err(error) => fail(route, error),
+                }
             });
         });
     };
-    let busy = move || {
-        status.with(|status| {
-            matches!(
-                status,
-                UnsubscribeStatus::Checking | UnsubscribeStatus::Submitting
-            )
-        })
-    };
 
     when(
-        move || body.with(|body| body.is_some_and(|b| b.unsubscribe.is_some())),
+        move || body.with(|b| b.is_some_and(|b| b.unsubscribe.is_some())),
         move || {
             view()
                 .gap_1()
@@ -105,36 +158,69 @@ fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Int
                         .items_center()
                         .gap_2()
                         .child(ui::note(tr("mail.reader.unsubscribe.list")))
-                        .child(when(
-                            move || !status.with(|s| matches!(s, UnsubscribeStatus::Done(_))),
-                            move || {
+                        .child(dynamic(move || {
+                            if done.get().is_some() {
+                                return None;
+                            }
+                            let route = primary()?;
+                            let label = match route {
+                                OneClick => "mail.reader.unsubscribe.check_one_click",
+                                Mail => "mail.reader.unsubscribe.mail_action",
+                                Web => "mail.reader.unsubscribe.web_action",
+                            };
+                            Some(
                                 ui::sized_button(Variant::Outline, ButtonSize::Sm, move || {
-                                    let key = status.with(|s| match s {
-                                        UnsubscribeStatus::Checking => {
-                                            "mail.reader.unsubscribe.checking"
-                                        }
-                                        UnsubscribeStatus::Submitting => {
-                                            "mail.reader.unsubscribe.submitting"
-                                        }
-                                        _ => "mail.reader.unsubscribe.open",
-                                    });
-                                    nsh_core::t!(key)
+                                    nsh_core::t!(progress.get().unwrap_or(label))
                                 })
                                 .busy(busy)
-                                .disabled(move || busy() || pending.with(Option::is_some))
-                                .on_press(check)
-                            },
-                        )),
+                                .disabled(disabled)
+                                .on_press(move || review(route)),
+                            )
+                        })),
                 )
+                .child(when(
+                    move || blocked() && done.get().is_none(),
+                    || ui::inline_error(tr("mail.reader.unsubscribe.blocked")),
+                ))
+                .child(dynamic(move || done.get().map(|key| ui::note(tr(key)))))
                 .child(dynamic(move || {
-                    status.with(|s| match s {
-                        UnsubscribeStatus::Done(key) => Some(ui::note(tr(key)).into_element()),
-                        UnsubscribeStatus::Failed(error) => {
-                            let error = error.clone();
-                            Some(ui::inline_error(move || error.text()).into_element())
-                        }
-                        _ => None,
-                    })
+                    let (attempted, error) = failure.get()?;
+                    let (mail, web) = body.with(|b| {
+                        let list = b?.unsubscribe.as_ref()?;
+                        Some((list.mailto.is_some(), list.url.is_some() && !list.blocked))
+                    })?;
+                    let show_mail = mail && attempted != Mail && primary() != Some(Mail);
+                    let show_web =
+                        web && attempted != Web && primary() != Some(Web) && !web_blocked.get();
+                    Some(
+                        view()
+                            .gap_1()
+                            .child(ui::inline_error(move || error.text()))
+                            .child((show_mail || show_web).then(|| {
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(show_mail.then(|| {
+                                        ui::sized_button(
+                                            Variant::Outline,
+                                            ButtonSize::Sm,
+                                            tr("mail.reader.unsubscribe.use_mail"),
+                                        )
+                                        .disabled(disabled)
+                                        .on_press(move || review(Mail))
+                                    }))
+                                    .child(show_web.then(|| {
+                                        ui::sized_button(
+                                            Variant::Outline,
+                                            ButtonSize::Sm,
+                                            tr("mail.reader.unsubscribe.use_web"),
+                                        )
+                                        .disabled(disabled)
+                                        .on_press(move || review(Web))
+                                    }))
+                            })),
+                    )
                 }))
                 .child(dynamic(move || {
                     pending.with(|choice| {
@@ -149,8 +235,7 @@ fn unsubscribe_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Int
     )
 }
 
-async fn unsubscribe_choice(store: Store, id: MessageId) -> Result<UnsubscribeChoice, Message> {
-    let method = store.unsubscribe_method(id).await?;
+fn unsubscribe_choice(method: UnsubscribeMethod) -> Result<UnsubscribeChoice, Message> {
     let (method, warnings) = match method {
         UnsubscribeMethod::Web { url } => match inspect_link(&url, "", false) {
             LinkDecision::Open(url) => (UnsubscribeMethod::Web { url }, Vec::new()),

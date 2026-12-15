@@ -159,6 +159,10 @@ def assumeVerified {U M E : Type} (click : Bool) (url : core.option.Option U)
     RustM (core.result.Result (engine.outgoing.WayOut U M) E) :=
   engine.outgoing.select_way_out click url mail (.Ok true)
 
+def ignoreMailOnly {U : Type} (url : core.option.Option U) (_ allowed : Bool) :
+    RustM (core.option.Option U) :=
+  .ok (if allowed then url else .None)
+
 def allowByDefault (_ _ : Bool) : RustM sanitize.Remote := .ok .Allow
 def keepStripped (https : Bool) (_ : sanitize.Remote) : RustM Bool := .ok https
 
@@ -332,6 +336,9 @@ const cases = [
   { spec: "Engine.Spec.unsubscribe_spec", target: "fluxmail_engine.engine.outgoing.select_way_out",
     replacement: "assumeVerified", proof: `have e := @h Unit Unit Unit true (.Some ()) .None (.Err ())
   simp [assumeVerified, engine.outgoing.select_way_out, Policy.unsubscribe] at e` },
+  { spec: "Engine.Spec.eligible_list_url_spec", target: "fluxmail_engine.engine.outgoing.eligible_list_url",
+    replacement: "ignoreMailOnly", proof: `have e := @h Unit (.Some ()) true true
+  simp [ignoreMailOnly] at e` },
   { spec: "Engine.Spec.image_spec", target: "fluxmail_engine.sanitize.remote_mode",
     replacement: "allowByDefault", proof: `have e := h true false false
   simp [allowByDefault, sanitize.load_image, Policy.image] at e` },

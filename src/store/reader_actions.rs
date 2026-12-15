@@ -18,6 +18,16 @@ impl Store {
         }
     }
 
+    pub(crate) async fn unsubscribe_mail(
+        self,
+        id: MessageId,
+    ) -> Result<UnsubscribeMethod, Message> {
+        match self.request(Query::UnsubscribeMail { message: id }).await? {
+            Response::UnsubscribeMail(method) => Ok(method),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     pub(crate) async fn confirm_unsubscribe(
         self,
         id: MessageId,

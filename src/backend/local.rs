@@ -95,7 +95,10 @@ impl LocalBackend {
                     sieve: Box::new(ManageSieveConnector::new(network.clone())),
                     authorizer: Box::new(NativeAuthorizer::new(network.clone())),
                     crypto: Box::new(Cryptography::new(Arc::new(SystemClock))),
-                    unsubscribe_http: Box::new(OneClickHttp::new(network.clone())),
+                    unsubscribe_http: Box::new(OneClickHttp::new(
+                        network.clone(),
+                        Arc::clone(&dns),
+                    )),
                     list_verifier: Box::new(DkimListVerifier::new(
                         Arc::new(SystemClock),
                         Arc::clone(&dns),

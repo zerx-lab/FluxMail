@@ -712,6 +712,19 @@ fn selected_message(
                 }),
                 view()
                     .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                    .child(dynamic(move || {
+                        if body.with(|body| body.is_some()) {
+                            return None;
+                        }
+                        let hint = selected
+                            .with(|msg| msg.as_ref().filter(|m| m.id == id)?.unsubscribe_hint)?;
+                        use fluxmail_proto::UnsubscribeHint;
+                        Some(ui::note(tr(match hint {
+                            UnsubscribeHint::OneClick => "mail.reader.unsubscribe.hint_one_click",
+                            UnsubscribeHint::Mail => "mail.reader.unsubscribe.hint_mail",
+                            UnsubscribeHint::Web => "mail.reader.unsubscribe.hint_web",
+                        })))
+                    }))
                     .child(actions::notices(store, id, body))
                     .child(dynamic(move || {
                         message_notices(

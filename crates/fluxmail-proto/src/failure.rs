@@ -34,6 +34,25 @@ impl Failure {
     }
 }
 
+/// List failures are not account or mail server failures. Never carry the
+/// endpoint URL here: it can contain a private subscriber token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsubscribeError {
+    #[error("the unsubscribe destination was blocked by network policy")]
+    Blocked,
+    #[error("could not resolve a public unsubscribe destination")]
+    Resolution,
+    #[error("could not reach the unsubscribe endpoint")]
+    Unreachable,
+    #[error("the unsubscribe endpoint did not accept the request")]
+    Rejected,
+    #[error("could not verify the unsubscribe signature")]
+    Verification,
+    #[error("the unsubscribe method changed; review it again")]
+    Changed,
+}
+
 /// What the UI can do about a [`Failure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +84,7 @@ pub enum FailureKind {
     /// certificate's SHA-256; `Command::PinCertificate` or
     /// `Command::AddTrustedCertificate` is how a person decides to trust it.
     UntrustedCertificate,
+    Unsubscribe(UnsubscribeError),
     /// A defect in the engine; retrying will not help.
     Internal,
 }
@@ -82,6 +102,7 @@ impl fmt::Display for FailureKind {
             Self::PermissionDenied => "permission denied",
             Self::QuotaExceeded => "quota exceeded",
             Self::UntrustedCertificate => "untrusted certificate",
+            Self::Unsubscribe(_) => "unsubscribe failed",
             Self::Internal => "internal error",
         })
     }

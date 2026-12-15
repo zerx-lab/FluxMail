@@ -20,6 +20,12 @@ def unsubscribe_spec : Prop := ∀ {U M E : Type} (click : Bool) (url : core.opt
     | .Ok .Nothing => route = .none
     | .Err e => route = .verificationError ∧ verified = .Err e
 
+-- Only an allowed URL in a general review survives. Never rewrite its token.
+def eligible_list_url_spec : Prop := ∀ {U : Type} (url : core.option.Option U)
+    (mailOnly allowed : Bool),
+  engine.outgoing.eligible_list_url url mailOnly allowed =
+    .ok (if allowed && !mailOnly then url else .None)
+
 -- The first pass decides whether the view can load resources. The second pass
 -- checks each classified image. Persistence is checked by the engine test.
 def image_spec : Prop := ∀ https allowed once : Bool,
