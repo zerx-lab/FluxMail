@@ -706,11 +706,20 @@ impl MailList {
         });
     }
 
-    /// Shows the next page of what the list holds, unless one is on its
-    /// way or nothing is left.
+    /// A preview refresh can start during a press. Keep paging available
+    /// while the displayed prefix already covers the requested depth.
+    fn can_load_more(self) -> bool {
+        self.with_page(|page| {
+            page.is_some_and(|page| {
+                page.more
+                    && (!self.page.loading()
+                        || u32::try_from(page.rows.len()) == Ok(self.limit.get()))
+            })
+        })
+    }
+
     fn load_more(self) {
-        let more = self.with_page(|page| page.is_some_and(|page| page.more));
-        if more && !self.page.loading() {
+        if self.can_load_more() {
             self.limit
                 .update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
         }
@@ -977,7 +986,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 move || {
                     ui::foot_bar(
                         ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
-                            .disabled(move || list.page.loading())
+                            .disabled(move || !list.can_load_more())
                             .on_press(move || list.load_more()),
                     )
                 },
