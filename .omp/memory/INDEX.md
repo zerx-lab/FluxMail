@@ -33,10 +33,10 @@
 - [modular-hot-ui-architecture](entries/modular-hot-ui-architecture.md) · preference · UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
 - [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
 - [nsh-rn-layout-defaults](entries/nsh-rn-layout-defaults.md) · gotcha · NSH 沿用 React Native 布局默认值(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
-- [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 一旦监听 on_cancel,核心就注册最高优先级的 Escape 绑定(When::Always),抢在命令面板、对话框、搜索框之前吃掉第一次 Escape;不持焦点的浮层(错误通知)不要监听 on_cancel
+- [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 监听 on_cancel 会抢先消费 Escape；受控 dialog 须设 close_on_escape(false) 才能返回子页或等待放弃确认
 - [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios:在 iOS 模拟器上跑真实 UIKit 并 app.screenshot 出 PNG;需 rustup target aarch64-apple-ios-sim(首次宿主构建约 3 分钟);模拟器能读宿主 /tmp 种子库;open 不可传 width/height;菜单是贴底 sheet,靠选项或 Escape 关闭
-- [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 拒绝 blob:null 与非 http/https 主帧 base_url(PDF 须用 base_url=None + 静态 iframe 走自定义 url_scheme,零 JS);nsh_base::Tree 在 GUI 下不传 render_item 只画裸文本(无缩进无箭头)且内置滚动不可外包 scroll
+- [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 在 macOS 下 scrollable(false) 会拦截双轴滚轮；主帧拒绝 blob:null 和非 HTTP(S) base_url；Tree 自带滚动，需 render_item 画缩进与箭头
 - [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn，却可能复用原生滚动视图；跨重建任务用稳定父 Owner，独立文档用 key
 - [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 标志的白色折面不要过渡到薄荷绿，用户认为两侧会显得变色
 - [reader-direct-actions](entries/reader-direct-actions.md) · preference · 首屏直接显示发件人原生安全 HTML，不改正文或套模板；操作靠左，删除红色，归档可配置或隐藏，Gmail 显示虚拟归档和分类；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右，支持回顶与下拉同步

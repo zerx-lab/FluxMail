@@ -815,6 +815,7 @@ pub(crate) fn translation_banner(
             view()
                 .flex_1()
                 .min_w(px(180.0))
+                .max_w(percentage(1.0))
                 .flex_row()
                 .flex_wrap()
                 .items_center()
@@ -863,24 +864,11 @@ pub(crate) fn translation_banner(
                 }))
                 .child((!loading).then_some(lang_menu))
                 .child(
-                    button()
-                        .size(px(24.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(small_radius)
-                        .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
-                        .active(|s| s.bg(move || theme().accent))
-                        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                        .accessibility_label(move || {
-                            Some(SharedString::from(nsh_core::t!(
-                                "mail.reader.dismiss_translation"
-                            )))
-                        })
-                        .on_press(on_dismiss)
-                        .child(
-                            icon(Icon::Close, IconSize::Sm)
-                                .text_color(move || theme().muted_foreground),
-                        ),
+                    toolbar_button(
+                        || (Icon::Close, None),
+                        tr("mail.reader.dismiss_translation"),
+                    )
+                    .on_press(on_dismiss),
                 ),
         )
 }
@@ -1146,34 +1134,104 @@ pub(crate) fn attachment_card(
         .child(download_btn)
 }
 
-/// Sandboxed HTML email view: strict CSP, ephemeral incognito session, zero
-/// remote navigation, custom `fluxmail-cid://` scheme for inline parts, and
-/// auto-sizing height synchronized with the parent scroll container.
+/// WebKit passes both wheel axes to NSH with scrolling disabled. Give just
+/// the HTML its own horizontal scroll view, not a second vertical one.
 pub(crate) fn html_body(
     html_doc: String,
+    extent: Signal<f32>,
     height: Signal<f32>,
     ready: Signal<bool>,
     on_message: impl Fn(&str) + 'static,
-    on_unavailable: impl Fn(&str) + 'static,
+    on_unavailable: impl Fn(&str) + Copy + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
-    web_view_html(html_doc, None)
+    let web = element_ref();
+    let scroller = element_ref();
+    let viewport = signal(0.0_f32);
+    let offset = signal(0.0_f32);
+    let limit = computed(move || (extent.get() - viewport.get()).max(0.0));
+    let wide = computed(move || viewport.get() > 0.0 && limit.get() > 0.0);
+    let animated = !reduce_motion();
+    let page = move |direction: f32| {
+        let step = viewport.get_untracked() * 0.9;
+        let x = (offset.get_untracked() + direction * step).clamp(0.0, limit.get_untracked());
+        scroller.scroll_to(point(px(x), Points::ZERO), animated);
+    };
+    let document = web_view_html(html_doc, None)
         .test_id("reader-html")
-        .w_full()
+        .element_ref(&web)
+        .w(move || px(viewport.get().max(extent.get())))
         .h(move || px(height.get()))
         .incognito(true)
         .scrollable(false)
         .allow_navigation::<&str>([])
         .injected_java_script(READER_BRIDGE_JS)
         .url_scheme(CID_SCHEME, cid_handler)
-        .on_load_start(move |_: &WebNavigation| ready.set(false))
-        .on_load(move |_: &WebNavigation| ready.set(true))
+        .on_load_start(move |_: &WebNavigation| {
+            ready.set(false);
+            extent.set(0.0);
+            offset.set(0.0);
+            scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
+        })
+        .on_load(move |_: &WebNavigation| {
+            ready.set(true);
+            web.post_message(viewport.get_untracked().to_string());
+        })
         .on_message(on_message)
+        .on_process_terminated(on_unavailable)
+        .on_unavailable(on_unavailable)
         .on_error(move |message: &str| {
             if !ready.get_untracked() {
                 on_unavailable(message);
             }
-        })
+        });
+    view()
+        .gap_1()
+        .child(when(wide, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    toolbar_button(|| (Icon::ChevronLeft, None), tr("mail.reader.scroll_left"))
+                        .disabled(move || offset.get() <= 0.0)
+                        .on_press(move || page(-1.0)),
+                )
+                .child(
+                    text(tr("mail.reader.wide_message"))
+                        .flex_1()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    toolbar_button(
+                        || (Icon::ChevronRight, None),
+                        tr("mail.reader.scroll_right"),
+                    )
+                    .disabled(move || offset.get() >= limit.get())
+                    .on_press(move || page(1.0)),
+                )
+        }))
+        .child(
+            scroll()
+                .test_id("reader-html-viewport")
+                .element_ref(&scroller)
+                .horizontal()
+                .w_full()
+                .h(move || px(height.get()))
+                .scrollable(wide)
+                .on_scroll(move |event: &ScrollEvent| offset.set(event.offset.x.0))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let width = bounds.size.width.0;
+                    if width > 0.0 && (width - viewport.get_untracked()).abs() > f32::EPSILON {
+                        viewport.set(width);
+                        if ready.get_untracked() {
+                            web.post_message(width.to_string());
+                        }
+                    }
+                })
+                .child(document),
+        )
 }
 
 /// Subtle floating URL preview pill shown while hovering a link in the reader.

@@ -169,6 +169,124 @@ fn unsigned_one_click_falls_back_to_the_confirmed_unsubscribe_email() {
 }
 
 #[test]
+fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
+    use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
+
+    const HTML: &str = "id:reader-html";
+    const VIEWPORT: &str = "id:reader-html-viewport";
+    const TITLE: &str = "id:pane-reader >> role:header[Sky chart]";
+    const LEFT: &str = "role:button[Scroll message left]";
+    const RIGHT: &str = "role:button[Scroll message right]";
+    const DRAFT: &str = "label:Quick reply…";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(
+            1,
+            "Sky chart",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n<table width=\"1320\"><tr><td>Visible at sunset.</td></tr></table>",
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    let web = app.screen().id(HTML).unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::Load, EventPayload::None);
+    app.type_text(DRAFT, "Meet at the observatory").unwrap();
+    let layout = |app: &Headless, width: u32, height: u32| {
+        let data = format!(r#"{{"type":"layout","width":{width},"height":{height}}}"#);
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))]),
+        );
+    };
+    let bounds =
+        |app: &Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    // Headless has no HTML engine. Deliver the same measurements as the
+    // injected bridge and exercise native sizing and both scroll directions.
+    layout(&app, 1056, 360);
+    app.wait_for(RIGHT).unwrap();
+    let viewport = bounds(&app, VIEWPORT);
+    let before = bounds(&app, HTML);
+    let title = bounds(&app, TITLE);
+    assert_eq!(before.size, Size::new(px(1056.0), px(360.0)));
+    assert!(before.size.width > viewport.size.width);
+    assert!(!app.screen().enabled(LEFT).unwrap());
+    app.press(RIGHT).unwrap();
+    app.wait_until("right edge of chart", GONE, |screen| {
+        !screen.enabled(RIGHT).unwrap_or(true)
+    })
+    .unwrap();
+    let shifted = bounds(&app, HTML);
+    assert!(shifted.origin.x < before.origin.x);
+    assert_eq!(
+        shifted.origin.x + shifted.size.width,
+        viewport.origin.x + viewport.size.width
+    );
+    assert_eq!(bounds(&app, TITLE), title);
+    app.press(LEFT).unwrap();
+    app.wait_until("chart back at left edge", GONE, |screen| {
+        !screen.enabled(LEFT).unwrap_or(true)
+    })
+    .unwrap();
+    assert_eq!(bounds(&app, HTML), before);
+    app.press(RIGHT).unwrap();
+
+    app.set_viewport(Size::new(px(1800.0), px(900.0))).unwrap();
+    app.wait_for_gone(RIGHT, GONE).unwrap();
+    let wide = bounds(&app, VIEWPORT);
+    assert!(wide.size.width > px(1056.0));
+    assert!(wide.size.width > bounds(&app, TITLE).size.width);
+    let expected_width = wide.size.width.0.to_string();
+    assert!(app.screen().commands().iter().any(|(node, command)| {
+        *node == web && matches!(command, Command::PostMessage(value) if value == &expected_width)
+    }));
+    layout(&app, 0, 288);
+    app.wait_until("fitted height", GONE, |screen| {
+        screen
+            .layout(HTML)
+            .unwrap()
+            .is_some_and(|view| view.bounds.size.height == px(288.0))
+    })
+    .unwrap();
+    let fit = bounds(&app, HTML);
+    assert_eq!(fit.origin.x, wide.origin.x);
+    assert_eq!(fit.size.width, wide.size.width);
+    assert_eq!(app.screen().id(HTML).unwrap(), web);
+    assert_eq!(
+        app.screen().input_text(DRAFT).unwrap(),
+        Some("Meet at the observatory")
+    );
+
+    app.set_viewport(Size::new(px(900.0), px(800.0))).unwrap();
+    layout(&app, 1056, 360);
+    app.wait_for(RIGHT).unwrap();
+    assert_eq!(bounds(&app, HTML).origin.x, bounds(&app, VIEWPORT).origin.x);
+    app.engine().control().dispatch_event(
+        web,
+        EventKind::Error,
+        EventPayload::Map(vec![
+            (
+                "code",
+                PayloadValue::Str("ERR_NSH_WEBVIEW_TERMINATED".into()),
+            ),
+            ("message", PayloadValue::Str("Process ended".into())),
+        ]),
+    );
+    app.wait_for("id:pane-reader >> text:/Visible at sunset/")
+        .unwrap();
+    assert!(!app.screen().matches(HTML).unwrap());
+    assert!(!app.screen().matches(RIGHT).unwrap());
+    assert_eq!(
+        app.screen().input_text(DRAFT).unwrap(),
+        Some("Meet at the observatory")
+    );
+}
+
+#[test]
 fn an_unsubscribe_page_opens_only_after_confirmation() {
     const PAGE: &str = "http://letters.example.org/leave?list=updates";
     let dir = tempdir().unwrap();

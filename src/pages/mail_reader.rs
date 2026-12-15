@@ -140,7 +140,7 @@ fn selected_message(
     let prefs = use_preferences();
     let message_owner = Owner::current();
     let extensions = ensure_extensions();
-    let translated = signal(None::<TranslatedMessage>);
+    let translated = signal(None::<Rc<TranslatedMessage>>);
     let show_translated = signal(false);
     let translating = signal(false);
     let translation_seq = signal(0u64);
@@ -170,24 +170,27 @@ fn selected_message(
         }
     });
     let prepared_html = computed(move || {
-        let once_html = once_remote_html.get();
-        let translated_html = if show_translated.get() {
-            translated.with(|t| t.as_ref().and_then(|t| t.html.clone()))
-        } else {
-            None
-        };
         body.with(|body| {
-            let body_data = body?;
-            let active_html = translated_html
-                .as_deref()
-                .or(once_html.as_deref())
-                .or(body_data.safe_html.as_deref())?;
-            Some(Rc::new(build_safe_html_document(
-                active_html,
-                &body_data.attachments,
-                body_data.remote_allowed,
-                once_html.is_some(),
-            )))
+            let data = body?;
+            once_remote_html.with(|once| {
+                let html = once.as_deref().or(data.safe_html.as_deref())?;
+                // Permissions can change while the translator is running.
+                // Rehydrate only the prose, never a stale set of image URLs.
+                let rendered = if show_translated.get() {
+                    translated.with(|item| {
+                        let segments = item.as_ref()?.html_segments.as_ref()?;
+                        Some(HtmlTranslationPlan::parse(html).apply(segments))
+                    })
+                } else {
+                    None
+                };
+                Some(Rc::new(build_safe_html_document(
+                    rendered.as_deref().unwrap_or(html),
+                    &data.attachments,
+                    data.remote_allowed,
+                    once.is_some(),
+                )))
+            })
         })
     });
     // Use one delay across fetching and first layout, including cache hits.
@@ -380,38 +383,33 @@ fn selected_message(
         let subject = selected
             .with_untracked(|msg| msg.as_ref().map(|m| m.subject.clone()))
             .unwrap_or_default();
-        let active_html = if !web_unavailable.get_untracked() {
-            let once_html = once_remote_html.get_untracked();
-            once_html.or_else(|| untracked(|| body.with(|b| b.and_then(|b| b.safe_html.clone()))))
-        } else {
-            None
-        };
-
+        let plan = untracked(|| {
+            if web_unavailable.get() {
+                return None;
+            }
+            once_remote_html.with(|once| {
+                body.with(|data| {
+                    let html = once.as_deref().or_else(|| data?.safe_html.as_deref())?;
+                    Some(HtmlTranslationPlan::parse(html))
+                })
+            })
+        });
         let has_subject = !subject.trim().is_empty();
-        let (html_plan, texts) = if let Some(html) = active_html {
-            let plan = HtmlTranslationPlan::parse(&html);
-            if !has_subject && plan.segments().is_empty() {
-                return;
-            }
-            let mut texts = Vec::with_capacity(plan.segments().len() + usize::from(has_subject));
-            if has_subject {
-                texts.push(subject);
-            }
-            texts.extend(plan.segments().iter().cloned());
-            (Some(plan), texts)
+        let is_html = plan.is_some();
+        let mut texts = if let Some(plan) = plan {
+            plan.into_segments()
         } else {
-            let body_text = untracked(|| body.with(|b| b.and_then(extract_translatable_text)))
-                .unwrap_or_default();
-            if !has_subject && body_text.trim().is_empty() {
-                return;
-            }
-            let mut texts = Vec::with_capacity(2);
-            if has_subject {
-                texts.push(subject);
-            }
-            texts.push(body_text);
-            (None, texts)
+            untracked(|| body.with(|b| b.and_then(extract_translatable_text)))
+                .filter(|text| !text.trim().is_empty())
+                .into_iter()
+                .collect()
         };
+        if has_subject {
+            texts.insert(0, subject);
+        }
+        if texts.is_empty() {
+            return;
+        }
 
         let seq = translation_seq.get_untracked().wrapping_add(1);
         translation_seq.set(seq);
@@ -462,19 +460,19 @@ fn selected_message(
                     } else {
                         None
                     };
-                    let body_segments: Vec<String> = iter.collect();
-                    let (translated_html, translated_plain) = match html_plan {
-                        Some(plan) => (Some(plan.apply(&body_segments)), None),
-                        None => (None, body_segments.into_iter().next()),
+                    let (html_segments, plain) = if is_html {
+                        (Some(iter.collect()), None)
+                    } else {
+                        (None, iter.next())
                     };
-                    translated.try_set(Some(TranslatedMessage {
+                    translated.try_set(Some(Rc::new(TranslatedMessage {
                         provider_label: provider_name,
                         detected_source,
                         target_code,
                         subject: translated_subject,
-                        html: translated_html,
-                        plain: translated_plain,
-                    }));
+                        html_segments,
+                        plain,
+                    })));
                     show_translated.try_set(true);
                 }
                 Err(error) => {
@@ -731,6 +729,7 @@ fn selected_message(
                     .child(dynamic(move || {
                         message_notices(
                             store,
+                            message_owner,
                             id,
                             body,
                             prepared_html,
@@ -1144,7 +1143,7 @@ struct TranslatedMessage {
     detected_source: Option<String>,
     target_code: String,
     subject: Option<SharedString>,
-    html: Option<String>,
+    html_segments: Option<Vec<String>>,
     plain: Option<String>,
 }
 
@@ -1155,7 +1154,7 @@ struct ReaderContentCtx {
     prepared_html: Memo<Option<Rc<PreparedHtml>>>,
     nav: Nav,
     is_phishing: Memo<bool>,
-    translated: Signal<Option<TranslatedMessage>>,
+    translated: Signal<Option<Rc<TranslatedMessage>>>,
     show_translated: Signal<bool>,
     web_unavailable: Signal<bool>,
     web_height: Signal<f32>,
@@ -1176,6 +1175,7 @@ struct ReaderContentCtx {
 )]
 fn message_notices(
     store: Store,
+    message_owner: Owner,
     id: MessageId,
     body: BodyHandle,
     prepared_html: Memo<Option<Rc<PreparedHtml>>>,
@@ -1185,7 +1185,7 @@ fn message_notices(
     once_remote_html: Signal<Option<String>>,
     loading_remote: Signal<bool>,
     inspecting_blocked: Signal<bool>,
-    translated: Signal<Option<TranslatedMessage>>,
+    translated: Signal<Option<Rc<TranslatedMessage>>>,
     show_translated: Signal<bool>,
     translating: Signal<bool>,
     default_target_code: String,
@@ -1250,18 +1250,22 @@ fn message_notices(
                             return;
                         }
                         loading_remote.set(true);
-                        let owner = Owner::current();
-                        spawn(async move {
-                            match store.remote_html(id).await {
-                                Ok(Some(html)) => {
-                                    if owner.is_live() {
-                                        once_remote_html.set(Some(html));
+                        // Rebuilding the translation banner must not cancel
+                        // this request. Leaving the message still cancels it.
+                        message_owner.run(|| {
+                            spawn(async move {
+                                match store.remote_html(id).await {
+                                    Ok(Some(html)) => once_remote_html.set(Some(html)),
+                                    Ok(None) => store.report(
+                                        "notifications.message_action",
+                                        Message::MailOperation,
+                                    ),
+                                    Err(error) => {
+                                        store.report("notifications.message_action", error)
                                     }
                                 }
-                                Ok(None) => {}
-                                Err(error) => store.report("notifications.message_action", error),
-                            }
-                            loading_remote.try_set(false);
+                                loading_remote.set(false);
+                            });
                         });
                     },
                     move || {
@@ -1272,7 +1276,7 @@ fn message_notices(
                             return;
                         }
                         loading_remote.set(true);
-                        spawn(async move {
+                        store.run_operation(async move {
                             if let Err(error) = store
                                 .allow_remote_content(RemoteContentRule::Sender(address))
                                 .await
@@ -1449,11 +1453,8 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
     }
 
     let translated_plain = if ctx.show_translated.get() {
-        ctx.translated.with(|t| {
-            t.as_ref()
-                .filter(|t| show_plain || t.html.is_none())
-                .and_then(|t| t.plain.clone())
-        })
+        ctx.translated
+            .with(|t| t.as_ref().and_then(|t| t.plain.clone()))
     } else {
         None
     };
@@ -1475,8 +1476,10 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         let id = ctx.id;
         let web_unavailable = ctx.web_unavailable;
         let cid_tx = ctx.cid_tx;
+        let extent = signal(0.0_f32);
         column = column.child(styled::html_body(
             prepared.document.clone(),
+            extent,
             web_height,
             web_ready,
             move |raw: &str| {
@@ -1484,9 +1487,12 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
                     return;
                 };
                 match message {
-                    BridgeMessage::Height(height) => {
-                        web_height.set(height);
-                        web_ready.set(true);
+                    BridgeMessage::Layout { width, height } => {
+                        batch(|| {
+                            extent.set(width);
+                            web_height.set(height);
+                            web_ready.set(true);
+                        });
                         store.remember_body_height(id, height);
                     }
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),

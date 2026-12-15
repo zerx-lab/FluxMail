@@ -85,7 +85,9 @@ a Sieve script that FluxMail writes (and never overwrites if somebody else wrote
 server's own rules API.
 Open a message to see its conversation, respond to a meeting invitation or review a mailing list's
 unsubscribe method. The reader keeps the sender's HTML layout and typography without applying the
-app theme to the message. Scripts and tracking pixels stay blocked. Remote images require permission.
+app theme to the message. Wide messages scale down to fit the pane. For very wide tables, scroll
+sideways or use the left and right buttons above the message.
+Scripts and tracking pixels stay blocked. Remote images require permission.
 Plain text is used when HTML is unavailable. Switching back to a
 recent folder can show cached rows while the list refreshes. Use the selection controls to act on
 multiple messages, and the account menu to manage folders.

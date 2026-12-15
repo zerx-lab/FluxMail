@@ -393,7 +393,7 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
         EventKind::Message,
         EventPayload::Map(vec![(
             "data",
-            PayloadValue::Str(r#"{"type":"height","height":630}"#.into()),
+            PayloadValue::Str(r#"{"type":"layout","width":0,"height":630}"#.into()),
         )]),
     );
     app.wait_for_gone("Loading message…", GONE)?;
@@ -735,8 +735,8 @@ fn reader_actions_follow_the_selected_accounts_spam_folder() -> Result<(), Strin
     app.wait_for("Meet at noon.")?;
     app.wait_for_gone("role:button[Undo]", GONE)?;
     app.press("role:tab[Spam]")?;
-    app.wait_for("False positive")?;
-    app.press("False positive")?;
+    app.wait_for("id:pane-mailbox >> text:False positive")?;
+    app.press("id:pane-mailbox >> text:False positive")?;
     app.wait_for("Already flagged.")?;
     app.wait_for("role:button[Not spam]")?;
     assert!(!app.screen().matches("role:button[Mark as phishing]")?);
@@ -744,9 +744,10 @@ fn reader_actions_follow_the_selected_accounts_spam_folder() -> Result<(), Strin
     app.press("role:button[Not spam]")?;
     app.wait_for_gone("Already flagged.", GONE)?;
     app.wait_for("Moved back to Inbox")?;
+    app.wait_for("id:pane-reader >> role:header[Schedule]")?;
     app.press("role:button[Undo]")?;
-    app.wait_for("False positive")?;
-    app.press("False positive")?;
+    app.wait_for("id:pane-mailbox >> text:False positive")?;
+    app.press("id:pane-mailbox >> text:False positive")?;
     app.wait_for("Already flagged.")?;
     app.wait_for("Suspected phishing message")
 }
@@ -971,6 +972,20 @@ fn attachments_render_caution_badge_and_preview_text_attachment() -> Result<(), 
     app.wait_for("notes.txt")?;
     app.wait_for("installer.exe")?;
     app.wait_for("Caution")?;
+    app.set_viewport(Size::new(px(900.0), px(800.0)))?;
+    let reader = app.screen().layout("id:pane-reader")?.unwrap().bounds;
+    for action in ["Save all", "Save installer.exe", "Preview notes.txt"] {
+        let button = app
+            .screen()
+            .layout(&format!("role:button[{action}]"))?
+            .unwrap()
+            .bounds;
+        if button.left() < reader.left() || button.right() > reader.right() {
+            return Err(format!(
+                "Attachment action {action} extends outside the reader"
+            ));
+        }
+    }
     app.press("role:button[Preview notes.txt]")?;
     app.wait_for("Calibration readings: 42.5")
 }
@@ -1094,26 +1109,12 @@ fn desktop_compose_tab_renders_switches_and_closes_without_disposed_signal_panic
     app.wait_for_gone("role:tab[Re: Quarterly review]", GONE)
 }
 
-#[test]
-fn switching_translation_target_language_from_banner_finishes_cleanly() -> Result<(), String> {
+fn translation_root() -> nsh_core::element::Root {
     use nsh_app_fluxmail::{
         BUILTIN_GOOGLE_FREE_PROVIDER, ExtensionId, TranslationOutcome, TranslationPayload,
         TranslatorRegistration, test_root_with_extensions,
     };
-
-    const SUBJECT: &str = "构建成功";
-    const BODY: &str = "构建已成功，请查看详细信息。";
-    let dir = tempdir().unwrap();
-    {
-        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
-        let account = account(&mut storage, "Ada", "ada@example.org");
-        let inbox = mailbox(&mut storage, account, "INBOX", MailboxRole::Inbox);
-        storage
-            .insert_messages(inbox, vec![cached_message(1, SUBJECT, BODY)])
-            .unwrap();
-    }
-
-    let root = test_root_with_extensions(|ext| {
+    test_root_with_extensions(|ext| {
         let token = ext.register_translator(TranslatorRegistration::new(
             ExtensionId::new(BUILTIN_GOOGLE_FREE_PROVIDER),
             "Mock Translator",
@@ -1134,18 +1135,58 @@ fn switching_translation_target_language_from_banner_finishes_cleanly() -> Resul
             },
         ));
         token.leak();
-    });
+    })
+}
 
-    let mut config = EngineConfig {
-        viewport: Size::new(px(1200.0), px(800.0)),
-        clock: Clock::manual(SystemTime::UNIX_EPOCH),
-        ..EngineConfig::new(root)
-    };
-    config.data_dir = Some(dir.path().to_owned());
-    config.environment.os = Os::MacOs;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).unwrap();
+#[test]
+fn loading_remote_images_once_updates_the_translation_but_not_the_next_view() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut db, owner, "INBOX", MailboxRole::Inbox);
+        let mut html = cached_message(2, "Weekly chart", "");
+        html.raw = Some(b"From: Observatory <observatory@example.org>\r\nSubject: Weekly chart\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Here is the weekly chart.</p><img src=\"https://example.org/chart.png\"><img width=\"1\" height=\"1\" src=\"https://example.org/pixel.png\">".to_vec());
+        db.insert_messages(
+            inbox,
+            vec![html, cached_message(1, "Lens", "Clean the lens.")],
+        )
+        .unwrap();
+    }
+    let mut app = desktop_root(dir.path(), translation_root());
+    app.wait_for("role:button[Load once]")?;
+    app.press("role:button[More reading options]")?;
+    app.press("Translate this message")?;
+    app.wait_for("id:pane-reader >> role:header[[en] Weekly chart]")?;
+    app.press("role:button[Load once]")?;
+    // A translated copy of the blocked document would still contain only
+    // placeholders. The authorized document must strip the real tracking pixel.
+    app.wait_for("Stripped 1 suspected tracking pixels")?;
+    app.wait_for_gone("role:button[Load once]", GONE)?;
+    app.press("role:button[Close translation]")?;
+    app.wait_for("Stripped 1 suspected tracking pixels")?;
+    app.press("id:pane-mailbox >> text:Lens")?;
+    app.wait_for("Clean the lens.")?;
+    app.press("id:pane-mailbox >> text:Weekly chart")?;
+    app.wait_for("role:button[Load once]")
+}
 
+#[test]
+fn switching_translation_target_language_from_banner_finishes_cleanly() -> Result<(), String> {
+    const SUBJECT: &str = "构建成功";
+    const BODY: &str = "构建已成功，请查看详细信息。";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let account = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, account, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(inbox, vec![cached_message(1, SUBJECT, BODY)])
+            .unwrap();
+    }
+
+    let mut app = desktop_root(dir.path(), translation_root());
     app.wait_for(SUBJECT)?;
     app.press(SUBJECT)?;
     app.wait_for(BODY)?;

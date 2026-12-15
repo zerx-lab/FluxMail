@@ -152,7 +152,7 @@ pub(crate) enum LinkDecision {
 /// Messages posted by [`READER_BRIDGE_JS`] through `window.nsh.postMessage`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BridgeMessage {
-    Height(f32),
+    Layout { width: f32, height: f32 },
     Link { href: String, text: String },
     Hover(Option<String>),
 }
@@ -181,7 +181,7 @@ pub(crate) struct SafeFileName {
 }
 
 /// Host-injected script that runs in the WebView to:
-/// 1. Measure document height and notify the native scroll container.
+/// 1. Fit the sender's layout and report its rendered size to the native scroll views.
 /// 2. Intercept every link click in the capture phase so the WebView never
 ///    navigates on its own.
 /// 3. Report hovered link destinations for the floating URL preview bar.
@@ -195,16 +195,59 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
       }
     } catch (_) {}
   }
-  var lastHeight = 0;
-  function reportHeight() {
-    var root = document.getElementById('fluxmail-root');
-    if (!root) return;
-    var h = Math.ceil(root.getBoundingClientRect().height);
-    if (h > 0 && Math.abs(h - lastHeight) >= 2) {
-      lastHeight = h;
-      post({ type: 'height', height: h });
+  var root = document.getElementById('fluxmail-root');
+  if (!root) return;
+  // The native viewport stays narrow even when it scrolls a wider WebView.
+  // Never feed that expanded WebView width back into the fit calculation.
+  var viewport = document.documentElement.clientWidth;
+  var minScale = 'zoom' in root.style ? 0.8 : 1;
+  var extent = 0, scale = 1, lastWidth = -1, lastHeight = 0, pending = false;
+  function reportSize() {
+    if (pending || !viewport) return;
+    var height = Math.ceil(Math.max(1, root.getBoundingClientRect().height, root.scrollHeight * scale));
+    if (height !== lastHeight || extent !== lastWidth) {
+      lastHeight = height;
+      lastWidth = extent;
+      post({ type: 'layout', width: extent, height: height });
     }
   }
+  function fit() {
+    pending = false;
+    if (!viewport) return;
+    if (minScale < 1) root.style.zoom = '1';
+    root.style.width = viewport + 'px';
+    var natural = root.scrollWidth;
+    scale = 1;
+    extent = 0;
+    if (natural > viewport) {
+      // Give fixed tables their full background. A percentage wider than
+      // 100% must not recursively enlarge its own containing block.
+      root.style.width = natural + 'px';
+      if (root.scrollWidth > natural) root.style.width = viewport + 'px';
+      scale = Math.max(minScale, viewport / natural);
+      if (scale < 1) root.style.zoom = String(scale);
+      if (natural * minScale > viewport) extent = Math.ceil(natural * minScale);
+    }
+    reportSize();
+  }
+  function scheduleFit() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(fit);
+  }
+  window.addEventListener('message', function (event) {
+    var width = Math.floor(Number(event.data));
+    if (Number.isFinite(width) && width > 0 && width !== viewport) {
+      viewport = width;
+      scheduleFit();
+    }
+  });
+  // A late image can change scrollWidth without changing the root's height.
+  function imageChanged(event) {
+    if (event.target.tagName === 'IMG') scheduleFit();
+  }
+  document.addEventListener('load', imageChanged, true);
+  document.addEventListener('error', imageChanged, true);
   document.addEventListener('click', function (e) {
     var target = e.target;
     while (target && target.nodeType === 1 && target.tagName !== 'A') {
@@ -239,13 +282,17 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
     }
   }, true);
   if (typeof ResizeObserver !== 'undefined') {
-    var ro = new ResizeObserver(reportHeight);
-    ro.observe(document.documentElement);
-    if (document.body) ro.observe(document.body);
+    new ResizeObserver(reportSize).observe(root);
   }
-  window.addEventListener('load', reportHeight);
-  window.addEventListener('resize', reportHeight);
-  reportHeight();
+  window.addEventListener('resize', function () {
+    if (!viewport) {
+      viewport = document.documentElement.clientWidth;
+      scheduleFit();
+    } else {
+      reportSize();
+    }
+  });
+  fit();
 })();"#;
 
 /// Parses a JSON payload emitted by [`READER_BRIDGE_JS`].
@@ -253,18 +300,22 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let kind = value.get("type")?.as_str()?;
     match kind {
-        "height" => {
+        "layout" => {
+            let width = value.get("width")?.as_f64()?;
             let height = value.get("height")?.as_f64()?;
-            if height.is_finite() && height > 0.0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "clamped viewport pixel height fits safely in f32"
-                )]
-                let clamped = height.clamp(24.0, 200_000.0) as f32;
-                Some(BridgeMessage::Height(clamped))
-            } else {
-                None
+            if !width.is_finite() || width < 0.0 || !height.is_finite() || height <= 0.0 {
+                return None;
             }
+            // Untrusted CSS must not request unbounded native surfaces.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped viewport dimensions fit safely in f32"
+            )]
+            let layout = BridgeMessage::Layout {
+                width: width.min(200_000.0) as f32,
+                height: height.clamp(24.0, 200_000.0) as f32,
+            };
+            Some(layout)
         }
         "link" => {
             let href = value.get("href")?.as_str()?.to_owned();
@@ -556,7 +607,7 @@ pub(crate) fn build_safe_html_document(
 <meta http-equiv="Content-Security-Policy" content="{csp}">
 <style>
 body {{ margin: 0; }}
-#fluxmail-root {{ overflow-x: auto; }}
+#fluxmail-root {{ display: flow-root; }}
 fluxmail-html, fluxmail-body {{ display: block; }}
 img[src="{blocked}"]:not([height]) {{ display: none; }}
 </style>
@@ -1663,8 +1714,26 @@ mod tests {
     #[test]
     fn bridge_messages_parse_safely() {
         assert_eq!(
-            parse_bridge_message(r#"{"type":"height","height":420}"#),
-            Some(BridgeMessage::Height(420.0))
+            parse_bridge_message(r#"{"type":"layout","width":0,"height":420}"#),
+            Some(BridgeMessage::Layout {
+                width: 0.0,
+                height: 420.0,
+            })
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"layout","width":1e12,"height":1}"#),
+            Some(BridgeMessage::Layout {
+                width: 200_000.0,
+                height: 24.0,
+            })
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"layout","width":-1,"height":420}"#),
+            None
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"layout","width":500,"height":0}"#),
+            None
         );
         assert_eq!(
             parse_bridge_message(r#"{"type":"link","href":"https://example.org","text":"Docs"}"#),

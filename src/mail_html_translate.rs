@@ -70,12 +70,13 @@ impl HtmlTranslationPlan {
         Self { parts, segments }
     }
 
-    /// Segments to send to the translation service, in order.
-    pub(crate) fn segments(&self) -> &[String] {
-        &self.segments
+    /// Move the prose into the translation request. The layout is rebuilt
+    /// from the currently authorized HTML when displaying the response.
+    pub(crate) fn into_segments(self) -> Vec<String> {
+        self.segments
     }
 
-    /// Splices `translated` (1-to-1 with [`Self::segments`]) back into the
+    /// Splices `translated` (1-to-1 with [`Self::into_segments`]) back into the
     /// original HTML layout.
     pub(crate) fn apply(&self, translated: &[String]) -> String {
         let mut out = String::new();
@@ -1053,7 +1054,7 @@ mod tests {
 
         let plan = HtmlTranslationPlan::parse(html);
         assert_eq!(
-            plan.segments(),
+            plan.segments.as_slice(),
             &[
                 "Glama",
                 "Hey Zerx,",
@@ -1082,7 +1083,7 @@ mod tests {
     fn skips_style_code_urls_and_numbers() {
         let html = r#"<style>.card { color: red; }</style><p>2026-12-10</p><p>https://example.com/a</p><pre>cargo test</pre><p>Hello &amp; welcome</p>"#;
         let plan = HtmlTranslationPlan::parse(html);
-        assert_eq!(plan.segments(), &["Hello & welcome"]);
+        assert_eq!(plan.segments, ["Hello & welcome"]);
         let out = plan.apply(&["你好 & 欢迎".to_owned()]);
         assert_eq!(
             out,
