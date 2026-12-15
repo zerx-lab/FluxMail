@@ -21,7 +21,7 @@ use super::{
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
+    nav::{AddStep, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{
         ColumnLayout, Preferences, Store, folders::visible_in_sidebar, use_preferences, use_store,
     },
@@ -183,12 +183,6 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         follow_mail_target(store, nav);
     }
     let selected = computed(move || nav.mail_account(store));
-    let can_send = move || {
-        store
-            .accounts()
-            .iter()
-            .any(|account| account.settings.is_some())
-    };
     let prefs = use_preferences();
     let unified = when(
         move || !rail || selected.get().is_none(),
@@ -229,26 +223,11 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         )
         .over(mobile_over_pages())
     };
-    let compose_bar = is_desktop().then(|| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .pt_1()
-            .pb_2()
-            .child(
-                ui::primary_pill_button(tr("mail.new_message"), Some("mod+n"))
-                    .disabled(move || !can_send())
-                    .on_press(move || nav.open_compose(ComposeRequest::New)),
-            )
-    });
     let content = pane.content(
         scroll().flex_1().child(
             view()
                 .px_2()
                 .pb_3()
-                .child(compose_bar)
                 .child(extensions.render_slot(SlotId::SidebarTop))
                 .child(unified)
                 .child((!rail).then(|| ui::sidebar_heading(tr("sidebar.accounts"), None)))

@@ -741,7 +741,6 @@
   "common.close": "Close",
   "common.copied": "Copied",
   "common.copy_failed": "Copy failed",
-  "mail.new_message": "New message",
   "mail.accounts_bar": "Accounts",
   "mail.filter.label": "Filter messages",
   "mail.filter.all": "All",

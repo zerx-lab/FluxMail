@@ -128,7 +128,8 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
     // The sidebar, the mailbox (with filter bar) and the reader side by side;
     // account switching stays left of the folder pane.
     assert!(app.screen().shows("All accounts"));
-    assert!(app.screen().shows("New message"));
+    assert!(app.screen().matches("role:button[New message…]").unwrap());
+    assert!(!app.screen().matches("role:button[New message]").unwrap());
     assert!(app.screen().shows("Unread"));
     assert!(app.screen().shows("Starred"));
     assert!(app.screen().selected("role:tab[All accounts]").unwrap());

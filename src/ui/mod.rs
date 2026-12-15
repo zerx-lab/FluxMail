@@ -83,7 +83,7 @@ mod workbench;
 pub(crate) use avatar::person_avatar;
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, header_button, icon_label_button,
-    option_button, primary_pill_button, search_button, sized_button, sized_icon_label_button,
+    option_button, search_button, sized_button, sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option, option_label};
 pub(crate) use columns::{compact_columns, desktop_columns, desktop_mail_columns};

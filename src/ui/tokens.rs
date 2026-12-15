@@ -203,6 +203,3 @@ pub(crate) fn small_radius() -> Points {
 pub(crate) fn tooltip_radius() -> Points {
     px((theme().radius.0 * 0.75).max(4.0))
 }
-
-/// The primary compose button's height in the sidebar.
-pub(crate) const PILL_HEIGHT: Points = px(30.0);

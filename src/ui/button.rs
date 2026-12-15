@@ -12,8 +12,8 @@ use super::{
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     provider::{EmailProvider, provider_mark},
     tokens::{
-        DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, PILL_HEIGHT, RING_WIDTH,
-        SEARCH_WIDTH, control_height, small_radius, touch_slop,
+        DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
+        control_height, small_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -359,43 +359,6 @@ pub(crate) fn header_button(
             )
             .otherwise(move || glyph(Variant::Ghost, size, glyph_icon)),
         )
-}
-
-/// Compact primary compose CTA (e.g. "New message ⌘N" at the top of the sidebar).
-pub(crate) fn primary_pill_button(
-    label_text: impl Fn() -> String + Copy + 'static,
-    keys: Option<&'static str>,
-) -> ButtonElement {
-    styled(Variant::Ghost, ButtonSize::Md)
-        .flex_1()
-        .min_h(px(PILL_HEIGHT.0.max(control_height().0)))
-        .px_3()
-        .gap_1p5()
-        .rounded(move || theme().radius)
-        .bg(move || theme().primary.opacity(0.1))
-        .hover(|s| s.bg(move || theme().primary.opacity(0.16)))
-        .active(|s| s.bg(move || theme().primary.opacity(0.24)))
-        .child(icon(Icon::Compose, IconSize::Sm).text_color(move || theme().primary))
-        .child(
-            text(label_text)
-                .truncate()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().primary),
-        )
-        .child(keys.map(|keys| {
-            view()
-                .px_1p5()
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(move || theme().primary.opacity(0.12))
-                .child(
-                    text(key_label(keys))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().primary.opacity(0.9)),
-                )
-        }))
 }
 
 /// What opens the command palette from the title bar: a quiet compact
