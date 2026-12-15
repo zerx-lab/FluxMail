@@ -539,13 +539,13 @@ pub(crate) fn quick_reply_bar(
                 .ease_bezier(x1, y1, x2, y2)
                 .active(|s| s.scale(PRESS_SCALE_ICON))
         })
+        .when(is_desktop(), |btn| {
+            btn.tooltip(tip(tr("mail.reader.send_reply"), Placement::Top))
+        })
         .on_press(on_submit)
         .child(icon(Icon::ArrowRight, IconSize::Sm).text_color(move || theme().primary_foreground));
-    view().px(GUTTER).pb_3().pt_2().child(
-        view()
-            .w_full()
-            .max_w(READING_MAX_WIDTH)
-            .self_center()
+    view().px(GUTTER).pb_safe_area_plus(px(12.0)).pt_2().child(
+        reading_column()
             .flex_row()
             .items_center()
             .gap_2()

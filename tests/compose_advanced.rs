@@ -259,8 +259,15 @@ fn switching_reply_alias_replaces_the_signature_and_preserves_its_position() {
     app.wait_for("Observation request").unwrap();
     app.press("Observation request").unwrap();
     app.wait_for("Original observation.").unwrap();
+    app.type_text("label:Quick reply…", "Here is the reply.")
+        .unwrap();
     app.press("role:button[Reply…]").unwrap();
     app.wait_for("role:button[Show quoted message]").unwrap();
+    // The text was entered before the tab opened. Closing without any
+    // further edits must still let the writer keep the draft.
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press("role:button[Close Re: Observation request]")
+        .unwrap();
     app.press("role:button[Show quoted message]").unwrap();
     app.wait_for("text:/Default signature/").unwrap();
     app.press("label:Choose sending account").unwrap();
@@ -268,7 +275,10 @@ fn switching_reply_alias_replaces_the_signature_and_preserves_its_position() {
     app.wait_for("text:/Staff Astronomer/").unwrap();
     app.wait_for_gone("text:/Default signature/", GONE).unwrap();
     app.press("Markdown").unwrap();
-    app.type_text(BODY, "Here is the reply.").unwrap();
+    assert_eq!(
+        app.screen().input_text(BODY).unwrap().map(str::trim_end),
+        Some("Here is the reply.")
+    );
     app.press(SEND_LATER).unwrap();
     replace(&mut app, DATE, "2090-01-20 03:17");
     app.press("role:button[Schedule]").unwrap();
@@ -282,6 +292,7 @@ fn switching_reply_alias_replaces_the_signature_and_preserves_its_position() {
     for body in [parsed.body_text(0).unwrap(), parsed.body_html(0).unwrap()] {
         assert_eq!(body.matches("Staff Astronomer").count(), 1);
         assert!(!body.contains("Default signature"));
+        assert_eq!(body.matches("Here is the reply.").count(), 1);
         let entered = body.find("Here is the reply.").unwrap();
         let signature = body.find("Staff Astronomer").unwrap();
         let quote = body.find("Original observation.").unwrap();

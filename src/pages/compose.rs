@@ -160,7 +160,12 @@ impl ComposeSession {
                         title,
                     )
                 }
-                None => (None, EditorMode::RichText, true, false, None),
+                None => {
+                    // A reply handed off by the reader already contains the
+                    // user's work, even before the editor receives a key.
+                    let dirty = matches!(&request, ComposeRequest::Reply(_, Some(text)) if !text.trim().is_empty());
+                    (None, EditorMode::RichText, true, dirty, None)
+                }
             };
         let needs_load = snapshot.is_none();
         let session = Self {

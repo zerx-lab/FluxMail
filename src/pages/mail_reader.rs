@@ -516,10 +516,17 @@ fn selected_message(
     });
     let archive = move || folders.with(|f| f.archive);
     let deletion = move || folders.with(FolderActions::deletion);
+    let quick_draft = signal(String::new());
+    let open_reply = move || {
+        let mut draft = String::new();
+        quick_draft.update(|value| draft = std::mem::take(value));
+        let text = (!draft.trim().is_empty()).then(|| SharedString::from(draft));
+        nav.open_compose(ComposeRequest::Reply(id, text));
+    };
     let respond = styled::toolbar_group()
         .child(
             styled::toolbar_button(|| (Icon::Reply, None), tr("mail.reader.reply"))
-                .on_press(move || nav.open_compose(ComposeRequest::Reply(id, None))),
+                .on_press(open_reply),
         )
         .child(
             styled::toolbar_button(|| (Icon::ForwardMail, None), tr("mail.reader.forward"))
@@ -673,15 +680,6 @@ fn selected_message(
             },
         })
     };
-    let quick_draft = signal(String::new());
-    let send_quick = move || {
-        let text = quick_draft.with_untracked(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()))
-        });
-        quick_draft.set(String::new());
-        nav.open_compose(ComposeRequest::Reply(id, text));
-    };
     let keep_notices_clear = store.notifications().pin_bottom_bar();
 
     view()
@@ -792,7 +790,7 @@ fn selected_message(
                 .child(extensions.render_surface_with(
                     SurfaceId::ReaderQuickReply,
                     message_ctx,
-                    move || styled::quick_reply_bar(quick_draft, send_quick),
+                    move || styled::quick_reply_bar(quick_draft, open_reply),
                 )),
         )
         .child(when(viewing_source, move || {
