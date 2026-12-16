@@ -1118,7 +1118,7 @@ pub(crate) fn html_body(
         } else {
             0.0
         };
-        let x = if (edge - current).abs() <= (step + GUTTER.0).min(width) {
+        let x = if (edge - current).abs() <= step * 2.0 + GUTTER.0 {
             edge
         } else {
             current + direction * step
