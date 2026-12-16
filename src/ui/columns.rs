@@ -41,7 +41,7 @@ const SIDEBAR_MIN_WIDTH: Points = px(168.0);
 /// Leave space for the list controls and a complete attachment card with
 /// reader gutters. The dock's 100pt default cannot fit either.
 const LIST_MIN_WIDTH: Points = px(248.0);
-const DETAIL_MIN_WIDTH: Points = px(280.0);
+const DETAIL_MIN_WIDTH: Points = px(292.0);
 
 /// Platform split view on mobile: the platform owns how the columns
 /// present themselves, and the page follows its visibility changes.

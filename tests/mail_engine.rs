@@ -537,7 +537,8 @@ fn narrow_inbox_keeps_date_and_account_beside_readable_message_text() {
     let account = line(OWNER);
     assert!(sender.right() <= date.left() && date.right() <= pane.right());
     assert!(sender.bottom() <= subject.top() && subject.bottom() <= preview.top());
-    assert!(subject.left() == sender.left() && preview.left() == sender.left());
+    assert_eq!(subject.left(), sender.left());
+    assert_eq!(preview.left(), sender.left());
     assert!(account.right() <= pane.right() && preview.right() <= account.left());
     assert!(preview.size.width >= account.size.width && account.size.width > px(0.0));
     for filter in ["Unread 12", "Starred 12"] {
@@ -749,7 +750,7 @@ fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<
     const SAVED: &str = "id:pane-mailbox >> text:Filed letter";
     let mut app = desktop(dir.path());
     app.wait_for(CURRENT)?;
-    app.press("role:tab[ada@example.org]")?;
+    app.press("role:button[ada@example.org]")?;
     app.press("id:pane-sidebar >> role:button[Archive]")?;
     app.wait_for(SAVED)?;
     if app.screen().matches(CURRENT)? {
@@ -767,7 +768,9 @@ fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<
         app.wait_for(SAVED)?;
         app.wait_for_gone(CURRENT, GONE)?;
     }
-    app.press("role:tab[All accounts]")?;
+    app.press("id:account-scope")?;
+    app.wait_for("text:All accounts")?;
+    app.press("text:All accounts")?;
     app.press("role:tab[Archive]")?;
     app.wait_for(SAVED)?;
     app.wait_for_gone(CURRENT, GONE)?;
@@ -812,14 +815,16 @@ fn reader_actions_follow_the_selected_accounts_spam_folder() -> Result<(), Strin
     app.press("role:button[View]")?;
     app.wait_for("Meet at noon.")?;
     app.wait_for_gone("role:button[Undo]", GONE)?;
-    if !app.screen().selected("role:tab[ada@example.org]")?
+    if !app.screen().matches("role:button[ada@example.org]")?
         || !app
             .screen()
             .selected("id:pane-sidebar >> role:button[Spam]")?
     {
         return Err("View did not select the destination account and Spam folder".into());
     }
-    app.press("role:tab[All accounts]")?;
+    app.press("id:account-scope")?;
+    app.wait_for("text:All accounts")?;
+    app.press("text:All accounts")?;
     app.press("role:tab[Spam]")?;
     app.wait_for("id:pane-mailbox >> text:False positive")?;
     app.press("id:pane-mailbox >> text:False positive")?;
@@ -896,7 +901,7 @@ fn move_fixture(os: Os) -> (tempfile::TempDir, Headless) {
 fn undo_phishing_returns_to_custom_folder_and_clears_warning() -> Result<(), String> {
     let (_dir, mut app) = move_fixture(Os::MacOs);
     app.wait_for("Meet tomorrow.")?;
-    app.press("role:tab[ada@example.org]")?;
+    app.press("role:button[ada@example.org]")?;
     app.press("role:button[Work]")?;
     app.wait_for("From a custom folder.")?;
     app.press("role:button[Mark as phishing]")?;
@@ -985,7 +990,7 @@ fn move_toast_pauses_on_hover_then_uses_only_remaining_time() -> Result<(), Stri
     assert!(app.screen().matches(UNDO)?);
     app.fast_forward(Duration::from_millis(1100))?;
     assert!(!app.screen().matches(UNDO)?);
-    app.press("role:tab[ada@example.org]")?;
+    app.press("role:button[ada@example.org]")?;
     app.press("role:button[Work]")?;
     app.wait_for("Meeting")?;
     app.press("Meeting")?;

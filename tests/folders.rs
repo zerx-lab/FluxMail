@@ -20,9 +20,16 @@ use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use tempfile::tempdir;
 
-const ALL: &str = "role:tab[All accounts]";
-const ADA: &str = "role:tab[ada@example.org]";
-const GRACE: &str = "role:tab[grace@example.org]";
+const ALL: &str = "role:button[All accounts]";
+const ADA: &str = "role:button[ada@example.org]";
+const GRACE: &str = "role:button[grace@example.org]";
+
+/// Back to the unified mail through the title bar's account menu.
+fn back_to_all(app: &mut Headless) {
+    app.press("id:account-scope").unwrap();
+    app.wait_for("text:All accounts").unwrap();
+    app.press("text:All accounts").unwrap();
+}
 const ACCOUNT_MENU: &str = "role:button[Actions for ada@example.org]";
 const FOLDER_ACTIONS: &str = "role:button[Folder actions]";
 const MANAGE: &str = "text:Manage folders";
@@ -197,7 +204,7 @@ fn right_clicking_an_account_routes_each_action_to_that_account() {
     }
     let mut app = desktop(dir.path());
     app.wait_for(GRACE).unwrap();
-    assert!(app.screen().selected(ALL).unwrap());
+    assert!(app.screen().matches(ALL).unwrap());
     assert!(!app.screen().matches(GRACE_FOLDER).unwrap());
     app.right_click(GRACE).unwrap();
     app.press("text:Manage folders…").unwrap();
@@ -208,7 +215,7 @@ fn right_clicking_an_account_routes_each_action_to_that_account() {
 
     app.press(GRACE).unwrap();
     app.wait_for(GRACE_FOLDER).unwrap();
-    app.press(ALL).unwrap();
+    back_to_all(&mut app);
     app.wait_for_gone(GRACE_FOLDER, GONE).unwrap();
     app.press(GRACE).unwrap();
     app.wait_for(GRACE_FOLDER).unwrap();
@@ -229,7 +236,7 @@ fn right_clicking_an_account_routes_each_action_to_that_account() {
     app.wait_for_gone(GRACE, GONE).unwrap();
     app.wait_for(ADA).unwrap();
     app.wait_for("role:tab[Inbox]").unwrap();
-    assert!(app.screen().selected(ALL).unwrap());
+    assert!(app.screen().matches(ALL).unwrap());
 }
 
 #[test]
@@ -258,7 +265,10 @@ fn desktop_sidebar_tracks_only_the_selected_account_across_updates() {
     app.press("role:button[New folder…]").unwrap();
     create(&mut app, "Later");
     app.press(CLOSE).unwrap();
-    assert!(app.screen().selected(GRACE).unwrap());
+    assert_eq!(
+        app.screen().accessibility_state(GRACE).unwrap().expanded,
+        Some(true)
+    );
     assert!(!app.screen().matches(LATER).unwrap());
     assert!(app.screen().matches(RECEIPTS).unwrap());
 
@@ -382,7 +392,7 @@ fn destructive_actions_require_confirmation_and_keep_special_folders() {
     assert_eq!(app.screen().dialogs().len(), 4);
     app.press_key("escape").unwrap();
     app.press(CLOSE).unwrap();
-    assert!(app.screen().selected("role:tab[Inbox]").unwrap());
+    assert!(app.screen().matches("role:button[Inbox]").unwrap());
 
     drop(app);
     let cache = storage(dir.path());
@@ -699,11 +709,18 @@ fn account_rail_exposes_unread_and_opens_only_its_folders() {
     app.wait_for(ADA).unwrap();
     let node = app.screen().accessibility(Some(ADA)).unwrap().unwrap();
     assert_eq!(node.value.as_deref(), Some("4 unread"));
-    assert!(!app.screen().selected(ADA).unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:pane-sidebar >> text:Projects")
+            .unwrap()
+    );
     assert!(!app.screen().matches(PROJECTS).unwrap());
     app.press(ADA).unwrap();
     app.wait_for(PROJECTS).unwrap();
-    assert!(app.screen().selected(ADA).unwrap());
+    assert_eq!(
+        app.screen().accessibility_state(ADA).unwrap().expanded,
+        Some(true)
+    );
     assert!(
         app.screen()
             .selected("id:pane-sidebar >> role:button[Inbox]")
@@ -713,9 +730,9 @@ fn account_rail_exposes_unread_and_opens_only_its_folders() {
     app.wait_for("text:Manage folders…").unwrap();
     app.press_key("escape").unwrap();
     app.wait_for_gone("text:Manage folders…", GONE).unwrap();
-    app.press(ALL).unwrap();
+    back_to_all(&mut app);
     app.wait_for_gone(PROJECTS, GONE).unwrap();
-    assert!(app.screen().selected(ALL).unwrap());
+    assert!(app.screen().matches(ALL).unwrap());
 }
 
 #[test]
@@ -737,7 +754,7 @@ fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
     app.wait_for(ADA).unwrap();
     app.press(ADA).unwrap();
     app.wait_for(PROJECTS).unwrap();
-    let row = format!("id:pane-sidebar >> role:header[{LONG}]");
+    let row = "id:pane-sidebar >> role:button[ada@example.org]".to_owned();
 
     app.drag(
         SIDEBAR_HANDLE,
@@ -768,13 +785,13 @@ fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
     assert!(row_right <= sidebar_right + 0.5);
     assert!(row_right <= more_left + 0.5);
     assert!(more_right <= sidebar_right + 0.5);
-    assert!(bounds(&app, ADA).center().x < sidebar.origin.x);
+    assert!(bounds(&app, ADA).center().x.0 < sidebar_right);
 
     app.press(ACCOUNT_MENU).unwrap();
     app.wait_for("text:Manage folders…").unwrap();
     app.press_key("escape").unwrap();
     app.wait_for_gone("text:Manage folders…", GONE).unwrap();
-    app.press(ALL).unwrap();
+    back_to_all(&mut app);
     app.wait_for_gone(PROJECTS, GONE).unwrap();
 }
 

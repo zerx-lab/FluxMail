@@ -12,7 +12,7 @@ use super::{
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     provider::{EmailProvider, provider_mark},
     tokens::{
-        DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
+        ACTIVITY_ITEM, DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
         control_height, small_radius, touch_slop,
     },
     tooltip::tip,
@@ -361,6 +361,21 @@ pub(crate) fn header_button(
         )
 }
 
+/// The rail already carries the primary action. Its sidebar counterpart
+/// keeps the label and the platform shortcut on the same line.
+pub(crate) fn sidebar_command(
+    name: impl Fn() -> String + Copy + 'static,
+    keys: &'static str,
+) -> ButtonElement {
+    styled(Variant::Outline, ButtonSize::Md)
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .min_h(ACTIVITY_ITEM)
+        .px_3()
+        .gap_2()
+        .child(label(Variant::Outline, ButtonSize::Md, name).flex_1())
+        .child(kbd(key_label(keys)).accessibility_elements_hidden(true))
+}
+
 /// What opens the command palette from the title bar: a quiet compact
 /// button with a search glyph, `label` (tracked) and the shortcut `keys`
 /// (`keymap` notation) at its end. It keeps its width beside its
@@ -373,11 +388,12 @@ pub(crate) fn search_button(
         .accessibility_label(move || Some(SharedString::from(label_text())))
         .w(SEARCH_WIDTH)
         .min_w(px(0.0))
+        .h(px(34.0))
         .flex_shrink(1.0)
         .gap_2()
-        .ps_2()
+        .ps_3()
         .pe_1()
-        .bg(move || theme().card.opacity(0.7))
+        .bg(move || theme().card)
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
@@ -385,7 +401,7 @@ pub(crate) fn search_button(
             text(label_text)
                 .flex_1()
                 .truncate()
-                .text_size(px(13.0))
+                .text_sm()
                 .text_color(move || theme().muted_foreground),
         )
         .child(kbd(key_label(keys)))

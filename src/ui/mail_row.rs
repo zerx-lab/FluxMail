@@ -10,7 +10,9 @@ use super::{
     icon::{Icon, IconSize, icon},
     list::selectable_row,
     tokens::{GUTTER, HAIRLINE, LIST_AVATAR_SIZE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT},
+    tooltip::tip,
 };
+use crate::i18n::tr;
 
 /// What a message row shows, made by the page from the message.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -27,6 +29,8 @@ pub(crate) struct MessageRowData {
     pub(crate) unread: bool,
     pub(crate) starred: bool,
     pub(crate) attachment: bool,
+    /// The message awaits an answer.
+    pub(crate) needs_reply: bool,
     /// Its state in words for screen readers ("Unread · Starred"), which
     /// see neither the dot nor the star.
     pub(crate) status: SharedString,
@@ -88,6 +92,7 @@ pub(crate) fn message_row(
                 .items_center()
                 .gap_1()
                 .child(subject(data).flex_1())
+                .child(needs_reply_icon(data))
                 .child(attachment(data))
                 .child(star(data)),
         );
@@ -143,7 +148,7 @@ fn correspondent(data: Memo<MessageRowData>) -> Text {
 
 fn subject(data: Memo<MessageRowData>) -> Text {
     text(move || data.with(|data| data.subject.clone()))
-        .min_w(px(0.0))
+        .min_w(px(1.0))
         .truncate()
         .text_sm()
         .when(!is_desktop(), |s| s.text_base())
@@ -153,6 +158,23 @@ fn subject(data: Memo<MessageRowData>) -> Text {
             |s| s.font_weight(FontWeight::MEDIUM),
         )
         .text_color(move || theme().foreground)
+}
+
+/// A compact icon after the subject ("Needs reply").
+fn needs_reply_icon(data: Memo<MessageRowData>) -> impl IntoElement {
+    when(
+        move || is_desktop() && data.with(|data| data.needs_reply),
+        || {
+            view()
+                .flex_shrink(0.0)
+                .tooltip(tip(tr("mail.needs_reply"), Placement::Bottom))
+                .child(
+                    icon(Icon::Reply, IconSize::Sm)
+                        .text_color(move || theme().secondary_foreground),
+                )
+                .accessibility_elements_hidden(true)
+        },
+    )
 }
 
 fn row_date(data: Memo<MessageRowData>) -> Text {
@@ -188,6 +210,17 @@ fn star(data: Memo<MessageRowData>) -> impl IntoElement {
     when(
         move || data.with(|data| data.starred),
         || icon(Icon::StarFilled, IconSize::Sm).text_color(star_color),
+    )
+}
+
+/// A quiet band above the first row of a date group in the list.
+pub(crate) fn date_band(label: impl IntoReactive<SharedString>) -> impl IntoElement {
+    view().px(GUTTER).pt_3p5().pb_1().child(
+        text(label)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground)
+            .role(AccessibilityRole::Header),
     )
 }
 

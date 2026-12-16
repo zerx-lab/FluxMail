@@ -16,14 +16,14 @@ use fluxmail_proto::{
     AccountId, Correspondent, Event, FailureKind, GmailView, Mailbox as Folder, MailboxId,
     MailboxRole, MessageId, MessageScope, MessageSummary, SyncState,
 };
-use nsh_core::prelude::*;
+use nsh_core::{element::StyleRefinement, prelude::*};
 
 use crate::{
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{ColumnLayout, Load, Message, Store, use_preferences, use_store},
-    ui::{self, ButtonSize, Icon, PaneSurface, Variant},
+    ui::{self, ButtonSize, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
 };
 
 const PAGE_SIZE: u32 = 50;
@@ -950,13 +950,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             "mail.search_account_scope",
             address = store.folder_account_address(id)
         ),
-        _ if syncing.get() => nsh_core::t!("mail.syncing"),
-        _ => list
-            .account
-            .get()
-            .map_or_else(tr("mail.all_accounts"), |id| {
-                store.folder_account_address(id)
-            }),
+        _ => nsh_core::t!("mail.just_updated"),
     })
     .actions(actions)
     .back("nav.back", move || {
@@ -967,6 +961,10 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         view()
             .flex_1()
             .min_h(px(0.0))
+            .child(when(
+                move || gmail_categories_available(store, list),
+                move || category_bar(store, nav, list),
+            ))
             .child(
                 ui::list_tools()
                     .child(search)
@@ -1028,6 +1026,71 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                     )
                 },
             )),
+    )
+}
+
+/// Whether the open folder is a Gmail inbox whose categories can be
+/// browsed.
+fn gmail_categories_available(store: Store, list: MailList) -> bool {
+    list.folder.with(|folder| {
+        folder.as_ref().is_some_and(|folder| {
+            folder.role == MailboxRole::All
+                && store
+                    .folder_support(folder.account)
+                    .is_some_and(|support| support.labels)
+        })
+    })
+}
+
+/// The Gmail category chips: the whole inbox, then the server's tabs.
+fn category_bar(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
+    let folder = move || list.folder.with(|folder| folder.as_ref().map(|f| f.id));
+    let chips = [
+        (None, "mail.gmail.primary"),
+        (Some(GmailView::Updates), "mail.gmail.updates"),
+        (Some(GmailView::Promotions), "mail.gmail.promotions"),
+        (Some(GmailView::Social), "mail.gmail.social"),
+    ];
+    view().px(GUTTER).pt_1().pb_2().child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_full()
+            .border(HAIRLINE)
+            .border_color(move || nsh_base::theme().border)
+            .children(chips.into_iter().map(|(view, key)| {
+                let current = move || {
+                    folder().is_some_and(|id| nav.folder(store) == Some(id))
+                        && nav.gmail_view() == view
+                };
+                let label = tr(key);
+                ui::button(Variant::Ghost, label)
+                    .h(px(30.0))
+                    .px_3()
+                    .rounded_full()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if current() {
+                            nsh_base::theme().foreground
+                        } else {
+                            nsh_base::theme().muted_foreground
+                        }
+                    })
+                    .style_with(move |s: StyleRefinement| {
+                        if current() {
+                            s.bg(move || nsh_base::theme().card).shadow_xs()
+                        } else {
+                            s
+                        }
+                    })
+                    .on_press(move || {
+                        if let Some(id) = folder() {
+                            nav.select_folder_view(id, view);
+                        }
+                    })
+            })),
     )
 }
 
@@ -1290,11 +1353,25 @@ fn build_message_row_data(
         .flatten();
     let unread = !message.flags.seen;
     let starred = message.flags.flagged;
+    let needs_reply = !message.flags.answered && !message.flags.seen && !message.flags.draft;
     let status = match (unread, starred) {
         (true, true) => nsh_core::t!("mail.unread_starred"),
         (true, false) => nsh_core::t!("mail.unread"),
         (false, true) => nsh_core::t!("mail.starred"),
         (false, false) => String::new(),
+    };
+    let status = if needs_reply {
+        let label = nsh_core::t!("mail.needs_reply");
+        if status.is_empty() {
+            label
+        } else {
+            let mut status = status;
+            status.push_str(" · ");
+            status.push_str(&label);
+            status
+        }
+    } else {
+        status
     };
     ui::MessageRowData {
         correspondent,
@@ -1305,6 +1382,7 @@ fn build_message_row_data(
         unread,
         starred,
         attachment: message.has_attachments == Some(true),
+        needs_reply,
         status: status.into(),
     }
 }
@@ -1408,17 +1486,42 @@ fn rows(
                     });
                 }
             });
-            let cell =
-                ui::mail_row_selection(opened, data, multi, selected, list.batch.busy, move || {
-                    let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
-                    if let Some(id) = id {
-                        if let Some(pointer) = pointer {
-                            pointer.click(id, true);
-                        } else {
-                            list.batch.toggle(list, id);
+            let band = computed(move || {
+                let index = at.index();
+                list.visible.with(|rows| {
+                    let date = rows.get(index)?.date;
+                    let bucket = ui::date_group(date)?;
+                    let previous = index
+                        .checked_sub(1)
+                        .and_then(|index| rows.get(index))
+                        .and_then(|row| ui::date_group(row.date));
+                    (previous != Some(bucket)).then_some(bucket)
+                })
+            });
+            let cell = view()
+                .child(when(
+                    move || band.get().is_some(),
+                    move || {
+                        ui::date_band(tr(untracked(|| band.get()).unwrap_or("mail.date.this_week")))
+                    },
+                ))
+                .child(ui::mail_row_selection(
+                    opened,
+                    data,
+                    multi,
+                    selected,
+                    list.batch.busy,
+                    move || {
+                        let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
+                        if let Some(id) = id {
+                            if let Some(pointer) = pointer {
+                                pointer.click(id, true);
+                            } else {
+                                list.batch.toggle(list, id);
+                            }
                         }
-                    }
-                });
+                    },
+                ));
             match pointer {
                 Some(pointer) => pointer.cell(cell, at),
                 None => cell,

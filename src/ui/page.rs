@@ -9,7 +9,7 @@ use nsh_core::{element::NavPage, prelude::*};
 use super::{
     button::{Variant, button},
     pane::system_header,
-    tokens::{CONTENT_MAX_WIDTH, GUTTER},
+    tokens::{CONTENT_MAX_WIDTH, GUTTER, HAIRLINE},
 };
 use crate::i18n::tr;
 
@@ -62,7 +62,7 @@ pub(crate) fn reading_column(content: impl IntoElement) -> impl IntoElement {
     scroll().flex_1().child(
         view()
             .w_full()
-            .max_w(CONTENT_MAX_WIDTH)
+            .max_w(px(CONTENT_MAX_WIDTH.0 * 1.25))
             .self_center()
             .gap_6()
             .p(GUTTER)
@@ -100,11 +100,13 @@ fn page_header<T: Fn() -> String + Copy + 'static>(
 /// The title of a page that has no header band (a settings section in the
 /// workbench): large, the page's header for screen readers.
 pub(crate) fn page_title(title: impl IntoReactive<SharedString>) -> impl IntoElement {
-    text(title)
-        .role(AccessibilityRole::Header)
-        .text_xl()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(move || theme().foreground)
+    view().gap_1().child(
+        text(title)
+            .role(AccessibilityRole::Header)
+            .text_size(px(24.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || theme().foreground),
+    )
 }
 
 /// A titled group of a page. The title is a header, so screen readers can
@@ -115,6 +117,11 @@ pub(crate) fn section(
 ) -> impl IntoElement {
     view()
         .gap_3()
+        .p_4()
+        .rounded(px(14.0))
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
         .child(
             text(title)
                 .role(AccessibilityRole::Header)

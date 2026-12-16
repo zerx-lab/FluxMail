@@ -1040,8 +1040,8 @@ mod tests {
         config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).unwrap();
 
-        app.wait_for("role:tab[ada@example.org]")?;
-        app.press("role:tab[ada@example.org]")?;
+        app.wait_for("role:button[ada@example.org]")?;
+        app.press("role:button[ada@example.org]")?;
         app.wait_for(&format!("role:button[{FOLDER}]"))?;
         app.press(&format!("role:button[{FOLDER}]"))?;
         app.wait_for("A newer starred message")?;
@@ -1054,7 +1054,7 @@ mod tests {
         app.wait_for(BODY)?;
         // The split reader opens the exact message without replacing the
         // visible page. Only the list-only layout pins the detached row.
-        if !app.screen().selected("role:tab[ada@example.org]")?
+        if !app.screen().matches("role:button[ada@example.org]")?
             || !app
                 .screen()
                 .matches("id:pane-mailbox >> text:A newer starred message")?
@@ -1067,7 +1067,9 @@ mod tests {
 
         app.press("role:button[Switch to list layout]")?;
         app.wait_for_gone(BODY, TIMEOUT)?;
-        app.press("role:tab[All accounts]")?;
+        app.press("id:account-scope")?;
+        app.wait_for("text:All accounts")?;
+        app.press("text:All accounts")?;
         app.wait_for("role:tab[Inbox]")?;
 
         app.press(TRIGGER)?;
@@ -1075,8 +1077,8 @@ mod tests {
         app.wait_for(BODY)?;
         app.press(&format!("role:button[Close {SUBJECT}]"))?;
         app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))?;
-        if !app.screen().selected("role:tab[ada@example.org]")?
-            || !app.screen().selected(&format!("role:button[{FOLDER}]"))?
+        if !app.screen().matches("role:button[ada@example.org]")?
+            || !app.screen().matches(&format!("role:button[{FOLDER}]"))?
         {
             return Err("The jump from All accounts did not select the destination folder".into());
         }

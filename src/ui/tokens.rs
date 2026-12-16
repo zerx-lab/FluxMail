@@ -27,11 +27,11 @@ pub(crate) const HAIRLINE: Points = px(1.0);
 
 /// The app's title bar's height on the desktops: compact and balanced with
 /// the system's window buttons and workbench tabs.
-pub(crate) const TITLE_BAR_HEIGHT: Points = px(38.0);
+pub(crate) const TITLE_BAR_HEIGHT: Points = px(52.0);
 
 /// The workbench's activity bar: its width, and the square of each place.
-pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(52.0);
-pub(crate) const ACTIVITY_ITEM: Points = px(32.0);
+pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(64.0);
+pub(crate) const ACTIVITY_ITEM: Points = px(40.0);
 
 /// A tab of the title bar's strip: its height, the widest its label runs
 /// before it truncates, and the least a closable one keeps where the strip
@@ -57,8 +57,8 @@ pub(crate) fn main_min_size() -> Size<Points> {
 
 /// The mail's sidebar and message list as they first open, before the
 /// person drags them wider or narrower.
-pub(crate) const SIDEBAR_WIDTH: Points = px(232.0);
-pub(crate) const LIST_WIDTH: Points = px(332.0);
+pub(crate) const SIDEBAR_WIDTH: Points = px(248.0);
+pub(crate) const LIST_WIDTH: Points = px(380.0);
 
 /// The settings' column of sections.
 pub(crate) const SETTINGS_NAV_WIDTH: Points = px(220.0);
@@ -90,7 +90,7 @@ pub(crate) fn sidebar_row_height() -> Points {
 /// The desktop mailbox row's least height: compact sender and date, subject,
 /// and one line of excerpt. The virtual list reserves this height before it
 /// measures a row.
-pub(crate) const MESSAGE_ROW_HEIGHT: Points = px(80.0);
+pub(crate) const MESSAGE_ROW_HEIGHT: Points = px(88.0);
 
 /// A sender's avatar in a message list row.
 pub(crate) const LIST_AVATAR_SIZE: Points = px(32.0);

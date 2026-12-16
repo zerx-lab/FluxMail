@@ -83,7 +83,8 @@ mod workbench;
 pub(crate) use avatar::person_avatar;
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, header_button, icon_label_button,
-    option_button, search_button, sized_button, sized_icon_label_button,
+    option_button, search_button, sidebar_command, sized_button, sized_icon_button,
+    sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option, option_label};
 pub(crate) use columns::{compact_columns, desktop_columns, desktop_mail_columns};
@@ -92,7 +93,7 @@ pub(crate) use composer::{
     inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
     recipient_chip, recipient_suggestion_option, recipient_suggestions_popover, rich_text_editor,
 };
-pub(crate) use date::{list_date, message_date};
+pub(crate) use date::{date_group, list_date, message_date};
 pub(crate) use dialog::{
     ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, modal,
 };
@@ -104,8 +105,8 @@ pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
-    MessageRowData, compact_message_row, mail_row_selection, mail_selection_box, message_row,
-    search_message_row, star_color,
+    MessageRowData, compact_message_row, date_band, mail_row_selection, mail_selection_box,
+    message_row, search_message_row, star_color,
 };
 pub(crate) use menu::{
     check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
@@ -127,9 +128,10 @@ pub(crate) use state::{
 };
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
-pub(crate) use tokens::{DIALOG_WIDTH, GUTTER, sidebar_row_height};
+pub(crate) use tokens::{DIALOG_WIDTH, GUTTER, HAIRLINE, sidebar_row_height};
+pub(crate) use workbench::account_pill;
+pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{
-    Activity, StripTab, account_switcher, account_tab, activity, activity_bar,
-    notification_bell_trigger, rail_tool, sidebar_toggle, tab_strip, theme_toggle_pill,
-    titlebar as window_titlebar,
+    Activity, StripTab, activity, activity_bar, notification_bell_trigger, rail_tool,
+    sidebar_toggle, tab_strip, theme_toggle_pill, titlebar as window_titlebar,
 };

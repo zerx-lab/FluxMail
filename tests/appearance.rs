@@ -323,7 +323,7 @@ fn main_window_restores_bounds_at_launch_without_forcing_default_size() {
             .attributes
             .title_bar
             .map(|bar| (bar.style, bar.height)),
-        Some((TitleBarStyle::Hidden, Some(px(38.0))))
+        Some((TitleBarStyle::Hidden, Some(px(52.0))))
     );
 
     let dir = tempdir().unwrap();

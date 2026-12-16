@@ -159,7 +159,7 @@ fn wait_for_inbox(app: &mut Headless) {
 fn wait_for_empty(app: &mut Headless) {
     app.wait_for("id:pane-mailbox >> text:Mail sync is incomplete")
         .unwrap();
-    app.wait_for("No message selected").unwrap();
+    app.wait_for("Ask anything.").unwrap();
     assert!(!app.shows(FIRST));
     assert!(!app.shows(SECOND));
     assert!(!app.shows("Unrelated delivery"));
@@ -595,7 +595,7 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     app.press("role:option[Research]").unwrap();
     app.wait_for(SELECT).unwrap();
     wait_for_inbox(&mut app);
-    app.press("role:tab[owner@example.org]").unwrap();
+    app.press("role:button[owner@example.org]").unwrap();
     app.press("role:button[Research]").unwrap();
     wait_for_inbox(&mut app);
     select_both(&mut app);
@@ -603,7 +603,9 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
         .unwrap();
     app.press("role:option[Sent]").unwrap();
     wait_for_empty(&mut app);
-    app.press("role:tab[All accounts]").unwrap();
+    app.press("id:account-scope").unwrap();
+    app.wait_for("text:All accounts").unwrap();
+    app.press("text:All accounts").unwrap();
     app.press(SENT).unwrap();
     wait_for_inbox(&mut app);
     app.press(INBOX).unwrap();
@@ -688,7 +690,7 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
     let mut app = desktop(dir.path());
     wait_for_inbox(&mut app);
     app.wait_for("Quarterly survey").unwrap();
-    app.press("role:tab[owner@example.org]").unwrap();
+    app.press("role:button[owner@example.org]").unwrap();
     app.wait_for_gone("Quarterly survey", Duration::from_secs(3))
         .unwrap();
     app.press("id:pane-sidebar >> text:Research").unwrap();
@@ -699,7 +701,9 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
         .unwrap();
     app.wait_for(FIRST).unwrap();
     assert!(!app.screen().shows("Quarterly survey"));
-    app.press("role:tab[All accounts]").unwrap();
+    app.press("id:account-scope").unwrap();
+    app.wait_for("text:All accounts").unwrap();
+    app.press("text:All accounts").unwrap();
     app.wait_for("Quarterly survey").unwrap();
     app.wait_for("role:tab[Inbox]").unwrap();
     app.type_text("label:Search mail", "survey").unwrap();

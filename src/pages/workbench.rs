@@ -10,7 +10,7 @@ use super::{
     add_account::add_account_dialog,
     compose::{ComposeTabCache, compose_tab},
     contacts::contacts_surface,
-    mail::{account_rail, mail_surface},
+    mail::mail_surface,
     settings::settings_tab_surface,
     tasks::task_bell,
     welcome::welcome_panel_surface,
@@ -21,9 +21,12 @@ use crate::{
         ActivityPlacement, ExtensionId, Extensions, SlotId, SurfaceId, ensure_extensions,
     },
     i18n::tr,
-    nav::{ComposeRequest, MailPage, Nav, SettingsSection, Tab, ensure_nav},
+    nav::{AddStep, ComposeRequest, MailPage, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{ColumnLayout, Store, try_use_residency, use_preferences, use_store},
-    ui::{self, Activity, Icon, PaletteItem, StripTab, UiLabel, activity},
+    ui::{
+        self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, activity, menu_item,
+        menu_separator,
+    },
 };
 
 /// Standalone hot-swappable desktop workbench surface.
@@ -36,6 +39,7 @@ fn workbench_view() -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
     nav.attach_workbench();
+    let account_scope = computed(move || nav.mail_account(store));
     let prefs = use_preferences();
     let extensions = ensure_extensions();
     let columns = use_context::<ColumnLayout>().unwrap_or_else(|| {
@@ -73,8 +77,7 @@ fn workbench_view() -> impl IntoElement {
     });
     let rail_tools = view()
         .items_center()
-        .gap_1p5()
-        .pb_1()
+        .gap_1()
         .child(extensions.render_slot(SlotId::ActivityRailTools))
         .child(ui::theme_toggle_pill(
             move || prefs.theme_mode(),
@@ -123,10 +126,63 @@ fn workbench_view() -> impl IntoElement {
             when(
                 move || nav.active() == Tab::Mail && store.has_accounts(),
                 move || {
-                    ui::sidebar_toggle(
-                        move || nav.mail_sidebar_open(),
-                        move || nav.toggle_mail_sidebar(),
-                    )
+                    let account_pill = ui::account_pill(
+                        move || {
+                            account_scope.with(|id| {
+                                id.and_then(|id| {
+                                    store
+                                        .accounts()
+                                        .into_iter()
+                                        .find(|account| account.id == id)
+                                        .map(|account| account.label().to_owned())
+                                })
+                                .unwrap_or_else(|| tr("mail.all_accounts")())
+                            })
+                        },
+                        move || account_scope.get().is_none(),
+                        move || {
+                            store.accounts().iter().fold(0, |sum, account| {
+                                sum.saturating_add(store.inbox_unread(account.id))
+                            })
+                        },
+                    );
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::sidebar_toggle(
+                            move || nav.mail_sidebar_open(),
+                            move || nav.toggle_mail_sidebar(),
+                        ))
+                        .child(
+                            ui::menu(account_pill, false)
+                                .child(ui::check_menu_item(
+                                    tr("mail.all_accounts"),
+                                    move || account_scope.get().is_none(),
+                                    move || nav.select_mailbox(Mailbox::Inbox),
+                                ))
+                                .child(menu_separator())
+                                .child(each(
+                                    move || store.accounts(),
+                                    |account: &fluxmail_proto::Account| account.id,
+                                    move |account, _| {
+                                        let id = account.with_untracked(|account| account.id);
+                                        ui::check_menu_item(
+                                            move || {
+                                                account.with(|account| account.address.to_string())
+                                            },
+                                            move || account_scope.get() == Some(id),
+                                            move || nav.select_mail_account(id),
+                                        )
+                                    },
+                                ))
+                                .child(menu_separator())
+                                .child(menu_item(
+                                    Some(Icon::Plus),
+                                    tr("accounts.add"),
+                                    move || nav.open_add_account(AddStep::Choose),
+                                )),
+                        )
                 },
             ),
             view()
@@ -148,12 +204,17 @@ fn workbench_view() -> impl IntoElement {
                     move || nav.active(),
                     move |tab| nav.activate(tab),
                     move |tab| nav.close(tab),
-                )),
+                ))
+                .child(view().flex_1()),
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .child(extensions.render_slot(SlotId::TitlebarEnd))
+                .child(
+                    ui::sized_icon_button(ButtonSize::Sm, Icon::Sparkles, tr("assistant.title"))
+                        .on_press(move || nav.select_mailbox(Mailbox::Inbox)),
+                )
                 .child(
                     ui::search_button(tr("command.search"), "mod+k")
                         .on_press(move || nav.open_palette()),
@@ -167,8 +228,11 @@ fn workbench_view() -> impl IntoElement {
                 .min_h(px(0.0))
                 .child(ui::activity_bar(
                     "workbench.places",
+                    ui::rail_primary(Icon::Compose, "mail.compose_new")
+                        .on_press(move || nav.open_compose(ComposeRequest::New)),
                     top_activities,
-                    account_rail(store, nav),
+                    ui::rail_tool(Icon::Plus, "accounts.add")
+                        .on_press(move || nav.open_add_account(AddStep::Choose)),
                     rail_tools,
                     bottom_activities,
                     move || nav.active(),

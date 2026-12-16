@@ -5,7 +5,7 @@
 
 use std::hash::Hash;
 
-use nsh_base::{button, tab, tabs, theme, title_bar};
+use nsh_base::{ButtonElement, button, tab, tabs, theme, title_bar};
 use nsh_core::{
     element::{Style, StyleRefinement},
     geometry::Axis,
@@ -19,8 +19,8 @@ use super::{
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     tokens::{
-        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_INSET, HAIRLINE, RING_WIDTH, TAB_HEIGHT,
-        TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, UNREAD_DOT,
+        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_BUTTON, GROUP_INSET, HAIRLINE, RING_WIDTH,
+        TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
     },
     tooltip::tip,
 };
@@ -64,8 +64,9 @@ pub(crate) fn titlebar(
                         .ps_2()
                         .child(
                             view()
-                                .size(ButtonSize::Sm.height())
                                 .flex_shrink(0.0)
+                                .flex_row()
+                                .items_center()
                                 .child(leading),
                         )
                         .child(start),
@@ -388,7 +389,7 @@ pub(crate) fn theme_toggle_pill(
         let label = tr(label);
         settle(
             button()
-                .size(px(24.0))
+                .size(GROUP_BUTTON)
                 .items_center()
                 .justify_center()
                 .rounded_full()
@@ -436,91 +437,72 @@ pub(crate) fn rail_tool(glyph: Icon, label: &'static str) -> nsh_base::ButtonEle
         .tooltip(tip(tr(label), Placement::Right))
 }
 
-/// A second, independent roving group for mail scope. Only this part scrolls.
-pub(crate) fn account_switcher(
-    unified: impl Fn() -> bool + Copy + 'static,
-    on_unified: impl Fn() + 'static,
-    accounts: impl IntoElement,
-    on_add: impl Fn() + 'static,
-) -> impl IntoElement {
-    let all = rail_tab(tr("mail.all_accounts"), unified, on_unified)
-        .tooltip(tip(tr("mail.all_accounts"), Placement::Right))
-        .child(icon(Icon::Inbox, IconSize::Nav).text_color(move || {
-            if unified() {
-                theme().sidebar_primary
-            } else {
-                theme().muted_foreground
-            }
-        }));
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .mt_2()
-        .pt_3()
-        .border_t(HAIRLINE)
-        .border_color(move || theme().sidebar_border)
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .items_center()
-                    .gap_1()
-                    .child(rail_tabs("sidebar.accounts").child(all).child(accounts))
-                    .child(rail_tool(Icon::Plus, "accounts.add").on_press(on_add)),
-            ),
-        )
+/// The account scope in the window's title bar: the current scope
+/// (all accounts, or one address) and a disclosure chevron
+/// that opens the account menu.
+pub(crate) fn account_pill(
+    label: impl Fn() -> String + Copy + 'static,
+    all: impl Fn() -> bool + Copy + 'static,
+    unread: impl Fn() -> u32 + Copy + 'static,
+) -> ButtonElement {
+    let name = move || label();
+    settle(
+        button()
+            .test_id("account-scope")
+            .accessibility_label(move || Some(SharedString::from(name())))
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .h(px(34.0))
+            .px_3()
+            .rounded(move || theme().radius)
+            .border(HAIRLINE)
+            .border_color(move || theme().border)
+            .bg(move || theme().card)
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.bg(move || theme().secondary))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+        reduce_motion(),
+    )
+    .child(icon(Icon::Inbox, IconSize::Sm).text_color(move || {
+        if all() {
+            theme().foreground
+        } else {
+            theme().muted_foreground
+        }
+    }))
+    .child(
+        text(name)
+            .truncate()
+            .max_w(px(180.0))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().foreground),
+    )
+    .child(when(
+        move || unread() > 0,
+        move || super::count_badge(std::rc::Rc::new(unread)),
+    ))
+    .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
 }
 
-pub(crate) fn account_tab(
-    label: impl Fn() -> String + Copy + 'static,
-    selected: impl Fn() -> bool + Copy + 'static,
-    unread: impl Fn() -> u32 + Copy + 'static,
-    on_select: impl Fn() + 'static,
-    actions: impl IntoIterator<Item = AnyElement>,
-) -> impl IntoElement {
-    // Keep the tab itself in the roving group, not in the menu's trigger slot.
-    let open = signal(false);
-    let menu = super::context_menu(super::provider_badge(label, px(20.0)))
-        .open(move || Some(open.get()))
-        .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
-            if let nsh_base::ContextMenuEvents::OpenChange(next, _) = event {
-                open.set(*next);
-            }
-        })
-        .children(actions);
-    let reduced = reduce_motion();
-    rail_tab(label, selected, on_select)
-        .on_context_menu(move |_: &nsh_core::ContextMenuEvent| open.set(true))
-        .tooltip(tip(
-            move || {
-                let count = unread();
-                if count == 0 {
-                    label()
-                } else {
-                    format!(
-                        "{} · {}",
-                        label(),
-                        nsh_core::t!("mail.unread_count", count = count)
-                    )
-                }
-            },
-            Placement::Right,
-        ))
-        .accessibility_value(move || super::unread_value(unread()))
-        .child(menu)
-        .child(settle(
-            view()
-                .absolute()
-                .right_0()
-                .top_0()
-                .size(UNREAD_DOT)
-                .rounded_full()
-                .border(HAIRLINE)
-                .border_color(move || theme().sidebar)
-                .bg(move || theme().primary)
-                .accessibility_elements_hidden(true)
-                .opacity(move || if unread() > 0 { 1.0_f32 } else { 0.0 }),
-            reduced,
-        ))
+/// The write command at the head of the rail: a filled square.
+pub(crate) fn rail_primary(glyph_icon: Icon, label: &'static str) -> ButtonElement {
+    settle(
+        button()
+            .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
+            .size(ACTIVITY_ITEM)
+            .items_center()
+            .justify_center()
+            .rounded(move || theme().radius)
+            .bg(move || theme().primary)
+            .hover(|s| s.opacity(0.9))
+            .active(|s| s.opacity(0.8))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+        reduce_motion(),
+    )
+    .tooltip(tip(tr(label), Placement::Right))
+    .child(icon(glyph_icon, IconSize::Nav).text_color(move || theme().primary_foreground))
 }
 
 fn rail_tabs(name: &'static str) -> nsh_base::TabsElement {
@@ -533,7 +515,7 @@ fn rail_tabs(name: &'static str) -> nsh_base::TabsElement {
             s.left(px(0.0))
                 .right(px(0.0))
                 .rounded(move || theme().radius)
-                .bg(move || theme().sidebar_accent)
+                .bg(move || theme().primary.opacity(0.12))
         })
 }
 
@@ -558,12 +540,17 @@ fn rail_tab(
     )
 }
 
-/// The activity bar: `top` places from the window's top, `tools` utility
-/// controls above `bottom` places at its foot.
+/// Keep one vertical tab list so arrow keys cross the gap. Only the gap
+/// grows; if extensions fill it, the whole rail can scroll.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the rail's regions: primary, places, add account, tools, bottom, and its selection"
+)]
 pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     name: &'static str,
+    primary: impl IntoElement,
     top: impl IntoReactive<Vec<Activity<T>>>,
-    middle: impl IntoElement,
+    add_account: impl IntoElement,
     tools: impl IntoElement,
     bottom: impl IntoReactive<Vec<Activity<T>>>,
     selected: impl Fn() -> T + Copy + 'static,
@@ -578,29 +565,39 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
             .tooltip(tip(label, Placement::Right))
             .child(icon(glyph, IconSize::Nav).text_color(move || {
                 if current() {
-                    theme().sidebar_primary
+                    theme().primary
                 } else {
                     theme().muted_foreground
                 }
             }))
             .into_element()
     };
-    view()
+    scroll()
         .w(ACTIVITY_BAR_WIDTH)
-        .items_center()
-        .py_3()
         .bg(move || sidebar_surface(prefs))
         .border_r(HAIRLINE)
         .border_color(move || theme().sidebar_border)
         .child(
             rail_tabs(name)
-                .flex_1()
+                .self_center()
+                .flex_grow(1.0)
+                .py_3()
+                .child(primary)
+                .child(
+                    view()
+                        .self_center()
+                        .my_1()
+                        .w(GROUP_BUTTON)
+                        .h(HAIRLINE)
+                        .bg(move || theme().sidebar_border),
+                )
                 .child(each(
                     top,
                     |item: &Activity<T>| item.value,
                     move |entry, _| make_row(entry),
                 ))
-                .child(middle)
+                .child(add_account)
+                .child(view().flex_1())
                 .child(tools)
                 .child(each(
                     bottom,

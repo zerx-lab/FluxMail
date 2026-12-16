@@ -60,6 +60,28 @@ pub(crate) fn list_date(seconds: i64) -> SharedString {
     text.into()
 }
 
+/// The band a message date sorts under in a list: this week, last week,
+/// this month, or older. `None` for dates out of range.
+pub(crate) fn date_group(seconds: i64) -> Option<&'static str> {
+    let zone = local_zone();
+    let at = zoned(seconds, zone.clone())?;
+    let today = now(zone)?;
+    let days = today
+        .timestamp()
+        .as_second()
+        .saturating_sub(at.timestamp().as_second())
+        / 86_400;
+    Some(if days < 7 {
+        "mail.date.this_week"
+    } else if days < 14 {
+        "mail.date.last_week"
+    } else if at.date().month() == today.date().month() && at.date().year() == today.date().year() {
+        "mail.date.this_month"
+    } else {
+        "mail.date.older"
+    })
+}
+
 /// A message's date above it: the full date and the time of day.
 pub(crate) fn message_date(seconds: i64) -> Option<SharedString> {
     let at = zoned(seconds, local_zone())?;

@@ -201,10 +201,21 @@ fn paint(surface: PaneSurface, column: View) -> View {
         PaneSurface::Sidebar => column
             .border_r(HAIRLINE)
             .border_color(move || theme().sidebar_border),
-        PaneSurface::Reader => column
+        PaneSurface::Mailbox if is_desktop() => column,
+        PaneSurface::Reader if is_desktop() => column
             .border_l(HAIRLINE)
             .border_color(move || theme().border),
-        PaneSurface::Mailbox => column,
+        PaneSurface::Reader => column
+            .my_2()
+            .mr_2()
+            .rounded(px(14.0))
+            .border(HAIRLINE)
+            .border_color(move || theme().border),
+        PaneSurface::Mailbox => column
+            .my_2()
+            .rounded(px(14.0))
+            .border(HAIRLINE)
+            .border_color(move || theme().border),
     }
 }
 
@@ -259,7 +270,7 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
             text(title)
                 .truncate()
                 .role(AccessibilityRole::Header)
-                .text_base()
+                .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground)
         }))

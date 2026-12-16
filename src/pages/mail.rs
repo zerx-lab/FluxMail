@@ -21,7 +21,7 @@ use super::{
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
+    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{
         ColumnLayout, Preferences, Store, folders::visible_in_sidebar, use_preferences, use_store,
     },
@@ -135,57 +135,18 @@ fn follow_mail_target(store: Store, nav: Nav) {
     });
 }
 
-/// The workbench owns the rail, so hiding the folder column keeps every
-/// account and its context menu accessible.
-pub(super) fn account_rail(store: Store, nav: Nav) -> impl IntoElement {
-    follow_mail_target(store, nav);
-    when(
-        move || nav.active() == Tab::Mail && store.has_accounts(),
-        move || {
-            let managing = signal(None);
-            let selected = computed(move || nav.mail_account(store));
-            let accounts = each(
-                move || store.accounts(),
-                |account: &Account| account.id,
-                move |account, _| {
-                    let id = account.with_untracked(|account| account.id);
-                    let unread = computed(move || store.inbox_unread(id));
-                    ui::account_tab(
-                        move || account.with(|account| account.address.to_string()),
-                        move || selected.get() == Some(id),
-                        move || unread.get(),
-                        move || nav.select_mail_account(id),
-                        account_actions(store, nav, account, managing),
-                    )
-                },
-            );
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(ui::account_switcher(
-                    move || selected.get().is_none(),
-                    move || nav.select_mailbox(Mailbox::Inbox),
-                    accounts,
-                    move || nav.open_add_account(AddStep::Choose),
-                ))
-                .child(folders::management(store, managing))
-        },
-    )
-    .otherwise(|| view().flex_1())
-}
-
 /// A standalone sidebar or a phone has no activity rail of its own.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let extensions = ensure_extensions();
     let managing = signal(None::<AccountId>);
-    let rail = nav.has_account_rail();
-    if !rail {
-        follow_mail_target(store, nav);
-    }
+    // Accounts live in the title bar's scope pill; the sidebar always shows
+    // the unified places and every account's folders beneath them.
+    let rail = false;
+    follow_mail_target(store, nav);
     let selected = computed(move || nav.mail_account(store));
     let prefs = use_preferences();
     let unified = when(
-        move || !rail || selected.get().is_none(),
+        move || selected.get().is_none(),
         move || {
             view()
                 .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
@@ -224,39 +185,38 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         .over(mobile_over_pages())
     };
     let content = pane.content(
-        scroll().flex_1().child(
-            view()
-                .px_2()
-                .pb_3()
-                .child(extensions.render_slot(SlotId::SidebarTop))
-                .child(unified)
-                .child((!rail).then(|| ui::sidebar_heading(tr("sidebar.accounts"), None)))
-                .child(each(
-                    move || {
-                        if rail {
-                            let Some(id) = selected.get() else {
-                                return Vec::new();
-                            };
-                            store
-                                .accounts()
-                                .into_iter()
-                                .filter(|a| a.id == id)
-                                .collect()
-                        } else {
-                            store.accounts()
-                        }
-                    },
-                    |account: &Account| account.id,
-                    move |account, _| account_section(store, nav, account, managing, rail),
-                ))
-                .child((!rail).then(|| {
-                    view().pt_2().child(
-                        ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
-                            .on_press(move || nav.open_add_account(AddStep::Choose)),
-                    )
-                }))
-                .child(extensions.render_slot(SlotId::SidebarBottom)),
-        ),
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(is_desktop().then(|| {
+                view().px_2().pt_3().pb_1().child(
+                    ui::sidebar_command(tr("mail.compose_new"), "mod+n")
+                        .on_press(move || nav.open_compose(ComposeRequest::New)),
+                )
+            }))
+            .child(
+                scroll().flex_1().child(
+                    view()
+                        .px_2()
+                        .pb_3()
+                        .child(extensions.render_slot(SlotId::SidebarTop))
+                        .child(unified)
+                        .child(tags(store, nav))
+                        .child(ui::sidebar_heading(tr("sidebar.folders"), None))
+                        .child(each(
+                            move || store.accounts(),
+                            |account: &Account| account.id,
+                            move |account, _| account_section(store, nav, account, managing, rail),
+                        ))
+                        .child((!rail).then(|| {
+                            view().pt_2().child(
+                                ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
+                                    .on_press(move || nav.open_add_account(AddStep::Choose)),
+                            )
+                        }))
+                        .child(extensions.render_slot(SlotId::SidebarBottom)),
+                ),
+            ),
     );
     view()
         .flex_1()
@@ -344,8 +304,8 @@ fn account_section(
             .child(ui::sidebar_heading(label, Some(menu.into_element())))
             .child(items());
     }
-    let open = signal(true);
-    let expanded = move || open.get();
+    let mine = computed(move || nav.mail_account(store) == Some(account_id));
+    let expanded = move || !is_desktop() || mine.get();
     let account_unread = move || store.inbox_unread(account_id);
     let row = ui::sidebar_row_with_leading(
         ui::provider_badge(
@@ -355,11 +315,12 @@ fn account_section(
         label,
         || false,
     )
+    .accessibility_label(move || Some(account.with(|account| account.address.to_string()).into()))
     .expanded(move || Some(expanded()))
     .accessibility_value(move || ui::unread_value(account_unread()))
     .child(ui::count_badge(std::rc::Rc::new(account_unread)))
     .child(ui::disclosure_chevron(expanded))
-    .on_press(move || open.update(|value| *value = !*value));
+    .on_press(move || nav.select_mail_account(account_id));
     view()
         .child(
             view()
@@ -426,6 +387,56 @@ fn gmail_categories(
                 .map(move |filter| gmail_row(nav, selected, all, filter)),
             )
         }))
+}
+
+/// The account's colored folders, as tags with a dot of their color.
+fn tags(store: Store, nav: Nav) -> impl IntoElement {
+    let labels = computed(move || {
+        let mut labels: Vec<Folder> = store
+            .accounts()
+            .into_iter()
+            .flat_map(|account| store.account_folders(account.id))
+            .filter(|folder| folder.color.is_some())
+            .collect();
+        labels.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        labels
+    });
+    view()
+        .child(ui::sidebar_heading(tr("sidebar.tags"), None))
+        .child(
+            view()
+                .child(each(
+                    labels,
+                    |folder: &Folder| folder.id,
+                    move |folder, _| {
+                        let selected = computed(move || {
+                            let id = folder.with(|folder| folder.id);
+                            nav.folder(store) == Some(id) && nav.gmail_view().is_none()
+                        });
+                        let paint = move || {
+                            folder
+                                .with(|folder| folders::color_indicator(folder.color.as_ref()))
+                                .unwrap_or_else(|| nsh_base::theme().muted_foreground)
+                        };
+                        let unread = move || folder.with(|folder| folder.unread);
+                        ui::sidebar_row_with_leading(
+                            view()
+                                .ps_1()
+                                .pe_0p5()
+                                .child(view().size(px(9.0)).rounded_full().bg(paint)),
+                            move || folder.with(crate::nav::folder_display_name),
+                            move || selected.get(),
+                        )
+                        .child(ui::count_badge(std::rc::Rc::new(unread)))
+                        .on_press(move || {
+                            nav.select_folder(folder.with_untracked(|folder| folder.id));
+                        })
+                    },
+                ))
+                .child(ui::sidebar_row(Icon::Plus, tr("sidebar.new_tag"), || false).disabled(true)),
+        )
+        .child(ui::sidebar_heading(tr("sidebar.smart_folders"), None))
+        .child(ui::sidebar_row(Icon::Plus, tr("sidebar.new_smart_folder"), || false).disabled(true))
 }
 
 /// A folder of an account: its role's glyph, its path, and its unread

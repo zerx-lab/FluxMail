@@ -14,6 +14,7 @@ use fluxmail_proto::{
     Correspondent, FlagChange, Mailbox, MailboxId, MailboxRole, MessageBody, MessageId,
     MessageSummary, PartId, RemoteContentRule, TranslationProvider, TranslationRequest,
 };
+use nsh_base::input;
 use nsh_core::{
     cache_dir,
     element::{blocking, open_path, open_url, pick_paths, pick_save_path, set_clipboard_text},
@@ -57,7 +58,7 @@ use crate::{
         use_preferences, use_store,
     },
     ui::{
-        self, CopyDone, CopyState, Icon, PaneSurface,
+        self, CopyDone, CopyState, Icon, PaneSurface, Variant,
         reader::{self as styled, AttachmentCardData, PreviewSnapshot, PreviewStage},
     },
 };
@@ -92,13 +93,138 @@ fn reader(
                     nav.show_message_list()
                 })
             }),
-            None => ui::pane_placeholder(
-                Icon::MailOpen,
-                tr("mail.no_selection"),
-                tr("mail.no_selection_hint"),
-            )
-            .into_element(),
+            None => assistant(store, nav),
         }))
+}
+
+/// The reading pane before a message is chosen: the assistant's greeting,
+/// its prompt box and a few starting questions.
+fn assistant(_store: Store, nav: Nav) -> AnyElement {
+    let prompt = signal(String::new());
+    let submitting = move || !prompt.with(|value| value.trim().is_empty());
+    let chip = move |key: &'static str| {
+        let label = tr(key);
+        ui::button(Variant::Outline, label)
+            .rounded_full()
+            .on_press(move || prompt.set(label()))
+    };
+    let composer = view()
+        .w(percentage(0.92))
+        .max_w(px(560.0))
+        .rounded(px(18.0))
+        .border(ui::HAIRLINE)
+        .border_color(move || nsh_base::theme().border)
+        .bg(move || nsh_base::theme().card)
+        .shadow_sm()
+        .p_3()
+        .gap_3()
+        .child(
+            input()
+                .multiline(true)
+                .value(move || prompt.get())
+                .placeholder(move || nsh_core::t!("assistant.input"))
+                .on_change(move |next: &str| prompt.set(next.to_owned()))
+                .min_h(px(64.0))
+                .text_base()
+                .text_color(move || nsh_base::theme().foreground)
+                .placeholder_color(move || color(nsh_base::theme().muted_foreground)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(ui::sized_icon_button(
+                    ui::ButtonSize::Md,
+                    Icon::Paperclip,
+                    tr("assistant.attach"),
+                ))
+                .child(view().flex_1())
+                .child(
+                    ui::button(Variant::Outline, tr("assistant.title"))
+                        .rounded_full()
+                        .child(ui::icon(Icon::Sparkles, ui::IconSize::Sm)),
+                )
+                .child(
+                    ui::sized_icon_button(ui::ButtonSize::Md, Icon::ArrowUp, tr("assistant.send"))
+                        .rounded_full()
+                        .bg(move || {
+                            if submitting() {
+                                nsh_base::theme().primary
+                            } else {
+                                nsh_base::theme().muted
+                            }
+                        })
+                        .text_color(move || {
+                            if submitting() {
+                                nsh_base::theme().primary_foreground
+                            } else {
+                                nsh_base::theme().muted_foreground
+                            }
+                        })
+                        .disabled(move || !submitting())
+                        .on_press(move || {
+                            if submitting() {
+                                nav.open_compose(ComposeRequest::New);
+                            }
+                        }),
+                ),
+        );
+    view()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .px_6()
+        .child(
+            view()
+                .items_center()
+                .gap_5()
+                .max_w(px(620.0))
+                .child(
+                    view()
+                        .size(px(56.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(16.0))
+                        .border(ui::HAIRLINE)
+                        .border_color(move || nsh_base::theme().border)
+                        .child(
+                            ui::icon(Icon::Sparkles, ui::IconSize::Lg)
+                                .text_color(move || nsh_base::theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    text(tr("assistant.placeholder"))
+                        .text_size(px(26.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_center()
+                        .text_color(move || nsh_base::theme().foreground),
+                )
+                .child(
+                    text(tr("assistant.lead"))
+                        .text_sm()
+                        .text_center()
+                        .max_w(px(470.0))
+                        .text_color(move || nsh_base::theme().muted_foreground),
+                )
+                .child(composer)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .max_w(px(470.0))
+                        .children([
+                            chip("assistant.chip_today"),
+                            chip("assistant.chip_week"),
+                            chip("assistant.chip_write"),
+                            chip("assistant.chip_notify"),
+                        ]),
+                ),
+        )
+        .into_element()
 }
 
 /// A reader opened by stable ID, independent of the mailbox's split selection.
