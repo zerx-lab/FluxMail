@@ -11,8 +11,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use fluxmail_engine::{
-    AuthErrorKind, Authorizer, Clock, DevicePoll, Grant, IdentityClaim, PendingDevice, PendingGrant,
-    Token, TokenPurpose,
+    AuthErrorKind, Authorizer, Clock, DevicePoll, Grant, IdentityClaim, PendingDevice,
+    PendingGrant, Token, TokenPurpose,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::OAuthProvider::{self, Aol, Fastmail, Google, Microsoft, Yahoo, Yandex};
@@ -2406,7 +2406,9 @@ fn a_token_email_takes_precedence_and_a_rejected_claim_cannot_fall_back() {
     let token = jwt(r#"{"sub":"1"}"#);
     server.reply(
         200,
-        &format!(r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#),
+        &format!(
+            r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#
+        ),
     );
     server.reply(200, r#"{"email":"me@example.org"}"#);
     let mut begun = begin(&auth, provider, TokenPurpose::Mail);
@@ -2430,7 +2432,9 @@ fn a_device_grant_with_an_unverified_email_stays_unidentified() {
     );
     server.reply(
         200,
-        &format!(r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#),
+        &format!(
+            r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#
+        ),
     );
     server.reply(200, r#"{"email":"me@example.org","email_verified":true}"#);
     assert_eq!(approved(device.poll().unwrap()).email, None);

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, SmtpFinalReply, SmtpTransfer, Submission,
-    SubmissionFeatures, sasl, smtp_final_reply,
+    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, SmtpFinalReply, SmtpTransfer,
+    Submission, SubmissionFeatures, sasl, smtp_final_reply,
 };
 use fluxmail_net::{ClientIdentity, Network, Timeouts, Transport};
 use fluxmail_proto::{Endpoint, Security};

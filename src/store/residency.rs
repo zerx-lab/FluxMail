@@ -110,9 +110,12 @@ impl Residency {
         let icon_unread = ImageSrc::svg_markup(ICON_UNREAD);
         let model = computed(move || {
             let unread = inbox_unread(store);
-            let (can_send, can_sync) = store.accounts().iter().fold((false, false), |seen, account| {
-                (seen.0 || account.settings.is_some(), true)
-            });
+            let (can_send, can_sync) = store
+                .accounts()
+                .iter()
+                .fold((false, false), |seen, account| {
+                    (seen.0 || account.settings.is_some(), true)
+                });
             TrayModel {
                 unread,
                 tooltip: if unread == 0 {
@@ -158,7 +161,11 @@ impl Residency {
             );
             menu.push(MenuItem::separator());
             menu.push(MenuItem::new(model.quit).on_select(quit));
-            let shown = if model.unread > 0 { &icon_unread } else { &icon };
+            let shown = if model.unread > 0 {
+                &icon_unread
+            } else {
+                &icon
+            };
             let item = tray()
                 .icon(shown.clone())
                 .tooltip(model.tooltip)

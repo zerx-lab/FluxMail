@@ -452,7 +452,8 @@ fn recipient_row(
                 false,
             )
             .children(row.with(|person| {
-                person.addresses
+                person
+                    .addresses
                     .iter()
                     .enumerate()
                     .map(|(index, address)| {

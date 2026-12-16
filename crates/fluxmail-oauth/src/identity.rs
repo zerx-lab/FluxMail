@@ -132,7 +132,11 @@ fn lookup(
         Identity::JmapSession { url } => {
             let body = http.get(url, &format!("Bearer {access_token}"))?;
             let session: JmapSession = parse(&body)?;
-            Ok(session.username.as_deref().and_then(address).map(str::to_owned))
+            Ok(session
+                .username
+                .as_deref()
+                .and_then(address)
+                .map(str::to_owned))
         }
     }
 }
@@ -146,7 +150,9 @@ pub(crate) fn address(text: &str) -> Option<&str> {
 
 fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, AuthError> {
     if !body.trim_ascii_start().starts_with(b"{") {
-        return Err(invalid("the account lookup did not answer with a JSON object"));
+        return Err(invalid(
+            "the account lookup did not answer with a JSON object",
+        ));
     }
     serde_json::from_slice(body)
         .map_err(|error| invalid(format!("the account lookup did not answer JSON: {error}")))
