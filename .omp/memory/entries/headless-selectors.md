@@ -1,14 +1,14 @@
 ---
 id: headless-selectors
 kind: gotcha
-summary: Headless 测试:TSX 用 ephemeral;滑杆用 Tab 聚焦;Tabs 保留分组;非负 nth;文字 shows、选择器 matches;保存后等行标签;窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件
+summary: Headless 测试:TSX 用 ephemeral;滑杆与活动栏用 Tab 聚焦;Tabs 保留分组;非负 nth;文字 shows、选择器 matches;保存后等行标签;窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件
 anchors: [tests/appearance.rs, tests/mail.rs, tests/compose_advanced.rs, src/ui/switch.rs, src/ui/workbench.rs]
-verified: 2026-12-15
+verified: 2026-12-16
 ttl_days: 90
 ---
 
 ## 结论
-- NSH 0.9.0 活动栏把账户 Tab 放进 ContextMenu 的 trigger 时，Headless 实测每项各占一个 Tab 停靠点，方向键不能切换。让 Tab 直接属于 Tabs，菜单锚在内部图标上，由 Tab 转发右键。用 `tests/mail.rs` 的方向键路径和 `tests/folders.rs` 的右键路径一起验证。
+- NSH 0.9.0 活动栏的 Tab 直接放在 Tabs 下，包进 ContextMenu trigger 会拆散方向键导航。Headless 的 `press` 点设置只切页面，不给标签键盘焦点；用 Tab 进入组后再按方向键、Home。
 - `nsh_base::slider` 的角色是 `AccessibilityRole::Adjustable`,选择器写 `role:adjustable[名称]`,`role:slider` 匹配不到。
 - NSH 0.9.0 桌面 Headless 的 `press` 滑杆拇指不会赋予键盘焦点(`headless/mod.rs` 的 `press_payload`)，先用 Tab / Shift+Tab 聚焦再发 Home、End、方向键，否则数值不变。
 - `nav_page` 的页头动作在 Headless 里同时出现在应用页头与系统页头,`role:button[X]` 匹配 2 个,写 `>> nth=0`。
