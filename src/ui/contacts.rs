@@ -5,7 +5,6 @@ use nsh_core::{element::set_clipboard_text, prelude::*};
 
 use super::{
     ButtonSize, Icon, IconSize,
-    avatar::sender_avatar,
     button::{CopyFeedback, CopyState, copy_button},
     icon, person_avatar, star_color,
     tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE},
@@ -23,9 +22,10 @@ pub(crate) fn row(
         .items_center()
         .justify_start()
         .gap_3()
-        .px_2()
-        .py_2()
-        .when(!is_desktop(), |row| row.py_2p5())
+        .px_2p5()
+        .py_2p5()
+        .rounded(px(12.0))
+        .when(!is_desktop(), |row| row.py_3())
         .accessibility_label(move || {
             let detail = secondary();
             Some(
@@ -48,7 +48,7 @@ pub(crate) fn row(
                         .truncate()
                         .text_sm()
                         .when(!is_desktop(), |name| name.text_base())
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
                 .child(when(
@@ -73,7 +73,7 @@ pub(crate) fn identity(
 ) -> impl IntoElement {
     let avatar = photo.and_then(contact_photo).unwrap_or_else(|| {
         let initials = name.clone();
-        sender_avatar(move || initials.clone()).into_element()
+        super::avatar::hero_avatar(move || initials.clone()).into_element()
     });
     view()
         .flex_auto()
@@ -86,7 +86,7 @@ pub(crate) fn identity(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .min_h(ENVELOPE_AVATAR_SIZE)
+                .min_h(px(56.0))
                 .justify_center()
                 .gap_1()
                 .child(
@@ -109,7 +109,7 @@ pub(crate) fn contact_photo(photo: &fluxmail_proto::ContactPhoto) -> Option<AnyE
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(
         image(ImageSrc::from(format!("data:{media};base64,{data}")))
-            .size(ENVELOPE_AVATAR_SIZE)
+            .size(px(56.0))
             .rounded(px(ENVELOPE_AVATAR_SIZE.0 * 0.25))
             .overflow_hidden()
             .flex_shrink_0()

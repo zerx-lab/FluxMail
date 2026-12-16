@@ -75,6 +75,11 @@ pub(crate) fn person_avatar(name: impl Fn() -> String + 'static) -> AvatarElemen
     sized(name, LIST_AVATAR_SIZE)
 }
 
+/// A person's avatar at the head of their card, larger than a row's.
+pub(crate) fn hero_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
+    sized(name, px(56.0))
+}
+
 /// The avatar of a message's sender beside its envelope, larger than a
 /// row's.
 pub(crate) fn sender_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {

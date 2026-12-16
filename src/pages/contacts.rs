@@ -533,21 +533,59 @@ fn directory(
                     }
                 });
             }
-            view().px_2().py_0p5().child(
-                ui::contacts::row(
-                    title,
-                    secondary,
-                    move || id().is_some() && id() == book.selected.get(),
-                    move || id().is_some_and(|id| store.favorite(id)),
+            let letter = computed(move || {
+                let index = at.index();
+                results().and_then(|r| {
+                    let current = r.page.items.get(index)?.id;
+                    let first = |id| {
+                        r.page
+                            .items
+                            .iter()
+                            .find(|row| row.id == id)
+                            .map(display_name)
+                            .and_then(|name| name.chars().next())
+                            .map(|c| c.to_uppercase().to_string())
+                    };
+                    let current = first(current)?;
+                    let previous = index
+                        .checked_sub(1)
+                        .and_then(|index| r.page.items.get(index))
+                        .map(|row| row.id)
+                        .and_then(first);
+                    (previous.as_ref() != Some(&current)).then_some(current)
+                })
+            });
+            view()
+                .px_2()
+                .child(when(
+                    move || letter.get().is_some(),
+                    move || {
+                        view()
+                            .px_2()
+                            .pt_3()
+                            .pb_1()
+                            .child(ui::contacts::muted(move || {
+                                letter.get_untracked().unwrap_or_default()
+                            }))
+                    },
+                ))
+                .child(
+                    view().py_0p5().child(
+                        ui::contacts::row(
+                            title,
+                            secondary,
+                            move || id().is_some() && id() == book.selected.get(),
+                            move || id().is_some_and(|id| store.favorite(id)),
+                        )
+                        .element_ref(&handle)
+                        .on_press(move || {
+                            if !is_desktop() {
+                                search_handle.blur();
+                            }
+                            book.selected.set(untracked(id));
+                        }),
+                    ),
                 )
-                .element_ref(&handle)
-                .on_press(move || {
-                    if !is_desktop() {
-                        search_handle.blur();
-                    }
-                    book.selected.set(untracked(id));
-                }),
-            )
         },
     )
     .element_ref(&list_handle)
