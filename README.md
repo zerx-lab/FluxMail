@@ -28,53 +28,6 @@ Windows. Install the backend's development libraries before building.
 The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
 the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
 
-## Formal verification
-
-Install Task, Bun, Rust with rustup and Lean with elan. Run `task formal:setup` once to prepare cargo-hax
-and the shared Lake packages. Run `task formal` to check the memory index, policy models, extracted Rust
-contracts, proof dependencies and mutation counterexamples. Regular app builds need none of the proof tools.
-
-`hax.toml` lists the functions covered. `task formal:rust -- engine` checks outbox recovery and release,
-IMAP epoch and cursor decisions, contact recency, OAuth identity and CardDAV origin checks, unsubscribe
-and remote image policy, and backup version, identity and key ownership decisions. A missing account
-cannot turn an account-bound private key into a global key during restore. The restore skips that key
-and reports a warning. `task formal:rust -- storage` checks SQLite migration decisions and mailbox
-ownership gates. `task formal:rust -- protocol` checks attachment restrictions, their merge
-against the policy model, and both transfer restrictions after a blocked finding. The model proves
-that an arbitrary sequence of merges preserves existing restrictions.
-`task formal:memory` reads `.omp/memory/` directly in Lean. It checks metadata and anchor paths and proves
-that IDs, kinds and summaries match the index one-to-one. Review factual claims against their sources.
-There are no session hooks or Git-based expiry prompts.
-The same task checks policy models over classified inputs. The engine proofs relate those models to
-the extracted decisions. Parsing, DNS, transport, durable writes and the callers that act on each
-decision remain runtime boundaries. Lean also checks the SMTP final reply and retry decision,
-IMAP snapshot consistency, OAuth claim selection, CSS resource sequences and the reader's image
-sources. The cancellation proof covers requests during a pending poll. The migration proof covers
-failures before commit and either atomic outcome at interrupted commit. Key replacement compensates
-for a failed metadata write when the secret service accepts the recovery operation.
-
-A missing or malformed final SMTP reply leaves acceptance uncertain. Automatic retries stop because
-the same observation can mean either delivery or loss. Explicitly unverified or malformed identity
-verification claims prevent OAuth sign-in from falling back to a different identity source.
-
-Each scenario keeps independent propositions in `Spec/` and their proofs in `Verification/`.
-Every registered contract and extracted function needs a mutation with a Lean counterexample.
-The external audit checks empty templates and a single `MailboxId` wrapper over `i64` carried by
-outbox copies. Never edit generated files.
-Register new `Query`, `Command` and `Event` variants in `scripts/formal/features.ts` with their
-contracts or an external assumption and a regression test. `task formal` and `task formal:coverage`
-run the registered Rust tests by exact name and reject ignored or missing tests.
-The registry covers individual decisions. Existing operations without entries remain outside that guarantee.
-
-`task formal:dev` lists Rust and target changes since the fork from `origin/main` (or `HEAD`
-without that remote) and exits nonzero on differences. `task formal:coverage BASE=HEAD` re-extracts
-and checks changes in app and crate sources and build scripts. `task formal:guard -- BASE HEAD`
-compares protected files and project decisions. Both commands exit nonzero locally when review is needed.
-Pull requests require independent approval of the current revision for changes outside extraction
-or to protected baselines. Rerun both checks after approval. Push jobs report coverage gaps when a
-previous revision exists. Require `Lean memory and hax proofs` and `Protected specifications`
-in branch protection and restrict direct pushes. Approval cannot waive a missing contract or failed proof.
-
 ## Mail protocols and sign-in
 
 The native engine provides IMAP, POP3, JMAP, Gmail REST and Microsoft Graph through `fluxmail-proto`.
