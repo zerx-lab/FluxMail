@@ -164,6 +164,90 @@ fn read() -> MessageFlags {
     }
 }
 
+#[test]
+fn contact_scan_reads_mail_in_id_order_after_the_cursor() {
+    let (mut storage, account, inbox) = with_inbox();
+    let folder = |storage: &mut SqliteStorage, remote: &str, role| {
+        upsert(storage, account.id, &record(remote, role))
+            .mailbox
+            .id
+    };
+    let sent = folder(&mut storage, "Sent", MailboxRole::Sent);
+    let junk = folder(&mut storage, "Junk", MailboxRole::Junk);
+    let trash = folder(&mut storage, "Trash", MailboxRole::Trash);
+    let drafts = folder(&mut storage, "Drafts", MailboxRole::Drafts);
+    let scheduled = folder(&mut storage, "Scheduled", MailboxRole::Scheduled);
+    let memos = folder(&mut storage, "Memos", MailboxRole::Memos);
+
+    let mut drafted = message(3, 3);
+    drafted.flags.draft = true;
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![message(1, 1), message(2, 2), drafted, message(4, 4)],
+        )
+        .unwrap()
+        .added;
+    let [first, second, _, fourth] = added.as_slice() else {
+        panic!("unexpected inserted messages");
+    };
+    let sent_message = storage
+        .insert_messages(sent, vec![message(5, 5)])
+        .unwrap()
+        .added[0]
+        .clone();
+    let _ = storage.insert_messages(junk, vec![message(6, 6)]).unwrap();
+    let _ = storage.insert_messages(trash, vec![message(7, 7)]).unwrap();
+    let _ = storage
+        .insert_messages(drafts, vec![message(8, 8)])
+        .unwrap();
+    let _ = storage
+        .insert_messages(scheduled, vec![message(9, 9)])
+        .unwrap();
+    let _ = storage
+        .insert_messages(memos, vec![message(10, 10)])
+        .unwrap();
+
+    assert_eq!(
+        ids(&storage
+            .contact_mail(account.id, MessageId::new(0), 2)
+            .unwrap()),
+        [first.id, second.id]
+    );
+    assert_eq!(
+        ids(&storage.contact_mail(account.id, second.id, 2).unwrap()),
+        [fourth.id, sent_message.id]
+    );
+    assert!(
+        storage
+            .contact_mail(account.id, sent_message.id, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .contact_mail(account.id, MessageId::new(0), 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        storage.contact_scan_cursor(account.id).unwrap(),
+        MessageId::new(0)
+    );
+    storage
+        .set_contact_scan_cursor(account.id, second.id)
+        .unwrap();
+    assert_eq!(storage.contact_scan_cursor(account.id).unwrap(), second.id);
+    storage
+        .set_contact_scan_cursor(account.id, sent_message.id)
+        .unwrap();
+    assert_eq!(
+        storage.contact_scan_cursor(account.id).unwrap(),
+        sent_message.id
+    );
+}
+
 /// An in-memory storage with one account holding an inbox.
 fn with_inbox() -> (SqliteStorage, Account, MailboxId) {
     let mut storage = SqliteStorage::open_in_memory().unwrap();

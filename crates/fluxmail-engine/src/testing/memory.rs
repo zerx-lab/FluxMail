@@ -47,6 +47,7 @@ struct StorageData {
     proxy: Option<Proxy>,
     options: NetworkOptions,
     history_disabled: bool,
+    contact_scans: HashMap<AccountId, MessageId>,
     account_proxies: Vec<AccountProxy>,
     authorities: Vec<Authority>,
     smime_authorities: Vec<Authority>,
@@ -689,6 +690,23 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
+    fn contact_scan_cursor(&self, account: AccountId) -> Result<MessageId, StorageError> {
+        Ok(locked(&self.0)
+            .contact_scans
+            .get(&account)
+            .copied()
+            .unwrap_or_else(|| MessageId::new(0)))
+    }
+
+    fn set_contact_scan_cursor(
+        &mut self,
+        account: AccountId,
+        cursor: MessageId,
+    ) -> Result<(), StorageError> {
+        locked(&self.0).contact_scans.insert(account, cursor);
+        Ok(())
+    }
+
     fn accounts(&self) -> Result<Vec<Account>, StorageError> {
         Ok(locked(&self.0).accounts.clone())
     }
@@ -1166,6 +1184,41 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(changed)
+    }
+
+    fn contact_mail(
+        &self,
+        account: AccountId,
+        after: MessageId,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let mut found: Vec<&StoredMessage> = data
+            .messages
+            .iter()
+            .filter(|message| {
+                let summary = &message.summary;
+                if summary.account != account || summary.id <= after || summary.flags.draft {
+                    return false;
+                }
+                data.mailbox(summary.mailbox).is_some_and(|mailbox| {
+                    !matches!(
+                        mailbox.mailbox.role,
+                        MailboxRole::Junk
+                            | MailboxRole::Trash
+                            | MailboxRole::Drafts
+                            | MailboxRole::Scheduled
+                            | MailboxRole::Memos
+                    )
+                })
+            })
+            .collect();
+        found.sort_by_key(|message| message.summary.id);
+        Ok(found
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|message| message.summary.clone())
+            .collect())
     }
 
     fn messages(

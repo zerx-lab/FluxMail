@@ -1,5 +1,5 @@
-//! The address book: contacts kept here, contacts collected from the mail
-//! the person sent, and contacts synced with a CardDAV server (RFC 6352).
+//! The address book: contacts kept here, contacts collected from mail,
+//! and contacts synced with a CardDAV server (RFC 6352).
 
 use serde::{Deserialize, Serialize};
 
@@ -200,13 +200,14 @@ pub struct Contact {
     pub fields: ContactFields,
     /// The vCard `UID`, stable across devices and servers.
     pub uid: String,
-    /// The engine made this contact from a message the person sent or
-    /// answered, and the person has not saved it. Editing a collected
+    /// The engine made this contact from a message the person sent, received
+    /// or answered, and the person has not saved it. Editing a collected
     /// contact saves it.
     pub collected: bool,
-    /// How many messages the person sent to this contact.
+    /// How many messages exchanged with this contact were recorded.
     pub uses: u32,
-    /// When the person last sent it a message, in Unix seconds.
+    /// When a message exchanged with this contact was last recorded, in Unix
+    /// seconds.
     pub last_used: Option<i64>,
     /// The CardDAV address book the contact is synced with; `None` for a
     /// contact that exists on this device only.
@@ -222,13 +223,13 @@ pub enum ContactScope {
     Saved,
     /// Saved and collected contacts together.
     All,
-    /// Only contacts collected from sent mail.
+    /// Only contacts collected from mail.
     Collected,
     /// Saved contacts kept only on this device.
     Local,
     Account(AccountId),
     Group(ContactId),
-    /// Contacts the person has written to.
+    /// Contacts the person exchanges mail with.
     Frequent,
     /// Contacts with these ids, in the requested sort order.
     Ids(Vec<ContactId>),

@@ -60,9 +60,20 @@ use crate::{
 /// [`dirty_messages`]: Storage::dirty_messages
 /// [`relocate_messages`]: Storage::relocate_messages
 pub trait Storage: Send {
-    /// Whether successful sends may contribute to recipient history on this device.
+    /// Whether mail may contribute to contact history on this device.
     fn remember_recipients(&self) -> Result<bool, StorageError>;
     fn set_remember_recipients(&mut self, enabled: bool) -> Result<(), StorageError>;
+
+    /// The account's message id through which contact history was scanned.
+    /// Zero when its history was never scanned.
+    fn contact_scan_cursor(&self, account: AccountId) -> Result<MessageId, StorageError>;
+
+    /// Moves the account's contact history scan cursor to `cursor`.
+    fn set_contact_scan_cursor(
+        &mut self,
+        account: AccountId,
+        cursor: MessageId,
+    ) -> Result<(), StorageError>;
 
     // Accounts
 
@@ -256,6 +267,16 @@ pub trait Storage: Send {
         &self,
         scope: MessageScope,
         before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Up to `limit` messages of `account` with id greater than `after`,
+    /// oldest first. Drafts (message flag or folder) and messages in junk,
+    /// trash, scheduled and memo folders are left out.
+    fn contact_mail(
+        &self,
+        account: AccountId,
+        after: MessageId,
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 

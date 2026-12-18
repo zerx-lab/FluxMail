@@ -19,6 +19,7 @@ pub mod card_dav_setting;
 pub mod certificate_pin;
 pub mod contact;
 pub mod contact_preference;
+pub mod contact_scan;
 pub mod directory;
 pub mod dkim_key;
 pub mod duplicate_id;

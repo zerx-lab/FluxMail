@@ -1,19 +1,20 @@
 //! The address book: the contacts a person keeps, the ones the engine
-//! collects from the mail they send, and the CardDAV server an account
-//! syncs them with.
+//! collects from mail, and the CardDAV server an account syncs them with.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, Bytes, CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail,
     ContactFields, ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource, ContactUrl,
-    EmailAddress, Event, ServerSettings,
+    EmailAddress, Event, MailboxRole, MessageId, MessageSummary, ServerSettings,
 };
 
 use super::Engine;
 use crate::driver;
+use crate::shared::Shared;
 use crate::vcard::{self, VCard};
 use crate::{
     ContactState, CryptoError, Error, OutboxEntry, RemoteError, RemoteErrorKind, SecretSlot,
@@ -24,6 +25,9 @@ mod queries;
 mod sync;
 
 pub(crate) use sync::sync_account;
+
+/// How many messages one history scan step reads.
+const CONTACT_SCAN_BATCH: u32 = 200;
 
 /// How long a name, an organization or a login name may be, in characters.
 const MAX_TEXT: usize = 512;
@@ -1225,6 +1229,217 @@ fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Re
         }
     }
     Ok(())
+}
+
+/// Records the people in messages that reached the account: the sender,
+/// recipients and copied addresses of each message get a use now. A person
+/// without a contact gets a collected one, then subscribers are notified.
+/// The person's own addresses and messages in junk, trash, drafts,
+/// scheduled and memo folders are not collected.
+pub(crate) fn collect_arrivals(
+    shared: &Arc<Shared>,
+    account: AccountId,
+    arrivals: &[MessageId],
+    now: i64,
+) -> Result<(), Error> {
+    if arrivals.is_empty() {
+        return Ok(());
+    }
+    let mut storage = shared.lock()?;
+    if !storage.remember_recipients()? {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    let summaries: Vec<MessageSummary> = storage
+        .summaries(arrivals)?
+        .into_iter()
+        .filter(|summary| summary.account == account && !summary.flags.draft)
+        .filter(|summary| seen.insert(summary.id))
+        .collect();
+    let mut visible = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let skip = match storage.mailbox(summary.mailbox)? {
+            Some(mailbox) => excluded_mailbox(mailbox.mailbox.role),
+            None => true,
+        };
+        if !skip {
+            visible.push(summary);
+        }
+    }
+    if record_messages(&mut *storage, &visible, now, Collection::Count)? {
+        storage.publish(Event::ContactsChanged);
+    }
+    Ok(())
+}
+
+/// Reads the next batch of the account's mail history into collected
+/// contacts. Existing contacts are left as they are: history only adds the
+/// people it never saw. Returns whether another batch may follow.
+pub(crate) fn scan_history(
+    shared: &Arc<Shared>,
+    account: AccountId,
+    now: i64,
+) -> Result<bool, Error> {
+    let mut storage = shared.lock()?;
+    if !storage.remember_recipients()? {
+        return Ok(false);
+    }
+    let cursor = storage.contact_scan_cursor(account)?;
+    let messages = storage.contact_mail(account, cursor, CONTACT_SCAN_BATCH)?;
+    let Some(last) = messages.last().map(|message| message.id) else {
+        return Ok(false);
+    };
+    let full = messages.len() == usize::try_from(CONTACT_SCAN_BATCH).unwrap_or(usize::MAX);
+    let changed = record_messages(&mut *storage, &messages, now, Collection::Seed)?;
+    storage.set_contact_scan_cursor(account, last)?;
+    if changed {
+        storage.publish(Event::ContactsChanged);
+    }
+    Ok(full)
+}
+
+#[derive(Clone, Copy)]
+enum Collection {
+    /// A new message: count another use for each person.
+    Count,
+    /// Mail history: only add people without a contact.
+    Seed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContactUpdate {
+    /// Create a collected contact for the address.
+    Add,
+    /// Add one use to the contact that already holds the address.
+    Count,
+    /// Leave the contact that already holds the address unchanged.
+    Keep,
+}
+
+/// Chooses how a new message or a piece of mail history treats one person.
+/// A person without a contact is always added; history leaves existing
+/// contacts as they are, while a new message adds a use.
+fn contact_update(collection: Collection, existing: bool) -> ContactUpdate {
+    match (collection, existing) {
+        (_, false) => ContactUpdate::Add,
+        (Collection::Count, true) => ContactUpdate::Count,
+        (Collection::Seed, true) => ContactUpdate::Keep,
+    }
+}
+
+fn excluded_mailbox(role: MailboxRole) -> bool {
+    matches!(
+        role,
+        MailboxRole::Junk
+            | MailboxRole::Trash
+            | MailboxRole::Drafts
+            | MailboxRole::Scheduled
+            | MailboxRole::Memos
+    )
+}
+
+fn own_addresses(storage: &dyn Storage) -> Result<HashSet<String>, Error> {
+    let mut own: HashSet<String> = storage
+        .accounts()?
+        .into_iter()
+        .map(|account| account.address.as_str().to_lowercase())
+        .collect();
+    own.extend(
+        storage
+            .identities(None)?
+            .into_iter()
+            .map(|identity| identity.address.as_str().to_lowercase()),
+    );
+    Ok(own)
+}
+
+fn clean_name(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty() && name.chars().count() <= MAX_TEXT)
+        .map(str::to_owned)
+}
+
+fn record_messages(
+    storage: &mut dyn Storage,
+    summaries: &[MessageSummary],
+    now: i64,
+    collection: Collection,
+) -> Result<bool, Error> {
+    let own = own_addresses(storage)?;
+    let mut changed = false;
+    for summary in summaries {
+        if summary.flags.draft {
+            continue;
+        }
+        let at = match collection {
+            Collection::Count => now,
+            Collection::Seed => summary.date,
+        };
+        let mut people: Vec<(&str, Option<String>)> = Vec::new();
+        for person in summary
+            .from
+            .iter()
+            .chain(summary.to.iter())
+            .chain(summary.cc.iter())
+        {
+            let address = person.address.trim();
+            if address.is_empty()
+                || people
+                    .iter()
+                    .any(|(known, _)| known.eq_ignore_ascii_case(address))
+            {
+                continue;
+            }
+            people.push((address, clean_name(person.name.as_deref())));
+        }
+        for (address, name) in people {
+            if own.contains(&address.to_lowercase()) {
+                continue;
+            }
+            let existing = holder(storage, address)?;
+            match (contact_update(collection, existing.is_some()), existing) {
+                (ContactUpdate::Count, Some(mut stored)) => {
+                    stored.contact.uses = stored.contact.uses.saturating_add(1);
+                    stored.contact.last_used = Some(at);
+                    if stored.contact.collected
+                        && stored.contact.fields.name.is_empty()
+                        && let Some(name) = name
+                    {
+                        stored.contact.fields.name = name;
+                    }
+                    storage.update_contact(&stored)?;
+                }
+                (ContactUpdate::Add, None) => {
+                    let fields = ContactFields {
+                        name: name.unwrap_or_default(),
+                        emails: vec![ContactEmail {
+                            address: address.to_owned(),
+                            label: None,
+                        }],
+                        ..ContactFields::default()
+                    };
+                    storage.insert_contact(&StoredContact {
+                        contact: Contact {
+                            id: ContactId::new(0),
+                            fields,
+                            uid: new_uid()?,
+                            collected: true,
+                            uses: 1,
+                            last_used: Some(at),
+                            source: None,
+                        },
+                        link: None,
+                        vcard: None,
+                        members: None,
+                        state: ContactState::Clean,
+                    })?;
+                }
+                _ => continue,
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// Records that the person sent `entry`: every recipient, and the sender of

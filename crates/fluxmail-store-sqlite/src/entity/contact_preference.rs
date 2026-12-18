@@ -1,4 +1,4 @@
-//! Per-device recipient history policy. No row means history is enabled.
+//! Per-device mail contact collection policy. No row means collection is enabled.
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]

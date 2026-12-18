@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, MailboxRole, SyncState};
+use fluxmail_proto::{
+    AccountId, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageId, SyncState,
+};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authorize, contacts, outgoing, reminders, rules};
@@ -351,7 +353,9 @@ impl Worker<'_> {
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
         }
-        self.run_local_rules();
+        let arrivals = self.signals.take_arrivals();
+        self.run_local_rules(arrivals.clone());
+        self.collect_contacts(&arrivals);
         self.end_answered_reminders();
         if full && !self.drain_outbox() {
             return;
@@ -367,6 +371,7 @@ impl Worker<'_> {
                 self.transient_limits = 0;
                 if full {
                     self.schedule_polls();
+                    self.scan_contacts();
                     self.shared
                         .set_state(account, SyncState::Idle, self.signals);
                     self.start_listener();
@@ -477,8 +482,7 @@ impl Worker<'_> {
     /// Applies the account's own rules and automatic reply (see
     /// [`rules::local`]) to the mail the round found, over the round's
     /// connection when a message has to be read from the server.
-    fn run_local_rules(&mut self) {
-        let arrivals = self.signals.take_arrivals();
+    fn run_local_rules(&mut self, arrivals: Vec<MessageId>) {
         if arrivals.is_empty() {
             return;
         }
@@ -490,6 +494,37 @@ impl Worker<'_> {
         match rules::local::arrival::run(shared, signals, account, arrivals, &mut source) {
             Ok(()) | Err(Error::SyncStopped) => {}
             Err(error) => log::warn!("account {account}: cannot run its rules: {error}"),
+        }
+    }
+
+    /// Records the people in messages that just arrived as collected
+    /// contacts. Bookkeeping: a failure is logged and does not fail the round.
+    fn collect_contacts(&mut self, arrivals: &[MessageId]) {
+        if arrivals.is_empty() || self.signals.is_stopped() {
+            return;
+        }
+        let account = self.ctx.account;
+        let now = self.shared.clock.now();
+        if let Err(error) = contacts::collect_arrivals(self.shared, account, arrivals, now) {
+            log::warn!("account {account}: cannot record arrived mail as contacts: {error}");
+        }
+    }
+
+    /// Reads the account's mail history into collected contacts until the
+    /// history is caught up. Bookkeeping: a failure is logged and does not
+    /// fail the round.
+    fn scan_contacts(&mut self) {
+        let account = self.ctx.account;
+        let now = self.shared.clock.now();
+        while !self.signals.is_stopped() {
+            match contacts::scan_history(self.shared, account, now) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    log::warn!("account {account}: cannot scan mail history for contacts: {error}");
+                    return;
+                }
+            }
         }
     }
 

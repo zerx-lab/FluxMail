@@ -177,6 +177,20 @@ impl Storage for SqliteStorage {
             .run(move |db| contacts::set_remember_recipients(db, enabled))
     }
 
+    fn contact_scan_cursor(&self, account: AccountId) -> Result<MessageId, StorageError> {
+        self.worker
+            .run(move |db| contacts::contact_scan_cursor(db, account))
+    }
+
+    fn set_contact_scan_cursor(
+        &mut self,
+        account: AccountId,
+        cursor: MessageId,
+    ) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| contacts::set_contact_scan_cursor(db, account, cursor))
+    }
+
     // Accounts
 
     fn accounts(&self) -> Result<Vec<Account>, StorageError> {
@@ -385,6 +399,16 @@ impl Storage for SqliteStorage {
     ) -> Result<Vec<MessageSummary>, StorageError> {
         self.worker
             .run(move |db| messages::page(db, scope, before, limit))
+    }
+
+    fn contact_mail(
+        &self,
+        account: AccountId,
+        after: MessageId,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker
+            .run(move |db| messages::contact_mail(db, account, after, limit))
     }
 
     fn newest_refs(&self, mailbox: MailboxId, limit: u32) -> Result<Vec<MessageRef>, StorageError> {

@@ -6,8 +6,8 @@ use fluxmail_proto::{
 
 use super::*;
 use crate::driver::store::tests::NativeGrant;
-use crate::engine::rig::{Rig, server};
-use crate::testing::{MailBook, PASSWORD, unseen};
+use crate::engine::rig::{Rig, is_idle, server};
+use crate::testing::{MailBook, PASSWORD, manual_sync, unseen};
 use crate::{RemoteErrorKind, SecretSlot, Secrets, TokenPurpose};
 
 const BOOK: &str = "/dav/ada/contacts/";
@@ -1941,7 +1941,13 @@ fn a_graph_accounts_contacts_failing_leaves_its_mail_syncing() {
         .mail_book
         .put(MAIL_BOOK, "b1/a", &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
-    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+    let visible = contacts(&rig);
+    let saved: Vec<&str> = visible
+        .iter()
+        .filter(|contact| !contact.collected)
+        .map(|contact| contact.fields.name.as_str())
+        .collect();
+    assert_eq!(saved, ["Ada"]);
 }
 
 #[test]
@@ -1955,5 +1961,297 @@ fn a_graph_account_cannot_make_a_contact_group() {
     assert!(
         matches!(&refused, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unsupported),
         "{refused:?}"
+    );
+}
+
+fn addresses_of(found: &[Contact]) -> Vec<String> {
+    let mut addresses: Vec<String> = found
+        .iter()
+        .flat_map(|contact| {
+            contact
+                .fields
+                .emails
+                .iter()
+                .map(|email| email.address.to_lowercase())
+        })
+        .collect();
+    addresses.sort_unstable();
+    addresses
+}
+
+#[test]
+fn mail_history_fills_collected_contacts_once() {
+    let fx = server();
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <bob@example.org>\r\nTo: Ada <ada@example.com>, Carol <carol@example.org>\r\nCc: Dave <dave@example.org>\r\nSubject: Plans\r\n\r\nhi",
+        unseen(),
+    );
+    let rig = Rig::new(fx);
+    let found = contacts(&rig);
+    assert_eq!(
+        addresses_of(&found),
+        ["bob@example.org", "carol@example.org", "dave@example.org"]
+    );
+    assert!(
+        found
+            .iter()
+            .all(|contact| contact.collected && contact.uses == 1)
+    );
+    assert_eq!(
+        found
+            .iter()
+            .find(|contact| contact.fields.emails[0].address == "bob@example.org")
+            .map(|contact| contact.fields.name.as_str()),
+        Some("Bob")
+    );
+
+    // A later round and a restart neither rescan nor add uses.
+    rig.sync();
+    let again = contacts(&rig);
+    assert_eq!(addresses_of(&again), addresses_of(&found));
+    assert!(
+        again
+            .iter()
+            .all(|contact| contact.collected && contact.uses == 1)
+    );
+    let rig = rig.restart();
+    assert!(
+        contacts(&rig)
+            .iter()
+            .all(|contact| contact.collected && contact.uses == 1)
+    );
+}
+
+#[test]
+fn a_new_message_collects_its_sender_recipients_and_copies() {
+    let rig = Rig::new(server());
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: Eve <eve@example.org>\r\nTo: Ada <ada@example.com>, eve@example.org\r\nCc: Carol <carol@example.org>, eve@example.org\r\nSubject: One\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    let found = contacts(&rig);
+    assert_eq!(
+        addresses_of(&found),
+        ["carol@example.org", "eve@example.org"]
+    );
+    let eve = found
+        .iter()
+        .find(|contact| contact.fields.emails[0].address == "eve@example.org")
+        .unwrap();
+    assert!(eve.collected);
+    assert_eq!(eve.uses, 1);
+
+    // A later message counts again, once.
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: Eve <eve@example.org>\r\nTo: ada@example.com\r\nSubject: Two\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    let found = contacts(&rig);
+    let uses = |address: &str| {
+        found
+            .iter()
+            .find(|contact| contact.fields.emails[0].address == address)
+            .map(|contact| contact.uses)
+    };
+    assert_eq!(uses("eve@example.org"), Some(2));
+    assert_eq!(uses("carol@example.org"), Some(1));
+    assert_eq!(uses("ada@example.com"), None);
+}
+
+#[test]
+fn turning_off_remembering_contacts_stops_collection_and_keeps_records() {
+    let rig = Rig::new(server());
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: One\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    assert_eq!(addresses_of(&contacts(&rig)), ["bob@example.org"]);
+
+    rig.engine
+        .execute(Command::SetRememberRecipients { enabled: false })
+        .unwrap();
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: Carol <carol@example.org>\r\nTo: ada@example.com\r\nSubject: Two\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    let found = contacts(&rig);
+    assert_eq!(addresses_of(&found), ["bob@example.org"]);
+    assert_eq!(found[0].uses, 1);
+    let cursor = rig.fx.storage.contact_scan_cursor(rig.account).unwrap();
+
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: Carol <carol@example.org>\r\nTo: ada@example.com\r\nSubject: Three\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    assert_eq!(
+        rig.fx.storage.contact_scan_cursor(rig.account).unwrap(),
+        cursor,
+        "a disabled scan leaves its cursor in place"
+    );
+
+    rig.engine
+        .execute(Command::SetRememberRecipients { enabled: true })
+        .unwrap();
+    rig.sync();
+    assert_eq!(
+        addresses_of(&contacts(&rig)),
+        ["bob@example.org", "carol@example.org"]
+    );
+}
+
+#[test]
+fn a_disabled_history_setting_leaves_old_mail_uncollected() {
+    let mut fx = server();
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Old\r\n\r\nhi",
+        unseen(),
+    );
+    fx.storage.set_remember_recipients(false).unwrap();
+    let mut rig = Rig::new(fx);
+    assert!(contacts(&rig).is_empty());
+    assert_eq!(
+        rig.fx.storage.contact_scan_cursor(rig.account).unwrap(),
+        MessageId::new(0)
+    );
+
+    rig.fx.storage.set_remember_recipients(true).unwrap();
+    rig.sync();
+    assert_eq!(addresses_of(&contacts(&rig)), ["bob@example.org"]);
+}
+
+#[test]
+fn excluded_folders_do_not_contribute_contacts() {
+    let fx = server();
+    for (name, role, address) in [
+        ("Junk", MailboxRole::Junk, "junk@example.org"),
+        ("Trash", MailboxRole::Trash, "trash@example.org"),
+        ("Drafts", MailboxRole::Drafts, "drafts@example.org"),
+        ("Scheduled", MailboxRole::Scheduled, "scheduled@example.org"),
+        ("Memos", MailboxRole::Memos, "memos@example.org"),
+    ] {
+        fx.server.add_mailbox(name, Some(role));
+        fx.server.deliver_raw(
+            name,
+            format!("From: {address}\r\nTo: ada@example.com\r\nSubject: Ignored\r\n\r\nhi")
+                .as_bytes(),
+            unseen(),
+        );
+    }
+    fx.server.deliver_raw(
+        "Archive",
+        b"From: Keep <keep@example.org>\r\nTo: ada@example.com\r\nSubject: Kept\r\n\r\nhi",
+        unseen(),
+    );
+    let rig = Rig::new(fx);
+    assert_eq!(addresses_of(&contacts(&rig)), ["keep@example.org"]);
+
+    rig.fx.server.deliver_raw(
+        "Junk",
+        b"From: Later <later@example.org>\r\nTo: ada@example.com\r\nSubject: Junk\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    assert_eq!(addresses_of(&contacts(&rig)), ["keep@example.org"]);
+}
+
+#[test]
+fn history_does_not_rewrite_an_existing_holder() {
+    let mut fx = server();
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: One\r\n\r\nhi",
+        unseen(),
+    );
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Robert <robert@example.org>\r\nTo: ada@example.com\r\nSubject: Two\r\n\r\nhi",
+        unseen(),
+    );
+    fx.storage
+        .insert_contact(&stored(0, "Bob", "bob@example.org", true, 7, Some(123)))
+        .unwrap();
+    fx.storage
+        .insert_contact(&stored(
+            0,
+            "Robert",
+            "robert@example.org",
+            false,
+            4,
+            Some(456),
+        ))
+        .unwrap();
+    let rig = Rig::new(fx);
+    let found = contacts(&rig);
+    assert_eq!(
+        addresses_of(&found),
+        ["bob@example.org", "robert@example.org"]
+    );
+    let bob = found
+        .iter()
+        .find(|contact| contact.fields.emails[0].address == "bob@example.org")
+        .unwrap();
+    assert!(bob.collected);
+    assert_eq!(bob.uses, 7);
+    assert_eq!(bob.last_used, Some(123));
+    let robert = found
+        .iter()
+        .find(|contact| contact.fields.emails[0].address == "robert@example.org")
+        .unwrap();
+    assert!(!robert.collected);
+    assert_eq!(robert.fields.name, "Robert");
+    assert_eq!(robert.uses, 4);
+    assert_eq!(robert.last_used, Some(456));
+}
+
+#[test]
+fn history_scans_every_batch_until_it_is_caught_up() {
+    let fx = server();
+    let account = fx.configured_account("ada@example.com").id;
+    let total = CONTACT_SCAN_BATCH + 5;
+    for index in 0..total {
+        fx.server.deliver_raw(
+            "INBOX",
+            format!(
+                "From: P{index} <p{index}@example.org>\r\nTo: ada@example.com\r\nSubject: M{index}\r\n\r\nhi"
+            )
+            .as_bytes(),
+            unseen(),
+        );
+    }
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(300));
+    let events = engine.subscribe();
+    release.send(()).unwrap();
+    let rig = Rig {
+        fx,
+        engine,
+        events,
+        account,
+    };
+    rig.until(is_idle);
+    let found = contacts(&rig);
+    assert_eq!(found.len(), usize::try_from(total).unwrap_or(usize::MAX));
+    assert_eq!(
+        found
+            .iter()
+            .filter(|contact| contact.collected && contact.uses == 1)
+            .count(),
+        usize::try_from(total).unwrap_or(usize::MAX)
+    );
+    assert_eq!(
+        rig.fx.storage.contact_scan_cursor(rig.account).unwrap(),
+        MessageId::new(i64::from(total))
     );
 }

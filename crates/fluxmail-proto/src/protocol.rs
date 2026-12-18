@@ -259,7 +259,7 @@ pub enum Query {
     ContactsByEmail { address: String },
     /// Configured accounts that can hold a newly added contact now.
     ContactAccounts,
-    /// Local recipient history policy, independent of address book sync.
+    /// Local mail contact collection policy, independent of address book sync.
     RememberRecipients,
     /// One contact. Refused with
     /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
@@ -1045,7 +1045,7 @@ pub enum Command {
     RemoveContact {
         id: ContactId,
     },
-    /// Enable or disable recipient history for future sends. Retains existing records.
+    /// Enable or disable collecting contacts from mail history. Retains existing records.
     SetRememberRecipients {
         enabled: bool,
     },

@@ -10,7 +10,7 @@ use fluxmail_engine::{
 };
 use fluxmail_proto::{
     AccountId, CardDavSettings, Contact, ContactAddress, ContactDate, ContactFields, ContactId,
-    ContactPhoto, ContactSource, ContactSummary, ContactUrl,
+    ContactPhoto, ContactSource, ContactSummary, ContactUrl, MessageId,
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
@@ -43,6 +43,35 @@ pub(crate) fn set_remember_recipients(
     .on_conflict(
         OnConflict::column(Column::Id)
             .update_column(Column::RememberRecipients)
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .map_err(backend)?;
+    Ok(())
+}
+
+pub(crate) fn contact_scan_cursor(
+    db: &DatabaseConnection,
+    account: AccountId,
+) -> Result<MessageId, StorageError> {
+    use crate::entity::contact_scan::Entity;
+    let row = Entity::find_by_id(account.get()).one(db).map_err(backend)?;
+    Ok(MessageId::new(row.map_or(0, |row| row.last_message_id)))
+}
+
+pub(crate) fn set_contact_scan_cursor(
+    db: &DatabaseConnection,
+    account: AccountId,
+    cursor: MessageId,
+) -> Result<(), StorageError> {
+    use crate::entity::contact_scan::{ActiveModel, Column, Entity};
+    Entity::insert(ActiveModel {
+        account_id: Set(account.get()),
+        last_message_id: Set(cursor.get()),
+    })
+    .on_conflict(
+        OnConflict::column(Column::AccountId)
+            .update_column(Column::LastMessageId)
             .to_owned(),
     )
     .exec_without_returning(db)

@@ -595,7 +595,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         GENERATED ALWAYS AS (CASE WHEN json_valid(sender) THEN json_extract(sender, '$.address') END) VIRTUAL;
      CREATE INDEX messages_by_sender_date ON messages (sender_address, date, id) WHERE draft = 0;",
     "ALTER TABLE messages ADD COLUMN unsubscribe_hint INTEGER;",
+    CONTACT_SCAN_STEP,
 ];
+
+/// Schema step of collected contacts from mail history: how far each
+/// account's messages were read into contact history.
+const CONTACT_SCAN_STEP: &str = "CREATE TABLE contact_scans (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+        last_message_id INTEGER NOT NULL
+    ) STRICT;";
 
 /// Schema step of the transfer slice (backup, export and new mail
 /// settings): `mailbox_notifications` (whether a folder announces its new
@@ -835,6 +843,10 @@ enum MigrationStep {
 
 // The transaction stays owned by apply until the only committing transition.
 // Any failed action (including SQLite auto-rollback on disk full) stops the chain.
+#[expect(
+    clippy::question_mark,
+    reason = "keeps the migration proof step explicit"
+)]
 fn after_step<E>(
     step: MigrationStep,
     contacts: bool,

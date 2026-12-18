@@ -253,6 +253,36 @@ pub(crate) fn cursor_of(
         .map_err(backend)
 }
 
+/// Up to `limit` messages of `account` with id greater than `after`, oldest
+/// first, leaving out drafts and junk, trash, scheduled and memo folders.
+pub(crate) fn contact_mail(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    after: MessageId,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    use message::Column;
+
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = summary_select()
+        .filter(mailbox::Column::AccountId.eq(account.get()))
+        .filter(Column::Id.gt(after.get()))
+        .filter(Column::Draft.eq(false))
+        .filter(mailbox::Column::Role.ne(role_text(MailboxRole::Junk)))
+        .filter(mailbox::Column::Role.ne(role_text(MailboxRole::Trash)))
+        .filter(mailbox::Column::Role.ne(role_text(MailboxRole::Drafts)))
+        .filter(mailbox::Column::Role.ne(role_text(MailboxRole::Scheduled)))
+        .filter(mailbox::Column::Role.ne(role_text(MailboxRole::Memos)))
+        .order_by_asc(Column::Id)
+        .limit(u64::from(limit))
+        .into_model::<SummaryRow>()
+        .all(db)
+        .map_err(backend)?;
+    summaries(rows)
+}
+
 /// Up to `limit` messages of `scope`, newest first, after `before`. A
 /// `before` that does not exist yields none.
 pub(crate) fn page(

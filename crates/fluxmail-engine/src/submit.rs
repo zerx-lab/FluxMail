@@ -172,19 +172,15 @@ pub enum SmtpFinalReply<R, E> {
 
 /// Classifies a complete reply or a failure while writing the final transfer
 /// or waiting for its reply. Such a failure leaves acceptance unconfirmed.
-#[expect(
-    clippy::manual_range_contains,
-    reason = "hax extracts scalar comparisons directly"
-)]
 pub fn smtp_final_reply<R, E>(
     observed: Result<(u16, R), E>,
     transfer: SmtpTransfer,
 ) -> SmtpFinalReply<R, E> {
     match observed {
         Ok((code, reply)) => {
-            if 200 <= code && code < 300 {
+            if (200..300).contains(&code) {
                 SmtpFinalReply::Accepted
-            } else if 400 <= code && code < 600 {
+            } else if (400..600).contains(&code) {
                 match transfer {
                     SmtpTransfer::Burl if code == 554 => SmtpFinalReply::UrlRefused(reply),
                     _ => SmtpFinalReply::Refused(reply),

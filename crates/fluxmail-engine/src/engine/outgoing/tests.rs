@@ -2250,11 +2250,15 @@ fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
             "recipient@example.com"
         ]
     );
-    assert!(
-        found
-            .iter()
-            .all(|contact| contact.collected && contact.uses == 1)
-    );
+    let uses: Vec<(&str, u32)> = found
+        .iter()
+        .map(|contact| (contact.fields.emails[0].address.as_str(), contact.uses))
+        .collect();
+    assert!(found.iter().all(|contact| contact.collected));
+    assert!(uses.contains(&("recipient@example.com", 1)), "{uses:?}");
+    assert!(uses.contains(&("blind@example.org", 1)), "{uses:?}");
+    // The incoming original was already collected from mail history.
+    assert!(uses.contains(&("bob@example.org", 2)), "{uses:?}");
     let recipient = found
         .iter()
         .find(|contact| contact.fields.emails[0].address == "recipient@example.com")
@@ -2275,9 +2279,8 @@ fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
         .collect();
     assert!(uses.contains(&("recipient@example.com", 2)), "{uses:?}");
     assert!(uses.contains(&("blind@example.org", 2)), "{uses:?}");
-    assert!(uses.contains(&("bob@example.org", 1)), "{uses:?}");
-    // The ones written to most come first.
-    assert_eq!(found[0].uses, 2);
+    assert!(uses.contains(&("bob@example.org", 2)), "{uses:?}");
+    assert_eq!(found.len(), 3);
 
     // The person saving one of them keeps its uses.
     engine
@@ -2300,5 +2303,5 @@ fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
         .find(|contact| contact.fields.name == "Bob Smith")
         .unwrap();
     assert!(!bob.collected);
-    assert_eq!(bob.uses, 1);
+    assert_eq!(bob.uses, 2);
 }
