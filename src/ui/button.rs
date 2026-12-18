@@ -12,8 +12,8 @@ use super::{
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     provider::{EmailProvider, provider_mark},
     tokens::{
-        ACTIVITY_ITEM, DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
-        control_height, small_radius, touch_slop,
+        ACTIVITY_ITEM, DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH,
+        SEARCH_WIDTH, control_height, small_radius, touch_slop,
     },
     tooltip::tip,
 };
