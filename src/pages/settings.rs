@@ -1,7 +1,7 @@
 //! The settings: the accounts and the appearance. A tab of the workbench on
-//! the desktops, sections down its sidebar as an editor's settings are; a
-//! page over the sidebar or the welcome on phones and tablets, the sections
-//! as a segmented control.
+//! the desktops, sections down its sidebar as an editor's settings are; on
+//! phones and tablets a page over the sidebar or the welcome listing the
+//! sections, each opening its own page over that list.
 
 use nsh_core::prelude::*;
 
@@ -16,12 +16,13 @@ use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, SettingsSection, ensure_nav},
-    ui::{self, Icon, TabItem, TabsVariant, tab_item},
+    ui::{self, Icon, TabItem, TabsVariant, UiLabel, tab_item},
 };
 
-/// All built-in and dynamically registered settings sections.
-fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
-    let mut list: Vec<TabItem<SettingsSection>> = SettingsSection::ALL
+/// All built-in sections available here, then the dynamically registered
+/// ones (tracked): each with its icon and its name.
+fn section_entries(extensions: Extensions) -> Vec<(SettingsSection, Icon, UiLabel)> {
+    let mut list: Vec<(SettingsSection, Icon, UiLabel)> = SettingsSection::ALL
         .into_iter()
         .filter(|section| section.is_available())
         .map(|section| {
@@ -34,17 +35,32 @@ fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
                 SettingsSection::Translation => Icon::Languages,
             };
             let key = section.builtin_label().unwrap_or("settings.accounts");
-            tab_item(section, glyph, ui::UiLabel::Key(key))
+            (section, glyph, UiLabel::Key(key))
         })
         .collect();
     for ext in extensions.settings_sections() {
-        list.push(tab_item(
-            SettingsSection::Extension(ext.id),
-            ext.icon,
-            ext.label,
-        ));
+        list.push((SettingsSection::Extension(ext.id), ext.icon, ext.label));
     }
     list
+}
+
+/// The sections as the desktop tab's sidebar lists them.
+fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
+    section_entries(extensions)
+        .into_iter()
+        .map(|(section, glyph, label)| tab_item(section, glyph, label))
+        .collect()
+}
+
+/// A section's name: its page's title off the desktops.
+fn section_label(extensions: Extensions, section: SettingsSection) -> String {
+    match section {
+        SettingsSection::Extension(id) => extensions.settings_section(id).map_or_else(
+            || id.as_str().to_string(),
+            |s| s.label.resolve().to_string(),
+        ),
+        builtin => nsh_core::t!(builtin.builtin_label().unwrap_or("settings.accounts")),
+    }
 }
 
 /// Standalone hot-swappable settings tab surface (desktops).
@@ -85,6 +101,7 @@ fn settings_tab_view() -> impl IntoElement {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MobileOver {
     Settings,
+    SettingsSection,
     Contacts,
     ContactDetail,
     Extension(ExtensionId),
@@ -187,6 +204,9 @@ fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> Vec<MobileOv
     }
     if nav.settings_page_open() {
         stack.push(MobileOver::Settings);
+        if nav.settings_section_page_open() {
+            stack.push(MobileOver::SettingsSection);
+        }
     }
     if let Some(ext) = nav.extension_page() {
         stack.push(MobileOver::Extension(ext));
@@ -200,23 +220,34 @@ fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver) {
         MobileOver::Contacts => book.close(),
         MobileOver::ContactDetail => book.selected.set(None),
         MobileOver::Settings => nav.close_settings_page(),
+        MobileOver::SettingsSection => nav.close_settings_section_page(),
         MobileOver::Extension(_) => nav.close_extension_page(),
     }
 }
 
-/// The settings' page content: the sections as a segmented control, the
-/// one shown under it.
-fn settings_page_content(nav: Nav, extensions: Extensions) -> impl IntoElement {
-    view()
-        .gap_6()
-        .child(ui::tab_list(
-            TabsVariant::Segmented,
-            "settings.title",
-            move || sections(extensions),
-            move || nav.settings_section(),
-            move |section| nav.select_settings_section(section),
-        ))
-        .child(section_body(nav, extensions, false))
+/// The settings' page off the desktops: a row per section, each opening
+/// the section's own page.
+fn settings_home(nav: Nav, extensions: Extensions) -> impl IntoElement {
+    ui::group(dynamic(move || {
+        let entries = section_entries(extensions);
+        let mut rows = Vec::with_capacity(entries.len() * 2);
+        for (index, (section, glyph, label)) in entries.into_iter().enumerate() {
+            if index > 0 {
+                rows.push(ui::row_divider().into_element());
+            }
+            rows.push(
+                ui::nav_row(glyph, move || label.resolve())
+                    .on_press(move || nav.open_settings(section))
+                    .into_element(),
+            );
+        }
+        view().children(rows)
+    }))
+}
+
+/// A section's page title off the desktops (tracked).
+fn section_title(nav: Nav, extensions: Extensions) -> impl Fn() -> String + Copy {
+    move || section_label(extensions, nav.settings_section())
 }
 
 /// A workspace's page title: its label, or its id once it is gone.
@@ -265,8 +296,12 @@ pub(crate) fn compact_over_pages() -> AnyElement {
                 .on_dismiss(move || book.selected.set(None)),
             MobileOver::Settings => ui::page(tr("settings.title"))
                 .back(move || nav.close_settings_page())
-                .fill(ui::reading_column(settings_page_content(nav, extensions)))
+                .fill(ui::reading_column(settings_home(nav, extensions)))
                 .on_dismiss(move || nav.close_settings_page()),
+            MobileOver::SettingsSection => ui::page(section_title(nav, extensions))
+                .back(move || nav.close_settings_section_page())
+                .fill(ui::reading_column(section_body(nav, extensions, false)))
+                .on_dismiss(move || nav.close_settings_section_page()),
             MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
                 .back(move || nav.close_extension_page())
                 .fill(ui::reading_column(workspace_content(extensions, id)))
@@ -293,7 +328,10 @@ fn wide_over_page(
             .overlay(super::contacts::mobile_detail(book)),
         MobileOver::Settings => ui::page(tr("settings.title"))
             .back(move || nav.close_settings_page())
-            .overlay(ui::reading_column(settings_page_content(nav, extensions))),
+            .overlay(ui::reading_column(settings_home(nav, extensions))),
+        MobileOver::SettingsSection => ui::page(section_title(nav, extensions))
+            .back(move || nav.close_settings_section_page())
+            .overlay(ui::reading_column(section_body(nav, extensions, false))),
         MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
             .back(move || nav.close_extension_page())
             .overlay(ui::reading_column(workspace_content(extensions, id))),
@@ -393,8 +431,9 @@ pub(crate) fn over_pages() -> impl IntoElement {
         .child(list)
 }
 
-/// The current section. The workbench shows it immediately with a heading;
-/// the standalone settings page fades in the section content.
+/// The current section. The workbench shows it with a heading; a section's
+/// own page off the desktops shows it under the page's title, the platform's
+/// push bringing it in.
 fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElement {
     dynamic(move || {
         let shown = nav.settings_section();
@@ -451,7 +490,7 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
             } else if titled {
                 ui::reading_column(content).into_element()
             } else {
-                ui::cross_fade(content).into_element()
+                content.into_element()
             }
         })
     })

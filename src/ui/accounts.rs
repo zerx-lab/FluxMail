@@ -88,6 +88,49 @@ pub(crate) fn identity(
         )
 }
 
+/// An account's head on its card where fingers press: its mark, its name,
+/// its address where the name is another, and where its sync stands.
+pub(crate) fn summary(
+    name: impl IntoReactive<SharedString>,
+    address: impl Fn() -> String + Copy + 'static,
+    has_name: impl Fn() -> bool + 'static,
+    sync: impl IntoReactive<SharedString>,
+    failed: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(provider_badge(address, ENVELOPE_AVATAR_SIZE))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(name)
+                        .truncate()
+                        .role(AccessibilityRole::Header)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(when(has_name, move || {
+                    text(address)
+                        .truncate()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
+                }))
+                .child(text(sync).text_xs().text_color(move || {
+                    if failed() {
+                        theme().destructive
+                    } else {
+                        theme().muted_foreground
+                    }
+                })),
+        )
+}
+
 pub(crate) fn property(label: &'static str, value: impl IntoElement) -> impl IntoElement {
     view()
         .flex_row()

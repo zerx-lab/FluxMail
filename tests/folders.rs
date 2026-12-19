@@ -60,6 +60,14 @@ fn phone(dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
+/// Back from the inbox list the app opens on to the mailbox sidebar.
+fn to_sidebar(app: &mut Headless) -> Result<(), String> {
+    app.wait_for("label:Search mail")?;
+    app.press("role:button[Back] >> nth=0")?;
+    app.wait_for("id:pane-sidebar >> role:tab[Inbox]")?;
+    Ok(())
+}
+
 fn storage(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
 }
@@ -290,6 +298,7 @@ fn phone_multi_account_sidebar_keeps_every_account_open() {
         local_folder(&mut cache, grace, "Receipts", MailboxRole::Other);
     }
     let mut app = phone(dir.path());
+    to_sidebar(&mut app).unwrap();
     app.wait_for(PROJECTS).unwrap();
     app.wait_for(RECEIPTS).unwrap();
 }
@@ -309,6 +318,7 @@ fn a_phone_goes_back_from_an_account_folder_to_every_accounts_mail() {
         local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
     }
     let mut app = phone(dir.path());
+    to_sidebar(&mut app).unwrap();
     app.wait_for(PROJECTS).unwrap();
     assert!(app.screen().selected(INBOX).unwrap());
 
@@ -947,6 +957,7 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
         .leak();
     });
     let mut app = phone_with_root(dir.path(), root);
+    to_sidebar(&mut app)?;
 
     app.wait_for(PROJECTS)?;
     app.press(PROJECTS)?;
@@ -956,9 +967,12 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
     app.wait_for(LIST)?;
 
     app.press_key("Control+,")?;
-    app.wait_for("role:tab[Accounts]")?;
+    app.wait_for("Your accounts")?;
     app.back()?;
-    app.wait_for_gone("role:tab[Accounts]", GONE)?;
+    app.wait_for_gone("Your accounts", GONE)?;
+    app.wait_for("role:button[Appearance]")?;
+    app.back()?;
+    app.wait_for_gone("role:button[Appearance]", GONE)?;
     app.wait_for_gone(LIST, GONE)?;
     app.wait_for(PROJECTS)?;
 
@@ -980,6 +994,7 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
 }
 
 fn open_standalone_correspondence(app: &mut Headless) -> Result<(), String> {
+    to_sidebar(app)?;
     app.wait_for("role:button[Contacts]")?;
     app.press("role:button[Contacts]")?;
     app.wait_for("role:button[Friend friend1@example.org]")?;
@@ -998,7 +1013,7 @@ fn opening_settings_dismisses_a_standalone_mail_page_on_a_phone() -> Result<(), 
     let mut app = phone(dir.path());
     open_standalone_correspondence(&mut app)?;
     app.press_key("Control+,")?;
-    app.wait_for("role:tab[Accounts]")?;
+    app.wait_for("Your accounts")?;
     if app
         .screen()
         .matches("text:Correspondence with friend1@example.org")?
@@ -1025,14 +1040,15 @@ fn escape_with_a_mobile_composer_over_settings_closes_only_the_composer() -> Res
     let dir = tempdir().unwrap();
     seed_configured_phone_account(dir.path());
     let mut app = phone(dir.path());
+    to_sidebar(&mut app)?;
     app.wait_for("role:button[Settings]")?;
     app.press_key("Control+,")?;
-    app.wait_for("role:tab[Accounts]")?;
+    app.wait_for("Your accounts")?;
     app.press_key("Control+n")?;
     app.wait_for("label:Subject")?;
     app.press_key("escape")?;
     app.wait_for_gone("label:Subject", GONE)?;
-    app.wait_for("role:tab[Accounts]")?;
+    app.wait_for("Your accounts")?;
     Ok(())
 }
 
@@ -1064,14 +1080,14 @@ fn a_phone_new_message_shortcut_follows_the_frontmost_page() -> Result<(), Strin
     let dir = tempdir().unwrap();
     seed_configured_phone_account(dir.path());
     let mut app = phone(dir.path());
-    app.wait_for("id:pane-sidebar >> text:Inbox")?;
+    to_sidebar(&mut app)?;
     app.press_key("Control+k")?;
     app.wait_for("text:Type a command")?;
     app.type_text("text:Type a command", "Contacts")?;
     app.press("role:option[Contacts]")?;
     app.wait_for("No contacts yet")?;
     app.press_key("Control+,")?;
-    app.wait_for("role:tab[Accounts]")?;
+    app.wait_for("Your accounts")?;
     app.press_key("Control+n")?;
     app.wait_for("label:Subject")?;
     Ok(())
@@ -1104,7 +1120,7 @@ fn a_palette_before_the_first_account_offers_no_mail_navigation() -> Result<(), 
         })
         .unwrap();
     let mut app = phone(dir.path());
-    app.wait_for("role:tab[Inbox]")?;
+    app.wait_for("label:Search mail")?;
     app.press_key("Control+k")?;
     app.wait_for(PALETTE)?;
     app.type_text(PALETTE, "Inbox")?;
@@ -1121,12 +1137,13 @@ fn a_phone_switches_back_to_a_held_composer_after_opening_a_new_one() -> Result<
     let dir = tempdir().unwrap();
     seed_configured_phone_account(dir.path());
     let mut app = phone(dir.path());
+    to_sidebar(&mut app)?;
     app.wait_for("role:button[Settings]")?;
     app.press_key("Control+n")?;
     app.wait_for(SUBJECT)?;
     app.type_text(SUBJECT, FIRST)?;
     app.press_key("Control+,")?;
-    app.wait_for("role:tab[Accounts]")?;
+    app.wait_for("Your accounts")?;
     app.press_key("Control+n")?;
     app.wait_for(SUBJECT)?;
     if app.screen().input_text(SUBJECT)? != Some("") {
@@ -1149,7 +1166,7 @@ fn a_phone_new_contact_shortcut_follows_contacts_over_a_suspended_composer() -> 
     let dir = tempdir().unwrap();
     seed_configured_phone_account(dir.path());
     let mut app = phone(dir.path());
-    app.wait_for("id:pane-sidebar >> text:Inbox")?;
+    to_sidebar(&mut app)?;
     app.press_key("Control+n")?;
     app.wait_for(SUBJECT)?;
     app.type_text(SUBJECT, "Draft")?;

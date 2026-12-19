@@ -59,6 +59,14 @@ fn phone(data_dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
+/// Back from the inbox list the app opens on to the mailbox sidebar.
+fn to_sidebar(app: &mut Headless) -> Result<(), String> {
+    app.wait_for("label:Search mail")?;
+    app.press("role:button[Back] >> nth=0")?;
+    app.wait_for(INBOX)?;
+    Ok(())
+}
+
 /// The app on an Android tablet held sideways, with room for its columns.
 fn tablet(data_dir: &Path) -> Headless {
     let mut config = EngineConfig {
@@ -728,9 +736,17 @@ fn a_phone_shows_one_column_and_the_way_back() {
     let dir = tempdir().unwrap();
     add_first_account(dir.path());
     let mut app = phone(dir.path());
-    app.wait_for(INBOX).unwrap();
+    // One column at a time: the unified inbox list opens, the sidebar a
+    // back away.
+    app.wait_for("label:Search mail").unwrap();
+    app.wait_for("No messages").unwrap();
+    assert!(!app.screen().matches(INBOX).unwrap());
+    assert!(!app.screen().matches(SENT).unwrap());
     assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
     assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
+
+    app.press("role:button[Back] >> nth=0").unwrap();
+    app.wait_for(INBOX).unwrap();
     assert!(!app.screen().shows("No messages"));
 
     app.press(SENT).unwrap();
@@ -750,15 +766,21 @@ fn a_phone_opens_the_settings_over_the_sidebar() {
     let dir = tempdir().unwrap();
     add_first_account(dir.path());
     let mut app = phone(dir.path());
-    app.wait_for(INBOX).unwrap();
+    to_sidebar(&mut app).unwrap();
 
     app.press(SETTINGS).unwrap();
 
-    app.wait_for("role:tab[Accounts]").unwrap();
+    // The sections first, each opening its own page.
+    app.wait_for("role:button[Accounts]").unwrap();
+    app.press("role:button[Accounts]").unwrap();
     app.wait_for("role:button[Remove grace@example.org]")
         .unwrap();
     app.back().unwrap();
-    app.wait_for_gone("role:tab[Accounts]", GONE).unwrap();
+    app.wait_for_gone("role:button[Remove grace@example.org]", GONE)
+        .unwrap();
+    app.wait_for("role:button[Accounts]").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("role:button[Accounts]", GONE).unwrap();
     app.wait_for(INBOX).unwrap();
 }
 
@@ -770,17 +792,17 @@ fn a_tablet_opens_the_settings_over_the_whole_window() {
     app.wait_for(INBOX).unwrap();
 
     app.press(SETTINGS).unwrap();
-    app.wait_for("role:tab[Accounts]").unwrap();
+    app.wait_for("role:button[Accounts]").unwrap();
     // Not squeezed into the sidebar's column: the mail under the page is
     // out of sight, and the sections sit in a column centred on the window.
     assert!(!app.screen().matches(INBOX).unwrap());
     assert_eq!(app.screen().count("role:button[Back]").unwrap(), 1);
-    let segmented = bounds(app.screen(), "role:tablist[Settings]");
-    let centre = segmented.origin.x.0 + segmented.size.width.0 / 2.0;
-    assert!((centre - 512.0).abs() < 1.0, "{segmented:?}");
+    let row = bounds(app.screen(), "role:button[Accounts]");
+    let centre = row.origin.x.0 + row.size.width.0 / 2.0;
+    assert!((centre - 512.0).abs() < 1.0, "{row:?}");
 
     app.press("role:button[Back]").unwrap();
-    app.wait_for_gone("role:tab[Accounts]", GONE).unwrap();
+    app.wait_for_gone("role:button[Accounts]", GONE).unwrap();
     app.wait_for(INBOX).unwrap();
 }
 
@@ -809,7 +831,7 @@ fn a_keyboard_on_a_tablet_reaches_the_commands() {
     app.wait_for(INBOX).unwrap();
 
     app.press_key("Control+,").unwrap();
-    app.wait_for("role:tab[Accounts]").unwrap();
+    app.wait_for("Your accounts").unwrap();
 
     // Asking for mail from the palette steps the settings aside.
     app.press_key("Control+k").unwrap();
@@ -820,7 +842,7 @@ fn a_keyboard_on_a_tablet_reaches_the_commands() {
     app.type_text(PALETTE_SEARCH, "Sent").unwrap();
     app.press("role:option[Sent]").unwrap();
     app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
-    app.wait_for_gone("role:tab[Accounts]", GONE).unwrap();
+    app.wait_for_gone("Your accounts", GONE).unwrap();
     app.wait_for("Messages you send show up here.").unwrap();
 }
 
@@ -1016,9 +1038,9 @@ mod over_page_regressions {
         app.press("role:checkbox[/First message/]")?;
         app.wait_for("1 selected")?;
         app.press(SETTINGS)?;
-        app.wait_for("role:tab[Accounts]")?;
+        app.wait_for("role:button[Accounts]")?;
         app.press_key("escape")?;
-        app.wait_for_gone("role:tab[Accounts]", GONE)?;
+        app.wait_for_gone("role:button[Accounts]", GONE)?;
         app.wait_for("1 selected")?;
         if app.screen().matches("role:button[Select messages]")? {
             return Err("Escape cleared the mail selection behind the settings page".into());
@@ -1031,16 +1053,16 @@ mod over_page_regressions {
         let dir = tempdir().unwrap();
         add_first_account(dir.path());
         let mut app = phone(dir.path());
-        app.wait_for(INBOX).unwrap();
+        to_sidebar(&mut app)?;
         app.press(SETTINGS)?;
-        app.wait_for("role:tab[Accounts]")?;
+        app.wait_for("role:button[Accounts]")?;
         app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
         app.wait_until(
             "the settings page centred over the window",
             GONE,
             |screen| {
                 screen
-                    .layout("role:tablist[Settings]")
+                    .layout("role:button[Accounts]")
                     .ok()
                     .flatten()
                     .is_some_and(|layout| {
@@ -1050,7 +1072,7 @@ mod over_page_regressions {
                     })
             },
         )?;
-        app.wait_for("role:tab[Accounts]")?;
+        app.wait_for("role:button[Accounts]")?;
         Ok(())
     }
 
@@ -1061,11 +1083,10 @@ mod over_page_regressions {
         let mut app = tablet(dir.path());
         app.wait_for(INBOX)?;
         app.press(SETTINGS)?;
-        app.wait_for("role:tab[Accounts]")?;
-        app.press("role:tab[Mail rules]")?;
+        app.wait_for("role:button[Mail rules]")?;
+        app.press("role:button[Mail rules]")?;
         app.wait_for("label:Reply message")?;
         app.set_viewport(Size::new(px(500.0), px(768.0)))?;
-        app.wait_for("role:tab[Mail rules]")?;
         app.wait_for("label:Reply message")?;
         Ok(())
     }
@@ -1196,14 +1217,13 @@ mod over_page_regressions {
         let dir = tempdir().unwrap();
         seed(dir.path(), false, &[("First message", "First body.")]);
         let mut app = phone(dir.path());
-        app.wait_for(INBOX)?;
-        app.press(INBOX)?;
+        app.wait_for("label:Search mail")?;
         app.wait_for("First message")?;
         app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
         app.press_key("Control+,")?;
-        app.wait_for("role:tab[Accounts]")?;
+        app.wait_for("Your accounts")?;
         app.set_viewport(Size::new(px(500.0), px(768.0)))?;
-        app.wait_for("role:tab[Accounts]")?;
+        app.wait_for("Your accounts")?;
         Ok(())
     }
 

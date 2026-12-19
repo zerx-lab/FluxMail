@@ -362,6 +362,15 @@ enum MailTarget {
     Folder(MailboxId, Option<GmailView>),
 }
 
+/// How deep the settings' pages stand off the desktops: closed, the list of
+/// sections, or a section's page pushed over that list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Closed,
+    Home,
+    Section,
+}
+
 /// A `Copy` handle to where the person is: the root makes it and hands it
 /// to the surfaces that read or change it.
 #[derive(Clone, Copy)]
@@ -373,7 +382,7 @@ pub(crate) struct Nav {
     active: Signal<Tab>,
     section: Signal<SettingsSection>,
     settings_account: Signal<Option<AccountId>>,
-    settings_page: Signal<bool>,
+    settings_page: Signal<SettingsPage>,
     extension_page: Signal<Option<ExtensionId>>,
     add_account: Signal<Option<AddStep>>,
     palette: Signal<bool>,
@@ -406,12 +415,18 @@ impl Nav {
         Self {
             mail_target: signal(MailTarget::Unified(Mailbox::Inbox)),
             mail_sidebar_open: signal(true),
-            columns: signal(ColumnVisibility::All),
+            // One column at a time: the app opens on the unified inbox's
+            // list, the sidebar a back away.
+            columns: signal(if crate::ui::is_compact() {
+                ColumnVisibility::DoubleColumn
+            } else {
+                ColumnVisibility::All
+            }),
             tabs: signal(vec![Tab::Mail]),
             active: signal(Tab::Mail),
             section: signal(SettingsSection::default()),
             settings_account: signal(None),
-            settings_page: signal(false),
+            settings_page: signal(SettingsPage::Closed),
             extension_page: signal(None),
             add_account: signal(None),
             palette: signal(false),
@@ -525,7 +540,7 @@ impl Nav {
                 None => MailTarget::Unified(Mailbox::Inbox),
             });
             self.extension_page.set(None);
-            self.settings_page.set(false);
+            self.settings_page.set(SettingsPage::Closed);
             self.active.set(Tab::Mail);
             self.show_message_list();
             self.pending_message.set(Some(message));
@@ -1021,8 +1036,8 @@ impl Nav {
         self.section.set(section);
     }
 
-    /// Opens the settings at `section`: their tab on the desktops, their
-    /// page over the sidebar or the welcome elsewhere.
+    /// Opens the settings at `section`: their tab on the desktops; off them
+    /// the section's page, pushed over the settings' list of sections.
     pub(crate) fn open_settings(self, section: SettingsSection) {
         batch(|| {
             self.section.set(section);
@@ -1032,8 +1047,22 @@ impl Nav {
             } else {
                 self.open_over_page();
                 self.extension_page.set(None);
-                self.settings_page.set(true);
+                self.settings_page.set(SettingsPage::Section);
             }
+        });
+    }
+
+    /// Opens the settings where they start: their tab on the desktops, at
+    /// the section last shown; off them the list of sections.
+    pub(crate) fn open_settings_home(self) {
+        if is_desktop() {
+            self.open_settings(self.section.get_untracked());
+            return;
+        }
+        batch(|| {
+            self.open_over_page();
+            self.extension_page.set(None);
+            self.settings_page.set(SettingsPage::Home);
         });
     }
 
@@ -1057,12 +1086,28 @@ impl Nav {
     /// Whether the settings' page is open over the others (phones and
     /// tablets; tracked).
     pub(crate) fn settings_page_open(self) -> bool {
-        self.settings_page.get()
+        self.settings_page.get() != SettingsPage::Closed
     }
 
-    /// Closes the settings' page (phones and tablets).
+    /// Whether a section's page is pushed over the settings' list of
+    /// sections (phones and tablets; tracked).
+    pub(crate) fn settings_section_page_open(self) -> bool {
+        self.settings_page.get() == SettingsPage::Section
+    }
+
+    /// Closes the settings' pages (phones and tablets).
     pub(crate) fn close_settings_page(self) {
-        self.settings_page.set(false);
+        self.settings_page.set(SettingsPage::Closed);
+    }
+
+    /// Goes back from a section's page to the list of sections (phones and
+    /// tablets).
+    pub(crate) fn close_settings_section_page(self) {
+        self.settings_page.update(|page| {
+            if *page == SettingsPage::Section {
+                *page = SettingsPage::Home;
+            }
+        });
     }
 
     /// Active dynamic workspace overlay on phones and tablets (tracked).
@@ -1341,7 +1386,7 @@ mod tests {
         config.data_dir = Some(dir.path().to_owned());
         config.environment.os = Os::Android;
         let mut app = Headless::start(config).unwrap();
-        app.wait_for("role:tab[Inbox]")?;
+        app.wait_for("label:Search mail")?;
 
         // A keyboard reaches the composer on a phone too.
         app.press_key("Control+n")?;
@@ -1506,6 +1551,10 @@ mod tests {
         config.environment.idiom = Idiom::Phone;
         let mut app = Headless::start(config).unwrap();
 
+        // The app opens on the inbox list; the sidebar is a back away.
+        app.wait_for("label:Search mail")?;
+        app.press("role:button[Back] >> nth=0")?;
+
         app.wait_for("Select Projects")?;
         app.press("Select Projects")?;
         app.wait_for_gone(PROJECTS, TIMEOUT)?;
@@ -1612,10 +1661,14 @@ mod tests {
         app.wait_for("Shortcut ran")?;
 
         app.press("role:button[Settings]")?;
-        app.wait_for("role:tab[Accounts]")?;
+        app.wait_for("Accent color")?;
         if app.screen().matches("text:Welcome to FluxMail")? {
             return Err("The provider's children stayed under the wide page".into());
         }
+        // The section's page goes back to the list of sections, and that to
+        // the welcome.
+        app.press("role:button[Back]")?;
+        app.wait_for("role:button[Appearance]")?;
         app.press("role:button[Back]")?;
         app.wait_for("Welcome to FluxMail")?;
         Ok(())

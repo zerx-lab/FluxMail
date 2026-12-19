@@ -27,12 +27,12 @@ fn appearance_settings_view() -> impl IntoElement {
             tr("appearance.language.title"),
             language(prefs),
         ))
-        .child(ui::switch_row(
+        .child(ui::panel(ui::switch_row(
             "appearance.site_icons",
             Some("appearance.site_icons_hint"),
             move || prefs.site_icons(),
             move |fetch| prefs.set_site_icons(fetch),
-        ))
+        )))
         .child(ui::section(tr("appearance.window.title"), window(prefs)))
         .child(extensions.render_slot(SlotId::SettingsAppearanceAfter))
 }
@@ -48,6 +48,7 @@ fn theme_mode(prefs: Preferences) -> impl IntoElement {
         move || prefs.theme_mode(),
         move |mode| prefs.set_theme_mode(mode),
     )
+    .stacked()
 }
 
 fn palette(prefs: Preferences) -> impl IntoElement {
@@ -65,6 +66,7 @@ fn palette(prefs: Preferences) -> impl IntoElement {
         move || prefs.palette(),
         move |palette| prefs.set_palette(palette),
     )
+    .stacked()
 }
 
 fn language(prefs: Preferences) -> impl IntoElement {
@@ -78,6 +80,7 @@ fn language(prefs: Preferences) -> impl IntoElement {
         move || prefs.language(),
         move |language| prefs.set_language(language),
     )
+    .stacked()
 }
 
 /// The glass where the platform draws it; a note why not elsewhere.

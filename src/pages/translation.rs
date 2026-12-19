@@ -34,12 +34,12 @@ fn translation_settings_view() -> impl IntoElement {
             tr("translation.target.title"),
             target_language(prefs),
         ))
-        .child(ui::switch_row(
+        .child(ui::panel(ui::switch_row(
             "translation.show_button",
             Some("translation.show_button_hint"),
             move || prefs.show_translation_button(),
             move |show| prefs.set_show_translation_button(show),
-        ))
+        )))
         .child(extensions.render_slot(SlotId::SettingsTranslationAfter))
 }
 
@@ -66,6 +66,7 @@ fn provider(prefs: Preferences, extensions: Extensions) -> impl IntoElement {
                 move || ExtensionId::new(prefs.translation().provider.as_str()),
                 move |selected| prefs.set_translation_provider(selected.as_str().to_string()),
             )
+            .stacked()
         }))
         .child(ui::note(tr("translation.provider.hint")))
 }
@@ -77,11 +78,14 @@ fn target_language(prefs: Preferences) -> impl IntoElement {
         .collect();
     view()
         .gap_3()
-        .child(ui::choice(
-            "translation.target.title",
-            options,
-            move || prefs.translation().target,
-            move |selected| prefs.set_translation_target(selected),
-        ))
+        .child(
+            ui::choice(
+                "translation.target.title",
+                options,
+                move || prefs.translation().target,
+                move |selected| prefs.set_translation_target(selected),
+            )
+            .stacked(),
+        )
         .child(ui::note(tr("translation.target.hint")))
 }

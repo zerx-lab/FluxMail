@@ -9,7 +9,8 @@ use nsh_core::{element::NavPage, prelude::*};
 use super::{
     button::{Variant, button},
     pane::system_header,
-    tokens::{CONTENT_MAX_WIDTH, GUTTER, HAIRLINE},
+    rows::group_heading,
+    tokens::{CONTENT_MAX_WIDTH, GUTTER, HAIRLINE, surface_radius},
 };
 use crate::i18n::tr;
 
@@ -119,11 +120,20 @@ pub(crate) fn page_title(title: impl IntoReactive<SharedString>) -> impl IntoEle
 }
 
 /// A titled group of a page. The title is a header, so screen readers can
-/// jump between sections.
+/// jump between sections. On the desktops it heads its card; where fingers
+/// press it sits quietly over the card, as the platforms' grouped settings
+/// do.
 pub(crate) fn section(
     title: impl IntoReactive<SharedString>,
     content: impl IntoElement,
-) -> impl IntoElement {
+) -> AnyElement {
+    if !is_desktop() {
+        return view()
+            .gap_2()
+            .child(group_heading(title))
+            .child(card().child(content))
+            .into_element();
+    }
     view()
         .gap_3()
         .p_4()
@@ -138,4 +148,26 @@ pub(crate) fn section(
                 .text_color(move || theme().foreground),
         )
         .child(content)
+        .into_element()
+}
+
+/// Content of a page that needs no title of its own (a lone switch): on a
+/// card like a [`section`]'s where fingers press, as it is on the desktops.
+pub(crate) fn panel(content: impl IntoElement) -> AnyElement {
+    if is_desktop() {
+        content.into_element()
+    } else {
+        card().child(content).into_element()
+    }
+}
+
+/// The card of a section or a panel where fingers press.
+fn card() -> View {
+    view()
+        .gap_3()
+        .p_4()
+        .rounded(surface_radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
 }

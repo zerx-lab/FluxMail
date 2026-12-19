@@ -1,6 +1,8 @@
 //! A segmented choice: a few options side by side, exactly one picked (a
 //! theme, a language). Semantically a radio group: one Tab stop, arrows
 //! move and pick, Space picks; each option is a radio named by its label.
+//! A stacked choice puts its options one per full-width row instead, the
+//! picked one checked, where fingers press.
 
 use std::rc::Rc;
 
@@ -9,6 +11,7 @@ use nsh_core::prelude::*;
 
 use super::{
     UiLabel,
+    icon::{Icon, IconSize, icon},
     motion::settle,
     tokens::{
         DISABLED_OPACITY, GROUP_INSET, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height,
@@ -56,6 +59,7 @@ pub(crate) struct Choice<T> {
     on_select: Rc<dyn Fn(T)>,
     disabled: Rc<dyn Fn() -> bool>,
     auto_focus: bool,
+    stacked: bool,
 }
 
 pub(crate) fn choice<T: Copy + PartialEq + 'static>(
@@ -71,6 +75,7 @@ pub(crate) fn choice<T: Copy + PartialEq + 'static>(
         on_select: Rc::new(on_select),
         disabled: Rc::new(|| false),
         auto_focus: false,
+        stacked: false,
     }
 }
 
@@ -86,6 +91,14 @@ impl<T: Copy + PartialEq + 'static> Choice<T> {
         self.disabled = Rc::new(disabled);
         self
     }
+
+    /// One option per full-width row where fingers press (a settings
+    /// section's choice), so a long list or long labels never crowd a
+    /// phone's width; side by side with a pointer.
+    pub(crate) fn stacked(mut self) -> Self {
+        self.stacked = !is_desktop();
+        self
+    }
 }
 
 impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
@@ -97,6 +110,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             on_select,
             disabled,
             auto_focus,
+            stacked,
         } = self;
         let reduced = reduce_motion();
         let disabled_for_group = Rc::clone(&disabled);
@@ -113,6 +127,9 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             };
             let on_select = Rc::clone(&on_select);
             let disabled = Rc::clone(&disabled);
+            if stacked {
+                return stacked_option(value, label, swatch, picked, on_select, disabled, reduced);
+            }
             let item = radio()
                 .when(auto_focus && untracked(&picked), |item| {
                     let initial = element_ref();
@@ -162,9 +179,27 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
                             }
                         }),
                 )
+                .into_element()
         });
-        radio_group()
+        let group = radio_group()
             .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
+            .opacity(move || {
+                if disabled_for_group() {
+                    DISABLED_OPACITY
+                } else {
+                    1.0
+                }
+            });
+        if stacked {
+            // The rows' washes reach the card's inset; their text keeps
+            // the card's edge.
+            return group
+                .mx(px(-12.0))
+                .gap_0p5()
+                .children(items.collect::<Vec<_>>())
+                .into_element();
+        }
+        group
             .flex_row()
             .flex_wrap()
             .self_start()
@@ -172,14 +207,57 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             .p(GROUP_INSET)
             .rounded(move || theme().radius)
             .bg(move || theme().muted)
-            .opacity(move || {
-                if disabled_for_group() {
-                    DISABLED_OPACITY
-                } else {
-                    1.0
-                }
-            })
             .children(items.collect::<Vec<_>>())
             .into_element()
     }
+}
+
+/// One option of a stacked choice: a full-width row, its swatch and label
+/// at the start, a check at the end while it is the one picked.
+fn stacked_option<T: Copy + PartialEq + 'static>(
+    value: T,
+    label: UiLabel,
+    swatch: Option<AdaptiveColor>,
+    picked: impl Fn() -> bool + Clone + 'static,
+    on_select: Rc<dyn Fn(T)>,
+    disabled: Rc<dyn Fn() -> bool>,
+    reduced: bool,
+) -> AnyElement {
+    let shown = picked.clone();
+    let item = radio()
+        .checked(picked)
+        .disabled(move || disabled())
+        .on_change(move |_: &bool| on_select(value))
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .min_h(control_height())
+        .px_3()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
+    settle(item, reduced)
+        .child(swatch.map(|color| {
+            view()
+                .w(SWATCH_SIZE)
+                .h(SWATCH_SIZE)
+                .rounded_full()
+                .bg(color)
+        }))
+        .child(
+            text(move || label.resolve())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_sm()
+                .text_color(move || theme().foreground),
+        )
+        // Held in place while hidden, so picking another moves only the
+        // check.
+        .child(
+            view()
+                .opacity(move || if shown() { 1.0_f32 } else { 0.0 })
+                .child(icon(Icon::Check, IconSize::Md).text_color(move || theme().primary)),
+        )
+        .into_element()
 }

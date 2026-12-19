@@ -88,15 +88,19 @@ fn wait_for_window(app: &mut Headless, what: &str, done: impl Fn(&WindowAttribut
 fn the_settings_open_from_the_welcome_and_back_closes_them() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
-    assert!(app.screen().selected("role:tab[Appearance]").unwrap());
     assert!(app.screen().shows("Accent color"));
     assert!(app.screen().shows("Language"));
 
-    // The phone's bar goes back: a pushed page's own header is never placed there.
+    // The phone's bar goes back: a pushed page's own header is never placed
+    // there. The section's page goes back to the list of sections, and that
+    // to the welcome.
     app.back().unwrap();
-
     app.wait_for_gone("Accent color", GONE).unwrap();
+    app.wait_for("role:button[Appearance]").unwrap();
+
+    app.back().unwrap();
     app.wait_for(WELCOME).unwrap();
+    app.wait_for_gone("role:button[Appearance]", GONE).unwrap();
 }
 
 #[test]
@@ -110,7 +114,6 @@ fn choosing_chinese_translates_the_app_and_survives_a_restart() {
 
         app.press("role:radio[简体中文]").unwrap();
 
-        app.wait_for("外观").unwrap();
         app.wait_for("强调色").unwrap();
         assert!(app.screen().selected("role:radio[简体中文]").unwrap());
     }

@@ -48,10 +48,7 @@ fn accounts_settings_view() -> impl IntoElement {
             .into_element(),
         Load::Ready => view()
             .gap_6()
-            .child(ui::section(
-                tr("accounts.list.title"),
-                account_list(store, nav),
-            ))
+            .child(account_list(store, nav))
             .child(extensions.render_slot(SlotId::SettingsAccountsAfter))
             .into_element(),
     })
@@ -100,17 +97,12 @@ fn sync_interval_label(interval_secs: Option<u32>) -> String {
     }
 }
 
-fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
-    let trigger = ui::menu_button(
-        ui::ButtonSize::Md,
-        move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
-        move || {
-            nsh_core::t!(
-                "accounts.sync_interval.label",
-                address = account.with(|account| account.address.to_string())
-            )
-        },
-    );
+/// The sync interval's menu, opened from `trigger`.
+fn sync_interval_menu(
+    store: Store,
+    account: ReadSignal<Account>,
+    trigger: impl IntoElement,
+) -> impl IntoElement {
     ui::menu(trigger, false).children(SYNC_INTERVAL_PRESETS.into_iter().map(move |choice| {
         ui::check_menu_item(
             move || sync_interval_label(choice),
@@ -118,6 +110,22 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
             move || set_sync_interval(store, account.get_untracked(), choice),
         )
     }))
+}
+
+fn sync_interval_name(account: ReadSignal<Account>) -> String {
+    nsh_core::t!(
+        "accounts.sync_interval.label",
+        address = account.with(|account| account.address.to_string())
+    )
+}
+
+fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+    let trigger = ui::menu_button(
+        ui::ButtonSize::Md,
+        move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
+        move || sync_interval_name(account),
+    );
+    sync_interval_menu(store, account, trigger)
 }
 
 fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
@@ -291,6 +299,13 @@ fn recovery(store: Store, id: AccountId) -> impl IntoElement {
     })
 }
 
+fn remove_label(account: ReadSignal<Account>) -> Option<SharedString> {
+    Some(SharedString::from(nsh_core::t!(
+        "accounts.list.remove_label",
+        address = account.with(|account| account.address.to_string())
+    )))
+}
+
 fn remove_button(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
     ui::sized_icon_label_button(
         Variant::Ghost,
@@ -298,12 +313,7 @@ fn remove_button(store: Store, account: ReadSignal<Account>) -> impl IntoElement
         Icon::Trash,
         tr("accounts.list.remove"),
     )
-    .accessibility_label(move || {
-        Some(SharedString::from(nsh_core::t!(
-            "accounts.list.remove_label",
-            address = account.with(|account| account.address.to_string())
-        )))
-    })
+    .accessibility_label(move || remove_label(account))
     .on_press(move || confirm_remove_account(store, account.get_untracked()))
 }
 
@@ -313,15 +323,15 @@ enum AccountDialog {
     Identities,
 }
 
-/// The added accounts, or what to do when there are none, and the button
-/// that adds one.
+/// The added accounts (phones and tablets), a card each, or what to do when
+/// there are none, and the row that adds one.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
     let selected = signal(None::<(AccountId, AccountDialog)>);
-    let rows = move || {
+    let cards = move || {
         each(
             move || store.accounts(),
             |account: &Account| account.id,
-            move |account, index| account_row(store, selected, account, index),
+            move |account, _| account_card(store, selected, account),
         )
     };
     let account_for = move |dialog| {
@@ -335,18 +345,18 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
     let close = move || selected.set(None);
     view()
         .gap_3()
+        .child(ui::group_heading(tr("accounts.list.title")))
         .child(
             when(
                 move || store.accounts().is_empty(),
                 || ui::empty_state("accounts.list.empty_title", "accounts.list.empty_hint"),
             )
-            .otherwise(move || ui::list(rows())),
+            .otherwise(move || view().gap_3().child(cards())),
         )
-        .child(
-            ui::icon_label_button(Variant::Outline, Icon::Plus, tr("accounts.add"))
-                .self_start()
+        .child(ui::group(
+            ui::nav_row(Icon::Plus, tr("accounts.add"))
                 .on_press(move || nav.open_add_account(AddStep::Choose)),
-        )
+        ))
         .child(each(
             move || account_for(AccountDialog::Servers),
             |account: &Account| account.id,
@@ -359,84 +369,77 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
         ))
 }
 
-/// One account. It keeps no state of its own: what it shows follows the
-/// account signal, and removing asks first.
-fn account_row(
+/// One account's card: who it is and where its sync stands, then a row per
+/// thing to set, removing last. It keeps no state of its own: what it shows
+/// follows the account signal, and removing asks first.
+fn account_card(
     store: Store,
     selected: Signal<Option<(AccountId, AccountDialog)>>,
     account: ReadSignal<Account>,
-    index: ReadSignal<usize>,
 ) -> impl IntoElement {
-    ui::list_row(
-        index,
-        ui::provider_badge(
+    let id = account.with_untracked(|account| account.id);
+    let open = move |dialog| selected.set(Some((id, dialog)));
+    let interval = ui::menu_row(
+        Icon::Clock,
+        tr("accounts.interval"),
+        move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
+        move || sync_interval_name(account),
+    );
+    ui::group(
+        view()
+            .child(account_header(store, account))
+            .child(ui::row_divider())
+            .child(sync_interval_menu(store, account, interval))
+            .child(when(
+                move || !store.uses_oauth(id),
+                move || {
+                    view().child(ui::row_divider()).child(
+                        ui::nav_row(Icon::Cloud, move || {
+                            if account.with(|account| account.settings.is_some()) {
+                                nsh_core::t!("accounts.server.title")
+                            } else {
+                                nsh_core::t!("accounts.server.setup")
+                            }
+                        })
+                        .on_press(move || open(AccountDialog::Servers)),
+                    )
+                },
+            ))
+            .child(ui::row_divider())
+            .child(
+                ui::nav_row(Icon::AtSign, tr("accounts.identities.open"))
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "accounts.identities.open_label",
+                            address = account.with(|account| account.address.to_string())
+                        )))
+                    })
+                    .on_press(move || open(AccountDialog::Identities)),
+            )
+            .child(ui::row_divider())
+            .child(
+                ui::danger_row(Icon::Trash, tr("accounts.list.remove"))
+                    .accessibility_label(move || remove_label(account))
+                    .on_press(move || confirm_remove_account(store, account.get_untracked())),
+            ),
+    )
+}
+
+/// The card's head: the account's mark, name, address and sync status, and
+/// the ways back where its sync needs the person.
+fn account_header(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+    view()
+        .gap_3()
+        .px_3()
+        .py_3()
+        .child(ui::accounts::summary(
+            move || SharedString::from(account.with(|account| account.label().to_owned())),
             move || account.with(|account| account.address.to_string()),
-            px(24.0),
-        ),
-        move || SharedString::from(account.with(|account| account.label().to_owned())),
-        move || {
-            account.with(|account| {
-                (!account.display_name.is_empty())
-                    .then(|| SharedString::from(account.address.to_string()))
-            })
-        },
-        ui::list_status(
+            move || account.with(|account| !account.display_name.is_empty()),
             move || SharedString::from(account.with(|account| sync_status(store, account))),
             move || account.with(|account| sync_failed(store, account)),
-        ),
-        // The remove button keeps the row's end, also where it wraps onto
-        // a line of its own under the other two.
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .child(
-                view()
-                    .flex_grow(1.0)
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(recovery(store, account.with_untracked(|a| a.id)))
-                    .child(sync_interval_picker(store, account))
-                    .child(when(
-                        move || !store.uses_oauth(account.with(|a| a.id)),
-                        move || {
-                            ui::button(Variant::Outline, move || {
-                                if account.with(|account| account.settings.is_some()) {
-                                    nsh_core::t!("accounts.server.title")
-                                } else {
-                                    nsh_core::t!("accounts.server.setup")
-                                }
-                            })
-                            .on_press(move || {
-                                selected.set(Some((
-                                    account.with_untracked(|account| account.id),
-                                    AccountDialog::Servers,
-                                )))
-                            })
-                        },
-                    ))
-                    .child(
-                        ui::button(Variant::Outline, tr("accounts.identities.open"))
-                            .accessibility_label(move || {
-                                Some(SharedString::from(nsh_core::t!(
-                                    "accounts.identities.open_label",
-                                    address = account.with(|account| account.address.to_string())
-                                )))
-                            })
-                            .on_press(move || {
-                                selected.set(Some((
-                                    account.with_untracked(|account| account.id),
-                                    AccountDialog::Identities,
-                                )))
-                            }),
-                    ),
-            )
-            .child(remove_button(store, account)),
-    )
+        ))
+        .child(recovery(store, account.with_untracked(|a| a.id)))
 }
 
 fn sync_status(store: Store, account: &Account) -> String {

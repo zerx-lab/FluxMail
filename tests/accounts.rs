@@ -31,7 +31,7 @@ const ANY_REMOVE: &str = "role:button[/^Remove /]";
 const GOOGLE: &str = "role:button[Sign in with Google]";
 const EMPTY: &str = "No accounts yet";
 const INBOX: &str = "role:tab[Inbox]";
-const ACCOUNTS_TAB: &str = "role:tab[Accounts]";
+const ACCOUNTS_ROW: &str = "role:button[Accounts]";
 const ADD_ACCOUNT: &str = "role:button[Add account]";
 const GONE: Duration = Duration::from_secs(5);
 
@@ -42,6 +42,14 @@ fn start(data_dir: &Path) -> Headless {
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = Os::Android;
     Headless::start(config).unwrap()
+}
+
+/// Back from the inbox list the app opens on to the mailbox sidebar.
+fn to_sidebar(app: &mut Headless) -> Result<(), String> {
+    app.wait_for("label:Search mail")?;
+    app.press("role:button[Back] >> nth=0")?;
+    app.wait_for(INBOX)?;
+    Ok(())
 }
 
 fn remove_button(address: &str) -> String {
@@ -91,9 +99,9 @@ fn settings_with(data_dir: &Path, accounts: &[(&str, &str)]) -> Headless {
         }
     }
     let mut app = start(data_dir);
-    app.wait_for(INBOX).unwrap();
+    to_sidebar(&mut app).unwrap();
     app.press("role:button[Settings]").unwrap();
-    app.wait_for(ACCOUNTS_TAB).unwrap();
+    app.press(ACCOUNTS_ROW).unwrap();
     for (_, address) in accounts {
         app.wait_for(&remove_button(address)).unwrap();
     }
@@ -324,10 +332,14 @@ fn removing_asks_first_and_the_last_one_leads_back_to_the_welcome() {
     assert_eq!(app.screen().count(ANY_REMOVE).unwrap(), 0);
     assert_eq!(app.screen().dialogs().len(), 2);
 
-    // The settings stay open over the welcome the mail gave way to.
+    // The settings stay open over the welcome the mail gave way to: back
+    // to their sections, then to the welcome.
+    app.back().unwrap();
+    app.wait_for_gone(EMPTY, GONE).unwrap();
+    app.wait_for(ACCOUNTS_ROW).unwrap();
     app.back().unwrap();
     app.wait_for(WELCOME).unwrap();
-    app.wait_for_gone(ACCOUNTS_TAB, GONE).unwrap();
+    app.wait_for_gone(ACCOUNTS_ROW, GONE).unwrap();
 }
 
 #[test]
@@ -394,9 +406,9 @@ fn each_account_has_its_own_persisted_sync_interval_in_settings() {
     drop(app);
 
     let mut reopened = start(dir.path());
-    reopened.wait_for(INBOX).unwrap();
+    to_sidebar(&mut reopened).unwrap();
     reopened.press("role:button[Settings]").unwrap();
-    reopened.wait_for(ACCOUNTS_TAB).unwrap();
+    reopened.press(ACCOUNTS_ROW).unwrap();
     reopened.wait_for("Every 30 seconds").unwrap();
     reopened.wait_for("Every 5 minutes").unwrap();
 }

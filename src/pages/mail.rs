@@ -23,7 +23,7 @@ use crate::{
         ActivityPlacement, Extensions, SlotId, SurfaceId, WorkspaceRegistration, ensure_extensions,
     },
     i18n::tr,
-    nav::{AddStep, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
+    nav::{AddStep, Mailbox, Nav, Tab, ensure_nav},
     store::{
         ColumnLayout, Preferences, Store, folders::visible_in_sidebar, use_preferences, use_store,
     },
@@ -236,7 +236,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
             view().p_2().child(super::contacts::mobile_button()).child(
                 ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                     .justify_start()
-                    .on_press(move || nav.open_settings(SettingsSection::Accounts)),
+                    .on_press(move || nav.open_settings_home()),
             ),
         )
         .over(super::settings::compact_over_pages())

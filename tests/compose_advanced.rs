@@ -142,7 +142,7 @@ fn start_phone(path: &Path, root: Root) -> Headless {
     cfg.environment.idiom = Idiom::Phone;
     cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
     let mut app = Headless::start(cfg).unwrap();
-    app.wait_for("role:tab[Inbox]").unwrap();
+    app.wait_for("label:Search mail").unwrap();
     app
 }
 

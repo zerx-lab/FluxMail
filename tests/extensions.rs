@@ -467,6 +467,14 @@ fn phone_with(data_dir: &Path, setup: impl FnOnce(Extensions) + Send + 'static) 
     Headless::start(config).unwrap()
 }
 
+/// Back from the inbox list the app opens on to the mailbox sidebar.
+fn to_sidebar(app: &mut Headless) -> Result<(), String> {
+    app.wait_for("label:Search mail")?;
+    app.press("role:button[Back] >> nth=0")?;
+    app.wait_for("id:pane-sidebar >> role:tab[Inbox]")?;
+    Ok(())
+}
+
 fn tablet_with(data_dir: &Path, setup: impl FnOnce(Extensions) + Send + 'static) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1024.0), px(768.0)),
@@ -558,7 +566,7 @@ fn many_workspaces_and_slots_keep_sidebar_actions_reachable() -> Result<(), Stri
             .leak();
         }
     });
-    app.wait_for("role:tab[Inbox]").unwrap();
+    to_sidebar(&mut app)?;
     let sidebar = app
         .screen()
         .layout("id:pane-sidebar")?
@@ -626,9 +634,12 @@ fn extension_workspace_over_settings_keeps_unsaved_mail_rules_draft() -> Result<
     app.wait_for("role:button[Dismiss notification]")?;
     app.press("role:button[Dismiss notification]")?;
     app.wait_for_gone("role:button[Dismiss notification]", GONE)?;
+    // The shortcut opens the accounts' page over the list of sections.
     app.press_key("Control+,")?;
-    app.wait_for("role:tab[Mail rules]")?;
-    app.press("role:tab[Mail rules]")?;
+    app.wait_for("Your accounts")?;
+    app.back()?;
+    app.wait_for("role:button[Mail rules]")?;
+    app.press("role:button[Mail rules]")?;
     app.wait_for("role:button[Add rule…]")?;
     app.press("role:button[Add rule…]")?;
     app.type_text("label:Rule name", "Draft rule")?;
@@ -670,9 +681,12 @@ fn compact_provider_welcome_hosts_the_open_settings_page() -> Result<(), String>
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Welcome to FluxMail")?;
     app.press("role:button[Settings]")?;
-    app.wait_for("role:tab[Appearance]")?;
+    app.wait_for("Accent color")?;
     app.back()?;
-    app.wait_for_gone("role:tab[Appearance]", GONE)?;
+    app.wait_for_gone("Accent color", GONE)?;
+    app.wait_for("role:button[Appearance]")?;
+    app.back()?;
+    app.wait_for_gone("role:button[Appearance]", GONE)?;
     app.wait_for("Welcome to FluxMail")?;
     Ok(())
 }
@@ -700,7 +714,7 @@ fn re_registering_a_workspace_swaps_its_open_page_and_sidebar_row() -> Result<()
         )
         .leak();
     });
-    app.wait_for("role:tab[Inbox]")?;
+    to_sidebar(&mut app)?;
     app.wait_for("Live v1")?;
     app.press("role:button[Live v1]")?;
     app.wait_for("Live body v1")?;

@@ -71,6 +71,7 @@ mod pane;
 mod pane_grid;
 mod provider;
 pub(crate) mod reader;
+mod rows;
 mod slider;
 mod splash;
 mod split;
@@ -123,7 +124,7 @@ pub(crate) use menu::{
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, settle, slide};
 pub(crate) use notifications::notification_layer;
-pub(crate) use page::{page, page_title, reading_column, section};
+pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, list_tools, nav_columns, pane,
@@ -131,6 +132,7 @@ pub(crate) use pane::{
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};
 pub(crate) use provider::{EmailProvider, provider_badge};
+pub(crate) use rows::{danger_row, group, group_heading, menu_row, nav_row, row_divider};
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
 pub(crate) use split::{drag_card, drop_overlay, focus_marker};
