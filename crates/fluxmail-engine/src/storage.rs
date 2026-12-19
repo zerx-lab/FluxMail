@@ -361,6 +361,10 @@ pub trait Storage: Send {
         mailbox: MailboxId,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// The unread messages of `scope`, those [`messages`](Storage::messages)
+    /// would list, by id ascending.
+    fn unread_messages(&self, scope: MessageScope) -> Result<Vec<MessageId>, StorageError>;
+
     /// Sets each message's keywords (stored sorted, without duplicates), and
     /// whether they still have to reach the server: the same mark as for
     /// flags. Returns the messages that exist as stored, in the order given.

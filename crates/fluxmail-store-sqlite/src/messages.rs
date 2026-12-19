@@ -197,9 +197,15 @@ pub(crate) fn page_query_with_tag(
     cursor: Option<(i64, i64)>,
     limit: u32,
 ) -> Select<message::Entity> {
+    newest_first(scope_query(scope, tag), cursor, limit)
+}
+
+/// The summaries of every message of `scope`, unordered, with the named
+/// tag's row for a [`MailView::Tag`] scope.
+fn scope_query(scope: MessageScope, tag: Option<&fluxmail_proto::Tag>) -> Select<message::Entity> {
     use message::Column;
 
-    let query = match scope {
+    match scope {
         MessageScope::Mailbox(mailbox) => summary_select()
             .filter(Column::MailboxId.eq(mailbox.get()))
             .filter(Column::SnoozedUntil.is_null()),
@@ -215,8 +221,30 @@ pub(crate) fn page_query_with_tag(
         MessageScope::View(view) => {
             summary_select().filter(Expr::cust(views::view_sql(view, "messages", tag)))
         }
+    }
+}
+
+/// The ids of the unread messages of `scope`, those [`page`] lists, by id
+/// ascending.
+pub(crate) fn unread_ids(
+    db: &impl ConnectionTrait,
+    scope: MessageScope,
+) -> Result<Vec<MessageId>, StorageError> {
+    use message::Column;
+
+    let tag = match scope {
+        MessageScope::View(view) => views::view_tag(db, view)?,
+        _ => None,
     };
-    newest_first(query, cursor, limit)
+    let ids = scope_query(scope, tag.as_ref())
+        .select_only()
+        .column(Column::Id)
+        .filter(Column::Seen.eq(false))
+        .order_by_asc(Column::Id)
+        .into_tuple::<i64>()
+        .all(db)
+        .map_err(backend)?;
+    Ok(ids.into_iter().map(MessageId::new).collect())
 }
 
 /// SQL true when the messages aliased `a` and `b`, of one account, are

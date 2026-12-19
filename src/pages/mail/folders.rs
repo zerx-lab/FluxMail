@@ -5,7 +5,7 @@ mod quota;
 
 pub(super) use colors::indicator as color_indicator;
 
-use fluxmail_proto::{AccountId, Mailbox, MailboxId, MailboxRole};
+use fluxmail_proto::{AccountId, Mailbox, MailboxId, MailboxRole, MessageScope};
 use nsh_core::prelude::*;
 
 use super::folder_glyph;
@@ -349,15 +349,11 @@ impl Panel {
             .disabled(move || disabled() || !actions.with(|actions| actions.rename)),
         )
         .child(
-            ui::menu_item(
-                Some(Icon::MailOpen),
-                tr("mailbox.manage.mark_read"),
-                move || {
-                    if let Some(id) = id() {
-                        self.operate(self.store.mark_folder_read(id));
-                    }
-                },
-            )
+            ui::menu_item(Some(Icon::MailCheck), tr("mail.mark_all_read"), move || {
+                if let Some(id) = id() {
+                    self.operate(self.store.mark_all_read(MessageScope::Mailbox(id)));
+                }
+            })
             .disabled(move || {
                 disabled()
                     || !can_mark()

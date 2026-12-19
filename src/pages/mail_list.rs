@@ -308,14 +308,9 @@ impl MailList {
                     MessageScope::Gmail { all: id, view }
                 });
             }
-            match nav.unified_mailbox() {
-                Some(mailbox) => mailbox
-                    .view()
-                    .map(MessageScope::View)
-                    .or_else(|| mailbox.role().map(MessageScope::Role))
-                    .unwrap_or(MessageScope::Role(MailboxRole::Inbox)),
-                None => MessageScope::Role(MailboxRole::Inbox),
-            }
+            nav.unified_mailbox()
+                .and_then(Mailbox::scope)
+                .unwrap_or(MessageScope::Role(MailboxRole::Inbox))
         });
         let prefs = use_preferences();
         let source = computed(move || {
@@ -1016,6 +1011,26 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             pulling.set(false);
         }
     });
+    // "Mark all as read" covers the whole place the list shows, the mail
+    // never downloaded too, not only the rows loaded. A view across folders
+    // keeps no count, so its loaded rows say whether any unread is left.
+    let read_scope = move || match list.source.get() {
+        Source::Mailbox(scope) => Some(scope),
+        Source::Archives(_) | Source::Empty(_) | Source::Search(..) | Source::SmartFolder(_) => {
+            None
+        }
+    };
+    let can_mark_read = move || {
+        read_scope().is_some_and(|scope| {
+            store.can_mark_all_read(scope)
+                && (store.scope_unread(scope).is_some()
+                    || list.with_page(|page| {
+                        page.is_some_and(|page| {
+                            page.more || page.rows.iter().any(|row| !row.flags.seen)
+                        })
+                    }))
+        })
+    };
     let compact = untracked(|| list.mail_list_only());
     // Keep the same command spacing and wrap behavior as the reader.
     let actions = ui::reader::toolbar_group()
@@ -1038,6 +1053,15 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 });
             })
         }))
+        .child(
+            ui::header_button(Icon::MailCheck, "mail.mark_all_read", || false)
+                .disabled(move || !can_mark_read())
+                .on_press(move || {
+                    if let Some(scope) = untracked(read_scope) {
+                        super::mark_all_read(store, vec![scope]);
+                    }
+                }),
+        )
         .child(
             ui::header_button(Icon::Refresh, "mail.refresh", refreshing)
                 .disabled(move || refreshing() || !can_send())

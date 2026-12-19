@@ -717,13 +717,22 @@ pub enum Command {
     EmptyMailbox {
         id: MailboxId,
     },
-    /// Marks every message of a folder read: here at once (one storage
-    /// update), and on the server as one queued operation, so it also
+    /// Marks every message of `scope` read.
+    ///
+    /// A folder ([`MessageScope::Mailbox`]), and each folder of a role
+    /// ([`MessageScope::Role`], every account's inbox), is marked here at
+    /// once and on the server as one queued operation per folder, so it also
     /// reaches messages never downloaded here and survives being offline.
     /// Mail that reached the server after this command was issued stays
-    /// unread.
-    MarkMailboxRead {
-        mailbox: MailboxId,
+    /// unread. Across a role, folders the account may only read are passed
+    /// over.
+    ///
+    /// A view across folders ([`MessageScope::Gmail`], [`MessageScope::View`])
+    /// marks the unread messages of it stored here, as
+    /// [`SetFlags`](Self::SetFlags) would, passing over the messages of
+    /// read-only folders.
+    MarkAllRead {
+        scope: MessageScope,
     },
     SetSubscribed {
         id: MailboxId,
@@ -2898,8 +2907,11 @@ mod tests {
             },
             Command::DeleteMailbox { id: mailbox_id },
             Command::EmptyMailbox { id: mailbox_id },
-            Command::MarkMailboxRead {
-                mailbox: mailbox_id,
+            Command::MarkAllRead {
+                scope: MessageScope::Mailbox(mailbox_id),
+            },
+            Command::MarkAllRead {
+                scope: MessageScope::View(MailView::Category(MailCategory::Promotions)),
             },
             Command::SetSubscribed {
                 id: mailbox_id,

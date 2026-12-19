@@ -2,8 +2,8 @@
 //! changes only when the engine publishes a new snapshot.
 
 use fluxmail_proto::{
-    AccountId, Command, Event, FailureKind, Mailbox, MailboxColor, MailboxId, MailboxRole, Query,
-    Quota, Response, ServerSettings,
+    AccountId, Command, Event, FailureKind, Mailbox, MailboxColor, MailboxId, MailboxRole,
+    MessageScope, Query, Quota, Response, ServerSettings,
 };
 
 use super::{Message, Store, describe};
@@ -303,8 +303,62 @@ impl Store {
         self.send(Command::EmptyMailbox { id }).await
     }
 
-    pub(crate) async fn mark_folder_read(self, mailbox: MailboxId) -> Result<(), Message> {
-        self.send(Command::MarkMailboxRead { mailbox }).await
+    /// The unread messages of `scope` as its folders count them (tracked).
+    /// `None` for a view across folders, which keeps no count of its own.
+    pub(crate) fn scope_unread(self, scope: MessageScope) -> Option<u32> {
+        let counted = move |folder: &Mailbox| match scope {
+            MessageScope::Mailbox(id) => Some(folder.id == id),
+            MessageScope::Role(role) => Some(folder.role == role && folder.selectable),
+            MessageScope::Gmail { .. } | MessageScope::View(_) => None,
+        };
+        self.mailboxes.with(|folders| {
+            folders.iter().try_fold(0_u32, |sum, folder| {
+                Some(if counted(folder)? {
+                    sum.saturating_add(folder.unread)
+                } else {
+                    sum
+                })
+            })
+        })
+    }
+
+    /// Whether "mark all as read" on `scope` has something to do (tracked):
+    /// a folder its account and rights let be marked, or a role, holding
+    /// unread mail by its count; a view across folders always, as it keeps
+    /// no count.
+    pub(crate) fn can_mark_all_read(self, scope: MessageScope) -> bool {
+        if let MessageScope::Mailbox(id) = scope
+            && !self.folder_actions(id).mark_read
+        {
+            return false;
+        }
+        self.scope_unread(scope).is_none_or(|unread| unread > 0)
+    }
+
+    /// The inboxes of `account`: where its unread badge counts.
+    pub(crate) fn account_inboxes(self, account: AccountId) -> Vec<MailboxId> {
+        self.mailboxes.with(|folders| {
+            folders
+                .iter()
+                .filter(|folder| {
+                    folder.account == account
+                        && folder.role == MailboxRole::Inbox
+                        && folder.selectable
+                })
+                .map(|folder| folder.id)
+                .collect()
+        })
+    }
+
+    /// Marks every message of `scope` read; a single folder only when its
+    /// account and rights allow it.
+    pub(crate) async fn mark_all_read(self, scope: MessageScope) -> Result<(), Message> {
+        if let MessageScope::Mailbox(id) = scope
+            && !self.folder_actions(id).mark_read
+        {
+            return Err(protected());
+        }
+        self.send(Command::MarkAllRead { scope }).await
     }
 
     pub(crate) async fn subscribe_folder(

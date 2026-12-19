@@ -439,7 +439,7 @@ impl Engine {
             Command::RenameMailbox { id, parent, name } => self.rename_mailbox(id, parent, &name),
             Command::DeleteMailbox { id } => self.delete_mailbox(id),
             Command::EmptyMailbox { id } => self.empty_mailbox(id),
-            Command::MarkMailboxRead { mailbox } => self.mark_mailbox_read(mailbox),
+            Command::MarkAllRead { scope } => self.mark_all_read(scope),
             Command::SetSubscribed { id, subscribed } => self.set_subscribed(id, subscribed),
             Command::AddIdentity { account, fields } => self.add_identity(account, fields),
             Command::UpdateIdentity { id, fields } => self.update_identity(id, fields),

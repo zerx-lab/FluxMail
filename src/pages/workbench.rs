@@ -5,7 +5,7 @@
 //! (folded past a few), a light/dark theme toggle pill, appearance shortcut
 //! and settings. The active tab fills the rest.
 
-use fluxmail_proto::{Account, AccountId};
+use fluxmail_proto::{Account, AccountId, MailboxRole, MessageScope};
 use nsh_core::prelude::*;
 
 use super::{
@@ -232,12 +232,17 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     .gap_1()
                     .child(ui::rail_divider())
                     .child(
-                        ui::rail_all_accounts(
-                            tr("mail.all_accounts"),
-                            move || scope.get() == Some(None),
-                            all_unread,
+                        ui::context_menu(
+                            ui::rail_all_accounts(
+                                tr("mail.all_accounts"),
+                                move || scope.get() == Some(None),
+                                all_unread,
+                            )
+                            .on_press(move || nav.select_mailbox(Mailbox::Inbox)),
                         )
-                        .on_press(move || nav.select_mailbox(Mailbox::Inbox)),
+                        .child(super::mark_all_read_item(store, || {
+                            vec![MessageScope::Role(MailboxRole::Inbox)]
+                        })),
                     )
                     .child(each(
                         move || shown.get(),

@@ -501,6 +501,10 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::mark_mailbox_read(db, mailbox))
     }
 
+    fn unread_messages(&self, scope: MessageScope) -> Result<Vec<MessageId>, StorageError> {
+        self.worker.run(move |db| messages::unread_ids(db, scope))
+    }
+
     fn set_keywords(
         &mut self,
         changes: &[(MessageId, Vec<String>)],

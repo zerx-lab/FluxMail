@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, GmailView, MailCategory, MailView, MailboxId, MailboxRole, MessageId, SavedSearchId,
-    TagId,
+    AccountId, GmailView, MailCategory, MailView, MailboxId, MailboxRole, MessageId, MessageScope,
+    SavedSearchId, TagId,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
@@ -217,6 +217,27 @@ impl Mailbox {
             | Self::Junk
             | Self::Trash
             | Self::SmartFolder(_) => None,
+        }
+    }
+
+    /// The messages this place lists across every account; `None` for a
+    /// smart folder, which lists a search.
+    pub(crate) fn scope(self) -> Option<MessageScope> {
+        self.view()
+            .map(MessageScope::View)
+            .or_else(|| self.role().map(MessageScope::Role))
+    }
+
+    /// What "mark all as read" on this place marks. `None` where the person
+    /// reads no incoming mail (drafts, sent mail and its reminders), where
+    /// the list joins folders the scope does not name (archives chosen in
+    /// the preferences) and for a smart folder.
+    pub(crate) fn read_scope(self) -> Option<MessageScope> {
+        match self {
+            Self::Drafts | Self::Sent | Self::Reminders | Self::Archive | Self::SmartFolder(_) => {
+                None
+            }
+            _ => self.scope(),
         }
     }
 

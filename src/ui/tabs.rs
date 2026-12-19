@@ -13,6 +13,7 @@ use super::{
     UiLabel,
     button::ButtonSize,
     icon::{Icon, IconSize, icon},
+    menu::context_menu,
     motion::settle,
     pane::{count_badge, sidebar_layout, unread_value},
     tokens::{GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop},
@@ -43,13 +44,28 @@ impl PartialEq for BadgeFn {
 
 impl Eq for BadgeFn {}
 
-/// One item: its value, its glyph, its label, and the optional count at its end.
+/// The items of an item's context menu, made with its row, with pointer
+/// equality so `TabItem` works in `each`.
+#[derive(Clone)]
+pub(crate) struct MenuFn(Rc<dyn Fn() -> Vec<AnyElement>>);
+
+impl PartialEq for MenuFn {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MenuFn {}
+
+/// One item: its value, its glyph, its label, the optional count at its end
+/// and the optional context menu it opens.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TabItem<T> {
     value: T,
     glyph: Icon,
     label: UiLabel,
     badge: Option<BadgeFn>,
+    menu: Option<MenuFn>,
 }
 
 pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: impl Into<UiLabel>) -> TabItem<T> {
@@ -58,6 +74,7 @@ pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: impl Into<UiLabel>) -> T
         glyph,
         label: label.into(),
         badge: None,
+        menu: None,
     }
 }
 
@@ -66,6 +83,13 @@ impl<T> TabItem<T> {
     /// end while there are any; screen readers hear it as the tab's value.
     pub(crate) fn badge(mut self, count: impl Fn() -> u32 + 'static) -> Self {
         self.badge = Some(BadgeFn(Rc::new(count)));
+        self
+    }
+
+    /// The commands of the item's context menu (a right click, a long
+    /// press, the keyboard's menu key), made once with its row.
+    pub(crate) fn menu(mut self, items: impl Fn() -> Vec<AnyElement> + 'static) -> Self {
+        self.menu = Some(MenuFn(Rc::new(items)));
         self
     }
 }
@@ -91,6 +115,7 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                 value,
                 glyph,
                 badge,
+                menu,
                 ..
             } = entry.get_untracked();
             let current = {
@@ -170,11 +195,14 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                     IconSize::Md,
                 ),
             };
-            settle(item, reduced)
+            let item = settle(item, reduced)
                 .child(icon(glyph, size).text_color(glyph_color))
                 .child(label_text)
-                .child(badge.map(|BadgeFn(count)| count_badge(count)))
-                .into_element()
+                .child(badge.map(|BadgeFn(count)| count_badge(count)));
+            match menu {
+                Some(MenuFn(items)) => context_menu(item).children(items()).into_element(),
+                None => item.into_element(),
+            }
         },
     );
     let list = tabs().accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))));

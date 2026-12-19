@@ -7,9 +7,14 @@
 //! mail selection is mediated through [`MailWorkspace`] in context, and shared
 //! store operations live here.
 
-use fluxmail_proto::Account;
+use fluxmail_proto::{Account, MessageScope};
+use nsh_core::prelude::*;
 
-use crate::{store::Store, ui};
+use crate::{
+    i18n::tr,
+    store::Store,
+    ui::{self, Icon},
+};
 
 mod account_form;
 mod accounts;
@@ -52,6 +57,40 @@ pub(crate) use tasks::task_bell;
 pub(crate) use translation::translation_settings_surface;
 pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};
 pub(crate) use workbench::workbench_surface;
+
+/// Marks every message of each of `scopes` that has unread mail read, at
+/// once and without asking: nothing is lost, and the badges show what it
+/// did. A failure shows in the window's notifications.
+pub(crate) fn mark_all_read(store: Store, scopes: Vec<MessageScope>) {
+    store.run_operation(async move {
+        for scope in scopes {
+            if !untracked(|| store.can_mark_all_read(scope)) {
+                continue;
+            }
+            if let Err(message) = store.mark_all_read(scope).await {
+                store.report("notifications.mark_all_read", message);
+                return;
+            }
+        }
+    });
+}
+
+/// The "mark all as read" item of a context menu, for the scopes `scopes`
+/// names when it is chosen; disabled while none has anything to mark.
+pub(crate) fn mark_all_read_item(
+    store: Store,
+    scopes: impl Fn() -> Vec<MessageScope> + Copy + 'static,
+) -> AnyElement {
+    ui::menu_item(Some(Icon::MailCheck), tr("mail.mark_all_read"), move || {
+        mark_all_read(store, scopes());
+    })
+    .disabled(move || {
+        !scopes()
+            .into_iter()
+            .any(|scope| store.can_mark_all_read(scope))
+    })
+    .into_element()
+}
 
 /// Asks whether to remove `account`, and removes it when confirmed. Shared by
 /// independent account-displaying modules without coupling them.

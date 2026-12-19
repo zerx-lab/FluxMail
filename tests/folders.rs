@@ -7,8 +7,8 @@ use std::{path::Path, time::Duration};
 use fluxmail_engine::{ContactState, MailboxRecord, NewMessage, Storage, StoredContact};
 use fluxmail_proto::{
     AccountId, Auth, Contact, ContactEmail, ContactFields, ContactId, EmailAddress, Endpoint,
-    GmailSettings, ImapSettings, MailboxId, MailboxRole, NewAccount, Pop3Retention, Pop3Settings,
-    Security, ServerSettings,
+    GmailSettings, ImapSettings, MailboxId, MailboxRole, MessageScope, NewAccount, Pop3Retention,
+    Pop3Settings, Security, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_app_fluxmail::{ExtensionId, Icon, WorkspaceRegistration, test_root_with_extensions};
@@ -197,6 +197,103 @@ fn add_unread_messages(cache: &mut SqliteStorage, folder: MailboxId, count: u32)
         .collect();
     cache.insert_messages(folder, messages).unwrap();
     cache.set_mailbox_counts(folder, count, count).unwrap();
+}
+
+const MARK_ALL_READ: &str = "role:button[Mark all as read]";
+
+fn wait_mark_all_read(app: &mut Headless, enabled: bool) {
+    app.wait_until(
+        "the list header's mark all as read settles",
+        GONE,
+        |screen| screen.enabled(MARK_ALL_READ).ok() == Some(enabled),
+    )
+    .unwrap();
+}
+
+fn assert_all_read(cache: &SqliteStorage, folder: MailboxId) {
+    assert_eq!(cache.mailbox(folder).unwrap().unwrap().mailbox.unread, 0);
+    let messages = cache
+        .messages(MessageScope::Mailbox(folder), None, 200)
+        .unwrap();
+    assert!(!messages.is_empty());
+    assert!(messages.iter().all(|message| message.flags.seen));
+}
+
+#[test]
+fn the_list_header_marks_every_inbox_read_beyond_the_loaded_rows() {
+    let dir = tempdir().unwrap();
+    let inboxes = {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let grace = account(&mut cache, "Grace", "grace@example.org", pop());
+        let ada_inbox = pop_inbox(&mut cache, ada);
+        let grace_inbox = pop_inbox(&mut cache, grace);
+        // More than one page of the list: the rows never loaded count too.
+        add_unread_messages(&mut cache, ada_inbox, 60);
+        add_unread_messages(&mut cache, grace_inbox, 3);
+        [ada_inbox, grace_inbox]
+    };
+    let mut app = desktop(dir.path());
+    app.wait_for(MARK_ALL_READ).unwrap();
+    wait_mark_all_read(&mut app, true);
+
+    app.press(MARK_ALL_READ).unwrap();
+    wait_mark_all_read(&mut app, false);
+
+    drop(app);
+    let cache = storage(dir.path());
+    for inbox in inboxes {
+        assert_all_read(&cache, inbox);
+    }
+}
+
+#[test]
+fn context_menus_mark_a_folder_and_every_inbox_read() {
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+    const MENU_ITEM: &str = "text:Mark all as read";
+
+    let dir = tempdir().unwrap();
+    let (inboxes, projects, receipts) = {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let grace = account(&mut cache, "Grace", "grace@example.org", pop());
+        let inboxes = [pop_inbox(&mut cache, ada), pop_inbox(&mut cache, grace)];
+        for inbox in inboxes {
+            add_unread_messages(&mut cache, inbox, 2);
+        }
+        let projects = local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        add_unread(&mut cache, projects, "An unread plan");
+        let receipts = local_folder(&mut cache, ada, "Receipts", MailboxRole::Other);
+        add_unread(&mut cache, receipts, "An unread receipt");
+        (inboxes, projects, receipts)
+    };
+    let mut app = desktop(dir.path());
+    app.wait_for(ADA).unwrap();
+    app.press(ADA).unwrap();
+    app.wait_for(PROJECTS).unwrap();
+    app.press(PROJECTS).unwrap();
+    wait_mark_all_read(&mut app, true);
+
+    app.right_click(PROJECTS).unwrap();
+    app.press(MENU_ITEM).unwrap();
+    wait_mark_all_read(&mut app, false);
+    app.right_click(PROJECTS).unwrap();
+    assert!(!app.screen().enabled(MENU_ITEM).unwrap());
+    app.press_key("escape").unwrap();
+
+    back_to_all(&mut app);
+    wait_mark_all_read(&mut app, true);
+    app.right_click(ALL).unwrap();
+    app.press(MENU_ITEM).unwrap();
+    wait_mark_all_read(&mut app, false);
+
+    drop(app);
+    let cache = storage(dir.path());
+    for folder in inboxes.into_iter().chain([projects]) {
+        assert_all_read(&cache, folder);
+    }
+    // Only the folders asked about: another folder keeps its unread mail.
+    assert_eq!(cache.mailbox(receipts).unwrap().unwrap().mailbox.unread, 1);
 }
 
 #[test]

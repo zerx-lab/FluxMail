@@ -6,8 +6,8 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    Failure, MailboxColor, MailboxId, MailboxRights, MessageFlags, OperationId, OperationKind,
-    PartId, Search, SearchCriteria, SearchScope, ThreadNode,
+    Failure, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags, OperationId,
+    OperationKind, PartId, Search, SearchCriteria, SearchScope, ThreadNode,
 };
 
 use super::{
@@ -2108,7 +2108,9 @@ fn marking_a_mailbox_read_is_one_command_and_covers_mail_never_downloaded() {
     fx.server.clear_calls();
 
     engine
-        .execute(Command::MarkMailboxRead { mailbox: inbox.id })
+        .execute(Command::MarkAllRead {
+            scope: MessageScope::Mailbox(inbox.id),
+        })
         .unwrap();
 
     // At once, before the server is told.
@@ -2150,7 +2152,9 @@ fn marking_a_mailbox_read_offline_is_queued_and_reaches_the_server_after_a_resta
     fx.server.set_unreachable(true);
 
     engine
-        .execute(Command::MarkMailboxRead { mailbox: inbox })
+        .execute(Command::MarkAllRead {
+            scope: MessageScope::Mailbox(inbox),
+        })
         .unwrap();
     wait_for(&events, is_failure(FailureKind::Unavailable));
 
@@ -2186,7 +2190,9 @@ fn mail_that_arrived_after_the_command_stays_unread_on_the_server() {
     let inbox = mailbox(&engine, &["INBOX"]).id;
     fx.server.set_unreachable(true);
     engine
-        .execute(Command::MarkMailboxRead { mailbox: inbox })
+        .execute(Command::MarkAllRead {
+            scope: MessageScope::Mailbox(inbox),
+        })
         .unwrap();
     wait_for(&events, is_failure(FailureKind::Unavailable));
     let later = fx.server.deliver("INBOX", "e", unseen());
@@ -2197,6 +2203,61 @@ fn mail_that_arrived_after_the_command_stays_unread_on_the_server() {
         assert_eq!(fx.server.flags_of("INBOX", uid), Some(seen()), "uid {uid}");
     }
     assert_eq!(fx.server.flags_of("INBOX", later), Some(unseen()));
+}
+
+#[test]
+fn marking_every_inbox_read_covers_mail_never_downloaded_and_leaves_other_folders() {
+    let fx = Fixture::new();
+    four_unread(&fx);
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    let filed = fx.server.deliver("Archive", "filed", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    pending(&events);
+
+    engine
+        .execute(Command::MarkAllRead {
+            scope: MessageScope::Role(MailboxRole::Inbox),
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+
+    for uid in 1..=4 {
+        assert_eq!(fx.server.flags_of("INBOX", uid), Some(seen()), "uid {uid}");
+    }
+    assert_eq!(mailbox(&engine, &["INBOX"]).unread, 0);
+    assert_eq!(fx.server.flags_of("Archive", filed), Some(unseen()));
+    assert_eq!(mailbox(&engine, &["Archive"]).unread, 1);
+}
+
+#[test]
+fn marking_a_view_read_marks_its_stored_unread_messages_only() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let starred = fx.server.deliver(
+        "INBOX",
+        "starred",
+        MessageFlags {
+            flagged: true,
+            ..unseen()
+        },
+    );
+    let plain = fx.server.deliver("INBOX", "plain", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    pending(&events);
+
+    engine
+        .execute(Command::MarkAllRead {
+            scope: MessageScope::View(MailView::Starred),
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+
+    assert_eq!(
+        fx.server.flags_of("INBOX", starred).map(|flags| flags.seen),
+        Some(true)
+    );
+    assert_eq!(fx.server.flags_of("INBOX", plain), Some(unseen()));
+    assert_eq!(mailbox(&engine, &["INBOX"]).unread, 1);
 }
 
 fn thread_message(subject: &str, id: &str, links: &str) -> Vec<u8> {

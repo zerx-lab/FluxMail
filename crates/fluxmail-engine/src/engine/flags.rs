@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use fluxmail_proto::{
-    AccountId, Event, FlagChange, MailboxId, MessageFlags, MessageId, MessageSummary,
+    AccountId, Event, FlagChange, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary,
     ServerSettings,
 };
 
@@ -100,6 +100,66 @@ impl Engine {
             self.answer_opened(message);
         }
         Ok(())
+    }
+
+    /// Marks every message of `scope` read: a folder, and each folder of a
+    /// role holding unread mail, as [`mark_mailbox_read`](Self::mark_mailbox_read)
+    /// does; a view across folders by its unread messages stored here.
+    pub(super) fn mark_all_read(&self, scope: MessageScope) -> Result<(), Error> {
+        let folders: Vec<MailboxId> = match scope {
+            MessageScope::Mailbox(id) => return self.mark_mailbox_read(id),
+            MessageScope::Role(role) => self
+                .shared
+                .lock()?
+                .mailboxes(None)?
+                .into_iter()
+                .map(|stored| stored.mailbox)
+                .filter(|mailbox| {
+                    mailbox.role == role
+                        && mailbox.selectable
+                        && mailbox.unread > 0
+                        && mailbox.rights.is_none_or(|rights| rights.write)
+                })
+                .map(|mailbox| mailbox.id)
+                .collect(),
+            MessageScope::Gmail { .. } | MessageScope::View(_) => {
+                return self.mark_stored_read(scope);
+            }
+        };
+        // One folder at a time: each takes the storage lock on its own.
+        for id in folders {
+            self.mark_mailbox_read(id)?;
+        }
+        Ok(())
+    }
+
+    /// Marks the unread messages of a view stored here read, as a flag change
+    /// does, passing over those of folders the account may only read.
+    fn mark_stored_read(&self, scope: MessageScope) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let unread = storage.unread_messages(scope)?;
+        let mut placed = place(&*storage, unread)?;
+        let mut writable: BTreeMap<MailboxId, bool> = BTreeMap::new();
+        for message in &placed {
+            if let Entry::Vacant(entry) = writable.entry(message.location.mailbox) {
+                let allowed = storage
+                    .mailbox(message.location.mailbox)?
+                    .and_then(|stored| stored.mailbox.rights)
+                    .is_none_or(|rights| rights.write);
+                entry.insert(allowed);
+            }
+        }
+        placed.retain(|message| {
+            writable
+                .get(&message.location.mailbox)
+                .copied()
+                .unwrap_or(false)
+        });
+        let read = FlagChange {
+            seen: Some(true),
+            ..FlagChange::default()
+        };
+        change_flags(&self.shared, &mut storage, placed, &read)
     }
 
     /// Marks every message of the folder read: all at once here, and on the

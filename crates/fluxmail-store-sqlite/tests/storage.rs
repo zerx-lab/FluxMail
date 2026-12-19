@@ -5410,6 +5410,67 @@ fn marking_a_mailbox_read_changes_only_its_unread_messages_and_marks_none_dirty(
     assert_eq!(observer.version(), before);
 }
 
+#[test]
+fn unread_messages_lists_the_unread_of_a_folder_a_role_and_a_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, _observer, account, inbox) = with_inbox_on_disk(&dir);
+    let archive = upsert(
+        &mut storage,
+        account.id,
+        &record("Archive", MailboxRole::Archive),
+    )
+    .mailbox
+    .id;
+    let stored = storage
+        .insert_messages(inbox, (1..=3).map(|uid| message(uid, 10)).collect())
+        .unwrap()
+        .added;
+    let filed = storage
+        .insert_messages(archive, vec![message(1, 10)])
+        .unwrap()
+        .added;
+    let read = MessageFlags {
+        seen: true,
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    let starred = MessageFlags {
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    storage
+        .set_flags(
+            &[
+                (stored[0].id, read),
+                (stored[1].id, starred),
+                (filed[0].id, starred),
+            ],
+            false,
+        )
+        .unwrap();
+
+    let unread_inbox = [stored[1].id, stored[2].id];
+    assert_eq!(
+        storage
+            .unread_messages(MessageScope::Mailbox(inbox))
+            .unwrap(),
+        unread_inbox
+    );
+    assert_eq!(
+        storage
+            .unread_messages(MessageScope::Role(MailboxRole::Inbox))
+            .unwrap(),
+        unread_inbox
+    );
+    // Starred and read is left out; starred and unread in any folder is in.
+    assert_eq!(
+        storage
+            .unread_messages(MessageScope::View(MailView::Starred))
+            .unwrap(),
+        [stored[1].id, filed[0].id]
+    );
+}
+
 fn ids_of_refs(refs: &[engine::MessageRef]) -> Vec<MessageId> {
     refs.iter().map(|r| r.id).collect()
 }

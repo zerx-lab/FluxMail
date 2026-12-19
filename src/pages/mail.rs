@@ -7,7 +7,9 @@
 mod folders;
 pub(super) mod labels;
 
-use fluxmail_proto::{Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole};
+use fluxmail_proto::{
+    Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole, MessageScope,
+};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -220,6 +222,17 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 Mailbox::Reminders => store.fired_reminders(),
                 _ => unread(store, prefs, mailbox),
             };
+            // Where a place lists incoming mail, its context menu marks it
+            // all read.
+            let place = move |mailbox: Mailbox| {
+                let item = tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
+                    .badge(move || badge(mailbox));
+                match mailbox.read_scope() {
+                    Some(scope) => item
+                        .menu(move || vec![super::mark_all_read_item(store, move || vec![scope])]),
+                    None => item,
+                }
+            };
             view()
                 .child(ui::sidebar_heading(tr("mail.split_inbox"), None))
                 .child(ui::tab_list(
@@ -228,10 +241,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                     move || {
                         Mailbox::SPLIT_INBOX
                             .into_iter()
-                            .map(|mailbox| {
-                                tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
-                                    .badge(move || badge(mailbox))
-                            })
+                            .map(place)
                             .collect::<Vec<_>>()
                     },
                     move || nav.unified_mailbox(),
@@ -245,15 +255,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .child(ui::tab_list(
                     TabsVariant::Sidebar,
                     "mail.mailboxes",
-                    move || {
-                        Mailbox::PLACES
-                            .into_iter()
-                            .map(|mailbox| {
-                                tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
-                                    .badge(move || badge(mailbox))
-                            })
-                            .collect::<Vec<_>>()
-                    },
+                    move || Mailbox::PLACES.into_iter().map(place).collect::<Vec<_>>(),
                     move || nav.unified_mailbox(),
                     move |mailbox| {
                         if let Some(mailbox) = mailbox {
@@ -331,15 +333,25 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         .into_element()
 }
 
-/// What can be done with an account: its folders, its settings, its removal.
+/// What can be done with an account: marking its inbox read, its folders,
+/// its settings, its removal.
 pub(super) fn account_actions(
     store: Store,
     nav: Nav,
     account: ReadSignal<Account>,
     FolderManagement(managing): FolderManagement,
-) -> [AnyElement; 4] {
+) -> [AnyElement; 6] {
     let account_id = account.with_untracked(|account| account.id);
+    let inboxes = move || {
+        store
+            .account_inboxes(account_id)
+            .into_iter()
+            .map(MessageScope::Mailbox)
+            .collect()
+    };
     [
+        super::mark_all_read_item(store, inboxes),
+        ui::menu_separator().into_element(),
         menu_item(Some(Icon::Folder), tr("mailbox.manage.open"), move || {
             managing.set(Some(account_id));
         })
@@ -398,10 +410,12 @@ fn account_section(
                 let id = folder.with_untracked(|f| f.id);
                 view()
                     .child(when(gmail, move || {
-                        gmail_row(nav, selected, id, GmailView::Archive)
+                        gmail_row(store, nav, selected, id, GmailView::Archive)
                     }))
-                    .child(folder_item(nav, selected, folder))
-                    .child(when(gmail, move || gmail_categories(nav, selected, id)))
+                    .child(folder_item(store, nav, selected, folder))
+                    .child(when(gmail, move || {
+                        gmail_categories(store, nav, selected, id)
+                    }))
             },
         ))
     };
@@ -473,6 +487,7 @@ fn account_section(
 }
 
 fn gmail_row(
+    store: Store,
     nav: Nav,
     selected: Memo<Option<MailboxId>>,
     all: MailboxId,
@@ -488,13 +503,16 @@ fn gmail_row(
         GmailView::Updates => Icon::Bell,
         GmailView::Forums => Icon::Quote,
     };
-    ui::sidebar_row(glyph, tr(crate::nav::gmail_view_label(filter)), move || {
+    let row = ui::sidebar_row(glyph, tr(crate::nav::gmail_view_label(filter)), move || {
         selected.get() == Some(all) && nav.gmail_view() == Some(filter)
     })
-    .on_press(move || nav.select_folder_view(all, Some(filter)))
+    .on_press(move || nav.select_folder_view(all, Some(filter)));
+    let scope = MessageScope::Gmail { all, view: filter };
+    ui::context_menu(row).child(super::mark_all_read_item(store, move || vec![scope]))
 }
 
 fn gmail_categories(
+    store: Store,
     nav: Nav,
     selected: Memo<Option<MailboxId>>,
     all: MailboxId,
@@ -524,7 +542,7 @@ fn gmail_categories(
                     GmailView::Forums,
                 ]
                 .into_iter()
-                .map(move |filter| gmail_row(nav, selected, all, filter)),
+                .map(move |filter| gmail_row(store, nav, selected, all, filter)),
             )
         }))
 }
@@ -532,6 +550,7 @@ fn gmail_categories(
 /// A folder of an account: its role's glyph, its path, and its unread
 /// count.
 fn folder_item(
+    store: Store,
     nav: Nav,
     current: Memo<Option<MailboxId>>,
     folder: ReadSignal<Folder>,
@@ -540,7 +559,7 @@ fn folder_item(
     let unread = move || folder.with(|folder| folder.unread);
     let glyph = computed(move || folder.with(|folder| folder_glyph(folder.role)));
     let selected = move || current.get() == Some(id()) && nav.gmail_view().is_none();
-    ui::sidebar_row_with_leading(
+    let row = ui::sidebar_row_with_leading(
         dynamic(move || {
             ui::theme::folder_glyph(glyph.get(), move || {
                 folder
@@ -559,5 +578,8 @@ fn folder_item(
     )
     .accessibility_value(move || ui::unread_value(unread()))
     .child(ui::count_badge(std::rc::Rc::new(unread)))
-    .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)))
+    .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)));
+    ui::context_menu(row).child(super::mark_all_read_item(store, move || {
+        vec![MessageScope::Mailbox(id())]
+    }))
 }

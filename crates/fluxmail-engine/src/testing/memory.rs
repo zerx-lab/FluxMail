@@ -1647,6 +1647,18 @@ impl Storage for MemoryStorage {
         Ok(changed)
     }
 
+    fn unread_messages(&self, scope: MessageScope) -> Result<Vec<MessageId>, StorageError> {
+        let data = locked(&self.0);
+        let mut unread: Vec<MessageId> = data
+            .messages
+            .iter()
+            .filter(|message| !message.summary.flags.seen && data.in_scope(scope, message))
+            .map(|message| message.summary.id)
+            .collect();
+        unread.sort_unstable();
+        Ok(unread)
+    }
+
     fn set_keywords(
         &mut self,
         changes: &[(MessageId, Vec<String>)],
