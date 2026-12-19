@@ -40,6 +40,20 @@ impl Rig {
         Self::launch(fx, account)
     }
 
+    /// A configured account on `fx`'s server with `settings`, synced once.
+    pub(super) fn with_settings(
+        fx: Fixture,
+        address: &str,
+        settings: fluxmail_proto::ServerSettings,
+    ) -> Self {
+        let account = fx.account(address);
+        fx.secrets.put_password(account.id, crate::testing::PASSWORD);
+        fx.storage
+            .set_account_settings(account.id, &settings)
+            .unwrap();
+        Self::launch(fx, account.id)
+    }
+
     /// [`Rig::new`] for an account whose mail goes to a submission server
     /// that keeps what it is sent.
     pub(super) fn sending(fx: Fixture) -> (Self, Sent) {

@@ -613,13 +613,14 @@ fn searchable(
 /// the names and types of files are indexed with the text of the bodies
 /// read here, and no server is asked to match them.
 fn judged_here_only(criteria: &SearchCriteria) -> bool {
-    [&criteria.attachment_name, &criteria.attachment_type]
-        .into_iter()
-        .any(|criterion| {
-            criterion
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-        })
+    criteria.tag.is_some()
+        || [&criteria.attachment_name, &criteria.attachment_type]
+            .into_iter()
+            .any(|criterion| {
+                criterion
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+            })
 }
 
 /// `criteria` narrowed to the dates a cursor leaves: its own second or

@@ -904,13 +904,11 @@ mod tests {
     #[test]
     fn removes_only_explicitly_cleared_user_labels_and_never_mirrors_control_keywords() {
         let (http, server) = serve_wire(vec![
-            batch_wire(
+            json_wire(
                 "GET",
-                &[(
-                    "/messages/m1?format=minimal",
-                    200,
-                    json!({"labelIds":["UNREAD","Label_1","Label_9"]}),
-                )],
+                "/messages/m1?format=minimal",
+                200,
+                json!({"labelIds":["UNREAD","Label_1","Label_9"]}),
             ),
             json_wire(
                 "GET",
@@ -958,13 +956,11 @@ mod tests {
     #[test]
     fn reuses_a_user_label_created_concurrently_after_a_conflict() {
         let (http, server) = serve_wire(vec![
-            batch_wire(
+            json_wire(
                 "GET",
-                &[(
-                    "/messages/m1?format=minimal",
-                    200,
-                    json!({"labelIds":["UNREAD","Label_1"]}),
-                )],
+                "/messages/m1?format=minimal",
+                200,
+                json!({"labelIds":["UNREAD","Label_1"]}),
             ),
             json_wire(
                 "GET",

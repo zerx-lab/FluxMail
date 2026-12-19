@@ -167,7 +167,7 @@ pub fn is_automated_address(address: &str) -> bool {
 pub fn domain_of(address: &str) -> Option<String> {
     let address = address.trim().to_ascii_lowercase();
     let (_, domain) = address.rsplit_once('@')?;
-    let domain = domain.trim_end_matches('.');
+    let domain = domain.trim().trim_end_matches('.');
     (!domain.is_empty()).then(|| domain.to_owned())
 }
 
@@ -175,6 +175,7 @@ pub fn domain_of(address: &str) -> Option<String> {
 fn local_part_of(address: &str) -> Option<String> {
     let address = address.trim().to_ascii_lowercase();
     let (local, _) = address.rsplit_once('@')?;
+    let local = local.trim();
     (!local.is_empty()).then(|| local.to_owned())
 }
 

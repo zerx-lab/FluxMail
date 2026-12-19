@@ -41,7 +41,7 @@ fn desktop(dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-fn account(storage: &mut SqliteStorage, address: &str) -> AccountId {
+fn account(storage: &mut SqliteStorage, address: &str, configured: bool) -> AccountId {
     let id = storage
         .insert_account_with_identity(&NewAccount {
             display_name: "Ada".to_owned(),
@@ -50,9 +50,11 @@ fn account(storage: &mut SqliteStorage, address: &str) -> AccountId {
         .unwrap()
         .0
         .id;
-    storage
-        .set_account_settings(id, &ServerSettings::Gmail(GmailSettings::default()))
-        .unwrap();
+    if configured {
+        storage
+            .set_account_settings(id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+    }
     id
 }
 
@@ -109,8 +111,16 @@ fn message(uid: u32, subject: &str) -> NewMessage {
 
 /// One account with two inbox messages and one sent message.
 fn seed(dir: &Path) {
+    seed_account(dir, false);
+}
+
+fn seed_configured(dir: &Path) {
+    seed_account(dir, true);
+}
+
+fn seed_account(dir: &Path, configured: bool) {
     let mut storage = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
-    let ada = account(&mut storage, "ada@example.org");
+    let ada = account(&mut storage, "ada@example.org", configured);
     let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
     let sent = mailbox(&mut storage, ada, "Sent", MailboxRole::Sent);
     storage
@@ -294,7 +304,7 @@ fn smart_folder_editor_shows_a_missing_tag_and_clears_it_on_save() -> Result<(),
 #[test]
 fn moved_sent_message_keeps_only_cancel_reminder() -> Result<(), String> {
     let dir = tempdir().unwrap();
-    seed(dir.path());
+    seed_configured(dir.path());
     let mut app = desktop(dir.path());
     app.wait_for(INBOX)?;
     app.press(SENT)?;
