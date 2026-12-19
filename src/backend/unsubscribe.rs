@@ -248,7 +248,7 @@ fn dns_query_name(host: &str) -> Option<String> {
 
 /// Chooses direct addresses before dialing: locks the dial to addresses
 /// already checked, and rechecks Fake-IP system answers through DNS.
-fn resolve_direct(
+pub(super) fn resolve_direct(
     dns: &dyn Dns,
     host: &str,
     port: u16,
@@ -292,29 +292,29 @@ fn recheck_addresses(
         if is_fake_ip(ip) {
             has_fake = true;
         } else if !allowed(ip) {
-            log::warn!("one-click unsubscribe to {name} blocked: non-public system address {ip}");
+            log::warn!("direct connection to {name} blocked: non-public system address {ip}");
             return Err(ConnectError::Forbidden { host: name });
         }
     }
     if !has_fake {
-        log::debug!("one-click unsubscribe to {name} resolved to {system:?}");
+        log::debug!("direct connection to {name} resolved to {system:?}");
         return Ok(system);
     }
-    log::debug!("one-click unsubscribe to {name} saw possible Fake-IP {system:?}; checking DNS");
+    log::debug!("direct connection to {name} saw possible Fake-IP {system:?}; checking DNS");
     let ipv4 = dns.a(&name).map_err(|_| {
-        log::warn!("one-click unsubscribe to {name} failed: DNS A lookup failed");
+        log::warn!("direct connection to {name} failed: DNS A lookup failed");
         ConnectError::Recheck {
             host: host.to_owned(),
         }
     })?;
     let ipv6 = dns.aaaa(&name).map_err(|_| {
-        log::warn!("one-click unsubscribe to {name} failed: DNS AAAA lookup failed");
+        log::warn!("direct connection to {name} failed: DNS AAAA lookup failed");
         ConnectError::Recheck {
             host: host.to_owned(),
         }
     })?;
     if ipv4.is_empty() && ipv6.is_empty() {
-        log::warn!("one-click unsubscribe to {name} failed: DNS returned no addresses");
+        log::warn!("direct connection to {name} failed: DNS returned no addresses");
         return Err(ConnectError::Recheck {
             host: host.to_owned(),
         });
@@ -326,21 +326,24 @@ fn recheck_addresses(
         .chain(ipv6.into_iter().map(IpAddr::V6))
     {
         if !allowed(ip) {
-            log::warn!(
-                "one-click unsubscribe to {name} blocked: DNS returned non-public address {ip}"
-            );
+            log::warn!("direct connection to {name} blocked: DNS returned non-public address {ip}");
             return Err(ConnectError::Forbidden {
                 host: host.to_owned(),
             });
         }
         addresses.push(SocketAddr::new(ip, port));
     }
-    log::debug!("one-click unsubscribe to {name} locked to {addresses:?}");
+    log::debug!("direct connection to {name} locked to {addresses:?}");
     Ok(addresses)
 }
 
+/// The benchmarking ranges Fake-IP proxies hand out: `198.18.0.0/15` and,
+/// for IPv6 (Surge, Clash), `2001:2::/48`.
 fn is_fake_ip(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
+    match ip {
+        IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
+        IpAddr::V6(ip) => matches!(ip.segments(), [0x2001, 0x0002, 0x0000, ..]),
+    }
 }
 
 pub(super) fn is_local_name(host: &str) -> bool {
@@ -788,6 +791,25 @@ mod tests {
         assert!(!is_fake_ip("198.17.255.255".parse().unwrap()));
         assert!(!is_fake_ip("198.20.0.0".parse().unwrap()));
         assert!(!is_fake_ip("2606:4700::1111".parse().unwrap()));
+        assert!(is_fake_ip("2001:2::e0".parse().unwrap()));
+        assert!(is_fake_ip("2001:2:0:ffff::1".parse().unwrap()));
+        assert!(!is_fake_ip("2001:2:1::1".parse().unwrap()));
+        assert!(!is_fake_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_dual_stack_fake_ip_answer_falls_back_to_dns() {
+        // Surge and Clash answer both families from the benchmarking ranges.
+        let dns = FakeDns::new(Ok(vec![public_v4()]), Ok(Vec::new()));
+        let system = vec![
+            SocketAddr::new(IpAddr::V6("2001:2::e0".parse().unwrap()), 443),
+            SocketAddr::new(IpAddr::V4(fake_v4()), 443),
+        ];
+        let addresses = recheck_addresses(&*dns, "github.com", 443, system, is_public_ip).unwrap();
+        assert_eq!(
+            addresses,
+            vec![SocketAddr::new(IpAddr::V4(public_v4()), 443)]
+        );
     }
 
     fn issued_leaf(name: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

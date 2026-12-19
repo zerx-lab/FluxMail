@@ -5,13 +5,17 @@
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 use fluxmail_engine::{CertificateFetcher, RemoteError, RemoteErrorKind};
-use fluxmail_net::{Network, http::restricted_agent};
+use fluxmail_mailauth::Dns;
+use fluxmail_net::{
+    Network,
+    http::{DirectResolver, restricted_agent, restricted_agent_with_resolver},
+};
 use ureq::{
     Agent, Error,
     http::{Uri, uri::Scheme},
 };
 
-use super::unsubscribe::{is_local_name, is_public_ip};
+use super::unsubscribe::{is_local_name, is_public_ip, resolve_direct};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// CAs often redirect a distribution point to a mirror; each hop is dialed
@@ -30,13 +34,20 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 /// Through a proxy, the proxy resolves the name, so only a URL that is
 /// itself an address can be checked: what a name reaches is up to the proxy
 /// the person chose. A body past eight megabytes is refused.
+///
+/// A local proxy that maps every name to `198.18.0.0/15` (Fake-IP) gets the
+/// same second check through DNS-over-HTTPS as one-click unsubscribe; see
+/// [`OneClickHttp`](super::unsubscribe::OneClickHttp).
 pub(super) struct HttpCertificates {
     network: Network,
+    resolver: Arc<DirectResolver>,
 }
 
 impl HttpCertificates {
-    pub(super) fn new(network: Network) -> Self {
-        Self { network }
+    pub(super) fn new(network: Network, dns: Arc<dyn Dns>) -> Self {
+        let resolver: Arc<DirectResolver> =
+            Arc::new(move |host, port, timeout| resolve_direct(&*dns, host, port, timeout));
+        Self { network, resolver }
     }
 }
 
@@ -57,6 +68,7 @@ impl CertificateFetcher for HttpCertificates {
             public_endpoint(url)?,
             &Request::Get,
             Arc::new(is_public_ip),
+            Some(Arc::clone(&self.resolver)),
             MAX_BODY,
         )
     }
@@ -67,6 +79,7 @@ impl CertificateFetcher for HttpCertificates {
             public_endpoint(url)?,
             &Request::Post { content_type, body },
             Arc::new(is_public_ip),
+            Some(Arc::clone(&self.resolver)),
             MAX_BODY,
         )
     }
@@ -77,6 +90,7 @@ fn fetch(
     uri: Uri,
     request: &Request<'_>,
     allow: Arc<fluxmail_net::Allow>,
+    resolver: Option<Arc<DirectResolver>>,
     limit: u64,
 ) -> Result<Vec<u8>, RemoteError> {
     let config = Agent::config_builder()
@@ -84,7 +98,10 @@ fn fetch(
         .timeout_global(Some(REQUEST_TIMEOUT));
     // A new agent per request cannot carry cookies from another one, even if
     // a dependency enables ureq's cookie jar through feature unification.
-    let agent = restricted_agent(network, allow, config);
+    let agent = match resolver {
+        Some(resolver) => restricted_agent_with_resolver(network, allow, resolver, config),
+        None => restricted_agent(network, allow, config),
+    };
     let mut response = match request {
         Request::Get => agent.get(uri).call(),
         Request::Post { content_type, body } => agent
@@ -173,6 +190,35 @@ mod tests {
         Arc::new(|ip: IpAddr| ip.is_loopback())
     }
 
+    /// A resolver that answers nothing: the refusals never look a name up.
+    struct NoDns;
+
+    impl Dns for NoDns {
+        fn txt(&self, _: &str) -> Result<Vec<String>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn a(&self, _: &str) -> Result<Vec<std::net::Ipv4Addr>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn aaaa(&self, _: &str) -> Result<Vec<std::net::Ipv6Addr>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn mx(&self, _: &str) -> Result<Vec<String>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn ptr(&self, _: IpAddr) -> Result<Vec<String>, RemoteError> {
+            Ok(Vec::new())
+        }
+
+        fn exists(&self, _: &str) -> Result<bool, RemoteError> {
+            Ok(false)
+        }
+    }
+
     /// Serves one request on loopback and reports what it read.
     fn serve_once(
         listener: TcpListener,
@@ -221,7 +267,7 @@ mod tests {
     fn refuses_other_schemes_userinfo_and_private_destinations_without_connecting() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let fetcher = HttpCertificates::new(Network::new());
+        let fetcher = HttpCertificates::new(Network::new(), Arc::new(NoDns));
         for url in [
             "ftp://ca.example/issuer.cer".to_owned(),
             "file:///etc/passwd".to_owned(),
@@ -264,6 +310,7 @@ mod tests {
                 .unwrap(),
             &Request::Get,
             loopback(),
+            None,
             1024,
         )
         .unwrap();
@@ -289,6 +336,7 @@ mod tests {
                 body: &[0x30, 0x00],
             },
             loopback(),
+            None,
             1024,
         )
         .unwrap();
@@ -312,6 +360,7 @@ mod tests {
             format!("http://localhost:{port}/big.crl").parse().unwrap(),
             &Request::Get,
             loopback(),
+            None,
             16,
         )
         .unwrap_err();
@@ -326,6 +375,7 @@ mod tests {
             format!("http://localhost:{port}/gone.crl").parse().unwrap(),
             &Request::Get,
             loopback(),
+            None,
             1024,
         )
         .unwrap_err();
