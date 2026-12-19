@@ -174,7 +174,10 @@ impl EmailDoc {
                 [
                     ("List-Id", self.list_id.as_deref()),
                     ("List-Unsubscribe", self.list_unsubscribe.as_deref()),
-                    ("List-Unsubscribe-Post", self.list_unsubscribe_post.as_deref()),
+                    (
+                        "List-Unsubscribe-Post",
+                        self.list_unsubscribe_post.as_deref(),
+                    ),
                 ]
                 .into_iter()
                 .filter_map(|(name, value)| value.map(|value| (name, value))),

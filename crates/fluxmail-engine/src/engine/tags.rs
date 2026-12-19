@@ -110,10 +110,7 @@ fn apply_keywords(keywords: &mut Vec<String>, add: &[String], remove: &[String])
         keywords.retain(|held| !remove.iter().any(|name| held.eq_ignore_ascii_case(name)));
     }
     for name in add {
-        if !keywords
-            .iter()
-            .any(|held| held.eq_ignore_ascii_case(name))
-        {
+        if !keywords.iter().any(|held| held.eq_ignore_ascii_case(name)) {
             keywords.push(name.clone());
         }
     }
@@ -123,11 +120,7 @@ fn apply_keywords(keywords: &mut Vec<String>, add: &[String], remove: &[String])
 fn removed_from(before: &[String], after: &[String]) -> Vec<String> {
     before
         .iter()
-        .filter(|keyword| {
-            !after
-                .iter()
-                .any(|kept| kept.eq_ignore_ascii_case(keyword))
-        })
+        .filter(|keyword| !after.iter().any(|kept| kept.eq_ignore_ascii_case(keyword)))
         .cloned()
         .collect()
 }
@@ -149,12 +142,7 @@ impl Engine {
         announce(&storage)
     }
 
-    pub(super) fn update_tag(
-        &self,
-        id: TagId,
-        name: &str,
-        color: KeywordHue,
-    ) -> Result<(), Error> {
+    pub(super) fn update_tag(&self, id: TagId, name: &str, color: KeywordHue) -> Result<(), Error> {
         let name = checked_name(name)?;
         let mut changed_accounts = BTreeSet::new();
         {
