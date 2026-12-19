@@ -42,7 +42,7 @@ impl Rig {
 
     /// A configured account on `fx`'s server with `settings`, synced once.
     pub(super) fn with_settings(
-        fx: Fixture,
+        mut fx: Fixture,
         address: &str,
         settings: fluxmail_proto::ServerSettings,
     ) -> Self {

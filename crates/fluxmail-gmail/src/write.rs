@@ -928,7 +928,7 @@ mod tests {
                 |_, body| {
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(body).unwrap(),
-                        json!({"ids":["m1"],"addLabelIds":["CATEGORY_PERSONAL"],"removeLabelIds":["UNREAD","Label_1"]})
+                        json!({"ids":["m1"],"addLabelIds":["IMPORTANT","CATEGORY_PERSONAL"],"removeLabelIds":["Label_1"]})
                     );
                 },
             ),
@@ -992,7 +992,7 @@ mod tests {
                 |_, body| {
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(body).unwrap(),
-                        json!({"ids":["m1"],"addLabelIds":["CATEGORY_PERSONAL","Label_2"],"removeLabelIds":["UNREAD"]})
+                        json!({"ids":["m1"],"addLabelIds":["CATEGORY_PERSONAL","Label_2"],"removeLabelIds":[]})
                     );
                 },
             ),

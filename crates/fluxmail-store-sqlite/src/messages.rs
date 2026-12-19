@@ -1303,7 +1303,6 @@ pub(crate) fn record_keyword_removals(
 ) -> Result<(), StorageError> {
     use message::Column;
 
-
     if changes.is_empty() {
         return Ok(());
     }
@@ -1343,7 +1342,7 @@ pub(crate) fn copies_of(
     db: &impl ConnectionTrait,
     id: MessageId,
 ) -> Result<Vec<MessageSummary>, StorageError> {
-    let same = same_server_message_sql("copy", "home");
+    let same = same_server_message_sql("m", "home");
     let sql = format!(
         "SELECT m.id FROM messages AS m
          JOIN messages AS home ON home.id = ?
