@@ -306,9 +306,22 @@ fn account_section(
             .child(ui::sidebar_heading(label, Some(menu.into_element())))
             .child(items());
     }
+    let desktop = is_desktop();
     let mine = computed(move || nav.mail_account(store) == Some(account_id));
-    let expanded = move || !is_desktop() || mine.get();
+    let expanded = move || !desktop || mine.get();
     let account_unread = move || store.inbox_unread(account_id);
+    // On the desktops the actions take the chevron's place while the row is
+    // hovered or the button has the focus, leaving the name the width the
+    // chevron and the button would both hold. A pointer over the button is
+    // over the row, so it never takes a press unseen.
+    let reduced = reduce_motion();
+    let chevron = view()
+        .when(desktop, |chevron| {
+            ui::settle(chevron, reduced)
+                .group_hover(|s| s.opacity(0.0))
+                .group_focus_within(|s| s.opacity(0.0))
+        })
+        .child(ui::disclosure_chevron(expanded));
     let row = ui::sidebar_row_with_leading(
         ui::provider_badge(
             move || account.with(|account| account.address.to_string()),
@@ -321,16 +334,37 @@ fn account_section(
     .expanded(move || Some(expanded()))
     .accessibility_value(move || ui::unread_value(account_unread()))
     .child(ui::count_badge(std::rc::Rc::new(account_unread)))
-    .child(ui::disclosure_chevron(expanded))
+    .child(chevron)
     .on_press(move || nav.select_mail_account(account_id));
-    view()
-        .child(
+    let head = if desktop {
+        let actions_slot = ui::settle(
             view()
-                .flex_row()
-                .items_center()
-                .child(ui::context_menu(row).flex_1().children(actions()))
-                .child(menu),
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .right(px(4.0))
+                .justify_center()
+                .opacity(0.0)
+                .group_hover(|s| s.opacity(1.0))
+                .group_focus_within(|s| s.opacity(1.0))
+                .focus_within(|s| s.opacity(1.0)),
+            reduced,
         )
+        .child(menu);
+        view()
+            .relative()
+            .group()
+            .child(ui::context_menu(row).children(actions()))
+            .child(actions_slot)
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .child(ui::context_menu(row).flex_1().children(actions()))
+            .child(menu)
+    };
+    view()
+        .child(head)
         .child(when(expanded, move || items().ps_3()))
 }
 

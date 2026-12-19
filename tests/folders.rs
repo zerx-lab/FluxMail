@@ -783,8 +783,10 @@ fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
     let more_right = more_left + more_bounds.size.width.0;
     assert!(row_left >= sidebar_left - 0.5);
     assert!(row_right <= sidebar_right + 0.5);
-    assert!(row_right <= more_left + 0.5);
-    assert!(more_right <= sidebar_right + 0.5);
+    // The actions take the chevron's place at the row's end, not width of
+    // their own beside it.
+    assert!(more_left >= row_left - 0.5);
+    assert!(more_right <= row_right + 0.5);
     assert!(bounds(&app, ADA).center().x.0 < sidebar_right);
 
     app.press(ACCOUNT_MENU).unwrap();
