@@ -178,18 +178,21 @@ impl Relay {
         {
             self.close();
         }
-        if let Some(kept) = &mut self.kept {
-            return Ok(kept);
-        }
-        let session = connect(route)?;
-        let features = session.features();
-        Ok(self.kept.insert(Kept {
-            session,
-            settings: route.settings.clone(),
-            features,
-            transactions: 0,
-            used_at: now,
-        }))
+        let kept = match self.kept.take() {
+            Some(kept) => kept,
+            None => {
+                let session = connect(route)?;
+                let features = session.features();
+                Kept {
+                    session,
+                    settings: route.settings.clone(),
+                    features,
+                    transactions: 0,
+                    used_at: now,
+                }
+            }
+        };
+        Ok(self.kept.insert(kept))
     }
 }
 
