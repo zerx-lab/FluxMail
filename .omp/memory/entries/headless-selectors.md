@@ -3,7 +3,7 @@ id: headless-selectors
 kind: gotcha
 summary: Headless 测试:TSX 用 ephemeral;滑杆与活动栏用 Tab 聚焦;Tabs 保留分组;非负 nth;文字 shows、选择器 matches;保存后等行标签;窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件
 anchors: [tests/appearance.rs, tests/mail.rs, tests/compose_advanced.rs, src/ui/switch.rs, src/ui/workbench.rs]
-verified: 2026-12-16
+verified: 2026-12-19
 ttl_days: 90
 ---
 
@@ -11,7 +11,7 @@ ttl_days: 90
 - NSH 0.9.0 活动栏的 Tab 直接放在 Tabs 下，包进 ContextMenu trigger 会拆散方向键导航。Headless 的 `press` 点设置只切页面，不给标签键盘焦点；用 Tab 进入组后再按方向键、Home。
 - `nsh_base::slider` 的角色是 `AccessibilityRole::Adjustable`,选择器写 `role:adjustable[名称]`,`role:slider` 匹配不到。
 - NSH 0.9.0 桌面 Headless 的 `press` 滑杆拇指不会赋予键盘焦点(`headless/mod.rs` 的 `press_payload`)，先用 Tab / Shift+Tab 聚焦再发 Home、End、方向键，否则数值不变。
-- `nav_page` 的页头动作在 Headless 里同时出现在应用页头与系统页头,`role:button[X]` 匹配 2 个,写 `>> nth=0`。
+- `nav_page` 的页头动作在 Headless 里同时出现在应用页头与系统页头,`role:button[X]` 匹配 2 个,写 `>> nth=0`。手机 / 平板上 `nav_page().title(..)` 的标题文字不能用 `wait_for` 找到；要确认进了哪一页，就等页面正文独有的文字，如设置账户页的 `Your accounts`。
 - `>> nth=-1` 不能表示最后一项，解析会报 `not an index: invalid digit found in string`；从 0 开始显式计数，或限定可见父节点。
 - 同名单选(主题与语言都有 "System")用组限定:`role:radiogroup[Language] >> role:radio[System]`。
 - `switch` 的无障碍名称默认拼接所有子文字(标签 + 说明),要按标签选中须显式 `accessibility_label`。

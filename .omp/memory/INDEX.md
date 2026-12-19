@@ -37,8 +37,8 @@
 - [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios:在 iOS 模拟器上跑真实 UIKit 并 app.screenshot 出 PNG;需 rustup target aarch64-apple-ios-sim(首次宿主构建约 3 分钟);模拟器能读宿主 /tmp 种子库;open 不可传 width/height;菜单是贴底 sheet,靠选项或 Escape 关闭
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 在 macOS 下 scrollable(false) 会拦截双轴滚轮；主帧拒绝 blob:null 和非 HTTP(S) base_url；Tree 自带滚动，需 render_item 画缩进与箭头；点 WebView 正文时外层祖先的按下/聚焦监听能收到
-- [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0–0.10.1 中 dynamic 重建会取消旧 Owner 下的 spawn，却可能复用原生滚动视图；跨重建任务用稳定父 Owner，独立文档用 key;Owner 先销毁子节点再跑自身 cleanup;按键给最新绑定(空处理也吞键)
-- [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿
+- [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0–0.10.1 中 dynamic 重建会取消旧 Owner 下的 spawn;重建只复用静态子树里未加 key 的同类原生节点(嵌套区域总新建),阅读栏借此跨邮件复用 WebView;跨重建任务用稳定父 Owner;Owner 先销毁子节点再跑自身 cleanup;按键给最新绑定(空处理也吞键)
+- [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿;桌面控件高度须与内容相称，不留偏高的条带
 - [reader-direct-actions](entries/reader-direct-actions.md) · preference · 首屏直接显示发件人原生安全 HTML，不改正文或套模板；退订不常驻信头；操作靠左，删除红色，归档可配置或隐藏，Gmail 显示虚拟归档和分类；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右，支持回顶与下拉同步
 - [verification-logging](entries/verification-logging.md) · preference · 邮件验证码识别要记录清楚判定过程，允许日志包含命中的验证码
 - [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
