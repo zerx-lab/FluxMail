@@ -148,10 +148,7 @@ fn open_reader(app: &mut Headless, subject: &str) -> Result<(), String> {
 }
 
 fn expect_message(app: &mut Headless, subject: &str) -> Result<(), String> {
-    let row = format!("id:pane-mailbox >> text:{subject}");
-    if let Err(error) = app.wait_for(&row) {
-        return Err(format!("{error}; screen: {:?}", app.screen().texts()));
-    }
+    app.wait_for(&format!("id:pane-mailbox >> text:{subject}"))?;
     Ok(())
 }
 
@@ -238,6 +235,7 @@ fn snoozing_moves_a_message_from_inbox_to_snoozed() -> Result<(), String> {
     app.wait_for(INBOX)?;
     open_reader(&mut app, "Beta report")?;
     app.press("role:menuitem[Snooze]")?;
+    app.wait_for("role:menuitem[Later today]")?;
     app.press("role:menuitem[Later today]")?;
     app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
     app.press(SNOOZED)?;

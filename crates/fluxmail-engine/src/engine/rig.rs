@@ -47,7 +47,8 @@ impl Rig {
         settings: fluxmail_proto::ServerSettings,
     ) -> Self {
         let account = fx.account(address);
-        fx.secrets.put_password(account.id, crate::testing::PASSWORD);
+        fx.secrets
+            .put_password(account.id, crate::testing::PASSWORD);
         fx.storage
             .set_account_settings(account.id, &settings)
             .unwrap();
