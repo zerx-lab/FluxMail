@@ -72,6 +72,8 @@ impl Backend for ScriptedBackend {
                 retry_at: None,
             }]),
             Query::Outbox => Response::Outbox(Vec::new()),
+            Query::SenderLogos => Response::SenderLogos(Vec::new()),
+            Query::SiteIcons => Response::SiteIcons(Vec::new()),
             Query::Messages { .. } => Response::Messages(
                 self.inbox
                     .as_ref()

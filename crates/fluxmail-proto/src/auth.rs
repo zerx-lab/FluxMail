@@ -263,6 +263,42 @@ pub struct SenderLogo {
     pub certificate: Option<MarkCertificate>,
 }
 
+/// The brand logo a sender domain showed on a message that earned it,
+/// which the domain's other mail shows as well (see
+/// [`Query::SenderLogos`](crate::Query::SenderLogos)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainLogo {
+    /// The domain of the `From` address, as [`author_domain`] gives it.
+    pub domain: String,
+    pub logo: SenderLogo,
+}
+
+/// A sender domain's website icon (its `apple-touch-icon` or favicon): the
+/// picture of its mail when it has no brand logo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteIcon {
+    /// `image/png` or `image/jpeg`.
+    pub media_type: String,
+    pub data: Bytes,
+}
+
+/// The website icon of a sender domain (see
+/// [`Query::SiteIcons`](crate::Query::SiteIcons)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainIcon {
+    /// The domain of the `From` address, as [`author_domain`] gives it.
+    pub domain: String,
+    pub icon: SiteIcon,
+}
+
+/// The domain of a `From` address that keys its [`DomainLogo`]: what
+/// follows the last `@`, ASCII-lowercased; `None` when there is nothing
+/// there.
+pub fn author_domain(address: &str) -> Option<String> {
+    let (_, domain) = address.trim().rsplit_once('@')?;
+    (!domain.is_empty()).then(|| domain.to_ascii_lowercase())
+}
+
 /// Which signature algorithm a DKIM signing key has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -297,4 +333,23 @@ pub struct DkimKeyConfig {
     pub record_name: String,
     /// The record's text, verbatim.
     pub record_value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::author_domain;
+
+    #[test]
+    fn the_author_domain_is_the_lowercase_part_after_the_last_at() {
+        assert_eq!(
+            author_domain("News@Mail.Example.ORG").as_deref(),
+            Some("mail.example.org")
+        );
+        assert_eq!(
+            author_domain("\"a@b\"@example.com").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(author_domain("nobody"), None);
+        assert_eq!(author_domain("nobody@"), None);
+    }
 }

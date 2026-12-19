@@ -8770,3 +8770,81 @@ fn an_unknown_retention_action_surfaces_as_a_storage_error() {
         Err(StorageError::Backend(_))
     ));
 }
+
+#[test]
+fn site_icons_are_kept_by_domain_and_replaced() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let shown = engine::SiteIconRecord {
+        domain: "github.com".to_owned(),
+        icon: Some(fluxmail_proto::SiteIcon {
+            media_type: "image/png".to_owned(),
+            data: b"\x89PNG".to_vec().into(),
+        }),
+        checked_at: 10,
+    };
+    let none = engine::SiteIconRecord {
+        domain: "example.net".to_owned(),
+        icon: None,
+        checked_at: 20,
+    };
+    storage.put_site_icon(&shown).unwrap();
+    storage.put_site_icon(&none).unwrap();
+    assert_eq!(storage.site_icons().unwrap(), [none.clone(), shown.clone()]);
+    assert_eq!(
+        storage.site_icon("github.com").unwrap(),
+        Some(shown.clone())
+    );
+    let gone = engine::SiteIconRecord {
+        icon: None,
+        checked_at: 30,
+        ..shown
+    };
+    storage.put_site_icon(&gone).unwrap();
+    assert_eq!(storage.site_icon("github.com").unwrap(), Some(gone));
+}
+
+#[test]
+fn sender_logos_are_kept_by_domain_and_replaced() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let logo = fluxmail_proto::SenderLogo {
+        domain: "example.org".to_owned(),
+        selector: "default".to_owned(),
+        svg: b"<svg/>".to_vec().into(),
+        verified: true,
+        certificate: Some(fluxmail_proto::MarkCertificate {
+            issuer: "DigiCert, Inc.".to_owned(),
+            subject: "Example Org".to_owned(),
+            not_before: 1,
+            not_after: 2,
+        }),
+    };
+    let shown = engine::SenderLogoRecord {
+        domain: "mail.example.org".to_owned(),
+        logo: Some(logo),
+        checked_at: 10,
+    };
+    let none = engine::SenderLogoRecord {
+        domain: "example.net".to_owned(),
+        logo: None,
+        checked_at: 20,
+    };
+    storage.put_sender_logo(&shown).unwrap();
+    storage.put_sender_logo(&none).unwrap();
+    assert_eq!(
+        storage.sender_logos().unwrap(),
+        [none.clone(), shown.clone()]
+    );
+    assert_eq!(
+        storage.sender_logo("mail.example.org").unwrap(),
+        Some(shown.clone())
+    );
+    assert_eq!(storage.sender_logo("example.com").unwrap(), None);
+
+    let gone = engine::SenderLogoRecord {
+        logo: None,
+        checked_at: 30,
+        ..shown
+    };
+    storage.put_sender_logo(&gone).unwrap();
+    assert_eq!(storage.sender_logos().unwrap(), [none, gone]);
+}

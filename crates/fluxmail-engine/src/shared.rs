@@ -55,6 +55,10 @@ pub(crate) struct Shared {
     /// worker and an explicit request never sync them at the same time.
     pub(crate) contact_sync: Mutex<()>,
     pub(crate) authentications: crate::engine::authentication::Cache,
+    /// Whether the domains of arriving mail get their website icons
+    /// fetched; the app says, off until it does.
+    pub(crate) site_icons_on: AtomicBool,
+    pub(crate) site_icon_queue: crate::engine::site_icons::Queue,
     /// The secret parts of passphrase-protected keys, while unlocked.
     pub(crate) unlocked: Mutex<HashMap<KeyId, String>>,
     pub(crate) oauth_state: crate::engine::authorize::OAuthState,
@@ -300,6 +304,8 @@ impl Shared {
             list_verifier: services.list_verifier,
             mail_auth: services.mail_auth,
             authentications: Default::default(),
+            site_icons_on: AtomicBool::new(false),
+            site_icon_queue: Default::default(),
             unlocked: Mutex::new(HashMap::new()),
             oauth_state: Default::default(),
             key_changes: Mutex::new(()),

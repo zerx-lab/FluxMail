@@ -25,8 +25,9 @@ pub trait ListVerifier: Send + Sync {
 /// Fetches what a certificate points to (an issuer certificate, an OCSP
 /// response, a revocation list) and the OpenPGP keys a Web Key Directory or
 /// a keyserver serves for an address, and posts the person's own public
-/// keys to a keyserver they chose. The URLs come from certificates a
-/// stranger may have made, or from addresses in received mail, so an
+/// keys to a keyserver they chose; also fetches the website icons of sender
+/// domains. The URLs come from certificates a stranger may have made, from
+/// addresses in received mail or from the pages of their sites, so an
 /// implementation must not let them reach into the person's own network, and
 /// must bound the size and the time of an answer.
 pub trait CertificateFetcher: Send + Sync {

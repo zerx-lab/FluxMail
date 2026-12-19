@@ -1282,6 +1282,55 @@ pub trait Storage: Send {
     /// Replaces the list of senders whose new mail is marked; `addresses`
     /// are lowercase.
     fn set_vip_senders(&mut self, addresses: &[String]) -> Result<(), StorageError>;
+
+    // Sender logos
+
+    /// What was last found of every sender domain's brand logo, by domain.
+    fn sender_logos(&self) -> Result<Vec<SenderLogoRecord>, StorageError>;
+
+    /// What was last found of the domain's brand logo.
+    fn sender_logo(&self, domain: &str) -> Result<Option<SenderLogoRecord>, StorageError>;
+
+    /// Keeps what was found of the record's domain, replacing the earlier
+    /// record.
+    fn put_sender_logo(&mut self, record: &SenderLogoRecord) -> Result<(), StorageError>;
+
+    // Site icons
+
+    /// What was last found of every sender domain's website icon, by domain.
+    fn site_icons(&self) -> Result<Vec<SiteIconRecord>, StorageError>;
+
+    /// What was last found of the domain's website icon.
+    fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError>;
+
+    /// Keeps what was found of the record's domain, replacing the earlier
+    /// record.
+    fn put_site_icon(&mut self, record: &SiteIconRecord) -> Result<(), StorageError>;
+}
+
+/// What the engine last found of a sender domain's website icon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteIconRecord {
+    /// The domain of the `From` address
+    /// ([`author_domain`](fluxmail_proto::author_domain)).
+    pub domain: String,
+    /// The icon; `None` when the domain's site has none the app shows.
+    pub icon: Option<fluxmail_proto::SiteIcon>,
+    /// When the domain's site was last asked, seconds since the Unix epoch.
+    pub checked_at: i64,
+}
+
+/// What the engine last found of a sender domain's brand logo (BIMI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderLogoRecord {
+    /// The domain of the `From` address
+    /// ([`author_domain`](fluxmail_proto::author_domain)).
+    pub domain: String,
+    /// The logo the domain's mail shows; `None` when it shows none.
+    pub logo: Option<fluxmail_proto::SenderLogo>,
+    /// When a message of the domain was last checked, seconds since the
+    /// Unix epoch.
+    pub checked_at: i64,
 }
 
 /// What an account remembers of one calendar event, or one instance of a

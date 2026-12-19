@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use nsh_base::{AvatarElement, avatar as base_avatar, theme};
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 
 use super::{
     motion::settle,
@@ -45,6 +45,7 @@ pub(super) fn lit_tile<S: Styled>(tile: S) -> S {
 /// A message row's avatar with an optional unread dot overlaid at its top-left corner.
 pub(crate) fn list_avatar(
     name: impl Fn() -> SharedString + 'static,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
     unread: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
@@ -66,34 +67,40 @@ pub(crate) fn list_avatar(
         .relative()
         .size(LIST_AVATAR_SIZE)
         .flex_shrink(0.0)
-        .child(sized(name, LIST_AVATAR_SIZE))
+        .child(sized(name, picture, LIST_AVATAR_SIZE))
         .child(dot)
 }
 
 /// A person's avatar in a row of people (a contact), a message row's size.
 pub(crate) fn person_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
-    sized(name, LIST_AVATAR_SIZE)
+    sized(name, || None, LIST_AVATAR_SIZE)
 }
 
 /// A person's avatar at the head of their card, larger than a row's.
 pub(crate) fn hero_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
-    sized(name, px(56.0))
+    sized(name, || None, px(56.0))
 }
 
 /// The avatar of a message's sender beside its envelope, larger than a
-/// row's.
-pub(crate) fn sender_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
-    sized(name, ENVELOPE_AVATAR_SIZE)
+/// row's: `picture` when it loads, else the initials of `name`.
+pub(crate) fn sender_avatar(
+    name: impl Fn() -> String + 'static,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
+) -> AvatarElement {
+    sized(name, picture, ENVELOPE_AVATAR_SIZE)
 }
 
 fn sized<S: Into<SharedString> + AsRef<str> + 'static>(
     name: impl Fn() -> S + 'static,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
     size: Points,
 ) -> AvatarElement {
     let large = size >= ENVELOPE_AVATAR_SIZE;
     let name = Rc::new(name);
     let name_for_bg = Rc::clone(&name);
     base_avatar()
+        .src(picture)
+        .image_class(|| Some(SharedString::from("object-cover")))
         .name(move || Some(name().into()))
         .accessibility_label(|| Some(SharedString::default()))
         .size(size)

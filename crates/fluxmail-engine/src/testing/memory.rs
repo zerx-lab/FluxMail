@@ -23,9 +23,10 @@ use crate::{
     DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining,
     LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
     MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox,
-    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
-    StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust,
-    ThreadLinks, TokenCounts, Uid, contact_search_text,
+    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation,
+    SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredAddressBook, StoredContact,
+    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, Uid,
+    contact_search_text,
 };
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 
@@ -84,6 +85,8 @@ struct StorageData {
     /// What the person decided about announcing each mailbox's new mail.
     notifications: HashMap<MailboxId, bool>,
     vip_senders: Vec<String>,
+    sender_logos: HashMap<String, SenderLogoRecord>,
+    site_icons: HashMap<String, SiteIconRecord>,
     last_saved_search: i64,
     last_op: i64,
     last_part: u64,
@@ -4110,6 +4113,42 @@ impl Storage for MemoryStorage {
             data.vip_senders = addresses.to_vec();
             data.writes += 1;
         }
+        Ok(())
+    }
+
+    fn sender_logos(&self) -> Result<Vec<SenderLogoRecord>, StorageError> {
+        let mut found: Vec<_> = locked(&self.0).sender_logos.values().cloned().collect();
+        found.sort_by(|a, b| a.domain.cmp(&b.domain));
+        Ok(found)
+    }
+
+    fn sender_logo(&self, domain: &str) -> Result<Option<SenderLogoRecord>, StorageError> {
+        Ok(locked(&self.0).sender_logos.get(domain).cloned())
+    }
+
+    fn put_sender_logo(&mut self, record: &SenderLogoRecord) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.sender_logos
+            .insert(record.domain.clone(), record.clone());
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn site_icons(&self) -> Result<Vec<SiteIconRecord>, StorageError> {
+        let mut found: Vec<_> = locked(&self.0).site_icons.values().cloned().collect();
+        found.sort_by(|a, b| a.domain.cmp(&b.domain));
+        Ok(found)
+    }
+
+    fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError> {
+        Ok(locked(&self.0).site_icons.get(domain).cloned())
+    }
+
+    fn put_site_icon(&mut self, record: &SiteIconRecord) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.site_icons
+            .insert(record.domain.clone(), record.clone());
+        data.writes += 1;
         Ok(())
     }
 }

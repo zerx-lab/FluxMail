@@ -20,7 +20,7 @@ use fluxmail_proto::{
 };
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
-use crate::engine::{authorize, contacts, outgoing, reminders, rules};
+use crate::engine::{authentication, authorize, contacts, outgoing, reminders, rules, site_icons};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
 use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteError, RemoteErrorKind, retry};
@@ -382,6 +382,8 @@ impl Worker<'_> {
                     // Mail may have arrived in them.
                     self.prefetch();
                 }
+                self.learn_logos(&arrivals);
+                self.learn_site_icons(&arrivals);
             }
             Err(error) => {
                 // A failed round may stop before consuming the queued flag push.
@@ -525,6 +527,34 @@ impl Worker<'_> {
                     return;
                 }
             }
+        }
+    }
+
+    /// Learns the brand logos of the domains that sent the mail the round
+    /// found, after the prefetch stored what it could of it. A courtesy:
+    /// a failure is logged and does not fail the round.
+    fn learn_logos(&mut self, arrivals: &[MessageId]) {
+        if arrivals.is_empty() || self.pending.end.is_some() || self.signals.is_stopped() {
+            return;
+        }
+        let (shared, account) = (self.shared, self.ctx.account);
+        let mut source = |id, location| {
+            self.answer(&Request::Source { id, location })
+                .and_then(Reply::source)
+        };
+        match authentication::learn_arrivals(shared, account, arrivals, &mut source) {
+            Ok(()) | Err(Error::SyncStopped) => {}
+            Err(error) => log::warn!("account {account}: cannot learn sender logos: {error}"),
+        }
+    }
+
+    /// Queues the website icons of the domains that sent the mail the
+    /// round found, after their logos were learned: a domain with a logo
+    /// needs no icon. A courtesy: a failure is logged.
+    fn learn_site_icons(&self, arrivals: &[MessageId]) {
+        let account = self.ctx.account;
+        if let Err(error) = site_icons::learn_arrivals(self.shared, account, arrivals) {
+            log::warn!("account {account}: cannot queue site icons: {error}");
         }
     }
 

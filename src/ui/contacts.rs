@@ -102,13 +102,9 @@ pub(crate) fn identity(
 
 /// Only embedded raster images. No URL loads, even when the source is a remote card.
 pub(crate) fn contact_photo(photo: &fluxmail_proto::ContactPhoto) -> Option<AnyElement> {
-    use base64::Engine as _;
-    use nsh_core::element::{ImageSrc, image};
-    let bytes = &photo.data.0;
-    let media = photo_type(bytes)?;
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    use nsh_core::element::image;
     Some(
-        image(ImageSrc::from(format!("data:{media};base64,{data}")))
+        image(photo_src(photo)?)
             .size(px(56.0))
             .rounded(px(ENVELOPE_AVATAR_SIZE.0 * 0.25))
             .overflow_hidden()
@@ -116,6 +112,19 @@ pub(crate) fn contact_photo(photo: &fluxmail_proto::ContactPhoto) -> Option<AnyE
             .accessibility_elements_hidden(true)
             .into_element(),
     )
+}
+
+/// The photo as an image source: an embedded PNG or JPEG that passes
+/// [`photo_type`], never a URL.
+pub(crate) fn photo_src(
+    photo: &fluxmail_proto::ContactPhoto,
+) -> Option<nsh_core::element::ImageSrc> {
+    use base64::Engine as _;
+    use nsh_core::element::ImageSrc;
+    let bytes = &photo.data.0;
+    let media = photo_type(bytes)?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(ImageSrc::from(format!("data:{media};base64,{data}")))
 }
 
 pub(crate) fn photo_type(bytes: &[u8]) -> Option<&'static str> {

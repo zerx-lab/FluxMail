@@ -34,6 +34,8 @@ mod remote_content;
 mod retention;
 mod saved_searches;
 mod search;
+mod sender_logos;
+mod site_icons;
 mod smime;
 mod templates;
 mod threads;
@@ -50,9 +52,9 @@ use fluxmail_engine::{
     DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules,
     MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation,
     MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
-    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
-    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
-    Uid,
+    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, SenderLogoRecord,
+    SiteIconRecord, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox,
+    StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
@@ -1499,5 +1501,33 @@ impl Storage for SqliteStorage {
         let addresses = addresses.to_vec();
         self.worker
             .run(move |db| notifications::set_vip_senders(db, &addresses))
+    }
+
+    fn sender_logos(&self) -> Result<Vec<SenderLogoRecord>, StorageError> {
+        self.worker.run(sender_logos::list)
+    }
+
+    fn sender_logo(&self, domain: &str) -> Result<Option<SenderLogoRecord>, StorageError> {
+        let domain = domain.to_owned();
+        self.worker.run(move |db| sender_logos::get(db, &domain))
+    }
+
+    fn put_sender_logo(&mut self, record: &SenderLogoRecord) -> Result<(), StorageError> {
+        let record = record.clone();
+        self.worker.run(move |db| sender_logos::put(db, &record))
+    }
+
+    fn site_icons(&self) -> Result<Vec<SiteIconRecord>, StorageError> {
+        self.worker.run(site_icons::list)
+    }
+
+    fn site_icon(&self, domain: &str) -> Result<Option<SiteIconRecord>, StorageError> {
+        let domain = domain.to_owned();
+        self.worker.run(move |db| site_icons::get(db, &domain))
+    }
+
+    fn put_site_icon(&mut self, record: &SiteIconRecord) -> Result<(), StorageError> {
+        let record = record.clone();
+        self.worker.run(move |db| site_icons::put(db, &record))
     }
 }

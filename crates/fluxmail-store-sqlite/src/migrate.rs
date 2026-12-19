@@ -596,7 +596,27 @@ pub(crate) const MIGRATIONS: &[&str] = &[
      CREATE INDEX messages_by_sender_date ON messages (sender_address, date, id) WHERE draft = 0;",
     "ALTER TABLE messages ADD COLUMN unsubscribe_hint INTEGER;",
     CONTACT_SCAN_STEP,
+    SENDER_LOGO_STEP,
+    SITE_ICON_STEP,
 ];
+
+/// Schema step of site icons: what was last found of each sender domain's
+/// website icon (`media_type` and `data` are `NULL` when there is none).
+const SITE_ICON_STEP: &str = "CREATE TABLE site_icons (
+        domain TEXT PRIMARY KEY,
+        media_type TEXT,
+        data BLOB,
+        checked_at INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;";
+
+/// Schema step of sender logos: what was last found of each sender domain's
+/// brand logo (`logo` is the JSON of the proto `SenderLogo`, `NULL` when the
+/// domain shows none).
+const SENDER_LOGO_STEP: &str = "CREATE TABLE sender_logos (
+        domain TEXT PRIMARY KEY,
+        logo TEXT,
+        checked_at INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;";
 
 /// Schema step of collected contacts from mail history: how far each
 /// account's messages were read into contact history.

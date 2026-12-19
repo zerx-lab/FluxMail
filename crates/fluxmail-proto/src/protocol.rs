@@ -18,8 +18,8 @@ use crate::{
 };
 
 use crate::{
-    MergeRequest, ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId,
-    TemplateRequest, TranslationRequest, TranslationResult,
+    DomainIcon, DomainLogo, MergeRequest, ReplyReminder, RetentionPolicy, Template, TemplateDraft,
+    TemplateId, TemplateRequest, TranslationRequest, TranslationResult,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -112,6 +112,15 @@ pub enum Query {
     MessageAuthentication { id: MessageId },
     /// The brand logo (BIMI) the message's author domain earned, if any.
     SenderLogo { message: MessageId },
+    /// Every sender domain's brand logo the engine learned from a message
+    /// that earned it ([`Query::SenderLogo`], [`Command::CheckSenderLogo`]
+    /// and the mail that arrives), by domain. Changes come as
+    /// [`Event::SenderLogoChanged`].
+    SenderLogos,
+    /// Every sender domain's website icon the engine fetched
+    /// ([`Command::FetchSiteIcon`]), by domain. Changes come as
+    /// [`Event::SiteIconChanged`].
+    SiteIcons,
     /// The identity's DKIM signing setup, with the DNS record that
     /// publishes its key; `None` when the identity does not sign.
     DkimKey { identity: IdentityId },
@@ -386,6 +395,8 @@ pub enum Response {
     MessageSource(MessageSource),
     MessageAuthentication(MessageAuthentication),
     SenderLogo(Option<SenderLogo>),
+    SenderLogos(Vec<DomainLogo>),
+    SiteIcons(Vec<DomainIcon>),
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
     Search(SearchResult),
@@ -1378,6 +1389,25 @@ pub enum Command {
     SetVipSenders {
         addresses: Vec<EmailAddress>,
     },
+    /// Learns the brand logo of the message's author domain from the
+    /// message, reading its source when it is not stored, unless the domain
+    /// was checked lately or the message is junk. Answered with
+    /// [`Event::SenderLogoChanged`] when what the domain shows changed.
+    CheckSenderLogo {
+        message: MessageId,
+    },
+    /// Queues the website icon of a sender domain (the domain of a `From`
+    /// address), fetched from the domain's own site or its parent's unless
+    /// it was looked for lately, and returns at once. A changed icon comes
+    /// as [`Event::SiteIconChanged`].
+    FetchSiteIcon {
+        domain: String,
+    },
+    /// Whether the engine fetches the website icons of the domains that
+    /// send newly arrived mail, as it arrives. Off until set; not kept.
+    SetSiteIcons {
+        enabled: bool,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -1567,6 +1597,18 @@ pub enum Event {
     /// The new mail settings after a change made here, replacing what was
     /// known.
     NewMailSettingsChanged(crate::NewMailSettings),
+    /// What the sender domain shows as its brand logo now (see
+    /// [`Query::SenderLogos`]); `None`: none any more.
+    SenderLogoChanged {
+        domain: String,
+        logo: Option<SenderLogo>,
+    },
+    /// The sender domain's website icon now (see [`Query::SiteIcons`]);
+    /// `None`: none any more.
+    SiteIconChanged {
+        domain: String,
+        icon: Option<crate::SiteIcon>,
+    },
 }
 
 impl Event {
@@ -2130,6 +2172,8 @@ mod tests {
         round_trip(&Query::MessageSource { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });
+        round_trip(&Query::SenderLogos);
+        round_trip(&Query::SiteIcons);
         round_trip(&Query::DkimKey {
             identity: IdentityId::new(2),
         });
@@ -2489,6 +2533,16 @@ mod tests {
             }),
         })));
         round_trip(&Response::SenderLogo(None));
+        round_trip(&Response::SenderLogos(vec![DomainLogo {
+            domain: "mail.example.org".to_owned(),
+            logo: crate::SenderLogo {
+                domain: "example.org".to_owned(),
+                selector: "default".to_owned(),
+                svg: Bytes(b"<svg/>".to_vec()),
+                verified: false,
+                certificate: None,
+            },
+        }]));
         round_trip(&Response::DkimKey(Some(crate::DkimKeyConfig {
             identity: IdentityId::new(2),
             domain: "example.com".to_owned(),
@@ -4067,6 +4121,28 @@ mod tests {
         });
         round_trip(&Command::SetVipSenders {
             addresses: vec![EmailAddress::parse("boss@example.com").unwrap()],
+        });
+        round_trip(&Command::CheckSenderLogo {
+            message: MessageId::new(7),
+        });
+        round_trip(&Command::FetchSiteIcon {
+            domain: "github.com".to_owned(),
+        });
+        round_trip(&Command::SetSiteIcons { enabled: true });
+        round_trip(&Response::SiteIcons(vec![DomainIcon {
+            domain: "github.com".to_owned(),
+            icon: crate::SiteIcon {
+                media_type: "image/png".to_owned(),
+                data: Bytes(b"\x89PNG".to_vec()),
+            },
+        }]));
+        round_trip(&Event::SiteIconChanged {
+            domain: "github.com".to_owned(),
+            icon: None,
+        });
+        round_trip(&Event::SenderLogoChanged {
+            domain: "example.org".to_owned(),
+            logo: None,
         });
         round_trip(&Event::BackupRestored(RestoreReport::default()));
         round_trip(&Event::NewMailSettingsChanged(NewMailSettings {

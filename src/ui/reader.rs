@@ -207,12 +207,13 @@ pub(crate) fn body_slot(
         }))
 }
 
-/// The envelope: the subject large on top, then the sender's avatar and
-/// identity with the date at the line's end, and the other envelope fields
-/// below them.
+/// The envelope: the subject large on top, then the sender's avatar
+/// (`picture`, else the initials of `initials`) and identity with the date
+/// at the line's end, and the other envelope fields below them.
 pub(crate) fn envelope(
     subject: impl IntoReactive<SharedString>,
     initials: SharedString,
+    picture: impl Fn() -> Option<nsh_core::element::ImageSrc> + 'static,
     sender: impl IntoElement,
     date: Option<SharedString>,
     fields: impl IntoElement,
@@ -232,7 +233,7 @@ pub(crate) fn envelope(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(sender_avatar(move || initials.to_string()))
+                .child(sender_avatar(move || initials.to_string(), picture))
                 .child(
                     // Give the sender spare space; wrap the date below the
                     // identity before truncating either line.
@@ -395,7 +396,7 @@ pub(crate) fn person_identity(name: SharedString, address: SharedString) -> View
         .flex_row()
         .items_center()
         .gap_3()
-        .child(sender_avatar(move || initials.to_string()))
+        .child(sender_avatar(move || initials.to_string(), || None))
         .child(
             view()
                 .min_w(px(0.0))
@@ -1777,6 +1778,7 @@ mod tests {
             envelope(
                 SharedString::from("Subject line"),
                 SharedString::from("Alice"),
+                || None,
                 super::envelope_sender("Alice".into(), Some("alice@example.org".into()), false),
                 Some(SharedString::from("16:48")),
                 view(),

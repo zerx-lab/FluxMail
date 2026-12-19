@@ -162,7 +162,8 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     let show_notifications = props.notifications;
     let root_provider = use_context::<Nav>().is_none();
     pages::provide_book();
-    let store = if let Some(existing) = try_use_store() {
+    let existing_store = try_use_store();
+    let store = if let Some(existing) = existing_store {
         existing
     } else {
         #[cfg(not(target_arch = "wasm32"))]
@@ -188,6 +189,9 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         ui::appearance::apply(loaded);
         loaded
     };
+    if existing_store.is_none() {
+        store.follow_site_icons(prefs);
+    }
     let nav = ensure_nav();
     let extensions = ensure_extensions();
     let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {

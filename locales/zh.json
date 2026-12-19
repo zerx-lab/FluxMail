@@ -538,6 +538,8 @@
   "appearance.language.english": "English",
   "appearance.language.chinese": "简体中文",
   "appearance.window.title": "窗口",
+  "appearance.site_icons": "显示发件人网站图标",
+  "appearance.site_icons_hint": "发件人没有联系人照片或品牌标志时，从其域名的网站获取图标。对方网站会得知你收到过该域名的邮件。",
   "appearance.glass.enabled": "玻璃效果",
   "appearance.glass.hint": "让桌面透过侧栏和列表显现，阅读区保持不透明。",
   "appearance.glass.reduced": "macOS 已开启“降低透明度”。关闭该系统设置后将恢复玻璃效果。",

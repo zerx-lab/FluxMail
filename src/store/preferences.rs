@@ -323,6 +323,16 @@ pub(crate) enum CloseAction {
     Quit,
 }
 
+/// Whether a sender without a photo or brand logo shows their domain's
+/// website icon, fetched from the domain's own site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SiteIcons {
+    #[default]
+    Fetch,
+    Off,
+}
+
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -336,6 +346,7 @@ struct Saved {
     mail_notification: MailNotificationMode,
     close_action: CloseAction,
     archive_folders: BTreeMap<AccountId, MailboxId>,
+    site_icons: SiteIcons,
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -352,6 +363,7 @@ pub(crate) struct Preferences {
     mail_notification: Signal<MailNotificationMode>,
     close_action: Signal<CloseAction>,
     archive_folders: Signal<BTreeMap<AccountId, MailboxId>>,
+    site_icons: Signal<SiteIcons>,
 }
 
 /// Returns the ambient [`Preferences`], or loads and provides them when a
@@ -388,6 +400,7 @@ impl Preferences {
             mail_notification: signal(saved.mail_notification),
             close_action: signal(saved.close_action),
             archive_folders: signal(saved.archive_folders),
+            site_icons: signal(saved.site_icons),
         }
     }
 
@@ -421,6 +434,20 @@ impl Preferences {
 
     pub(crate) fn close_action(self) -> CloseAction {
         self.close_action.get()
+    }
+
+    /// Whether senders' website icons are fetched and shown.
+    pub(crate) fn site_icons(self) -> bool {
+        self.site_icons.get() == SiteIcons::Fetch
+    }
+
+    pub(crate) fn set_site_icons(self, fetch: bool) {
+        let value = if fetch {
+            SiteIcons::Fetch
+        } else {
+            SiteIcons::Off
+        };
+        self.change(self.site_icons, value);
     }
 
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
@@ -565,6 +592,7 @@ impl Preferences {
             mail_notification: self.mail_notification.get_untracked(),
             close_action: self.close_action.get_untracked(),
             archive_folders: self.archive_folders.get_untracked(),
+            site_icons: self.site_icons.get_untracked(),
         };
         match serde_json::to_string(&saved) {
             Ok(json) => {

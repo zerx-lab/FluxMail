@@ -49,6 +49,8 @@ pub mod remote_content_rule;
 pub mod reply_reminder;
 pub mod retention_policy;
 pub mod saved_search;
+pub mod sender_logo;
+pub mod site_icon;
 pub mod smime_authority;
 pub mod smime_trust;
 pub mod template;

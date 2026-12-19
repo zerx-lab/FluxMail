@@ -103,8 +103,9 @@ pub use storage::{
     InvitationAttendee, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
     MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
     NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy,
-    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, Storage, StorageError,
-    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts,
+    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, SenderLogoRecord,
+    SiteIconRecord, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
+    ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
     BackfillPage, Delta, PubSub, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits,

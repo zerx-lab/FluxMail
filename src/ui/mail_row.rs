@@ -19,6 +19,8 @@ use crate::i18n::tr;
 pub(crate) struct MessageRowData {
     /// Who the message is from (or to, in a mailbox of sent mail).
     pub(crate) correspondent: SharedString,
+    /// Their contact's photo or their domain's logo, over the initials.
+    pub(crate) picture: Option<nsh_core::element::ImageSrc>,
     /// Its date as the list reads it (`ui::list_date`).
     pub(crate) date: SharedString,
     pub(crate) subject: SharedString,
@@ -65,6 +67,7 @@ pub(crate) fn message_row(
     let desktop = is_desktop();
     let name = move || data.with(|data| data.correspondent.clone());
     let unread = move || data.with(|data| data.unread);
+    let picture = move || data.with(|data| data.picture.clone());
     let row = mail_row_button(data, selected)
         .flex_row()
         .items_start()
@@ -72,7 +75,7 @@ pub(crate) fn message_row(
         .gap(AVATAR_GAP)
         .py_2p5()
         .when(desktop, |row| row.min_h(MessageRowData::DESKTOP_HEIGHT))
-        .child(list_avatar(name, unread));
+        .child(list_avatar(name, picture, unread));
 
     let lines = view()
         .flex_1()

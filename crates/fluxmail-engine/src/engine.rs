@@ -35,6 +35,7 @@ pub(crate) mod retention;
 pub(crate) mod rules;
 mod saved_searches;
 pub(crate) mod sieve;
+pub(crate) mod site_icons;
 pub(crate) mod snooze;
 mod templates;
 mod transfer;
@@ -146,6 +147,8 @@ impl Engine {
                 .message_authentication(id)
                 .map(Response::MessageAuthentication),
             Query::SenderLogo { message } => self.sender_logo(message).map(Response::SenderLogo),
+            Query::SenderLogos => self.sender_logos().map(Response::SenderLogos),
+            Query::SiteIcons => self.site_icons().map(Response::SiteIcons),
             Query::DkimKey { identity } => self.dkim_key(identity).map(Response::DkimKey),
             Query::Attachment {
                 message,
@@ -559,6 +562,12 @@ impl Engine {
                 self.set_mailbox_notify(mailbox, notify)
             }
             Command::SetVipSenders { addresses } => self.set_vip_senders(addresses),
+            Command::CheckSenderLogo { message } => self.check_sender_logo(message),
+            Command::FetchSiteIcon { domain } => self.fetch_site_icon(&domain),
+            Command::SetSiteIcons { enabled } => {
+                self.set_site_icons(enabled);
+                Ok(())
+            }
         }
     }
 

@@ -6,6 +6,7 @@
 //! the lists itself; the engine's events are the single path that does, so
 //! every client of one engine converges on what the engine holds.
 
+mod avatars;
 mod columns;
 mod compose;
 mod contact_tools;
@@ -177,6 +178,15 @@ pub(crate) struct Store {
     mail_revision: Signal<u64>,
     contacts_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
+    /// The brand logos sender domains earned, by domain.
+    sender_logos: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
+    /// The website icons of sender domains, by domain.
+    site_icons: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
+    icon_requests: Stored<avatars::IconRequests>,
+    /// The contact photo of each address looked at, lowercase; `None`:
+    /// its contacts have none.
+    contact_photos: Signal<HashMap<String, Option<nsh_core::element::ImageSrc>>>,
+    photo_requests: Stored<avatars::PhotoRequests>,
     remote_rules_revision: Signal<u64>,
     body_cache: Stored<BodyCache>,
     backend: Stored<Option<SharedBackend>>,
@@ -231,6 +241,11 @@ impl Store {
             mail_revision: signal(0),
             contacts_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
+            sender_logos: signal(HashMap::new()),
+            site_icons: signal(HashMap::new()),
+            icon_requests: stored(avatars::IconRequests::default()),
+            contact_photos: signal(HashMap::new()),
+            photo_requests: stored(avatars::PhotoRequests::default()),
             remote_rules_revision: signal(0),
             body_cache: stored(BodyCache::default()),
             backend: stored(None),
@@ -515,7 +530,18 @@ impl Store {
             Response::Outbox(outbox) => outbox,
             _ => return unexpected_snapshot("outbox"),
         };
+        let logos = match backend.request(Query::SenderLogos).await? {
+            Response::SenderLogos(logos) => logos,
+            _ => return unexpected_snapshot("sender logos"),
+        };
+        let icons = match backend.request(Query::SiteIcons).await? {
+            Response::SiteIcons(icons) => icons,
+            _ => return unexpected_snapshot("site icons"),
+        };
         batch(|| {
+            self.sender_logos.set(avatars::logo_map(&logos));
+            self.reset_icons(&icons);
+            self.forget_photos();
             self.mailboxes.set(mailboxes);
             self.sync_failures.with(|known| {
                 known.retain(|account, _| sync.iter().any(|state| state.account == *account))
@@ -527,6 +553,7 @@ impl Store {
             self.update_outbox(outbox);
         });
         self.backend.replace(Some(backend));
+        self.push_site_icons();
         self.load.set(Load::Ready);
         while let Ok(event) = events.recv().await {
             self.apply(event);
@@ -638,10 +665,13 @@ impl Store {
             Event::OutgoingCanceled { id, .. } => {
                 self.record_task_outcome(id, TaskOutcome::Canceled);
             }
-            Event::ContactsChanged => {
+            Event::ContactsChanged => batch(|| {
+                self.forget_photos();
                 self.contacts_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
-            }
+            }),
+            Event::SenderLogoChanged { domain, logo } => self.set_logo(domain, logo.as_ref()),
+            Event::SiteIconChanged { domain, icon } => self.set_icon(domain, icon.as_ref()),
             // Process completion in the ordered event stream, before a new
             // worker failure can arrive and replace the old notice.
             Event::AuthorizationCompleted { account, .. } => {

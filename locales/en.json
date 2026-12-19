@@ -538,6 +538,8 @@
   "appearance.language.english": "English",
   "appearance.language.chinese": "简体中文",
   "appearance.window.title": "Window",
+  "appearance.site_icons": "Show website icons of senders",
+  "appearance.site_icons_hint": "When a sender has no contact photo or brand logo, fetch the icon of their domain's website. The site learns that its domain's mail reached you.",
   "appearance.glass.enabled": "Glass effect",
   "appearance.glass.hint": "Show the desktop behind sidebars and lists. The reader stays opaque.",
   "appearance.glass.reduced": "Reduce Transparency is on in macOS. Turn it off to restore glass.",

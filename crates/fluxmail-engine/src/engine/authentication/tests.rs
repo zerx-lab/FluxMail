@@ -1,8 +1,8 @@
 use async_channel::Receiver;
 use fluxmail_proto::{
-    AccountSync, Auth, AuthVerdict, Command, Endpoint, Event, FailureKind, ImapSettings,
-    MailboxRole, MessageId, MessageScope, OAuthProvider, Query, Response, Security, SenderLogo,
-    SpfCheck, SpfIdentity, SpfVerdict, SyncState,
+    AccountSync, Auth, AuthVerdict, Command, DomainLogo, Endpoint, Event, FailureKind,
+    ImapSettings, MailboxRole, MessageId, MessageScope, OAuthProvider, Query, Response, Security,
+    SenderLogo, SpfCheck, SpfIdentity, SpfVerdict, SyncState,
 };
 
 use super::{Engine, receiving_hosts, url_host};
@@ -75,6 +75,18 @@ fn logo(engine: &Engine, message: MessageId) -> Option<SenderLogo> {
 
 fn logo_error(engine: &Engine, message: MessageId) -> crate::Error {
     engine.query(Query::SenderLogo { message }).unwrap_err()
+}
+
+fn logos(engine: &Engine) -> Vec<DomainLogo> {
+    match engine.query(Query::SenderLogos).unwrap() {
+        Response::SenderLogos(logos) => logos,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+/// Moves the clock past the ten minutes results are kept.
+fn forget_results(fixture: &Fixture) {
+    fixture.clock.set(fixture.clock.now() + 601);
 }
 
 fn sample_logo() -> SenderLogo {
@@ -221,6 +233,134 @@ fn a_logo_lookup_that_fails_is_reported_as_unavailable() {
     );
     fixture.mail_auth.fail_logo_lookups(false);
     assert_eq!(logo(&engine, message), None);
+}
+
+#[test]
+fn a_logo_a_message_earned_is_kept_for_its_domain_and_announced() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    let (engine, message) = start(&fixture);
+    let events = engine.subscribe();
+    assert!(logos(&engine).is_empty());
+    logo(&engine, message);
+    assert_eq!(
+        logos(&engine),
+        [DomainLogo {
+            domain: "example.org".to_owned(),
+            logo: sample_logo(),
+        }]
+    );
+    let announced: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        announced.contains(&Event::SenderLogoChanged {
+            domain: "example.org".to_owned(),
+            logo: Some(sample_logo()),
+        }),
+        "{announced:?}"
+    );
+    // Asking again changes nothing, so nothing is announced.
+    logo(&engine, message);
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::SenderLogoChanged { .. }))
+    );
+}
+
+#[test]
+fn only_mail_that_passed_dmarc_takes_a_domains_logo_away() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    let (engine, message) = start(&fixture);
+    logo(&engine, message);
+
+    // Mail that failed DMARC may be forged: it says nothing of the domain.
+    fixture.mail_auth.set_logo(None);
+    fixture
+        .mail_auth
+        .set_authentication(FakeMailAuth::authentication(AuthVerdict::Fail));
+    forget_results(&fixture);
+    assert_eq!(logo(&engine, message), None);
+    assert_eq!(logos(&engine).len(), 1);
+
+    // Genuine mail without a logo: the domain shows none any more.
+    fixture
+        .mail_auth
+        .set_authentication(FakeMailAuth::authentication(AuthVerdict::Pass));
+    forget_results(&fixture);
+    let events = engine.subscribe();
+    assert_eq!(logo(&engine, message), None);
+    assert!(logos(&engine).is_empty());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| event
+            == Event::SenderLogoChanged {
+                domain: "example.org".to_owned(),
+                logo: None,
+            })
+    );
+}
+
+#[test]
+fn a_domain_checked_lately_is_not_checked_again() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    let (engine, message) = start(&fixture);
+    engine
+        .execute(Command::CheckSenderLogo { message })
+        .unwrap();
+    assert_eq!(fixture.mail_auth.logo_lookups(), 1);
+    assert_eq!(logos(&engine).len(), 1);
+    engine
+        .execute(Command::CheckSenderLogo { message })
+        .unwrap();
+    assert_eq!(fixture.mail_auth.logo_lookups(), 1);
+    fixture.clock.set(fixture.clock.now() + 24 * 60 * 60);
+    engine
+        .execute(Command::CheckSenderLogo { message })
+        .unwrap();
+    assert_eq!(fixture.mail_auth.logo_lookups(), 2);
+}
+
+#[test]
+fn a_failed_logo_lookup_is_asked_again_and_keeps_nothing() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.fail_logo_lookups(true);
+    let (engine, message) = start(&fixture);
+    assert_eq!(
+        engine
+            .execute(Command::CheckSenderLogo { message })
+            .unwrap_err()
+            .kind(),
+        FailureKind::Unavailable
+    );
+    fixture.mail_auth.fail_logo_lookups(false);
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    engine
+        .execute(Command::CheckSenderLogo { message })
+        .unwrap();
+    assert_eq!(fixture.mail_auth.logo_lookups(), 2);
+    assert_eq!(logos(&engine).len(), 1);
+}
+
+#[test]
+fn mail_that_arrives_teaches_its_domains_logo() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    let (engine, _) = start(&fixture);
+    let events = engine.subscribe();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"From: News <news@Brand.Example>\r\nSubject: New\r\n\r\nBody",
+        unseen(),
+    );
+    engine.execute(Command::Sync { account: None }).unwrap();
+    loop {
+        if let Event::SenderLogoChanged { domain, logo } = events.recv_blocking().unwrap() {
+            assert_eq!(domain, "brand.example");
+            assert_eq!(logo, Some(sample_logo()));
+            break;
+        }
+    }
+    assert_eq!(fixture.mail_auth.logo_lookups(), 1);
 }
 
 #[test]

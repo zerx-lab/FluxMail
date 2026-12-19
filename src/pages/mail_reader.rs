@@ -11,7 +11,7 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, Attachment, AttachmentAction, AttachmentLocation, AttachmentSecurityReport,
-    Correspondent, FlagChange, Mailbox, MailboxId, MailboxRole, MessageBody, MessageId,
+    Correspondent, FlagChange, JunkState, Mailbox, MailboxId, MailboxRole, MessageBody, MessageId,
     MessageSummary, PartId, RemoteContentRule, TranslationProvider, TranslationRequest,
 };
 use nsh_base::input;
@@ -387,6 +387,17 @@ fn selected_message(
                 Ok(bytes) => request.respond(WebResource::new(mime, bytes)),
                 Err(_) => request.fail(),
             }
+        }
+    });
+    // Once the body is here its source is too: learn the sender's logo from
+    // it without a second download.
+    let logo_checked = stored(false);
+    effect(move || {
+        if !body.loading()
+            && body.with(|b| b.is_some_and(|b| b.id == id))
+            && !logo_checked.with(|checked| std::mem::replace(checked, true))
+        {
+            store.check_sender_logo(id);
         }
     });
     let envelope = computed(move || {
@@ -830,9 +841,10 @@ fn selected_message(
                 extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
                     dynamic(move || {
                         envelope.with(|envelope| {
-                            envelope
-                                .as_ref()
-                                .map_or_else(|| view().into_element(), Envelope::view)
+                            envelope.as_ref().map_or_else(
+                                || view().into_element(),
+                                |envelope| envelope.view(store),
+                            )
                         })
                     })
                 }),
@@ -2499,6 +2511,11 @@ impl BodyHandle {
 struct Envelope {
     subject: Option<SharedString>,
     sender: Option<Correspondent>,
+    /// The folder of the message, whose being junk hides the logo.
+    mailbox: MailboxId,
+    /// The sender may show their domain's logo: they are the message's own
+    /// `From` (not a claim inside it) and the message is not marked junk.
+    logo: bool,
     to: Vec<Correspondent>,
     cc: Vec<Correspondent>,
     bcc: Option<SharedString>,
@@ -2535,6 +2552,13 @@ impl Envelope {
         Self {
             subject: (!subject.trim().is_empty()).then(|| SharedString::from(subject.to_owned())),
             sender: from.cloned(),
+            mailbox: message.mailbox,
+            logo: from.is_some_and(|from| {
+                message
+                    .from
+                    .as_ref()
+                    .is_some_and(|own| own.address.eq_ignore_ascii_case(&from.address))
+            }) && message.junk_state() != JunkState::Junk,
             to: to.to_vec(),
             cc: cc.to_vec(),
             bcc: body.and_then(|body| addresses(body.bcc.iter())),
@@ -2547,7 +2571,7 @@ impl Envelope {
         }
     }
 
-    fn view(&self) -> AnyElement {
+    fn view(&self, store: Store) -> AnyElement {
         let fields = styled::envelope_fields(
             [
                 ("mail.reader.to", recipient_cards(&self.to)),
@@ -2585,6 +2609,19 @@ impl Envelope {
                     person_card_with_trigger(from.clone(), trigger).into_element()
                 },
             );
+        let picture = {
+            let address = self.sender.as_ref().map(|from| from.address.clone());
+            let (mailbox, logo) = (self.mailbox, self.logo);
+            let prefs = use_preferences();
+            move || {
+                let address = address.as_deref()?;
+                store.avatar(
+                    address,
+                    logo && !store.is_junk_folder(mailbox),
+                    prefs.site_icons(),
+                )
+            }
+        };
         styled::envelope(
             move || {
                 subject
@@ -2592,6 +2629,7 @@ impl Envelope {
                     .unwrap_or_else(|| nsh_core::t!("mail.no_subject").into())
             },
             name,
+            picture,
             content,
             self.date.clone(),
             fields,

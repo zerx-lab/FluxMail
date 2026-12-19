@@ -75,8 +75,9 @@ pub use attachment_security::{
 };
 pub use auth::{
     ArcResult, AuthVerdict, DkimAlgorithm, DkimKeyConfig, DkimKeySource, DkimSignatureResult,
-    DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, MarkCertificate, MessageAuthentication,
-    ReportedAuthentication, ReportedDkim, SenderLogo, SpfCheck, SpfIdentity, SpfReport, SpfVerdict,
+    DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, DomainIcon, DomainLogo, MarkCertificate,
+    MessageAuthentication, ReportedAuthentication, ReportedDkim, SenderLogo, SiteIcon, SpfCheck,
+    SpfIdentity, SpfReport, SpfVerdict, author_domain,
 };
 pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;

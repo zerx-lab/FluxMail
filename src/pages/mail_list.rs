@@ -13,8 +13,8 @@ mod pointer;
 pub(super) use conversation::conversation;
 
 use fluxmail_proto::{
-    AccountId, Correspondent, Event, FailureKind, GmailView, Mailbox as Folder, MailboxId,
-    MailboxRole, MessageId, MessageScope, MessageSummary, SyncState,
+    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, Mailbox as Folder,
+    MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary, SyncState,
 };
 use nsh_core::{element::StyleRefinement, prelude::*};
 
@@ -1351,6 +1351,18 @@ fn build_message_row_data(
                 .map(|account| SharedString::from(account.label().to_owned()))
         })
         .flatten();
+    // A logo or site icon stands for the sender's domain: never for a
+    // recipient, nor on junk.
+    let picture = address.and_then(|address| {
+        let domain_pictures = message.from.as_ref() == Some(address)
+            && message.junk_state() != JunkState::Junk
+            && !store.is_junk_folder(message.mailbox);
+        store.avatar(
+            &address.address,
+            domain_pictures,
+            use_preferences().site_icons(),
+        )
+    });
     let unread = !message.flags.seen;
     let starred = message.flags.flagged;
     let needs_reply = !message.flags.answered && !message.flags.seen && !message.flags.draft;
@@ -1375,6 +1387,7 @@ fn build_message_row_data(
     };
     ui::MessageRowData {
         correspondent,
+        picture,
         date: ui::list_date(message.date),
         subject: message_subject(message),
         preview,

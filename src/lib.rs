@@ -237,6 +237,7 @@ fn app_shell(
     let prefs = Preferences::load();
     provide_context(prefs);
     ui::appearance::apply(prefs);
+    store.follow_site_icons(prefs);
     let nav = Nav::new();
     provide_context(nav);
     pages::provide_book();
