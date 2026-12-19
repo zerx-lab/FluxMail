@@ -152,12 +152,12 @@ pub(crate) fn keyword_messages(
     db: &impl ConnectionTrait,
     keyword: &str,
 ) -> Result<Vec<MessageSummary>, StorageError> {
-    let name = keyword.replace('\'', "''");
     let rows = crate::messages::summary_select()
-        .filter(Expr::cust(format!(
+        .filter(Expr::cust_with_values(
             "EXISTS (SELECT 1 FROM json_each(messages.keywords) AS k \
-             WHERE lower(k.value) = lower('{name}'))"
-        )))
+             WHERE lower(k.value) = lower(?))",
+            [keyword],
+        ))
         .order_by_asc(message::Column::Id)
         .into_model::<crate::convert::SummaryRow>()
         .all(db)

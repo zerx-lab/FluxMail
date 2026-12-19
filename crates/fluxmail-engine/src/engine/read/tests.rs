@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     Failure, FailureKind, GmailView, MailboxRole, MessageId, MessageScope, Query, RemoteSearch,
-    Response, Search, SearchCriteria, SearchResult, SearchScope,
+    Response, Search, SearchCriteria, SearchResult, SearchScope, TagId,
 };
 
 use crate::engine::rig::{Rig, server};
@@ -72,6 +72,16 @@ fn pages(rig: &Rig, first: Search) -> Vec<Vec<String>> {
         }
         assert!(all.len() < 50, "the pages never end: {all:?}");
     }
+}
+
+#[test]
+fn a_tag_filter_is_judged_here_and_not_sent_to_servers() {
+    let mutual = SearchCriteria {
+        tag: Some(TagId::new(1)),
+        ..SearchCriteria::default()
+    };
+    assert!(super::judged_here_only(&mutual));
+    assert!(!super::judged_here_only(&SearchCriteria::default()));
 }
 
 #[test]

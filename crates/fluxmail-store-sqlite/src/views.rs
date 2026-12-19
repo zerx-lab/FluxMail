@@ -6,10 +6,11 @@ use fluxmail_engine::StorageError;
 use fluxmail_engine::category::{
     AUTOMATED_LOCAL_PARTS, AUTOMATED_LOCAL_PREFIXES, GMAIL_CATEGORY_KEYWORDS, SOCIAL_DOMAINS,
 };
-use fluxmail_proto::{MailCategory, MailView, Tag, TagId};
+use fluxmail_proto::{MailCategory, MailView, MailboxRole, Tag, TagId};
 use sea_orm::ConnectionTrait;
 
-use crate::messages::{listed_copy_sql, same_server_message_sql};
+use crate::convert::role_text;
+use crate::messages::same_server_message_sql;
 use crate::tags;
 
 /// `text` as a SQL string literal.
@@ -32,10 +33,29 @@ pub(crate) fn category_text(category: MailCategory) -> &'static str {
 /// The SQL `CASE` that names the category of the message aliased `alias`:
 /// the same order the engine's `category::classify` uses.
 pub(crate) fn category_case_sql(alias: &str) -> String {
-    let address = format!("lower(coalesce(json_extract({alias}.sender, '$.address'), ''))");
+    let address = format!("trim(lower(coalesce(json_extract({alias}.sender, '$.address'), '')))");
     let at = format!("instr({address}, '@')");
-    let domain = format!("rtrim(substr({address}, {at} + 1), '.')");
-    let local_raw = format!("substr({address}, 1, {at} - 1)");
+    // The suffix after the last `@`, as `category::domain_of` reads it. A
+    // recursive walk past each `@` keeps quoted local parts such as
+    // `"a@b"@social.example` on the domain side, where splitting at the
+    // first `@` would read `b"@social.example` and misclassify the sender.
+    let after_last = format!(
+        "(CASE WHEN {at} = 0 THEN '' ELSE (
+            SELECT rest FROM (
+                WITH RECURSIVE walk(rest) AS (
+                    SELECT {address}
+                    UNION ALL
+                    SELECT substr(rest, instr(rest, '@') + 1) FROM walk
+                    WHERE instr(rest, '@') > 0
+                )
+                SELECT rest FROM walk WHERE instr(rest, '@') = 0 LIMIT 1
+            )
+        ) END)"
+    );
+    let domain = format!("rtrim(trim({after_last}), '.')");
+    let local_raw = format!(
+        "CASE WHEN {at} = 0 THEN '' ELSE trim(substr({address}, 1, length({address}) - length({after_last}) - 1)) END"
+    );
     let local = format!(
         "CASE WHEN instr({local_raw}, '+') > 0 THEN substr({local_raw}, 1, instr({local_raw}, '+') - 1) ELSE {local_raw} END"
     );
@@ -117,7 +137,7 @@ pub(crate) fn tag_match_sql(alias: &str, tag: &Tag) -> String {
                           WHERE all_box.account_id = cb.account_id
                             AND all_box.role = 'all'
                       )
-                      AND lower(json_extract(cb.path, '$[#-1]')) = lower({name})
+                      AND lower((SELECT group_concat(value, '/') FROM json_each(cb.path))) = lower({name})
                   )
               )
         )"
@@ -141,10 +161,10 @@ fn copy_in_role_sql(alias: &str, role: &str) -> String {
     )
 }
 
-/// The condition of a [`MailView`] over the message aliased `alias`. `tag`
-/// is the named tag's row for [`MailView::Tag`] (`None` when it is gone, so
-/// the view is empty).
-pub(crate) fn view_sql(view: MailView, alias: &str, tag: Option<&Tag>) -> String {
+/// The conditions of a [`MailView`] on one message row aliased `alias`:
+/// the view itself, the snooze and junk/trash exclusion, and nothing about
+/// sibling copies.
+fn view_match_sql(view: MailView, alias: &str, tag: Option<&Tag>) -> Vec<String> {
     let role = format!("(SELECT role FROM mailboxes WHERE id = {alias}.mailbox_id)");
     let mut conditions: Vec<String> = Vec::new();
     match view {
@@ -182,7 +202,38 @@ pub(crate) fn view_sql(view: MailView, alias: &str, tag: Option<&Tag>) -> String
     if !matches!(view, MailView::Snoozed | MailView::Reminders) {
         conditions.push(format!("{role} NOT IN ('junk', 'trash')"));
     }
-    conditions.push(listed_copy_sql(alias));
+    conditions
+}
+
+/// SQL keeping one representative of each server message among the copies
+/// that themselves satisfy `twin_conditions` (written for the alias `twin`):
+/// the copy outside All Mail first, then the lowest id. A view thus never
+/// lets an ineligible sibling hide the only copy that matches it.
+fn listed_matching_copy_sql(alias: &str, twin_conditions: &str) -> String {
+    let all = role_text(MailboxRole::All);
+    let same = same_server_message_sql("twin", alias);
+    format!(
+        "({alias}.remote_id IS NULL AND {alias}.email_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM mailboxes AS home
+             JOIN mailboxes AS twin_box ON twin_box.account_id = home.account_id
+             JOIN messages AS twin ON twin.mailbox_id = twin_box.id
+             WHERE home.id = {alias}.mailbox_id
+               AND twin.draft = {alias}.draft
+               AND (twin.id = {alias}.id OR {same})
+               AND ({twin_conditions})
+               AND (twin_box.role = '{all}', twin.id) < (home.role = '{all}', {alias}.id)
+         ))"
+    )
+}
+
+/// The condition of a [`MailView`] over the message aliased `alias`. `tag`
+/// is the named tag's row for [`MailView::Tag`] (`None` when it is gone, so
+/// the view is empty).
+pub(crate) fn view_sql(view: MailView, alias: &str, tag: Option<&Tag>) -> String {
+    let own = view_match_sql(view, alias, tag);
+    let twin = view_match_sql(view, "twin", tag);
+    let mut conditions = own;
+    conditions.push(listed_matching_copy_sql(alias, &twin.join(" AND ")));
     format!("({})", conditions.join(" AND "))
 }
 

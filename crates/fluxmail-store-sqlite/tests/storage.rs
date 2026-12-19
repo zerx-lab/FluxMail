@@ -9053,6 +9053,40 @@ fn tags_are_unique_by_name_and_strip_from_messages_when_removed() {
 }
 
 #[test]
+fn tag_names_with_quotes_are_parameterized_in_views_and_search() {
+    let (mut storage, _account, inbox) = with_inbox();
+    let tag = storage.insert_tag("O'Brien", KeywordHue::Blue).unwrap();
+    let local = storage
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    let mut keyword = message(2, 20);
+    keyword.keywords = vec!["o'brien".to_owned()];
+    let by_keyword = storage.insert_messages(inbox, vec![keyword]).unwrap().added[0].id;
+    storage.set_message_tags(&[(local, vec![tag.id])]).unwrap();
+
+    assert_eq!(
+        view_ids(&storage, MailView::Tag(tag.id)),
+        [by_keyword, local]
+    );
+    let found = ids(&storage
+        .search(
+            SearchScope::All,
+            &SearchCriteria {
+                tag: Some(tag.id),
+                ..SearchCriteria::default()
+            },
+            None,
+            100,
+        )
+        .unwrap());
+    assert_eq!(found, [by_keyword, local]);
+    let rows = storage.keyword_messages("O'Brien").unwrap();
+    assert_eq!(ids(&rows), [by_keyword]);
+}
+
+#[test]
 fn views_leave_out_snoozed_junk_and_trash_and_page_newest_first() {
     let (mut storage, account, inbox) = with_inbox();
     let junk = add_mailbox(&mut storage, account.id, "Junk", MailboxRole::Junk);
@@ -9426,6 +9460,22 @@ fn category_views_agree_with_the_classifier_on_a_fixture_set() {
             MailCategory::Social,
         ),
         (
+            "  support@facebookmail.com  ",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "\"a@b\"@facebookmail.com",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
             "foo@bar.example",
             vec![],
             None,
@@ -9487,7 +9537,7 @@ fn tag_view_finds_local_tags_keywords_and_label_folders_and_search_filters_by_ta
         ada.id,
         &MailboxRecord {
             remote: "Label_1".to_owned(),
-            path: vec!["Labels".to_owned(), "Projects".to_owned()],
+            path: vec!["Projects".to_owned()],
             role: MailboxRole::Other,
             subscribed: true,
             selectable: true,
@@ -9663,4 +9713,65 @@ fn gmail_copies_of_one_message_list_once_in_a_view() {
         [inbox_first],
         "the tag on a copy counts for the message"
     );
+}
+
+#[test]
+fn view_dedupe_keeps_copies_that_match_the_view_predicate() {
+    let (mut storage, account, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, account.id, "All Mail", MailboxRole::All);
+
+    let mut message = remote_message("remote-view", 10);
+    message.subject = "Starred only in All Mail".to_owned();
+    let all_id = storage
+        .insert_messages(all, vec![message.clone()])
+        .unwrap()
+        .added[0]
+        .id;
+    let inbox_id = storage.insert_messages(inbox, vec![message]).unwrap().added[0].id;
+    assert!(all_id < inbox_id);
+    let starred = MessageFlags {
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    storage.set_flags(&[(all_id, starred)], false).unwrap();
+    // The All Mail copy is the only starred one, so it must represent the
+    // message in Starred even though the Inbox copy is preferred in lists.
+    assert_eq!(view_ids(&storage, MailView::Starred), [all_id]);
+
+    // Likewise, a snoozed copy lists in Snoozed even when its unsnoozed
+    // sibling is the preferred list copy.
+    storage.set_snoozed(&[inbox_id], Some(900)).unwrap();
+    assert_eq!(view_ids(&storage, MailView::Snoozed), [inbox_id]);
+    assert_eq!(view_ids(&storage, MailView::Starred), [all_id]);
+}
+
+#[test]
+fn tag_view_matches_the_full_label_path_not_only_its_last_segment() {
+    let (mut storage, account, _) = with_inbox();
+    let _all = add_mailbox(&mut storage, account.id, "All Mail", MailboxRole::All);
+    let nested = upsert(
+        &mut storage,
+        account.id,
+        &MailboxRecord {
+            remote: "Clients/Work".to_owned(),
+            path: vec!["Clients".to_owned(), "Work".to_owned()],
+            role: MailboxRole::Other,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
+        },
+    )
+    .mailbox
+    .id;
+    let id = storage
+        .insert_messages(nested, vec![remote_message("nested", 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    let work = storage.insert_tag("Work", KeywordHue::Blue).unwrap();
+    let full = storage
+        .insert_tag("Clients/Work", KeywordHue::Teal)
+        .unwrap();
+    assert!(view_ids(&storage, MailView::Tag(work.id)).is_empty());
+    assert_eq!(view_ids(&storage, MailView::Tag(full.id)), [id]);
 }

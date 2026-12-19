@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fluxmail_proto::{
-    AccountId, Event, KeywordHue, MessageId, MessageSummary, ServerSettings, Tag, TagId,
+    AccountId, Event, KeywordHue, MailboxId, MessageId, MessageSummary, ServerSettings, Tag, TagId,
     is_keyword_atom,
 };
 
@@ -60,14 +60,18 @@ impl Mirror {
     fn allows(self, name: &str) -> bool {
         match self {
             Self::None => false,
-            Self::Atom => is_keyword_atom(name),
-            Self::Any => {
-                name.chars().count() <= 255
-                    && !name.starts_with(['$', '\\'])
-                    && name.chars().any(char::is_alphanumeric)
-            }
+            Self::Atom => is_keyword_atom(name) && mirrors_clean_name(name, 255),
+            Self::Any => mirrors_clean_name(name, 255),
         }
     }
+}
+
+/// A tag name a server may hold: no leading `$` or `\` (protocol control
+/// keywords and flags), at least one alphanumeric, and within `max` chars.
+fn mirrors_clean_name(name: &str, max: usize) -> bool {
+    name.chars().count() <= max
+        && !name.starts_with(['$', '\\'])
+        && name.chars().any(char::is_alphanumeric)
 }
 
 /// Whether `imap` is Gmail's IMAP endpoint (or a Google account), whose
@@ -125,6 +129,15 @@ fn removed_from(before: &[String], after: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether the account may change keywords in `mailbox`. Unknown rights mean
+/// the server decides; known read-only rights leave the value local only.
+fn can_change_keywords(storage: &dyn Storage, mailbox: MailboxId) -> Result<bool, Error> {
+    Ok(storage
+        .mailbox(mailbox)?
+        .and_then(|stored| stored.mailbox.rights)
+        .is_none_or(|rights| rights.write))
+}
+
 impl Engine {
     pub(super) fn tags(&self) -> Result<Vec<Tag>, Error> {
         Ok(self.shared.lock()?.tags()?)
@@ -170,10 +183,30 @@ impl Engine {
                 for summary in storage.keyword_messages(&old.name)? {
                     affected.entry(summary.id).or_insert(summary);
                 }
+                // Membership that existed only as the server's old keyword
+                // becomes a local tag before that keyword is removed, so a
+                // new name the server cannot hold does not lose it.
+                let local_changes: Vec<(MessageId, Vec<TagId>)> = affected
+                    .values()
+                    .filter(|summary| !summary.tags.contains(&id))
+                    .map(|summary| {
+                        let mut tags = summary.tags.clone();
+                        tags.push(id);
+                        tags.sort_unstable();
+                        tags.dedup();
+                        (summary.id, tags)
+                    })
+                    .collect();
+                if !local_changes.is_empty() {
+                    storage.set_message_tags(&local_changes)?;
+                }
                 let mut keyword_changes = Vec::new();
                 let mut removals = Vec::new();
                 let mut rules_cache = BTreeMap::new();
                 for summary in affected.values() {
+                    if !can_change_keywords(&*storage, summary.mailbox)? {
+                        continue;
+                    }
                     let rules = rules_for(&*storage, &mut rules_cache, summary.account)?;
                     let mut keywords = summary.keywords.clone();
                     let before = keywords.clone();
@@ -205,9 +238,9 @@ impl Engine {
                 }
             }
             announce(&storage)?;
-        }
-        for account in changed_accounts {
-            self.shared.push_flags(account);
+            for account in changed_accounts {
+                self.shared.push_flags(account);
+            }
         }
         Ok(())
     }
@@ -235,6 +268,9 @@ impl Engine {
             let mut removals = Vec::new();
             let mut rules_cache = BTreeMap::new();
             for summary in affected.values() {
+                if !can_change_keywords(&*storage, summary.mailbox)? {
+                    continue;
+                }
                 let rules = rules_for(&*storage, &mut rules_cache, summary.account)?;
                 if !rules.allows(&removed.name) {
                     continue;
@@ -265,9 +301,9 @@ impl Engine {
             if !changed.is_empty() {
                 storage.publish(Event::MessagesUpserted(changed));
             }
-        }
-        for account in changed_accounts {
-            self.shared.push_flags(account);
+            for account in changed_accounts {
+                self.shared.push_flags(account);
+            }
         }
         Ok(())
     }
@@ -353,6 +389,9 @@ impl Engine {
                 if !before_by_id.contains_key(&message.id) {
                     continue;
                 }
+                if !can_change_keywords(&*storage, message.location.mailbox)? {
+                    continue;
+                }
                 let rules = rules_for(&*storage, &mut rules_cache, message.location.account)?;
                 let add_names: Vec<String> = add_effective
                     .iter()
@@ -391,9 +430,9 @@ impl Engine {
                     .collect();
                 storage.publish(Event::MessagesUpserted(changed));
             }
-        }
-        for account in changed_accounts {
-            self.shared.push_flags(account);
+            for account in changed_accounts {
+                self.shared.push_flags(account);
+            }
         }
         Ok(())
     }

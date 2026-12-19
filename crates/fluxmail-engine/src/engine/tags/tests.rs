@@ -4,6 +4,7 @@ use fluxmail_proto::{
 };
 
 use crate::Error;
+use crate::Storage as _;
 use crate::engine::rig::{Rig, server};
 
 fn listed(rig: &Rig) -> Vec<Tag> {
@@ -144,6 +145,7 @@ fn set_tags_mirrors_valid_keywords_keeps_local_tags_and_swaps_on_rename_and_remo
     assert_eq!(announced[0].id, message);
     assert_eq!(announced[0].tags, [project]);
     assert!(announced[0].keywords.contains(&"project".to_owned()));
+    rig.drain();
 
     rig.engine
         .execute(Command::SetTags {
@@ -309,6 +311,9 @@ fn keyword_mirroring_follows_the_account_protocol() {
     assert!(!Mirror::None.allows("project"));
     assert!(Mirror::Atom.allows("project"));
     assert!(!Mirror::Atom.allows("two words"));
+    assert!(!Mirror::Atom.allows("$draft"));
+    assert!(!Mirror::Atom.allows("$seen"));
+    assert!(!Mirror::Atom.allows("$flagged"));
     assert!(Mirror::Any.allows("two words"));
     assert!(!Mirror::Any.allows("$Junk"));
     assert!(!Mirror::Any.allows("\\Important"));
@@ -333,34 +338,42 @@ fn keyword_mirroring_follows_the_account_protocol() {
     assert!(gmail_imap(&imap("imap.example.org", "ada@gmail.com")));
     assert!(!gmail_imap(&imap("imap.example.org", "ada@example.org")));
 
-    let mut storage = crate::testing::MemoryStorage::default();
-    let mut target = |settings: ServerSettings| {
+    let target = |settings: ServerSettings| {
         use crate::Storage;
+        let mut storage = crate::testing::MemoryStorage::default();
         let account = storage
             .insert_account(&fluxmail_proto::NewAccount {
                 display_name: String::new(),
                 address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
             })
             .unwrap();
-        storage
-            .set_account_settings(account.id, &settings)
-            .unwrap();
+        storage.set_account_settings(account.id, &settings).unwrap();
         Mirror::of(&storage, account.id).unwrap()
     };
     assert!(matches!(
-        target(ServerSettings::Imap(imap("imap.gmail.com", "ada@example.com"))),
+        target(ServerSettings::Imap(imap(
+            "imap.gmail.com",
+            "ada@example.com"
+        ))),
         Mirror::Any
     ));
     assert!(matches!(
-        target(ServerSettings::Imap(imap("imap.example.org", "ada@example.com"))),
+        target(ServerSettings::Imap(imap(
+            "imap.example.org",
+            "ada@example.com"
+        ))),
         Mirror::Atom
     ));
     assert!(matches!(
-        target(ServerSettings::Graph(fluxmail_proto::GraphSettings::default())),
+        target(ServerSettings::Graph(
+            fluxmail_proto::GraphSettings::default()
+        )),
         Mirror::Any
     ));
     assert!(matches!(
-        target(ServerSettings::Gmail(fluxmail_proto::GmailSettings::default())),
+        target(ServerSettings::Gmail(
+            fluxmail_proto::GmailSettings::default()
+        )),
         Mirror::Any
     ));
     let pop3 = ServerSettings::Pop3(Pop3Settings {
@@ -567,9 +580,31 @@ fn tags_apply_to_every_copy_and_remove_tag_strips_them_all() {
             .iter()
             .map(|summary| summary.id)
             .collect::<Vec<_>>(),
-        [second, first]
+        [first],
+        "copies of one server message list once in a view"
     );
 
+    rig.engine
+        .execute(Command::SetTags {
+            messages: vec![first],
+            add: Vec::new(),
+            remove: vec![tag],
+        })
+        .unwrap();
+    let announced = upserted(&rig);
+    assert_eq!(announced.len(), 2);
+    assert!(announced.iter().all(|summary| summary.tags.is_empty()));
+    assert!(rig.stored(first).tags.is_empty());
+    assert!(rig.stored(second).tags.is_empty());
+
+    rig.engine
+        .execute(Command::SetTags {
+            messages: vec![first],
+            add: vec![tag],
+            remove: Vec::new(),
+        })
+        .unwrap();
+    upserted(&rig);
     rig.engine.execute(Command::RemoveTag { id: tag }).unwrap();
     changed(&rig);
     let announced = upserted(&rig);
@@ -577,4 +612,109 @@ fn tags_apply_to_every_copy_and_remove_tag_strips_them_all() {
     assert!(announced.iter().all(|summary| summary.tags.is_empty()));
     assert!(rig.stored(first).tags.is_empty());
     assert!(rig.stored(second).tags.is_empty());
+}
+
+#[test]
+fn renaming_a_server_only_tag_to_an_unmirrorable_name_keeps_local_membership() {
+    let mut rig = Rig::new(server());
+    let uid = rig
+        .fx
+        .server
+        .deliver("INBOX", "Work", crate::testing::unseen());
+    rig.sync();
+    let inbox = rig.mailbox("INBOX").id;
+    let message = rig.id_of(inbox, "Work");
+    add(&rig, "Work").unwrap();
+    let tag = changed(&rig)[0].id;
+    rig.drain();
+    rig.engine
+        .execute(Command::SetTags {
+            messages: vec![message],
+            add: vec![tag],
+            remove: Vec::new(),
+        })
+        .unwrap();
+    upserted(&rig);
+    rig.sync();
+    assert_eq!(
+        rig.fx.server.keywords_of("INBOX", uid),
+        Some(vec!["Work".to_owned()])
+    );
+    // Make the membership server-only, as for a tag created on another
+    // client: the local rows carry no tag id, only the keyword.
+    rig.fx
+        .storage
+        .set_message_tags(&[(message, Vec::new())])
+        .unwrap();
+    assert!(rig.stored(message).tags.is_empty());
+
+    rig.engine
+        .execute(Command::UpdateTag {
+            id: tag,
+            name: "Two Words".to_owned(),
+            color: KeywordHue::Orange,
+        })
+        .unwrap();
+    changed(&rig);
+    rig.sync();
+    assert_eq!(
+        rig.fx.server.keywords_of("INBOX", uid),
+        Some(Vec::new()),
+        "the old keyword no longer fits the renamed tag"
+    );
+    let stored = rig.stored(message);
+    assert_eq!(
+        stored.tags,
+        [tag],
+        "the inherited server membership became local before the old keyword left"
+    );
+}
+
+#[test]
+fn a_read_only_mailbox_keeps_tags_local_without_queueing_keyword_writes() {
+    use fluxmail_proto::MailboxRights;
+
+    let fx = server();
+    fx.server.set_access(
+        "INBOX",
+        true,
+        Some(MailboxRights {
+            write: false,
+            ..MailboxRights::ALL
+        }),
+    );
+    fx.server
+        .deliver("INBOX", "Read only", crate::testing::unseen());
+    let rig = Rig::new(fx);
+    rig.sync();
+    let inbox = rig.mailbox("INBOX").id;
+    let message = rig.id_of(inbox, "Read only");
+    let rights = rig
+        .fx
+        .storage
+        .mailbox(inbox)
+        .unwrap()
+        .unwrap()
+        .mailbox
+        .rights
+        .unwrap();
+    assert!(!rights.write, "the server reported no write right");
+
+    add(&rig, "project").unwrap();
+    let tag = changed(&rig)[0].id;
+    rig.drain();
+    rig.engine
+        .execute(Command::SetTags {
+            messages: vec![message],
+            add: vec![tag],
+            remove: Vec::new(),
+        })
+        .unwrap();
+    let announced = upserted(&rig);
+    assert_eq!(announced[0].tags, [tag]);
+    assert!(
+        announced[0].keywords.is_empty(),
+        "a read-only mailbox does not queue keyword writes: {:?}",
+        announced[0].keywords
+    );
 }
