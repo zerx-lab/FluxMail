@@ -296,7 +296,11 @@ fn write_action(
                 .into_element();
         }
         let mut menu = ui::menu(
-            ui::menu_button(tr("contacts.compose"), tr("book.choose")),
+            ui::menu_button(
+                ui::ButtonSize::Md,
+                tr("contacts.compose"),
+                tr("book.choose"),
+            ),
             false,
         );
         for email in &fields.emails {

@@ -950,7 +950,7 @@ pub(crate) fn compose_header_row(
         .items_center()
         .gap_3()
         .px_5()
-        .py_1p5()
+        .py_1()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
         .child(

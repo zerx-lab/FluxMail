@@ -228,12 +228,15 @@ pub(crate) fn menu_trigger(
         .child(icon(glyph, size.icon()))
 }
 
-/// An outline button trigger for a menu, showing a tracked `label` and a
-/// trailing chevron, named `name` for screen readers.
+/// An outline button trigger for a menu at `size` (the button sizes'
+/// height, padding and text), showing a tracked `label` and a trailing
+/// chevron, named `name` for screen readers.
 pub(crate) fn menu_button(
+    size: ButtonSize,
     label: impl Fn() -> String + 'static,
     name: impl Fn() -> String + 'static,
 ) -> View {
+    let md = size.drawn() == ButtonSize::Md;
     view()
         .role(AccessibilityRole::Button)
         .label(move || SharedString::from(name()))
@@ -241,8 +244,9 @@ pub(crate) fn menu_button(
         .flex_row()
         .items_center()
         .gap_1p5()
-        .min_h(ButtonSize::Md.height())
-        .px_3()
+        .min_h(size.height())
+        .when(md, |trigger| trigger.px_3())
+        .when(!md, |trigger| trigger.px_2p5())
         .rounded(move || theme().radius)
         .border(HAIRLINE)
         .border_color(move || theme().input)
@@ -256,7 +260,12 @@ pub(crate) fn menu_button(
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .transition_colors()
         .duration(INSTANT_MS)
-        .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
+        .child(
+            text(label)
+                .when(md, |label| label.text_sm())
+                .when(!md, |label| label.text_xs())
+                .font_weight(FontWeight::MEDIUM),
+        )
         .child(icon(Icon::ChevronDown, IconSize::Sm))
 }
 

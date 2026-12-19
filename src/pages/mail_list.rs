@@ -1169,6 +1169,7 @@ fn filter_pills(nav: Nav, list: MailList) -> impl IntoElement {
     ];
     ui::filter_bar(
         items,
+        ui::ButtonSize::Md,
         move || list.filter.get(),
         move |kind| {
             batch(|| {

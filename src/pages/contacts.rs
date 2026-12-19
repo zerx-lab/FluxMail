@@ -329,6 +329,7 @@ fn place_menu(store: Store, book: Book) -> impl IntoElement {
     };
     ui::menu(
         ui::menu_button(
+            ui::ButtonSize::Md,
             move || book.place.get().label(store, book.groups),
             tr("book.sources"),
         ),

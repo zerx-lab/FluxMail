@@ -69,7 +69,7 @@ pub(crate) fn palette(
                 .items_center()
                 .gap_2()
                 .px_4()
-                .py_3()
+                .py_2p5()
                 .border_b(HAIRLINE)
                 .border_color(move || theme().border)
         })
@@ -78,7 +78,7 @@ pub(crate) fn palette(
         )
         .search_style(|s: StyleRefinement| {
             s.flex_1()
-                .text_base()
+                .text_sm()
                 .text_color(move || theme().popover_foreground)
         })
         .list_style(|s: StyleRefinement| s.max_h(PALETTE_LIST_HEIGHT).p_1())

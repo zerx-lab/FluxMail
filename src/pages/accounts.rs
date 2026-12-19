@@ -102,6 +102,7 @@ fn sync_interval_label(interval_secs: Option<u32>) -> String {
 
 fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
     let trigger = ui::menu_button(
+        ui::ButtonSize::Md,
         move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
         move || {
             nsh_core::t!(

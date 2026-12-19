@@ -1452,7 +1452,7 @@ fn compose_editor_body(
         .justify_between()
         .gap_2()
         .px_5()
-        .py_2p5()
+        .py_2()
         .border_b(px(1.0))
         .border_color(move || nsh_base::theme().border)
         .bg(move || nsh_base::theme().background)
@@ -1550,6 +1550,7 @@ fn compose_editor_body(
                             count: None,
                         },
                     ],
+                    ButtonSize::Sm,
                     move || editor_mode.get(),
                     switch_mode,
                 ))
@@ -1572,40 +1573,44 @@ fn compose_editor_body(
                     },
                 ))
                 .child(
-                    ui::trailing_menu(ui::menu_button(priority_label, tr("compose.priority")))
-                        .child(ui::check_menu_item(
-                            tr("compose.priority.normal"),
-                            move || priority_sig.get().is_none(),
-                            move || {
-                                priority_sig.set(None);
-                                mark_dirty();
-                            },
-                        ))
-                        .child(ui::check_menu_item(
-                            tr("compose.priority.high"),
-                            move || priority_sig.get() == Some(Priority::High),
-                            move || {
-                                priority_sig.set(Some(Priority::High));
-                                mark_dirty();
-                            },
-                        ))
-                        .child(ui::check_menu_item(
-                            tr("compose.priority.low"),
-                            move || priority_sig.get() == Some(Priority::Low),
-                            move || {
-                                priority_sig.set(Some(Priority::Low));
-                                mark_dirty();
-                            },
-                        ))
-                        .child(ui::menu_separator())
-                        .child(ui::check_menu_item(
-                            tr("compose.request_receipt"),
-                            move || receipt_sig.get(),
-                            move || {
-                                receipt_sig.update(|v| *v = !*v);
-                                mark_dirty();
-                            },
-                        )),
+                    ui::trailing_menu(ui::menu_button(
+                        ButtonSize::Sm,
+                        priority_label,
+                        tr("compose.priority"),
+                    ))
+                    .child(ui::check_menu_item(
+                        tr("compose.priority.normal"),
+                        move || priority_sig.get().is_none(),
+                        move || {
+                            priority_sig.set(None);
+                            mark_dirty();
+                        },
+                    ))
+                    .child(ui::check_menu_item(
+                        tr("compose.priority.high"),
+                        move || priority_sig.get() == Some(Priority::High),
+                        move || {
+                            priority_sig.set(Some(Priority::High));
+                            mark_dirty();
+                        },
+                    ))
+                    .child(ui::check_menu_item(
+                        tr("compose.priority.low"),
+                        move || priority_sig.get() == Some(Priority::Low),
+                        move || {
+                            priority_sig.set(Some(Priority::Low));
+                            mark_dirty();
+                        },
+                    ))
+                    .child(ui::menu_separator())
+                    .child(ui::check_menu_item(
+                        tr("compose.request_receipt"),
+                        move || receipt_sig.get(),
+                        move || {
+                            receipt_sig.update(|v| *v = !*v);
+                            mark_dirty();
+                        },
+                    )),
                 ),
         );
 

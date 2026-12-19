@@ -281,6 +281,7 @@ fn results(store: Store, nav: Nav, addresses: Rc<[String]>) -> impl IntoElement 
         .min_h(px(0.0))
         .child(view().px_4().py_2().child(ui::filter_bar(
             filters,
+            ui::ButtonSize::Md,
             move || direction.get(),
             move |next| {
                 if next != direction.get_untracked() {

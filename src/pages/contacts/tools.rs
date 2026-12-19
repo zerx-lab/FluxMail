@@ -375,6 +375,7 @@ fn sync(
                 }
                 ui::menu(
                     ui::menu_button(
+                        ui::ButtonSize::Md,
                         move || {
                             accounts.with(|accounts| {
                                 accounts

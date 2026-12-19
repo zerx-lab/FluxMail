@@ -25,18 +25,24 @@ pub(crate) const RING_WIDTH: Points = px(2.0);
 /// A divider's thickness: a hairline, the one literal that must be physical.
 pub(crate) const HAIRLINE: Points = px(1.0);
 
-/// The app's title bar's height on the desktops: compact and balanced with
-/// the system's window buttons and workbench tabs.
-pub(crate) const TITLE_BAR_HEIGHT: Points = px(52.0);
+/// The app's title bar's height on the desktops: macOS's compact unified
+/// bar, the system's window buttons centered in it, and every control of
+/// the bar on one [`TITLE_CONTROL_HEIGHT`] line with even space above and
+/// below.
+pub(crate) const TITLE_BAR_HEIGHT: Points = px(38.0);
+
+/// The height every control of the title bar shares: its tabs, the search
+/// button, the sidebar toggle and the task bell (a small button's).
+pub(crate) const TITLE_CONTROL_HEIGHT: Points = px(26.0);
 
 /// The workbench's activity bar: its width, and the square of each place.
-pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(64.0);
-pub(crate) const ACTIVITY_ITEM: Points = px(40.0);
+pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(56.0);
+pub(crate) const ACTIVITY_ITEM: Points = px(36.0);
 
 /// A tab of the title bar's strip: its height, the widest its label runs
 /// before it truncates, and the least a closable one keeps where the strip
 /// runs out of room (its glyph, the start of its label, its close button).
-pub(crate) const TAB_HEIGHT: Points = px(28.0);
+pub(crate) const TAB_HEIGHT: Points = TITLE_CONTROL_HEIGHT;
 pub(crate) const TAB_MAX_WIDTH: Points = px(208.0);
 pub(crate) const TAB_MIN_WIDTH: Points = px(84.0);
 
@@ -81,7 +87,7 @@ pub(crate) const PANE_HEADER_HEIGHT: Points = px(56.0);
 /// The sidebar's navigation rows align across mail, contacts and settings.
 pub(crate) fn sidebar_row_height() -> Points {
     if is_desktop() {
-        px(32.0)
+        control_height()
     } else {
         touch_target()
     }

@@ -264,7 +264,7 @@ pub(crate) fn search_with_ref(
         .flex_row()
         .items_center()
         .gap_2()
-        .min_h(control_height().max(px(32.0)))
+        .min_h(control_height())
         .ps_2p5()
         .pe_1()
         .rounded(move || theme().radius)

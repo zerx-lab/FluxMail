@@ -11,6 +11,7 @@ use nsh_core::{geometry::Axis, prelude::*};
 
 use super::{
     UiLabel,
+    button::ButtonSize,
     icon::{Icon, IconSize, icon},
     motion::settle,
     pane::{count_badge, sidebar_layout, unread_value},
@@ -229,10 +230,13 @@ pub(crate) struct FilterTab<T> {
     pub(crate) count: Option<Rc<dyn Fn() -> u32>>,
 }
 
-/// Content-sized filters. The short "All" gives the counted filters room;
-/// long translations wrap as units rather than separating a label from its count.
+/// Content-sized filters at `size` (a toolbar's controls' size, so they
+/// read as one strip with the buttons beside them). The short "All" gives
+/// the counted filters room; long translations wrap as units rather than
+/// separating a label from its count.
 pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
     items: Vec<FilterTab<T>>,
+    size: ButtonSize,
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
@@ -244,12 +248,14 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                   count,
               }| {
             let active = move || selected() == value;
+            let md = size.drawn() == ButtonSize::Md;
             let item = button()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .min_h(control_height())
-                .px_1p5()
+                .min_h(size.height())
+                .when(md, |item| item.px_1p5())
+                .when(!md, |item| item.px_2())
                 .rounded(move || theme().radius)
                 .selected(active)
                 .style_when(active, |s| s.bg(move || theme().sidebar_accent))
@@ -268,7 +274,8 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
             settle(item, reduced)
                 .child(
                     text(tr(label))
-                        .text_sm()
+                        .when(md, |label| label.text_sm())
+                        .when(!md, |label| label.text_xs())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
                             if active() {

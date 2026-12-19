@@ -23,7 +23,7 @@ use super::{
     provider::provider_badge,
     tokens::{
         ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_BUTTON, GROUP_INSET, HAIRLINE, RING_WIDTH,
-        TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
+        TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, small_radius,
     },
     tooltip::tip,
 };
@@ -81,7 +81,7 @@ pub(crate) fn titlebar(
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .pe_3()
+                        .pe_2()
                         .child(end),
                 ),
         )
@@ -485,11 +485,14 @@ pub(crate) fn rail_account(
 }
 
 /// The tile an account's mark sits on in the rail.
-const RAIL_TILE: Points = px(28.0);
+const RAIL_TILE: Points = px(26.0);
 /// An account's mark inside its tile.
-const RAIL_MARK: Points = px(18.0);
+const RAIL_MARK: Points = px(16.0);
 /// The unread count's pill: its height and least width.
-const RAIL_COUNT: Points = px(15.0);
+const RAIL_COUNT: Points = px(14.0);
+/// The write command's filled square: a step inside the places, so the
+/// rail's one solid fill does not outweigh them.
+const RAIL_PRIMARY: Points = px(32.0);
 
 /// The frame of the rail's account buttons: the places' size and fill,
 /// `mark` on a card tile, the name in a tooltip to the side, and the
@@ -524,7 +527,7 @@ fn rail_scope(
             .flex_shrink(0.0)
             .items_center()
             .justify_center()
-            .rounded(px(8.0))
+            .rounded(small_radius)
             .bg(move || theme().card)
             .border(HAIRLINE)
             .border_color(move || {
@@ -548,7 +551,7 @@ fn rail_scope(
                 .right(px(0.0))
                 .min_w(RAIL_COUNT)
                 .h(RAIL_COUNT)
-                .px(px(3.5))
+                .px(px(3.0))
                 .rounded_full()
                 .items_center()
                 .justify_center()
@@ -565,8 +568,8 @@ fn rail_scope(
                             count.to_string()
                         })
                     })
-                    .text_size(px(9.5))
-                    .line_height(px(12.0))
+                    .text_size(px(9.0))
+                    .line_height(px(11.0))
                     .tabular_nums()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || theme().primary_foreground),
@@ -625,7 +628,8 @@ pub(crate) fn rail_primary(
     settle(
         button()
             .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
-            .size(ACTIVITY_ITEM)
+            .size(RAIL_PRIMARY)
+            .self_center()
             .items_center()
             .justify_center()
             .rounded(move || theme().radius)
@@ -639,7 +643,7 @@ pub(crate) fn rail_primary(
         move || format!("{}  {}", tr(label)(), key_label(keys)),
         Placement::Right,
     ))
-    .child(icon(glyph_icon, IconSize::Nav).text_color(move || theme().primary_foreground))
+    .child(icon(glyph_icon, IconSize::Md).text_color(move || theme().primary_foreground))
 }
 
 fn rail_tabs(name: &'static str) -> nsh_base::TabsElement {

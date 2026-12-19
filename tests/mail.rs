@@ -147,9 +147,12 @@ fn an_account_turns_the_welcome_into_the_mail() {
     assert_eq!(toggle.center().y, search.center().y);
     assert!(mail_tab_now.origin.x - toggle.origin.x - toggle.size.width >= px(8.0));
     assert!(search.origin.x > mail_tab_now.origin.x + mail_tab_now.size.width);
-    // The dock starts immediately under the 52pt borderless title bar.
+    // The dock starts immediately under the 38pt borderless title bar, and
+    // the bar's controls share one height.
     let divider = bounds(app.screen(), &format!("{COLUMN_HANDLE} >> nth=0"));
-    assert_eq!(divider.origin.y, px(52.0));
+    assert_eq!(divider.origin.y, px(38.0));
+    assert_eq!(search.size.height, toggle.size.height);
+    assert_eq!(mail_tab_now.size.height, toggle.size.height);
     assert!(app.screen().selected(INBOX).unwrap());
     app.wait_for("No messages").unwrap();
     assert!(app.screen().shows("Ask anything."));

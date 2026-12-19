@@ -321,8 +321,12 @@ impl Panel {
         let can_empty = move || actions.with(|actions| actions.empty);
         let can_delete = move || actions.with(|actions| actions.delete);
         ui::trailing_menu(
-            ui::menu_button(tr("mailbox.manage.actions"), tr("mailbox.manage.actions"))
-                .element_ref(&trigger),
+            ui::menu_button(
+                ui::ButtonSize::Md,
+                tr("mailbox.manage.actions"),
+                tr("mailbox.manage.actions"),
+            )
+            .element_ref(&trigger),
         )
         .child(
             ui::menu_item(

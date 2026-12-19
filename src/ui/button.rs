@@ -13,7 +13,7 @@ use super::{
     provider::{EmailProvider, provider_mark},
     tokens::{
         DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
-        control_height, small_radius, touch_slop,
+        TITLE_CONTROL_HEIGHT, control_height, small_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -53,7 +53,7 @@ pub(crate) enum ButtonSize {
 impl ButtonSize {
     /// The size that draws. The compact sizes are a pointer's: where
     /// fingers press, a button is the control height.
-    fn drawn(self) -> Self {
+    pub(super) fn drawn(self) -> Self {
         match self {
             ButtonSize::Xs | ButtonSize::Sm if !is_desktop() => ButtonSize::Md,
             size => size,
@@ -406,14 +406,14 @@ pub(crate) fn search_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: &'static str,
 ) -> ButtonElement {
-    styled(Variant::Ghost, ButtonSize::Md)
+    styled(Variant::Ghost, ButtonSize::Sm)
         .accessibility_label(move || Some(SharedString::from(label_text())))
         .w(SEARCH_WIDTH)
         .min_w(px(0.0))
-        .h(px(34.0))
+        .h(TITLE_CONTROL_HEIGHT)
         .flex_shrink(1.0)
         .gap_2()
-        .ps_3()
+        .ps_2p5()
         .pe_1()
         .bg(move || theme().card)
         .border(HAIRLINE)

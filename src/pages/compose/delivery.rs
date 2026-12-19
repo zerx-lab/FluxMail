@@ -203,6 +203,7 @@ pub(super) fn protection_menu(
         })
     };
     ui::trailing_menu(ui::menu_button(
+        ui::ButtonSize::Sm,
         move || match protection.get() {
             None => nsh_core::t!("compose.protection.title"),
             Some(option) => nsh_core::t!(protection_key(Some(option))),
