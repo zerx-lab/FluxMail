@@ -18,6 +18,7 @@
 - [ovnfs-apply-gaps](entries/ovnfs-apply-gaps.md) · gotcha · ovnfs apply / 任务自动合并可能漏掉子代理新增或重新生成的非 .rs 文件(smime .key/.pem/.p12、oauth testdata/*.pem),解决冲突后不要再跑 apply;合并后对 checkout 改过的目录 diff -rq 核对
 - [server-api-quirks](entries/server-api-quirks.md) · fact · Graph messageRule PATCH 整体替换 conditions/actions,无旗标动作，定时自动回复须起止俱全;Gmail 过滤器无 update、转发需已验证地址;JMAP 状态随计数变化、延迟发送靠 HOLDFOR 而非 holdUntil;SMTP FUTURERELEASE 不可撤回
 - [carddav-single-host](entries/carddav-single-host.md) · decision · fluxmail-carddav 只把凭据发往账户配置 URL 的主机,重定向或 href 指向其他主机即报 Protocol 错误;iCloud 这类跨主机服务商因此不可用,放宽前先设计按主机授权
+- [stable-rust-release-build](entries/stable-rust-release-build.md) · gotcha · 本机默认工具链是 nightly,发布 CI(macos-release.yml)用 stable;nightly 借用检查放行的写法(如 if let Some(x) = &mut self.f { return Ok(x) } 后再 insert)在 stable 报 E0499,改动后用 cargo +stable check 复核
 - [cargo-shared-target-lock](entries/cargo-shared-target-lock.md) · gotcha · 本机 huacnlee cargo 忽略 CARGO_TARGET_DIR/build-dir,所有检出共用 ~/.cargo/targets 并按单元 flock;多个子代理同时冷编译(如 rustup 更新后)会互锁挂死,需杀掉卡住的 cargo 后串行构建
 - [nsh-drag-ancestor-touch](entries/nsh-drag-ancestor-touch.md) · gotcha · NSH 0.10 拖拽源开始拖拽时只取消按下与 responder，祖先的 on_touch 仍收到整段 Move/End；on_touch 由手指向外(最内层先)触发，邮件行头像拖拽靠 PointerSelection::grab 标记让列表不起框选
 - [mail-parser-charset-gaps](entries/mail-parser-charset-gaps.md) · gotcha · mail-parser(full_encoding)把 ISO-2022-KR 与 HZ-GB-2312 整段替换为占位符,引擎在 parse/charsets.rs 自行解码;新增字符集问题先查这里
