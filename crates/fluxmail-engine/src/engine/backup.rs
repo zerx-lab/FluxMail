@@ -24,15 +24,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_proto::{
     Account, AccountId, Auth, BackupExport, Bytes, CertificatePin, ContactFields, EmailAddress,
-    Event, IdentityFields, KeyImport, MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind,
-    Proxy, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
-    RevocationPolicy, Rule, RuleAction, Search, SearchScope, ServerSettings, TrustedCertificate,
-    Vacation,
+    Event, IdentityFields, KeyImport, KeywordHue, MailboxId, NewAccount, NewProxy, NewProxyRoute,
+    PinKind, Proxy, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    RevocationPolicy, Rule, RuleAction, Search, SearchScope, ServerSettings, TagId,
+    TrustedCertificate, Vacation,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{Engine, notify};
-use crate::{AuthError, AuthErrorKind, Error, SecretSlot, Storage, driver};
+use crate::{AuthError, AuthErrorKind, Error, SecretSlot, Storage, StorageError, driver};
 
 /// The version of the file layout [`export_backup`](Engine::export_backup)
 /// writes. A restore reads this version and every older one.
@@ -51,6 +51,8 @@ struct Backup {
     /// Lowercase addresses removed from the collected contacts.
     #[serde(default)]
     forgotten: Vec<String>,
+    #[serde(default)]
+    tags: Vec<TagBackup>,
     #[serde(default)]
     saved_searches: Vec<SavedSearchBackup>,
     #[serde(default)]
@@ -95,6 +97,13 @@ struct VacationBackup {
     vacation: Vacation,
     identity: Option<EmailAddress>,
     fcc: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TagBackup {
+    id: TagId,
+    name: String,
+    color: KeywordHue,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,6 +189,7 @@ impl Engine {
             accounts: Vec::with_capacity(accounts.len()),
             contacts: Vec::new(),
             forgotten: Vec::new(),
+            tags: Vec::new(),
             saved_searches: Vec::new(),
             network: NetworkBackup::default(),
             smime: SmimeBackup::default(),
@@ -204,6 +214,15 @@ impl Engine {
                 .map(|stored| stored.contact.fields)
                 .collect();
             backup.forgotten = storage.forgotten_addresses()?;
+            backup.tags = storage
+                .tags()?
+                .into_iter()
+                .map(|tag| TagBackup {
+                    id: tag.id,
+                    name: tag.name,
+                    color: tag.color,
+                })
+                .collect();
             let network = storage.network()?;
             backup.network = NetworkBackup {
                 proxy: network.proxy,
@@ -429,7 +448,20 @@ impl Engine {
             report.accounts.push(restored);
         }
         self.restore_contacts(backup.contacts, &mut report)?;
+        let restored_tags = self.restore_tags(backup.tags, &mut report.warnings)?;
         for mut saved in backup.saved_searches {
+            if let Some(tag) = saved.search.criteria.tag {
+                match restored_tags.get(&tag) {
+                    Some(mapped) => saved.search.criteria.tag = Some(*mapped),
+                    None => {
+                        report.warnings.push(format!(
+                            "saved search {:?} uses a tag missing from the backup and was skipped",
+                            saved.name
+                        ));
+                        continue;
+                    }
+                }
+            }
             let scope = saved.search.scope;
             let local = matches!(scope, SearchScope::Account(_) | SearchScope::Mailbox(_));
             let resolved = match saved.binding {
@@ -455,6 +487,47 @@ impl Engine {
         self.restore_new_mail(backup.new_mail, &mut report.warnings)?;
         self.shared.lock()?.publish(Event::BackupRestored(report));
         Ok(())
+    }
+
+    /// Restores the tag registry, reusing a tag that already exists by name,
+    /// and returns the backup's tag ids mapped to the ids here.
+    fn restore_tags(
+        &self,
+        tags: Vec<TagBackup>,
+        warnings: &mut Vec<String>,
+    ) -> Result<HashMap<TagId, TagId>, Error> {
+        let mut storage = self.shared.lock()?;
+        let mut map = HashMap::new();
+        let mut added = false;
+        for tag in tags {
+            let restored = match storage.insert_tag(&tag.name, tag.color) {
+                Ok(inserted) => {
+                    added = true;
+                    inserted
+                }
+                Err(StorageError::Duplicate) => {
+                    let Some(existing) = storage
+                        .tags()?
+                        .into_iter()
+                        .find(|held| held.name.eq_ignore_ascii_case(&tag.name))
+                    else {
+                        warnings.push(format!(
+                            "tag {:?} could not be restored and was skipped",
+                            tag.name
+                        ));
+                        continue;
+                    };
+                    existing
+                }
+                Err(error) => return Err(error.into()),
+            };
+            map.insert(tag.id, restored.id);
+        }
+        if added {
+            let now = storage.tags()?;
+            storage.publish(Event::TagsChanged(now));
+        }
+        Ok(map)
     }
 
     fn resolve_search_binding(

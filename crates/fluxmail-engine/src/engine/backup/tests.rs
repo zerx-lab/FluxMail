@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     AccountId, Bytes, Command, ContactEmail, ContactFields, EmailAddress, Event, Failure,
-    FailureKind, IdentityFields, IdentityId, MailboxRole, NewAccount, Query, Response,
+    FailureKind, IdentityFields, IdentityId, KeywordHue, MailboxRole, NewAccount, Query, Response,
     RestoredAccountOutcome, Search, SearchCriteria, SearchScope,
 };
 
@@ -118,6 +118,57 @@ fn a_backup_restores_into_another_engine_without_any_password() {
         .unwrap();
     assert_eq!(again.accounts[0].outcome, RestoredAccountOutcome::Kept);
     assert_eq!((again.contacts, again.saved_searches), (0, 0));
+}
+
+#[test]
+fn tags_restore_and_saved_search_tag_ids_are_remapped() {
+    let source = Fixture::new();
+    let engine = Engine::new(source.services(), manual_sync(50));
+    engine
+        .execute(Command::AddTag {
+            name: "Work".to_owned(),
+            color: KeywordHue::Blue,
+        })
+        .unwrap();
+    let source_tag = source.storage.tags().unwrap()[0].id;
+    engine
+        .execute(Command::AddSavedSearch {
+            name: "Work mail".to_owned(),
+            search: Search {
+                scope: SearchScope::All,
+                criteria: SearchCriteria {
+                    tag: Some(source_tag),
+                    ..SearchCriteria::default()
+                },
+                remote: false,
+                limit: 20,
+                cursor: None,
+            },
+        })
+        .unwrap();
+
+    let mut target = Fixture::new();
+    target
+        .storage
+        .insert_tag("Existing", KeywordHue::Red)
+        .unwrap();
+    let restored = Engine::new(target.services(), manual_sync(50));
+    restored
+        .execute(Command::RestoreBackup {
+            data: Bytes(export(&engine, None)),
+            secret_key_passphrase: None,
+        })
+        .unwrap();
+    let tags = target.storage.tags().unwrap();
+    let work = tags.iter().find(|tag| tag.name == "Work").unwrap();
+    let saved = target.storage.saved_searches().unwrap();
+    let work_search = saved.iter().find(|s| s.name == "Work mail").unwrap();
+    assert_eq!(
+        work_search.search.criteria.tag,
+        Some(work.id),
+        "the saved search points at the restored tag, not its device id"
+    );
+    assert_ne!(work.id, source_tag, "the target already had another tag");
 }
 
 #[test]
