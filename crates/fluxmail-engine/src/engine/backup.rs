@@ -4,8 +4,9 @@
 //! What is in it: every account with its server settings, name, identities,
 //! rules and automatic reply, junk filter switch and proxy route; the global
 //! proxy and network options, trusted authorities and pins; the S/MIME trust;
-//! local contacts; saved searches; public keys and certificates with their
-//! verification; and which folders announce new mail.
+//! local contacts and the addresses removed from the collected ones; saved
+//! searches; public keys and certificates with their verification; and which
+//! folders announce new mail.
 //!
 //! What is never in it: a password, an API token or an OAuth grant (the
 //! person enters those again after a restore), a proxy's password, mail. A
@@ -47,6 +48,9 @@ struct Backup {
     accounts: Vec<AccountBackup>,
     #[serde(default)]
     contacts: Vec<ContactFields>,
+    /// Lowercase addresses removed from the collected contacts.
+    #[serde(default)]
+    forgotten: Vec<String>,
     #[serde(default)]
     saved_searches: Vec<SavedSearchBackup>,
     #[serde(default)]
@@ -175,6 +179,7 @@ impl Engine {
             format: FORMAT,
             accounts: Vec::with_capacity(accounts.len()),
             contacts: Vec::new(),
+            forgotten: Vec::new(),
             saved_searches: Vec::new(),
             network: NetworkBackup::default(),
             smime: SmimeBackup::default(),
@@ -198,6 +203,7 @@ impl Engine {
                 })
                 .map(|stored| stored.contact.fields)
                 .collect();
+            backup.forgotten = storage.forgotten_addresses()?;
             let network = storage.network()?;
             backup.network = NetworkBackup {
                 proxy: network.proxy,
@@ -416,6 +422,8 @@ impl Engine {
         let backup: Backup = serde_json::from_slice(data)
             .map_err(|error| Error::InvalidBackup(error.to_string()))?;
         let mut report = RestoreReport::default();
+        // Before the accounts, whose workers start collecting at once.
+        self.restore_forgotten(&backup.forgotten)?;
         for entry in backup.accounts {
             let restored = self.restore_account(entry, &mut report.warnings)?;
             report.accounts.push(restored);
@@ -659,6 +667,37 @@ impl Engine {
                 notes,
                 "the automatic reply",
             );
+        }
+        Ok(())
+    }
+
+    /// Adds the backup's removed addresses and removes the collected
+    /// contacts holding them.
+    fn restore_forgotten(&self, forgotten: &[String]) -> Result<(), Error> {
+        let list: Vec<String> = forgotten
+            .iter()
+            .map(|address| address.trim().to_lowercase())
+            .filter(|address| !address.is_empty())
+            .collect();
+        if list.is_empty() {
+            return Ok(());
+        }
+        let mut storage = self.shared.lock()?;
+        storage.forget_addresses(&list)?;
+        let mut removed = false;
+        for stored in storage.contacts(&[])? {
+            if stored.contact.collected
+                && stored.contact.fields.emails.iter().any(|email| {
+                    list.iter()
+                        .any(|address| email.address.trim().eq_ignore_ascii_case(address))
+                })
+            {
+                storage.delete_contact(stored.contact.id)?;
+                removed = true;
+            }
+        }
+        if removed {
+            storage.publish(Event::ContactsChanged);
         }
         Ok(())
     }

@@ -233,6 +233,17 @@ pub struct Correspondence {
     pub limit: u32,
 }
 
+/// How much local mail one person exchanged, for
+/// [`Query::CorrespondenceStats`](crate::Query::CorrespondenceStats).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrespondenceStats {
+    /// The messages a [`Correspondence`] request for the person's addresses
+    /// in [`CorrespondenceDirection::All`], without scope, would list.
+    pub messages: u32,
+    /// The date of the newest of them, seconds since the Unix epoch, UTC.
+    pub last: Option<i64>,
+}
+
 /// Matching messages and the cursor to use if more matches follow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CorrespondencePage {

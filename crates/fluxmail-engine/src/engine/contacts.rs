@@ -21,6 +21,7 @@ use crate::{
     Storage, StoredContact,
 };
 
+mod discovery;
 mod queries;
 mod sync;
 
@@ -54,6 +55,51 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         storage.set_remember_recipients(enabled)?;
         storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    pub(super) fn forgotten_addresses(&self) -> Result<Vec<String>, Error> {
+        Ok(self.shared.lock()?.forgotten_addresses()?)
+    }
+
+    /// Lets mail collect `addresses` again and collects them at once from
+    /// the mail already on this device, as history would have.
+    pub(super) fn restore_forgotten_addresses(&self, addresses: &[String]) -> Result<(), Error> {
+        let only: HashSet<String> = addresses
+            .iter()
+            .map(|address| address.trim().to_lowercase())
+            .filter(|address| !address.is_empty())
+            .collect();
+        if only.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = only.iter().cloned().collect();
+        let (accounts, collect) = {
+            let mut storage = self.shared.lock()?;
+            storage.unforget_addresses(&list)?;
+            (storage.accounts()?, storage.remember_recipients()?)
+        };
+        if collect {
+            let now = self.shared.clock.now();
+            let batch = usize::try_from(CONTACT_SCAN_BATCH).unwrap_or(usize::MAX);
+            for account in accounts {
+                let mut cursor = MessageId::new(0);
+                loop {
+                    // One batch per lock, so syncing goes on between them.
+                    let mut storage = self.shared.lock()?;
+                    let messages = storage.contact_mail(account.id, cursor, CONTACT_SCAN_BATCH)?;
+                    let Some(last) = messages.last().map(|message| message.id) else {
+                        break;
+                    };
+                    record_messages(&mut *storage, &messages, now, Collection::Seed, Some(&only))?;
+                    if messages.len() < batch {
+                        break;
+                    }
+                    cursor = last;
+                }
+            }
+        }
+        self.shared.lock()?.publish(Event::ContactsChanged);
         Ok(())
     }
 
@@ -188,14 +234,50 @@ impl Engine {
     ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let stored = contact_for_mutation(&*storage, id, original)?;
+        self.remove_held(&mut *storage, stored)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    /// Removes each of `ids` that is still there, under one lock, and tells
+    /// of it once.
+    pub(super) fn remove_contacts(&self, ids: &[ContactId]) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let mut removed = false;
+        for &id in ids {
+            let stored = match visible(&*storage, id) {
+                Ok(stored) => stored,
+                Err(Error::ContactNotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            self.remove_held(&mut *storage, stored)?;
+            removed = true;
+        }
+        if removed {
+            storage.publish(Event::ContactsChanged);
+        }
+        Ok(())
+    }
+
+    fn remove_held(&self, storage: &mut dyn Storage, stored: StoredContact) -> Result<(), Error> {
+        // A collected contact the person removes stays removed: mail no
+        // longer collects its addresses until the person saves one.
+        if stored.contact.collected {
+            let addresses: Vec<String> = stored
+                .contact
+                .fields
+                .emails
+                .iter()
+                .map(|email| email.address.trim().to_lowercase())
+                .collect();
+            storage.forget_addresses(&addresses)?;
+        }
         // Synced contacts are hidden while awaiting removal. Keep their
         // memberships until the server accepts the deletion.
         if stored.link.is_none() {
-            leave_groups(&mut *storage, &stored.contact, self.shared.clock.now())?;
+            leave_groups(storage, &stored.contact, self.shared.clock.now())?;
         }
-        remove_stored(&mut *storage, stored)?;
-        storage.publish(Event::ContactsChanged);
-        Ok(())
+        remove_stored(storage, stored)
     }
 
     pub(super) fn import_vcard(&self, data: Bytes) -> Result<(), Error> {
@@ -1205,8 +1287,17 @@ fn holder(storage: &dyn Storage, address: &str) -> Result<Option<StoredContact>,
 
 /// Folds the contacts the engine collected for an address `stored` holds
 /// into `stored`, which the person made or a server sent: the person has
-/// one contact for the address, with the uses it had collected.
+/// one contact for the address, with the uses it had collected. Mail may
+/// collect the addresses of a kept contact again.
 fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Result<(), Error> {
+    let addresses: Vec<String> = stored
+        .contact
+        .fields
+        .emails
+        .iter()
+        .map(|email| email.address.trim().to_lowercase())
+        .collect();
+    storage.unforget_addresses(&addresses)?;
     for email in stored.contact.fields.emails.clone() {
         let collected: Vec<StoredContact> = storage
             .contacts(&[email.address.to_lowercase()])?
@@ -1266,7 +1357,7 @@ pub(crate) fn collect_arrivals(
             visible.push(summary);
         }
     }
-    if record_messages(&mut *storage, &visible, now, Collection::Count)? {
+    if record_messages(&mut *storage, &visible, now, Collection::Count, None)? {
         storage.publish(Event::ContactsChanged);
     }
     Ok(())
@@ -1290,7 +1381,7 @@ pub(crate) fn scan_history(
         return Ok(false);
     };
     let full = messages.len() == usize::try_from(CONTACT_SCAN_BATCH).unwrap_or(usize::MAX);
-    let changed = record_messages(&mut *storage, &messages, now, Collection::Seed)?;
+    let changed = record_messages(&mut *storage, &messages, now, Collection::Seed, None)?;
     storage.set_contact_scan_cursor(account, last)?;
     if changed {
         storage.publish(Event::ContactsChanged);
@@ -1359,13 +1450,17 @@ fn clean_name(name: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Records the people of `summaries`, or with `only` just those of its
+/// lowercase addresses. Addresses the person removed are never added.
 fn record_messages(
     storage: &mut dyn Storage,
     summaries: &[MessageSummary],
     now: i64,
     collection: Collection,
+    only: Option<&HashSet<String>>,
 ) -> Result<bool, Error> {
     let own = own_addresses(storage)?;
+    let forgotten: HashSet<String> = storage.forgotten_addresses()?.into_iter().collect();
     let mut changed = false;
     for summary in summaries {
         if summary.flags.draft {
@@ -1393,7 +1488,8 @@ fn record_messages(
             people.push((address, clean_name(person.name.as_deref())));
         }
         for (address, name) in people {
-            if own.contains(&address.to_lowercase()) {
+            let lower = address.to_lowercase();
+            if own.contains(&lower) || only.is_some_and(|only| !only.contains(&lower)) {
                 continue;
             }
             let existing = holder(storage, address)?;
@@ -1409,7 +1505,7 @@ fn record_messages(
                     }
                     storage.update_contact(&stored)?;
                 }
-                (ContactUpdate::Add, None) => {
+                (ContactUpdate::Add, None) if !forgotten.contains(&lower) => {
                     let fields = ContactFields {
                         name: name.unwrap_or_default(),
                         emails: vec![ContactEmail {
@@ -1501,9 +1597,11 @@ pub(crate) fn record_sent(
             .into_iter()
             .map(|identity| identity.address.as_str().to_lowercase()),
     );
+    let forgotten: HashSet<String> = storage.forgotten_addresses()?.into_iter().collect();
     let mut changed = false;
     for (address, name) in people {
-        if own.contains(&address.to_lowercase()) {
+        let lower = address.to_lowercase();
+        if own.contains(&lower) {
             continue;
         }
         match holder(storage, &address)? {
@@ -1518,6 +1616,7 @@ pub(crate) fn record_sent(
                 }
                 storage.update_contact(&stored)?;
             }
+            None if forgotten.contains(&lower) => continue,
             None => {
                 let fields = ContactFields {
                     name: name.unwrap_or_default(),

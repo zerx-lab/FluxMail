@@ -142,6 +142,10 @@ pub enum Query {
     Search(Search),
     /// Local messages with exact matches in the stored From, To or Cc fields.
     Correspondence(crate::Correspondence),
+    /// For each entry of `people`, one person's complete addresses, how
+    /// much local mail [`Query::Correspondence`] lists for them in every
+    /// direction; one answer per entry, in order.
+    CorrespondenceStats { people: Vec<Vec<String>> },
     /// The current local summary of a single message.
     MessageSummary { id: MessageId },
     /// An account's local junk filter: whether it is on and how much it has
@@ -270,6 +274,9 @@ pub enum Query {
     ContactAccounts,
     /// Local mail contact collection policy, independent of address book sync.
     RememberRecipients,
+    /// The lowercase addresses removed from the collected contacts, which
+    /// mail does not collect again, sorted.
+    ForgottenAddresses,
     /// One contact. Refused with
     /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
     Contact { id: ContactId },
@@ -280,6 +287,19 @@ pub enum Query {
     ExportVcard { ids: Vec<ContactId> },
     /// The CardDAV server of an account; `None` when it has none.
     CardDav { account: AccountId },
+    /// Finds the CardDAV server of an account by trying its provider's
+    /// preset, published autoconfig documents, DNS SRV records and the
+    /// domain's well-known URL, in that order, signing in with `username`
+    /// and `password` when given and with the account's login and mail
+    /// password otherwise. Answers with the first server that lists its
+    /// address books, or `None` when none works or no credentials can be
+    /// tried. A login the servers refused answers with an authentication
+    /// failure instead.
+    DiscoverCardDav {
+        account: AccountId,
+        username: Option<String>,
+        password: Option<String>,
+    },
     /// A draft that quotes a stored message, to answer or forward it: the
     /// recipients, the subject, the quoted text and HTML, and for a forward
     /// the original's files. Nothing is saved: the client edits the draft
@@ -403,6 +423,7 @@ pub enum Response {
     Attachment(Bytes),
     Search(SearchResult),
     Correspondence(crate::CorrespondencePage),
+    CorrespondenceStats(Vec<crate::CorrespondenceStats>),
     MessageSummary(MessageSummary),
     JunkFilter(JunkFilter),
     SyncStates(Vec<AccountSync>),
@@ -435,9 +456,11 @@ pub enum Response {
     ContactsByEmail(Vec<Contact>),
     ContactAccounts(Vec<AccountId>),
     RememberRecipients(bool),
+    ForgottenAddresses(Vec<String>),
     Contact(Contact),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
+    DiscoverCardDav(Option<CardDavSettings>),
     QuotedDraft(Draft),
     RemoteContentRules(Vec<RemoteContentRule>),
     RevocationCertificate(String),
@@ -1059,9 +1082,20 @@ pub enum Command {
     RemoveContact {
         id: ContactId,
     },
+    /// Removes several contacts at once, as [`Command::RemoveContact`] does
+    /// each. A contact that is already gone is skipped. Answered with one
+    /// [`Event::ContactsChanged`] when any was removed.
+    RemoveContacts {
+        ids: Vec<ContactId>,
+    },
     /// Enable or disable collecting contacts from mail history. Retains existing records.
     SetRememberRecipients {
         enabled: bool,
+    },
+    /// Lets mail collect `addresses` again, and collects them from the mail
+    /// on this device. Followed by [`Event::ContactsChanged`].
+    RestoreForgottenAddresses {
+        addresses: Vec<String>,
     },
     /// Imports the contacts of vCard text (versions 2.1, 3.0 and 4.0, one
     /// card or many). A matching `UID` updates a local card only, never
@@ -3661,11 +3695,23 @@ mod tests {
         round_trip(&Query::CardDav {
             account: AccountId::new(2),
         });
+        round_trip(&Query::DiscoverCardDav {
+            account: AccountId::new(2),
+            username: Some("ada".to_owned()),
+            password: Some("hunter2".to_owned()),
+        });
+        round_trip(&Query::DiscoverCardDav {
+            account: AccountId::new(2),
+            username: None,
+            password: None,
+        });
         round_trip(&Response::Contacts(vec![contact.clone()]));
         round_trip(&Response::Contact(contact.clone()));
         round_trip(&Response::ExportVcard(Bytes(b"BEGIN:VCARD\r\n".to_vec())));
         round_trip(&Response::CardDav(Some(settings.clone())));
         round_trip(&Response::CardDav(None));
+        round_trip(&Response::DiscoverCardDav(Some(settings.clone())));
+        round_trip(&Response::DiscoverCardDav(None));
         for command in [
             Command::AddContact {
                 fields: fields.clone(),

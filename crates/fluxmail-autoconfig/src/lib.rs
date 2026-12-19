@@ -196,6 +196,19 @@ impl Discovery for Autoconfig {
         let (best, password) = self.search(address)?;
         Ok(candidates(best, password))
     }
+
+    /// CardDAV candidates for the address's domain and, when its mail server
+    /// is on another domain, that domain too: documented provider presets,
+    /// Mozilla autoconfig/ISPDB `<addressBook type="carddav">` URLs, RFC 6764
+    /// `_carddavs._tcp` SRV with its TXT `path=`, and each domain's `https`
+    /// root (whose `/.well-known/carddav` the CardDAV connector tries).
+    fn card_dav_urls(
+        &self,
+        address: &EmailAddress,
+        mail_host: Option<&str>,
+    ) -> Result<Vec<String>, DiscoveryError> {
+        Ok(self.find_card_dav(address, mail_host))
+    }
 }
 
 /// The settings to offer for the one `best` answer: a Microsoft IMAP
@@ -218,6 +231,82 @@ fn candidates(
 }
 
 impl Autoconfig {
+    fn find_card_dav(&self, address: &EmailAddress, mail_host: Option<&str>) -> Vec<String> {
+        let Some(identity) = Identity::new(address) else {
+            return Vec::new();
+        };
+        let mut domains: Vec<String> = Vec::new();
+        if valid::is_host(identity.domain()) {
+            domains.push(identity.domain().to_owned());
+        }
+        if let Some(host) = mail_host {
+            let host = host.trim().to_ascii_lowercase();
+            let domain = valid::registrable(&host)
+                .unwrap_or(host.as_str())
+                .to_owned();
+            if valid::is_host(&domain)
+                && !domains
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&domain))
+            {
+                domains.push(domain);
+            }
+        }
+        let fetch = &*self.fetcher;
+        let bases: Option<Vec<&str>> = self
+            .resolvers
+            .as_ref()
+            .map(|urls| urls.iter().map(String::as_str).collect());
+        let resolver = bases.as_deref().map(|bases| Resolver::new(fetch, bases));
+        let mut tally = Tally::default();
+        let mut candidates = Vec::new();
+        // (a) Built-in providers: an authoritative preset skips the network
+        // lookups for that domain; its well-known root stays as a fallback.
+        let presets: Vec<bool> = domains
+            .iter()
+            .map(|domain| {
+                if let Some(url) = presets::carddav(domain) {
+                    push_unique(&mut candidates, url);
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+        // (b) Published autoconfig documents and Thunderbird's database.
+        for (domain, preset) in domains.iter().zip(&presets) {
+            if *preset {
+                continue;
+            }
+            for url in document_urls_for(domain, identity.address()) {
+                let Some(document) = tally.note(fetch::document(fetch, &url)) else {
+                    continue;
+                };
+                if let Some(server) = parse::carddav(&document, &identity) {
+                    push_unique(&mut candidates, server);
+                    break;
+                }
+            }
+        }
+        // (c) DNS SRV (RFC 6764), `_carddavs._tcp` and its TXT path.
+        if let Some(resolver) = resolver.as_ref() {
+            for (domain, preset) in domains.iter().zip(&presets) {
+                if *preset {
+                    continue;
+                }
+                if let Some(server) = srv::carddav(resolver, domain, &*self.random, &mut tally) {
+                    push_unique(&mut candidates, server);
+                }
+            }
+        }
+        // (d) Each domain's well-known fallback: the connector tries
+        // `/.well-known/carddav` on the host of the URL it is given.
+        for domain in &domains {
+            push_unique(&mut candidates, format!("https://{domain}"));
+        }
+        candidates
+    }
+
     /// The single most likely settings for `address`, from the first source
     /// that has any.
     #[cfg(test)]
@@ -469,15 +558,25 @@ fn ispdb_url(domain: &str) -> String {
 
 /// The domain's own autoconfig documents, then Thunderbird's database.
 fn document_urls(identity: &Identity<'_>) -> [String; 3] {
-    let domain = identity.domain();
+    document_urls_for(identity.domain(), identity.address())
+}
+
+fn document_urls_for(domain: &str, address: &str) -> [String; 3] {
     [
         format!(
             "https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={}",
-            percent_encode(identity.address())
+            percent_encode(address)
         ),
         format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
         ispdb_url(domain),
     ]
+}
+
+fn push_unique(candidates: &mut Vec<String>, url: impl Into<String>) {
+    let url = url.into();
+    if !candidates.iter().any(|known| known == &url) {
+        candidates.push(url);
+    }
 }
 
 #[cfg(test)]
@@ -1241,6 +1340,127 @@ mod tests {
         };
         assert_eq!(*first, ServerSettings::Graph(GraphSettings::default()));
         assert!(microsoft_imap(second), "{second:?}");
+    }
+
+    #[test]
+    fn card_dav_presets_answer_without_a_request() {
+        let script = Script::default();
+        let discovery = discovery(&script);
+        for (provider, url, fallback) in [
+            (
+                "yahoo.com",
+                "https://carddav.address.yahoo.com",
+                "https://yahoo.com",
+            ),
+            (
+                "aol.com",
+                "https://carddav.address.yahoo.com",
+                "https://aol.com",
+            ),
+            (
+                "fastmail.com",
+                "https://carddav.fastmail.com",
+                "https://fastmail.com",
+            ),
+            ("zoho.com", "https://contacts.zoho.com", "https://zoho.com"),
+            (
+                "yandex.ru",
+                "https://carddav.yandex.ru",
+                "https://yandex.ru",
+            ),
+            ("gmx.net", "https://carddav.gmx.net", "https://gmx.net"),
+            ("web.de", "https://carddav.web.de", "https://web.de"),
+            (
+                "mailbox.org",
+                "https://dav.mailbox.org",
+                "https://mailbox.org",
+            ),
+            ("posteo.de", "https://posteo.de:8443", "https://posteo.de"),
+        ] {
+            assert_eq!(
+                discovery
+                    .card_dav_urls(&address(&format!("ann@{provider}")), None)
+                    .unwrap(),
+                [url, fallback],
+                "{provider}"
+            );
+        }
+        assert!(script.asked().is_empty());
+        // iCloud's CardDAV redirects across hosts, which the connector
+        // refuses: no preset is offered for it, only the well-known root.
+        assert_eq!(
+            discovery
+                .card_dav_urls(&address("ann@icloud.com"), None)
+                .unwrap(),
+            ["https://icloud.com"]
+        );
+    }
+
+    #[test]
+    fn card_dav_autoconfig_documents_offer_their_address_book() {
+        let document = r#"<clientConfig><emailProvider id="example.org">
+            <addressBook type="carddav"><url>https://dav.example.org/carddav/</url></addressBook>
+        </emailProvider></clientConfig>"#;
+        let script = Script::default().reply(OWN, Reply::Document(document.to_owned()));
+        let urls = discovery(&script)
+            .card_dav_urls(&address("ann@example.org"), None)
+            .unwrap();
+        assert_eq!(
+            urls,
+            ["https://dav.example.org/carddav/", "https://example.org"]
+        );
+        assert_eq!(script.asked().first().map(String::as_str), Some(OWN));
+    }
+
+    #[test]
+    fn card_dav_srv_uses_the_target_port_and_txt_path() {
+        let service = doh("_carddavs._tcp.example.org", "SRV");
+        let txt = doh("_carddavs._tcp.example.org", "TXT");
+        let script = Script::default()
+            .reply(&service, records(33, &["0 1 8443 carddav.example.org."]))
+            .reply(
+                &txt,
+                Reply::Document(
+                    r#"{"Status":0,"AD":false,"Answer":[{"name":"x.","type":16,"TTL":60,"data":"\"path=/dav/\""}]}"#
+                        .into(),
+                ),
+            );
+        let urls = discovery(&script)
+            .card_dav_urls(&address("ann@example.org"), None)
+            .unwrap();
+        assert_eq!(
+            urls,
+            [
+                "https://carddav.example.org:8443/dav/",
+                "https://example.org"
+            ]
+        );
+    }
+
+    #[test]
+    fn card_dav_also_checks_the_mail_servers_domain() {
+        // A custom domain whose mail is at Fastmail still finds Fastmail's
+        // CardDAV preset through the mail host's domain.
+        let script = Script::default();
+        let urls = discovery(&script)
+            .card_dav_urls(&address("ann@custom.example"), Some("imap.fastmail.com"))
+            .unwrap();
+        assert_eq!(
+            urls.first().map(String::as_str),
+            Some("https://carddav.fastmail.com")
+        );
+        assert!(urls.contains(&"https://custom.example".to_owned()));
+        assert!(urls.contains(&"https://fastmail.com".to_owned()));
+        // The same domain twice is only listed once.
+        let urls = discovery(&script)
+            .card_dav_urls(&address("ann@example.org"), Some("imap.example.org"))
+            .unwrap();
+        assert_eq!(
+            urls.iter()
+                .filter(|url| *url == "https://example.org")
+                .count(),
+            1
+        );
     }
 
     #[test]

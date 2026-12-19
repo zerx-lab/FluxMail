@@ -3,6 +3,8 @@
 mod groups;
 mod vcard;
 
+pub(super) use vcard::{export_vcard, native_save_dialog};
+
 use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactScope};
 use nsh_core::prelude::*;
 
@@ -24,6 +26,7 @@ enum Tool {
     Import,
     Export(Option<ContactId>),
     Sync(Option<AccountId>),
+    Forgotten,
 }
 
 /// The header's More menu and the dialogs opened from it.
@@ -133,7 +136,11 @@ pub(super) fn tools(
                 store.report("contacts.tools.group_failure", Message::NotFound);
             }
         }
-        Some(Tool::Export(selected)) => vcard::export(store, operation, selected),
+        Some(Tool::Export(selected)) => operation.run(
+            "contacts.tools.export_failure",
+            export_vcard(store, selected.into_iter().collect()),
+            |()| {},
+        ),
         Some(tool) => active.set(Some(tool)),
         None => {}
     })
@@ -206,6 +213,11 @@ pub(super) fn tools(
         },
         Tool::Export(None),
     ))
+    .child(entry(
+        Icon::Undo,
+        "contacts.tools.forgotten_menu",
+        Tool::Forgotten,
+    ))
     .child(when(
         move || store.has_accounts(),
         move || {
@@ -251,6 +263,7 @@ pub(super) fn tools(
             Some(Tool::WriteGroup(id)) => groups::preview(store, nav, id, close).into_element(),
             Some(Tool::Import) => vcard::import(store, operation, close).into_element(),
             Some(Tool::Sync(account)) => sync(store, operation, account, close).into_element(),
+            Some(Tool::Forgotten) => forgotten(store, operation, close).into_element(),
             _ => view().into_element(),
         }))
 }
@@ -322,6 +335,98 @@ fn cancel(busy: impl Fn() -> bool + 'static, close: impl Fn() + 'static) -> impl
     ui::button(Variant::Outline, tr("common.cancel"))
         .disabled(busy)
         .on_press(close)
+}
+
+/// The addresses removed from the collected contacts, each of which may be
+/// let back in.
+fn forgotten(
+    store: Store,
+    operation: Operation,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let addresses = resource(
+        move || Some(store.contacts_revision()),
+        move |_, _| async move { store.forgotten_addresses().await },
+    );
+    let rows = dynamic(move || {
+        if let Some(error) = addresses.error() {
+            return ui::error_state(
+                "contacts.tools.forgotten_failure",
+                error.text(),
+                "common.retry",
+                move || addresses.refetch(),
+            )
+            .into_element();
+        }
+        let Some(list) = addresses.with(|list| list.cloned()) else {
+            return ui::loading_banner("contacts.loading").into_element();
+        };
+        if list.is_empty() {
+            return ui::note(tr("contacts.tools.forgotten_empty")).into_element();
+        }
+        let rows: Vec<_> = list
+            .into_iter()
+            .map(|address| {
+                let label = address.clone();
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(text(label).truncate().flex_1())
+                    .child(
+                        ui::sized_button(
+                            Variant::Ghost,
+                            ButtonSize::Sm,
+                            tr("contacts.tools.forgotten_restore"),
+                        )
+                        .disabled(move || operation.busy.get())
+                        .on_press(move || {
+                            operation.run(
+                                "contacts.tools.forgotten_failure",
+                                store.restore_forgotten_address(address.clone()),
+                                |()| {},
+                            );
+                        }),
+                    )
+            })
+            .collect();
+        scroll()
+            .flex_grow(1.0)
+            .min_h(px(0.0))
+            .child(view().children(rows))
+            .into_element()
+    });
+    let on_close = move || {
+        if !operation.busy.get_untracked() {
+            close();
+        }
+    };
+    dialog(
+        tr("contacts.tools.forgotten_title"),
+        view()
+            .min_h(px(0.0))
+            .when(!ui::is_compact(), |body| {
+                body.max_h(move || px((window().height.0 - 48.0).min(560.0)))
+            })
+            .child(
+                ui::dialog_body()
+                    .min_h(px(0.0))
+                    .flex_grow(1.0)
+                    .gap_3()
+                    .child(ui::note(tr("contacts.tools.forgotten_hint")))
+                    .child(rows),
+            )
+            .child(ui::dialog_footer(
+                view().flex_1().flex_row().justify_end().child(
+                    ui::button(Variant::Outline, tr("common.close"))
+                        .disabled(move || operation.busy.get())
+                        .on_press(on_close),
+                ),
+            )),
+        on_close,
+        true,
+    )
 }
 
 fn sync(

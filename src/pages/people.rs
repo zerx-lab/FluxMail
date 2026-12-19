@@ -6,7 +6,11 @@ use fluxmail_proto::{
 };
 use nsh_core::{element::set_clipboard_text, prelude::*};
 
-use super::{contact_editor::EditContact, contacts::provide_book, correspondence::correspondence};
+use super::{
+    contact_editor::EditContact,
+    contacts::provide_book,
+    correspondence::{RECENT_BRIEF, correspondence},
+};
 use crate::{
     i18n::tr,
     mail_security::clean_invisible_text,
@@ -133,12 +137,11 @@ fn card_contents(
                         .child(matches_section(
                             store, name, address, can_write, edit, choosing,
                         ))
-                        .child(
-                            styled::person_card_section()
-                                .child(correspondence(vec![exact_address.to_owned()], move || {
-                                    open.set(false)
-                                })),
-                        ),
+                        .child(styled::person_card_section().child(correspondence(
+                            vec![exact_address.to_owned()],
+                            RECENT_BRIEF,
+                            move || open.set(false),
+                        ))),
                 ),
         )
         .child(when(choosing, move || {

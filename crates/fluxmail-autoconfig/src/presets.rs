@@ -408,6 +408,72 @@ const PRESETS: &[Preset] = &[
     },
 ];
 
+/// Documented CardDAV servers of providers with a known domain list. A
+/// provider's contacts service is separate from its mail servers, so these
+/// are published settings, not derived from the mail endpoints. iCloud is
+/// left out: its CardDAV service redirects to a per-account host, which the
+/// CardDAV connector refuses because credentials stay on one host.
+const CARDDAV: &[(&[&str], &str)] = &[
+    // Yahoo Help: "CardDAV server settings" (carddav.address.yahoo.com).
+    (
+        &[
+            "yahoo.com",
+            "ymail.com",
+            "rocketmail.com",
+            "yahoo.co.uk",
+            "yahoo.fr",
+            "yahoo.de",
+            "yahoo.it",
+            "yahoo.es",
+            "yahoo.ca",
+            "yahoo.com.au",
+            "yahoo.co.in",
+            "yahoo.in",
+            "yahoo.com.br",
+            "yahoo.com.mx",
+            "yahoo.com.ar",
+        ],
+        "https://carddav.address.yahoo.com",
+    ),
+    // AOL contacts are served by Yahoo's CardDAV endpoint.
+    (&["aol.com", "aim.com"], "https://carddav.address.yahoo.com"),
+    // https://www.fastmail.help/hc/en-us/articles/1500000279641
+    (
+        &["fastmail.com", "fastmail.fm"],
+        "https://carddav.fastmail.com",
+    ),
+    // https://www.zoho.com/contacts/help/carddav.html
+    (&["zoho.com"], "https://contacts.zoho.com"),
+    // https://yandex.com/support/mail/mail-clients/others.html
+    (&["yandex.com", "yandex.ru"], "https://carddav.yandex.ru"),
+    // GMX Help: "CardDAV-Server" (carddav.gmx.net).
+    (&["gmx.com", "gmx.net"], "https://carddav.gmx.net"),
+    // WEB.DE Help: "CardDAV-Server" (carddav.web.de).
+    (&["web.de"], "https://carddav.web.de"),
+    // https://kb.mailbox.org/en/private/carddav
+    (&["mailbox.org"], "https://dav.mailbox.org"),
+    // Posteo Help: "CardDAV" (posteo.de:8443).
+    (
+        &[
+            "posteo.de",
+            "posteo.net",
+            "posteo.eu",
+            "posteo.at",
+            "posteo.ch",
+        ],
+        "https://posteo.de:8443",
+    ),
+];
+
+/// The documented CardDAV server of the provider serving `domain`, when it
+/// has one.
+pub(crate) fn carddav(domain: &str) -> Option<&'static str> {
+    CARDDAV
+        .iter()
+        .find(|(domains, _)| domains.iter().any(|base| valid::within(domain, base)))
+        .map(|(_, url)| *url)
+}
+
 /// OAuth hosts: the provider that signs in to a server of this domain.
 const OAUTH_HOSTS: &[(&str, OAuthProvider)] = &[
     ("gmail.com", OAuthProvider::Google),

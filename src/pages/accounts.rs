@@ -4,6 +4,7 @@
 //! It reads the store and sends commands through it; the list changes when
 //! the engine's events arrive, never when a button is pressed.
 
+mod card_dav;
 mod identities;
 
 use fluxmail_proto::{Account, AccountId, FailureKind, ServerSettings, SyncState};
@@ -210,6 +211,7 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
 fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
     let id = account.with_untracked(|a| a.id);
     let servers = signal(false);
+    let card_dav = signal(false);
     let service = move || {
         account.with(|a| match a.settings {
             Some(ServerSettings::Imap(_)) => nsh_core::t!("accounts.service.imap"),
@@ -256,6 +258,10 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                 "accounts.interval",
                 sync_interval_picker(store, account),
             ))
+            .child(ui::accounts::property(
+                "accounts.card_dav.title",
+                card_dav::property_value(store, account, move || card_dav.set(true)),
+            ))
             .child(
                 view()
                     .flex_row()
@@ -281,7 +287,11 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
             )
             .child(when(servers, move || {
                 server_settings_dialog(store, account, move || servers.set(false))
-            })),
+            }))
+            .child(when(
+                move || card_dav.get(),
+                move || card_dav::card_dav_dialog(store, account, move || card_dav.set(false)),
+            )),
     )
 }
 
@@ -321,6 +331,7 @@ fn remove_button(store: Store, account: ReadSignal<Account>) -> impl IntoElement
 enum AccountDialog {
     Servers,
     Identities,
+    CardDav,
 }
 
 /// The added accounts (phones and tablets), a card each, or what to do when
@@ -367,6 +378,11 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             |account: &Account| account.id,
             move |account, _| identities::identities_dialog(store, account, close),
         ))
+        .child(each(
+            move || account_for(AccountDialog::CardDav),
+            |account: &Account| account.id,
+            move |account, _| card_dav::card_dav_dialog(store, account, close),
+        ))
 }
 
 /// One account's card: who it is and where its sync stands, then a row per
@@ -405,6 +421,10 @@ fn account_card(
                     )
                 },
             ))
+            .child(ui::row_divider())
+            .child(card_dav::account_row(store, account, move || {
+                open(AccountDialog::CardDav)
+            }))
             .child(ui::row_divider())
             .child(
                 ui::nav_row(Icon::AtSign, tr("accounts.identities.open"))

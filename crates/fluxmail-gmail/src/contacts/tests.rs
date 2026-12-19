@@ -467,6 +467,39 @@ fn a_grant_without_the_contacts_scope_is_unsupported_and_says_to_sign_in_again()
 }
 
 #[test]
+fn a_project_without_the_people_api_is_unsupported_and_names_the_page_that_turns_it_on() {
+    let (mut session, server) = script(|_| {
+        vec![call(
+            "GET",
+            "/v1/people/me/connections",
+            403,
+            json!({"error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "People API has not been used in project 42 before or it is disabled.",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "SERVICE_DISABLED",
+                    "metadata": {
+                        "consumer": "projects/42",
+                        "service": "people.googleapis.com",
+                        "activationUrl": "https://console.developers.google.com/apis/api/people.googleapis.com/overview?project=42",
+                    },
+                }],
+            }}),
+        )]
+    });
+    let error = session
+        .changes("contacts/", &BookState::default())
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    let text = error.to_string();
+    assert!(text.contains("projects/42"), "{text}");
+    assert!(text.contains("overview?project=42"), "{text}");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_new_contact_is_created_with_its_fields_and_named_by_google() {
     let (mut session, server) = script(|_| {
         vec![

@@ -156,6 +156,18 @@ impl Answer {
         .map(str::to_owned)
     }
 
+    /// A value of the `metadata` of a failure's `ErrorInfo`
+    /// (`activationUrl`, `consumer`).
+    pub(crate) fn metadata(&self, key: &str) -> Option<String> {
+        let error = serde_json::from_slice::<Value>(&self.body).ok()?;
+        error
+            .pointer("/error/details")?
+            .as_array()?
+            .iter()
+            .find_map(|detail| detail.get("metadata")?.get(key)?.as_str())
+            .map(str::to_owned)
+    }
+
     /// The canonical status name of a failure (`FAILED_PRECONDITION`).
     pub(crate) fn status_name(&self) -> Option<String> {
         let error = serde_json::from_slice::<Value>(&self.body).ok()?;

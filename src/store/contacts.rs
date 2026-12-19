@@ -71,6 +71,22 @@ impl Store {
         self.send(Command::SetRememberRecipients { enabled }).await
     }
 
+    pub(crate) async fn forgotten_addresses(self) -> Result<Vec<String>, Message> {
+        match self.request(Query::ForgottenAddresses).await? {
+            Response::ForgottenAddresses(addresses) => Ok(addresses),
+            _ => Err(Message::Internal(
+                "expected removed contact addresses".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn restore_forgotten_address(self, address: String) -> Result<(), Message> {
+        self.send(Command::RestoreForgottenAddresses {
+            addresses: vec![address],
+        })
+        .await
+    }
+
     pub(crate) async fn contact_page(
         self,
         request: ContactPageRequest,
@@ -141,6 +157,20 @@ impl Store {
         Ok(())
     }
 
+    /// Removes `ids` in one command; one already gone is skipped.
+    pub(crate) async fn remove_contacts(self, ids: Vec<ContactId>) -> Result<(), Message> {
+        self.send(Command::RemoveContacts { ids: ids.clone() })
+            .await
+            .map_err(contact_error)?;
+        self.change_contact_prefs(|prefs| {
+            for id in &ids {
+                prefs.favorites.remove(id);
+                prefs.defaults.remove(id);
+            }
+        });
+        Ok(())
+    }
+
     fn change_contact_prefs(self, update: impl FnOnce(&mut ContactPreferences)) {
         self.contact_prefs.update(|prefs| {
             update(prefs);
@@ -162,6 +192,18 @@ impl Store {
         self.change_contact_prefs(|prefs| {
             if !prefs.favorites.remove(&id) {
                 prefs.favorites.insert(id);
+            }
+        });
+    }
+
+    pub(crate) fn set_favorites(self, ids: &[ContactId], favorite: bool) {
+        self.change_contact_prefs(|prefs| {
+            for &id in ids {
+                if favorite {
+                    prefs.favorites.insert(id);
+                } else {
+                    prefs.favorites.remove(&id);
+                }
             }
         });
     }

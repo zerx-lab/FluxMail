@@ -69,6 +69,28 @@ pub(crate) fn parse(xml: &str, identity: &Identity<'_>) -> Option<Parsed> {
     })
 }
 
+/// The first CardDAV server a Mozilla `clientConfig` document names:
+/// `<addressBook type="carddav"><url>…</url></addressBook>`. Placeholders
+/// expand as in the mail servers, and only an `https` URL is returned.
+pub(crate) fn carddav(xml: &str, identity: &Identity<'_>) -> Option<String> {
+    let options = ParsingOptions {
+        nodes_limit: NODES_LIMIT,
+        ..ParsingOptions::default()
+    };
+    let document = Document::parse_with_options(xml, options).ok()?;
+    document
+        .descendants()
+        .filter(|node| {
+            node.has_tag_name("addressBook")
+                && node
+                    .attribute("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("carddav"))
+        })
+        .filter_map(|node| child_text(node, "url"))
+        .map(|url| expand(url, identity))
+        .find(|url| valid::https_host(url).is_some())
+}
+
 /// The account `pair` of the `protocol` servers.
 fn settings(protocol: &str, pair: Pair) -> ServerSettings {
     if protocol == "imap" {
@@ -808,6 +830,26 @@ mod tests {
         ));
         let settings = parse_for(&xml, "ann@example.com").unwrap();
         assert_eq!(settings.incoming.host, "imap.example.com");
+    }
+
+    #[test]
+    fn carddav_address_books_expand_and_require_https() {
+        let address = EmailAddress::parse("ann@example.com").unwrap();
+        let identity = Identity::new(&address).unwrap();
+        let xml = document(
+            r#"<addressBook type="carddav"><url>https://dav.example.org/%EMAILDOMAIN%/</url></addressBook>"#,
+        );
+        assert_eq!(
+            carddav(&xml, &identity).as_deref(),
+            Some("https://dav.example.org/example.com/")
+        );
+        for bad in [
+            r#"<addressBook type="carddav"><url>http://dav.example.org/</url></addressBook>"#,
+            r#"<addressBook type="carddav"><url>https://localhost/</url></addressBook>"#,
+            r#"<addressBook type="caldav"><url>https://dav.example.org/</url></addressBook>"#,
+        ] {
+            assert_eq!(carddav(&document(bad), &identity), None, "{bad}");
+        }
     }
 
     #[test]

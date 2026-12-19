@@ -1,12 +1,15 @@
 //! Compact person rows and contact details, shared by the address book panes.
 
 use nsh_base::{ButtonElement, theme};
-use nsh_core::{element::set_clipboard_text, prelude::*};
+use nsh_core::{
+    element::{ImageSrc, set_clipboard_text},
+    prelude::*,
+};
 
 use super::{
     ButtonSize, Icon, IconSize,
     button::{CopyFeedback, CopyState, copy_button},
-    icon, person_avatar, star_color,
+    icon, star_color,
     tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE},
 };
 use crate::i18n::tr;
@@ -14,6 +17,8 @@ use crate::i18n::tr;
 pub(crate) fn row(
     name: impl Fn() -> String + Copy + 'static,
     secondary: impl Fn() -> String + Copy + 'static,
+    meta: impl Fn() -> String + Copy + 'static,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
     favorite: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
@@ -22,8 +27,8 @@ pub(crate) fn row(
         .items_center()
         .justify_start()
         .gap_3()
-        .px_2p5()
-        .py_2p5()
+        .px_3()
+        .py_2()
         .rounded(px(12.0))
         .when(!is_desktop(), |row| row.py_3())
         .accessibility_label(move || {
@@ -37,7 +42,7 @@ pub(crate) fn row(
                 .into(),
             )
         })
-        .child(person_avatar(name))
+        .child(super::avatar::contact_avatar(name, picture))
         .child(
             view()
                 .flex_1()
@@ -59,6 +64,15 @@ pub(crate) fn row(
                             .text_xs()
                             .text_color(move || theme().muted_foreground)
                     },
+                ))
+                .child(when(
+                    move || !meta().is_empty(),
+                    move || {
+                        text(meta)
+                            .truncate()
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                    },
                 )),
         )
         .child(when(favorite, || {
@@ -66,37 +80,237 @@ pub(crate) fn row(
         }))
 }
 
+/// The activity strip under a contact's header: how many messages were
+/// exchanged and the date of the newest. Each figure keeps its own width, so
+/// short values sit together instead of spreading across the pane.
+pub(crate) fn stats(messages: u32, last: Option<i64>) -> impl IntoElement {
+    let cell = move |label: &'static str, value: String| {
+        view()
+            .gap_1()
+            .child(
+                text(tr(label))
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                text(value)
+                    .text_lg()
+                    .tabular_nums()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
+            )
+    };
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap_x_10()
+        .gap_y_3()
+        .px_4()
+        .py_3()
+        .rounded(px(14.0))
+        .bg(move || theme().muted.opacity(0.55))
+        .child(cell("book.stats.messages", messages.to_string()))
+        .child(cell(
+            "book.stats.recent",
+            last.map(super::full_date)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "—".to_owned()),
+        ))
+}
+
+/// A quick copy of a contact's primary address, with the usual feedback.
+pub(crate) fn copy_action(address: String, feedback: CopyFeedback<()>) -> impl IntoElement {
+    copy_button(ButtonSize::Md, tr("contacts.person.copy"), move || {
+        feedback.state(())
+    })
+    .on_press(move || {
+        let done = feedback.begin(());
+        let address = address.clone();
+        spawn(async move {
+            done(CopyState::from_clipboard_write(
+                set_clipboard_text(address).await,
+            ));
+        });
+    })
+}
+
+/// A contact's card header: a large avatar beside the name, with the
+/// primary `address` (tracked; empty hides it) on a quiet chip and `line`
+/// (title, organization) after it.
 pub(crate) fn identity(
     name: String,
+    address: impl Fn() -> String + 'static,
     line: String,
-    photo: Option<&fluxmail_proto::ContactPhoto>,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
 ) -> impl IntoElement {
-    let avatar = photo.and_then(contact_photo).unwrap_or_else(|| {
-        let initials = name.clone();
-        super::avatar::hero_avatar(move || initials.clone()).into_element()
-    });
+    let avatar_name = name.clone();
+    let avatar = super::avatar::hero_avatar(move || avatar_name.clone(), picture);
+    let address = computed(address);
+    let chip = move || {
+        view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .px_2p5()
+            .py_0p5()
+            .rounded_full()
+            .bg(move || theme().muted)
+            .child(
+                text(move || address.get())
+                    .truncate()
+                    .text_sm()
+                    .text_color(move || theme().muted_foreground),
+            )
+    };
     view()
-        .flex_auto()
-        .basis(move || px(208.0 * font_scale()))
         .flex_row()
-        .items_start()
-        .gap_3()
+        .items_center()
+        .gap_4()
         .child(avatar)
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .min_h(px(56.0))
-                .justify_center()
-                .gap_1()
+                .gap_2()
                 .child(
                     text(name)
-                        .text_xl()
+                        .text_2xl()
                         .role(AccessibilityRole::Header)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().card_foreground),
                 )
-                .child((!line.is_empty()).then(|| muted(line))),
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_2()
+                        .gap_y_1()
+                        .child(when(move || !address.with(String::is_empty), chip))
+                        .child((!line.is_empty()).then(|| muted(line))),
+                ),
+        )
+}
+
+/// The title of a part of a contact's card, a header for screen readers,
+/// with an optional `action` (a small button) at its end.
+pub(crate) fn heading(
+    title: impl IntoReactive<SharedString>,
+    action: Option<AnyElement>,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(px(28.0))
+        .child(
+            text(title)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .role(AccessibilityRole::Header)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(action)
+}
+
+/// What a row of a person's correspondence shows, made by the page.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Exchange {
+    pub(crate) subject: SharedString,
+    /// Who it came from or went to, then how it starts.
+    pub(crate) detail: SharedString,
+    /// Its date as the list reads it (`ui::list_date`).
+    pub(crate) date: SharedString,
+    /// The person received it rather than sent it.
+    pub(crate) outgoing: bool,
+    pub(crate) attachment: bool,
+}
+
+/// One message exchanged with a person: which way it went, its subject
+/// over who and how it starts, its date at the end.
+pub(crate) fn exchange_row(data: Memo<Exchange>) -> ButtonElement {
+    let glyph =
+        move |glyph: Icon| icon(glyph, IconSize::Sm).text_color(move || theme().muted_foreground);
+    super::list::selectable_row(|| false)
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .gap_3()
+        .px_2()
+        .py_2()
+        .when(!is_desktop(), |row| row.py_2p5())
+        .accessibility_label(move || {
+            data.with(|data| {
+                let parts = [&data.subject, &data.detail, &data.date];
+                Some(
+                    parts
+                        .into_iter()
+                        .map(SharedString::as_str)
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                        .into(),
+                )
+            })
+        })
+        .child(
+            view()
+                .size(px(32.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(move || theme().radius)
+                .bg(move || theme().muted.opacity(0.7))
+                .child(
+                    when(
+                        move || data.with(|data| data.outgoing),
+                        move || glyph(Icon::Send),
+                    )
+                    .otherwise(move || glyph(Icon::Inbox)),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(move || data.with(|data| data.subject.clone()))
+                        .truncate()
+                        .text_sm()
+                        .when(!is_desktop(), |subject| subject.text_base())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(when(
+                    move || data.with(|data| !data.detail.is_empty()),
+                    move || {
+                        text(move || data.with(|data| data.detail.clone()))
+                            .truncate()
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1p5()
+                .child(when(
+                    move || data.with(|data| data.attachment),
+                    move || glyph(Icon::Paperclip),
+                ))
+                .child(
+                    text(move || data.with(|data| data.date.clone()))
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground),
+                ),
         )
 }
 

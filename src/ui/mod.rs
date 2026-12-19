@@ -88,9 +88,8 @@ mod verification;
 mod workbench;
 
 pub(crate) use band::{BandRows, PointerSelection, row_selection};
-pub(crate) use avatar::person_avatar;
 pub(crate) use button::{
-    ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, disclosure_button,
+    ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button, disclosure_button,
     header_button, icon_label_button, option_button, search_button, sized_button,
     sized_icon_label_button,
 };
@@ -104,8 +103,8 @@ pub(crate) use composer::{
     recipient_chip, recipient_suggestion_option, recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{
-    date_group, list_date, message_date, reminder_due, snooze_later_today, snooze_next_week,
-    snooze_tomorrow_morning,
+    date_group, full_date, list_date, message_date, relative_day, reminder_due, snooze_later_today,
+    snooze_next_week, snooze_tomorrow_morning,
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{

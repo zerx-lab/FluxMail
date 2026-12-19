@@ -162,6 +162,9 @@ impl Engine {
             Query::Correspondence(request) => {
                 self.correspondence(request).map(Response::Correspondence)
             }
+            Query::CorrespondenceStats { people } => self
+                .correspondence_stats(people)
+                .map(Response::CorrespondenceStats),
             Query::MessageSummary { id } => self.message_summary(id).map(Response::MessageSummary),
             Query::JunkFilter { account } => self.junk_filter(account).map(Response::JunkFilter),
             Query::SyncStates => {
@@ -184,10 +187,20 @@ impl Engine {
             Query::RememberRecipients => {
                 self.remember_recipients().map(Response::RememberRecipients)
             }
+            Query::ForgottenAddresses => {
+                self.forgotten_addresses().map(Response::ForgottenAddresses)
+            }
             Query::Contact { id } => self.contact(id).map(Response::Contact),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
             Query::CardDav { account } => self.card_dav(account).map(Response::CardDav),
+            Query::DiscoverCardDav {
+                account,
+                username,
+                password,
+            } => self
+                .discover_card_dav(account, username, password)
+                .map(Response::DiscoverCardDav),
             Query::DirectorySearch { query } => {
                 self.directory_search(&query).map(Response::DirectorySearch)
             }
@@ -341,10 +354,14 @@ impl Engine {
                 self.update_contact(original.id, Some(&original), *fields)
             }
             Command::RemoveContact { id } => self.remove_contact(id, None),
+            Command::RemoveContacts { ids } => self.remove_contacts(&ids),
             Command::RemoveContactChecked { original } => {
                 self.remove_contact(original.id, Some(&original))
             }
             Command::SetRememberRecipients { enabled } => self.set_remember_recipients(enabled),
+            Command::RestoreForgottenAddresses { addresses } => {
+                self.restore_forgotten_addresses(&addresses)
+            }
             Command::ImportVcard { data } => self.import_vcard(data),
             Command::AddContactGroup {
                 name,

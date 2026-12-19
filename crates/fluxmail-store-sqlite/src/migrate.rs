@@ -598,6 +598,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CONTACT_SCAN_STEP,
     SENDER_LOGO_STEP,
     SITE_ICON_STEP,
+    FORGOTTEN_ADDRESS_STEP,
     TAGS_STEP,
     KEYWORD_REMOVALS_STEP,
 ];
@@ -622,6 +623,12 @@ const TAGS_STEP: &str = "ALTER TABLE messages ADD COLUMN tags TEXT NOT NULL DEFA
     ) STRICT;
     CREATE INDEX messages_by_remote_value ON messages (remote_id)
         WHERE remote_id IS NOT NULL;";
+
+/// Schema step of removed collected contacts: the lowercase addresses mail
+/// no longer collects.
+const FORGOTTEN_ADDRESS_STEP: &str = "CREATE TABLE forgotten_addresses (
+        address TEXT PRIMARY KEY
+    ) STRICT, WITHOUT ROWID;";
 
 /// Schema step of site icons: what was last found of each sender domain's
 /// website icon (`media_type` and `data` are `NULL` when there is none).

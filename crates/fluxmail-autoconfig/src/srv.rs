@@ -100,6 +100,48 @@ pub(crate) fn discover(
     })
 }
 
+/// The CardDAV server of `domain`, as `_carddavs._tcp.domain` names it
+/// (RFC 6764): the HTTPS target and port, with the path from the service's
+/// TXT record (`path=/…`), defaulting to `/`. Only the implicit-TLS service
+/// is used; the connector never sends credentials in clear text.
+pub(crate) fn carddav(
+    resolver: &Resolver<'_>,
+    domain: &str,
+    random: &Random,
+    tally: &mut Tally,
+) -> Option<String> {
+    let (host, port) = target(resolver, "_carddavs", domain, random, tally)?;
+    let label = format!("_carddavs._tcp.{domain}");
+    let path = tally
+        .note(resolver.txt(&label))
+        .and_then(|answer| {
+            answer
+                .records
+                .into_iter()
+                .find_map(|record| carddav_path(&record))
+        })
+        .unwrap_or_else(|| "/".to_owned());
+    let authority = if port == 443 {
+        host
+    } else {
+        format!("{host}:{port}")
+    };
+    let url = format!("https://{authority}{path}");
+    (valid::https_host(&url).is_some()).then_some(url)
+}
+
+/// The `path=` value of a CardDAV service TXT record: an absolute path
+/// without whitespace or controls.
+fn carddav_path(record: &str) -> Option<String> {
+    let path = record
+        .split_ascii_whitespace()
+        .find_map(|field| field.strip_prefix("path="))?;
+    (path.starts_with('/')
+        && path.len() <= 2048
+        && path.bytes().all(|byte| byte.is_ascii_graphic()))
+    .then(|| path.to_owned())
+}
+
 /// The ManageSieve server of `domain`, as `_sieve._tcp.domain` names it
 /// (RFC 5804 §1.8). ManageSieve upgrades to TLS with STARTTLS (RFC 5804
 /// §2.2), so the endpoint is never implicit TLS.
@@ -437,6 +479,48 @@ mod tests {
             assert!(system_random(7) <= 7);
         }
         let _ = system_random(u32::MAX);
+    }
+
+    #[test]
+    fn the_carddav_record_names_an_https_url_with_its_txt_path() {
+        let carddav_url = |label: &str, kind: &str| doh(&format!("{label}._tcp.example.org"), kind);
+        let script = Script::default()
+            .reply(
+                &carddav_url("_carddavs", "SRV"),
+                records(33, false, &["0 1 8443 carddav.example.org."]),
+            )
+            .reply(
+                &carddav_url("_carddavs", "TXT"),
+                Reply::Document(
+                    r#"{"Status":0,"AD":false,"Answer":[{"name":"x.","type":16,"TTL":60,"data":"\"path=/dav/\""}]}"#
+                        .into(),
+                ),
+            );
+        let resolver = Resolver::new(&script, RESOLVERS);
+        assert_eq!(
+            carddav(&resolver, "example.org", &first, &mut Tally::default()).as_deref(),
+            Some("https://carddav.example.org:8443/dav/")
+        );
+
+        // Without TXT the root path is used; a foreign target needs DNSSEC.
+        let script = Script::default().reply(
+            &carddav_url("_carddavs", "SRV"),
+            records(33, false, &["0 1 443 carddav.example.org."]),
+        );
+        let resolver = Resolver::new(&script, RESOLVERS);
+        assert_eq!(
+            carddav(&resolver, "example.org", &first, &mut Tally::default()).as_deref(),
+            Some("https://carddav.example.org/")
+        );
+        let script = Script::default().reply(
+            &carddav_url("_carddavs", "SRV"),
+            records(33, false, &["0 1 443 carddav.hoster.net."]),
+        );
+        let resolver = Resolver::new(&script, RESOLVERS);
+        assert_eq!(
+            carddav(&resolver, "example.org", &first, &mut Tally::default()),
+            None
+        );
     }
 
     #[test]

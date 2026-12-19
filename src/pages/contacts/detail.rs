@@ -4,8 +4,8 @@ use super::{Book, EditContact};
 use crate::{
     i18n::tr,
     nav::{ComposeRequest, ensure_nav},
-    pages::correspondence::correspondence,
-    store::{Store, use_store},
+    pages::correspondence::{RECENT_CARD, correspondence},
+    store::{Store, use_preferences, use_store},
     ui::{
         self, ButtonSize, Icon, Variant,
         contacts::{block, field, identity, muted},
@@ -108,36 +108,96 @@ fn content(
     let remove = ui::header_button(Icon::Trash, delete, || false).on_press(move || {
         confirm_delete(store, Rc::clone(&delete_card), delete_name.clone(), delete)
     });
+    let prefs = use_preferences();
+    let avatar_card = Rc::clone(&card);
+    let embedded = fields.photo.as_ref().and_then(ui::contacts::photo_src);
+    let avatar_picture = move || {
+        if let Some(src) = embedded.clone() {
+            return Some(src);
+        }
+        let fields = &avatar_card.fields;
+        let email = fields
+            .emails
+            .iter()
+            .find(|e| fields.emails.len() == 1 || store.primary_address(avatar_card.id, &e.address))
+            .or_else(|| fields.emails.first())?;
+        store.avatar(&email.address, true, prefs.site_icons())
+    };
+    // The chip repeats nothing: a card named by its address shows it once.
+    let chip_card = Rc::clone(&card);
+    let chip_name = name.clone();
+    let chip_address = move || {
+        let fields = &chip_card.fields;
+        fields
+            .emails
+            .iter()
+            .find(|e| fields.emails.len() == 1 || store.primary_address(chip_card.id, &e.address))
+            .or_else(|| fields.emails.first())
+            .map(|e| e.address.clone())
+            .filter(|address| *address != chip_name)
+            .unwrap_or_default()
+    };
     let can_send = move || store.has_sending_account();
     let addresses: Vec<_> = fields.emails.iter().map(|e| e.address.clone()).collect();
     let nav = ensure_nav();
+    let copy_feedback = ui::CopyFeedback::new();
+    let copy_card = Rc::clone(&card);
+    let copy = dynamic(move || {
+        let fields = &copy_card.fields;
+        let primary = fields
+            .emails
+            .iter()
+            .find(|e| fields.emails.len() == 1 || store.primary_address(copy_card.id, &e.address))
+            .filter(|e| usable_address(&e.address));
+        let Some(email) = primary else {
+            return view().into_element();
+        };
+        ui::contacts::copy_action(email.address.clone(), copy_feedback).into_element()
+    });
     let actions = view()
         .flex_row()
         .flex_wrap()
-        .flex_shrink(1.0)
         .items_center()
         .gap_2()
         .child(
             (!addresses.is_empty()).then(|| write_action(store, nav, Rc::clone(&card), can_send)),
         )
+        .child(copy)
         .child(edit_button)
         .child(star)
         .child(remove);
-    let mut profile = view().gap_4().child(
+    let mut profile = view().gap_5().child(
         view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .child(identity(name, affiliation, fields.photo.as_ref()))
+            .gap_4()
+            .child(identity(name, chip_address, affiliation, avatar_picture))
             .child(actions),
     );
+    if !addresses.is_empty() {
+        // The mail kept on this device, as the history below lists it;
+        // `uses` only ranks the contact.
+        let people = vec![addresses.clone()];
+        let activity = resource(
+            move || Some(store.mail_revision()),
+            move |_, _| store.correspondence_stats(people.clone()),
+        );
+        let shown = computed(move || {
+            activity
+                .with(|stats| stats?.first().copied())
+                .filter(|stats| stats.messages > 0)
+        });
+        profile = profile.child(dynamic(move || {
+            shown
+                .get()
+                .map(|stats| ui::contacts::stats(stats.messages, stats.last))
+        }));
+    }
     if !addresses.is_empty() {
         profile = profile.child(when(move || !can_send(), || muted(tr("book.add_account"))));
     }
     let mut entries = view().gap_2();
+    // A lone address is already on the header's chip, copied by its action.
     let multiple = addresses.len() > 1;
-    for email in &fields.emails {
+    for email in fields.emails.iter().filter(|_| multiple) {
         let address = email.address.clone();
         let label = label(email.label.as_deref(), "book.email");
         let primary = (multiple && usable_address(&address)).then(|| {
@@ -172,7 +232,7 @@ fn content(
             view(),
         ));
     }
-    if !addresses.is_empty() || !fields.phones.is_empty() {
+    if multiple || !fields.phones.is_empty() {
         profile = profile.child(block(entries));
     }
     let groups = computed(move || {
@@ -190,7 +250,7 @@ fn content(
         move || ui::section(tr("book.groups"), muted(move || groups.get())),
     ));
     if !addresses.is_empty() {
-        profile = profile.child(block(correspondence(addresses, || {})));
+        profile = profile.child(block(correspondence(addresses, RECENT_CARD, || {})));
     }
     if !fields.notes.is_empty() {
         profile = profile.child(block(ui::section(

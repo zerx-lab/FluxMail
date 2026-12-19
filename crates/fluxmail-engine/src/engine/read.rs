@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use fluxmail_proto::{
     AccountId, AttachmentLocation, Bytes, Correspondence, CorrespondenceCursor, CorrespondencePage,
-    Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource, MessageSummary, PartId,
-    Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor,
-    SearchResult, SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
+    CorrespondenceStats, Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
+    MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
+    SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
+    ThreadId, ThreadNode, ThreadSummary,
 };
 
 use super::{Engine, keys, outgoing};
@@ -60,6 +61,19 @@ impl Engine {
         }
         let messages = self.shared.lock()?.correspondence(&request, limit + 1)?;
         Ok(Self::summary_page(messages, limit))
+    }
+
+    pub(super) fn correspondence_stats(
+        &self,
+        mut people: Vec<Vec<String>>,
+    ) -> Result<Vec<CorrespondenceStats>, Error> {
+        for addresses in &mut people {
+            addresses.retain(|address| !address.trim().is_empty());
+        }
+        if people.iter().all(Vec::is_empty) {
+            return Ok(vec![CorrespondenceStats::default(); people.len()]);
+        }
+        Ok(self.shared.lock()?.correspondence_stats(&people)?)
     }
 
     pub(super) fn thread_page(

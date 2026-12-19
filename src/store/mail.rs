@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, Correspondence, CorrespondencePage,     FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageScope, MessageSummary,
+    AccountId, AccountSync, Command, Correspondence, CorrespondencePage, CorrespondenceStats,
+    FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageScope, MessageSummary,
     OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchCriteria, SearchResult,
     SearchScope, TranslationRequest, TranslationResult,
 };
@@ -119,6 +120,22 @@ impl Store {
             .map_err(mail_failure)?
         {
             Response::Correspondence(page) => Ok(page),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// How much local mail each entry of `people` (one person's addresses)
+    /// exchanged, in order.
+    pub(crate) async fn correspondence_stats(
+        self,
+        people: Vec<Vec<String>>,
+    ) -> Result<Vec<CorrespondenceStats>, Message> {
+        match self
+            .request(Query::CorrespondenceStats { people })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::CorrespondenceStats(stats) => Ok(stats),
             _ => Err(Message::MailOperation),
         }
     }

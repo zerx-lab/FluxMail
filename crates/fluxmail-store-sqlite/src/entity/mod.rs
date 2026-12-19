@@ -23,6 +23,7 @@ pub mod contact_scan;
 pub mod directory;
 pub mod dkim_key;
 pub mod duplicate_id;
+pub mod forgotten_address;
 pub mod identity;
 pub mod invitation;
 pub mod junk_filter;

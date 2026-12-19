@@ -181,6 +181,22 @@ impl Storage for SqliteStorage {
             .run(move |db| contacts::set_remember_recipients(db, enabled))
     }
 
+    fn forgotten_addresses(&self) -> Result<Vec<String>, StorageError> {
+        self.worker.run(contacts::forgotten_addresses)
+    }
+
+    fn forget_addresses(&mut self, addresses: &[String]) -> Result<(), StorageError> {
+        let addresses = addresses.to_vec();
+        self.worker
+            .run(move |db| contacts::forget_addresses(db, &addresses))
+    }
+
+    fn unforget_addresses(&mut self, addresses: &[String]) -> Result<(), StorageError> {
+        let addresses = addresses.to_vec();
+        self.worker
+            .run(move |db| contacts::unforget_addresses(db, &addresses))
+    }
+
     fn contact_scan_cursor(&self, account: AccountId) -> Result<MessageId, StorageError> {
         self.worker
             .run(move |db| contacts::contact_scan_cursor(db, account))
@@ -741,6 +757,15 @@ impl Storage for SqliteStorage {
         let request = request.clone();
         self.worker
             .run(move |db| search::correspondence(db, &request, limit))
+    }
+
+    fn correspondence_stats(
+        &self,
+        people: &[Vec<String>],
+    ) -> Result<Vec<fluxmail_proto::CorrespondenceStats>, StorageError> {
+        let people = people.to_vec();
+        self.worker
+            .run(move |db| search::correspondence_stats(db, &people))
     }
 
     fn search_snippets(

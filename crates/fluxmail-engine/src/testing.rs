@@ -96,23 +96,51 @@ impl Secrets for MemorySecrets {
 // -------------------------------------------------------------- discovery
 
 #[derive(Clone, Default)]
-pub(crate) struct FakeDiscovery(Option<Arc<Result<Vec<ServerSettings>, String>>>);
+pub(crate) struct FakeDiscovery {
+    answer: Option<Arc<Result<Vec<ServerSettings>, String>>>,
+    card_dav: Option<Vec<String>>,
+}
 
 impl FakeDiscovery {
     pub(crate) fn answering(settings: Vec<ServerSettings>) -> Self {
-        Self(Some(Arc::new(Ok(settings))))
+        Self {
+            answer: Some(Arc::new(Ok(settings))),
+            card_dav: None,
+        }
     }
 
     pub(crate) fn failing(message: &str) -> Self {
-        Self(Some(Arc::new(Err(message.to_owned()))))
+        Self {
+            answer: Some(Arc::new(Err(message.to_owned()))),
+            card_dav: None,
+        }
+    }
+
+    /// Answers CardDAV discovery with `urls`, in order.
+    pub(crate) fn for_card_dav(urls: Vec<String>) -> Self {
+        Self {
+            answer: None,
+            card_dav: Some(urls),
+        }
     }
 }
 
 impl Discovery for FakeDiscovery {
     fn discover(&self, _address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
-        match &self.0 {
+        match &self.answer {
             Some(answer) => answer.as_ref().clone().map_err(DiscoveryError::new),
             None => unused::unexpected("Discovery::discover"),
+        }
+    }
+
+    fn card_dav_urls(
+        &self,
+        _address: &EmailAddress,
+        _mail_host: Option<&str>,
+    ) -> Result<Vec<String>, DiscoveryError> {
+        match &self.card_dav {
+            Some(urls) => Ok(urls.clone()),
+            None => unused::unexpected("Discovery::card_dav_urls"),
         }
     }
 }

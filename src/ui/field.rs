@@ -30,6 +30,7 @@ pub(crate) struct TextField {
     label: &'static str,
     value: Signal<String>,
     placeholder: Option<&'static str>,
+    placeholder_text: Option<Rc<dyn Fn() -> String>>,
     optional: bool,
     keyboard_type: KeyboardType,
     multiline: bool,
@@ -46,6 +47,7 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         label,
         value,
         placeholder: None,
+        placeholder_text: None,
         optional: false,
         keyboard_type: KeyboardType::Default,
         multiline: false,
@@ -62,6 +64,13 @@ impl TextField {
     /// example, never the label.
     pub(crate) fn placeholder(mut self, placeholder: &'static str) -> Self {
         self.placeholder = Some(placeholder);
+        self
+    }
+
+    /// Shown while the field is empty: reactive text, such as the account's
+    /// login name.
+    pub(crate) fn placeholder_value(mut self, placeholder: impl Fn() -> String + 'static) -> Self {
+        self.placeholder_text = Some(Rc::new(placeholder));
         self
     }
 
@@ -127,6 +136,7 @@ impl IntoElement for TextField {
             label,
             value,
             placeholder,
+            placeholder_text,
             optional,
             keyboard_type,
             multiline,
@@ -150,7 +160,12 @@ impl IntoElement for TextField {
                 ..AccessibilityState::default()
             })
             .value(move || value.get())
-            .placeholder(move || placeholder.map(|key| nsh_core::t!(key)).unwrap_or_default())
+            .placeholder(move || {
+                placeholder_text.as_ref().map_or_else(
+                    || placeholder.map(|key| nsh_core::t!(key)).unwrap_or_default(),
+                    |text| text(),
+                )
+            })
             .on_change(move |next: &str| {
                 if can_edit.as_ref().is_some_and(|disabled| disabled()) {
                     return;

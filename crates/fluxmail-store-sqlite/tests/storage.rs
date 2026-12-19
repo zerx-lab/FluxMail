@@ -8145,6 +8145,117 @@ fn correspondence_matches_only_complete_header_addresses_before_paging() {
 }
 
 #[test]
+fn correspondence_lists_and_counts_each_server_message_once() {
+    use fluxmail_proto::{Correspondence, CorrespondenceDirection, CorrespondenceStats};
+
+    let (mut storage, ada, inbox) = with_inbox();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let all = add_mailbox(&mut storage, ada.id, "all", MailboxRole::All);
+    let sent = add_mailbox(&mut storage, ada.id, "Sent", MailboxRole::Sent);
+    let archive = add_mailbox(&mut storage, ada.id, "Archive", MailboxRole::Archive);
+    let bob_inbox = add_mailbox(&mut storage, bob.id, "INBOX", MailboxRole::Inbox);
+    let grace = "grace@example.com";
+    let thread = ThreadLinks {
+        server_thread: Some("conversation".to_owned()),
+        ..ThreadLinks::default()
+    };
+    let to_grace = |remote: &str, date| NewMessage {
+        to: vec![person(grace)],
+        links: thread.clone(),
+        ..remote_message(remote, date)
+    };
+    let from_grace = |uid, email: &str, date| NewMessage {
+        uid,
+        email_id: Some(email.to_owned()),
+        date,
+        from: Some(person("Grace@Example.com")),
+        ..NewMessage::default()
+    };
+    let mut insert = |mailbox, message| {
+        storage
+            .insert_messages(mailbox, vec![message])
+            .unwrap()
+            .added
+            .remove(0)
+    };
+    // The All Mail copy comes first; the Sent copy stands for the message.
+    let all_copy = insert(all, to_grace("sent", 300));
+    let sent_copy = insert(sent, to_grace("sent", 300));
+    let reply = insert(all, to_grace("reply", 400));
+    let inbox_copy = insert(inbox, from_grace(1, "email", 200));
+    insert(archive, from_grace(1, "email", 200));
+    let other_account = insert(
+        bob_inbox,
+        NewMessage {
+            to: vec![person(grace)],
+            ..remote_message("sent", 100)
+        },
+    );
+    let plain = insert(
+        inbox,
+        NewMessage {
+            uid: 2,
+            date: 50,
+            cc: vec![person(grace)],
+            ..NewMessage::default()
+        },
+    );
+    assert_eq!(all_copy.thread, sent_copy.thread);
+    assert_eq!(reply.thread, sent_copy.thread);
+
+    let request = Correspondence {
+        addresses: vec![grace.into()],
+        direction: CorrespondenceDirection::All,
+        account: None,
+        exclude_thread: None,
+        after: None,
+        limit: 10,
+    };
+    assert_eq!(
+        ids(&storage.correspondence(&request, 10).unwrap()),
+        [
+            reply.id,
+            sent_copy.id,
+            inbox_copy.id,
+            other_account.id,
+            plain.id
+        ]
+    );
+
+    let people = vec![
+        vec![" GRACE@example.com ".to_owned()],
+        vec![" ".to_owned()],
+        vec!["nobody@example.com".to_owned(), grace.to_owned()],
+        vec!["nobody@example.com".to_owned()],
+    ];
+    let everything = CorrespondenceStats {
+        messages: 5,
+        last: Some(400),
+    };
+    assert_eq!(
+        storage.correspondence_stats(&people).unwrap(),
+        [
+            everything,
+            CorrespondenceStats::default(),
+            everything,
+            CorrespondenceStats::default(),
+        ]
+    );
+
+    // Neither copy of the open message is another message of its thread.
+    for open in [all_copy.id, sent_copy.id] {
+        assert_eq!(
+            ids(&storage
+                .thread_page(sent_copy.thread, open, None, 10)
+                .unwrap()),
+            [reply.id]
+        );
+    }
+}
+
+#[test]
 fn search_pages_follow_each_other_without_repeating_or_skipping_among_equal_dates() {
     let (mut storage, _account, inbox) = with_inbox();
     // Seven messages of one date, two of another, one newer than all.

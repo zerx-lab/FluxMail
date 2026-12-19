@@ -47,6 +47,7 @@ pub(crate) struct Pane<T> {
     surface: PaneSurface,
     title: T,
     subtitle: Option<Rc<dyn Fn() -> String>>,
+    badge: Option<AnyElement>,
     actions: Option<AnyElement>,
     back: Option<Back>,
     footer: Option<AnyElement>,
@@ -60,6 +61,7 @@ pub(crate) fn pane<T: Fn() -> String + Copy + 'static>(surface: PaneSurface, tit
         surface,
         title,
         subtitle: None,
+        badge: None,
         actions: None,
         back: None,
         footer: None,
@@ -76,6 +78,12 @@ fn shows_back() -> bool {
 }
 
 impl<T: Fn() -> String + Copy + 'static> Pane<T> {
+    /// A badge beside the title (a count of what the column lists).
+    pub(crate) fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badge = Some(badge.into_element());
+        self
+    }
+
     /// A line under the title (what the column covers).
     pub(crate) fn subtitle(mut self, subtitle: impl Fn() -> String + 'static) -> Self {
         self.subtitle = Some(Rc::new(subtitle));
@@ -123,6 +131,7 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             surface,
             title,
             subtitle,
+            badge,
             actions,
             back,
             footer,
@@ -159,7 +168,7 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
                         .border_b(HAIRLINE)
                         .border_color(move || theme().border)
                 })
-                .child(header_titles(desktop.then_some(title), subtitle))
+                .child(header_titles(desktop.then_some(title), subtitle, badge))
                 .child(actions)
         });
         // The footer sits at the window's bottom edge: keep it above the
@@ -291,6 +300,7 @@ pub(super) fn window_page(
 fn header_titles<T: Fn() -> String + Copy + 'static>(
     title: Option<T>,
     subtitle: Option<Rc<dyn Fn() -> String>>,
+    badge: Option<AnyElement>,
 ) -> impl IntoElement {
     let desktop = title.is_some();
     view()
@@ -298,12 +308,20 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
         .min_w(px(0.0))
         .gap_0p5()
         .child(title.map(|title| {
-            text(title)
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground)
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(title)
+                        .min_w(px(0.0))
+                        .truncate()
+                        .role(AccessibilityRole::Header)
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(badge)
         }))
         .child(subtitle.map(|subtitle| {
             let line = text(move || subtitle())

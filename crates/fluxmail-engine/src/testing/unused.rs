@@ -75,6 +75,14 @@ impl Discovery for UnusedService {
     fn discover(&self, _address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
         unexpected("Discovery::discover")
     }
+
+    fn card_dav_urls(
+        &self,
+        _address: &EmailAddress,
+        _mail_host: Option<&str>,
+    ) -> Result<Vec<String>, DiscoveryError> {
+        unexpected("Discovery::card_dav_urls")
+    }
 }
 
 impl PopConnector for UnusedService {

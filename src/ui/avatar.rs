@@ -71,15 +71,24 @@ pub(crate) fn list_avatar(
         .child(dot)
 }
 
-/// A person's avatar in a row of people (a contact), a message row's size.
-pub(crate) fn person_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
-    sized(name, || None, LIST_AVATAR_SIZE)
+/// A person's avatar in the address book's rows: their picture where there
+/// is one, else their initials.
+pub(crate) fn contact_avatar(
+    name: impl Fn() -> String + 'static,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
+) -> AvatarElement {
+    sized(name, picture, px(40.0))
 }
 
 /// A person's avatar at the head of their card, larger than a row's.
-pub(crate) fn hero_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
-    sized(name, || None, px(56.0))
+pub(crate) fn hero_avatar(
+    name: impl Fn() -> String + 'static,
+    picture: impl Fn() -> Option<ImageSrc> + 'static,
+) -> AvatarElement {
+    sized(name, picture, HERO_AVATAR_SIZE)
 }
+
+const HERO_AVATAR_SIZE: Points = px(72.0);
 
 /// The avatar of a message's sender beside its envelope, larger than a
 /// row's: `picture` when it loads, else the initials of `name`.
@@ -115,6 +124,12 @@ fn sized<S: Into<SharedString> + AsRef<str> + 'static>(
                 .bg(move || avatar_color(name_for_bg().as_ref()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(avatar_foreground);
-            if large { s.text_sm() } else { s.text_xs() }
+            if size >= HERO_AVATAR_SIZE {
+                s.text_2xl()
+            } else if large {
+                s.text_sm()
+            } else {
+                s.text_xs()
+            }
         })
 }

@@ -88,6 +88,7 @@ struct StorageData {
     /// What the person decided about announcing each mailbox's new mail.
     notifications: HashMap<MailboxId, bool>,
     vip_senders: Vec<String>,
+    forgotten: std::collections::BTreeSet<String>,
     sender_logos: HashMap<String, SenderLogoRecord>,
     site_icons: HashMap<String, SiteIconRecord>,
     last_saved_search: i64,
@@ -828,6 +829,23 @@ impl Storage for MemoryStorage {
 
     fn set_remember_recipients(&mut self, enabled: bool) -> Result<(), StorageError> {
         locked(&self.0).history_disabled = !enabled;
+        Ok(())
+    }
+
+    fn forgotten_addresses(&self) -> Result<Vec<String>, StorageError> {
+        Ok(locked(&self.0).forgotten.iter().cloned().collect())
+    }
+
+    fn forget_addresses(&mut self, addresses: &[String]) -> Result<(), StorageError> {
+        locked(&self.0).forgotten.extend(addresses.iter().cloned());
+        Ok(())
+    }
+
+    fn unforget_addresses(&mut self, addresses: &[String]) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        for address in addresses {
+            data.forgotten.remove(address);
+        }
         Ok(())
     }
 
@@ -2514,6 +2532,37 @@ impl Storage for MemoryStorage {
             .into_iter()
             .take(usize::try_from(limit).unwrap())
             .cloned()
+            .collect())
+    }
+
+    fn correspondence_stats(
+        &self,
+        people: &[Vec<String>],
+    ) -> Result<Vec<fluxmail_proto::CorrespondenceStats>, StorageError> {
+        let data = locked(&self.0);
+        Ok(people
+            .iter()
+            .map(|addresses| {
+                let matches_address = |person: &Correspondent| {
+                    addresses.iter().any(|address| {
+                        let address = address.trim();
+                        !address.is_empty() && person.address.eq_ignore_ascii_case(address)
+                    })
+                };
+                let mut stats = fluxmail_proto::CorrespondenceStats::default();
+                for message in &data.messages {
+                    let summary = &message.summary;
+                    if !summary.flags.draft
+                        && (summary.from.as_ref().is_some_and(matches_address)
+                            || summary.to.iter().chain(&summary.cc).any(matches_address))
+                        && data.listed_copy(message)
+                    {
+                        stats.messages += 1;
+                        stats.last = stats.last.max(Some(summary.date));
+                    }
+                }
+                stats
+            })
             .collect())
     }
 

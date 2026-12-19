@@ -50,6 +50,49 @@ pub(crate) fn set_remember_recipients(
     Ok(())
 }
 
+pub(crate) fn forgotten_addresses(db: &DatabaseConnection) -> Result<Vec<String>, StorageError> {
+    use crate::entity::forgotten_address::{Column, Entity};
+    Ok(Entity::find()
+        .order_by_asc(Column::Address)
+        .all(db)
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| row.address)
+        .collect())
+}
+
+pub(crate) fn forget_addresses(
+    db: &DatabaseConnection,
+    addresses: &[String],
+) -> Result<(), StorageError> {
+    use crate::entity::forgotten_address::{ActiveModel, Column, Entity};
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    Entity::insert_many(addresses.iter().map(|address| ActiveModel {
+        address: Set(address.clone()),
+    }))
+    .on_conflict(OnConflict::column(Column::Address).do_nothing().to_owned())
+    .exec_without_returning(db)
+    .map_err(backend)?;
+    Ok(())
+}
+
+pub(crate) fn unforget_addresses(
+    db: &DatabaseConnection,
+    addresses: &[String],
+) -> Result<(), StorageError> {
+    use crate::entity::forgotten_address::{Column, Entity};
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    Entity::delete_many()
+        .filter(Column::Address.is_in(addresses.iter().cloned()))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(())
+}
+
 pub(crate) fn contact_scan_cursor(
     db: &DatabaseConnection,
     account: AccountId,

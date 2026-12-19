@@ -128,6 +128,41 @@ pub(crate) fn date_group(seconds: i64) -> Option<&'static str> {
     })
 }
 
+/// How long ago `seconds` was, for a people list: today, yesterday, days,
+/// months or years. Empty where `seconds` is out of range.
+pub(crate) fn relative_day(seconds: i64) -> String {
+    let zone = local_zone();
+    let Some(at) = zoned(seconds, zone.clone()) else {
+        return String::new();
+    };
+    let Some(now) = now(zone) else {
+        return String::new();
+    };
+    let elapsed = now
+        .timestamp()
+        .as_second()
+        .saturating_sub(at.timestamp().as_second())
+        .max(0);
+    let days = usize::try_from(elapsed / 86_400).unwrap_or(usize::MAX);
+    match days {
+        0 => nsh_core::t!("book.today"),
+        1 => nsh_core::t!("mail.date.yesterday"),
+        2..=29 => nsh_core::t!("book.days_ago", count = days),
+        30..=59 => nsh_core::t!("book.month_ago"),
+        60..=364 => nsh_core::t!("book.months_ago", count = days / 30),
+        365..=729 => nsh_core::t!("book.year_ago"),
+        _ => nsh_core::t!("book.years_ago", count = (days / 365).max(1)),
+    }
+}
+
+/// A day's full date, without the time of day. Empty where `seconds` is out
+/// of range.
+pub(crate) fn full_date(seconds: i64) -> String {
+    zoned(seconds, local_zone()).map_or_else(String::new, |at| {
+        at.strftime(&nsh_core::t!("mail.date.full")).to_string()
+    })
+}
+
 /// A message's date above it: the full date and the time of day.
 pub(crate) fn message_date(seconds: i64) -> Option<SharedString> {
     let at = zoned(seconds, local_zone())?;

@@ -79,6 +79,37 @@ pub(crate) fn sync_account(shared: &Shared, account: AccountId) -> Result<Outcom
     result.map(|()| outcome)
 }
 
+/// The login an account signs in with when its CardDAV settings name none:
+/// its server settings' username, else its address.
+pub(super) fn account_login(account: &fluxmail_proto::Account) -> String {
+    account
+        .settings
+        .as_ref()
+        .and_then(ServerSettings::username)
+        .map_or_else(|| account.address.as_str().to_owned(), str::to_owned)
+}
+
+/// The account's mail password, for CardDAV discovery when no password was
+/// given. Only a password login has one; OAuth, token and certificate
+/// accounts have none here.
+pub(super) fn mail_password(
+    shared: &Shared,
+    account: &fluxmail_proto::Account,
+) -> Result<Option<String>, Error> {
+    let Some(server) = account.settings.as_ref() else {
+        return Ok(None);
+    };
+    if server.auth() != fluxmail_proto::Auth::Password {
+        return Ok(None);
+    }
+    match credentials::resolve(shared, account.id, &server.auth(), None) {
+        Ok(credentials::Secret::Password(password)) => Ok(Some(password.into_owned())),
+        Ok(_) => Ok(None),
+        Err(Error::PasswordMissing(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Signs in with the CardDAV password the account keeps, else with the
 /// account's mail credentials.
 fn open(
@@ -86,21 +117,17 @@ fn open(
     account: AccountId,
     settings: &CardDavSettings,
 ) -> Result<Box<dyn AddressBookSession>, Error> {
-    let mail = shared
-        .lock()?
-        .account(account)?
-        .ok_or(Error::AccountNotFound(account))?;
-    let own = shared.secrets.get(SecretSlot::CardDavPassword(account))?;
-    let mail_login = |mail: &fluxmail_proto::Account| {
-        mail.settings
-            .as_ref()
-            .and_then(ServerSettings::username)
-            .map_or_else(|| mail.address.as_str().to_owned(), str::to_owned)
+    let mail = {
+        let storage = shared.lock()?;
+        storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
     };
+    let own = shared.secrets.get(SecretSlot::CardDavPassword(account))?;
     let username = settings
         .username
         .clone()
-        .unwrap_or_else(|| mail_login(&mail));
+        .unwrap_or_else(|| account_login(&mail));
     let session = match own {
         Some(password) => shared.addressbook.connect(
             &settings.url,

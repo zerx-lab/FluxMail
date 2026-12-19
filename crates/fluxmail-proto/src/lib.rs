@@ -131,8 +131,8 @@ pub use rules::{
 };
 pub use search::{
     Correspondence, CorrespondenceCursor, CorrespondenceDirection, CorrespondencePage,
-    RemoteSearch, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchCursor, SearchResult,
-    SearchScope, SearchSnippet, ThreadNode, ThreadSummary,
+    CorrespondenceStats, RemoteSearch, SavedSearch, SavedSearchId, Search, SearchCriteria,
+    SearchCursor, SearchResult, SearchScope, SearchSnippet, ThreadNode, ThreadSummary,
 };
 pub use server::{Quota, QuotaLimit, QuotaResource, SieveScript};
 pub use settings::{

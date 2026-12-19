@@ -64,6 +64,14 @@ pub trait Storage: Send {
     fn remember_recipients(&self) -> Result<bool, StorageError>;
     fn set_remember_recipients(&mut self, enabled: bool) -> Result<(), StorageError>;
 
+    /// The addresses the person removed from the collected contacts,
+    /// lowercase and sorted. Mail does not collect them again.
+    fn forgotten_addresses(&self) -> Result<Vec<String>, StorageError>;
+    /// Adds lowercase `addresses` to [`forgotten_addresses`](Storage::forgotten_addresses).
+    fn forget_addresses(&mut self, addresses: &[String]) -> Result<(), StorageError>;
+    /// Takes lowercase `addresses` out of [`forgotten_addresses`](Storage::forgotten_addresses).
+    fn unforget_addresses(&mut self, addresses: &[String]) -> Result<(), StorageError>;
+
     /// The account's message id through which contact history was scanned.
     /// Zero when its history was never scanned.
     fn contact_scan_cursor(&self, account: AccountId) -> Result<MessageId, StorageError>;
@@ -626,11 +634,23 @@ pub trait Storage: Send {
 
     /// Local, non-draft messages matching the request's exact stored header
     /// addresses, in descending (date, id) order. `limit` includes lookahead.
+    /// One copy stands for each server message of an account: of the
+    /// messages sharing a `remote_id`, or without one an `email_id`, the one
+    /// outside All Mail with the lowest id.
     fn correspondence(
         &self,
         request: &fluxmail_proto::Correspondence,
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// For each entry of `people`, one person's addresses: how many
+    /// messages [`correspondence`](Storage::correspondence) lists for them
+    /// in every direction and without scope, and the newest one's date.
+    /// One answer per entry, in order.
+    fn correspondence_stats(
+        &self,
+        people: &[Vec<String>],
+    ) -> Result<Vec<fluxmail_proto::CorrespondenceStats>, StorageError>;
 
     /// Where the text criteria of `criteria` hit each of the stored messages
     /// `ids`, as `(id, excerpt)`; a message they do not hit, or a search

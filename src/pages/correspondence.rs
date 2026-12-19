@@ -19,12 +19,17 @@ use crate::{
     ui::{self, ButtonSize, FilterTab, Icon, PaneSurface, Variant},
 };
 
-const RECENT: u32 = 3;
+/// How many messages a person card previews.
+pub(super) const RECENT_BRIEF: u32 = 3;
+/// How many messages a contact's own page previews.
+pub(super) const RECENT_CARD: u32 = 6;
 const PAGE_SIZE: u32 = 50;
 
-/// A bounded preview for an embedded contact surface, with a separate full history.
+/// A preview of up to `limit` messages for an embedded contact surface,
+/// with a separate full history.
 pub(super) fn correspondence(
     mut addresses: Vec<String>,
+    limit: u32,
     on_navigate: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     for address in &mut addresses {
@@ -43,6 +48,7 @@ pub(super) fn correspondence(
     let store = use_store();
     let nav = ensure_nav();
     let request_addresses = Rc::clone(&addresses);
+    let row_addresses = Rc::clone(&addresses);
     let recent = resource(
         move || Some(store.mail_revision()),
         move |_, _| {
@@ -52,7 +58,7 @@ pub(super) fn correspondence(
                 account: None,
                 exclude_thread: None,
                 after: None,
-                limit: RECENT,
+                limit,
             };
             async move {
                 let page = store.correspondence(request).await?;
@@ -63,7 +69,7 @@ pub(super) fn correspondence(
     let rows = computed(move || recent.with(|rows| rows.cloned().unwrap_or_default()));
     view()
         .gap_1()
-        .child(ui::sidebar_heading(
+        .child(ui::contacts::heading(
             tr("contacts.correspondence_recent"),
             Some(
                 ui::sized_button(
@@ -82,19 +88,13 @@ pub(super) fn correspondence(
             rows,
             |row| row.id.get(),
             move |row, _| {
-                ui::sidebar_row(
-                    Icon::Mail,
-                    move || row.with(|m| message_subject(m)),
-                    || false,
-                )
-                .on_press(move || {
+                let addresses = Rc::clone(&row_addresses);
+                let data = computed(move || row.with(|message| exchange(message, &addresses)));
+                ui::contacts::exchange_row(data).on_press(move || {
                     let message = row.get_untracked();
                     on_navigate();
                     nav.open_reader(message.id, message_subject(&message));
                 })
-                .child(ui::caption(move || {
-                    row.with(|message| ui::list_date(message.date))
-                }))
             },
         ))
         .child(when(
@@ -107,9 +107,7 @@ pub(super) fn correspondence(
                         ui::retry_state("contacts.correspondence_failed", move || recent.refetch())
                             .into_element()
                     } else {
-                        ui::caption(tr("contacts.correspondence_empty"))
-                            .ps_2()
-                            .into_element()
+                        ui::caption(tr("contacts.correspondence_empty")).into_element()
                     }
                 })
             },
@@ -404,6 +402,44 @@ fn history_row_data(
         });
     }
     data
+}
+
+/// A preview row: the subject, then who it came from or went to and how it
+/// starts.
+fn exchange(message: &MessageSummary, addresses: &[String]) -> ui::contacts::Exchange {
+    let (person, from) = matched_correspondent(message, addresses, CorrespondenceDirection::All);
+    let who = person.map(|person| {
+        let name = person
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&person.address);
+        if from {
+            nsh_core::t!("contacts.correspondence_row_from", name = name)
+        } else {
+            nsh_core::t!("contacts.correspondence_row_to", name = name)
+        }
+    });
+    let mut detail = who.unwrap_or_default();
+    let mut words = message.preview.iter().flat_map(|p| p.split_whitespace());
+    if let Some(first) = words.next() {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(first);
+        for word in words {
+            detail.push(' ');
+            detail.push_str(word);
+        }
+    }
+    ui::contacts::Exchange {
+        subject: message_subject(message),
+        detail: detail.into(),
+        date: ui::list_date(message.date),
+        outgoing: person.is_some() && !from,
+        attachment: message.has_attachments == Some(true),
+    }
 }
 
 fn matched_correspondent<'a>(

@@ -13,7 +13,8 @@
 
 use fluxmail_engine::StorageError;
 use fluxmail_proto::{
-    Correspondence, CorrespondenceDirection, MessageId, MessageSummary, SearchCriteria, SearchScope,
+    Correspondence, CorrespondenceDirection, CorrespondenceStats, MessageId, MessageSummary,
+    SearchCriteria, SearchScope,
 };
 use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Value;
@@ -259,6 +260,67 @@ pub(crate) fn correspondence(
         .map(|row| column::<i64>(row, "id"))
         .collect::<Result<Vec<_>, _>>()?;
     summaries_in_order(db, &ids)
+}
+
+/// One pass over the messages for every person: the sender is found by the
+/// `messages_by_sender_date` index, recipients by comparing each stored
+/// address, ASCII-lowercased, with the lowercased addresses asked for.
+pub(crate) fn correspondence_stats(
+    db: &impl ConnectionTrait,
+    people: &[Vec<String>],
+) -> Result<Vec<CorrespondenceStats>, StorageError> {
+    let mut stats = vec![CorrespondenceStats::default(); people.len()];
+    let lowered: Vec<Vec<String>> = people
+        .iter()
+        .map(|addresses| {
+            addresses
+                .iter()
+                .map(|address| address.trim().to_ascii_lowercase())
+                .filter(|address| !address.is_empty())
+                .collect()
+        })
+        .collect();
+    if lowered.iter().all(Vec::is_empty) {
+        return Ok(stats);
+    }
+    let listed = listed_copy_sql("m");
+    let rows = query(
+        db,
+        &format!(
+            "WITH people(person, address) AS MATERIALIZED (
+                 SELECT CAST(p.key AS INTEGER), a.value
+                 FROM json_each(?) AS p, json_each(p.value) AS a
+             ),
+             hits(person, id) AS (
+                 SELECT people.person, m.id FROM people
+                 JOIN messages AS m ON m.sender_address = people.address
+                 WHERE m.draft = 0
+                 UNION
+                 SELECT people.person, m.id FROM messages AS m, json_each(m.recipients) AS r
+                 JOIN people ON people.address = lower(json_extract(r.value, '$.address'))
+                 WHERE m.draft = 0
+                 UNION
+                 SELECT people.person, m.id FROM messages AS m, json_each(m.cc) AS r
+                 JOIN people ON people.address = lower(json_extract(r.value, '$.address'))
+                 WHERE m.draft = 0
+             )
+             SELECT hits.person AS person, COUNT(*) AS messages, MAX(m.date) AS last
+             FROM hits JOIN messages AS m ON m.id = hits.id
+             WHERE {listed}
+             GROUP BY hits.person"
+        ),
+        vec![encode(&lowered)?.into()],
+    )?;
+    for row in &rows {
+        let person = usize::try_from(column::<i64>(row, "person")?).ok();
+        if let Some(slot) = person.and_then(|person| stats.get_mut(person)) {
+            *slot = CorrespondenceStats {
+                messages: u32::try_from(column::<i64>(row, "messages")?).unwrap_or(u32::MAX),
+                last: column::<Option<i64>>(row, "last")?,
+            };
+        }
+    }
+    Ok(stats)
 }
 
 /// The text criteria of `criteria`, as the index and the scans take them.

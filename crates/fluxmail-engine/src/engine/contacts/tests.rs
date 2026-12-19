@@ -498,6 +498,38 @@ fn contacts_are_added_found_edited_and_removed() {
 }
 
 #[test]
+fn removing_several_contacts_skips_the_gone_and_tells_once() {
+    let rig = rig();
+    let ada = add(&rig, "Ada Lovelace", "ada@example.org");
+    let grace = add(&rig, "Grace Hopper", "grace@example.org");
+    let alan = add(&rig, "Alan Turing", "alan@example.org");
+    rig.engine
+        .execute(Command::RemoveContact { id: alan.id })
+        .unwrap();
+    rig.drain();
+
+    rig.engine
+        .execute(Command::RemoveContacts {
+            ids: vec![ada.id, alan.id, grace.id],
+        })
+        .unwrap();
+    assert!(contacts(&rig).is_empty());
+    let events = rig.drain();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == Event::ContactsChanged)
+            .count(),
+        1
+    );
+
+    rig.engine
+        .execute(Command::RemoveContacts { ids: vec![ada.id] })
+        .unwrap();
+    assert!(!rig.drain().contains(&Event::ContactsChanged));
+}
+
+#[test]
 fn checked_edits_and_removals_refuse_changed_snapshots() {
     let rig = rig();
     let original = add(&rig, "Ada", "ada@example.org");
@@ -2213,6 +2245,78 @@ fn history_does_not_rewrite_an_existing_holder() {
     assert_eq!(robert.fields.name, "Robert");
     assert_eq!(robert.uses, 4);
     assert_eq!(robert.last_used, Some(456));
+}
+
+#[test]
+fn a_removed_collected_contact_stays_removed_until_restored_or_saved() {
+    let fx = server();
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <Bob@example.org>\r\nTo: ada@example.com\r\nCc: carol@example.org\r\nSubject: One\r\n\r\nhi",
+        unseen(),
+    );
+    let mut rig = Rig::new(fx);
+    let bob = contacts(&rig)
+        .into_iter()
+        .find(|contact| contact.fields.emails[0].address == "Bob@example.org")
+        .unwrap();
+    rig.engine
+        .execute(Command::RemoveContact { id: bob.id })
+        .unwrap();
+    assert_eq!(
+        rig.fx.storage.forgotten_addresses().unwrap(),
+        ["bob@example.org"]
+    );
+
+    // Neither new mail, a history rescan, sending nor a restart brings it back.
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: bob@example.org\r\nTo: ada@example.com\r\nSubject: Two\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    rig.fx
+        .storage
+        .set_contact_scan_cursor(rig.account, MessageId::new(0))
+        .unwrap();
+    rig.sync();
+    let mut rig = rig.restart();
+    assert_eq!(addresses_of(&contacts(&rig)), ["carol@example.org"]);
+
+    // Restoring collects it at once from the mail already here.
+    rig.engine
+        .execute(Command::RestoreForgottenAddresses {
+            addresses: vec!["BOB@example.org".to_owned()],
+        })
+        .unwrap();
+    assert!(rig.fx.storage.forgotten_addresses().unwrap().is_empty());
+    assert_eq!(
+        addresses_of(&contacts(&rig)),
+        ["bob@example.org", "carol@example.org"]
+    );
+
+    // Saving a contact for a removed address lets mail collect it again.
+    let carol = contacts(&rig)
+        .into_iter()
+        .find(|contact| contact.fields.emails[0].address == "carol@example.org")
+        .unwrap();
+    rig.engine
+        .execute(Command::RemoveContact { id: carol.id })
+        .unwrap();
+    let saved = add(&rig, "Carol", "Carol@example.org");
+    assert!(rig.fx.storage.forgotten_addresses().unwrap().is_empty());
+    rig.engine
+        .execute(Command::RemoveContact { id: saved.id })
+        .unwrap();
+    rig.fx
+        .storage
+        .set_contact_scan_cursor(rig.account, MessageId::new(0))
+        .unwrap();
+    rig.sync();
+    assert_eq!(
+        addresses_of(&contacts(&rig)),
+        ["bob@example.org", "carol@example.org"]
+    );
 }
 
 #[test]

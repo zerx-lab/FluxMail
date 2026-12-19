@@ -249,6 +249,52 @@ fn correspondence_page_cursor_is_stable_among_ties_and_after_a_deleted_anchor() 
 }
 
 #[test]
+fn correspondence_stats_answer_each_person_in_order() {
+    use fluxmail_proto::CorrespondenceStats;
+
+    let fx = server();
+    for hour in [9, 10] {
+        let raw = format!(
+            "Date: Tue, 02 Dec 2025 {hour:02}:00:00 +0000\r\n\
+             From: Bob <bob@example.org>\r\nTo: Ada <ada@example.com>\r\n\
+             Subject: Hour {hour}\r\n\r\nBody\r\n"
+        );
+        fx.server.deliver_raw("INBOX", raw.as_bytes(), seen());
+    }
+    let rig = Rig::new(fx);
+    let latest = rig
+        .stored(rig.id_of(rig.mailbox("INBOX").id, "Hour 10"))
+        .date;
+    let Response::CorrespondenceStats(stats) = rig
+        .engine
+        .query(Query::CorrespondenceStats {
+            people: vec![
+                vec![" ".into()],
+                vec!["BOB@example.org".into()],
+                Vec::new(),
+                vec!["ada@example.com".into(), "bob@example.org".into()],
+            ],
+        })
+        .unwrap()
+    else {
+        panic!("expected correspondence stats");
+    };
+    let both = CorrespondenceStats {
+        messages: 2,
+        last: Some(latest),
+    };
+    assert_eq!(
+        stats,
+        [
+            CorrespondenceStats::default(),
+            both,
+            CorrespondenceStats::default(),
+            both,
+        ]
+    );
+}
+
+#[test]
 fn reading_cached_mime_corrects_the_attachment_flag_and_search_index() {
     let fx = server();
     fx.server.deliver("INBOX", "Cached MIME", seen());

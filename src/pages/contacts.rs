@@ -2,6 +2,7 @@
 //! queries and focus bindings live only while the workspace is visible.
 
 mod detail;
+mod select;
 mod tools;
 
 use super::contact_editor::{EditContact, editor};
@@ -9,15 +10,15 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
-    store::{ColumnLayout, Load, Message, Store, use_store},
+    store::{ColumnLayout, Load, Message, Store, use_preferences, use_store},
     ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
 use fluxmail_proto::{
     AccountId, ContactGroup, ContactId, ContactPage, ContactPageRequest, ContactScope, ContactSort,
-    ContactSummary,
+    ContactSummary, CorrespondenceStats,
 };
 use nsh_core::prelude::*;
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 const PAGE: u32 = 80;
 
@@ -35,7 +36,7 @@ enum Place {
 impl Place {
     fn scope(self, store: Store) -> ContactScope {
         match self {
-            Self::Saved => ContactScope::Saved,
+            Self::Saved => ContactScope::All,
             Self::Favorites => ContactScope::Ids(store.favorite_contacts()),
             Self::Frequent => ContactScope::Frequent,
             Self::Collected => ContactScope::Collected,
@@ -408,6 +409,14 @@ fn sort_menu(book: Book) -> impl IntoElement {
         Icon::ListOrdered,
         tr("book.sort"),
     ))
+    .child(
+        view().px_2().pt_1().pb_0p5().child(
+            text(tr("book.sort_heading"))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || nsh_base::theme().muted_foreground),
+        ),
+    )
     .child(item("book.name", ContactSort::Name))
     .child(item("book.recent", ContactSort::Recent))
     .child(item("book.frequency", ContactSort::Frequency))
@@ -425,6 +434,7 @@ fn directory(
     scope: ReadSignal<ContactScope>,
     groups: Resource<Vec<ContactGroup>, Message>,
 ) -> AnyElement {
+    let prefs = use_preferences();
     let request = computed(move || ContactPageRequest {
         scope: scope.get(),
         search: book.search.with(|s| s.trim().to_owned()),
@@ -442,6 +452,33 @@ fn directory(
         },
     );
     let results = move || list.get().filter(|r| request.with(|q| *q == r.request));
+    // A contact's `uses` ranks it (writes and arrivals since collection),
+    // it is no message count: the rows show the mail kept on this device.
+    let people = computed(move || {
+        results().map(|r| {
+            r.page
+                .items
+                .iter()
+                .map(|row| {
+                    let addresses: Vec<String> =
+                        row.emails.iter().map(|e| e.address.clone()).collect();
+                    (row.id, addresses)
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let activity = resource(
+        move || people.get().map(|people| (people, store.mail_revision())),
+        move |(people, _), _| async move {
+            let (ids, addresses): (Vec<ContactId>, Vec<Vec<String>>) = people.into_iter().unzip();
+            let stats = store.correspondence_stats(addresses).await?;
+            Ok::<_, Message>(Rc::new(
+                ids.into_iter().zip(stats).collect::<HashMap<_, _>>(),
+            ))
+        },
+    );
+    let selection = select::Selection::new(book.selected);
+    let pointer = is_desktop().then(|| ui::PointerSelection::new(selection));
     let last = stored(book.search.get_untracked());
     effect(move || {
         let input = book.search.get();
@@ -449,6 +486,20 @@ fn directory(
             last.replace(input);
             book.offset.set(0);
             book.selected.set(None);
+            selection.clear();
+        }
+    });
+    let shown_scope = stored(scope.get_untracked());
+    effect(move || {
+        let current = scope.get();
+        if shown_scope.with(|old| *old != current) {
+            shown_scope.replace(current);
+            selection.clear();
+        }
+    });
+    effect(move || {
+        if let Some(result) = results() {
+            selection.show(&result.page.items);
         }
     });
     effect(move || {
@@ -532,6 +583,7 @@ fn directory(
         .items_center()
         .gap_1()
         .child(ext.render_slot(SlotId::ContactsHeader))
+        .child(select::select_button(selection))
         .child(sort_menu(book))
         .child(tools::tools(
             book.groups.read_only(),
@@ -553,9 +605,46 @@ fn directory(
                         .unwrap_or_default()
                 })
             };
+            let meta = move || {
+                id().and_then(|id| activity.with(|stats| stats?.get(&id).copied()))
+                    .map(meta_line)
+                    .unwrap_or_default()
+            };
+            let picture = computed(move || {
+                row.with(|row| {
+                    let row = row.as_ref()?;
+                    let address = primary_email(store, row)?;
+                    store.avatar(address, true, prefs.site_icons())
+                })
+            });
+            let picture = move || picture.get();
             let handle = element_ref();
+            let checked = move || {
+                id().is_some_and(|id| {
+                    if let Some(preview) = pointer.and_then(|p| p.preview(id)) {
+                        preview
+                    } else if selection.active.get() {
+                        selection.contains(id)
+                    } else {
+                        Some(id) == book.selected.get()
+                    }
+                })
+            };
+            let toggle = move || {
+                if let Some(id) = untracked(id) {
+                    match pointer {
+                        Some(pointer) => {
+                            pointer.click(id, true);
+                        }
+                        None => ui::BandRows::toggle(selection, id),
+                    }
+                }
+            };
             if is_desktop() {
                 handle.on_focus_in(move || {
+                    if selection.active.get_untracked() {
+                        return;
+                    }
                     if let Some(id) = untracked(id) {
                         book.selected.set(Some(id));
                     }
@@ -591,7 +680,7 @@ fn directory(
                     (previous.as_ref() != Some(&current)).then_some(current)
                 })
             });
-            view()
+            let cell = view()
                 .px_2()
                 .child(when(
                     move || letter.get().is_some(),
@@ -606,22 +695,45 @@ fn directory(
                     },
                 ))
                 .child(
-                    view().py_0p5().child(
-                        ui::contacts::row(
-                            title,
-                            secondary,
-                            move || id().is_some() && id() == book.selected.get(),
-                            move || id().is_some_and(|id| store.favorite(id)),
-                        )
+                    view().py_0p5().child(ui::row_selection(
+                        ui::contacts::row(title, secondary, meta, picture, checked, move || {
+                            id().is_some_and(|id| store.favorite(id))
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
                         .element_ref(&handle)
                         .on_press(move || {
+                            let Some(current) = untracked(id) else { return };
+                            match pointer {
+                                Some(pointer) if pointer.click(current, false) => return,
+                                None if selection.active.get_untracked() => {
+                                    ui::BandRows::toggle(selection, current);
+                                    return;
+                                }
+                                _ => {}
+                            }
                             if !is_desktop() {
                                 search_handle.blur();
                             }
-                            book.selected.set(untracked(id));
+                            book.selected.set(Some(current));
                         }),
-                    ),
+                        move || Some(SharedString::from(title())),
+                        selection.active,
+                        checked,
+                        selection.busy,
+                        toggle,
+                    )),
                 )
+                .child(when(
+                    move || {
+                        results().is_some_and(|r| at.index().saturating_add(1) < r.page.items.len())
+                    },
+                    ui::row_divider,
+                ));
+            match pointer {
+                Some(pointer) => pointer.cell(cell, at),
+                None => cell,
+            }
         },
     )
     .element_ref(&list_handle)
@@ -631,7 +743,7 @@ fn directory(
             .map(|r| r.page.items.iter().map(|c| c.id.get()).collect::<Vec<_>>())
             .unwrap_or_default()
     })
-    .estimated_item_size(px(60.0))
+    .estimated_item_size(if is_desktop() { px(76.0) } else { px(96.0) })
     .flex_1();
     let state = dynamic(move || {
         if list.error().is_some() {
@@ -694,10 +806,30 @@ fn directory(
             )
         },
     );
+    let rows = match pointer {
+        Some(pointer) => pointer.wrap(rows),
+        None => view().flex_1().child(rows),
+    };
+    let total = move || results().map_or(0, |r| r.page.total);
+    let every = move || {
+        request.with_untracked(|request| ContactPageRequest {
+            offset: 0,
+            limit: total(),
+            ..request.clone()
+        })
+    };
     let body = view()
         .flex_1()
         .min_h(px(0.0))
         .child(ui::list_tools().child(search))
+        .child(select::controls(
+            store,
+            ensure_nav(),
+            book,
+            selection,
+            total,
+            every,
+        ))
         .child(when(
             move || book.place.get() == Place::Collected,
             move || history_settings(store),
@@ -713,9 +845,11 @@ fn directory(
         ))
         .child(pager);
     if is_desktop() {
+        let count: Rc<dyn Fn() -> u32> = Rc::new(move || results().map_or(0, |r| r.page.total));
         ui::pane(PaneSurface::Mailbox, move || {
             book.place.get().label(store, book.groups)
         })
+        .badge(ui::count_badge(count))
         .actions(actions)
         .content(body)
     } else {
@@ -749,6 +883,30 @@ fn display_name(row: &ContactSummary) -> String {
             .first()
             .map_or_else(|| row.organization.clone(), |e| e.address.clone())
     }
+}
+
+fn primary_email(store: Store, row: &ContactSummary) -> Option<&str> {
+    row.emails
+        .iter()
+        .find(|e| row.emails.len() == 1 || store.primary_address(row.id, &e.address))
+        .or_else(|| row.emails.first())
+        .map(|e| e.address.as_str())
+}
+
+fn meta_line(stats: CorrespondenceStats) -> String {
+    let mut parts = Vec::new();
+    if stats.messages == 1 {
+        parts.push(nsh_core::t!("book.email_count_one"));
+    } else if stats.messages > 1 {
+        parts.push(nsh_core::t!("book.email_count", count = stats.messages));
+    }
+    if let Some(last) = stats.last {
+        let when = ui::relative_day(last);
+        if !when.is_empty() {
+            parts.push(when);
+        }
+    }
+    parts.join(" · ")
 }
 
 fn secondary_line(store: Store, row: &ContactSummary, search: &str) -> String {

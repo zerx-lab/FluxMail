@@ -41,6 +41,8 @@ struct Data {
     log: Vec<String>,
     /// The `(url, username)` of every session opened.
     sessions: Vec<(String, String)>,
+    /// URLs that refuse before the login check, and why.
+    failures: BTreeMap<String, (RemoteErrorKind, String)>,
     during_fetch: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -85,6 +87,13 @@ impl FakeAddressBook {
     /// Refuses every connection as an unreachable server does.
     pub(crate) fn set_down(&self, down: bool) {
         locked(&self.0).down = down;
+    }
+
+    /// Refuses connections to `url` with `kind` before checking the login.
+    pub(crate) fn fail_url(&self, url: &str, kind: RemoteErrorKind, message: &str) {
+        locked(&self.0)
+            .failures
+            .insert(url.to_owned(), (kind, message.to_owned()));
     }
 
     /// Somebody else writes the card; returns its entity tag.
@@ -198,6 +207,9 @@ impl AddressBookConnector for FakeAddressBook {
                 RemoteErrorKind::Unreachable,
                 "the address book server is down",
             ));
+        }
+        if let Some((kind, message)) = data.failures.get(url) {
+            return Err(RemoteError::new(*kind, message.clone()));
         }
         if let Some((username, password)) = &data.login {
             let ok = login.username == username

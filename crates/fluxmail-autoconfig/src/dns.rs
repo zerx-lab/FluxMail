@@ -35,6 +35,10 @@ const MX: Kind = Kind {
     name: "MX",
     code: 15,
 };
+const TXT: Kind = Kind {
+    name: "TXT",
+    code: 16,
+};
 
 struct Kind {
     name: &'static str,
@@ -116,6 +120,12 @@ impl<'a> Resolver<'a> {
     /// null MX (RFC 7505).
     pub(crate) fn mx(&self, name: &str) -> Result<Option<Answer<Mx>>, Unreachable> {
         self.ask(name, &MX, parse_mx)
+    }
+
+    /// The TXT records at `name`, each with its quoted character strings
+    /// joined. `Ok(None)` when there are none.
+    pub(crate) fn txt(&self, name: &str) -> Result<Option<Answer<String>>, Unreachable> {
+        self.ask(name, &TXT, parse_txt)
     }
 
     /// Asks the current resolver, and on a failed exchange the ones after
@@ -233,6 +243,40 @@ fn parse_srv(data: &str) -> Option<Srv> {
     })
 }
 
+/// A TXT record: one or more character strings, each quoted and with
+/// backslash escapes; a record without quotes is taken as written.
+fn parse_txt(data: &str) -> Option<String> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('"') {
+        return Some(trimmed.to_owned());
+    }
+    let mut text = String::new();
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                text.push(escaped);
+                            }
+                        }
+                        '"' => break,
+                        other => text.push(other),
+                    }
+                }
+            }
+            ch if ch.is_whitespace() => {}
+            other => text.push(other),
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 /// `preference host`.
 fn parse_mx(data: &str) -> Option<Mx> {
     let mut fields = data.split_ascii_whitespace();
@@ -291,6 +335,20 @@ mod tests {
             asked.first().and_then(|r| r.accept.as_deref()),
             Some(ACCEPT)
         );
+    }
+
+    #[test]
+    fn txt_records_join_their_quoted_strings() {
+        assert_eq!(
+            parse_txt(r#""path=/dav/" "part""#).as_deref(),
+            Some("path=/dav/part")
+        );
+        assert_eq!(
+            parse_txt(r#""v=spf1 include:example.org ~all""#).as_deref(),
+            Some("v=spf1 include:example.org ~all")
+        );
+        assert_eq!(parse_txt(r#""""#), None);
+        assert_eq!(parse_txt("plain").as_deref(), Some("plain"));
     }
 
     #[test]

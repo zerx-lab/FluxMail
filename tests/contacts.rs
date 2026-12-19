@@ -10,7 +10,7 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DialogAnswer, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use std::{path::Path, time::Duration};
 use tempfile::tempdir;
 
@@ -99,6 +99,71 @@ fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
     app.wait_for("No favorites yet")?;
     app.press("role:button[All contacts]")?;
     app.wait_for("No contacts yet")?;
+    Ok(())
+}
+
+#[test]
+fn modifier_clicks_and_a_drag_select_contacts_that_delete_together() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 5);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    let row = |n: usize| format!("id:pane-mailbox >> text:Friend {n:03}");
+    for (keys, n, count) in [("shift", 2, 3), ("cmd", 1, 2), ("ctrl", 4, 3)] {
+        app.hold_keys(keys, true)?;
+        app.press(&row(n))?;
+        app.hold_keys(keys, false)?;
+        app.wait_for(&format!("text:{count} selected"))?;
+    }
+    app.press_key("escape")?;
+    app.wait_for("role:button[Select contacts]")?;
+    app.press_key("Meta+a")?;
+    app.wait_for("text:6 selected")?;
+    app.press("role:button[Done]")?;
+    app.wait_for("role:button[Select contacts]")?;
+
+    let start = app.screen().layout(&row(3))?.unwrap().bounds.center();
+    let end = app.screen().layout(&row(4))?.unwrap().bounds.center();
+    app.drag_and_hold(
+        &row(3),
+        nsh_core::prelude::point(px(20.0), end.y - start.y),
+        DragOptions::default(),
+    )?;
+    app.wait_for("id:selection-box")?;
+    app.drop_held()?;
+    app.wait_for("text:2 selected")?;
+    if app.screen().matches("id:selection-box")? {
+        return Err("the band stayed after the drop".into());
+    }
+    if !app.shows("Private note 0") {
+        return Err("choosing rows replaced the open card".into());
+    }
+
+    app.on_dialog(|_| DialogAnswer::Press("Delete".to_owned()));
+    app.press("id:pane-mailbox >> role:button[Delete]")?;
+    app.wait_for_gone(&row(4), Duration::from_secs(5))?;
+    app.wait_for_gone(&row(3), Duration::from_secs(5))?;
+    app.wait_for("role:button[Select contacts]")?;
+    app.wait_for(&row(2))
+}
+
+#[test]
+fn every_match_beyond_the_page_can_be_selected_and_favorited() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 99);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:80 selected")?;
+    app.press("role:button[Select all 100]")?;
+    app.wait_for("text:100 selected")?;
+    app.press("id:pane-mailbox >> role:button[Add to favorites]")?;
+    app.wait_for("id:pane-mailbox >> role:button[Remove from favorites]")?;
+    app.press("role:button[Done]")?;
+    app.press("role:button[Favorites]")?;
+    // The collected address is not a saved contact, so it is no favorite.
+    app.wait_for("text:1–80 / 99")?;
     Ok(())
 }
 

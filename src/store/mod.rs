@@ -7,6 +7,7 @@
 //! every client of one engine converges on what the engine holds.
 
 mod avatars;
+mod card_dav;
 mod columns;
 mod compose;
 mod contact_tools;

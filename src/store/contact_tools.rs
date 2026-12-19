@@ -83,6 +83,21 @@ impl Store {
         self.send(command).await
     }
 
+    /// Puts saved contacts into a group, or takes them out of it.
+    pub(crate) async fn set_contact_group_members(
+        self,
+        id: ContactId,
+        members: Vec<ContactId>,
+        member: bool,
+    ) -> Result<(), Message> {
+        self.send(if member {
+            Command::AddContactGroupMembers { id, members }
+        } else {
+            Command::RemoveContactGroupMembers { id, members }
+        })
+        .await
+    }
+
     pub(crate) fn has_sending_account(self) -> bool {
         self.accounts
             .with(|accounts| accounts.iter().any(|account| account.settings.is_some()))
@@ -193,11 +208,8 @@ impl Store {
         self.send(Command::ImportVcard { data }).await
     }
 
-    pub(crate) async fn export_contact_vcard(
-        self,
-        id: Option<ContactId>,
-    ) -> Result<Bytes, Message> {
-        let ids = id.into_iter().collect();
+    /// The cards of `ids`, or of every contact when empty.
+    pub(crate) async fn export_contact_vcard(self, ids: Vec<ContactId>) -> Result<Bytes, Message> {
         match self.request(Query::ExportVcard { ids }).await? {
             Response::ExportVcard(data) => Ok(data),
             _ => Err(Message::Internal(

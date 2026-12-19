@@ -213,7 +213,29 @@ fn refused(answer: &Answer) -> RemoteError {
              them; sign in to the account again to allow it",
         );
     }
+    if answer.status == 403
+        && reason
+            .as_deref()
+            .is_some_and(|reason| matches!(reason, "SERVICE_DISABLED" | "accessNotConfigured"))
+    {
+        return unsupported(service_disabled(answer));
+    }
     answer.error()
+}
+
+/// What to do about a People API the sign-in's Google Cloud project has not
+/// turned on: Google names the page that turns it on.
+fn service_disabled(answer: &Answer) -> String {
+    let project = answer
+        .metadata("consumer")
+        .map_or_else(String::new, |consumer| format!(" ({consumer})"));
+    let page = answer
+        .metadata("activationUrl")
+        .map_or_else(String::new, |url| format!(" at {url}"));
+    format!(
+        "the People API is turned off for the Google Cloud project{project} FluxMail signs in \
+         through; turn it on{page}, wait a few minutes and sync again"
+    )
 }
 
 /// `answer` when it succeeded, else the error it means.

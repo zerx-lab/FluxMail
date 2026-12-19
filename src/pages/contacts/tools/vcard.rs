@@ -21,7 +21,7 @@ use crate::{
 
 use super::{Operation, cancel, dialog};
 
-pub(super) fn native_save_dialog() -> bool {
+pub(in crate::pages::contacts) fn native_save_dialog() -> bool {
     matches!(os(), Os::MacOs | Os::Windows | Os::Linux)
 }
 
@@ -69,31 +69,27 @@ pub(super) fn import(
     )
 }
 
-pub(super) fn export(store: Store, operation: Operation, id: Option<ContactId>) {
-    operation.run(
-        "contacts.tools.export_failure",
-        async move {
-            if native_save_dialog() {
-                export_file(store, id).await
-            } else {
-                let bytes = export_data(store, id).await?;
-                let text = String::from_utf8(bytes.0)
-                    .map_err(|error| Message::Internal(error.to_string()))?;
-                if set_clipboard_text(text).await == ClipboardWrite::Failed {
-                    return Err(Message::Label("contacts.tools.clipboard_failure"));
-                }
-                Ok(())
-            }
-        },
-        |()| {},
-    );
+/// Saves the cards of `ids` (every contact when empty) to a file the person
+/// picks, or copies them where no save dialog exists.
+pub(in crate::pages::contacts) async fn export_vcard(
+    store: Store,
+    ids: Vec<ContactId>,
+) -> Result<(), Message> {
+    if native_save_dialog() {
+        export_file(store, ids).await
+    } else {
+        let bytes = export_data(store, ids).await?;
+        let text =
+            String::from_utf8(bytes.0).map_err(|error| Message::Internal(error.to_string()))?;
+        if set_clipboard_text(text).await == ClipboardWrite::Failed {
+            return Err(Message::Label("contacts.tools.clipboard_failure"));
+        }
+        Ok(())
+    }
 }
 
-async fn export_data(
-    store: Store,
-    id: Option<ContactId>,
-) -> Result<fluxmail_proto::Bytes, Message> {
-    let bytes = store.export_contact_vcard(id).await?;
+async fn export_data(store: Store, ids: Vec<ContactId>) -> Result<fluxmail_proto::Bytes, Message> {
+    let bytes = store.export_contact_vcard(ids).await?;
     if bytes.0.is_empty() {
         return Err(Message::Label("contacts.tools.no_export_contacts"));
     }
@@ -109,8 +105,8 @@ fn vcard_filter() -> FileFilter {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn export_file(store: Store, id: Option<ContactId>) -> Result<(), Message> {
-    let title = if id.is_some() {
+async fn export_file(store: Store, ids: Vec<ContactId>) -> Result<(), Message> {
+    let title = if !ids.is_empty() {
         "contacts.tools.export_selected_title"
     } else {
         "contacts.tools.export_all_title"
@@ -119,7 +115,7 @@ async fn export_file(store: Store, id: Option<ContactId>) -> Result<(), Message>
         SaveDialog::new()
             .title(nsh_core::t!(title))
             .button_label(nsh_core::t!("contacts.tools.export_submit"))
-            .file_name(if id.is_some() {
+            .file_name(if ids.len() == 1 {
                 "contact.vcf"
             } else {
                 "contacts.vcf"
@@ -129,7 +125,7 @@ async fn export_file(store: Store, id: Option<ContactId>) -> Result<(), Message>
     .await
     .map_err(Message::Unavailable)?;
     if let Some(path) = picked {
-        let data = export_data(store, id).await?;
+        let data = export_data(store, ids).await?;
         blocking(move || std::fs::write(path, data.0))
             .await
             .map_err(|error| Message::Internal(error.to_string()))?
@@ -195,7 +191,7 @@ fn vcard_import_rejects_oversize_data_instead_of_importing_the_prefix() {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn export_file(_: Store, _: Option<ContactId>) -> Result<(), Message> {
+async fn export_file(_: Store, _: Vec<ContactId>) -> Result<(), Message> {
     Err(Message::Label("contacts.tools.picker_unavailable"))
 }
 
