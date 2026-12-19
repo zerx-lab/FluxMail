@@ -14,7 +14,7 @@ use crate::{
     i18n::tr,
     nav::{Nav, Tab, folder_display_name, folder_sort_rank},
     store::{
-        Message, Preferences, Store,
+        Message, MoveReceipt, Preferences, Store,
         folders::{ArchiveTarget, archive_target},
         use_preferences,
     },
@@ -452,6 +452,112 @@ fn selected_actions(store: Store, list: MailList, prefs: Preferences) -> Actions
         accounts,
         archives,
     }
+}
+
+/// The plan to delete the listed message `id` as the delete button deletes a
+/// selection, made from its row as shown now so it follows the message's
+/// folder. Also gives the folder the message leaves.
+fn row_deletion(store: Store, list: MailList, id: MessageId) -> Option<(MailboxId, Plan)> {
+    let message = list
+        .visible
+        .with(|rows| rows.iter().find(|row| row.id == id).cloned())?;
+    let from = message.mailbox;
+    Actions {
+        messages: vec![message],
+        mailboxes: store.mailboxes(),
+        accounts: store.accounts(),
+        archives: BTreeMap::new(),
+    }
+    .plan(Action::Delete)
+    .map(|plan| (from, plan))
+}
+
+/// The row context menu's delete for the message `id`: into its account's
+/// Trash, with Undo as in the reader, or, once confirmed, for good from
+/// Trash. `pane` is the list's owner, which a confirmed deletion needs alive.
+pub(super) fn delete_menu_item(
+    store: Store,
+    list: MailList,
+    pane: Owner,
+    id: impl Fn() -> Option<MessageId> + Copy + 'static,
+) -> impl IntoElement {
+    // The menu places its items only while open: the plan is made then.
+    dynamic(move || {
+        untracked(|| {
+            let permanent = computed(move || {
+                id().and_then(|id| row_deletion(store, list, id))
+                    .map(|(_, plan)| plan.permanent > 0)
+            });
+            let item = ui::danger_menu_item(
+                Some(Icon::Trash),
+                move || {
+                    nsh_core::t!(if permanent.get() == Some(true) {
+                        "mail.reader.delete"
+                    } else {
+                        "mail.reader.trash"
+                    })
+                },
+                move || {
+                    if let Some(id) = id() {
+                        delete_row(store, list, pane, id);
+                    }
+                },
+            )
+            .disabled(move || permanent.get().is_none());
+            Some(
+                view()
+                    .child(ui::menu_separator())
+                    .child(item)
+                    .into_element(),
+            )
+        })
+    })
+}
+
+fn delete_row(store: Store, list: MailList, pane: Owner, id: MessageId) {
+    let Some((from, plan)) = row_deletion(store, list, id) else {
+        store.report("notifications.message_action", Message::MailOperation);
+        return;
+    };
+    let receipt = match plan.commands.as_slice() {
+        [Command::MoveMessages { to, .. }] => Some(MoveReceipt {
+            message: id,
+            from,
+            to: *to,
+            junk_keywords: None,
+            description: nsh_core::t!("mail.move.trash"),
+        }),
+        _ => None,
+    };
+    store.run_operation(async move {
+        let result = async {
+            if plan.permanent > 0 {
+                let confirmed = ui::confirm_destructive(
+                    nsh_core::t!("mail.reader.delete_prompt"),
+                    "mail.reader.delete_consequence",
+                    "mail.reader.delete",
+                )
+                .await?;
+                if !confirmed || !pane.is_live() {
+                    return Ok(());
+                }
+                // The message can leave Trash while the alert is open.
+                if row_deletion(store, list, id).is_none_or(|(_, current)| current != plan) {
+                    return Err(Message::MailOperation);
+                }
+            }
+            store.run_mail_batch(plan.commands).await?;
+            match receipt {
+                Some(receipt) => store.notifications().moved(receipt),
+                None => store.notifications().forget_move(id),
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            store.report("notifications.message_action", error);
+        }
+    });
 }
 
 pub(super) fn select_button(list: MailList) -> impl IntoElement {

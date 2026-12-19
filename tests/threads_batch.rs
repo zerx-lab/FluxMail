@@ -749,6 +749,41 @@ fn revisiting_a_cached_folder_drops_moved_and_deleted_messages() {
 }
 
 #[test]
+fn a_row_menu_moves_a_message_to_trash_with_undo_and_deletes_it_from_trash() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    let first = format!("id:pane-mailbox >> text:{FIRST}");
+    let gone = Duration::from_secs(5);
+    app.right_click(&first).unwrap();
+    app.press("role:menuitem[Move to Trash]").unwrap();
+    app.wait_for("Moved to Trash").unwrap();
+    app.wait_for_gone(&first, gone).unwrap();
+    app.press("role:button[Undo]").unwrap();
+    app.wait_for(&first).unwrap();
+
+    app.right_click(&first).unwrap();
+    app.press("role:menuitem[Move to Trash]").unwrap();
+    app.wait_for_gone(&first, gone).unwrap();
+    app.press(TRASH).unwrap();
+    app.wait_for(&first).unwrap();
+    app.on_dialog(|dialog| {
+        assert_eq!(
+            dialog.title.as_deref(),
+            Some("Permanently delete this message?")
+        );
+        DialogAnswer::Press("Delete permanently".to_owned())
+    });
+    app.right_click(&first).unwrap();
+    app.press("role:menuitem[Delete permanently]").unwrap();
+    app.wait_for_gone(&first, gone).unwrap();
+    app.press(INBOX).unwrap();
+    app.wait_for(SECOND).unwrap();
+    assert!(!app.screen().matches(&first).unwrap());
+}
+
+#[test]
 fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());

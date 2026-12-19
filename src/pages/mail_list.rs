@@ -1614,6 +1614,7 @@ fn rows(
             })
         })
     };
+    let pane = Owner::current();
     let rows = nsh_core::element::list(
         move || list.visible.with(Vec::len),
         move |at| {
@@ -1708,8 +1709,11 @@ fn rows(
             let targets: crate::pages::message_actions::Targets = Rc::new(move || {
                 row.with(|row| row.iter().map(|message| (**message).clone()).collect())
             });
+            let row_id = move || row.with(|row| row.as_ref().map(|message| message.id));
             let cell = view().child(
-                ui::context_menu(cell).child(crate::pages::message_actions::menu(store, targets)),
+                ui::context_menu(cell)
+                    .child(crate::pages::message_actions::menu(store, targets))
+                    .child(batch::delete_menu_item(store, list, pane, row_id)),
             );
             match pointer {
                 Some(pointer) => pointer.cell(cell, at),
