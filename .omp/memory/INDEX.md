@@ -19,7 +19,7 @@
 - [server-api-quirks](entries/server-api-quirks.md) · fact · Graph messageRule PATCH 整体替换 conditions/actions,无旗标动作，定时自动回复须起止俱全;Gmail 过滤器无 update、转发需已验证地址;JMAP 状态随计数变化、延迟发送靠 HOLDFOR 而非 holdUntil;SMTP FUTURERELEASE 不可撤回
 - [carddav-single-host](entries/carddav-single-host.md) · decision · fluxmail-carddav 只把凭据发往账户配置 URL 的主机,重定向或 href 指向其他主机即报 Protocol 错误;iCloud 这类跨主机服务商因此不可用,放宽前先设计按主机授权
 - [cargo-shared-target-lock](entries/cargo-shared-target-lock.md) · gotcha · 本机 huacnlee cargo 忽略 CARGO_TARGET_DIR/build-dir,所有检出共用 ~/.cargo/targets 并按单元 flock;多个子代理同时冷编译(如 rustup 更新后)会互锁挂死,需杀掉卡住的 cargo 后串行构建
-- [relay-borrow-nightly](entries/relay-borrow-nightly.md) · gotcha · Relay::open 在 rustc 1.100.1 stable 触发 E0499，本机默认 1.102.0-nightly 可编译，切工具链后注意还原 RUSTUP_TOOLCHAIN
+- [nsh-drag-ancestor-touch](entries/nsh-drag-ancestor-touch.md) · gotcha · NSH 0.10 拖拽源开始拖拽时只取消按下与 responder，祖先的 on_touch 仍收到整段 Move/End；on_touch 由手指向外(最内层先)触发，邮件行头像拖拽靠 PointerSelection::grab 标记让列表不起框选
 - [mail-parser-charset-gaps](entries/mail-parser-charset-gaps.md) · gotcha · mail-parser(full_encoding)把 ISO-2022-KR 与 HZ-GB-2312 整段替换为占位符,引擎在 parse/charsets.rs 自行解码;新增字符集问题先查这里
 - [pgp-crate-quirks](entries/pgp-crate-quirks.md) · gotcha · pgp 0.21.1:锁定私钥签名只报 invalid input(先查 is_encrypted 返回 PassphraseRequired);v6 有效期在直接密钥签名里;secret::export 忽略 public 参数，吊销/续期后用 Crypto::update_secret 同步
 - [carddav-ntlm-connection](entries/carddav-ntlm-connection.md) · decision · CardDAV 的 HTTP NTLM 每个请求在同一连接上走完三步握手,依赖 agent 每主机只留一条空闲连接加交换锁;服务器在 NTLM 质询里回 Connection: close 即报 Protocol 错误
@@ -41,4 +41,6 @@
 - [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿
 - [reader-direct-actions](entries/reader-direct-actions.md) · preference · 首屏直接显示发件人原生安全 HTML，不改正文或套模板；退订不常驻信头；操作靠左，删除红色，归档可配置或隐藏，Gmail 显示虚拟归档和分类；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右，支持回顶与下拉同步
 - [verification-logging](entries/verification-logging.md) · preference · 邮件验证码识别要记录清楚判定过程，允许日志包含命中的验证码
+- [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
+- [appearance-slider-last-tab](entries/appearance-slider-last-tab.md) · gotcha · 外观设置页的模糊强度滑杆必须是最后一个 Tab 停靠点(tests/appearance.rs 用 shift+tab 聚焦它);新增设置行放在“窗口”分区之前
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面活动栏上下分组，导航靠上，外观与设置贴底；默认所有账户；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
