@@ -53,11 +53,13 @@ mod columns;
 pub(crate) mod composer;
 pub(crate) mod contacts;
 mod date;
+mod date_time;
 mod dialog;
 mod dynamic_island;
 mod field;
 mod icon;
 mod kbd;
+mod layout;
 mod list;
 mod mail_row;
 mod menu;
@@ -84,20 +86,24 @@ mod workbench;
 
 pub(crate) use avatar::person_avatar;
 pub(crate) use button::{
-    ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, header_button, icon_label_button,
-    option_button, search_button, sidebar_command, sized_button, sized_icon_button,
+    ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, disclosure_button, header_button,
+    icon_label_button, option_button, search_button, sized_button, sized_icon_button,
     sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option, option_label};
-pub(crate) use columns::{compact_columns, desktop_columns, desktop_mail_columns};
+pub(crate) use columns::{
+    compact_columns, desktop_columns, desktop_mail_columns, list_beside_detail,
+};
 pub(crate) use composer::{
     RichDocSession, attachment_chip, compose_header_row, escape_plain_html, format_toolbar,
     inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
     recipient_chip, recipient_suggestion_option, recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{date_group, list_date, message_date};
+pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
-    ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, modal,
+    ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, dialog_notice,
+    modal,
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
@@ -105,6 +111,7 @@ pub(crate) use field::{
 };
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
+pub(crate) use layout::{is_compact, is_regular_mobile};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
     MessageRowData, RowDrag, compact_message_row, date_band, mail_page, mail_row_selection,
@@ -126,16 +133,16 @@ pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_
 pub(crate) use provider::{EmailProvider, provider_badge};
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
-pub(crate) use split::{drag_card, drop_overlay};
+pub(crate) use split::{drag_card, drop_overlay, focus_marker};
 pub(crate) use state::{
     empty_state, error_state, loading_banner, loading_state, note, pane_placeholder, retry_state,
 };
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tokens::{DIALOG_WIDTH, GUTTER, HAIRLINE, sidebar_row_height};
-pub(crate) use workbench::account_pill;
 pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{
-    Activity, StripTab, activity, activity_bar, notification_bell_trigger, rail_tool,
-    sidebar_toggle, tab_strip, theme_toggle_pill, titlebar as window_titlebar,
+    Activity, StripTab, activity, activity_bar, notification_bell_trigger, rail_account,
+    rail_all_accounts, rail_divider, rail_fold, rail_tool, sidebar_toggle, tab_strip,
+    theme_toggle_pill, titlebar as window_titlebar,
 };

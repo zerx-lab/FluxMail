@@ -653,10 +653,16 @@ fn selected_message(
     });
     let archive = move || folders.with(|f| f.archive);
     let deletion = move || folders.with(FolderActions::deletion);
-    let quick_draft = signal(String::new());
+    let split = ensure_mail_workspace().split;
+    let quick_draft = signal(split.quick_draft(id));
+    effect(move || {
+        let text = quick_draft.get();
+        split.set_quick_draft(id, text);
+    });
     let open_reply = move || {
         let mut draft = String::new();
         quick_draft.update(|value| draft = std::mem::take(value));
+        split.set_quick_draft(id, String::new());
         let text = (!draft.trim().is_empty()).then(|| SharedString::from(draft));
         nav.open_compose(ComposeRequest::Reply(id, text));
     };

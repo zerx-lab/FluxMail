@@ -1,6 +1,7 @@
 //! The dialog that adds an account, over the window: first how (signing
-//! in with Google, or any other address), then the form of that way. Each
-//! step slides in from the side it comes from; Back returns to the choice.
+//! in with Google, or any other address), then the form of that way, which
+//! finds the servers and signs in before it closes. Each step slides in
+//! from the side it comes from; Back returns to the choice.
 
 use std::rc::Rc;
 
@@ -54,7 +55,7 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
     let reduced = reduce_motion();
     let body = dynamic(move || {
         let content = match step.get() {
-            AddStep::Choose => choices(choose).into_element(),
+            AddStep::Choose => ui::dialog_body().child(choices(choose)).into_element(),
             AddStep::Form(method) => {
                 account_form(store, method, back, Rc::clone(&on_added)).into_element()
             }
@@ -75,9 +76,7 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
         ui::DIALOG_WIDTH,
         ModalPlacement::Center,
         close,
-        view()
-            .child(ui::dialog_header(title, close))
-            .child(ui::dialog_body().child(body)),
+        view().child(ui::dialog_header(title, close)).child(body),
     )
 }
 

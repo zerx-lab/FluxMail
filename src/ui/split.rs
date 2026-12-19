@@ -68,6 +68,31 @@ pub(crate) fn drop_overlay(
     )
 }
 
+/// How thick the line marking the pane in focus is.
+const FOCUS_LINE: f32 = 2.0;
+
+/// Along the top of a pane of the reading pane's grid while it is the one
+/// in focus (`active`, tracked) among others showing: a line in the
+/// accent, as an editor marks its active group. It takes no pointer.
+pub(crate) fn focus_marker(active: impl Fn() -> bool + 'static) -> impl IntoElement {
+    when(active, || {
+        let reduced = reduce_motion();
+        view()
+            .test_id("reader-focus")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(FOCUS_LINE))
+            .z_index(1)
+            .pointer_events(PointerEvents::None)
+            .bg(move || theme().primary)
+            .when(!reduced, |line| {
+                line.bind_motion(&motion().entering(fade_in(FAST_MS)))
+            })
+    })
+}
+
 /// The label in the drop zone: where a drop in `zone` puts the message.
 fn drop_badge(zone: Zone) -> View {
     let (glyph, label) = match zone {

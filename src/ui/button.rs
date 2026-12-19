@@ -12,8 +12,8 @@ use super::{
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     provider::{EmailProvider, provider_mark},
     tokens::{
-        ACTIVITY_ITEM, DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH,
-        SEARCH_WIDTH, control_height, small_radius, touch_slop,
+        DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
+        control_height, small_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -361,19 +361,41 @@ pub(crate) fn header_button(
         )
 }
 
-/// The rail already carries the primary action. Its sidebar counterpart
-/// keeps the label and the platform shortcut on the same line.
-pub(crate) fn sidebar_command(
-    name: impl Fn() -> String + Copy + 'static,
-    keys: &'static str,
+/// A row that shows or hides the section under it: `title`, a muted
+/// `detail` (what the hidden section holds) and a chevron. As wide as its
+/// column; it reports `open` as its expanded state.
+pub(crate) fn disclosure_button(
+    title: impl Fn() -> String + Copy + 'static,
+    detail: impl Fn() -> String + 'static,
+    open: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
     styled(Variant::Outline, ButtonSize::Md)
-        .accessibility_label(move || Some(SharedString::from(name())))
-        .min_h(ACTIVITY_ITEM)
+        .accessibility_label(move || Some(SharedString::from(title())))
+        .expanded(move || Some(open()))
+        .self_stretch()
+        .justify_start()
+        .gap_3()
         .px_3()
-        .gap_2()
-        .child(label(Variant::Outline, ButtonSize::Md, name).flex_1())
-        .child(kbd(key_label(keys)).accessibility_elements_hidden(true))
+        .py_2()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(title)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(detail)
+                        .truncate()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(super::disclosure_chevron(open))
 }
 
 /// What opens the command palette from the title bar: a quiet compact

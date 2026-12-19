@@ -4,17 +4,20 @@
 
 use std::{path::Path, time::Duration};
 
-use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_engine::{ContactState, MailboxRecord, NewMessage, Storage, StoredContact};
 use fluxmail_proto::{
-    AccountId, Auth, EmailAddress, Endpoint, GmailSettings, ImapSettings, MailboxId, MailboxRole,
-    NewAccount, Pop3Retention, Pop3Settings, Security, ServerSettings,
+    AccountId, Auth, Contact, ContactEmail, ContactFields, ContactId, EmailAddress, Endpoint,
+    GmailSettings, ImapSettings, MailboxId, MailboxRole, NewAccount, Pop3Retention, Pop3Settings,
+    Security, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
+use nsh_app_fluxmail::{ExtensionId, Icon, WorkspaceRegistration, test_root_with_extensions};
 use nsh_core::{
     Bounds, Points, Size,
+    element::Root,
     geometry::point,
     platform::{Idiom, Os},
-    prelude::px,
+    prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, DragOptions, Headless};
@@ -24,11 +27,9 @@ const ALL: &str = "role:button[All accounts]";
 const ADA: &str = "role:button[ada@example.org]";
 const GRACE: &str = "role:button[grace@example.org]";
 
-/// Back to the unified mail through the title bar's account menu.
+/// Back to the unified mail through the rail.
 fn back_to_all(app: &mut Headless) {
-    app.press("id:account-scope").unwrap();
-    app.wait_for("text:All accounts").unwrap();
-    app.press("text:All accounts").unwrap();
+    app.press(ALL).unwrap();
 }
 const ACCOUNT_MENU: &str = "role:button[Actions for ada@example.org]";
 const FOLDER_ACTIONS: &str = "role:button[Folder actions]";
@@ -265,10 +266,7 @@ fn desktop_sidebar_tracks_only_the_selected_account_across_updates() {
     app.press("role:button[New folder…]").unwrap();
     create(&mut app, "Later");
     app.press(CLOSE).unwrap();
-    assert_eq!(
-        app.screen().accessibility_state(GRACE).unwrap().expanded,
-        Some(true)
-    );
+    assert!(app.screen().selected(GRACE).unwrap());
     assert!(!app.screen().matches(LATER).unwrap());
     assert!(app.screen().matches(RECEIPTS).unwrap());
 
@@ -294,6 +292,38 @@ fn phone_multi_account_sidebar_keeps_every_account_open() {
     let mut app = phone(dir.path());
     app.wait_for(PROJECTS).unwrap();
     app.wait_for(RECEIPTS).unwrap();
+}
+
+/// A phone has no account menu: the unified places stay in the sidebar
+/// while an account's folder shows, the way back to every account's mail.
+#[test]
+fn a_phone_goes_back_from_an_account_folder_to_every_accounts_mail() {
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+    const INBOX: &str = "id:pane-sidebar >> role:tab[Inbox]";
+    const BACK: &str = "role:button[Back] >> nth=0";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+    }
+    let mut app = phone(dir.path());
+    app.wait_for(PROJECTS).unwrap();
+    assert!(app.screen().selected(INBOX).unwrap());
+
+    app.press(PROJECTS).unwrap();
+    app.wait_for_gone(PROJECTS, GONE).unwrap();
+    app.press(BACK).unwrap();
+    app.wait_for(PROJECTS).unwrap();
+    assert!(app.screen().matches(INBOX).unwrap());
+    assert!(!app.screen().selected(INBOX).unwrap());
+
+    app.press(INBOX).unwrap();
+    app.wait_for_gone(PROJECTS, GONE).unwrap();
+    app.press(BACK).unwrap();
+    app.wait_for(PROJECTS).unwrap();
+    assert!(app.screen().selected(INBOX).unwrap());
 }
 
 #[test]
@@ -392,7 +422,7 @@ fn destructive_actions_require_confirmation_and_keep_special_folders() {
     assert_eq!(app.screen().dialogs().len(), 4);
     app.press_key("escape").unwrap();
     app.press(CLOSE).unwrap();
-    assert!(app.screen().matches("role:button[Inbox]").unwrap());
+    app.wait_for("id:pane-sidebar >> text:Inbox").unwrap();
 
     drop(app);
     let cache = storage(dir.path());
@@ -717,10 +747,7 @@ fn account_rail_exposes_unread_and_opens_only_its_folders() {
     assert!(!app.screen().matches(PROJECTS).unwrap());
     app.press(ADA).unwrap();
     app.wait_for(PROJECTS).unwrap();
-    assert_eq!(
-        app.screen().accessibility_state(ADA).unwrap().expanded,
-        Some(true)
-    );
+    assert!(app.screen().selected(ADA).unwrap());
     assert!(
         app.screen()
             .selected("id:pane-sidebar >> role:button[Inbox]")
@@ -754,7 +781,7 @@ fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
     app.wait_for(ADA).unwrap();
     app.press(ADA).unwrap();
     app.wait_for(PROJECTS).unwrap();
-    let row = "id:pane-sidebar >> role:button[ada@example.org]".to_owned();
+    let heading = format!("id:pane-sidebar >> text:{LONG}");
 
     app.drag(
         SIDEBAR_HANDLE,
@@ -773,21 +800,19 @@ fn dragging_the_sidebar_stops_at_a_width_that_keeps_account_controls_visible() {
 
     let sidebar = bounds(&app, SIDEBAR);
     assert!((sidebar.size.width.0 - 168.0).abs() < 0.5);
-    let row_bounds = bounds(&app, &row);
+    let heading_bounds = bounds(&app, &heading);
     let more_bounds = bounds(&app, ACCOUNT_MENU);
     let sidebar_left = sidebar.origin.x.0;
     let sidebar_right = sidebar_left + sidebar.size.width.0;
-    let row_left = row_bounds.origin.x.0;
-    let row_right = row_left + row_bounds.size.width.0;
     let more_left = more_bounds.origin.x.0;
     let more_right = more_left + more_bounds.size.width.0;
-    assert!(row_left >= sidebar_left - 0.5);
-    assert!(row_right <= sidebar_right + 0.5);
-    // The actions take the chevron's place at the row's end, not width of
-    // their own beside it.
-    assert!(more_left >= row_left - 0.5);
-    assert!(more_right <= row_right + 0.5);
-    assert!(bounds(&app, ADA).center().x.0 < sidebar_right);
+    // The account's heading truncates before it pushes its actions out.
+    assert!(heading_bounds.origin.x.0 >= sidebar_left - 0.5);
+    assert!(heading_bounds.origin.x.0 + heading_bounds.size.width.0 <= more_left + 0.5);
+    assert!(more_left >= sidebar_left - 0.5);
+    assert!(more_right <= sidebar_right + 0.5);
+    // The account itself stays on the rail, left of the sidebar.
+    assert!(bounds(&app, ADA).center().x.0 < sidebar_left);
 
     app.press(ACCOUNT_MENU).unwrap();
     app.wait_for("text:Manage folders…").unwrap();
@@ -839,4 +864,304 @@ fn gmail_categories_disclosure_exposes_expanded_state() {
     let state = app.screen().accessibility_state(CATEGORIES).unwrap();
     assert_eq!(state.expanded, Some(false));
     app.wait_for_gone(IMPORTANT, GONE).unwrap();
+}
+
+fn phone_with_root(dir: &Path, root: Root) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(root)
+    };
+    config.data_dir = Some(dir.to_owned());
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    Headless::start(config).unwrap()
+}
+
+fn seed_phone_account(dir: &Path) -> AccountId {
+    let mut cache = storage(dir);
+    let (account, _) = cache
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    account.id
+}
+
+fn seed_configured_phone_account(dir: &Path) {
+    let mut cache = storage(dir);
+    account(&mut cache, "Ada", "ada@example.org", pop());
+}
+
+fn seed_phone_contact(dir: &Path) {
+    let mut cache = storage(dir);
+    let fields = ContactFields {
+        name: "Friend".to_owned(),
+        emails: vec![ContactEmail {
+            address: "friend1@example.org".to_owned(),
+            label: None,
+        }],
+        notes: "Private note".to_owned(),
+        ..Default::default()
+    };
+    cache
+        .insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields,
+                uid: "fixture-1".to_owned(),
+                collected: false,
+                uses: 1,
+                last_used: Some(123),
+                source: None,
+            },
+            members: None,
+            link: None,
+            vcard: None,
+            state: ContactState::Clean,
+        })
+        .unwrap();
+}
+
+/// Settings, contacts and workspaces show from the list column too: compact
+/// pages push over the sidebar, revealing it under them, and Back returns
+/// there.
+#[test]
+fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+    const PALETTE: &str = "text:Type a command";
+
+    let dir = tempdir().unwrap();
+    {
+        let ada = seed_phone_account(dir.path());
+        let mut cache = storage(dir.path());
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+    }
+    let root = test_root_with_extensions(|ext| {
+        ext.register_workspace(WorkspaceRegistration::new(
+            ExtensionId::new("test.calendar"),
+            "Calendar",
+            Icon::Clock,
+            || text("Calendar workspace"),
+        ))
+        .leak();
+    });
+    let mut app = phone_with_root(dir.path(), root);
+
+    app.wait_for(PROJECTS)?;
+    app.press(PROJECTS)?;
+    app.wait_for_gone(PROJECTS, GONE)?;
+
+    const LIST: &str = "Messages in this folder show up here.";
+    app.wait_for(LIST)?;
+
+    app.press_key("Control+,")?;
+    app.wait_for("role:tab[Accounts]")?;
+    app.back()?;
+    app.wait_for_gone("role:tab[Accounts]", GONE)?;
+    app.wait_for_gone(LIST, GONE)?;
+    app.wait_for(PROJECTS)?;
+
+    app.press_key("Control+k")?;
+    app.wait_for(PALETTE)?;
+    app.type_text(PALETTE, "Contacts")?;
+    app.press("role:option[Contacts]")?;
+    app.wait_for("No contacts yet")?;
+    app.back()?;
+    app.wait_for_gone("No contacts yet", GONE)?;
+    app.wait_for(PROJECTS)?;
+
+    app.press_key("Control+k")?;
+    app.wait_for(PALETTE)?;
+    app.type_text(PALETTE, "Calendar")?;
+    app.press("role:option[Calendar]")?;
+    app.wait_for("Calendar workspace")?;
+    Ok(())
+}
+
+fn open_standalone_correspondence(app: &mut Headless) -> Result<(), String> {
+    app.wait_for("role:button[Contacts]")?;
+    app.press("role:button[Contacts]")?;
+    app.wait_for("role:button[Friend friend1@example.org]")?;
+    app.press("role:button[Friend friend1@example.org]")?;
+    app.wait_for("role:button[View all]")?;
+    app.press("role:button[View all]")?;
+    app.wait_for("Correspondence with friend1@example.org")?;
+    Ok(())
+}
+
+#[test]
+fn opening_settings_dismisses_a_standalone_mail_page_on_a_phone() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let _ = seed_phone_account(dir.path());
+    seed_phone_contact(dir.path());
+    let mut app = phone(dir.path());
+    open_standalone_correspondence(&mut app)?;
+    app.press_key("Control+,")?;
+    app.wait_for("role:tab[Accounts]")?;
+    if app
+        .screen()
+        .matches("text:Correspondence with friend1@example.org")?
+    {
+        return Err("The standalone page stayed over the settings".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn escape_closes_a_standalone_correspondence_page_on_a_phone() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let _ = seed_phone_account(dir.path());
+    seed_phone_contact(dir.path());
+    let mut app = phone(dir.path());
+    open_standalone_correspondence(&mut app)?;
+    app.press_key("escape")?;
+    app.wait_for_gone("text:Correspondence with friend1@example.org", GONE)?;
+    Ok(())
+}
+
+#[test]
+fn escape_with_a_mobile_composer_over_settings_closes_only_the_composer() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_configured_phone_account(dir.path());
+    let mut app = phone(dir.path());
+    app.wait_for("role:button[Settings]")?;
+    app.press_key("Control+,")?;
+    app.wait_for("role:tab[Accounts]")?;
+    app.press_key("Control+n")?;
+    app.wait_for("label:Subject")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("label:Subject", GONE)?;
+    app.wait_for("role:tab[Accounts]")?;
+    Ok(())
+}
+
+#[test]
+fn choosing_a_mailbox_dismisses_a_standalone_mail_page_on_a_phone() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let _ = seed_phone_account(dir.path());
+    seed_phone_contact(dir.path());
+    let mut app = phone(dir.path());
+    open_standalone_correspondence(&mut app)?;
+    app.press_key("Control+k")?;
+    app.wait_for("text:Type a command")?;
+    app.type_text("text:Type a command", "Sent")?;
+    app.press("role:option[Sent]")?;
+    app.wait_for("Messages you send show up here.")?;
+    if app
+        .screen()
+        .matches("text:Correspondence with friend1@example.org")?
+    {
+        return Err("The standalone page stayed over the mailbox".into());
+    }
+    Ok(())
+}
+
+/// Contacts stay open under the settings page; the new-message shortcut
+/// must follow the frontmost page, not the hidden contacts.
+#[test]
+fn a_phone_new_message_shortcut_follows_the_frontmost_page() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_configured_phone_account(dir.path());
+    let mut app = phone(dir.path());
+    app.wait_for("id:pane-sidebar >> text:Inbox")?;
+    app.press_key("Control+k")?;
+    app.wait_for("text:Type a command")?;
+    app.type_text("text:Type a command", "Contacts")?;
+    app.press("role:option[Contacts]")?;
+    app.wait_for("No contacts yet")?;
+    app.press_key("Control+,")?;
+    app.wait_for("role:tab[Accounts]")?;
+    app.press_key("Control+n")?;
+    app.wait_for("label:Subject")?;
+    Ok(())
+}
+
+/// Before the first account there is no mail to navigate to: the palette
+/// must not offer mailboxes that would only change hidden state.
+#[test]
+fn a_palette_before_the_first_account_offers_no_mail_navigation() -> Result<(), String> {
+    const PALETTE: &str = "text:Type a command";
+    let dir = tempdir().unwrap();
+    let mut app = phone(dir.path());
+    app.wait_for("Welcome to FluxMail")?;
+    app.press_key("Control+k")?;
+    app.wait_for(PALETTE)?;
+    if app.screen().count("role:option[Inbox]")? != 0
+        || app.screen().count("role:option[Sent]")? != 0
+    {
+        return Err("Mail navigation showed before the first account".into());
+    }
+    app.press_key("escape")?;
+    app.wait_for_gone(PALETTE, GONE)?;
+    drop(app);
+
+    SqliteStorage::open(&dir.path().join("fluxmail.sqlite"))
+        .unwrap()
+        .insert_account_with_identity(&NewAccount {
+            display_name: String::new(),
+            address: EmailAddress::parse("grace@example.org").unwrap(),
+        })
+        .unwrap();
+    let mut app = phone(dir.path());
+    app.wait_for("role:tab[Inbox]")?;
+    app.press_key("Control+k")?;
+    app.wait_for(PALETTE)?;
+    app.type_text(PALETTE, "Inbox")?;
+    app.wait_for("role:option[Inbox]")?;
+    Ok(())
+}
+
+/// A draft held under settings comes back after a new message is opened
+/// over the page and the stack switches back to it.
+#[test]
+fn a_phone_switches_back_to_a_held_composer_after_opening_a_new_one() -> Result<(), String> {
+    const SUBJECT: &str = "label:Subject";
+    const FIRST: &str = "First draft";
+    let dir = tempdir().unwrap();
+    seed_configured_phone_account(dir.path());
+    let mut app = phone(dir.path());
+    app.wait_for("role:button[Settings]")?;
+    app.press_key("Control+n")?;
+    app.wait_for(SUBJECT)?;
+    app.type_text(SUBJECT, FIRST)?;
+    app.press_key("Control+,")?;
+    app.wait_for("role:tab[Accounts]")?;
+    app.press_key("Control+n")?;
+    app.wait_for(SUBJECT)?;
+    if app.screen().input_text(SUBJECT)? != Some("") {
+        return Err("the new message should start empty".into());
+    }
+    app.press("role:button[Switch]")?;
+    app.wait_for(SUBJECT)?;
+    if app.screen().input_text(SUBJECT)? != Some(FIRST) {
+        return Err("the held draft did not show again over the settings page".into());
+    }
+    Ok(())
+}
+
+/// With contacts frontmost over a suspended composer, `mod+n` opens a new
+/// contact rather than a message.
+#[test]
+fn a_phone_new_contact_shortcut_follows_contacts_over_a_suspended_composer() -> Result<(), String> {
+    const PALETTE: &str = "text:Type a command";
+    const SUBJECT: &str = "label:Subject";
+    let dir = tempdir().unwrap();
+    seed_configured_phone_account(dir.path());
+    let mut app = phone(dir.path());
+    app.wait_for("id:pane-sidebar >> text:Inbox")?;
+    app.press_key("Control+n")?;
+    app.wait_for(SUBJECT)?;
+    app.type_text(SUBJECT, "Draft")?;
+    app.press_key("Control+k")?;
+    app.wait_for(PALETTE)?;
+    app.type_text(PALETTE, "Contacts")?;
+    app.press("role:option[Contacts]")?;
+    app.wait_for("No contacts yet")?;
+    app.press_key("Control+n")?;
+    app.wait_for("label:Display name")?;
+    if app.screen().matches(SUBJECT)? {
+        return Err("the shortcut opened a message instead of a contact".into());
+    }
+    Ok(())
 }

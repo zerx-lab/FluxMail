@@ -3,12 +3,17 @@
 #![cfg(test)]
 
 //! Accounts, driven as a user drives them, on the real engine and a real
-//! SQLite file: the first from the welcome, the others from the settings'
-//! accounts section, each through the dialog that adds one. Each test owns
-//! a data directory; nothing is shared.
+//! SQLite file: the dialog that adds one, from the welcome or the settings'
+//! accounts section, and the accounts the settings list. The tests' engine
+//! finds no servers, so the dialog always asks for them; accounts that must
+//! exist are kept in the database before the app starts. Each test owns a
+//! data directory; nothing is shared.
 
 use std::{fs, path::Path, time::Duration};
 
+use fluxmail_engine::Storage;
+use fluxmail_proto::{EmailAddress, NewAccount};
+use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Languages, Locale, Os};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, Headless};
@@ -19,7 +24,9 @@ const OTHER: &str = "role:button[Other email]";
 const GOOGLE_WAY: &str = "role:button[Google]";
 const DISPLAY_NAME: &str = "label:Display name";
 const ADDRESS: &str = "label:Email address";
+const CONTINUE: &str = "role:button[Continue]";
 const ADD: &str = "role:button[Add]";
+const NOT_FOUND: &str = "No server settings were found. Fill in the details below.";
 const ANY_REMOVE: &str = "role:button[/^Remove /]";
 const GOOGLE: &str = "role:button[Sign in with Google]";
 const EMPTY: &str = "No accounts yet";
@@ -48,7 +55,7 @@ fn open_form(app: &mut Headless) {
     app.wait_for(ADDRESS).unwrap();
 }
 
-/// Fills the form and presses Add.
+/// Fills the first step and presses Continue.
 fn submit(app: &mut Headless, display_name: &str, address: &str) {
     if !display_name.is_empty() {
         app.type_text(DISPLAY_NAME, display_name).unwrap();
@@ -56,18 +63,41 @@ fn submit(app: &mut Headless, display_name: &str, address: &str) {
     if !address.is_empty() {
         app.type_text(ADDRESS, address).unwrap();
     }
+    app.press(CONTINUE).unwrap();
+}
+
+/// Fills the servers the second step asks for with ones on this machine
+/// that refuse to connect, and presses Add.
+fn add_with_refusing_servers(app: &mut Headless) {
+    app.wait_for(NOT_FOUND).unwrap();
+    app.type_text("label:Password", "secret").unwrap();
+    app.type_text("label:Incoming host", "127.0.0.1").unwrap();
+    app.type_text("label:Outgoing host", "127.0.0.1").unwrap();
     app.press(ADD).unwrap();
 }
 
-/// Adds the first account from the welcome and opens the settings' accounts
-/// section from the mail's sidebar.
-fn settings_with(app: &mut Headless, display_name: &str, address: &str) {
-    open_form(app);
-    submit(app, display_name, address);
+/// Keeps `accounts` (display name, address) in the data directory, starts
+/// the app and opens the settings' accounts section from the mail's sidebar.
+fn settings_with(data_dir: &Path, accounts: &[(&str, &str)]) -> Headless {
+    {
+        let mut storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+        for (display_name, address) in accounts {
+            storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: (*display_name).to_owned(),
+                    address: EmailAddress::parse(address).unwrap(),
+                })
+                .unwrap();
+        }
+    }
+    let mut app = start(data_dir);
     app.wait_for(INBOX).unwrap();
     app.press("role:button[Settings]").unwrap();
     app.wait_for(ACCOUNTS_TAB).unwrap();
-    app.wait_for(&remove_button(address)).unwrap();
+    for (_, address) in accounts {
+        app.wait_for(&remove_button(address)).unwrap();
+    }
+    app
 }
 
 /// Opens the dialog from the accounts section, at the form for any other
@@ -105,7 +135,7 @@ fn the_dialog_goes_back_to_the_choice_and_closes() {
 }
 
 #[test]
-fn return_in_the_address_field_adds_the_first_account() {
+fn return_in_the_address_field_asks_for_the_servers_it_cannot_find() {
     let dir = tempdir().unwrap();
     let mut app = start(dir.path());
     open_form(&mut app);
@@ -113,9 +143,64 @@ fn return_in_the_address_field_adds_the_first_account() {
     app.type_text(ADDRESS, "grace@example.org").unwrap();
     app.submit(ADDRESS).unwrap();
 
-    app.wait_for(INBOX).unwrap();
-    app.wait_for_gone(WELCOME, GONE).unwrap();
-    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    app.wait_for(NOT_FOUND).unwrap();
+    app.wait_for("label:Password").unwrap();
+    app.wait_for("label:Incoming host").unwrap();
+    app.wait_for("label:Outgoing host").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Username").unwrap(),
+        Some("grace@example.org")
+    );
+    assert!(app.screen().shows("grace@example.org"));
+    assert_eq!(app.screen().count(INBOX).unwrap(), 0);
+
+    // Back keeps the address for another try.
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(CONTINUE).unwrap();
+    assert_eq!(
+        app.screen().input_text(ADDRESS).unwrap(),
+        Some("grace@example.org")
+    );
+}
+
+#[test]
+fn a_refused_sign_in_adds_no_account_and_keeps_the_form() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    open_form(&mut app);
+    submit(&mut app, "Grace", "grace@example.org");
+
+    add_with_refusing_servers(&mut app);
+
+    app.wait_for("role:alert").unwrap();
+    app.wait_for(ADD).unwrap();
+    assert!(app.screen().shows(WELCOME));
+    assert_eq!(app.screen().count(INBOX).unwrap(), 0);
+    assert_eq!(
+        app.screen().input_text("label:Password").unwrap(),
+        Some("secret")
+    );
+    drop(app);
+
+    // The account the engine added for the attempt is gone again.
+    let mut app = start(dir.path());
+    app.wait_for(WELCOME).unwrap();
+}
+
+#[test]
+fn a_missing_server_shows_the_field_it_needs() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    open_form(&mut app);
+    submit(&mut app, "", "grace@example.org");
+    app.wait_for(NOT_FOUND).unwrap();
+    app.type_text("label:Password", "secret").unwrap();
+
+    app.press(ADD).unwrap();
+
+    app.wait_for("Enter a valid incoming hostname or IP address without a port.")
+        .unwrap();
+    assert!(app.screen().shows(WELCOME));
 }
 
 #[test]
@@ -159,7 +244,7 @@ fn an_empty_address_asks_for_one() {
     let mut app = start(dir.path());
     open_form(&mut app);
 
-    app.press(ADD).unwrap();
+    app.press(CONTINUE).unwrap();
 
     app.wait_for("Enter an email address.").unwrap();
 }
@@ -171,6 +256,7 @@ fn a_too_long_display_name_is_refused_by_the_engine() {
     open_form(&mut app);
 
     submit(&mut app, &"n".repeat(129), "grace@example.org");
+    add_with_refusing_servers(&mut app);
 
     app.wait_for("The display name is longer than 128 characters.")
         .unwrap();
@@ -178,18 +264,14 @@ fn a_too_long_display_name_is_refused_by_the_engine() {
 }
 
 #[test]
-fn the_settings_list_the_accounts_and_the_dialog_closes_on_adding() {
+fn the_settings_list_the_accounts_by_name_or_address() {
     let dir = tempdir().unwrap();
-    let mut app = start(dir.path());
-    settings_with(&mut app, "Grace", "grace@example.org");
+    let app = settings_with(
+        dir.path(),
+        &[("Grace", "grace@example.org"), ("", "ada@example.org")],
+    );
     assert!(app.screen().shows("Grace"));
     assert!(!app.screen().shows(EMPTY));
-
-    // A blank name keeps the account nameless.
-    open_settings_form(&mut app);
-    submit(&mut app, " ", "ada@example.org");
-    app.wait_for(&remove_button("ada@example.org")).unwrap();
-    app.wait_for_gone(ADDRESS, GONE).unwrap();
 
     // A nameless account is listed by its address, shown once: the row's
     // title, with no detail line repeating it.
@@ -200,8 +282,7 @@ fn the_settings_list_the_accounts_and_the_dialog_closes_on_adding() {
 #[test]
 fn a_duplicate_address_is_refused_whatever_its_case() {
     let dir = tempdir().unwrap();
-    let mut app = start(dir.path());
-    settings_with(&mut app, "Grace", "grace@example.org");
+    let mut app = settings_with(dir.path(), &[("Grace", "grace@example.org")]);
 
     open_settings_form(&mut app);
     submit(&mut app, "Duplicate", "GRACE@example.org");
@@ -227,8 +308,7 @@ fn a_duplicate_address_is_refused_whatever_its_case() {
 #[test]
 fn removing_asks_first_and_the_last_one_leads_back_to_the_welcome() {
     let dir = tempdir().unwrap();
-    let mut app = start(dir.path());
-    settings_with(&mut app, "Grace", "grace@example.org");
+    let mut app = settings_with(dir.path(), &[("Grace", "grace@example.org")]);
 
     app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
     app.press(&remove_button("grace@example.org")).unwrap();
@@ -248,19 +328,6 @@ fn removing_asks_first_and_the_last_one_leads_back_to_the_welcome() {
     app.back().unwrap();
     app.wait_for(WELCOME).unwrap();
     app.wait_for_gone(ACCOUNTS_TAB, GONE).unwrap();
-}
-
-#[test]
-fn accounts_survive_a_restart() {
-    let dir = tempdir().unwrap();
-    {
-        let mut app = start(dir.path());
-        settings_with(&mut app, "Grace", "grace@example.org");
-    }
-
-    let mut app = start(dir.path());
-    app.wait_for(INBOX).unwrap();
-    assert!(!app.screen().shows(WELCOME));
 }
 
 #[test]
@@ -301,7 +368,7 @@ fn the_dialog_follows_the_language_while_an_error_shows() {
     app.wait_for("电子邮件地址必须恰好包含一个 @。").unwrap();
     app.wait_for("欢迎使用 FluxMail").unwrap();
     app.wait_for("label:电子邮件地址").unwrap();
-    app.wait_for("role:button[添加]").unwrap();
+    app.wait_for("role:button[继续]").unwrap();
     assert!(!app.screen().shows("An email address has exactly one @."));
     assert!(!app.screen().shows(WELCOME));
 }
@@ -309,11 +376,10 @@ fn the_dialog_follows_the_language_while_an_error_shows() {
 #[test]
 fn each_account_has_its_own_persisted_sync_interval_in_settings() {
     let dir = tempdir().unwrap();
-    let mut app = start(dir.path());
-    settings_with(&mut app, "Ada", "ada@example.com");
-    open_settings_form(&mut app);
-    submit(&mut app, "Bob", "bob@example.com");
-    app.wait_for(&remove_button("bob@example.com")).unwrap();
+    let mut app = settings_with(
+        dir.path(),
+        &[("Ada", "ada@example.com"), ("Bob", "bob@example.com")],
+    );
 
     app.press("role:button[Sync interval for ada@example.com]")
         .unwrap();

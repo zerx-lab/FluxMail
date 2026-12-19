@@ -13,7 +13,7 @@ use crate::{
     ui::{self, Variant},
 };
 
-use super::{Operation, cancel, compact, dialog};
+use super::{Operation, cancel, dialog};
 
 pub(super) fn edit_name(
     store: Store,
@@ -264,7 +264,7 @@ pub(super) fn preview(
             && preview.error().is_none()
             && review.with(|value| value.as_ref().is_some_and(Review::ready))
     };
-    let compact = compact();
+    let compact = ui::is_compact();
     let rows = move || {
         nsh_core::element::list(
             move || preview.with(|preview| preview.map_or(0, |preview| preview.rows.len())),

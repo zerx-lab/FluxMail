@@ -59,14 +59,41 @@ fn phone(data_dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-/// Adds the first account from the welcome, through the dialog, and waits
-/// for the mail.
-fn add_first_account(app: &mut Headless) {
-    app.wait_for(WELCOME).unwrap();
-    app.press(OTHER).unwrap();
-    app.type_text(ADDRESS, "grace@example.org").unwrap();
-    app.press(ADD).unwrap();
-    app.wait_for(INBOX).unwrap();
+/// The app on an Android tablet held sideways, with room for its columns.
+fn tablet(data_dir: &Path) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1024.0), px(768.0)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(data_dir.to_owned());
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Pad;
+    Headless::start(config).unwrap()
+}
+
+/// Keeps the first account in the data directory before the app starts:
+/// adding one through the dialog signs in with its servers, which these
+/// tests have none of.
+fn add_first_account(data_dir: &Path) {
+    seed_accounts(data_dir, &["grace@example.org"]);
+}
+
+/// Keeps accounts of `addresses`, in order, in the data directory before
+/// the app starts.
+fn seed_accounts(data_dir: &Path, addresses: &[&str]) {
+    use fluxmail_engine::Storage;
+    use fluxmail_proto::{EmailAddress, NewAccount};
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    let mut storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+    for address in addresses {
+        storage
+            .insert_account_with_identity(&NewAccount {
+                display_name: String::new(),
+                address: EmailAddress::parse(address).unwrap(),
+            })
+            .unwrap();
+    }
 }
 
 fn bounds(screen: &Screen, selector: &str) -> Bounds<Points> {
@@ -97,17 +124,20 @@ fn holds_no_page(screen: &Screen) -> bool {
 }
 
 #[test]
-fn the_first_account_turns_the_welcome_into_the_mail() {
+fn an_account_turns_the_welcome_into_the_mail() {
     let dir = tempdir().unwrap();
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     app.wait_for(WELCOME).unwrap();
     let mail_tab = bounds(app.screen(), MAIL_TAB);
     assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
     assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
+    assert!(!app.screen().matches("role:button[All accounts]").unwrap());
+    drop(app);
 
-    add_first_account(&mut app);
-
-    app.wait_for_gone(WELCOME, GONE).unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+    assert!(!app.screen().shows(WELCOME));
     let toggle = bounds(app.screen(), HIDE_SIDEBAR);
     let search = bounds(app.screen(), SEARCH);
     let mail_tab_now = bounds(app.screen(), MAIL_TAB);
@@ -124,21 +154,83 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
     app.wait_for("No messages").unwrap();
     assert!(app.screen().shows("Ask anything."));
     // The sidebar, the mailbox (with filter bar) and the reader side by side;
-    // account switching stays left of the folder pane.
-    assert!(app.screen().shows("All accounts"));
+    // the accounts are on the rail, left of the folder pane, every account's
+    // mail first and chosen.
     assert!(app.screen().matches("role:button[New message]").unwrap());
     assert!(app.screen().shows("Unread"));
     assert!(app.screen().shows("Starred"));
-    assert!(app.screen().matches("role:button[All accounts]").unwrap());
+    let all = bounds(app.screen(), "role:button[All accounts]");
     let account = bounds(app.screen(), "role:button[grace@example.org]");
     let sidebar = bounds(app.screen(), "id:pane-sidebar");
-    assert!(account.origin.x >= sidebar.origin.x);
-    assert!(account.origin.x + account.size.width <= sidebar.origin.x + sidebar.size.width);
+    assert!(app.screen().selected("role:button[All accounts]").unwrap());
+    assert!(all.bottom() <= account.top());
+    assert!(account.origin.x + account.size.width <= sidebar.origin.x);
     assert!(
-        app.screen()
+        !app.screen()
             .matches("id:pane-sidebar >> text:grace@example.org")
             .unwrap()
     );
+    // Choosing the account shows its folders in the sidebar.
+    app.press("role:button[grace@example.org]").unwrap();
+    app.wait_for("id:pane-sidebar >> text:grace@example.org")
+        .unwrap();
+    assert!(
+        app.screen()
+            .selected("role:button[grace@example.org]")
+            .unwrap()
+    );
+    assert!(!app.screen().selected("role:button[All accounts]").unwrap());
+}
+
+#[test]
+fn many_accounts_fold_on_the_rail_and_unfold_on_request() {
+    let dir = tempdir().unwrap();
+    let addresses: Vec<String> = (1..=7).map(|n| format!("user{n}@example.org")).collect();
+    let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+    seed_accounts(dir.path(), &addresses);
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+    let account = |address: &str| format!("role:button[{address}]");
+    let unfold = "role:button[Show 3 more accounts]";
+
+    app.wait_for(unfold).unwrap();
+    for address in &addresses[..4] {
+        assert!(
+            app.screen().matches(&account(address)).unwrap(),
+            "{address}"
+        );
+    }
+    for address in &addresses[4..] {
+        assert!(
+            !app.screen().matches(&account(address)).unwrap(),
+            "{address}"
+        );
+    }
+    assert_eq!(
+        app.screen().accessibility_state(unfold).unwrap().expanded,
+        Some(false)
+    );
+
+    app.press(unfold).unwrap();
+    app.wait_for(&account("user7@example.org")).unwrap();
+    for address in &addresses {
+        assert!(
+            app.screen().matches(&account(address)).unwrap(),
+            "{address}"
+        );
+    }
+    // Folding again keeps the account whose mail shows out of the fold.
+    app.press(&account("user6@example.org")).unwrap();
+    app.press("role:button[Fold accounts]").unwrap();
+    app.wait_for("role:button[Show 2 more accounts]").unwrap();
+    assert!(app.screen().matches(&account("user6@example.org")).unwrap());
+    assert!(
+        app.screen()
+            .selected(&account("user6@example.org"))
+            .unwrap()
+    );
+    assert!(!app.screen().matches(&account("user5@example.org")).unwrap());
+    assert!(!app.screen().matches(&account("user7@example.org")).unwrap());
 }
 
 #[test]
@@ -147,9 +239,11 @@ fn the_desktop_window_leaves_its_glass_uncovered() {
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     app.wait_for(WELCOME).unwrap();
     assert!(holds_no_page(app.screen()));
+    drop(app);
 
-    add_first_account(&mut app);
-    app.wait_for_gone(WELCOME, GONE).unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
     assert!(holds_no_page(app.screen()));
     let alpha = |pane| {
         app.screen()
@@ -172,8 +266,9 @@ fn the_desktop_window_leaves_its_glass_uncovered() {
 #[test]
 fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
 
     app.press(SENT).unwrap();
     app.wait_for("Messages you send show up here.").unwrap();
@@ -262,9 +357,7 @@ fn unified_spam_combines_accounts_and_excludes_inbox() -> Result<(), String> {
     if app.screen().shows("Grace’s spam") {
         return Err("Another account's spam appeared in Ada's folder".into());
     }
-    app.press("id:account-scope")?;
-    app.wait_for("text:All accounts")?;
-    app.press("text:All accounts")?;
+    app.press("role:button[All accounts]")?;
     app.wait_for(INBOX)?;
     app.press(JUNK)?;
     app.wait_for("Ada’s spam")?;
@@ -279,8 +372,9 @@ fn unified_spam_combines_accounts_and_excludes_inbox() -> Result<(), String> {
 #[test]
 fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
     app.press(SENT).unwrap();
     app.wait_for("Messages you send show up here.").unwrap();
     app.set_environment("reduce motion", |env| env.reduce_motion = true)
@@ -328,8 +422,9 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
 #[test]
 fn the_settings_open_as_a_tab_and_close_with_it() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
     let mail_tab = bounds(app.screen(), MAIL_TAB);
     let mail_target = app.screen().press_target(MAIL_TAB).unwrap().unwrap();
 
@@ -373,8 +468,9 @@ fn closing_the_tab_shown_shows_the_one_before_it_then_closes_the_window() {
     for (os, primary) in [(Os::MacOs, "Meta"), (Os::Windows, "Control")] {
         let close = format!("{primary}+w");
         let dir = tempdir().unwrap();
+        add_first_account(dir.path());
         let mut app = desktop(os, 1200.0, dir.path());
-        add_first_account(&mut app);
+        app.wait_for(INBOX).unwrap();
 
         app.press_key(&format!("{primary}+,")).unwrap();
         app.wait_for("role:tab[Accounts]").unwrap();
@@ -398,8 +494,9 @@ fn closing_the_tab_shown_shows_the_one_before_it_then_closes_the_window() {
 #[test]
 fn the_command_palette_runs_a_command_and_closes() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
 
     app.press(SEARCH).unwrap();
     app.wait_for(PALETTE_SEARCH).unwrap();
@@ -426,8 +523,9 @@ fn the_command_palette_runs_a_command_and_closes() {
 #[test]
 fn activity_rail_keeps_navigation_at_the_top_and_settings_at_the_bottom() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
     let rail = |screen: &Screen, control: &str| {
         bounds(screen, &format!("role:tablist[Places] >> {control}"))
     };
@@ -441,22 +539,31 @@ fn activity_rail_keeps_navigation_at_the_top_and_settings_at_the_bottom() {
         let appearance = rail(screen, "role:button[Appearance]");
         let settings = rail(screen, "role:tab[Settings]");
         let sidebar = bounds(screen, "id:pane-sidebar");
-        let compose = bounds(screen, "id:pane-sidebar >> role:button[New message]");
-        assert_eq!(write.center().y, compose.center().y);
-        assert!(add.bottom() < sidebar.center().y && light.top() > sidebar.center().y);
+        // Writing has one place on the desktops: the rail.
+        assert!(
+            !screen
+                .matches("id:pane-sidebar >> role:button[New message]")
+                .unwrap()
+        );
+        // The accounts and the way to add one sit under the places, the
+        // tools at the foot.
+        let all = rail(screen, "role:button[All accounts]");
+        let account = rail(screen, "role:button[grace@example.org]");
+        assert!(all.bottom() <= account.top() && account.bottom() <= add.top());
+        assert!(add.bottom() < light.top() && light.top() > sidebar.center().y);
         assert!(light.bottom() <= dark.top() && dark.bottom() < appearance.top());
         assert!(appearance.bottom() < settings.top());
         assert_eq!(
             sidebar.bottom() - settings.bottom(),
             write.top() - sidebar.top()
         );
-        for control in [add, light, dark, appearance, settings] {
+        for control in [all, account, add, light, dark, appearance, settings] {
             assert_eq!(control.center().x, write.center().x);
         }
     }
     // Tab through the title bar and Write to the active Mail tab. A
     // pointer press alone doesn't put keyboard focus on the tab list.
-    app.press_keys(&["tab"; 8]).unwrap();
+    app.press_keys(&["tab"; 6]).unwrap();
     app.press_key("up").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
     app.press_key("home").unwrap();
@@ -467,32 +574,47 @@ fn activity_rail_keeps_navigation_at_the_top_and_settings_at_the_bottom() {
 }
 
 #[test]
-fn the_activity_rail_adds_an_account_through_the_dialog() {
+fn the_activity_rail_adds_an_account_only_once_it_signs_in() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
 
     app.press("role:button[Add account] >> nth=0").unwrap();
     app.press(OTHER).unwrap();
     app.type_text(ADDRESS, "ada@example.org").unwrap();
+    app.press("role:button[Continue]").unwrap();
+    // Nothing is found, so the servers are asked for at once.
+    app.wait_for("No server settings were found. Fill in the details below.")
+        .unwrap();
+    app.type_text("label:Password", "secret").unwrap();
+    app.type_text("label:Incoming host", "127.0.0.1").unwrap();
+    app.type_text("label:Outgoing host", "127.0.0.1").unwrap();
     app.press(ADD).unwrap();
 
-    app.wait_for("role:button[ada@example.org]").unwrap();
-    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    // The servers refuse the sign-in: the form stays, and so does no account.
+    app.wait_for("role:alert").unwrap();
+    app.wait_for(ADD).unwrap();
+    assert!(app.screen().matches("label:Password").unwrap());
+    assert!(
+        !app.screen()
+            .matches("role:button[ada@example.org]")
+            .unwrap()
+    );
     assert!(
         app.screen()
             .matches("role:button[grace@example.org]")
             .unwrap()
     );
-    assert!(app.screen().matches("role:button[All accounts]").unwrap());
 }
 
 #[test]
 fn the_columns_open_again_at_the_widths_they_were_dragged_to() {
     let dir = tempdir().unwrap();
     let dragged = {
+        add_first_account(dir.path());
         let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-        add_first_account(&mut app);
+        app.wait_for(INBOX).unwrap();
         let (sidebar, list) = (handle_x(app.screen(), 0), handle_x(app.screen(), 1));
 
         // A narrower sidebar takes the list along; then a wider list.
@@ -548,8 +670,9 @@ fn the_columns_open_again_at_the_widths_they_were_dragged_to() {
 #[test]
 fn oversized_drag_and_window_resize_keep_both_center_columns_usable() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
     let list = "id:pane-mailbox";
     let reader = "id:pane-reader";
     let drag = |app: &mut Headless, index: usize, dx: f32| {
@@ -600,8 +723,9 @@ fn oversized_drag_and_window_resize_keep_both_center_columns_usable() {
 #[test]
 fn a_phone_shows_one_column_and_the_way_back() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = phone(dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
     assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
     assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
     assert!(!app.screen().shows("No messages"));
@@ -621,8 +745,9 @@ fn a_phone_shows_one_column_and_the_way_back() {
 #[test]
 fn a_phone_opens_the_settings_over_the_sidebar() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = phone(dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
 
     app.press(SETTINGS).unwrap();
 
@@ -635,10 +760,73 @@ fn a_phone_opens_the_settings_over_the_sidebar() {
 }
 
 #[test]
+fn a_tablet_opens_the_settings_over_the_whole_window() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = tablet(dir.path());
+    app.wait_for(INBOX).unwrap();
+
+    app.press(SETTINGS).unwrap();
+    app.wait_for("role:tab[Accounts]").unwrap();
+    // Not squeezed into the sidebar's column: the mail under the page is
+    // out of sight, and the sections sit in a column centred on the window.
+    assert!(!app.screen().matches(INBOX).unwrap());
+    assert_eq!(app.screen().count("role:button[Back]").unwrap(), 1);
+    let segmented = bounds(app.screen(), "role:tablist[Settings]");
+    let centre = segmented.origin.x.0 + segmented.size.width.0 / 2.0;
+    assert!((centre - 512.0).abs() < 1.0, "{segmented:?}");
+
+    app.press("role:button[Back]").unwrap();
+    app.wait_for_gone("role:tab[Accounts]", GONE).unwrap();
+    app.wait_for(INBOX).unwrap();
+}
+
+#[test]
+fn a_tablet_shows_a_contact_beside_the_contacts() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = tablet(dir.path());
+    app.wait_for(INBOX).unwrap();
+
+    app.press("role:button[Contacts]").unwrap();
+    // The card's place shows beside the list, not pushed over it.
+    app.wait_for("Select a contact").unwrap();
+    assert!(app.screen().shows("No contacts yet"));
+
+    app.back().unwrap();
+    app.wait_for_gone("Select a contact", GONE).unwrap();
+    app.wait_for(INBOX).unwrap();
+}
+
+#[test]
+fn a_keyboard_on_a_tablet_reaches_the_commands() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = tablet(dir.path());
+    app.wait_for(INBOX).unwrap();
+
+    app.press_key("Control+,").unwrap();
+    app.wait_for("role:tab[Accounts]").unwrap();
+
+    // Asking for mail from the palette steps the settings aside.
+    app.press_key("Control+k").unwrap();
+    app.wait_for(PALETTE_SEARCH).unwrap();
+    // The system owns a tablet's window: nothing closes it or a tab.
+    assert_eq!(app.screen().count("role:option[Close tab]").unwrap(), 0);
+    assert_eq!(app.screen().count("role:option[Close window]").unwrap(), 0);
+    app.type_text(PALETTE_SEARCH, "Sent").unwrap();
+    app.press("role:option[Sent]").unwrap();
+    app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
+    app.wait_for_gone("role:tab[Accounts]", GONE).unwrap();
+    app.wait_for("Messages you send show up here.").unwrap();
+}
+
+#[test]
 fn the_titlebar_task_bell_opens_the_task_panel() {
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
 
     app.press("role:button[Tasks & notifications]").unwrap();
     app.wait_for("No active tasks").unwrap();
@@ -650,8 +838,9 @@ fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
     use std::sync::{Arc, Mutex};
 
     let dir = tempdir().unwrap();
+    add_first_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+    app.wait_for(INBOX).unwrap();
 
     type FrameBatch = Vec<(bool, f32, f32)>;
     let recorded_batches: Arc<Mutex<Vec<FrameBatch>>> = Arc::new(Mutex::new(Vec::new()));
@@ -698,4 +887,340 @@ fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
             .any(|&(anim, x, w)| anim && x == 0.0 && w > 200.0)),
         "expected expand to animate sidebar shell back to its expanded width"
     );
+}
+
+/// Placements of the pages over the mail, local fixtures, and the reading
+/// pane's grid, kept in one module so they stay self-contained.
+mod over_page_regressions {
+    use super::*;
+
+    use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+    use fluxmail_proto::{
+        AccountId, Auth, Correspondent, EmailAddress, Endpoint, MailboxId, MailboxRole,
+        MessageFlags, NewAccount, Pop3Retention, Pop3Settings, Security, ServerSettings,
+    };
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    fn seed(data: &Path, server: bool, messages: &[(&str, &str)]) {
+        let mut storage = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+        let address = "ada@example.org";
+        let (account, _) = storage
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Ada".to_owned(),
+                address: EmailAddress::parse(address).unwrap(),
+            })
+            .unwrap();
+        let account: AccountId = account.id;
+        let inbox: MailboxId = if server {
+            let endpoint = |port| Endpoint {
+                host: "127.0.0.1".to_owned(),
+                port,
+                security: Security::Tls,
+            };
+            storage
+                .set_account_settings(
+                    account,
+                    &ServerSettings::Pop3(Pop3Settings {
+                        incoming: endpoint(995),
+                        outgoing: endpoint(465),
+                        username: address.to_owned(),
+                        auth: Auth::Password,
+                        retention: Pop3Retention::Keep,
+                        sieve: None,
+                    }),
+                )
+                .unwrap();
+            storage
+                .create_local_mailbox(account, vec!["Inbox".to_owned()], MailboxRole::Inbox)
+                .unwrap()
+                .mailbox
+                .id
+        } else {
+            storage
+                .insert_mailbox(
+                    account,
+                    &MailboxRecord {
+                        remote: "INBOX".to_owned(),
+                        path: vec!["INBOX".to_owned()],
+                        role: MailboxRole::Inbox,
+                        subscribed: true,
+                        selectable: true,
+                        parent_remote: None,
+                    },
+                )
+                .unwrap()
+                .mailbox
+                .id
+        };
+        if !messages.is_empty() {
+            let rows = messages
+                .iter()
+                .enumerate()
+                .map(|(index, (subject, body))| {
+                    let uid = u32::try_from(index + 1).unwrap_or(1);
+                    NewMessage {
+                        uid,
+                        subject: (*subject).to_owned(),
+                        date: 1_700_000_000 + i64::from(uid),
+                        from: Some(Correspondent {
+                            name: Some("Observatory".to_owned()),
+                            address: "observatory@example.org".to_owned(),
+                        }),
+                        flags: MessageFlags {
+                            seen: true,
+                            ..MessageFlags::default()
+                        },
+                        raw: Some(
+                            format!(
+                                "From: Observatory <observatory@example.org>\r\n\
+                                 To: Ada <ada@example.org>\r\n\
+                                 Subject: {subject}\r\n\
+                                 MIME-Version: 1.0\r\n\
+                                 Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                                 {body}"
+                            )
+                            .into_bytes(),
+                        ),
+                        ..NewMessage::default()
+                    }
+                })
+                .collect();
+            storage.insert_messages(inbox, rows).unwrap();
+        }
+    }
+
+    #[test]
+    fn escape_closes_a_wide_settings_page_without_clearing_mail_selection() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        seed(
+            dir.path(),
+            false,
+            &[
+                ("First message", "First body."),
+                ("Second message", "Second body."),
+            ],
+        );
+        let mut app = tablet(dir.path());
+        app.wait_for("Second message")?;
+        app.press("role:button[Select messages]")?;
+        app.press("role:checkbox[/First message/]")?;
+        app.wait_for("1 selected")?;
+        app.press(SETTINGS)?;
+        app.wait_for("role:tab[Accounts]")?;
+        app.press_key("escape")?;
+        app.wait_for_gone("role:tab[Accounts]", GONE)?;
+        app.wait_for("1 selected")?;
+        if app.screen().matches("role:button[Select messages]")? {
+            return Err("Escape cleared the mail selection behind the settings page".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn growing_a_phone_settings_page_moves_it_over_the_whole_window() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        add_first_account(dir.path());
+        let mut app = phone(dir.path());
+        app.wait_for(INBOX).unwrap();
+        app.press(SETTINGS)?;
+        app.wait_for("role:tab[Accounts]")?;
+        app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
+        app.wait_until(
+            "the settings page centred over the window",
+            GONE,
+            |screen| {
+                screen
+                    .layout("role:tablist[Settings]")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|layout| {
+                        let bounds = layout.bounds;
+                        let centre = bounds.origin.x.0 + bounds.size.width.0 / 2.0;
+                        (centre - 512.0).abs() < 1.0
+                    })
+            },
+        )?;
+        app.wait_for("role:tab[Accounts]")?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_settings_section_survives_the_placement_change() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), true, &[("First message", "First body.")]);
+        let mut app = tablet(dir.path());
+        app.wait_for(INBOX)?;
+        app.press(SETTINGS)?;
+        app.wait_for("role:tab[Accounts]")?;
+        app.press("role:tab[Mail rules]")?;
+        app.wait_for("label:Reply message")?;
+        app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+        app.wait_for("role:tab[Mail rules]")?;
+        app.wait_for("label:Reply message")?;
+        Ok(())
+    }
+
+    const FIRST_ROW: &str = "id:pane-mailbox >> role:button[/First message/]";
+
+    fn pane_at(screen: &Screen, selector: &str) -> Option<(f32, f32, f32)> {
+        let grid = screen.layout("id:reader-split").ok()??.bounds;
+        let pane = screen.layout(selector).ok()??.bounds;
+        Some((
+            (pane.origin.x - grid.origin.x).0 / grid.size.width.0,
+            (pane.origin.y - grid.origin.y).0 / grid.size.height.0,
+            pane.size.width.0 / grid.size.width.0,
+        ))
+    }
+
+    fn hidden(screen: &Screen, selector: &str) -> bool {
+        screen
+            .layout(selector)
+            .ok()
+            .flatten()
+            .is_none_or(|layout| layout.hidden)
+    }
+
+    fn drag_row_to_reader(app: &mut Headless, row: usize, x: f32, y: f32) {
+        let handle = format!("id:mail-row-handle >> nth={row}");
+        let handle_bounds = bounds(app.screen(), &handle);
+        let start = handle_bounds.center();
+        let pane = bounds(app.screen(), "id:reader-split");
+        let end = point(
+            pane.origin.x + pane.size.width * x,
+            pane.origin.y + pane.size.height * y,
+        );
+        app.drag(
+            &handle,
+            point(end.x - start.x, end.y - start.y),
+            DragOptions::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn selecting_a_message_while_a_pane_is_maximized_restores_the_grid() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        seed(
+            dir.path(),
+            false,
+            &[
+                ("First message", "First body."),
+                ("Second message", "Second body."),
+                ("Third message", "Third body."),
+            ],
+        );
+        let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+        app.wait_for("Third body.")?;
+        drag_row_to_reader(&mut app, 1, 0.9, 0.5);
+        app.wait_for("id:reader-beside >> Second body.")?;
+        app.wait_until("the pane on the right", GONE, |screen| {
+            pane_at(screen, "id:reader-beside").is_some_and(|(x, _, _)| x > 0.3)
+        })?;
+        app.press("id:reader-beside >> role:button[Maximize pane]")?;
+        app.wait_until("the pane beside filling the reader", GONE, |screen| {
+            pane_at(screen, "id:reader-beside")
+                .is_some_and(|(x, _, width)| x < 0.01 && width > 0.99)
+        })?;
+        if !hidden(app.screen(), "id:reader-main") {
+            return Err("the main pane was not hidden while the side filled the grid".into());
+        }
+        app.press(FIRST_ROW)?;
+        app.wait_until("the main pane back beside it", GONE, |screen| {
+            !hidden(screen, "id:reader-main")
+        })?;
+        app.wait_for("id:reader-main >> First body.")?;
+        if hidden(app.screen(), "id:reader-beside") {
+            return Err("restoring the grid hid the side pane".into());
+        }
+        app.wait_for("id:reader-beside >> Second body.")?;
+        app.press("id:reader-beside >> role:button[Maximize pane]")?;
+        app.wait_until("the pane beside filling the reader again", GONE, |screen| {
+            hidden(screen, "id:reader-main")
+        })?;
+        app.press(FIRST_ROW)?;
+        app.wait_until("the main pane back for the selected row", GONE, |screen| {
+            !hidden(screen, "id:reader-main")
+        })?;
+        app.wait_for("id:reader-main >> First body.")?;
+        app.press_key("cmd+w")?;
+        app.wait_for_gone("id:reader-beside", GONE)?;
+        app.wait_for("id:reader-main >> Second body.")?;
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_main_pane_keeps_the_promoted_quick_reply_draft() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        seed(
+            dir.path(),
+            false,
+            &[
+                ("First message", "First body."),
+                ("Second message", "Second body."),
+            ],
+        );
+        let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+        app.wait_for("Second body.")?;
+        drag_row_to_reader(&mut app, 1, 0.9, 0.5);
+        app.wait_for("id:reader-beside >> First body.")?;
+        app.type_text("id:reader-beside >> label:Quick reply…", "Keep this draft")?;
+        app.press("id:reader-main >> role:button[More reading options]")?;
+        app.press_key("escape")?;
+        app.wait_for("id:reader-main >> id:reader-focus")?;
+        app.press_key("cmd+w")?;
+        app.wait_for_gone("id:reader-beside", GONE)?;
+        app.wait_for("id:reader-main >> First body.")?;
+        let draft = app
+            .screen()
+            .input_text("id:reader-main >> label:Quick reply…")?;
+        if draft != Some("Keep this draft") {
+            return Err(format!(
+                "the promoted reader lost its quick reply draft: {draft:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrowing_to_compact_reveals_the_sidebar_under_an_open_page() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), false, &[("First message", "First body.")]);
+        let mut app = phone(dir.path());
+        app.wait_for(INBOX)?;
+        app.press(INBOX)?;
+        app.wait_for("First message")?;
+        app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
+        app.press_key("Control+,")?;
+        app.wait_for("role:tab[Accounts]")?;
+        app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+        app.wait_for("role:tab[Accounts]")?;
+        Ok(())
+    }
+
+    #[test]
+    fn dismissing_the_contact_editor_from_the_palette_rearms_escape_and_back() -> Result<(), String>
+    {
+        let dir = tempdir().unwrap();
+        add_first_account(dir.path());
+        let mut app = tablet(dir.path());
+        app.wait_for(INBOX)?;
+        for dismiss_with_back in [false, true] {
+            app.press_key("Control+k")?;
+            app.wait_for(PALETTE_SEARCH)?;
+            app.type_text(PALETTE_SEARCH, "New contact")?;
+            app.press("role:option[New contact…]")?;
+            app.wait_for("role:button[Cancel]")?;
+            app.press("role:button[Cancel]")?;
+            app.wait_for_gone("role:button[Cancel]", GONE)?;
+            app.wait_for("No contacts yet")?;
+            if dismiss_with_back {
+                app.back()?;
+            } else {
+                app.press_key("escape")?;
+            }
+            app.wait_for_gone("No contacts yet", GONE)?;
+            app.wait_for(INBOX)?;
+        }
+        Ok(())
+    }
 }

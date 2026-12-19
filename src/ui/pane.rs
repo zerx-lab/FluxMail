@@ -72,7 +72,7 @@ pub(crate) fn pane<T: Fn() -> String + Copy + 'static>(surface: PaneSurface, tit
 /// compact window off the desktops (whose columns all stay, however
 /// narrow the window) and outside iOS, whose split view goes back itself.
 fn shows_back() -> bool {
-    !is_desktop() && horizontal_size_class() == SizeClass::Compact && os() != Os::Ios
+    super::is_compact() && os() != Os::Ios
 }
 
 impl<T: Fn() -> String + Copy + 'static> Pane<T> {
@@ -109,7 +109,9 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 
     /// Pages pushed over the column off the desktops, where the column is
-    /// a navigation stack. The desktops push none.
+    /// a navigation stack: the sidebar and the welcome hold the settings,
+    /// contacts and extension pages here, as does a standalone module with
+    /// no app root. The desktops push none.
     pub(crate) fn over(mut self, pages: impl IntoElement) -> Self {
         self.over = Some(pages.into_element());
         self
@@ -160,6 +162,9 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
                 .child(header_titles(desktop.then_some(title), subtitle))
                 .child(actions)
         });
+        // The footer sits at the window's bottom edge: keep it above the
+        // phone's home indicator or navigation bar so it stays pressable.
+        let footer = footer.map(|footer| view().pb_safe_area_plus(px(0.0)).child(footer));
         let body = view()
             .flex_1()
             .min_h(px(0.0))

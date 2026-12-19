@@ -214,3 +214,71 @@ fn android_opens_selected_contact_without_an_email_account() -> Result<(), Strin
     app.wait_for("Friend 001")?;
     Ok(())
 }
+
+fn tablet(dir: &Path) -> Headless {
+    let mut cfg = EngineConfig {
+        viewport: Size::new(px(1024.0), px(768.0)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    cfg.data_dir = Some(dir.to_owned());
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Pad;
+    Headless::start(cfg).unwrap()
+}
+
+#[test]
+fn a_tablet_contact_detail_has_one_reactive_more_menu() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = tablet(dir.path());
+    app.wait_for("Welcome to FluxMail")?;
+    app.press("role:button[Contacts]")?;
+    app.wait_for("Friend 001")?;
+    if app.screen().count("role:button[More contact actions]")? != 1 {
+        return Err("tablet contact detail duplicated the directory's More menu".into());
+    }
+    app.press("role:button[Friend 001 friend1@example.org]")?;
+    app.wait_for("Private note 1")?;
+    if app.screen().count("role:button[More contact actions]")? != 1 {
+        return Err("selected tablet contact duplicated the More menu".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn resizing_tablet_contacts_to_compact_shows_a_usable_detail() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = tablet(dir.path());
+    app.wait_for("Welcome to FluxMail")?;
+    app.press("role:button[Contacts]")?;
+    app.wait_for("Friend 001")?;
+    app.press("role:button[Friend 001 friend1@example.org]")?;
+    app.wait_for("Private note 1")?;
+    app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+    app.wait_until(
+        "the card shown over the directory",
+        Duration::from_secs(5),
+        |screen| {
+            screen
+                .layout("role:button[Friend 001 friend1@example.org]")
+                .ok()
+                .flatten()
+                .is_none_or(|layout| layout.hidden)
+        },
+    )?;
+    app.wait_for("Private note 1")?;
+    let edit = "role:button[Edit contact…]";
+    let button = app
+        .screen()
+        .layout(edit)?
+        .ok_or("compact contact detail has no Edit action")?
+        .bounds;
+    if button.size.width.0 <= 0.0 || button.origin.x.0 + button.size.width.0 > 500.0 {
+        return Err(format!("compact contact detail is unusable: {button:?}"));
+    }
+    app.back()?;
+    app.wait_for_gone("Private note 1", Duration::from_secs(5))?;
+    app.wait_for("Friend 001")?;
+    Ok(())
+}

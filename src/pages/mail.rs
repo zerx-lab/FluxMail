@@ -11,19 +11,19 @@ use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
 use super::{
-    compose::mobile_compose_dialog,
     confirm_remove_account,
     mail_list::{
         ensure_mail_workspace, mail_list_surface, provide_mail_workspace, split_reader_surface,
     },
     mail_reader::mail_reader_surface,
-    settings::mobile_over_pages,
     tasks::outbox_dialog,
 };
 use crate::{
-    extensions::{SlotId, SurfaceId, ensure_extensions},
+    extensions::{
+        ActivityPlacement, Extensions, SlotId, SurfaceId, WorkspaceRegistration, ensure_extensions,
+    },
     i18n::tr,
-    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
+    nav::{AddStep, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{
         ColumnLayout, Preferences, Store, folders::visible_in_sidebar, use_preferences, use_store,
     },
@@ -53,6 +53,9 @@ fn mail_view() -> impl IntoElement {
     let layout =
         is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
     let ws = provide_mail_workspace(layout);
+    let outbox = ws.outbox;
+    effect(move || nav.set_outbox_dialog_open(outbox.get()));
+    cleanup(move || nav.set_outbox_dialog_open(false));
     let columns = if let Some(layout) = layout {
         ui::desktop_mail_columns(
             layout,
@@ -74,8 +77,39 @@ fn mail_view() -> impl IntoElement {
         .flex_1()
         .min_h(px(0.0))
         .child(columns)
-        .child(mobile_compose_dialog(nav.mobile_compose()))
         .child(outbox_dialog(ws.outbox))
+}
+
+/// The extension workspaces off the desktops, where the activity rail's
+/// places are rows in the sidebar's scrolling content: those the rail shows
+/// at its top first, then those at its foot. Keyed by registration so a
+/// hot-reloaded workspace swaps its row instead of keeping its old glyph.
+fn workspace_places(nav: Nav, extensions: Extensions) -> impl IntoElement {
+    let placed = move || {
+        let mut places = extensions
+            .workspaces()
+            .into_iter()
+            .filter(|ws| ws.placement != ActivityPlacement::Hidden)
+            .collect::<Vec<_>>();
+        places.sort_by_key(|ws| ws.placement != ActivityPlacement::Top);
+        places
+    };
+    when(
+        move || !placed().is_empty(),
+        move || {
+            view()
+                .child(ui::sidebar_heading(tr("sidebar.workspaces"), None))
+                .child(each(
+                    placed,
+                    |ws: &WorkspaceRegistration| ws.reg_id,
+                    move |ws, _| {
+                        let (id, glyph) = ws.with_untracked(|ws| (ws.id, ws.icon));
+                        ui::sidebar_row(glyph, move || ws.with(|ws| ws.label.resolve()), || false)
+                            .on_press(move || nav.activate(Tab::Extension(id)))
+                    },
+                ))
+        },
+    )
 }
 
 /// The glyph of an account's folder, after its role.
@@ -126,29 +160,50 @@ fn follow_mail_target(store: Store, nav: Nav) {
                 .mail_account(store)
                 .is_some_and(|id| store.folder_support(id).is_none())
         {
+            let was = nav.columns();
             batch(|| {
-                let was_sidebar = nav.columns() == ColumnVisibility::All;
-                nav.select_mailbox(Mailbox::Inbox);
-                if was_sidebar {
-                    nav.show_mailboxes();
+                nav.fall_back_to_inbox();
+                match was {
+                    ColumnVisibility::All => nav.show_mailboxes(),
+                    ColumnVisibility::DetailOnly => nav.show_message_list(),
+                    ColumnVisibility::DoubleColumn | ColumnVisibility::Automatic => {}
                 }
             });
         }
     });
 }
 
+/// The account whose folders the sidebar's management panel shows, if it
+/// is open. The workbench's rail opens it too, so the window shares one.
+#[derive(Clone, Copy)]
+pub(super) struct FolderManagement(Signal<Option<AccountId>>);
+
+impl FolderManagement {
+    /// The window's, provided by the first to ask.
+    pub(super) fn ensure() -> Self {
+        use_context::<Self>().unwrap_or_else(|| {
+            let management = Self(signal(None));
+            provide_context(management);
+            management
+        })
+    }
+}
+
 /// A standalone sidebar or a phone has no activity rail of its own.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let extensions = ensure_extensions();
-    let managing = signal(None::<AccountId>);
-    // Accounts live in the title bar's scope pill; the sidebar always shows
-    // the unified places and every account's folders beneath them.
-    let rail = false;
+    let FolderManagement(managing) = FolderManagement::ensure();
+    // Beside the workbench's rail, which chooses the account, the sidebar
+    // shows the unified places while every account's mail shows and the
+    // chosen account's folders otherwise. Without the rail (a phone, a
+    // tablet, a standalone sidebar) it shows the unified places and every
+    // account's folders, the one way back to every account's mail.
+    let scoped = nav.has_account_rail();
     follow_mail_target(store, nav);
     let selected = computed(move || nav.mail_account(store));
     let prefs = use_preferences();
     let unified = when(
-        move || selected.get().is_none(),
+        move || !scoped || selected.get().is_none(),
         move || {
             view()
                 .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
@@ -184,41 +239,53 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                     .on_press(move || nav.open_settings(SettingsSection::Accounts)),
             ),
         )
-        .over(mobile_over_pages())
+        .over(super::settings::compact_over_pages())
     };
     let content = pane.content(
-        view()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(is_desktop().then(|| {
-                view().px_2().pt_3().pb_1().child(
-                    ui::sidebar_command(tr("mail.compose_new"), "mod+n")
-                        .on_press(move || nav.open_compose(ComposeRequest::New)),
-                )
-            }))
-            .child(
-                scroll().flex_1().child(
-                    view()
-                        .px_2()
-                        .pb_3()
-                        .child(extensions.render_slot(SlotId::SidebarTop))
-                        .child(unified)
-                        .child(tags(store, nav))
-                        .child(ui::sidebar_heading(tr("sidebar.folders"), None))
-                        .child(each(
-                            move || store.accounts(),
-                            |account: &Account| account.id,
-                            move |account, _| account_section(store, nav, account, managing, rail),
-                        ))
-                        .child((!rail).then(|| {
-                            view().pt_2().child(
-                                ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
-                                    .on_press(move || nav.open_add_account(AddStep::Choose)),
-                            )
-                        }))
-                        .child(extensions.render_slot(SlotId::SidebarBottom)),
-                ),
+        view().flex_1().min_h(px(0.0)).child(
+            scroll().flex_1().child(
+                view()
+                    .px_2()
+                    .pb_3()
+                    .child(extensions.render_slot(SlotId::SidebarTop))
+                    .child(unified)
+                    .child((!scoped).then(|| ui::sidebar_heading(tr("sidebar.folders"), None)))
+                    .child(each(
+                        move || {
+                            let mut accounts = store.accounts();
+                            if scoped {
+                                let chosen = selected.get();
+                                accounts.retain(|account| Some(account.id) == chosen);
+                            }
+                            accounts
+                        },
+                        |account: &Account| account.id,
+                        move |account, _| account_section(store, nav, account, managing, scoped),
+                    ))
+                    // Tags and smart folders follow the mailboxes they refine.
+                    .child(tags(store, nav))
+                    .child((!scoped).then(|| {
+                        view().pt_2().child(
+                            ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
+                                .on_press(move || nav.open_add_account(AddStep::Choose)),
+                        )
+                    }))
+                    // The workbench's rail and title bar hold these on
+                    // the desktops.
+                    .child((!is_desktop()).then(|| workspace_places(nav, extensions)))
+                    .child(extensions.render_slot(SlotId::SidebarBottom))
+                    .child((!is_desktop()).then(|| {
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(extensions.render_slot(SlotId::TitlebarStart))
+                            .child(extensions.render_slot(SlotId::ActivityRailTools))
+                            .child(extensions.render_slot(SlotId::TitlebarEnd))
+                    })),
             ),
+        ),
     );
     view()
         .flex_1()
@@ -228,11 +295,12 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         .into_element()
 }
 
-fn account_actions(
+/// What can be done with an account: its folders, its settings, its removal.
+pub(super) fn account_actions(
     store: Store,
     nav: Nav,
     account: ReadSignal<Account>,
-    managing: Signal<Option<AccountId>>,
+    FolderManagement(managing): FolderManagement,
 ) -> [AnyElement; 4] {
     let account_id = account.with_untracked(|account| account.id);
     [
@@ -267,7 +335,7 @@ fn account_section(
             address = account.with(|account| account.address.to_string())
         )
     };
-    let actions = move || account_actions(store, nav, account, managing);
+    let actions = move || account_actions(store, nav, account, FolderManagement(managing));
     let menu =
         ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name)).children(actions());
     let folders = move || {

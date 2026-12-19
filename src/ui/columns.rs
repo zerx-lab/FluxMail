@@ -16,7 +16,7 @@ use std::time::Duration;
 use nsh_base::{
     ColumnVisibility, HandleEdge, ResizeHandleContext,
     dock::{DockAreaLayout, DockLayout, DockNode, DockPanel},
-    dock_area, resize_handle, split_view,
+    dock_area, resize_handle, split_view, theme,
 };
 use nsh_core::{
     element::{LayoutCurve, LayoutTransition, StyleRefinement},
@@ -27,7 +27,7 @@ use nsh_core::{
 use super::{
     motion::{BASE_MS, settle},
     pane::ShownColumn,
-    tokens::{LIST_WIDTH, SIDEBAR_WIDTH},
+    tokens::{HAIRLINE, LIST_WIDTH, SIDEBAR_WIDTH},
 };
 use crate::store::{ColumnLayout, ColumnWidths};
 /// The dock area's panel keys of the center columns.
@@ -64,6 +64,29 @@ pub(crate) fn compact_columns(
         .sidebar(sidebar)
         .content(list)
         .detail(detail)
+        .into_element()
+}
+
+/// A list beside its detail where a tablet has the room, outside the mail's
+/// split view (the contacts over the whole window): the list at the mail
+/// list's starting width, giving way first as the window narrows, one
+/// hairline between them.
+pub(crate) fn list_beside_detail(list: impl IntoElement, detail: impl IntoElement) -> AnyElement {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_row()
+        .child(
+            view()
+                .w(LIST_WIDTH)
+                .flex_shrink(1.0)
+                .min_w(LIST_MIN_WIDTH)
+                .min_h(px(0.0))
+                .border_r(HAIRLINE)
+                .border_color(move || theme().border)
+                .child(list),
+        )
+        .child(view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(detail))
         .into_element()
 }
 

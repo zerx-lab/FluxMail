@@ -70,10 +70,6 @@ fn card_contents(
         SharedString::from(name)
     };
     let can_write = recipient_address(exact_address).is_some();
-    let mobile_compose = nav.mobile_compose();
-    let is_mobile = !is_desktop();
-    let write_blocked = move || is_mobile && mobile_compose.with(Option::is_some);
-    let focus_write = can_write && !untracked(write_blocked);
     let address_for_copy = address.clone();
     let address_for_picker = address.clone();
     let write = can_write.then(|| {
@@ -87,12 +83,8 @@ fn card_contents(
             Icon::Compose,
             tr("contacts.compose"),
         )
-        .when(focus_write, |write| write.element_ref(&first_action))
-        .disabled(write_blocked)
+        .element_ref(&first_action)
         .on_press(move || {
-            if untracked(write_blocked) {
-                return;
-            }
             open.set(false);
             nav.open_compose(ComposeRequest::NewToMany(vec![recipient.clone()]));
         })
@@ -105,7 +97,7 @@ fn card_contents(
             ))
         });
     })
-    .when(!focus_write, |copy| copy.element_ref(&first_action));
+    .when(!can_write, |copy| copy.element_ref(&first_action));
 
     view()
         .child(
@@ -390,7 +382,7 @@ fn existing_contact_picker(
             .into_element()
     });
     let title = tr("contacts.person.choose_title");
-    let compact = horizontal_size_class() == SizeClass::Compact;
+    let compact = ui::is_compact();
     let body = view()
         .min_h(px(0.0))
         .when(compact, |body| body.flex_1())

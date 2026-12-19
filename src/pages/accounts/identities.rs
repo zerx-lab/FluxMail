@@ -103,7 +103,7 @@ pub(super) fn identities_dialog(
             Some(EditIdentity::Edit(_)) => nsh_core::t!("accounts.identities.edit_title"),
         })
     };
-    let compact = !is_desktop() && window().width.0 < 600.0;
+    let compact = ui::is_compact();
     ui::modal(
         title,
         ui::DIALOG_WIDTH,

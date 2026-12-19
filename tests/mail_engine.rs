@@ -769,9 +769,7 @@ fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<
         app.wait_for(SAVED)?;
         app.wait_for_gone(CURRENT, GONE)?;
     }
-    app.press("id:account-scope")?;
-    app.wait_for("text:All accounts")?;
-    app.press("text:All accounts")?;
+    app.press("role:button[All accounts]")?;
     app.press("role:tab[Archive]")?;
     app.wait_for(SAVED)?;
     app.wait_for_gone(CURRENT, GONE)?;
@@ -823,9 +821,7 @@ fn reader_actions_follow_the_selected_accounts_spam_folder() -> Result<(), Strin
     {
         return Err("View did not select the destination account and Spam folder".into());
     }
-    app.press("id:account-scope")?;
-    app.wait_for("text:All accounts")?;
-    app.press("text:All accounts")?;
+    app.press("role:button[All accounts]")?;
     app.press("role:tab[Spam]")?;
     app.wait_for("id:pane-mailbox >> text:False positive")?;
     app.press("id:pane-mailbox >> text:False positive")?;
@@ -1532,6 +1528,94 @@ fn dropping_a_row_beside_splits_the_reader_and_closes() -> Result<(), String> {
         "the selected one stays",
     )?;
     check(!app.screen().matches(BESIDE_FIRST)?, "the side closed")
+}
+
+const FIRST_ROW: &str = "id:pane-mailbox >> role:button[/First message/]";
+const SECOND_ROW: &str = "id:pane-mailbox >> role:button[/Second message/]";
+const MAIN_FOCUS: &str = "id:reader-main >> id:reader-focus";
+const BESIDE_FOCUS: &str = "id:reader-beside >> id:reader-focus";
+
+#[test]
+fn the_pane_in_focus_is_marked_and_one_beside_closes_from_its_toolbar() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+    check(!app.screen().matches(MAIN_FOCUS)?, "one pane needs no mark")?;
+    check(
+        !app.screen()
+            .matches("id:reader-main >> role:button[Close side]")?,
+        "the main pane does not close",
+    )?;
+
+    // A pane opened beside takes the focus.
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
+    app.wait_for(BESIDE_FIRST)?;
+    app.wait_for(BESIDE_FOCUS)?;
+    check(!app.screen().matches(MAIN_FOCUS)?, "one pane marked")?;
+    check(
+        !app.screen()
+            .matches("id:reader-main >> role:button[Close side]")?,
+        "the main pane stays",
+    )?;
+
+    app.press(BESIDE_OPTIONS)?;
+    app.press_key("escape")?;
+    app.wait_for(BESIDE_FOCUS)?;
+    check(!app.screen().matches(MAIN_FOCUS)?, "the mark moved")?;
+    check(
+        app.screen().selected(FIRST_ROW)? && !app.screen().selected(SECOND_ROW)?,
+        "the list marks the message beside",
+    )?;
+
+    app.press("id:reader-main >> role:button[More reading options]")?;
+    app.press_key("escape")?;
+    app.wait_for(MAIN_FOCUS)?;
+    check(!app.screen().matches(BESIDE_FOCUS)?, "the mark moved back")?;
+    check(
+        app.screen().selected(SECOND_ROW)? && !app.screen().selected(FIRST_ROW)?,
+        "the list marks the selected message again",
+    )?;
+
+    app.press("id:reader-beside >> role:button[Close side]")?;
+    app.wait_for_gone("id:reader-beside", GONE)?;
+    check(
+        app.screen().matches(READER_SECOND)?,
+        "the selected one stays",
+    )?;
+    check(
+        !app.screen().matches(MAIN_FOCUS)?,
+        "one pane again, no mark",
+    )
+}
+
+#[test]
+fn mod_w_closes_a_pane_beside_before_the_window() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    // The pane beside in focus closes.
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
+    app.wait_for(BESIDE_FIRST)?;
+    app.press(BESIDE_OPTIONS)?;
+    app.press_key("escape")?;
+    app.wait_for(BESIDE_FOCUS)?;
+    app.press_key("cmd+w")?;
+    app.wait_for_gone("id:reader-beside", GONE)?;
+    check(app.screen().matches(READER_SECOND)?, "the main pane stays")?;
+
+    // With the main pane in focus, it closes: the message beside moves
+    // into it, selected.
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
+    app.wait_for(BESIDE_FIRST)?;
+    app.press("id:reader-main >> role:button[More reading options]")?;
+    app.press_key("escape")?;
+    app.wait_for(MAIN_FOCUS)?;
+    app.press_key("cmd+w")?;
+    app.wait_for_gone("id:reader-beside", GONE)?;
+    app.wait_for(READER_FIRST)?;
+    check(
+        !app.screen().matches(READER_SECOND)?,
+        "the main pane's own message closed",
+    )
 }
 
 #[test]

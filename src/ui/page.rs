@@ -13,7 +13,7 @@ use super::{
 };
 use crate::i18n::tr;
 
-/// A page being described; [`Page::content`] makes it.
+/// A page being described; [`Page::fill`] makes it.
 pub(crate) struct Page<T> {
     title: T,
     back: Option<Rc<dyn Fn()>>,
@@ -35,9 +35,18 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
         self
     }
 
-    /// The page with `content` in a reading column.
-    pub(crate) fn content(self, content: impl IntoElement) -> NavPage {
-        self.fill(reading_column(content))
+    /// The page as a plain view over the whole window, for a tablet's
+    /// overlay: its own header with the Back button, with no navigation
+    /// stack under it to pop.
+    pub(crate) fn overlay(self, content: impl IntoElement) -> AnyElement {
+        let Self { title, back } = self;
+        view()
+            .size_full()
+            .bg(move || theme().background)
+            .pt(move || safe_area().top)
+            .child(page_header(title, back))
+            .child(view().flex_1().min_h(px(0.0)).child(content))
+            .into_element()
     }
 
     /// A list or editor that owns its scrolling, without an outer scroll view.

@@ -27,6 +27,8 @@ const HTML_SIGNATURE: &str = "label:HTML signature";
 const ADD: &str = "role:button[Add identity…]";
 const SAVE: &str = "role:button[Save identity]";
 const GONE: Duration = Duration::from_secs(5);
+/// The open tab, apart from the rail's accounts of the same names.
+const BODY: &str = "id:workbench-body";
 
 fn add_account(storage: &mut SqliteStorage, name: &str, address: &str) -> AccountId {
     storage
@@ -55,7 +57,7 @@ fn start(data_dir: &Path) -> Headless {
 }
 
 fn open_identities(app: &mut Headless, account: &str) {
-    let trigger = format!("role:button[{account}]");
+    let trigger = format!("{BODY} >> role:button[{account}]");
     app.wait_for(&trigger).unwrap();
     app.press(&trigger).unwrap();
     app.press("role:tab[Signatures]").unwrap();
@@ -171,8 +173,8 @@ fn recycled_account_rows_open_the_right_mailbox_and_keep_the_selected_tab() {
     }
     let mut app = start(dir.path());
     settings(&mut app);
-    let first = "role:button[team00@example.org]";
-    let last = "role:button[team49@example.org]";
+    let first = &format!("{BODY} >> role:button[team00@example.org]");
+    let last = &format!("{BODY} >> role:button[team49@example.org]");
     app.wait_for(first).unwrap();
     app.scroll(first, px(5000.0)).unwrap();
     app.press(last).unwrap();
@@ -234,7 +236,8 @@ fn a_new_message_starts_with_the_saved_default_and_can_switch_to_an_alias() {
     app.wait_for(&edit(ALIAS)).unwrap();
     app.wait_for("role:button[Reauthorize]").unwrap();
     app.press("role:tab[Mail] >> nth=0").unwrap();
-    app.press("role:button[New message…]").unwrap();
+    app.press("role:tablist[Places] >> role:button[New message]")
+        .unwrap();
     let sender = "role:button[Choose sending account]";
     app.wait_for(&format!("{sender} >> text:{ALIAS}")).unwrap();
     app.press(sender).unwrap();

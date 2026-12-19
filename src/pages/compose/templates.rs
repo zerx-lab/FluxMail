@@ -223,7 +223,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
 
     fn render(self) -> impl IntoElement {
         let title = tr("compose.templates.title");
-        let placement = if horizontal_size_class() == SizeClass::Compact {
+        let placement = if ui::is_compact() {
             ModalPlacement::Fill
         } else {
             ModalPlacement::Center

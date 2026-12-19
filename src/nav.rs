@@ -46,6 +46,21 @@ pub(crate) struct ComposeTabMeta {
     pub(crate) dirty: bool,
     pub(crate) busy: bool,
 }
+
+/// A message being written off the desktops. The newest shows; the others
+/// wait, their work kept, until it is sent or closed.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MobileCompose {
+    pub(crate) id: u64,
+    pub(crate) request: ComposeRequest,
+    /// Whether it holds edits a newer message must not replace.
+    pub(crate) dirty: bool,
+    /// Whether it is being sent or saved: it stays in front until that ends.
+    pub(crate) busy: bool,
+    /// Whether attachments are still being imported: it must not be switched
+    /// away from or replaced, and sending waits until they arrive.
+    pub(crate) importing: bool,
+}
 /// Where the dialog that adds an account opens: at the choice of how, or
 /// at the form of a way already chosen (the welcome's choices).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,7 +378,10 @@ pub(crate) struct Nav {
     add_account: Signal<Option<AddStep>>,
     palette: Signal<bool>,
     compose_tabs: Signal<HashMap<u64, ComposeTabMeta>>,
-    mobile_compose: Signal<Option<ComposeRequest>>,
+    mobile_compose: Signal<Vec<MobileCompose>>,
+    composer_hold: Signal<Option<u64>>,
+    outbox_open: Signal<bool>,
+    mail_requests: Signal<u64>,
     pending_message: Signal<Option<MessageId>>,
     mail_routes: Signal<Vec<MailRoute>>,
     next_route: Stored<u64>,
@@ -398,7 +416,10 @@ impl Nav {
             add_account: signal(None),
             palette: signal(false),
             compose_tabs: signal(HashMap::new()),
-            mobile_compose: signal(None),
+            mobile_compose: signal(Vec::new()),
+            composer_hold: signal(None),
+            outbox_open: signal(false),
+            mail_requests: signal(0),
             pending_message: signal(None),
             mail_routes: signal(Vec::new()),
             next_route: stored(0),
@@ -453,8 +474,38 @@ impl Nav {
         self.select_target(MailTarget::Unified(mailbox));
     }
 
-    /// Where one column shows at a time, the list replaces the sidebar.
+    /// Back to every account's inbox once the mailbox shown is gone (its
+    /// account or folder removed). Not the person's request: what is open
+    /// over the mail stays open.
+    pub(crate) fn fall_back_to_inbox(self) {
+        batch(|| {
+            self.clear_pending_message();
+            self.mail_target.set(MailTarget::Unified(Mailbox::Inbox));
+        });
+    }
+
+    /// How many times the person (or a notification, a command, an
+    /// extension) asked to see mail (tracked): pages over the whole window
+    /// step aside for it.
+    pub(crate) fn mail_requests(self) -> u64 {
+        self.mail_requests.get()
+    }
+
+    fn request_mail(self) {
+        self.mail_requests
+            .update(|count| *count = count.wrapping_add(1));
+    }
+
     fn select_target(self, target: MailTarget) {
+        batch(|| {
+            self.dismiss_standalone_pages();
+            self.show_target(target);
+            self.request_mail();
+        });
+    }
+
+    /// Where one column shows at a time, the list replaces the sidebar.
+    fn show_target(self, target: MailTarget) {
         batch(|| {
             self.clear_pending_message();
             self.mail_target.set(target);
@@ -478,6 +529,7 @@ impl Nav {
             self.active.set(Tab::Mail);
             self.show_message_list();
             self.pending_message.set(Some(message));
+            self.request_mail();
         });
     }
 
@@ -575,6 +627,62 @@ impl Nav {
         }
     }
 
+    /// Explicit navigation to a page shown over the mail off the desktops:
+    /// a standalone mail page steps aside, an open composer stays
+    /// suspended under the page until every page closes, and compact
+    /// reveals the sidebar column the page pushes over.
+    pub(crate) fn open_over_page(self) {
+        self.dismiss_standalone_pages();
+        if let Some(id) = self
+            .mobile_compose
+            .with_untracked(|stack| stack.last().map(|compose| compose.id))
+        {
+            self.composer_hold.set(Some(id));
+        }
+        if crate::ui::is_compact() {
+            self.show_mailboxes();
+        }
+    }
+
+    /// Whether the mobile composer is hidden while a standalone mail page or
+    /// an over page opened over it shows (tracked). A composer opened while
+    /// a page already shows is not suspended.
+    pub(crate) fn composer_suspended(self) -> bool {
+        if self.standalone_page().is_some() {
+            return true;
+        }
+        let held = self.composer_hold.get();
+        held.is_some() && self.mobile_composer_id() == held
+    }
+
+    /// Lets a composer held under an over page show again once every page
+    /// over the mail has closed.
+    pub(crate) fn release_composer(self) {
+        if self.composer_hold.get_untracked().is_some() {
+            self.composer_hold.set(None);
+        }
+    }
+
+    /// Whether a modal dialog owns the keyboard: an Escape or shortcut then
+    /// acts on the dialog, not on the page or list under it.
+    pub(crate) fn modal_owns_keyboard(self) -> bool {
+        (self.mobile_composer_id().is_some() && !self.composer_suspended())
+            || self.adding_account().is_some()
+            || self.palette_open()
+            || self.outbox_dialog_open()
+    }
+
+    /// Whether the outbox's dialog is open (tracked): the dialog's state
+    /// belongs to the mail workspace, mirrored here for the window's keys.
+    pub(crate) fn outbox_dialog_open(self) -> bool {
+        self.outbox_open.get()
+    }
+
+    /// Mirrors the outbox dialog's open state from the mail workspace.
+    pub(crate) fn set_outbox_dialog_open(self, open: bool) {
+        self.outbox_open.set(open);
+    }
+
     /// Target message requested by a notification or external jump (tracked).
     pub(crate) fn pending_message(self) -> Option<MessageId> {
         self.pending_message.get()
@@ -586,13 +694,13 @@ impl Nav {
     }
 
     pub(crate) fn show_message_list(self) {
-        if horizontal_size_class() == SizeClass::Compact {
+        if crate::ui::is_compact() {
             self.columns.set(ColumnVisibility::DoubleColumn);
         }
     }
 
     pub(crate) fn show_message(self) {
-        if horizontal_size_class() == SizeClass::Compact {
+        if crate::ui::is_compact() {
             self.columns.set(ColumnVisibility::DetailOnly);
         }
     }
@@ -638,8 +746,22 @@ impl Nav {
     }
 
     /// Shows `tab`, opening it at the end of the strip if it is closed.
+    /// Phones and tablets have no tabs: a workspace opens as a page over the
+    /// mail, and the mail stays the place shown under it.
     pub(crate) fn activate(self, tab: Tab) {
+        if !is_desktop() {
+            if let Tab::Extension(id) = tab {
+                batch(|| {
+                    self.open_over_page();
+                    self.extension_page.set(Some(id));
+                });
+            }
+            return;
+        }
         batch(|| {
+            if matches!(tab, Tab::Extension(_)) {
+                self.dismiss_standalone_pages();
+            }
             if tab != Tab::Mail {
                 self.clear_pending_message();
             }
@@ -647,11 +769,6 @@ impl Nav {
                 self.tabs.update(|tabs| tabs.push(tab));
             }
             self.active.set(tab);
-            if !is_desktop()
-                && let Tab::Extension(id) = tab
-            {
-                self.extension_page.set(Some(id));
-            }
         });
     }
 
@@ -740,18 +857,37 @@ impl Nav {
     }
 
     /// Opens a compose session: as an independent workbench tab on desktop,
-    /// or as a modal sheet on mobile/compact targets.
+    /// or as a modal sheet on mobile/compact targets. Off the desktops a
+    /// message already being written waits under the new one, its work
+    /// kept; one left untouched gives way to it.
     pub(crate) fn open_compose(self, request: ComposeRequest) {
         if !is_desktop() {
-            // A nested person card or history reader must never replace
-            // the single mobile composer (including attachments) underneath.
-            if self.mobile_compose.with_untracked(Option::is_some) {
-                self.dismiss_standalone_pages();
-                return;
-            }
+            let id = next_compose_id().0;
             batch(|| {
                 self.dismiss_standalone_pages();
-                self.mobile_compose.set(Some(request));
+                self.release_composer();
+                self.mobile_compose.update(|stack| {
+                    let compose = MobileCompose {
+                        id,
+                        request,
+                        dirty: false,
+                        busy: false,
+                        importing: false,
+                    };
+                    match stack.last() {
+                        // Sending or importing must finish where it started;
+                        // the new message waits under it until then.
+                        Some(top) if top.busy || top.importing => {
+                            let under = stack.len().saturating_sub(1);
+                            stack.insert(under, compose);
+                        }
+                        Some(top) if !top.dirty => {
+                            stack.pop();
+                            stack.push(compose);
+                        }
+                        _ => stack.push(compose),
+                    }
+                });
             });
             return;
         }
@@ -805,9 +941,75 @@ impl Nav {
         });
     }
 
-    /// Signal holding the active mobile compose request, if any.
-    pub(crate) fn mobile_compose(self) -> Signal<Option<ComposeRequest>> {
+    /// The message being written off the desktops, if any (tracked).
+    pub(crate) fn mobile_composer(self) -> Option<MobileCompose> {
+        self.mobile_compose.with(|stack| stack.last().cloned())
+    }
+
+    /// The id of the message being written off the desktops (tracked;
+    /// changes only when another message comes to the front).
+    pub(crate) fn mobile_composer_id(self) -> Option<u64> {
         self.mobile_compose
+            .with(|stack| stack.last().map(|compose| compose.id))
+    }
+
+    /// How many messages wait under the one being written (tracked).
+    pub(crate) fn waiting_composers(self) -> usize {
+        self.mobile_compose
+            .with(|stack| stack.len().saturating_sub(1))
+    }
+
+    /// Whether message `id` is still open, shown or waiting (untracked).
+    pub(crate) fn mobile_composer_open(self, id: u64) -> bool {
+        self.mobile_compose
+            .with_untracked(|stack| stack.iter().any(|compose| compose.id == id))
+    }
+
+    /// Notes whether message `id` holds edits, is being sent and is importing
+    /// attachments.
+    pub(crate) fn set_mobile_composer_state(
+        self,
+        id: u64,
+        dirty: bool,
+        busy: bool,
+        importing: bool,
+    ) {
+        let changed = self.mobile_compose.with_untracked(|stack| {
+            stack.iter().any(|compose| {
+                compose.id == id
+                    && (compose.dirty != dirty
+                        || compose.busy != busy
+                        || compose.importing != importing)
+            })
+        });
+        if changed {
+            self.mobile_compose.update(|stack| {
+                if let Some(compose) = stack.iter_mut().find(|compose| compose.id == id) {
+                    compose.dirty = dirty;
+                    compose.busy = busy;
+                    compose.importing = importing;
+                }
+            });
+        }
+    }
+
+    /// Closes message `id` (sent, or its work discarded); the one waiting
+    /// under it shows again.
+    pub(crate) fn close_mobile_composer(self, id: u64) {
+        if self.mobile_composer_open(id) {
+            self.mobile_compose
+                .update(|stack| stack.retain(|compose| compose.id != id));
+        }
+    }
+
+    /// Puts the message being written to wait under the others and brings
+    /// back the one written just before it.
+    pub(crate) fn cycle_mobile_composers(self) {
+        if self.mobile_compose.with_untracked(|stack| {
+            stack.len() > 1 && stack.last().is_some_and(|top| !top.busy && !top.importing)
+        }) {
+            self.mobile_compose.update(|stack| stack.rotate_right(1));
+        }
     }
     /// The settings' section (tracked).
     pub(crate) fn settings_section(self) -> SettingsSection {
@@ -825,8 +1027,10 @@ impl Nav {
         batch(|| {
             self.section.set(section);
             if is_desktop() {
+                self.dismiss_standalone_pages();
                 self.activate(Tab::Settings);
             } else {
+                self.open_over_page();
                 self.extension_page.set(None);
                 self.settings_page.set(true);
             }
@@ -1067,9 +1271,7 @@ mod tests {
 
         app.press("role:button[Switch to list layout]")?;
         app.wait_for_gone(BODY, TIMEOUT)?;
-        app.press("id:account-scope")?;
-        app.wait_for("text:All accounts")?;
-        app.press("text:All accounts")?;
+        app.press("role:button[All accounts]")?;
         app.wait_for("role:tab[Inbox]")?;
 
         app.press(TRIGGER)?;
@@ -1081,6 +1283,97 @@ mod tests {
             || !app.screen().matches(&format!("role:button[{FOLDER}]"))?
         {
             return Err("The jump from All accounts did not select the destination folder".into());
+        }
+        Ok(())
+    }
+
+    /// Off the desktops a message started over another keeps the other's
+    /// work under it; one left untouched gives way instead of waiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_phone_keeps_the_message_being_written_under_a_new_one() -> Result<(), String> {
+        use fluxmail_engine::Storage;
+        use fluxmail_proto::{EmailAddress, GmailSettings, NewAccount, ServerSettings};
+        use fluxmail_store_sqlite::SqliteStorage;
+        use nsh_core::platform::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        use crate::extensions::SlotId;
+
+        const SUBJECT: &str = "label:Subject";
+        const ANOTHER: &str = "role:button[Write another]";
+        const ONE_WAITING: &str = "1 more message in progress";
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+            let (account, _) = storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: "Ada".to_owned(),
+                    address: EmailAddress::parse("ada@example.org").unwrap(),
+                })
+                .unwrap();
+            storage
+                .set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+                .unwrap();
+        }
+        let root = crate::test_root_with_extensions(|extensions| {
+            extensions
+                .register_slot(
+                    SlotId::ComposeToolbar,
+                    ExtensionId::new("test.write-another"),
+                    0,
+                    || {
+                        let nav = ensure_nav();
+                        nsh_base::button()
+                            .child(text("Write another"))
+                            .on_press(move || {
+                                nav.open_compose(ComposeRequest::NewTo(
+                                    "grace@example.org".to_owned(),
+                                ));
+                            })
+                    },
+                )
+                .leak();
+        });
+        let mut config = EngineConfig::new(root);
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::Android;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:tab[Inbox]")?;
+
+        // A keyboard reaches the composer on a phone too.
+        app.press_key("Control+n")?;
+        app.wait_for(SUBJECT)?;
+        app.type_text(SUBJECT, "First draft")?;
+
+        app.press(ANOTHER)?;
+        app.wait_for(ONE_WAITING)?;
+        if app.screen().input_text(SUBJECT)? != Some("") {
+            return Err("The new message did not start empty".into());
+        }
+
+        app.press("role:button[Switch]")?;
+        app.wait_for(ONE_WAITING)?;
+        if app.screen().input_text(SUBJECT)? != Some("First draft") {
+            return Err("The waiting message lost its subject".into());
+        }
+
+        // Back to the untouched message: a newer one replaces it rather than
+        // piling up behind it.
+        app.press("role:button[Switch]")?;
+        app.press(ANOTHER)?;
+        app.wait_for(ONE_WAITING)?;
+        if app.screen().shows("2 more messages in progress") {
+            return Err("An untouched message waited instead of giving way".into());
+        }
+
+        // Closing it brings back the first, whose work is kept.
+        app.press("role:button[Close]")?;
+        app.wait_for_gone(ONE_WAITING, std::time::Duration::from_secs(5))?;
+        if app.screen().input_text(SUBJECT)? != Some("First draft") {
+            return Err("The first message did not come back".into());
         }
         Ok(())
     }
@@ -1119,5 +1412,212 @@ mod tests {
         assert_eq!(standard_name_locale_key("SPAM"), Some("mailbox.junk"));
         assert_eq!(standard_name_locale_key("DRAFT"), Some("mailbox.drafts"));
         assert_eq!(standard_name_locale_key("Work"), None);
+    }
+
+    /// A folder vanishing is not the person's navigation: the automatic
+    /// fallback to the inbox must keep the workspace page open over it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_disappearing_folder_keeps_a_mobile_workspace_open() -> Result<(), String> {
+        use fluxmail_engine::Storage;
+        use fluxmail_proto::{EmailAddress, GmailSettings, NewAccount, ServerSettings};
+        use fluxmail_store_sqlite::SqliteStorage;
+        use nsh_core::platform::{Idiom, Os};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        use crate::extensions::WorkspaceRegistration;
+
+        const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+        const PALETTE: &str = "text:Type a command";
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (account_id, folder_id) = {
+            let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+            let (account, _) = storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: "Ada".to_owned(),
+                    address: EmailAddress::parse("ada@example.org").unwrap(),
+                })
+                .unwrap();
+            storage
+                .set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+                .unwrap();
+            let folder_id = storage
+                .create_local_mailbox(account.id, vec!["Projects".to_owned()], MailboxRole::Other)
+                .unwrap()
+                .mailbox
+                .id;
+            (account.id, folder_id)
+        };
+        let root = crate::test_root_with_extensions(move |extensions| {
+            extensions
+                .register_slot(
+                    crate::extensions::SlotId::SidebarTop,
+                    ExtensionId::new("test.select-projects"),
+                    0,
+                    move || {
+                        let nav = ensure_nav();
+                        nsh_base::button()
+                            .child(text("Select Projects"))
+                            .on_press(move || nav.select_folder(folder_id))
+                    },
+                )
+                .leak();
+            extensions
+                .register_workspace(WorkspaceRegistration::new(
+                    ExtensionId::new("test.projects"),
+                    "Projects workspace",
+                    Icon::Folder,
+                    move || {
+                        let store = crate::store::use_store();
+                        view()
+                            .p_4()
+                            .gap_2()
+                            .child(text(move || {
+                                let present = store
+                                    .account_folders(account_id)
+                                    .iter()
+                                    .any(|folder| folder.id == folder_id);
+                                if present {
+                                    "Folder present"
+                                } else {
+                                    "Folder gone"
+                                }
+                            }))
+                            .child(nsh_base::button().child(text("Delete folder")).on_press(
+                                move || {
+                                    store.run_operation(async move {
+                                        let _deleted = store.delete_folder(folder_id).await;
+                                    });
+                                },
+                            ))
+                    },
+                ))
+                .leak();
+        });
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(root)
+        };
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::Android;
+        config.environment.idiom = Idiom::Phone;
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("Select Projects")?;
+        app.press("Select Projects")?;
+        app.wait_for_gone(PROJECTS, TIMEOUT)?;
+        app.press_key("Control+k")?;
+        app.wait_for(PALETTE)?;
+        app.type_text(PALETTE, "Projects workspace")?;
+        app.press("role:option[Projects workspace]")?;
+        app.wait_for("Folder present")?;
+
+        app.press("Delete folder")?;
+        // The page stays open while the target falls back to the inbox.
+        app.wait_for("Folder gone")?;
+        app.back()?;
+        app.wait_for_gone("Folder gone", TIMEOUT)?;
+        // Back on the sidebar the page was pushed over; it shows the
+        // inbox chosen.
+        app.wait_for("id:pane-sidebar >> role:tab[Inbox]")?;
+        if !app
+            .screen()
+            .selected("id:pane-sidebar >> role:tab[Inbox]")?
+        {
+            return Err("The automatic fallback did not select the inbox".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[component]
+    fn ProviderProbe() -> impl IntoElement {
+        let store = crate::store::use_store();
+        view().child(text(move || {
+            if matches!(store.load(), crate::store::Load::Ready) {
+                "Store ready"
+            } else {
+                "Store loading"
+            }
+        }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[component]
+    fn ShortcutProbe() -> impl IntoElement {
+        let ran = signal(false);
+        on_key("mod+w", move |_| ran.set(true));
+        view().child(text(move || {
+            if ran.get() {
+                "Shortcut ran"
+            } else {
+                "Shortcut idle"
+            }
+        }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[component]
+    fn ProviderShell() -> impl IntoElement {
+        nsh_core::element::desktop::window().id("main").content(|| {
+            crate::app_provider().ephemeral(true).child(
+                view()
+                    .flex_1()
+                    .child(provider_probe())
+                    .child(shortcut_probe())
+                    .child(crate::welcome_module()),
+            )
+        })
+    }
+
+    /// A provider's children sit under a wide over-page: they must leave the
+    /// layout and accessibility tree, and the provider must host the mobile
+    /// command palette like the full app shell.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_provider_hides_children_under_wide_pages_and_hosts_mobile_commands() -> Result<(), String>
+    {
+        use nsh_core::{
+            element::Root,
+            platform::{Idiom, Os},
+        };
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        const PALETTE: &str = "text:Type a command";
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1024.0), px(768.0)),
+            ..EngineConfig::new(crate::configure_root(Root::of::<ProviderShell>()))
+        };
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::Android;
+        config.environment.idiom = Idiom::Pad;
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("Store ready")?;
+        app.press_key("Control+k")?;
+        app.wait_for(PALETTE)?;
+        app.press_key("escape")?;
+        app.wait_for_gone(PALETTE, TIMEOUT)?;
+
+        // A desktop-only close shortcut is not bound off the desktop, so an
+        // extension's own mod+w shortcut still runs.
+        app.press_key("Control+w")?;
+        app.wait_for("Shortcut ran")?;
+
+        app.press("role:button[Settings]")?;
+        app.wait_for("role:tab[Accounts]")?;
+        if app.screen().matches("text:Welcome to FluxMail")? {
+            return Err("The provider's children stayed under the wide page".into());
+        }
+        app.press("role:button[Back]")?;
+        app.wait_for("Welcome to FluxMail")?;
+        Ok(())
     }
 }

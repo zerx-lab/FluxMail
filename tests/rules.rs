@@ -25,11 +25,12 @@ const ADD: &str = "role:button[Add rule…]";
 const APPLY: &str = "role:button[Apply rule]";
 const SAVE: &str = "role:button[Save filter rules]";
 const SAVE_REPLY: &str = "role:button[Save automatic reply]";
+const FILTER_RELOAD: &str = "role:button[Reload] >> nth=0";
+const REPLY_RELOAD: &str = "role:button[Reload] >> nth=1";
 const FIRST_EDIT: &str = "role:button[Edit rule…] >> nth=0";
 const SECOND_EDIT: &str = "role:button[Edit rule…] >> nth=1";
 const NAME: &str = "label:Rule name";
 const MATCH_VALUE: &str = "label:Match value";
-const START: &str = "label:Start time";
 const END: &str = "label:End time";
 const MESSAGE: &str = "label:Reply message";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -224,6 +225,44 @@ fn a_stale_filter_draft_does_not_replace_newly_saved_rules() {
 }
 
 #[test]
+fn reload_shows_rules_and_reply_saved_elsewhere() {
+    let dir = tempdir().unwrap();
+    let ada = account(&mut storage(dir.path()), ADA);
+    let mut app = open(dir.path());
+    app.wait_for("No filter rules yet").unwrap();
+    assert!(!app.screen().selected("role:radio[On]").unwrap());
+    storage(dir.path())
+        .set_local_rules(
+            ada,
+            &LocalRules {
+                rules: vec![Rule {
+                    id: None,
+                    name: "Rule from another session".to_owned(),
+                    enabled: true,
+                    all: true,
+                    conditions: Vec::new(),
+                    actions: vec![RuleAction::Flag],
+                    stop: false,
+                }],
+                vacation: Vacation {
+                    enabled: true,
+                    text: "Away until Monday".to_owned(),
+                    ..Vacation::default()
+                },
+            },
+        )
+        .unwrap();
+
+    app.press(FILTER_RELOAD).unwrap();
+    app.wait_for("Rule from another session").unwrap();
+    app.press(REPLY_RELOAD).unwrap();
+    app.wait_until("the reloaded reply is on", TIMEOUT, |screen| {
+        screen.selected("role:radio[On]").is_ok_and(|on| on)
+    })
+    .unwrap();
+}
+
+#[test]
 fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
     let dir = tempdir().unwrap();
     let ada = {
@@ -234,6 +273,8 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
             &LocalRules {
                 rules: Vec::new(),
                 vacation: Vacation {
+                    // 2027-01-02T09:00:00Z
+                    from: Some(1_798_880_400),
                     days: Some(3),
                     ..Vacation::default()
                 },
@@ -245,13 +286,19 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
     let mut app = open(dir.path());
     app.press("role:radio[On]").unwrap();
     app.type_text(MESSAGE, "I am away this week.").unwrap();
-    app.type_text(START, "2027-01-02T09:00:00Z").unwrap();
-    app.type_text(END, "2027-01-01T09:00:00Z").unwrap();
+    // The end's calendar opens on the start's month, with the days before
+    // it unavailable; a picked day takes the start's time of day.
+    app.press(END).unwrap();
+    app.wait_for("label:2027-01-02").unwrap();
+    assert!(!app.screen().enabled("label:2027-01-01").unwrap());
+    app.press("label:2027-01-02").unwrap();
+    app.press_key("Escape").unwrap();
     app.press(SAVE_REPLY).unwrap();
     app.wait_for("The end time must be after the start time.")
         .unwrap();
-    app.clear(END).unwrap();
-    app.type_text(END, "2027-01-03T09:00:00Z").unwrap();
+    app.press(END).unwrap();
+    app.press("label:2027-01-03").unwrap();
+    app.press_key("Escape").unwrap();
     app.press(SAVE_REPLY).unwrap();
     saved(&mut app, SAVE_REPLY);
     assert!(app.screen().selected("role:radio[On]").unwrap());

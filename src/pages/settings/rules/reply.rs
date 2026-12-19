@@ -1,7 +1,6 @@
 //! The automatic reply draft; retain server fields the form doesn't edit.
 
 use fluxmail_proto::Vacation;
-use jiff::Timestamp;
 use nsh_core::prelude::*;
 
 use super::{EditorScope, Load, Provider, feedback, reload_button};
@@ -18,8 +17,8 @@ struct ReplyPane {
     enabled: Signal<bool>,
     subject: Signal<String>,
     text: Signal<String>,
-    from: Signal<String>,
-    until: Signal<String>,
+    from: Signal<Option<i64>>,
+    until: Signal<Option<i64>>,
     error: Signal<Option<Message>>,
 }
 
@@ -30,8 +29,8 @@ pub(super) fn section(scope: EditorScope, dirty: Signal<bool>) -> impl IntoEleme
         enabled: signal(false),
         subject: signal(String::new()),
         text: signal(String::new()),
-        from: signal(String::new()),
-        until: signal(String::new()),
+        from: signal(None),
+        until: signal(None),
         error: signal(None),
     };
     effect(move || dirty.set(pane.dirty()));
@@ -66,7 +65,7 @@ impl ReplyPane {
             self.original.set(Load::Loading);
             self.error.set(None);
         });
-        spawn(async move {
+        self.scope.spawn(async move {
             let reply = self.scope.store.automatic_reply(self.scope.account).await;
             match reply {
                 Ok(reply) => self.receive(reply),
@@ -80,8 +79,8 @@ impl ReplyPane {
             self.enabled.set(reply.enabled);
             self.subject.set(reply.subject.clone().unwrap_or_default());
             self.text.set(reply.text.clone());
-            self.from.set(format_stamp(reply.from));
-            self.until.set(format_stamp(reply.until));
+            self.from.set(reply.from);
+            self.until.set(reply.until);
             self.original.set(Load::Ready(reply));
         });
     }
@@ -96,8 +95,8 @@ impl ReplyPane {
                     .subject
                     .with(|value| value != reply.subject.as_deref().unwrap_or_default())
                 || self.text.with(|value| *value != reply.text)
-                || self.from.with(|value| *value != format_stamp(reply.from))
-                || self.until.with(|value| *value != format_stamp(reply.until))
+                || self.from.get() != reply.from
+                || self.until.get() != reply.until
         })
     }
 
@@ -112,23 +111,11 @@ impl ReplyPane {
                 (!value.is_empty()).then(|| value.to_owned())
             }
         });
-        let read_date = |field: Signal<String>, old| {
-            field.with_untracked(|raw| {
-                if *raw == format_stamp(old) {
-                    Ok(old)
-                } else {
-                    parse_stamp(raw)
-                }
-            })
-        };
         let outlook = self.scope.provider == Provider::Outlook;
         let (from, until) = if outlook && !enabled {
             (None, None)
         } else {
-            (
-                read_date(self.from, original.from)?,
-                read_date(self.until, original.until)?,
-            )
+            (self.from.get_untracked(), self.until.get_untracked())
         };
         if matches!((from, until), (Some(from), Some(until)) if until <= from) {
             return Err("rules.reply.error_range");
@@ -175,7 +162,7 @@ impl ReplyPane {
             self.scope.saving.set(true);
             self.error.set(None);
         });
-        spawn(async move {
+        self.scope.spawn(async move {
             let result = self
                 .scope
                 .store
@@ -235,18 +222,33 @@ impl ReplyPane {
                     view()
                         .gap_3()
                         .child(
-                            ui::text_field("rules.reply.from", self.from)
-                                .optional()
-                                .placeholder("rules.reply.date_example")
-                                .disabled(busy)
-                                .on_edit(clear_error),
+                            ui::date_time_field(
+                                "rules.reply.from",
+                                self.from,
+                                if outlook {
+                                    "rules.reply.unscheduled"
+                                } else {
+                                    "rules.reply.from_now"
+                                },
+                            )
+                            .optional()
+                            .disabled(busy)
+                            .on_edit(clear_error),
                         )
                         .child(
-                            ui::text_field("rules.reply.until", self.until)
-                                .optional()
-                                .placeholder("rules.reply.date_example")
-                                .disabled(busy)
-                                .on_edit(clear_error),
+                            ui::date_time_field(
+                                "rules.reply.until",
+                                self.until,
+                                if outlook {
+                                    "rules.reply.unscheduled"
+                                } else {
+                                    "rules.reply.until_off"
+                                },
+                            )
+                            .optional()
+                            .after(move || self.from.get())
+                            .disabled(busy)
+                            .on_edit(clear_error),
                         )
                 },
             ))
@@ -273,27 +275,4 @@ impl ReplyPane {
                     ),
             )
     }
-}
-
-fn format_stamp(stamp: Option<i64>) -> String {
-    stamp
-        .map(|seconds| {
-            Timestamp::from_second(seconds)
-                .map_or_else(|_| seconds.to_string(), |time| time.to_string())
-        })
-        .unwrap_or_default()
-}
-
-fn parse_stamp(raw: &str) -> Result<Option<i64>, &'static str> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let stamp = raw
-        .parse::<Timestamp>()
-        .map_err(|_| "rules.reply.error_date")?;
-    if stamp.subsec_nanosecond() != 0 {
-        return Err("rules.reply.error_date");
-    }
-    Ok(Some(stamp.as_second()))
 }

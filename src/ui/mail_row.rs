@@ -77,6 +77,16 @@ pub(crate) struct RowDrag {
 
 // The wash is inset, but the hit target still reaches both edges of the cell.
 const ROW_INSET: Points = px(GUTTER.0 / 2.0);
+/// Space above and below each row's highlight, so a hovered row and the
+/// selected one under it read as two cards instead of one block. Inside
+/// the list's row height: rows shrink by twice this, and the gap still
+/// takes presses.
+const ROW_GAP: Points = px(2.0);
+
+/// A row's least height inside a list row of `height`, short of its gaps.
+fn row_min_height(height: Points) -> Points {
+    px(height.0 - 2.0 * ROW_GAP.0)
+}
 const AVATAR_GAP: Points = px(12.0);
 
 /// A message's row. On the desktop mailbox it is compact: the correspondent
@@ -122,11 +132,11 @@ pub(crate) fn message_row(
         .justify_start()
         .gap(AVATAR_GAP)
         .py_2p5()
-        .min_h(if desktop {
+        .min_h(row_min_height(if desktop {
             MessageRowData::DESKTOP_HEIGHT
         } else {
             MessageRowData::envelope_height()
-        })
+        }))
         .child(avatar);
 
     let lines = view()
@@ -569,7 +579,7 @@ fn column_message_row(
         .flex_row()
         .items_center()
         .gap(COLUMN_GAP)
-        .min_h(px(if with_preview { 56.0 } else { 36.0 }))
+        .min_h(row_min_height(px(if with_preview { 56.0 } else { 36.0 })))
         .py_2()
         .accessibility_label(move || data.with(column_row_label))
         .when(with_preview, |row| row.accessibility_description(preview))
@@ -620,11 +630,13 @@ fn mail_row_button(
     selectable_row(selected)
         .relative()
         .mx(ROW_INSET)
+        .my(ROW_GAP)
         .px(ROW_INSET)
         .hit_slop(EdgeInsets {
             left: ROW_INSET,
             right: ROW_INSET,
-            ..EdgeInsets::default()
+            top: ROW_GAP,
+            bottom: ROW_GAP,
         })
         .accessibility_value(move || {
             data.with(|data| {

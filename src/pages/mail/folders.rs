@@ -70,7 +70,7 @@ pub(super) fn management(store: Store, open: Signal<Option<AccountId>>) -> impl 
 
 impl Panel {
     fn view(self, close: impl Fn() + Copy + 'static) -> impl IntoElement {
-        let compact = !is_desktop() && horizontal_size_class() == SizeClass::Compact;
+        let compact = ui::is_compact();
         let placement = if compact {
             ModalPlacement::Fill
         } else {

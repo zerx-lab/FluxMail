@@ -195,7 +195,9 @@ pub(crate) struct Store {
     /// the store says it is loading again.
     requests: Stored<Sender<()>>,
     gmail_requests: Stored<Sender<gmail::Request>>,
-    first_gmail: Signal<Option<EmailAddress>>,
+    /// The first account while it is still signing in: the welcome keeps
+    /// its form until the account has servers.
+    first_setup: Signal<Option<EmailAddress>>,
     next_listener_id: Stored<u64>,
     event_listeners: Stored<Vec<(u64, EventListener)>>,
 }
@@ -251,7 +253,7 @@ impl Store {
             backend: stored(None),
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
-            first_gmail: signal(None),
+            first_setup: signal(None),
             next_listener_id: stored(1),
             event_listeners: stored(Vec::new()),
         };
@@ -354,9 +356,9 @@ impl Store {
         self.accounts.get()
     }
 
-    /// A first Gmail account still signing in keeps the welcome form visible.
+    /// A first account still signing in keeps the welcome form visible.
     pub(crate) fn has_accounts(self) -> bool {
-        self.first_gmail.with(|pending| {
+        self.first_setup.with(|pending| {
             self.accounts.with(|accounts| {
                 accounts.iter().any(|account| {
                     account.settings.is_some() || Some(&account.address) != pending.as_ref()
@@ -395,7 +397,11 @@ impl Store {
             let (reply, result) = async_channel::bounded(1);
             self.gmail_requests
                 .get()
-                .send(gmail::Request { account, reply })
+                .send(gmail::Request {
+                    account,
+                    setup: gmail::Setup::Gmail,
+                    reply,
+                })
                 .await
                 .map_err(|_| Message::NotReady)?;
             return result.recv().await.map_err(|_| Message::NotReady)?;
@@ -584,10 +590,10 @@ impl Store {
             Event::AccountAdded(account) | Event::AccountUpdated(account) => batch(|| {
                 if account.settings.is_some()
                     && self
-                        .first_gmail
+                        .first_setup
                         .with(|pending| pending.as_ref() == Some(&account.address))
                 {
-                    self.first_gmail.set(None);
+                    self.first_setup.set(None);
                 }
                 self.accounts.update(|accounts| {
                     match accounts.iter_mut().find(|known| known.id == account.id) {
@@ -598,14 +604,14 @@ impl Store {
             }),
             Event::AccountRemoved { id } => batch(|| {
                 self.body_cache.with(BodyCache::clear);
-                if self.first_gmail.with(|pending| {
+                if self.first_setup.with(|pending| {
                     self.accounts.with(|accounts| {
                         accounts.iter().any(|account| {
                             account.id == id && Some(&account.address) == pending.as_ref()
                         })
                     })
                 }) {
-                    self.first_gmail.set(None);
+                    self.first_setup.set(None);
                 }
                 self.accounts
                     .update(|accounts| accounts.retain(|known| known.id != id));

@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 /// The system's time zone: the platform's IANA name, else UTC (headless,
 /// or a name the bundled database lacks).
-fn local_zone() -> TimeZone {
+pub(super) fn local_zone() -> TimeZone {
     TimeZone::get(locale_settings().time_zone.as_str()).unwrap_or(TimeZone::UTC)
 }
 
@@ -30,7 +30,7 @@ fn time_of_day(at: &ZonedDateTime) -> String {
 }
 
 /// The present, by the app's clock (manual in tests).
-fn now(zone: TimeZone) -> Option<ZonedDateTime> {
+pub(super) fn now(zone: TimeZone) -> Option<ZonedDateTime> {
     let seconds = SignedDuration::try_from_secs_f64(nsh_core::time::unix_ms() / 1000.0).ok()?;
     Timestamp::from_duration(seconds)
         .ok()

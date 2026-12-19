@@ -6,7 +6,7 @@ use async_channel::Receiver;
 use fluxmail_autoconfig::Autoconfig;
 use fluxmail_carddav::CardDavConnector;
 use fluxmail_crypto::Cryptography;
-use fluxmail_engine::{Engine, EngineOptions, Services, SystemClock};
+use fluxmail_engine::{Discovery, DiscoveryError, Engine, EngineOptions, Services, SystemClock};
 use fluxmail_gmail::GmailConnector;
 use fluxmail_graph::GraphConnector;
 use fluxmail_imap::ImapConnector;
@@ -17,7 +17,9 @@ use fluxmail_mailauth::{
 };
 use fluxmail_net::Network;
 use fluxmail_pop3::Pop3Connector;
-use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
+use fluxmail_proto::{
+    Command, EmailAddress, Event, Failure, FailureKind, Query, Response, ServerSettings,
+};
 use fluxmail_sieve::ManageSieveConnector;
 use fluxmail_smtp::SmtpSubmitter;
 use fluxmail_store_sqlite::SqliteStorage;
@@ -47,20 +49,31 @@ pub(crate) fn open_default() -> BoxFuture<Result<SharedBackend, Failure>> {
                 "this device has no data directory for FluxMail",
             )
         })?;
-        let backend = LocalBackend::open(Some(path), Keychain::system()).await?;
+        let backend = LocalBackend::open(Some(path), Keychain::system(), true).await?;
         Ok(Rc::new(backend) as SharedBackend)
     })
 }
 
 /// Opens the backend with an in-memory credential store so integration tests
-/// never touch the machine's system keychain. Falls back to in-memory SQLite
-/// when no `data_dir` is configured (such as TSX headless runs).
+/// never touch the machine's system keychain, and without looking up servers
+/// on the network, so adding an account always asks for them. Falls back to
+/// in-memory SQLite when no `data_dir` is configured (such as TSX headless
+/// runs).
 pub(crate) fn open_ephemeral() -> BoxFuture<Result<SharedBackend, Failure>> {
     let path = data_dir().map(|dir| dir.join(DATABASE_FILE));
     Box::pin(async move {
-        let backend = LocalBackend::open(path, Keychain::memory()).await?;
+        let backend = LocalBackend::open(path, Keychain::memory(), false).await?;
         Ok(Rc::new(backend) as SharedBackend)
     })
+}
+
+/// Server discovery that knows no servers.
+struct Offline;
+
+impl Discovery for Offline {
+    fn discover(&self, _: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
+        Ok(Vec::new())
+    }
 }
 
 /// An [`Engine`] in this process. Its calls block on SQLite, so each runs on
@@ -70,7 +83,12 @@ struct LocalBackend {
 }
 
 impl LocalBackend {
-    async fn open(path: Option<PathBuf>, secrets: Keychain) -> Result<Self, Failure> {
+    /// `discover` looks up the servers of new addresses on the network.
+    async fn open(
+        path: Option<PathBuf>,
+        secrets: Keychain,
+        discover: bool,
+    ) -> Result<Self, Failure> {
         let engine = run_blocking(move || {
             let storage = match path {
                 Some(path) => SqliteStorage::open(&path),
@@ -109,7 +127,11 @@ impl LocalBackend {
                         Arc::new(HttpsClient::new(&network)),
                         Arc::new(RevocationClient::new(&network)),
                     )),
-                    discovery: Box::new(Autoconfig::new(&network)),
+                    discovery: if discover {
+                        Box::new(Autoconfig::new(&network))
+                    } else {
+                        Box::new(Offline)
+                    },
                     certificates: Box::new(HttpCertificates::new(network.clone(), dns)),
                     directory: Box::new(LdapConnector::new(network.clone())),
                     addressbook: Box::new(CardDavConnector::new(network.clone())),

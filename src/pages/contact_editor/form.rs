@@ -261,7 +261,7 @@ fn field(value: &str) -> Signal<String> {
 }
 
 fn pair(left: impl IntoElement, right: impl IntoElement) -> View {
-    let wide = || is_desktop() || window().width.0 >= 480.0;
+    let wide = || !ui::is_compact();
     view()
         .gap_3()
         .style_when(wide, |s| s.flex_row())

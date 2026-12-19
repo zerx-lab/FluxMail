@@ -524,16 +524,24 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                 element::{KeyOptions, on_key_with},
                 keymap::When,
             };
+            let over = crate::pages::provide_over_pages();
+            let book = crate::pages::provide_book();
             let hotkey = KeyOptions {
                 when: When::NotEditing,
                 ..KeyOptions::default()
             };
-            on_key_with("mod+a", hotkey, move |_| {
-                if nav.active() == Tab::Mail
+            let can_act = move || {
+                nav.active() == Tab::Mail
+                    && !over.open()
+                    && nav.standalone_page().is_none()
+                    && !nav.modal_owns_keyboard()
+                    && !book.editing()
                     && picker.get_untracked().is_none()
                     && selection.choosing_archive.get_untracked().is_none()
                     && !selection.busy.get_untracked()
-                {
+            };
+            on_key_with("mod+a", hotkey, move |_| {
+                if can_act() {
                     selection.ids.set(
                         list.visible
                             .with_untracked(|rows| rows.iter().map(|row| row.id).collect()),
@@ -541,11 +549,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                 }
             });
             on_key_with("escape", hotkey, move |_| {
-                if nav.active() == Tab::Mail
-                    && picker.get_untracked().is_none()
-                    && selection.choosing_archive.get_untracked().is_none()
-                    && !selection.busy.get_untracked()
-                {
+                if can_act() {
                     selection.clear();
                 }
             });

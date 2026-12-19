@@ -1,4 +1,5 @@
-//! The explicit review and save step for password-based IMAP and POP3 accounts.
+//! The explicit review and save step for password-based IMAP and POP3
+//! accounts, and the server fields the dialog that adds an account shares.
 
 use std::{net::IpAddr, rc::Rc};
 
@@ -187,28 +188,69 @@ impl EndpointFields {
     }
 }
 
+/// A draft of password servers: what the person types, checked on save.
 #[derive(Clone, Copy)]
-struct Fields {
+pub(super) struct Fields {
     protocol: Signal<Protocol>,
     incoming: EndpointFields,
     outgoing: EndpointFields,
     username: Signal<String>,
-    password: Signal<String>,
+    pub(super) password: Signal<String>,
 }
 
 impl Fields {
     fn new(account: &Account, saved: Option<&PasswordServers<'_>>) -> Self {
+        Self::with(account.address.as_str(), saved)
+    }
+
+    /// Blank servers for an account whose address is still being typed.
+    pub(super) fn blank() -> Self {
+        Self::with("", None)
+    }
+
+    /// Back to blank servers that sign in as `address`; the password stays.
+    pub(super) fn reset(self, address: &str) {
+        batch(|| {
+            self.protocol.set(Protocol::Imap);
+            self.incoming.prefill(&Endpoint {
+                host: String::new(),
+                port: Protocol::Imap.port(Security::Tls),
+                security: Security::Tls,
+            });
+            self.outgoing.prefill(&Endpoint {
+                host: String::new(),
+                port: smtp_port(Security::StartTls),
+                security: Security::StartTls,
+            });
+            self.username.set(address.to_owned());
+        });
+    }
+
+    fn with(address: &str, saved: Option<&PasswordServers<'_>>) -> Self {
         Self {
             protocol: signal(saved.map_or(Protocol::Imap, |servers| servers.protocol)),
             incoming: EndpointFields::new(saved.map(|s| s.incoming), Security::Tls, 993),
             outgoing: EndpointFields::new(saved.map(|s| s.outgoing), Security::StartTls, 587),
-            username: signal(
-                saved
-                    .map_or(account.address.as_str(), |servers| servers.username)
-                    .to_owned(),
-            ),
+            username: signal(saved.map_or(address, |servers| servers.username).to_owned()),
             password: signal(String::new()),
         }
+    }
+
+    /// Fills in the first usable password servers of `found`; `false` when
+    /// there are none and the fields stay as they are.
+    pub(super) fn prefill_found(self, found: &[ServerSettings]) -> bool {
+        let Some(servers) = first_discovered(found) else {
+            return false;
+        };
+        self.prefill(servers);
+        true
+    }
+
+    /// The hosts the draft names, incoming first (tracked).
+    pub(super) fn summary(self) -> String {
+        let incoming = self.incoming.host.with(|host| host.trim().to_owned());
+        let outgoing = self.outgoing.host.with(|host| host.trim().to_owned());
+        format!("{incoming} · {outgoing}")
     }
 
     fn prefill(self, servers: PasswordServers<'_>) {
@@ -218,7 +260,10 @@ impl Fields {
         self.username.set(servers.username.to_owned());
     }
 
-    fn read(self, original: Option<&ServerSettings>) -> Result<(ServerSettings, String), Feedback> {
+    pub(super) fn read(
+        self,
+        original: Option<&ServerSettings>,
+    ) -> Result<(ServerSettings, String), Feedback> {
         let incoming = self.incoming.read(
             "accounts.server.incoming_host_error",
             "accounts.server.incoming_port_error",
@@ -254,13 +299,13 @@ enum Work {
 }
 
 #[derive(Clone, PartialEq)]
-enum Feedback {
+pub(super) enum Feedback {
     Note(&'static str),
     Invalid(&'static str),
 }
 
 impl Feedback {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         match self {
             Self::Note(key) | Self::Invalid(key) => nsh_core::t!(*key),
         }
@@ -401,24 +446,6 @@ fn server_form(
             feedback.with(|value| value.as_ref().map(Feedback::text).unwrap_or_default()),
         )
     };
-    let protocol = ui::choice(
-        "accounts.server.protocol",
-        vec![
-            ui::option(Protocol::Imap, "accounts.server.imap"),
-            ui::option(Protocol::Pop3, "accounts.server.pop3"),
-        ],
-        move || fields.protocol.get(),
-        move |protocol| {
-            let security = fields.incoming.security.get_untracked();
-            let previous = fields.protocol.get_untracked().port(security);
-            fields
-                .incoming
-                .update_default_port(previous, protocol.port(security));
-            fields.protocol.set(protocol);
-            edited();
-        },
-    )
-    .disabled(move || configured || busy());
     let password_hint = if configured {
         "accounts.server.reenter_password"
     } else {
@@ -435,35 +462,13 @@ fn server_form(
                 .on_press(discover)
         }))
         .child(when(is_note, move || ui::note(message)))
-        .child(ui::section(
-            tr("accounts.server.incoming"),
-            view().gap_3().child(protocol).child(endpoint_fields(
-                fields.incoming,
-                EndpointRole::Incoming,
-                move |security| fields.protocol.get_untracked().port(security),
-                busy,
-                edited,
-            )),
-        ))
-        .child(ui::section(
-            tr("accounts.server.outgoing"),
-            endpoint_fields(
-                fields.outgoing,
-                EndpointRole::Outgoing,
-                smtp_port,
-                busy,
-                edited,
-            ),
-        ))
-        .child(ui::section(
-            tr("accounts.server.sign_in"),
+        .child(server_sections(
+            fields,
+            configured,
+            busy,
+            edited,
             view()
                 .gap_3()
-                .child(
-                    ui::text_field("accounts.server.username", fields.username)
-                        .disabled(busy)
-                        .on_edit(edited),
-                )
                 .child(
                     ui::text_field("accounts.server.password", fields.password)
                         .masked()
@@ -506,6 +511,69 @@ fn server_form(
                                 .on_press(move || save()),
                         ),
                 ),
+        ))
+}
+
+/// The incoming server and its protocol (fixed while `protocol_fixed`),
+/// the outgoing server, and the sign-in with the username first and
+/// `sign_in` under it.
+pub(super) fn server_sections(
+    fields: Fields,
+    protocol_fixed: bool,
+    busy: impl Fn() -> bool + Copy + 'static,
+    edited: impl Fn() + Copy + 'static,
+    sign_in: impl IntoElement,
+) -> impl IntoElement {
+    let protocol = ui::choice(
+        "accounts.server.protocol",
+        vec![
+            ui::option(Protocol::Imap, "accounts.server.imap"),
+            ui::option(Protocol::Pop3, "accounts.server.pop3"),
+        ],
+        move || fields.protocol.get(),
+        move |protocol| {
+            let security = fields.incoming.security.get_untracked();
+            let previous = fields.protocol.get_untracked().port(security);
+            fields
+                .incoming
+                .update_default_port(previous, protocol.port(security));
+            fields.protocol.set(protocol);
+            edited();
+        },
+    )
+    .disabled(move || protocol_fixed || busy());
+    view()
+        .gap_4()
+        .child(ui::section(
+            tr("accounts.server.incoming"),
+            view().gap_3().child(protocol).child(endpoint_fields(
+                fields.incoming,
+                EndpointRole::Incoming,
+                move |security| fields.protocol.get_untracked().port(security),
+                busy,
+                edited,
+            )),
+        ))
+        .child(ui::section(
+            tr("accounts.server.outgoing"),
+            endpoint_fields(
+                fields.outgoing,
+                EndpointRole::Outgoing,
+                smtp_port,
+                busy,
+                edited,
+            ),
+        ))
+        .child(ui::section(
+            tr("accounts.server.sign_in"),
+            view()
+                .gap_3()
+                .child(
+                    ui::text_field("accounts.server.username", fields.username)
+                        .disabled(busy)
+                        .on_edit(edited),
+                )
+                .child(sign_in),
         ))
 }
 

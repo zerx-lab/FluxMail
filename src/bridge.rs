@@ -36,7 +36,9 @@ use crate::{
     },
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     pages,
-    store::{Language, Preferences, Store, ThemeMode, TranslationTarget, describe, try_use_store},
+    store::{
+        Language, Load, Preferences, Store, ThemeMode, TranslationTarget, describe, try_use_store,
+    },
     ui::{self, Icon},
 };
 
@@ -193,6 +195,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         store.follow_site_icons(prefs);
     }
     let nav = ensure_nav();
+    pages::ensure_compose_cache(nav);
     let extensions = ensure_extensions();
     let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {
         existing
@@ -202,15 +205,35 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         started
     };
     bind_active_app(store, nav, prefs, extensions);
+    let mobile_root = root_provider && !is_desktop();
+    let over = mobile_root.then(pages::provide_over_pages);
+    let hidden =
+        move || nav.standalone_page().is_some() || over.is_some_and(|over| over.covering());
 
     view()
         .flex_1()
         .min_h(px(0.0))
         .text_color(move || theme().foreground)
         .child(ui::appearance::window_glass(prefs))
-        .child(props.children.get_untracked())
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .style_when(hidden, |style| style.hidden())
+                .accessibility_elements_hidden(hidden)
+                .child(props.children.get_untracked()),
+        )
+        .child(mobile_root.then(pages::add_account_dialog))
+        .child(mobile_root.then(pages::over_pages))
         .child(root_provider.then(pages::standalone_mail_pages))
+        .child(mobile_root.then(pages::mobile_compose_dialog))
         .child(root_provider.then(pages::contact_editor_overlay))
+        .child(mobile_root.then(|| {
+            when(
+                move || matches!(store.load(), Load::Ready),
+                pages::mobile_commands,
+            )
+        }))
         .child(when(
             move || show_notifications.get(),
             move || ui::notification_layer(store.notifications(), None),
@@ -292,10 +315,15 @@ pub fn TranslationSettingsModule() -> impl IntoElement {
     pages::translation_settings_surface()
 }
 
-/// Standalone onboarding welcome module.
+/// Standalone onboarding welcome module. Off the desktops it hosts the
+/// pages over the welcome as the app's welcome screen does.
 #[component]
 pub fn WelcomeModule() -> impl IntoElement {
-    pages::welcome_panel_surface()
+    if is_desktop() {
+        pages::welcome_panel_surface().into_element()
+    } else {
+        pages::welcome_surface().into_element()
+    }
 }
 
 /// Props for [`ComposeModule`].

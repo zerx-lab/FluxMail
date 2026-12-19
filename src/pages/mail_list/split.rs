@@ -4,22 +4,30 @@
 //! its avatar, or a reader by its toolbar, onto a pane: near an edge the
 //! message opens (or the reader moves) into a new pane at that edge while
 //! both keep their least size there, elsewhere it takes that pane's place.
-//! A pane fills the grid for a while from its toolbar. `mod+\` opens the
-//! selected message beside the main pane.
+//! A pane fills the grid for a while from its toolbar, and one beside
+//! closes from there. The pane the person last pressed or focused in is
+//! marked while others show, and the list marks the message it reads;
+//! choosing a message in the list marks the main pane again. `mod+\` opens
+//! the selected message beside the main pane;
+//! `mod+w` closes the pane in focus before the tab or the window: the main
+//! pane closes as the newest pane beside it gives the main pane its
+//! message and goes.
 
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use fluxmail_proto::{MessageId, MessageSummary};
 use nsh_base::MenuElement;
 use nsh_core::{
+    TouchEvent, TouchPhase,
     drag::{CanDrop, DragEvent, DragValue},
     prelude::*,
 };
 
 use super::{MailWorkspace, ensure_mail_workspace, message_subject};
 use crate::{
+    commands::Panes,
     i18n::tr,
-    nav::{Nav, ensure_nav},
+    nav::{Nav, Tab, ensure_nav},
     pages::mail_reader::{mail_reader_surface, standalone_message_reader},
     store::{Message, Store, use_store},
     ui::{self, Edge, Icon, Node, PaneKey, PaneRect, PaneSurface, Zone, reader as styled, zone_at},
@@ -63,16 +71,22 @@ struct Hover {
 }
 
 /// The grid of readers: its layout, its panes, the one filling it for a
-/// while, where a drag over it would drop, its size, and whether it shows.
+/// while, the one in focus, where a drag over it would drop, its size, and
+/// whether it shows.
 #[derive(Clone, Copy)]
 pub(crate) struct ReaderSplit {
     layout: Signal<Node>,
     panes: Signal<Vec<Pane>>,
     next: Signal<PaneKey>,
     maximized: Signal<Option<PaneKey>>,
+    active: Signal<PaneKey>,
     over: Signal<Option<Hover>>,
     size: Signal<Size<Points>>,
     shown: Signal<bool>,
+    /// Unsent quick-reply text, kept by message so a promotion or a reopened
+    /// reader keeps it.
+    quick_drafts: Signal<HashMap<MessageId, String>>,
+    owner: Owner,
 }
 
 impl ReaderSplit {
@@ -85,10 +99,40 @@ impl ReaderSplit {
             }]),
             next: signal(MAIN + 1),
             maximized: signal(None),
+            active: signal(MAIN),
             over: signal(None),
             size: signal(Size::default()),
             shown: signal(false),
+            quick_drafts: signal(HashMap::new()),
+            owner: Owner::current(),
         }
+    }
+
+    /// The unsent quick-reply text kept for message `id`.
+    pub(crate) fn quick_draft(self, id: MessageId) -> String {
+        self.quick_drafts
+            .with_untracked(|drafts| drafts.get(&id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Keeps message `id`'s unsent quick-reply text; empty forgets it.
+    pub(crate) fn set_quick_draft(self, id: MessageId, text: String) {
+        self.quick_drafts.update(|drafts| {
+            if text.is_empty() {
+                drafts.remove(&id);
+            } else {
+                drafts.insert(id, text);
+            }
+        });
+    }
+
+    /// Restores the grid and focuses the main pane: the main pane shows
+    /// again after it was hidden behind a pane filling the grid.
+    pub(super) fn focus_main(self) {
+        batch(|| {
+            self.maximized.set(None);
+            self.activate(MAIN);
+        });
     }
 
     fn area(self) -> PaneRect {
@@ -132,6 +176,7 @@ impl ReaderSplit {
                 });
             });
             self.maximized.set(None);
+            self.activate(key);
         });
     }
 
@@ -150,7 +195,39 @@ impl ReaderSplit {
             if self.maximized.get_untracked() == Some(key) {
                 self.maximized.set(None);
             }
+            if self.active.get_untracked() == key {
+                self.active.set(MAIN);
+            }
         });
+    }
+
+    /// Pane `key` takes the focus of the grid.
+    fn activate(self, key: PaneKey) {
+        if self.active.get_untracked() != key {
+            self.active.set(key);
+        }
+    }
+
+    /// Whether pane `key` shows as the one in focus (tracked): it has the
+    /// focus while other panes show beside it.
+    fn marks_active(self, key: PaneKey) -> bool {
+        self.split() && self.maximized.get().is_none() && self.active.get() == key
+    }
+
+    /// The message the pane in focus keeps while one beside the main pane
+    /// has the focus (tracked): the list marks it in place of the selected
+    /// one, which the main pane reads.
+    pub(super) fn focused_beside(self) -> Option<MessageId> {
+        let active = self.active.get();
+        if active == MAIN {
+            return None;
+        }
+        self.panes.with(|panes| {
+            panes
+                .iter()
+                .find(|pane| pane.key == active)
+                .and_then(|pane| pane.message)
+        })
     }
 
     /// Pane `key` keeps message `id` instead.
@@ -251,6 +328,20 @@ pub(crate) fn split_reader_surface() -> AnyElement {
         split.shown.try_set(false);
         split.over.try_set(None);
     });
+    // Choosing a message in the list reads it in the main pane: a pane
+    // filling the reader restores so the main is visible, and the focus
+    // goes back there.
+    let chosen = computed(move || {
+        ws.selected
+            .with(|message| message.as_ref().map(|message| message.id))
+    });
+    effect(move || {
+        let _ = chosen.get();
+        untracked(|| {
+            split.maximized.set(None);
+            split.activate(MAIN);
+        });
+    });
     let grid = ui::pane_grid(
         split.layout,
         split.maximized,
@@ -260,25 +351,44 @@ pub(crate) fn split_reader_surface() -> AnyElement {
         move |pane| {
             let key = pane.get_untracked().key;
             provide_context(ReaderPane(key));
-            if key == MAIN {
-                return view()
-                    .test_id("reader-main")
-                    .size_full()
-                    .child(mail_reader_surface())
-                    .into_element();
-            }
-            let message = computed(move || pane.get().message);
-            view()
-                .test_id("reader-beside")
-                .size_full()
-                .child(dynamic(move || {
+            let content = if key == MAIN {
+                mail_reader_surface()
+            } else {
+                let message = computed(move || pane.get().message);
+                dynamic(move || {
                     message
                         .get()
                         .map(|id| untracked(|| kept(store, nav, ws, key, id)))
-                }))
+                })
+                .into_element()
+            };
+            let pane_ref = element_ref();
+            pane_ref.on_focus_in(move || split.activate(key));
+            view()
+                .test_id(if key == MAIN {
+                    "reader-main"
+                } else {
+                    "reader-beside"
+                })
+                .element_ref(&pane_ref)
+                .relative()
+                .size_full()
+                .on_touch(move |event: &TouchEvent| {
+                    if event.phase == TouchPhase::Start {
+                        split.activate(key);
+                    }
+                })
+                .child(content)
+                .child(ui::focus_marker(move || split.marks_active(key)))
                 .into_element()
         },
     );
+    if let Some(panes) = use_context::<Panes>() {
+        panes.target(
+            move || nav.active() == Tab::Mail && untracked(|| split.split()),
+            move || close_focused(store, nav, ws),
+        );
+    }
     on_key("mod+\\", move |_| {
         if let Some(id) = ws
             .selected
@@ -312,6 +422,32 @@ pub(crate) fn split_reader_surface() -> AnyElement {
     .into_element()
 }
 
+/// What `mod+w` closes: the pane in focus. The main pane, which reads the
+/// selected message, closes as an editor's group does: the newest pane
+/// beside it gives it its message, selected in the list, and goes.
+fn close_focused(store: Store, nav: Nav, ws: MailWorkspace) {
+    let split = ws.split;
+    let active = split.active.get_untracked();
+    if active != MAIN {
+        split.close(active);
+        return;
+    }
+    let Some(newest) = split
+        .panes
+        .with_untracked(|panes| panes.last().copied())
+        .filter(|pane| pane.key != MAIN)
+    else {
+        return;
+    };
+    batch(|| {
+        split.close(newest.key);
+        if let Some(id) = newest.message {
+            split.owner.run(|| ws.list.open_row(store, nav, id));
+            split.focus_main();
+        }
+    });
+}
+
 /// Puts the `dragged` message where `hover` says: a reader dropped on
 /// another pane trades places with it, one dropped at an edge moves
 /// there, and a row opens in place of the pane or in a new one at the
@@ -322,13 +458,23 @@ fn arrange(store: Store, nav: Nav, ws: MailWorkspace, dragged: DraggedMessage, h
         split.maximized.set(None);
         match (dragged.from, hover.zone) {
             (Some(from), Zone::Center) => {
-                split.layout.update(|layout| layout.swap(from, hover.pane))
+                split.layout.update(|layout| layout.swap(from, hover.pane));
+                split.activate(from);
             }
-            (Some(from), Zone::Edge(edge)) => split.layout.update(|layout| {
-                layout.move_pane(from, hover.pane, edge);
-            }),
-            (None, Zone::Center) if hover.pane == MAIN => ws.list.open_row(store, nav, dragged.id),
-            (None, Zone::Center) => split.replace(hover.pane, dragged.id),
+            (Some(from), Zone::Edge(edge)) => {
+                split.layout.update(|layout| {
+                    layout.move_pane(from, hover.pane, edge);
+                });
+                split.activate(from);
+            }
+            (None, Zone::Center) if hover.pane == MAIN => {
+                split.activate(MAIN);
+                split.owner.run(|| ws.list.open_row(store, nav, dragged.id));
+            }
+            (None, Zone::Center) => {
+                split.replace(hover.pane, dragged.id);
+                split.activate(hover.pane);
+            }
             (None, Zone::Edge(edge)) => split.open_at(hover.pane, edge, dragged.id),
         }
     });
@@ -337,7 +483,8 @@ fn arrange(store: Store, nav: Nav, ws: MailWorkspace, dragged: DraggedMessage, h
 /// The toolbar of message `id`'s reader, which shows `summary`: in the
 /// desktop's grid of readers, a handle that drags the message, a card
 /// naming it following the pointer, to another place in the grid, ending
-/// with the button that fills the grid with its pane while others show.
+/// while others show with the button that fills the grid with its pane
+/// and, beside the main pane, the one that closes it.
 pub(crate) fn reader_handle(
     toolbar: View,
     summary: Memo<Option<Rc<MessageSummary>>>,
@@ -376,29 +523,36 @@ pub(crate) fn reader_handle(
         })
     };
     let maximized = move || split.is_maximized(pane);
-    let maximize = move || {
-        view().flex_1().flex_row().justify_end().child(
-            styled::toolbar_group().child(
-                styled::toolbar_button(
-                    move || {
-                        let glyph = if maximized() {
-                            Icon::Minimize
-                        } else {
-                            Icon::Maximize
-                        };
-                        (glyph, None)
-                    },
-                    move || {
-                        tr(if maximized() {
-                            "mail.split.restore"
-                        } else {
-                            "mail.split.maximize"
-                        })()
-                    },
-                )
-                .on_press(move || split.toggle_maximized(pane)),
-            ),
-        )
+    let arrange = move || {
+        let group = styled::toolbar_group().child(
+            styled::toolbar_button(
+                move || {
+                    let glyph = if maximized() {
+                        Icon::Minimize
+                    } else {
+                        Icon::Maximize
+                    };
+                    (glyph, None)
+                },
+                move || {
+                    tr(if maximized() {
+                        "mail.split.restore"
+                    } else {
+                        "mail.split.maximize"
+                    })()
+                },
+            )
+            .on_press(move || split.toggle_maximized(pane)),
+        );
+        let group = if pane == MAIN {
+            group
+        } else {
+            group.child(
+                styled::toolbar_button(|| (Icon::Close, None), tr("mail.split.close"))
+                    .on_press(move || split.close(pane)),
+            )
+        };
+        view().flex_1().flex_row().justify_end().child(group)
     };
     toolbar
         .test_id("reader-handle")
@@ -409,7 +563,7 @@ pub(crate) fn reader_handle(
             })
         })
         .drag_preview(ui::drag_card(subject, correspondent))
-        .child(when(move || split.split(), maximize))
+        .child(when(move || split.split(), arrange))
 }
 
 /// `menu`, the reading options of message `id`'s reader, with the

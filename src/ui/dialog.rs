@@ -7,7 +7,7 @@ use nsh_base::{alert_dialog, dialog, theme};
 use nsh_core::prelude::*;
 
 use super::{
-    button::{ButtonSize, sized_icon_button},
+    button::{ButtonSize, Variant, sized_button, sized_icon_button},
     icon::Icon,
     motion::{BASE_MS, RISE_MD, fade_in, pop_in},
     tokens::{GUTTER, HAIRLINE, surface_radius},
@@ -135,6 +135,39 @@ pub(crate) fn dialog_header(
         )
         .child(
             sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close")).on_press(on_close),
+        )
+}
+
+/// A band under a dialog's header saying what else waits (tracked) and
+/// the one command that turns to it, on the header's edges.
+pub(crate) fn dialog_notice(
+    message: impl Fn() -> String + 'static,
+    action: impl Fn() -> String + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_action: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .ps_5()
+        .pe_3()
+        .py_1p5()
+        .border_b(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().muted)
+        .child(
+            text(message)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_sm()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            sized_button(Variant::Ghost, ButtonSize::Sm, action)
+                .disabled(disabled)
+                .on_press(on_action),
         )
 }
 

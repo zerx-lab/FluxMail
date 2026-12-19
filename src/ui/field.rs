@@ -136,23 +136,7 @@ impl IntoElement for TextField {
             on_edit,
             on_submit,
         } = self;
-        let caption = view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                text(tr(label))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            )
-            .when(optional, |caption| {
-                caption.child(
-                    text(tr("common.optional"))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
-            });
+        let caption = field_heading(label, optional);
         let readonly = disabled.clone();
         let can_edit = disabled.clone();
         let control = input()
@@ -205,6 +189,28 @@ impl IntoElement for TextField {
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
         view().gap_1().child(caption).child(control).into_element()
     }
+}
+
+/// The label above a form control, followed by a muted "Optional" when the
+/// control may stay empty.
+pub(super) fn field_heading(label: &'static str, optional: bool) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            text(tr(label))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .when(optional, |caption| {
+            caption.child(
+                text(tr("common.optional"))
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            )
+        })
 }
 
 /// Two fields on one line: `main` takes the room, and `aside` (a short

@@ -956,11 +956,12 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             ui::header_button(Icon::Outbox, "mail.outbox", || false)
                 .on_press(move || outbox.set(true))
         }))
-        .child(
+        // The desktops write from the sidebar and the rail.
+        .child((!is_desktop()).then(|| {
             ui::header_button(Icon::Compose, "mail.compose", || false)
                 .disabled(move || !can_send())
-                .on_press(move || nav.open_compose(ComposeRequest::New)),
-        )
+                .on_press(move || nav.open_compose(ComposeRequest::New))
+        }))
         .child(
             extensions.render_slot_with(SlotId::MailboxActions, move || MailboxContext {
                 mailbox: SharedString::from(nav.mailbox().key()),
@@ -1453,9 +1454,7 @@ fn rows(
         // A reader tab or a compact detail pane hides the list. Scroll it
         // when the person returns to the list.
         if nav.active() != Tab::Mail
-            || (!is_desktop()
-                && horizontal_size_class() == SizeClass::Compact
-                && nav.columns() != nsh_base::ColumnVisibility::DoubleColumn)
+            || (ui::is_compact() && nav.columns() != nsh_base::ColumnVisibility::DoubleColumn)
         {
             return;
         }
@@ -1469,6 +1468,9 @@ fn rows(
         }
     });
     let pointer = is_desktop().then(|| pointer::PointerSelection::new(list));
+    // While a pane beside the main one has the focus, its message is the
+    // one marked.
+    let split = use_context::<MailWorkspace>().map(|ws| ws.split);
     let selected_at = move |index: usize| {
         list.visible.with(|rows| {
             rows.get(index).is_some_and(|row| {
@@ -1476,12 +1478,15 @@ fn rows(
                     preview
                 } else if list.batch.active.get() {
                     list.batch.contains(row.id)
+                } else if compact {
+                    false
+                } else if let Some(focused) = split.and_then(ReaderSplit::focused_beside) {
+                    focused == row.id
                 } else {
-                    !compact
-                        && (list.selection.get() == Some(row.id)
-                            || list
-                                .detached
-                                .with(|open| open.as_ref().is_some_and(|m| m.id == row.id)))
+                    list.selection.get() == Some(row.id)
+                        || list
+                            .detached
+                            .with(|open| open.as_ref().is_some_and(|m| m.id == row.id))
                 }
             })
         })
@@ -1536,6 +1541,9 @@ fn rows(
                     nav.open_reader(message.id, message_subject(&message));
                 } else {
                     list.open_row(store, nav, message.id);
+                    if let Some(split) = split {
+                        split.focus_main();
+                    }
                 }
             });
             let band = computed(move || {

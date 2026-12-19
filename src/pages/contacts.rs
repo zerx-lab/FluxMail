@@ -8,6 +8,7 @@ use super::contact_editor::{EditContact, editor};
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
+    nav::{Nav, Tab, ensure_nav},
     store::{ColumnLayout, Load, Message, Store, use_store},
     ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
@@ -102,6 +103,11 @@ pub(crate) fn provide_book() -> Book {
 }
 
 impl Book {
+    /// Whether the contact editor overlay is open (tracked).
+    pub(crate) fn editing(self) -> bool {
+        self.draft.get().is_some()
+    }
+
     pub(super) fn close(self) {
         batch(|| {
             self.selected.set(None);
@@ -138,10 +144,33 @@ impl Book {
 }
 
 pub(super) fn mobile_button() -> impl IntoElement {
-    let book = provide_book();
+    let nav = ensure_nav();
     ui::icon_label_button(Variant::Ghost, Icon::Contacts, tr("contacts.title"))
         .justify_start()
-        .on_press(move || book.open.set(true))
+        .on_press(move || open_contacts(nav))
+}
+
+/// Shows the contacts: their tab on the desktops, their page over the mail
+/// elsewhere, in front of any other page there.
+pub(crate) fn open_contacts(nav: Nav) {
+    nav.open_over_page();
+    if is_desktop() {
+        nav.activate(Tab::Contacts);
+        return;
+    }
+    let book = provide_book();
+    batch(|| {
+        nav.close_settings_page();
+        nav.close_extension_page();
+        book.open.set(true);
+    });
+}
+
+/// The contacts over a tablet's whole window: the directory beside the
+/// card chosen in it. The directory's own toolbar follows its scope; the
+/// card needs no second one.
+pub(super) fn wide_contacts(book: Book) -> impl IntoElement {
+    ui::list_beside_detail(contacts_surface(), detail::body(book, book.draft))
 }
 
 /// Owned by the shell, not by the replaceable list, detail or workbench tab.
@@ -152,6 +181,12 @@ pub(crate) fn contact_editor_overlay() -> impl IntoElement {
 pub(super) fn mobile_detail(book: Book) -> impl IntoElement {
     let store = use_store();
     let scope = signal(book.place.get_untracked().scope(store));
+    effect(move || {
+        let next = book.place.get().scope(store);
+        if !scope.with_untracked(|current| *current == next) {
+            scope.set(next);
+        }
+    });
     view()
         .flex_1()
         .min_h(px(0.0))

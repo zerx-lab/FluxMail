@@ -17,7 +17,7 @@ pub(crate) enum AddMethod {
 }
 
 impl AddMethod {
-    pub(super) fn uses_gmail(self, address: &EmailAddress) -> bool {
+    pub(crate) fn uses_gmail(self, address: &EmailAddress) -> bool {
         matches!(self, Self::Gmail)
             || address
                 .as_str()
@@ -26,8 +26,23 @@ impl AddMethod {
     }
 }
 
+/// What signs a new account in once the engine added its address.
+pub(super) enum Setup {
+    /// Google's sign-in in the browser, then the Gmail API.
+    Gmail,
+    /// Servers found or typed in: signed in in the browser first where they
+    /// take OAuth 2.0, otherwise with `secret`.
+    Servers {
+        settings: ServerSettings,
+        secret: Option<String>,
+    },
+}
+
+/// One account to add and set up. Requests run one at a time, so two
+/// browser sign-ins never race.
 pub(super) struct Request {
     pub(super) account: NewAccount,
+    pub(super) setup: Setup,
     pub(super) reply: Sender<Result<(), Message>>,
 }
 
@@ -105,20 +120,27 @@ impl Store {
 
     // A sign-in survives closing the settings page while the browser is open.
     pub(super) async fn run_gmail(self, jobs: Receiver<Request>) {
-        while let Ok(Request { account, reply }) = jobs.recv().await {
-            reply.send(self.connect_gmail(account).await).await.ok();
+        while let Ok(Request {
+            account,
+            setup,
+            reply,
+        }) = jobs.recv().await
+        {
+            reply.send(self.connect(account, setup).await).await.ok();
         }
     }
 
-    async fn connect_gmail(self, account: NewAccount) -> Result<(), Message> {
+    /// Adds the address, then signs it in with `setup`. A failed sign-in
+    /// removes the account again, leaving the form for another attempt.
+    async fn connect(self, account: NewAccount, setup: Setup) -> Result<(), Message> {
         let backend = self.backend.get().ok_or(Message::NotReady)?;
         let events = backend.subscribe();
         let address = account.address.clone();
         if self.accounts.with(Vec::is_empty) {
-            self.first_gmail.set(Some(address.clone()));
+            self.first_setup.set(Some(address.clone()));
         }
         if let Err(failure) = backend.send(Command::AddAccount(account)).await {
-            self.first_gmail.set(None);
+            self.first_setup.set(None);
             return Err(describe(&failure));
         }
         let id = loop {
@@ -126,17 +148,22 @@ impl Store {
                 Ok(Event::AccountAdded(added)) if added.address == address => break added.id,
                 Ok(_) => {}
                 Err(_) => {
-                    self.first_gmail.set(None);
+                    self.first_setup.set(None);
                     return Err(Message::NotReady);
                 }
             }
         };
 
-        if let Err(message) = sign_in(&*backend, &events, id, open_url).await {
-            // A failed sign-in leaves the form available for another attempt.
+        let signed_in = match setup {
+            Setup::Gmail => sign_in(&*backend, &events, id, open_url).await,
+            Setup::Servers { settings, secret } => {
+                configure(&*backend, &events, id, settings, secret, open_url).await
+            }
+        };
+        if let Err(message) = signed_in {
             if let Err(failure) = backend.send(Command::RemoveAccount { id }).await {
-                self.first_gmail.set(None);
-                log::warn!("cannot remove failed Gmail setup for account {id}: {failure:?}");
+                self.first_setup.set(None);
+                log::warn!("cannot remove failed setup of account {id}: {failure:?}");
                 self.report_for(
                     "notifications.remove_account",
                     address.to_string().into(),
@@ -171,6 +198,27 @@ async fn sign_in<F: Future<Output = bool>>(
         })
         .await
         .map_err(google_failure)
+}
+
+async fn configure<F: Future<Output = bool>>(
+    backend: &dyn Backend,
+    events: &Receiver<Event>,
+    account: AccountId,
+    settings: ServerSettings,
+    secret: Option<String>,
+    open_browser: impl Fn(String) -> F,
+) -> Result<(), Message> {
+    if let Auth::OAuth2(provider) = settings.auth() {
+        authorize(backend, events, account, provider, open_browser).await?;
+    }
+    backend
+        .send(Command::ConfigureAccount {
+            id: account,
+            settings,
+            secret,
+        })
+        .await
+        .map_err(|failure| describe(&failure))
 }
 
 async fn authorize<F: Future<Output = bool>>(

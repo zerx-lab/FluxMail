@@ -692,9 +692,7 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
         .unwrap();
     app.press("role:option[Sent]").unwrap();
     wait_for_empty(&mut app);
-    app.press("id:account-scope").unwrap();
-    app.wait_for("text:All accounts").unwrap();
-    app.press("text:All accounts").unwrap();
+    app.press("role:button[All accounts]").unwrap();
     app.press(SENT).unwrap();
     wait_for_inbox(&mut app);
     app.press(INBOX).unwrap();
@@ -790,9 +788,7 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
         .unwrap();
     app.wait_for(FIRST).unwrap();
     assert!(!app.screen().shows("Quarterly survey"));
-    app.press("id:account-scope").unwrap();
-    app.wait_for("text:All accounts").unwrap();
-    app.press("text:All accounts").unwrap();
+    app.press("role:button[All accounts]").unwrap();
     app.wait_for("Quarterly survey").unwrap();
     app.wait_for("role:tab[Inbox]").unwrap();
     app.type_text("label:Search mail", "survey").unwrap();
@@ -870,7 +866,8 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Remove".to_owned()));
-    app.press("role:button[departing@example.org]").unwrap();
+    app.press("id:workbench-body >> role:button[departing@example.org]")
+        .unwrap();
     app.press("role:button[Remove departing@example.org]")
         .unwrap();
     app.wait_for_gone(

@@ -1,33 +1,37 @@
 //! The main window on the desktops: the borderless title bar holds the
 //! mailbox sidebar toggle, the open workspace tabs, and the compact command
 //! search button. The slim activity rail down the start edge holds
-//! mail/contacts navigation, a light/dark theme toggle pill, appearance
-//! shortcut and settings. The active tab fills the rest.
+//! mail/contacts navigation, every account's mail and each account's own
+//! (folded past a few), a light/dark theme toggle pill, appearance shortcut
+//! and settings. The active tab fills the rest.
 
+use fluxmail_proto::{Account, AccountId};
 use nsh_core::prelude::*;
 
 use super::{
     add_account::add_account_dialog,
-    compose::{ComposeTabCache, compose_tab},
+    command_keys::{bind_command_keys, command_palette},
+    compose::{compose_tab, ensure_compose_cache},
     contacts::contacts_surface,
-    mail::mail_surface,
+    mail::{FolderManagement, account_actions, mail_surface},
     settings::settings_tab_surface,
     tasks::task_bell,
     welcome::welcome_panel_surface,
 };
 use crate::{
-    commands::{Command, Context},
+    commands::{Context, Panes},
     extensions::{
         ActivityPlacement, ExtensionId, Extensions, SlotId, SurfaceId, ensure_extensions,
     },
     i18n::tr,
     nav::{AddStep, ComposeRequest, MailPage, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{ColumnLayout, Store, try_use_residency, use_preferences, use_store},
-    ui::{
-        self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, activity, menu_item,
-        menu_separator,
-    },
+    ui::{self, Activity, Icon, StripTab, UiLabel, activity},
 };
+
+/// How many places the rail's accounts take before the rest fold away:
+/// one of them is the fold itself.
+const RAIL_ACCOUNTS: usize = 5;
 
 /// Standalone hot-swappable desktop workbench surface.
 pub(crate) fn workbench_surface() -> impl IntoElement {
@@ -39,7 +43,8 @@ fn workbench_view() -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
     nav.attach_workbench();
-    let account_scope = computed(move || nav.mail_account(store));
+    // The rail and the mail's sidebar share the folder management panel.
+    FolderManagement::ensure();
     let prefs = use_preferences();
     let extensions = ensure_extensions();
     let columns = use_context::<ColumnLayout>().unwrap_or_else(|| {
@@ -52,29 +57,10 @@ fn workbench_view() -> impl IntoElement {
         prefs,
         extensions,
         residency: try_use_residency(),
+        panes: Panes::new(),
     };
-    for command in Command::all().into_iter().chain([Command::Palette]) {
-        if let Some(chord) = command.shortcut(extensions) {
-            on_key(&chord, move |_| {
-                if let Some(command) = command.for_shortcut(cx) {
-                    command.run(cx);
-                }
-            });
-        }
-    }
-    on_key("mod+n", move |_| {
-        if nav.active() == Tab::Contacts {
-            Command::NewContact.run(cx);
-            return;
-        }
-        let can_send = store
-            .accounts()
-            .iter()
-            .any(|account| account.settings.is_some());
-        if can_send {
-            nav.open_compose(ComposeRequest::New);
-        }
-    });
+    provide_context(cx.panes);
+    bind_command_keys(store, cx, move || nav.active() == Tab::Contacts);
     let rail_tools = view()
         .items_center()
         .gap_1()
@@ -126,63 +112,10 @@ fn workbench_view() -> impl IntoElement {
             when(
                 move || nav.active() == Tab::Mail && store.has_accounts(),
                 move || {
-                    let account_pill = ui::account_pill(
-                        move || {
-                            account_scope.with(|id| {
-                                id.and_then(|id| {
-                                    store
-                                        .accounts()
-                                        .into_iter()
-                                        .find(|account| account.id == id)
-                                        .map(|account| account.label().to_owned())
-                                })
-                                .unwrap_or_else(|| tr("mail.all_accounts")())
-                            })
-                        },
-                        move || account_scope.get().is_none(),
-                        move || {
-                            store.accounts().iter().fold(0, |sum, account| {
-                                sum.saturating_add(store.inbox_unread(account.id))
-                            })
-                        },
-                    );
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(ui::sidebar_toggle(
-                            move || nav.mail_sidebar_open(),
-                            move || nav.toggle_mail_sidebar(),
-                        ))
-                        .child(
-                            ui::menu(account_pill, false)
-                                .child(ui::check_menu_item(
-                                    tr("mail.all_accounts"),
-                                    move || account_scope.get().is_none(),
-                                    move || nav.select_mailbox(Mailbox::Inbox),
-                                ))
-                                .child(menu_separator())
-                                .child(each(
-                                    move || store.accounts(),
-                                    |account: &fluxmail_proto::Account| account.id,
-                                    move |account, _| {
-                                        let id = account.with_untracked(|account| account.id);
-                                        ui::check_menu_item(
-                                            move || {
-                                                account.with(|account| account.address.to_string())
-                                            },
-                                            move || account_scope.get() == Some(id),
-                                            move || nav.select_mail_account(id),
-                                        )
-                                    },
-                                ))
-                                .child(menu_separator())
-                                .child(menu_item(
-                                    Some(Icon::Plus),
-                                    tr("accounts.add"),
-                                    move || nav.open_add_account(AddStep::Choose),
-                                )),
-                        )
+                    ui::sidebar_toggle(
+                        move || nav.mail_sidebar_open(),
+                        move || nav.toggle_mail_sidebar(),
+                    )
                 },
             ),
             view()
@@ -212,10 +145,6 @@ fn workbench_view() -> impl IntoElement {
                 .gap_2()
                 .child(extensions.render_slot(SlotId::TitlebarEnd))
                 .child(
-                    ui::sized_icon_button(ButtonSize::Sm, Icon::Sparkles, tr("assistant.title"))
-                        .on_press(move || nav.select_mailbox(Mailbox::Inbox)),
-                )
-                .child(
                     ui::search_button(tr("command.search"), "mod+k")
                         .on_press(move || nav.open_palette()),
                 )
@@ -228,11 +157,10 @@ fn workbench_view() -> impl IntoElement {
                 .min_h(px(0.0))
                 .child(ui::activity_bar(
                     "workbench.places",
-                    ui::rail_primary(Icon::Compose, "mail.compose_new")
+                    ui::rail_primary(Icon::Compose, "mail.compose_new", "mod+n")
                         .on_press(move || nav.open_compose(ComposeRequest::New)),
                     top_activities,
-                    ui::rail_tool(Icon::Plus, "accounts.add")
-                        .on_press(move || nav.open_add_account(AddStep::Choose)),
+                    rail_accounts(store, nav),
                     rail_tools,
                     bottom_activities,
                     move || nav.active(),
@@ -240,6 +168,7 @@ fn workbench_view() -> impl IntoElement {
                 ))
                 .child(
                     view()
+                        .test_id("workbench-body")
                         .flex_1()
                         .min_w(px(0.0))
                         .child(body(store, nav, extensions, columns)),
@@ -247,7 +176,109 @@ fn workbench_view() -> impl IntoElement {
         )
         .child(extensions.render_slot(SlotId::WorkbenchOverlay))
         .child(add_account_dialog())
-        .child(when(move || nav.palette_open(), move || palette(cx)))
+        .child(when(
+            move || nav.palette_open(),
+            move || command_palette(cx),
+        ))
+}
+
+/// The rail's accounts under the places: every account's mail first, then
+/// each account's own, then the way to add one. Past [`RAIL_ACCOUNTS`] the
+/// last places fold into a `+N` that unfolds them all; the account whose
+/// mail shows stays out of the fold.
+fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
+    let management = FolderManagement::ensure();
+    let unfolded = signal(false);
+    // `Some(None)`: every account's mail shows; `Some(Some(id))`: one
+    // account's; `None`: another tab shows.
+    let scope = computed(move || (nav.active() == Tab::Mail).then(|| nav.mail_account(store)));
+    let shown = computed(move || {
+        let accounts = store.accounts();
+        if accounts.len() <= RAIL_ACCOUNTS || unfolded.get() {
+            return accounts;
+        }
+        let keep = RAIL_ACCOUNTS.saturating_sub(1);
+        let mut shown: Vec<Account> = accounts.iter().take(keep).cloned().collect();
+        if let Some(Some(id)) = scope.get()
+            && !shown.iter().any(|account| account.id == id)
+            && let Some(account) = accounts.iter().find(|account| account.id == id)
+        {
+            shown.push(account.clone());
+        }
+        shown
+    });
+    let total = move || store.accounts().len();
+    let folded = move || total().saturating_sub(shown.with(Vec::len));
+    let all_unread = move || {
+        store.accounts().iter().fold(0_u32, |sum, account| {
+            sum.saturating_add(store.inbox_unread(account.id))
+        })
+    };
+    let fold_label = move || {
+        if unfolded.get() {
+            nsh_core::t!("accounts.rail.fold")
+        } else {
+            nsh_core::t!("accounts.rail.unfold", count = folded())
+        }
+    };
+    view()
+        .items_center()
+        .gap_1()
+        .child(when(
+            move || store.has_accounts(),
+            move || {
+                view()
+                    .items_center()
+                    .gap_1()
+                    .child(ui::rail_divider())
+                    .child(
+                        ui::rail_all_accounts(
+                            tr("mail.all_accounts"),
+                            move || scope.get() == Some(None),
+                            all_unread,
+                        )
+                        .on_press(move || nav.select_mailbox(Mailbox::Inbox)),
+                    )
+                    .child(each(
+                        move || shown.get(),
+                        |account: &Account| account.id,
+                        move |account, _| rail_account(store, nav, account, scope, management),
+                    ))
+                    .child(when(
+                        move || total() > RAIL_ACCOUNTS,
+                        move || {
+                            ui::rail_fold(fold_label, move || unfolded.get(), folded)
+                                .on_press(move || unfolded.update(|open| *open = !*open))
+                        },
+                    ))
+            },
+        ))
+        .child(
+            ui::rail_tool(Icon::Plus, "accounts.add")
+                .on_press(move || nav.open_add_account(AddStep::Choose)),
+        )
+}
+
+/// One account of the rail; its context menu holds what can be done with
+/// the account.
+fn rail_account(
+    store: Store,
+    nav: Nav,
+    account: ReadSignal<Account>,
+    scope: Memo<Option<Option<AccountId>>>,
+    management: FolderManagement,
+) -> impl IntoElement {
+    let id = account.with_untracked(|account| account.id);
+    let address = move || account.with(|account| account.address.to_string());
+    ui::context_menu(
+        ui::rail_account(
+            address,
+            move || scope.get() == Some(Some(id)),
+            move || store.inbox_unread(id),
+        )
+        .on_press(move || nav.select_mail_account(id)),
+    )
+    .children(account_actions(store, nav, account, management))
 }
 
 /// How a tab shows in the strip.
@@ -326,7 +357,18 @@ fn body(store: Store, nav: Nav, extensions: Extensions, columns: ColumnLayout) -
         Compose(u64),
         Extension(ExtensionId),
     }
-    let cache = ComposeTabCache::new();
+    let cache = ensure_compose_cache(nav);
+    effect(move || {
+        let open: Vec<u64> = nav
+            .tabs()
+            .into_iter()
+            .filter_map(|tab| match tab {
+                Tab::Compose(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        cache.retain(|id| open.contains(&id));
+    });
     super::contacts::provide_book();
     let shown = computed(move || match nav.active() {
         Tab::Mail if store.has_accounts() => Shown::MailSurface,
@@ -368,39 +410,4 @@ fn body(store: Store, nav: Nav, extensions: Extensions, columns: ColumnLayout) -
                     .unwrap_or_else(|| welcome_panel_surface().into_element()),
             })
         }))
-}
-
-/// The command palette over the window: every built-in and dynamically
-/// registered command that applies now, in the language shown.
-fn palette(cx: Context) -> impl IntoElement {
-    ui::palette(
-        tr("command.palette"),
-        tr("command.placeholder"),
-        tr("command.empty"),
-        move || {
-            Command::all_with(cx.extensions)
-                .into_iter()
-                .enumerate()
-                .filter(|(_, command)| command.available(cx))
-                .map(|(index, command)| PaletteItem {
-                    id: index.to_string(),
-                    label: command.title_label(cx.extensions).resolve().to_string(),
-                    group: nsh_core::t!(command.group(cx.extensions).label()),
-                    shortcut: command.shortcut(cx.extensions),
-                    checked: command.checked(cx),
-                })
-                .collect()
-        },
-        move |id| {
-            let all = Command::all_with(cx.extensions);
-            let command = id
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| all.get(index).copied());
-            if let Some(command) = command {
-                command.run(cx);
-            }
-        },
-        move || cx.nav.close_palette(),
-    )
 }

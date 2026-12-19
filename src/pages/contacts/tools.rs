@@ -300,7 +300,7 @@ fn dialog(
     on_close: impl Fn() + Copy + 'static,
     fill_compact: bool,
 ) -> impl IntoElement {
-    let placement = if fill_compact && compact() {
+    let placement = if fill_compact && ui::is_compact() {
         ModalPlacement::Fill
     } else {
         ModalPlacement::Center
@@ -316,10 +316,6 @@ fn dialog(
             .child(ui::dialog_header(title, on_close))
             .child(content),
     )
-}
-
-fn compact() -> bool {
-    !is_desktop() && horizontal_size_class() == SizeClass::Compact
 }
 
 fn cancel(busy: impl Fn() -> bool + 'static, close: impl Fn() + 'static) -> impl IntoElement {

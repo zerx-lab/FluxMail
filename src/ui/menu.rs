@@ -27,14 +27,14 @@ const MENU_MIN_WIDTH: Points = px(192.0);
 /// Whether a menu is a sheet docked to the screen's bottom edge rather than
 /// a popup at its trigger, as `nsh_base` presents it: on phones, and on a
 /// tablet while its window is compact in width.
-fn docked() -> bool {
+pub(super) fn docked() -> bool {
     !is_desktop() && !(idiom() == Idiom::Pad && horizontal_size_class() == SizeClass::Regular)
 }
 
 /// The surface every menu shares: the popover's color, a hairline edge and
 /// the floating layers' shadow. A popup takes the theme's corners; a sheet
 /// rounds its top only and keeps its rows clear of the home indicator.
-fn surface(style: StyleRefinement) -> StyleRefinement {
+pub(super) fn surface(style: StyleRefinement) -> StyleRefinement {
     let style = style
         .gap(HAIRLINE)
         .border_color(move || theme().border)

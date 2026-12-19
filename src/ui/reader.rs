@@ -1075,13 +1075,7 @@ pub(crate) fn attachment_card(
         .max_w(percentage(1.0))
         // Where one column shows at a time a card is alone on its line,
         // and takes it.
-        .flex_grow(move || {
-            if !is_desktop() && horizontal_size_class() == SizeClass::Compact {
-                1.0_f32
-            } else {
-                0.0
-            }
-        })
+        .flex_grow(move || if super::is_compact() { 1.0_f32 } else { 0.0 })
         .rounded(move || theme().radius)
         .bg(move || theme().card)
         .border(HAIRLINE)

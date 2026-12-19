@@ -3,7 +3,12 @@
 //! optional shortcut, and what it does; the palette and the shortcuts both
 //! read them from here, so a new command is one more entry.
 
-use nsh_core::{desktop::CloseReason, prelude::SharedString};
+use std::rc::Rc;
+
+use nsh_core::{
+    desktop::CloseReason,
+    prelude::{SharedString, Stored, cleanup, is_desktop, stored},
+};
 
 use crate::{
     extensions::{ExtensionId, Extensions},
@@ -28,6 +33,8 @@ pub(crate) enum Command {
     Settings(SettingsSection),
     /// Shows the app light, dark, or as the system is.
     Theme(ThemeMode),
+    /// Closes the pane in focus of the split the tab shows.
+    ClosePane,
     /// Closes the tab shown.
     CloseTab,
     /// Closes the main window: hides it to the menu bar or quits, as the
@@ -82,6 +89,46 @@ pub(crate) struct Context {
     pub(crate) extensions: Extensions,
     /// The main window's owner; `None` in a tree that does not own it.
     pub(crate) residency: Option<Residency>,
+    pub(crate) panes: Panes,
+}
+
+/// The split a page shows, whose pane in focus `⌘W` / `Ctrl+W` closes
+/// before the tab or the window: the page names it while it shows.
+#[derive(Clone, Copy)]
+pub(crate) struct Panes(Stored<Option<PaneTarget>>);
+
+#[derive(Clone)]
+struct PaneTarget {
+    closable: Rc<dyn Fn() -> bool>,
+    close: Rc<dyn Fn()>,
+}
+
+impl Panes {
+    pub(crate) fn new() -> Self {
+        Self(stored(None))
+    }
+
+    /// While the current owner lives, [`Command::ClosePane`] runs `close`
+    /// whenever `closable` holds.
+    pub(crate) fn target(self, closable: impl Fn() -> bool + 'static, close: impl Fn() + 'static) {
+        self.0.replace(Some(PaneTarget {
+            closable: Rc::new(closable),
+            close: Rc::new(close),
+        }));
+        cleanup(move || {
+            self.0.try_with(|target| *target = None);
+        });
+    }
+
+    fn closable(self) -> bool {
+        self.0.get().is_some_and(|target| (target.closable)())
+    }
+
+    fn close(self) {
+        if let Some(target) = self.0.get() {
+            (target.close)();
+        }
+    }
 }
 
 impl Command {
@@ -92,6 +139,7 @@ impl Command {
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
+        all.push(Command::ClosePane);
         all.push(Command::CloseTab);
         all.push(Command::CloseWindow);
         all
@@ -127,6 +175,7 @@ impl Command {
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
         push_custom(&mut all, Group::Theme);
 
+        all.push(Command::ClosePane);
         all.push(Command::CloseTab);
         all.push(Command::CloseWindow);
         push_custom(&mut all, Group::View);
@@ -147,6 +196,7 @@ impl Command {
             Command::Theme(ThemeMode::System) => Some("appearance.mode.system"),
             Command::Theme(ThemeMode::Light) => Some("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => Some("appearance.mode.dark"),
+            Command::ClosePane => Some("command.close_pane"),
             Command::CloseTab => Some("command.close_tab"),
             Command::CloseWindow => Some("command.close_window"),
             Command::Palette => Some("command.palette"),
@@ -168,6 +218,7 @@ impl Command {
             Command::Theme(ThemeMode::System) => UiLabel::Key("appearance.mode.system"),
             Command::Theme(ThemeMode::Light) => UiLabel::Key("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => UiLabel::Key("appearance.mode.dark"),
+            Command::ClosePane => UiLabel::Key("command.close_pane"),
             Command::CloseTab => UiLabel::Key("command.close_tab"),
             Command::CloseWindow => UiLabel::Key("command.close_window"),
             Command::Palette => UiLabel::Key("command.palette"),
@@ -186,7 +237,9 @@ impl Command {
             Command::AddAccount => Group::Accounts,
             Command::Settings(_) => Group::Settings,
             Command::Theme(_) => Group::Theme,
-            Command::CloseTab | Command::CloseWindow | Command::Palette => Group::View,
+            Command::ClosePane | Command::CloseTab | Command::CloseWindow | Command::Palette => {
+                Group::View
+            }
             Command::Extension(id) => extensions
                 .command_untracked(id)
                 .map_or(Group::Extensions, |cmd| cmd.group),
@@ -217,12 +270,26 @@ impl Command {
         None
     }
 
+    /// Whether the command exists on this target at all, whatever is shown:
+    /// closing a pane, a tab or the window belongs to the desktops.
+    pub(crate) fn available_on_target(self) -> bool {
+        match self {
+            Command::ClosePane | Command::CloseTab | Command::CloseWindow => is_desktop(),
+            _ => true,
+        }
+    }
+
     /// Whether it does something now: closing needs a closable tab shown,
     /// or the main window's owner.
     pub(crate) fn available(self, cx: Context) -> bool {
         match self {
-            Command::CloseTab => cx.nav.active().closable_with(cx.extensions),
-            Command::CloseWindow => cx.residency.is_some(),
+            // Phones and tablets have neither tabs nor a window of the app's.
+            Command::ClosePane => is_desktop() && cx.panes.closable(),
+            Command::CloseTab => is_desktop() && cx.nav.active().closable_with(cx.extensions),
+            Command::CloseWindow => is_desktop() && cx.residency.is_some(),
+            Command::GoTo(_) => {
+                crate::store::try_use_store().is_some_and(|store| store.has_accounts())
+            }
             Command::Settings(section) => section.is_available(),
             Command::Extension(id) => cx
                 .extensions
@@ -232,15 +299,18 @@ impl Command {
         }
     }
 
-    /// What its shortcut runs now: itself while available, else what it
-    /// falls back to. `⌘W` / `Ctrl+W` closes the window when no tab can
-    /// close, as an editor's does.
+    /// What its shortcut runs now: the first available of what goes
+    /// before it, itself, and what it falls back to. `⌘W` / `Ctrl+W`
+    /// closes a pane of the split shown first, then the tab, and the
+    /// window when neither can close, as an editor's does.
     pub(crate) fn for_shortcut(self, cx: Context) -> Option<Command> {
-        let fallback = match self {
-            Command::CloseTab => Some(Command::CloseWindow),
-            _ => None,
+        let (before, fallback) = match self {
+            Command::CloseTab => (Some(Command::ClosePane), Some(Command::CloseWindow)),
+            _ => (None, None),
         };
-        std::iter::once(self)
+        before
+            .into_iter()
+            .chain([self])
             .chain(fallback)
             .find(|command| command.available(cx))
     }
@@ -264,18 +334,20 @@ impl Command {
             prefs,
             extensions,
             residency,
+            panes,
         } = cx;
         match self {
             Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
-            Command::Contacts => nav.activate(Tab::Contacts),
+            Command::Contacts => crate::pages::open_contacts(nav),
             Command::NewContact => {
-                nav.activate(Tab::Contacts);
+                crate::pages::open_contacts(nav);
                 crate::pages::provide_book().create();
             }
             Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
             Command::Settings(section) => nav.open_settings(section),
             Command::Theme(mode) => prefs.set_theme_mode(mode),
+            Command::ClosePane => panes.close(),
             Command::CloseTab => nav.close(nav.active()),
             Command::CloseWindow => {
                 if let Some(residency) = residency {
@@ -337,7 +409,10 @@ mod tests {
                 Command::AddAccount => Group::Accounts,
                 Command::Settings(_) => Group::Settings,
                 Command::Theme(_) => Group::Theme,
-                Command::CloseTab | Command::CloseWindow | Command::Palette => Group::View,
+                Command::ClosePane
+                | Command::CloseTab
+                | Command::CloseWindow
+                | Command::Palette => Group::View,
                 Command::Extension(_) => Group::Extensions,
             })
             .collect();

@@ -1,0 +1,357 @@
+//! A date and time field: a field-shaped trigger showing the chosen moment
+//! that opens a calendar with a time of day under it. The value is Unix
+//! seconds; the calendar and the time are in the system's time zone.
+
+use std::rc::Rc;
+
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use jiff::{Timestamp, civil};
+use nsh_base::{
+    CalendarEntry, CalendarItemKind, CalendarMonth, DateTime, HourCycle, Matcher, PickedDate,
+    TimeOfDay, TimePrecision, date_picker, theme,
+};
+use nsh_core::{
+    element::{Style, StyleRefinement},
+    prelude::*,
+};
+
+use super::{
+    date::{local_zone, message_date, now},
+    dialog::scrim,
+    field::field_heading,
+    icon::{Icon, IconSize, icon},
+    menu::{docked, surface},
+    motion::{INSTANT_MS, popup_away, popup_motion},
+    tokens::{HAIRLINE, RING_WIDTH, control_height},
+};
+use crate::i18n::tr;
+
+/// The time a day takes when it is picked before any time is set.
+const DEFAULT_HOUR: u32 = 9;
+
+/// Room the clear button takes at the trigger's end, before its chevron.
+const CLEAR_SLOT: Points = px(28.0);
+
+const WEEKDAYS: [&str; 7] = [
+    "calendar.weekday.0",
+    "calendar.weekday.1",
+    "calendar.weekday.2",
+    "calendar.weekday.3",
+    "calendar.weekday.4",
+    "calendar.weekday.5",
+    "calendar.weekday.6",
+];
+
+const MONTHS: [&str; 12] = [
+    "calendar.month.1",
+    "calendar.month.2",
+    "calendar.month.3",
+    "calendar.month.4",
+    "calendar.month.5",
+    "calendar.month.6",
+    "calendar.month.7",
+    "calendar.month.8",
+    "calendar.month.9",
+    "calendar.month.10",
+    "calendar.month.11",
+    "calendar.month.12",
+];
+
+/// A labelled date and time field editing `value` (Unix seconds, `None`
+/// for unset).
+pub(crate) struct DateTimeField {
+    label: &'static str,
+    value: Signal<Option<i64>>,
+    placeholder: &'static str,
+    optional: bool,
+    after: Option<Rc<dyn Fn() -> Option<i64>>>,
+    disabled: Option<Rc<dyn Fn() -> bool>>,
+    on_edit: Option<Rc<dyn Fn()>>,
+}
+
+/// A field named by the translation of `label` that edits `value`, showing
+/// the translation of `placeholder` while unset.
+pub(crate) fn date_time_field(
+    label: &'static str,
+    value: Signal<Option<i64>>,
+    placeholder: &'static str,
+) -> DateTimeField {
+    DateTimeField {
+        label,
+        value,
+        placeholder,
+        optional: false,
+        after: None,
+        disabled: None,
+        on_edit: None,
+    }
+}
+
+impl DateTimeField {
+    /// Marks the field as one that may stay empty; it gets a clear button.
+    pub(crate) fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    /// The moment this field comes after (a period's start, tracked): days
+    /// before its day cannot be picked, the calendar opens on its month and
+    /// a picked day takes its time of day.
+    pub(crate) fn after(mut self, start: impl Fn() -> Option<i64> + 'static) -> Self {
+        self.after = Some(Rc::new(start));
+        self
+    }
+
+    /// Keeps the picker closed while busy.
+    pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
+        self.disabled = Some(Rc::new(disabled));
+        self
+    }
+
+    /// Runs after the user changed the value.
+    pub(crate) fn on_edit(mut self, on_edit: impl Fn() + 'static) -> Self {
+        self.on_edit = Some(Rc::new(on_edit));
+        self
+    }
+}
+
+impl IntoElement for DateTimeField {
+    fn into_element(self) -> AnyElement {
+        let Self {
+            label,
+            value,
+            placeholder,
+            optional,
+            after,
+            disabled,
+            on_edit,
+        } = self;
+        let reduced = reduce_motion();
+        let start: Rc<dyn Fn() -> Option<NaiveDateTime>> =
+            Rc::new(move || after.as_ref().and_then(|start| start()).and_then(local));
+        let first_day = {
+            let start = start.clone();
+            move || {
+                let today = now(local_zone()).and_then(|at| naive(at.datetime()));
+                let first = [today, start()].into_iter().flatten().max();
+                Some(Matcher::interval(first.map(|at| at.date()), None))
+            }
+        };
+        let opens_on = {
+            let start = start.clone();
+            move || start().map(|at| CalendarMonth(at.date()))
+        };
+        let default_time = move || {
+            let nine = NaiveTime::from_hms_opt(DEFAULT_HOUR, 0, 0).unwrap_or(NaiveTime::MIN);
+            Some(TimeOfDay(start().map_or(nine, |at| at.time())))
+        };
+        let hour_cycle = if locale_settings().hour_cycle.twelve_hour() {
+            HourCycle::H12
+        } else {
+            HourCycle::H23
+        };
+        let name = move || Some(SharedString::from(nsh_core::t!(label)));
+        let picker = date_picker()
+            .value(move || DateTime::Single(value.get().and_then(local)))
+            .on_change(move |picked: &PickedDate| {
+                let next = picked.value.start().and_then(unix_seconds);
+                if value.get_untracked() != next {
+                    value.set(next);
+                    if let Some(on_edit) = &on_edit {
+                        on_edit();
+                    }
+                }
+            })
+            .time_precision(Some(TimePrecision::Minute))
+            .hour_cycle(hour_cycle)
+            .default_time(default_time)
+            .default_month(opens_on)
+            .disabled_matcher(first_day)
+            .first_day_of_week(u32::from(locale_settings().first_day_of_week.number() % 7))
+            .disabled(move || disabled.as_ref().is_some_and(|disabled| disabled()))
+            .accessibility_label(name)
+            .previous_accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!("calendar.previous")))
+            })
+            .next_accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!("calendar.next")))
+            })
+            .time_accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!("calendar.time")))
+            })
+            .cleanable(optional)
+            .clear_button(icon(Icon::Close, IconSize::Sm))
+            .clear_button_accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!("common.clear")))
+            })
+            .clear_button_style(|s: StyleRefinement| {
+                s.absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .right(px(36.0))
+                    .w(CLEAR_SLOT)
+                    .items_center()
+                    .justify_center()
+                    .text_color(move || theme().muted_foreground)
+            })
+            .offset(px(4.0))
+            .popup_style(move |s: StyleRefinement| {
+                let s = surface(s);
+                popup_motion(if docked() { s.gap_2() } else { s.p_3().gap_2() }, reduced)
+            })
+            .backdrop_style(|s: StyleRefinement| s.bg(scrim))
+            .popup_starting_style(|s: StyleRefinement| popup_away(s, true, Align::Start))
+            .popup_ending_style(|s: StyleRefinement| popup_away(s, true, Align::Start))
+            .calendar_class("gap-2")
+            .header_class("flex-row items-center justify-between")
+            .row_class("flex-row justify-between")
+            .item_class(
+                "h-8 min-w-8 px-1 items-center justify-center rounded-md text-sm \
+                 text-foreground hover:bg-accent focus:bg-accent \
+                 selected:bg-primary selected:text-primary-foreground \
+                 data-today:border data-today:border-primary \
+                 data-outside:opacity-50 disabled:opacity-30",
+            )
+            .render_item(|entry: &CalendarEntry| calendar_item(entry))
+            .time_class("flex-row items-center justify-between pt-2 border-t border-border")
+            .time_label(
+                text(tr("calendar.time"))
+                    .text_sm()
+                    .text_color(move || theme().muted_foreground),
+            )
+            .time_field_class(
+                "flex-row items-center h-8 px-2 rounded-md border border-input bg-card",
+            )
+            .segment_class("text-sm tabular-nums px-0.5 rounded-sm focus:bg-accent")
+            .separator_class("text-sm text-muted-foreground")
+            .trigger(trigger(value, placeholder, optional));
+        view()
+            .gap_1()
+            .child(field_heading(label, optional))
+            .child(picker)
+            .into_element()
+    }
+}
+
+/// The field-shaped button that opens the calendar: a calendar glyph, the
+/// moment in the system's date format (the placeholder while unset) and a
+/// chevron.
+fn trigger(value: Signal<Option<i64>>, placeholder: &'static str, optional: bool) -> View {
+    let shown = move || value.get().and_then(message_date);
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(control_height())
+        .px_3()
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(HAIRLINE)
+        .border_color(move || theme().input)
+        .hover(|s| s.bg(move || theme().accent))
+        .expanded_style(Style::from(
+            StyleRefinement::default().border_color(move || theme().ring),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .child(icon(Icon::Calendar, IconSize::Sm).text_color(move || theme().muted_foreground))
+        .child(
+            text(move || shown().unwrap_or_else(|| nsh_core::t!(placeholder).into()))
+                .flex_1()
+                .truncate()
+                .text_sm()
+                .text_color(move || {
+                    if value.with(Option::is_some) {
+                        theme().foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
+        )
+        .child(view().w(move || {
+            if optional && value.with(Option::is_some) {
+                CLEAR_SLOT
+            } else {
+                px(0.0)
+            }
+        }))
+        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
+}
+
+/// An item of the calendar: Previous and Next as chevrons, the weekdays,
+/// months and year in the app's language, a day as its number (today's
+/// bolder).
+fn calendar_item(entry: &CalendarEntry) -> AnyElement {
+    let index = |offset: i32| usize::try_from(entry.value - offset).ok();
+    match entry.kind {
+        CalendarItemKind::Previous => icon(Icon::ChevronLeft, IconSize::Sm).into_element(),
+        CalendarItemKind::Next => icon(Icon::ChevronRight, IconSize::Sm).into_element(),
+        CalendarItemKind::Weekday => match index(0).and_then(|i| WEEKDAYS.get(i)) {
+            Some(key) => text(tr(key))
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+                .into_element(),
+            None => text(entry.value.to_string()).into_element(),
+        },
+        CalendarItemKind::MonthToggle | CalendarItemKind::Month => {
+            match index(1).and_then(|i| MONTHS.get(i)) {
+                Some(key) => text(tr(key)).font_weight(FontWeight::MEDIUM).into_element(),
+                None => text(entry.value.to_string()).into_element(),
+            }
+        }
+        CalendarItemKind::YearToggle => {
+            let year = entry.value;
+            text(move || nsh_core::t!("calendar.year", year = year))
+                .font_weight(FontWeight::MEDIUM)
+                .into_element()
+        }
+        _ => text(entry.value.to_string())
+            .font_weight(if entry.today {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .into_element(),
+    }
+}
+
+/// `seconds` as a wall-clock moment in the system's time zone, to the
+/// minute.
+fn local(seconds: i64) -> Option<NaiveDateTime> {
+    let at = Timestamp::from_second(seconds)
+        .ok()?
+        .to_zoned_datetime(local_zone());
+    naive(at.datetime())
+}
+
+fn naive(at: civil::DateTime) -> Option<NaiveDateTime> {
+    NaiveDate::from_ymd_opt(
+        i32::from(at.year()),
+        u32::try_from(at.month()).ok()?,
+        u32::try_from(at.day()).ok()?,
+    )?
+    .and_hms_opt(
+        u32::try_from(at.hour()).ok()?,
+        u32::try_from(at.minute()).ok()?,
+        0,
+    )
+}
+
+/// A wall-clock moment in the system's time zone as Unix seconds; a time
+/// skipped by a clock change takes the later offset's reading.
+fn unix_seconds(at: NaiveDateTime) -> Option<i64> {
+    civil::DateTime::new(
+        i16::try_from(at.year()).ok()?,
+        i8::try_from(at.month()).ok()?,
+        i8::try_from(at.day()).ok()?,
+        i8::try_from(at.hour()).ok()?,
+        i8::try_from(at.minute()).ok()?,
+        0,
+        0,
+    )
+    .ok()?
+    .to_zoned_datetime(local_zone())
+    .ok()
+    .map(|at| at.timestamp().as_second())
+}

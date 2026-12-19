@@ -240,12 +240,14 @@ fn app_shell(
     store.follow_site_icons(prefs);
     let nav = Nav::new();
     provide_context(nav);
+    pages::ensure_compose_cache(nav);
     pages::provide_book();
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
         setup(extensions);
     }
+    let over = pages::provide_over_pages();
     let residency = Residency::start(store, prefs, nav);
     provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);
@@ -273,15 +275,32 @@ fn app_shell(
                     Surface::Welcome => pages::welcome_surface().into_element(),
                     Surface::Mail => pages::mail_surface().into_element(),
                 };
-                let hidden = move || nav.standalone_page().is_some();
+                let hidden = move || nav.standalone_page().is_some() || over.covering();
                 ui::cross_fade(shown)
                     .flex_1()
                     .style_when(hidden, |style| style.hidden())
                     .accessibility_elements_hidden(hidden)
             }))
             .child((!is_desktop()).then(pages::add_account_dialog))
+            .child((!is_desktop()).then(pages::over_pages))
             .child(pages::standalone_mail_pages())
+            .child((!is_desktop()).then(pages::mobile_compose_dialog))
             .child(pages::contact_editor_overlay())
+            // What the workbench holds on the desktops (its overlay slot,
+            // the commands' keys and palette), over the mail or the welcome
+            // elsewhere.
+            .child((!is_desktop()).then(|| {
+                when(
+                    move || matches!(store.load(), Load::Ready),
+                    move || extensions.render_slot(SlotId::WorkbenchOverlay),
+                )
+            }))
+            .child((!is_desktop()).then(|| {
+                when(
+                    move || matches!(store.load(), Load::Ready),
+                    pages::mobile_commands,
+                )
+            }))
             .child(ui::notification_layer(store.notifications(), None))
             .child(ui::macos_dynamic_island_window(alerts))
     };

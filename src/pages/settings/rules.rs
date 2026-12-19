@@ -45,6 +45,19 @@ struct EditorScope {
     account: AccountId,
     provider: Provider,
     saving: Signal<bool>,
+    /// The selected account's editor: lives until another account is chosen.
+    owner: Owner,
+}
+
+impl EditorScope {
+    /// Runs `task` under the account's editor rather than the control that
+    /// started it. Reloading swaps that control out of its `dynamic`, and
+    /// disposing its owner would cancel the task before its first poll.
+    fn spawn(self, task: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            spawn(task);
+        });
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -152,6 +165,7 @@ pub(super) fn rules_settings_view() -> impl IntoElement {
                     account: id,
                     provider,
                     saving,
+                    owner: Owner::current(),
                 };
                 untracked(|| {
                     ui::cross_fade(
@@ -231,7 +245,7 @@ fn reload_button(
         .disabled(scope.saving)
         .on_press(move || {
             if dirty() {
-                spawn(async move {
+                scope.spawn(async move {
                     if discard_pending(scope.store).await && !scope.saving.get_untracked() {
                         reload();
                     }

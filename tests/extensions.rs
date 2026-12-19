@@ -458,3 +458,256 @@ fn attachment_security_inspector_and_custom_viewer_extensions_hot_register_and_b
     app.press("Run Security Probe").unwrap();
     app.wait_for("Verdict: BLOCKED").unwrap();
 }
+
+fn phone_with(data_dir: &Path, setup: impl FnOnce(Extensions) + Send + 'static) -> Headless {
+    let mut config = EngineConfig::new(test_root_with_extensions(setup));
+    config.viewport = Size::new(px(390.0), px(844.0));
+    config.data_dir = Some(data_dir.to_owned());
+    config.environment.os = Os::Android;
+    Headless::start(config).unwrap()
+}
+
+fn tablet_with(data_dir: &Path, setup: impl FnOnce(Extensions) + Send + 'static) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1024.0), px(768.0)),
+        ..EngineConfig::new(test_root_with_extensions(setup))
+    };
+    config.data_dir = Some(data_dir.to_owned());
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Pad;
+    Headless::start(config).unwrap()
+}
+
+/// Keeps an account with local filter rules support in the data directory.
+fn rules_account(data_dir: &Path) {
+    use fluxmail_engine::Storage;
+    use fluxmail_proto::{
+        Auth, EmailAddress, Endpoint, NewAccount, Pop3Retention, Pop3Settings, Security,
+        ServerSettings,
+    };
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    let address = "grace@example.org";
+    let mut storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+    let (account, _) = storage
+        .insert_account_with_identity(&NewAccount {
+            display_name: String::new(),
+            address: EmailAddress::parse(address).unwrap(),
+        })
+        .unwrap();
+    let endpoint = Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port: 1,
+        security: Security::Tls,
+    };
+    storage
+        .set_account_settings(
+            account.id,
+            &ServerSettings::Pop3(Pop3Settings {
+                incoming: endpoint.clone(),
+                outgoing: endpoint,
+                username: address.to_owned(),
+                auth: Auth::Password,
+                retention: Pop3Retention::Keep,
+                sieve: None,
+            }),
+        )
+        .unwrap();
+}
+
+/// Keeps an account in the data directory before the app starts.
+fn add_account(data_dir: &Path) {
+    use fluxmail_engine::Storage;
+    use fluxmail_proto::{EmailAddress, NewAccount};
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    SqliteStorage::open(&data_dir.join("fluxmail.sqlite"))
+        .unwrap()
+        .insert_account_with_identity(&NewAccount {
+            display_name: String::new(),
+            address: EmailAddress::parse("grace@example.org").unwrap(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn many_workspaces_and_slots_keep_sidebar_actions_reachable() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    add_account(dir.path());
+    let mut app = phone_with(dir.path(), move |ext| {
+        for number in 0..24 {
+            ext.register_workspace(WorkspaceRegistration::new(
+                ExtensionId::new(format!("ext.many.{number}")),
+                format!("Place {number}"),
+                Icon::Clock,
+                move || text(format!("Place {number} body")),
+            ))
+            .leak();
+        }
+        for number in 0..4 {
+            ext.register_slot(
+                SlotId::TitlebarStart,
+                ExtensionId::new(format!("demo.slot.{number}")),
+                0,
+                move || {
+                    text(format!(
+                        "Extra slot control {number} with a long wrapping label that must not push the footer off screen"
+                    ))
+                },
+            )
+            .leak();
+        }
+    });
+    app.wait_for("role:tab[Inbox]").unwrap();
+    let sidebar = app
+        .screen()
+        .layout("id:pane-sidebar")?
+        .ok_or("phone sidebar missing")?
+        .bounds;
+    let contacts = app
+        .screen()
+        .layout("role:button[Contacts]")?
+        .ok_or("contacts footer button missing")?
+        .bounds;
+    let settings = app
+        .screen()
+        .layout("role:button[Settings]")?
+        .ok_or("settings footer button missing")?
+        .bounds;
+    for (name, bounds) in [("Contacts", contacts), ("Settings", settings)] {
+        if bounds.origin.y.0 < sidebar.origin.y.0
+            || bounds.origin.y.0 + bounds.size.height.0
+                > sidebar.origin.y.0 + sidebar.size.height.0 + 0.5
+        {
+            return Err(format!(
+                "{name} footer button is outside the sidebar: {bounds:?}"
+            ));
+        }
+        if bounds.size.height.0 < 44.0 {
+            return Err(format!("{name} footer button is under 44pt: {bounds:?}"));
+        }
+    }
+    let place = app
+        .screen()
+        .layout("role:button[Place 0]")?
+        .ok_or("workspace row missing from the sidebar")?
+        .bounds;
+    if place.size.height.0 < 44.0 {
+        return Err(format!("workspace row is under 44pt: {place:?}"));
+    }
+    Ok(())
+}
+
+fn live_workspace(label: &'static str, body: &'static str) -> WorkspaceRegistration {
+    WorkspaceRegistration::new(
+        ExtensionId::new("ext.live"),
+        label,
+        Icon::Clock,
+        move || text(body),
+    )
+}
+
+#[test]
+fn extension_workspace_over_settings_keeps_unsaved_mail_rules_draft() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    rules_account(dir.path());
+    let mut app = tablet_with(dir.path(), |ext| {
+        ext.register_workspace(WorkspaceRegistration::new(
+            ExtensionId::new("ext.calendar"),
+            "Calendar",
+            Icon::Clock,
+            || text("Calendar workspace body"),
+        ))
+        .leak();
+    });
+    app.wait_for("role:tab[Inbox]")?;
+    // The unreachable test account reports its missing password once; clear
+    // the notice so it does not sit over the rule form's footer.
+    app.wait_for("role:button[Dismiss notification]")?;
+    app.press("role:button[Dismiss notification]")?;
+    app.wait_for_gone("role:button[Dismiss notification]", GONE)?;
+    app.press_key("Control+,")?;
+    app.wait_for("role:tab[Mail rules]")?;
+    app.press("role:tab[Mail rules]")?;
+    app.wait_for("role:button[Add rule…]")?;
+    app.press("role:button[Add rule…]")?;
+    app.type_text("label:Rule name", "Draft rule")?;
+    app.type_text("label:Match value", "receipt")?;
+    app.press("role:button[Apply rule]")?;
+    app.wait_for("Draft rule")?;
+
+    app.press_key("Control+k")?;
+    app.wait_for("text:Type a command")?;
+    app.type_text("text:Type a command", "Calendar")?;
+    app.press("role:option[Calendar]")?;
+    app.wait_for("Calendar workspace body")?;
+
+    app.back()?;
+    app.wait_for_gone("Calendar workspace body", GONE)?;
+    app.wait_for("Draft rule")?;
+    if !app.screen().enabled("role:button[Save filter rules]")? {
+        return Err("the settings page lost its unsaved rule edit".into());
+    }
+    Ok(())
+}
+
+#[component]
+fn CompactWelcomeShell() -> impl IntoElement {
+    app_window()
+        .id("compact-welcome")
+        .content(move || app_provider().ephemeral(true).child(welcome_module()))
+}
+
+#[test]
+fn compact_provider_welcome_hosts_the_open_settings_page() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(configure_root(Root::of::<CompactWelcomeShell>()))
+    };
+    config.data_dir = Some(dir.path().to_owned());
+    config.environment.os = Os::Android;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Welcome to FluxMail")?;
+    app.press("role:button[Settings]")?;
+    app.wait_for("role:tab[Appearance]")?;
+    app.back()?;
+    app.wait_for_gone("role:tab[Appearance]", GONE)?;
+    app.wait_for("Welcome to FluxMail")?;
+    Ok(())
+}
+
+#[test]
+fn re_registering_a_workspace_swaps_its_open_page_and_sidebar_row() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    add_account(dir.path());
+    let mut app = phone_with(dir.path(), move |ext| {
+        let token: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+        *token.borrow_mut() =
+            Some(ext.register_workspace(live_workspace("Live v1", "Live body v1")));
+        let holder = Rc::clone(&token);
+        ext.register_slot(
+            SlotId::WorkbenchOverlay,
+            ExtensionId::new("demo.reload"),
+            0,
+            move || {
+                let holder = Rc::clone(&holder);
+                button().child(text("Reload workspace")).on_press(move || {
+                    *holder.borrow_mut() =
+                        Some(ext.register_workspace(live_workspace("Live v2", "Live body v2")));
+                })
+            },
+        )
+        .leak();
+    });
+    app.wait_for("role:tab[Inbox]")?;
+    app.wait_for("Live v1")?;
+    app.press("role:button[Live v1]")?;
+    app.wait_for("Live body v1")?;
+    app.press("Reload workspace")?;
+    app.wait_for("Live body v2")?;
+    app.wait_for_gone("Live body v1", GONE)?;
+    app.back()?;
+    app.wait_for("Live v2")?;
+    Ok(())
+}

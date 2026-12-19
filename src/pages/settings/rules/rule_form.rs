@@ -104,7 +104,7 @@ pub(super) fn editor(
         Ok(rule) => apply(rule),
         Err(key) => error.set(Some(key)),
     };
-    let compact = !is_desktop() && window().width.0 < 600.0;
+    let compact = ui::is_compact();
     ui::modal(
         tr("rules.editor"),
         ui::DIALOG_WIDTH,

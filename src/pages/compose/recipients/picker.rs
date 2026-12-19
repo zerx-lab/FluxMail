@@ -171,7 +171,7 @@ pub(super) fn recipient_picker(
             nsh_core::t!("compose.picker_title", field = nsh_core::t!(field.label()))
         }
     };
-    let compact = horizontal_size_class() == SizeClass::Compact;
+    let compact = ui::is_compact();
     let body = view()
         .min_h(px(0.0))
         .child(ui::dialog_header(title, close))

@@ -6,14 +6,20 @@ mod delivery;
 mod recipients;
 mod templates;
 
-use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 use fluxmail_proto::{
     AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, NewAttachment, Priority,
     Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{
-    element::{blocking, pick_paths},
+    element::{blocking, create_root, pick_paths},
     file_dialog::OpenDialog,
     prelude::*,
 };
@@ -26,7 +32,7 @@ use crate::{
     extensions::{ComposeContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     mail_security::format_file_size,
-    nav::{ComposeRequest, ensure_nav},
+    nav::{ComposeRequest, Nav, ensure_nav},
     recipient::recipient_address,
     store::{ComposeSender, Message, Store, next_compose_id, use_store},
     ui::{
@@ -86,37 +92,382 @@ struct ComposeSnapshot {
     priority: Option<Priority>,
     request_receipt: bool,
     protection: Option<Protection>,
-    dirty: bool,
+    dirty: Cell<bool>,
 }
 
-/// Persistent pure-data cache for open compose tabs so switching tabs preserves
-/// all work without holding disposed signals.
+/// An attachment read from disk, waiting for the next editor to give it an id.
+#[derive(Clone)]
+struct ImportedFile {
+    name: SharedString,
+    size: u64,
+    attachment: NewAttachment,
+}
+
+/// What an attachment import produced: a file to attach, or what went wrong.
+type ImportOutcome = Result<ImportedFile, Issue>;
+
+/// Reactive state of one compose session, owned by the cache's creator so a
+/// remounted editor follows a submission or import that finished while it was
+/// away.
+#[derive(Clone, Copy)]
+struct ComposeState {
+    busy: Signal<bool>,
+    pending: Signal<Option<Action>>,
+    issue: Signal<Option<Issue>>,
+    dirty: Signal<bool>,
+    importing: Signal<bool>,
+    saved_notice: Signal<bool>,
+}
+
+/// Persistent cache for open compose sessions: snapshots of their work,
+/// reactive per-session state and attachment imports still arriving. It
+/// outlives the replaceable editors and surfaces so switching tabs or
+/// composers never loses work, lets a running submission be started again,
+/// or leaves completion writing a disposed editor's signals.
 #[derive(Clone, Copy)]
 pub(crate) struct ComposeTabCache {
-    snapshots: Stored<HashMap<u64, ComposeSnapshot>>,
+    snapshots: Stored<HashMap<u64, Rc<ComposeSnapshot>>>,
+    states: Stored<HashMap<u64, ComposeState>>,
+    owners: Stored<HashMap<u64, Owner>>,
+    pending_imports: Stored<HashMap<u64, Vec<ImportOutcome>>>,
+    active_imports: Stored<HashMap<u64, usize>>,
+    import_tasks: Stored<HashMap<u64, Vec<Spawned<()>>>>,
+    active: Stored<HashSet<u64>>,
+    imports_changed: Signal<u64>,
+    nav: Option<Nav>,
+    mobile: bool,
+}
+
+/// Returns the app's compose cache, creating it at this owner when none was
+/// provided at the root (a custom shell's root provider does the same). The
+/// desktop workbench and mobile composer both read this cache, so replacing
+/// either surface never disposes state a submission still owns.
+pub(crate) fn ensure_compose_cache(nav: Nav) -> ComposeTabCache {
+    if let Some(existing) = use_context::<ComposeTabCache>() {
+        return existing;
+    }
+    let cache = ComposeTabCache::new(Some(nav), !is_desktop());
+    provide_context(cache);
+    cache
 }
 
 impl ComposeTabCache {
-    pub(crate) fn new() -> Self {
+    fn new(nav: Option<Nav>, mobile: bool) -> Self {
         Self {
             snapshots: stored(HashMap::new()),
+            states: stored(HashMap::new()),
+            owners: stored(HashMap::new()),
+            pending_imports: stored(HashMap::new()),
+            active_imports: stored(HashMap::new()),
+            import_tasks: stored(HashMap::new()),
+            active: stored(HashSet::new()),
+            imports_changed: signal(0),
+            nav,
+            mobile,
         }
     }
 
-    fn get(&self, id: u64) -> Option<ComposeSnapshot> {
+    /// Notes that compose session `id` is open (and so may keep cached work).
+    fn open(&self, id: u64) {
+        self.active.with(|ids| {
+            ids.insert(id);
+        });
+    }
+
+    /// Whether compose session `id` is still open.
+    fn is_active(&self, id: u64) -> bool {
+        self.active.with(|ids| ids.contains(&id))
+    }
+
+    /// Whether session `id` is still open in the navigation, so a teardown
+    /// that came from closing it may skip capturing work nobody will restore.
+    fn is_open(&self, id: u64) -> bool {
+        match self.nav {
+            Some(nav) if self.mobile => nav.mobile_composer_open(id),
+            Some(nav) => untracked(|| nav.compose_meta(id)).is_some(),
+            None => self.is_active(id),
+        }
+    }
+
+    /// The disposable owner of compose session `id`: its reactive state and
+    /// import tasks live under it, so evicting the session frees them all.
+    /// Independent of the cache's creator so it lives until explicitly
+    /// disposed (or the process ends).
+    fn owner_of(&self, id: u64) -> Owner {
+        if let Some(owner) = self.owners.with(|map| map.get(&id).copied()) {
+            return owner;
+        }
+        let (owner, ()) = create_root(|| ());
+        self.owners.with(|map| *map.entry(id).or_insert(owner))
+    }
+
+    /// The per-session reactive state, created under the session's own owner
+    /// so it survives every editor and surface under the cache until evicted.
+    fn state(&self, id: u64, initial_dirty: bool) -> ComposeState {
+        if let Some(existing) = self.state_of(id) {
+            return existing;
+        }
+        let owner = self.owner_of(id);
+        let state = owner.run(|| ComposeState {
+            busy: signal(false),
+            pending: signal(None),
+            issue: signal(None),
+            dirty: signal(initial_dirty),
+            importing: signal(false),
+            saved_notice: signal(false),
+        });
+        self.states.with(|map| *map.entry(id).or_insert(state))
+    }
+
+    fn state_of(&self, id: u64) -> Option<ComposeState> {
+        self.states.with(|map| map.get(&id).copied())
+    }
+
+    fn get(&self, id: u64) -> Option<Rc<ComposeSnapshot>> {
         self.snapshots.with(|map| map.get(&id).cloned())
     }
 
-    fn save(&self, id: u64, snapshot: ComposeSnapshot) {
+    fn save(&self, id: u64, snapshot: Rc<ComposeSnapshot>) {
+        if !self.is_active(id) {
+            return;
+        }
         self.snapshots.with(|map| {
             map.insert(id, snapshot);
         });
     }
 
+    /// Evicts everything cached for a closed compose session and stops any
+    /// attachment reads still running for it.
     fn remove(&self, id: u64) {
+        self.active.with(|ids| {
+            ids.remove(&id);
+        });
         self.snapshots.with(|map| {
             map.remove(&id);
         });
+        self.states.with(|map| {
+            map.remove(&id);
+        });
+        let owner = self.owners.with(|map| map.remove(&id));
+        self.pending_imports.with(|map| {
+            map.remove(&id);
+        });
+        self.active_imports.with(|map| {
+            map.remove(&id);
+        });
+        self.import_tasks.with(|map| {
+            map.remove(&id);
+        });
+        if let Some(owner) = owner {
+            owner.dispose();
+        }
+    }
+
+    /// Drops every cached thing that belongs to a compose session that is no
+    /// longer open. Runs from the cache creator's owner, so it also evicts a
+    /// tab that was closed without ever mounting its editor again.
+    pub(crate) fn retain(&self, open: impl Fn(u64) -> bool) {
+        self.active.with(|ids| ids.retain(|id| open(*id)));
+        self.snapshots.with(|map| map.retain(|id, _| open(*id)));
+        self.states.with(|map| map.retain(|id, _| open(*id)));
+        let mut evicted = Vec::new();
+        self.owners.with(|map| {
+            map.retain(|id, owner| {
+                if open(*id) {
+                    return true;
+                }
+                evicted.push(*owner);
+                false
+            });
+        });
+        self.pending_imports
+            .with(|map| map.retain(|id, _| open(*id)));
+        self.active_imports
+            .with(|map| map.retain(|id, _| open(*id)));
+        self.import_tasks.with(|map| map.retain(|id, _| open(*id)));
+        for owner in evicted {
+            owner.dispose();
+        }
+    }
+
+    /// Starts a submission for `id`; fails when one is already running, so a
+    /// remounted editor cannot send the same draft twice.
+    fn begin(&self, id: u64, action: Action) -> bool {
+        if !self.is_active(id) {
+            return false;
+        }
+        let state = self.state(id, false);
+        if state.pending.get_untracked().is_some() {
+            return false;
+        }
+        state.pending.set(Some(action));
+        state.busy.set(true);
+        self.sync_nav_state(id);
+        true
+    }
+
+    /// Notes that the submission for `id` ended, whether or not its editor is
+    /// still mounted.
+    fn finish(&self, id: u64) {
+        if let Some(state) = self.state_of(id) {
+            state.pending.set(None);
+            state.busy.set(false);
+        }
+        self.sync_nav_state(id);
+    }
+
+    fn store_issue(&self, id: u64, issue: Issue) {
+        if let Some(state) = self.state_of(id) {
+            state.issue.set(Some(issue));
+        }
+    }
+
+    fn mark_dirty(&self, id: u64) {
+        if !self.is_active(id) {
+            return;
+        }
+        if let Some(state) = self.state_of(id) {
+            state.dirty.set(true);
+            state.saved_notice.set(false);
+        }
+        self.snapshots.with(|map| {
+            if let Some(snapshot) = map.get(&id) {
+                snapshot.dirty.set(true);
+            }
+        });
+        self.sync_nav_state(id);
+    }
+
+    fn mark_clean(&self, id: u64) {
+        if let Some(state) = self.state_of(id) {
+            state.dirty.set(false);
+        }
+        self.snapshots.with(|map| {
+            if let Some(snapshot) = map.get(&id) {
+                snapshot.dirty.set(false);
+            }
+        });
+        self.sync_nav_state(id);
+    }
+
+    /// Writes the session's dirty, busy and importing flags to the navigation
+    /// so a close, switch or replacement decision sees completion that
+    /// happened while the editor was disposed.
+    fn sync_nav_state(&self, id: u64) {
+        let Some(nav) = self.nav else {
+            return;
+        };
+        let Some(state) = self.state_of(id) else {
+            return;
+        };
+        let dirty = state.dirty.get_untracked();
+        let busy = state.busy.get_untracked();
+        let importing = state.importing.get_untracked();
+        if self.mobile {
+            nav.set_mobile_composer_state(id, dirty, busy, importing);
+        } else {
+            nav.set_compose_dirty(id, dirty);
+            nav.set_compose_busy(id, busy);
+        }
+    }
+
+    fn refresh_importing(&self, id: u64) {
+        let active = self
+            .active_imports
+            .with(|map| map.get(&id).copied().unwrap_or(0));
+        let queued = self
+            .pending_imports
+            .with(|map| map.get(&id).is_some_and(|outcomes| !outcomes.is_empty()));
+        let importing = active > 0 || queued;
+        let Some(state) = self.state_of(id) else {
+            return;
+        };
+        if state.importing.get_untracked() != importing {
+            state.importing.set(importing);
+            self.sync_nav_state(id);
+        }
+    }
+
+    fn finish_import_task(&self, id: u64) {
+        if !self.is_active(id) {
+            return;
+        }
+        self.active_imports.with(|map| match map.get(&id).copied() {
+            Some(1) => {
+                map.remove(&id);
+            }
+            Some(count) => {
+                map.insert(id, count.saturating_sub(1));
+            }
+            None => {}
+        });
+        self.refresh_importing(id);
+    }
+
+    /// Picks files under the session's owner, so switching away from the
+    /// editor does not cancel the picker or the reads; evicting the session
+    /// disposes that owner and cancels them.
+    fn pick_imports(&self, id: u64, dialog: OpenDialog) {
+        if !self.is_active(id) {
+            return;
+        }
+        self.active_imports
+            .with(|map| *map.entry(id).or_default() += 1);
+        self.refresh_importing(id);
+        let cache = *self;
+        let owner = self.owner_of(id);
+        let task = owner.run(|| {
+            spawn(async move {
+                let Ok(Some(paths)) = pick_paths(dialog).await else {
+                    cache.finish_import_task(id);
+                    return;
+                };
+                if !paths.is_empty() {
+                    cache.mark_dirty(id);
+                }
+                for path in paths {
+                    if !cache.is_active(id) {
+                        break;
+                    }
+                    let outcome = read_import(path).await;
+                    if !cache.is_active(id) {
+                        break;
+                    }
+                    cache.push_import(id, outcome);
+                }
+                cache.finish_import_task(id);
+            })
+        });
+        self.import_tasks.with(|map| {
+            map.entry(id).or_default().push(task);
+        });
+    }
+
+    fn push_import(&self, id: u64, outcome: ImportOutcome) {
+        if !self.is_active(id) {
+            return;
+        }
+        let accepted = outcome.is_ok();
+        self.pending_imports.with(|map| {
+            map.entry(id).or_default().push(outcome);
+        });
+        if accepted {
+            self.mark_dirty(id);
+        }
+        self.refresh_importing(id);
+        self.imports_changed
+            .update(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    fn take_imports(&self, id: u64) -> Vec<ImportOutcome> {
+        let outcomes = self
+            .pending_imports
+            .with(|map| map.remove(&id))
+            .unwrap_or_default();
+        if !outcomes.is_empty() {
+            self.refresh_importing(id);
+        }
+        outcomes
     }
 }
 
@@ -124,7 +475,7 @@ impl ComposeTabCache {
 struct ComposeSession {
     compose: ComposeId,
     prepared: Signal<Option<Result<Prepared, PrepareError>>>,
-    restored: Stored<Option<ComposeSnapshot>>,
+    restored: Stored<Option<Rc<ComposeSnapshot>>>,
     active_fields: Stored<Option<ComposeFields>>,
     revision: Signal<u32>,
     busy: Signal<bool>,
@@ -132,11 +483,15 @@ struct ComposeSession {
     title: Signal<Option<SharedString>>,
     pending: Signal<Option<Action>>,
     issue: Signal<Option<Issue>>,
+    importing: Signal<bool>,
     saved_notice: Signal<bool>,
     editor_mode: Signal<EditorMode>,
     md_preview: Signal<bool>,
     selection_rev: Signal<u64>,
     request: ComposeRequest,
+    /// Where the work goes when the editor is taken down (a desktop tab
+    /// switched away, a phone's message put to wait), if anywhere.
+    cache: Option<ComposeTabCache>,
 }
 
 impl ComposeSession {
@@ -144,8 +499,15 @@ impl ComposeSession {
         store: Store,
         compose: ComposeId,
         request: ComposeRequest,
-        snapshot: Option<ComposeSnapshot>,
+        cache: Option<ComposeTabCache>,
     ) -> Self {
+        let snapshot = match cache {
+            Some(cache) => {
+                cache.open(compose.0);
+                cache.get(compose.0)
+            }
+            None => None,
+        };
         let (prepared_init, editor_mode_init, md_preview_init, dirty_init, title_init) =
             match &snapshot {
                 Some(snap) => {
@@ -156,7 +518,7 @@ impl ComposeSession {
                         Some(Ok(snap.prepared.clone())),
                         snap.editor_mode,
                         snap.md_preview,
-                        snap.dirty,
+                        snap.dirty.get(),
                         title,
                     )
                 }
@@ -168,22 +530,25 @@ impl ComposeSession {
                 }
             };
         let needs_load = snapshot.is_none();
+        let state = cache.map(|cache| cache.state(compose.0, dirty_init));
         let session = Self {
             compose,
             prepared: signal(prepared_init),
             restored: stored(snapshot),
             active_fields: stored(None),
             revision: signal(0),
-            busy: signal(false),
-            dirty: signal(dirty_init),
+            busy: state.map_or_else(|| signal(false), |state| state.busy),
+            dirty: state.map_or_else(|| signal(dirty_init), |state| state.dirty),
             title: signal(title_init),
-            pending: signal(None),
-            issue: signal(None),
-            saved_notice: signal(false),
+            pending: state.map_or_else(|| signal(None), |state| state.pending),
+            issue: state.map_or_else(|| signal(None), |state| state.issue),
+            importing: state.map_or_else(|| signal(false), |state| state.importing),
+            saved_notice: state.map_or_else(|| signal(false), |state| state.saved_notice),
             editor_mode: signal(editor_mode_init),
             md_preview: signal(md_preview_init),
             selection_rev: signal(0),
             request,
+            cache,
         };
         if needs_load {
             session.load(store);
@@ -248,7 +613,7 @@ impl ComposeSession {
                 priority: fields.priority.try_get()?,
                 request_receipt: fields.request_receipt.try_get()?,
                 protection: fields.protection.try_get()?,
-                dirty: self.dirty.try_get().unwrap_or(false),
+                dirty: Cell::new(self.dirty.try_get().unwrap_or(false)),
             })
         })
     }
@@ -262,8 +627,7 @@ pub(crate) fn compose_tab(id: u64, cache: ComposeTabCache) -> impl IntoElement {
     let Some(meta) = nav.compose_meta(id) else {
         return view().into_element();
     };
-    let snapshot = cache.get(id);
-    let session = ComposeSession::start(store, ComposeId(id), meta.request, snapshot);
+    let session = ComposeSession::start(store, ComposeId(id), meta.request, Some(cache));
     let title_sig = session.title;
     let dirty_sig = session.dirty;
     let busy_sig = session.busy;
@@ -276,18 +640,14 @@ pub(crate) fn compose_tab(id: u64, cache: ComposeTabCache) -> impl IntoElement {
     effect(move || {
         nav.set_compose_busy(id, busy_sig.get());
     });
-    let session_for_cleanup = session.clone();
+    // The editor has kept its work in the cache by now; a closed tab's
+    // work goes with it.
     cleanup(move || {
-        if untracked(|| nav.compose_meta(id)).is_some()
-            && let Some(snap) = session_for_cleanup.capture_snapshot()
-        {
-            cache.save(id, snap);
+        if untracked(|| nav.compose_meta(id)).is_none() {
+            cache.remove(id);
         }
     });
-    let on_sent = move || {
-        cache.remove(id);
-        nav.force_close_compose(id);
-    };
+    let on_sent = move || nav.force_close_compose(id);
     compose_surface(store, session, on_sent).into_element()
 }
 
@@ -303,61 +663,101 @@ pub(crate) fn compose_standalone(
 }
 
 /// The composer off the desktops, which closes itself once the message is
-/// sent: a phone gives it the whole screen, a wider window a dialog.
-pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> impl IntoElement {
+/// sent: a phone gives it the whole screen, a wider window a dialog. A
+/// message started while another is being written shows over it; the other
+/// waits, its work kept, and comes back once the new one is sent or closed.
+pub(crate) fn mobile_compose_dialog() -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
+    let cache = ensure_compose_cache(nav);
+    effect(move || {
+        // Tracks every change to the mobile stack, including a waiting message
+        // closed without ever being shown again.
+        let _ = nav.mobile_composer();
+        cache.retain(|id| untracked(|| nav.mobile_composer_open(id)));
+    });
+    let shown = computed(move || nav.mobile_composer_id());
     dynamic(move || {
-        request.get().map(|shown| {
-            untracked(|| {
-                let id = next_compose_id();
-                let session = ComposeSession::start(store, id, shown.clone(), None);
-                let dirty = session.dirty;
-                let busy = session.busy;
-                let dismiss = move || request.set(None);
-                let close = move || {
-                    if busy.get_untracked() {
-                        return;
-                    }
-                    if !dirty.get_untracked() {
-                        dismiss();
-                        return;
-                    }
-                    spawn(async move {
-                        if let Ok(true) = ui::confirm_destructive(
-                            nsh_core::t!("compose.discard_title"),
-                            "compose.discard_hint",
-                            "compose.discard",
-                        )
-                        .await
-                        {
-                            dismiss();
-                        }
-                    });
-                };
-                // The recipient card can navigate to mail. Suspend the native
-                // dialog, not the compose session that owns the draft.
-                let title = tr(shown.fallback_title_key());
-                when(
-                    move || nav.standalone_page().is_none(),
-                    move || {
-                        let body = view()
-                            .child(ui::dialog_header(title, close))
-                            .child(compose_surface(store, session.clone(), dismiss));
-                        let (placement, body) = if horizontal_size_class() == SizeClass::Compact {
-                            (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
-                        } else {
-                            (
-                                ModalPlacement::Center,
-                                body.max_h(move || px((window().height.0 - 80.0).max(320.0))),
-                            )
-                        };
-                        ui::modal(title, MOBILE_DIALOG_WIDTH, placement, close, body)
-                    },
-                )
-            })
-        })
+        shown
+            .get()
+            .map(|id| untracked(|| mobile_composer(store, nav, cache, id)))
     })
+}
+
+fn mobile_composer(store: Store, nav: Nav, cache: ComposeTabCache, id: u64) -> AnyElement {
+    let Some(entry) = nav.mobile_composer().filter(|compose| compose.id == id) else {
+        return view().into_element();
+    };
+    let session = ComposeSession::start(store, ComposeId(id), entry.request.clone(), Some(cache));
+    let dirty = session.dirty;
+    let busy = session.busy;
+    let importing = session.importing;
+    effect(move || nav.set_mobile_composer_state(id, dirty.get(), busy.get(), importing.get()));
+    // The editor has kept its work in the cache by now; only a message
+    // still waiting needs it.
+    cleanup(move || {
+        if !nav.mobile_composer_open(id) {
+            cache.remove(id);
+        }
+    });
+    let dismiss = move || nav.close_mobile_composer(id);
+    let close = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        if !dirty.get_untracked() {
+            dismiss();
+            return;
+        }
+        spawn(async move {
+            if let Ok(true) = ui::confirm_destructive(
+                nsh_core::t!("compose.discard_title"),
+                "compose.discard_hint",
+                "compose.discard",
+            )
+            .await
+            {
+                dismiss();
+            }
+        });
+    };
+    let waiting = move || match nav.waiting_composers() {
+        0 => String::new(),
+        1 => nsh_core::t!("compose.waiting_one"),
+        count => nsh_core::t!("compose.waiting_many", count = count),
+    };
+    // The recipient card can navigate to mail. Suspend the native
+    // dialog, not the compose session that owns the draft.
+    let title = tr(entry.request.fallback_title_key());
+    when(
+        move || !nav.composer_suspended(),
+        move || {
+            let body = view()
+                .child(ui::dialog_header(title, close))
+                .child(when(
+                    move || nav.waiting_composers() > 0,
+                    move || {
+                        ui::dialog_notice(
+                            waiting,
+                            tr("compose.switch"),
+                            move || busy.get() || importing.get(),
+                            move || nav.cycle_mobile_composers(),
+                        )
+                    },
+                ))
+                .child(compose_surface(store, session.clone(), dismiss));
+            let (placement, body) = if ui::is_compact() {
+                (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
+            } else {
+                (
+                    ModalPlacement::Center,
+                    body.max_h(move || px((window().height.0 - 80.0).max(320.0))),
+                )
+            };
+            ui::modal(title, MOBILE_DIALOG_WIDTH, placement, close, body)
+        },
+    )
+    .into_element()
 }
 
 #[derive(Clone, PartialEq)]
@@ -777,6 +1177,7 @@ fn compose_surface(
                             match created {
                                 Some(fields) => {
                                     s.active_fields.with(|slot| *slot = Some(fields.clone()));
+                                    keep_work_on_teardown(s.clone());
                                     compose_editor_body(store, s, prepared, fields, on_sent)
                                         .into_element()
                                 }
@@ -799,6 +1200,33 @@ fn compose_surface(
     )
 }
 
+/// Keeps the editor's work once it is taken down (another tab, a message
+/// put to wait, a page shown over a phone's composer), for the next one to
+/// start from. Made after the fields: an owner disposes what it made last
+/// first and runs its own cleanups after everything it made, so only a
+/// node made after them still finds the fields alive.
+fn keep_work_on_teardown(session: ComposeSession) {
+    effect(move || {
+        let session = session.clone();
+        cleanup(move || {
+            // A closed tab has nobody to restore its work: skip the capture.
+            if let Some(cache) = session.cache
+                && !cache.is_open(session.compose.0)
+            {
+                return;
+            }
+            let Some(snapshot) = session.capture_snapshot() else {
+                return;
+            };
+            let snapshot = Rc::new(snapshot);
+            if let Some(cache) = session.cache {
+                cache.save(session.compose.0, Rc::clone(&snapshot));
+            }
+            session.restored.try_with(|slot| *slot = Some(snapshot));
+        });
+    });
+}
+
 fn compose_editor_body(
     store: Store,
     session: ComposeSession,
@@ -813,9 +1241,13 @@ fn compose_editor_body(
         account_id: Some(sender_for_ctx.with(|s| s.account.get())),
     };
     let busy = session.busy;
+    let requoting = signal(false);
+    let editing_busy = signal(busy.get_untracked() || requoting.get_untracked());
+    effect(move || editing_busy.set(busy.get() || requoting.get()));
     let dirty = session.dirty;
     let pending = session.pending;
     let issue = session.issue;
+    let importing = session.importing;
     let saved_notice = session.saved_notice;
     let editor_mode = session.editor_mode;
     let md_preview = session.md_preview;
@@ -823,6 +1255,7 @@ fn compose_editor_body(
     let tab_title = session.title;
     let compose = session.compose;
     let quote = fields.quote;
+    let cache = session.cache;
 
     let mark_dirty = move || {
         dirty.set(true);
@@ -835,7 +1268,11 @@ fn compose_editor_body(
     let templates_open = signal(false);
     let fields_for_submit = fields.clone();
     let submit = move |action: Action| {
-        if busy.get_untracked() || picker.get_untracked().is_some() {
+        if busy.get_untracked()
+            || requoting.get_untracked()
+            || picker.get_untracked().is_some()
+            || importing.get_untracked()
+        {
             return;
         }
         let mode = editor_mode.get_untracked();
@@ -848,6 +1285,11 @@ fn compose_editor_body(
                 return;
             }
         };
+        if let Some(cache) = cache
+            && !cache.begin(compose.0, action)
+        {
+            return;
+        }
         batch(|| {
             issue.set(None);
             saved_notice.set(false);
@@ -866,6 +1308,10 @@ fn compose_editor_body(
                 };
             if let Some(problem) = blocked {
                 batch(|| {
+                    if let Some(cache) = cache {
+                        cache.finish(compose.0);
+                        cache.store_issue(compose.0, problem.clone());
+                    }
                     pending.try_set(None);
                     busy.try_set(false);
                     issue.try_set(Some(problem));
@@ -878,6 +1324,9 @@ fn compose_editor_body(
                 Action::Send | Action::Save => store.queue_composition(draft, action.sends()).await,
             };
             batch(|| {
+                if let Some(cache) = cache {
+                    cache.finish(compose.0);
+                }
                 pending.try_set(None);
                 busy.try_set(false);
                 match result {
@@ -888,11 +1337,18 @@ fn compose_editor_body(
                         }
                         Action::Save => {
                             dirty.try_set(false);
+                            if let Some(cache) = cache {
+                                cache.mark_clean(compose.0);
+                            }
                             saved_notice.try_set(true);
                         }
                     },
                     Err(error) if protected => {
-                        issue.try_set(Some(Issue::Protection(error.text().into())));
+                        let problem = Issue::Protection(error.text().into());
+                        if let Some(cache) = cache {
+                            cache.store_issue(compose.0, problem.clone());
+                        }
+                        issue.try_set(Some(problem));
                     }
                     Err(error) => {
                         let title = match action {
@@ -910,33 +1366,52 @@ fn compose_editor_body(
     let save_action = submit.clone();
     let send_action = submit.clone();
     let schedule_confirm = move |at| submit(Action::Schedule(at));
-    let unavailable = move || busy.get() || picker.get().is_some();
+    let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
 
     let fields_for_attach = fields.clone();
+    if let Some(cache) = cache {
+        let attachments = fields_for_attach.attachments;
+        let next_id = fields_for_attach.next_attachment_id;
+        effect(move || {
+            let _ = cache.imports_changed.get();
+            let outcomes = cache.take_imports(compose.0);
+            if outcomes.is_empty() {
+                return;
+            }
+            apply_imports(outcomes, attachments, next_id, issue, dirty, saved_notice);
+        });
+    }
     let attach_files = move || {
-        if busy.get_untracked() {
+        if busy.get_untracked() || requoting.get_untracked() || importing.get_untracked() {
+            return;
+        }
+        let dialog = OpenDialog::files()
+            .multiple(true)
+            .title(nsh_core::t!("compose.attach").to_string());
+        if let Some(cache) = cache {
+            cache.pick_imports(compose.0, dialog);
             return;
         }
         let attachments_sig = fields_for_attach.attachments;
         let next_id_store = fields_for_attach.next_attachment_id;
+        importing.set(true);
         spawn(async move {
-            let dialog = OpenDialog::files()
-                .multiple(true)
-                .title(nsh_core::t!("compose.attach").to_string());
             let Ok(Some(paths)) = pick_paths(dialog).await else {
+                importing.try_set(false);
                 return;
             };
             for path in paths {
-                add_attachment_from_path(
-                    path,
+                let outcome = read_import(path).await;
+                apply_imports(
+                    vec![outcome],
                     attachments_sig,
                     next_id_store,
                     issue,
                     dirty,
                     saved_notice,
-                )
-                .await;
+                );
             }
+            importing.try_set(false);
         });
     };
 
@@ -995,7 +1470,9 @@ fn compose_editor_body(
                         tr("compose.send"),
                     )
                     .busy(move || pending.get() == Some(Action::Send))
-                    .disabled(move || busy.get() || picker.get().is_some())
+                    .disabled(move || {
+                        editing_busy.get() || picker.get().is_some() || importing.get()
+                    })
                     .on_press(move || send_action(Action::Send)),
                 )
                 .child(
@@ -1017,7 +1494,9 @@ fn compose_editor_body(
                         tr("compose.save"),
                     )
                     .busy(move || pending.get() == Some(Action::Save))
-                    .disabled(move || busy.get() || picker.get().is_some())
+                    .disabled(move || {
+                        editing_busy.get() || picker.get().is_some() || importing.get()
+                    })
                     .on_press(move || save_action(Action::Save)),
                 )
                 .child(
@@ -1027,7 +1506,7 @@ fn compose_editor_body(
                         Icon::Paperclip,
                         tr("compose.add_attachment"),
                     )
-                    .disabled(busy)
+                    .disabled(move || editing_busy.get() || importing.get())
                     .on_press(attach_files),
                 )
                 .child(when(saved_notice, || {
@@ -1045,7 +1524,7 @@ fn compose_editor_body(
                 .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
                 .child(delivery::protection_menu(
                     fields.protection,
-                    busy,
+                    editing_busy,
                     mark_dirty,
                 ))
                 .child(
@@ -1144,11 +1623,11 @@ fn compose_editor_body(
         };
         let mut request = quote_request(message, kind, compose);
         request.signature_identity = Some(next.identity);
-        busy.set(true);
+        requoting.set(true);
         spawn(async move {
             let result = store.quoted_draft(request).await;
             batch(|| {
-                busy.set(false);
+                requoting.set(false);
                 match result {
                     Ok(refreshed) => {
                         quote.set(Some(Rc::new(refreshed)));
@@ -1160,7 +1639,8 @@ fn compose_editor_body(
             });
         });
     };
-    let sender_row = sender_header_row(fields.sender, prepared.senders, busy, select_sender);
+    let sender_row =
+        sender_header_row(fields.sender, prepared.senders, editing_busy, select_sender);
 
     let recipient_rows = fields.recipients().editor(
         store,
@@ -1168,7 +1648,7 @@ fn compose_editor_body(
         RecipientSession {
             show_cc: fields.show_cc,
             show_bcc: fields.show_bcc,
-            busy,
+            busy: editing_busy,
             picker,
             edit: mark_dirty,
         },
@@ -1181,7 +1661,7 @@ fn compose_editor_body(
             subject_sig,
             "compose.subject",
             None,
-            move || busy.get(),
+            move || editing_busy.get(),
             move |next| {
                 subject_sig.set(next.clone());
                 let trimmed = next.trim();
@@ -1223,7 +1703,7 @@ fn compose_editor_body(
                             f.name,
                             size_str,
                             f.removable,
-                            move || busy.get(),
+                            move || editing_busy.get(),
                             move || {
                                 attachments_sig.update(|list| list.retain(|it| it.id != file_id));
                                 mark_dirty();
@@ -1306,12 +1786,12 @@ fn compose_editor_body(
                     .flex_1()
                     .min_h(px(0.0))
                     .child(ui::format_toolbar(doc_bar, selection_rev, move || {
-                        busy.get()
+                        editing_busy.get()
                     }))
                     .child(view().flex_1().min_h(px(0.0)).child(ui::rich_text_editor(
                         doc_view,
                         tr("compose.body_placeholder"),
-                        move || !busy.get(),
+                        move || !editing_busy.get(),
                         mark_dirty,
                         move || selection_rev.update(|r| *r = r.wrapping_add(1)),
                     )))
@@ -1325,7 +1805,7 @@ fn compose_editor_body(
                     ui::markdown_source_editor(
                         md_sig,
                         tr("compose.markdown.placeholder"),
-                        move || busy.get(),
+                        move || editing_busy.get(),
                         mark_dirty,
                     ),
                 ))
@@ -1356,6 +1836,26 @@ fn compose_editor_body(
 
     // Recipient problems sit under the address fields. Delivery problems
     // sit below the attachments.
+    let importing_band = when(
+        move || importing.get(),
+        || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_5()
+                .py_2()
+                .border_b(px(1.0))
+                .border_color(move || nsh_base::theme().border)
+                .bg(move || nsh_base::theme().sidebar.opacity(0.6))
+                .child(
+                    text(tr("compose.importing"))
+                        .text_xs()
+                        .text_color(move || nsh_base::theme().muted_foreground),
+                )
+        },
+    );
+
     let issue_row = move |recipients: bool| {
         when(
             move || {
@@ -1382,6 +1882,7 @@ fn compose_editor_body(
         .min_h(px(0.0))
         .bg(move || nsh_base::theme().background)
         .child(top_toolbar)
+        .child(importing_band)
         .child(sender_row)
         .child(recipient_rows)
         .child(issue_row(true))
@@ -1428,14 +1929,7 @@ fn sender_header_row(
     ui::compose_header_row(tr("compose.from"), control, None)
 }
 
-async fn add_attachment_from_path(
-    path: PathBuf,
-    attachments: Signal<Vec<AttachedFile>>,
-    next_id: Stored<u64>,
-    issue: Signal<Option<Issue>>,
-    dirty: Signal<bool>,
-    saved_notice: Signal<bool>,
-) {
+async fn read_import(path: PathBuf) -> ImportOutcome {
     let name: SharedString = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1445,38 +1939,59 @@ async fn add_attachment_from_path(
     let read_path = path.clone();
     let bytes = match blocking(move || std::fs::read(&read_path)).await {
         Ok(Ok(data)) => data,
-        Ok(Err(_)) | Err(_) => {
-            issue.try_set(Some(Issue::AttachmentReadFailed(name)));
-            return;
-        }
+        Ok(Err(_)) | Err(_) => return Err(Issue::AttachmentReadFailed(name)),
     };
     if bytes.len() > MAX_ATTACHMENT_BYTES {
-        issue.try_set(Some(Issue::AttachmentTooLarge(name)));
-        return;
+        return Err(Issue::AttachmentTooLarge(name));
     }
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let id = next_id.with(|n| {
-        let current = *n;
-        *n = n.wrapping_add(1);
-        current
-    });
-    let file = AttachedFile {
-        id,
+    Ok(ImportedFile {
         name: name.clone(),
         size,
-        removable: true,
         attachment: NewAttachment {
             name: name.to_string(),
             mime_type: String::new(),
             content_id: None,
             content: AttachmentContent::Bytes(Bytes(bytes)),
         },
-    };
+    })
+}
+
+/// Applies finished attachment imports to a mounted editor in their order.
+fn apply_imports(
+    outcomes: Vec<ImportOutcome>,
+    attachments: Signal<Vec<AttachedFile>>,
+    next_id: Stored<u64>,
+    issue: Signal<Option<Issue>>,
+    dirty: Signal<bool>,
+    saved_notice: Signal<bool>,
+) {
     batch(|| {
-        attachments.update(|list| list.push(file));
-        dirty.try_set(true);
-        saved_notice.try_set(false);
-        issue.try_set(None);
+        for outcome in outcomes {
+            match outcome {
+                Ok(file) => {
+                    let id = next_id.with(|n| {
+                        let current = *n;
+                        *n = n.wrapping_add(1);
+                        current
+                    });
+                    let attached = AttachedFile {
+                        id,
+                        name: file.name,
+                        size: file.size,
+                        removable: true,
+                        attachment: file.attachment,
+                    };
+                    attachments.update(|list| list.push(attached));
+                    dirty.try_set(true);
+                    saved_notice.try_set(false);
+                    issue.try_set(None);
+                }
+                Err(problem) => {
+                    issue.try_set(Some(problem));
+                }
+            }
+        }
     });
 }
 
@@ -1630,9 +2145,238 @@ fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{MessageId, PartId};
+    use fluxmail_proto::{
+        Event, Failure, FailureKind, IdentityId, MessageId, PartId, Query, Response,
+    };
 
     use super::*;
+    use crate::{
+        backend::{Backend, BoxFuture, SharedBackend},
+        extensions::Extensions,
+    };
+    use nsh_core::element::Root;
+
+    static QUOTE_GATE: std::sync::Mutex<Option<async_channel::Receiver<()>>> =
+        std::sync::Mutex::new(None);
+
+    struct GatedQuoteBackend {
+        gate: Option<async_channel::Receiver<()>>,
+        _events_sender: async_channel::Sender<Event>,
+        events_receiver: async_channel::Receiver<Event>,
+    }
+
+    impl Backend for GatedQuoteBackend {
+        fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+            match query {
+                Query::Accounts => Box::pin(async { Ok(Response::Accounts(Vec::new())) }),
+                Query::Mailboxes => Box::pin(async { Ok(Response::Mailboxes(Vec::new())) }),
+                Query::SyncStates => Box::pin(async { Ok(Response::SyncStates(Vec::new())) }),
+                Query::Outbox => Box::pin(async { Ok(Response::Outbox(Vec::new())) }),
+                Query::SenderLogos => Box::pin(async { Ok(Response::SenderLogos(Vec::new())) }),
+                Query::SiteIcons => Box::pin(async { Ok(Response::SiteIcons(Vec::new())) }),
+                Query::QuotedDraft { .. } => {
+                    let gate = self.gate.clone();
+                    Box::pin(async move {
+                        if let Some(gate) = gate {
+                            match gate.recv().await {
+                                Ok(()) | Err(_) => {}
+                            }
+                        }
+                        Ok(Response::QuotedDraft(new_draft(
+                            ComposeId(1),
+                            AccountId::new(1),
+                        )))
+                    })
+                }
+                _ => Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "not in test")) }),
+            }
+        }
+
+        fn send(&self, _command: fluxmail_proto::Command) -> BoxFuture<Result<(), Failure>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe(&self) -> async_channel::Receiver<Event> {
+            self.events_receiver.clone()
+        }
+    }
+
+    fn open_gated_backend() -> BoxFuture<Result<SharedBackend, Failure>> {
+        let gate = QUOTE_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let (events_sender, events_receiver) = async_channel::unbounded();
+        let backend = GatedQuoteBackend {
+            gate,
+            _events_sender: events_sender,
+            events_receiver,
+        };
+        Box::pin(async move { Ok(Rc::new(backend) as SharedBackend) })
+    }
+
+    fn requote_snapshot() -> ComposeSnapshot {
+        let account = AccountId::new(1);
+        let ada = ComposeSender {
+            account,
+            identity: IdentityId::new(1),
+            address: SharedString::from("ada@example.org"),
+        };
+        let alias = ComposeSender {
+            account,
+            identity: IdentityId::new(2),
+            address: SharedString::from("alias@example.org"),
+        };
+        ComposeSnapshot {
+            prepared: Prepared {
+                senders: vec![ada.clone(), alias],
+                quote: None,
+                initial_body: Some(SharedString::from("Here is the reply.")),
+                initial_to: vec![Correspondent {
+                    address: "grace@example.org".to_owned(),
+                    name: None,
+                }],
+            },
+            sender: ada,
+            to_chips: Vec::new(),
+            to_input: "grace@example.org".to_owned(),
+            cc_chips: Vec::new(),
+            cc_input: String::new(),
+            bcc_chips: Vec::new(),
+            bcc_input: String::new(),
+            show_cc: false,
+            show_bcc: false,
+            subject: "Re: Observation request".to_owned(),
+            editor_mode: EditorMode::RichText,
+            md_preview: false,
+            markdown: String::new(),
+            rich_doc: RichDocSession::new(None),
+            attachments: Vec::new(),
+            next_attachment_id: 1,
+            priority: None,
+            request_receipt: false,
+            protection: None,
+            dirty: Cell::new(true),
+        }
+    }
+
+    #[component]
+    fn RequoteProbe() -> impl IntoElement {
+        let store = Store::start(open_gated_backend);
+        provide_context(store);
+        provide_context(Extensions::new());
+        let cache = ComposeTabCache::new(None, false);
+        cache.open(1);
+        cache.save(1, Rc::new(requote_snapshot()));
+        let shown = signal(true);
+        view()
+            .child(when(
+                move || shown.get(),
+                move || {
+                    let session = ComposeSession::start(
+                        store,
+                        ComposeId(1),
+                        ComposeRequest::Reply(
+                            MessageId::new(31),
+                            Some(SharedString::from("Here is the reply.")),
+                        ),
+                        Some(cache),
+                    );
+                    compose_surface(store, session, || {})
+                },
+            ))
+            .child(
+                nsh_base::button()
+                    .child(text("Switch tab"))
+                    .on_press(move || shown.set(false)),
+            )
+            .child(
+                nsh_base::button()
+                    .child(text("Back"))
+                    .on_press(move || shown.set(true)),
+            )
+    }
+
+    #[test]
+    fn switching_tabs_during_a_sender_requote_leaves_the_editor_editable_and_sendable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate_sender, gate_receiver) = async_channel::bounded(1);
+        *QUOTE_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate_receiver);
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<RequoteProbe>()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("label:Choose sending account").unwrap();
+        app.press("label:Choose sending account").unwrap();
+        app.press("alias@example.org").unwrap();
+        assert!(
+            !app.screen().enabled("role:button[Send]").unwrap(),
+            "Send must wait while the sender requote is running"
+        );
+
+        app.press("role:button[Switch tab]").unwrap();
+        app.press("role:button[Back]").unwrap();
+        app.wait_for("role:button[Send]").unwrap();
+        assert!(
+            app.screen().enabled("role:button[Send]").unwrap(),
+            "Send must be enabled after returning to a cancelled requote"
+        );
+        app.type_text("label:Message", " Edited").unwrap();
+        drop(gate_sender);
+    }
+
+    fn imported_file() -> ImportedFile {
+        ImportedFile {
+            name: SharedString::from("notes.txt"),
+            size: 3,
+            attachment: NewAttachment {
+                name: "notes.txt".to_owned(),
+                mime_type: String::new(),
+                content_id: None,
+                content: AttachmentContent::Bytes(Bytes(vec![1, 2, 3])),
+            },
+        }
+    }
+
+    #[component]
+    fn CacheEvictionProbe() -> impl IntoElement {
+        let cache = ComposeTabCache::new(None, false);
+        cache.open(7);
+        let kept = cache.owner_of(7);
+        assert!(kept.is_live());
+        assert!(cache.begin(7, Action::Send));
+        assert!(!cache.begin(7, Action::Send));
+        cache.store_issue(7, Issue::AttachmentBlocked);
+        cache.push_import(7, Ok(imported_file()));
+        cache.retain(|_| false);
+        assert!(!cache.is_active(7));
+        assert!(cache.state_of(7).is_none());
+        assert!(!kept.is_live(), "retain must dispose the session owner");
+        assert!(cache.take_imports(7).is_empty());
+        // An import that finishes after its session closed is dropped too.
+        cache.push_import(7, Ok(imported_file()));
+        assert!(cache.take_imports(7).is_empty());
+        // Removing one closed session disposes only its own owner.
+        cache.open(8);
+        let removed = cache.owner_of(8);
+        cache.remove(8);
+        assert!(!removed.is_live(), "remove must dispose the session owner");
+        text("cache eviction ok")
+    }
+
+    #[test]
+    fn closing_a_compose_session_evicts_its_cached_state_and_drops_late_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(nsh_core::element::Root::of::<
+                CacheEvictionProbe,
+            >()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("cache eviction ok").unwrap();
+    }
 
     #[test]
     fn initial_recipients_reject_the_entire_request_if_one_mailbox_is_invalid() {

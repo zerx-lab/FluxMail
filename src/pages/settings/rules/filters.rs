@@ -103,7 +103,7 @@ impl RulesPane {
             self.loaded.set(Load::Loading);
             self.error.set(None);
         });
-        spawn(async move {
+        self.scope.spawn(async move {
             let result = self.scope.store.filter_rules(self.scope.account).await;
             match result {
                 Ok(rules) => self.receive(rules),
@@ -154,7 +154,7 @@ impl RulesPane {
             self.scope.saving.set(true);
             self.error.set(None);
         });
-        spawn(async move {
+        self.scope.spawn(async move {
             let result = self
                 .scope
                 .store

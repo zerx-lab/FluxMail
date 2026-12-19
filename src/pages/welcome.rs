@@ -3,7 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use super::{add_account::choices, settings::mobile_over_pages};
+use super::add_account::choices;
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
@@ -48,7 +48,7 @@ pub(crate) fn welcome_surface() -> impl IntoElement {
     ensure_extensions().render_surface(SurfaceId::WELCOME, move || {
         ui::splash(
             welcome_content(nav, true),
-            Some(mobile_over_pages().into_element()),
+            Some(super::settings::compact_over_pages()),
         )
     })
 }

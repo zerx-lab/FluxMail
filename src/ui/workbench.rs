@@ -1,7 +1,8 @@
 //! The workbench's chrome on the desktops: a compact title bar
 //! (holding the sidebar toggle, open workspace tabs, and compact command search),
 //! and a slim activity rail down the start edge (Mail / Contacts navigation,
-//! light/dark toggle pill, appearance palette and settings).
+//! the accounts whose mail shows, light/dark toggle pill, appearance palette
+//! and settings).
 
 use std::hash::Hash;
 
@@ -18,6 +19,8 @@ use super::{
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
+    pane::unread_value,
+    provider::provider_badge,
     tokens::{
         ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_BUTTON, GROUP_INSET, HAIRLINE, RING_WIDTH,
         TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
@@ -437,57 +440,188 @@ pub(crate) fn rail_tool(glyph: Icon, label: &'static str) -> nsh_base::ButtonEle
         .tooltip(tip(tr(label), Placement::Right))
 }
 
-/// The account scope in the window's title bar: the current scope
-/// (all accounts, or one address) and a disclosure chevron
-/// that opens the account menu.
-pub(crate) fn account_pill(
-    label: impl Fn() -> String + Copy + 'static,
-    all: impl Fn() -> bool + Copy + 'static,
+/// A hairline between the rail's groups.
+pub(crate) fn rail_divider() -> impl IntoElement {
+    view()
+        .self_center()
+        .my_1()
+        .w(GROUP_BUTTON)
+        .h(HAIRLINE)
+        .bg(move || theme().sidebar_border)
+}
+
+/// Every account's mail at once, at the head of the rail's accounts:
+/// named by `name`, selected while the unified mailboxes show, with the
+/// unread count of every inbox on its corner.
+pub(crate) fn rail_all_accounts(
+    name: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
     unread: impl Fn() -> u32 + Copy + 'static,
 ) -> ButtonElement {
-    let name = move || label();
-    settle(
-        button()
-            .test_id("account-scope")
-            .accessibility_label(move || Some(SharedString::from(name())))
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .h(px(34.0))
-            .px_3()
-            .rounded(move || theme().radius)
-            .border(HAIRLINE)
-            .border_color(move || theme().border)
-            .bg(move || theme().card)
-            .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.bg(move || theme().secondary))
-            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
-        reduce_motion(),
-    )
-    .child(icon(Icon::Inbox, IconSize::Sm).text_color(move || {
-        if all() {
-            theme().foreground
+    let mark = icon(Icon::Inbox, IconSize::Sm).text_color(move || {
+        if selected() {
+            theme().primary
         } else {
             theme().muted_foreground
         }
-    }))
-    .child(
-        text(name)
-            .truncate()
-            .max_w(px(180.0))
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().foreground),
-    )
-    .child(when(
-        move || unread() > 0,
-        move || super::count_badge(std::rc::Rc::new(unread)),
-    ))
-    .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
+    });
+    rail_scope(name, selected, unread, mark)
 }
 
-/// The write command at the head of the rail: a filled square.
-pub(crate) fn rail_primary(glyph_icon: Icon, label: &'static str) -> ButtonElement {
+/// One account of the rail: its provider's mark, named by its `address`,
+/// selected while its mail shows, with its inbox's unread count on the
+/// corner.
+pub(crate) fn rail_account(
+    address: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    unread: impl Fn() -> u32 + Copy + 'static,
+) -> ButtonElement {
+    rail_scope(
+        address,
+        selected,
+        unread,
+        provider_badge(address, RAIL_MARK),
+    )
+}
+
+/// The tile an account's mark sits on in the rail.
+const RAIL_TILE: Points = px(28.0);
+/// An account's mark inside its tile.
+const RAIL_MARK: Points = px(18.0);
+/// The unread count's pill: its height and least width.
+const RAIL_COUNT: Points = px(15.0);
+
+/// The frame of the rail's account buttons: the places' size and fill,
+/// `mark` on a card tile, the name in a tooltip to the side, and the
+/// unread count on the corner, ringed in the rail's color so it reads
+/// above the tile.
+fn rail_scope(
+    name: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    unread: impl Fn() -> u32 + Copy + 'static,
+    mark: impl IntoElement,
+) -> ButtonElement {
+    settle(
+        button()
+            .accessibility_label(move || Some(SharedString::from(name())))
+            .accessibility_value(move || unread_value(unread()))
+            .selected(selected)
+            .size(ACTIVITY_ITEM)
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(move || theme().radius)
+            .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.12)))
+            .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+            .active(|s| s.bg(move || theme().sidebar_accent))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+        reduce_motion(),
+    )
+    .tooltip(tip(name, Placement::Right))
+    .child(
+        view()
+            .size(RAIL_TILE)
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .bg(move || theme().card)
+            .border(HAIRLINE)
+            .border_color(move || {
+                if selected() {
+                    theme().primary.opacity(0.5)
+                } else {
+                    theme().border
+                }
+            })
+            .shadow_xs()
+            .accessibility_elements_hidden(true)
+            .child(mark),
+    )
+    // After the tile, so it paints above it.
+    .child(when(
+        move || unread() > 0,
+        move || {
+            view()
+                .absolute()
+                .top(px(1.0))
+                .right(px(0.0))
+                .min_w(RAIL_COUNT)
+                .h(RAIL_COUNT)
+                .px(px(3.5))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().primary)
+                .border(px(1.5))
+                .border_color(move || theme().sidebar)
+                .accessibility_elements_hidden(true)
+                .child(
+                    text(move || {
+                        let count = unread();
+                        SharedString::from(if count > 99 {
+                            "99+".to_owned()
+                        } else {
+                            count.to_string()
+                        })
+                    })
+                    .text_size(px(9.5))
+                    .line_height(px(12.0))
+                    .tabular_nums()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().primary_foreground),
+                )
+        },
+    ))
+}
+
+/// Folds the rail's accounts past the first few: `+N` (the accounts
+/// folded away) while folded, a chevron up while unfolded. Named by
+/// `label`; it reports `open` as its expanded state.
+pub(crate) fn rail_fold(
+    label: impl Fn() -> String + Copy + 'static,
+    open: impl Fn() -> bool + Copy + 'static,
+    folded: impl Fn() -> usize + Copy + 'static,
+) -> ButtonElement {
+    settle(
+        button()
+            .accessibility_label(move || Some(SharedString::from(label())))
+            .expanded(move || Some(open()))
+            .w(ACTIVITY_ITEM)
+            .h(px(24.0))
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(move || theme().radius)
+            .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+            .active(|s| s.bg(move || theme().sidebar_accent))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+        reduce_motion(),
+    )
+    .tooltip(tip(label, Placement::Right))
+    .child(dynamic(move || {
+        if open() {
+            icon(Icon::ChevronUp, IconSize::Sm)
+                .text_color(move || theme().muted_foreground)
+                .into_element()
+        } else {
+            text(move || SharedString::from(format!("+{}", folded())))
+                .text_xs()
+                .tabular_nums()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().muted_foreground)
+                .into_element()
+        }
+    }))
+}
+
+/// The write command at the head of the rail: a filled square, its
+/// tooltip naming it and its shortcut `keys` (`keymap` notation).
+pub(crate) fn rail_primary(
+    glyph_icon: Icon,
+    label: &'static str,
+    keys: &'static str,
+) -> ButtonElement {
     settle(
         button()
             .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
@@ -501,7 +635,10 @@ pub(crate) fn rail_primary(glyph_icon: Icon, label: &'static str) -> ButtonEleme
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
         reduce_motion(),
     )
-    .tooltip(tip(tr(label), Placement::Right))
+    .tooltip(tip(
+        move || format!("{}  {}", tr(label)(), key_label(keys)),
+        Placement::Right,
+    ))
     .child(icon(glyph_icon, IconSize::Nav).text_color(move || theme().primary_foreground))
 }
 
@@ -544,13 +681,13 @@ fn rail_tab(
 /// grows; if extensions fill it, the whole rail can scroll.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the rail's regions: primary, places, add account, tools, bottom, and its selection"
+    reason = "the rail's regions: primary, places, accounts, tools, bottom, and its selection"
 )]
 pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     name: &'static str,
     primary: impl IntoElement,
     top: impl IntoReactive<Vec<Activity<T>>>,
-    add_account: impl IntoElement,
+    accounts: impl IntoElement,
     tools: impl IntoElement,
     bottom: impl IntoReactive<Vec<Activity<T>>>,
     selected: impl Fn() -> T + Copy + 'static,
@@ -583,20 +720,13 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
                 .flex_grow(1.0)
                 .py_3()
                 .child(primary)
-                .child(
-                    view()
-                        .self_center()
-                        .my_1()
-                        .w(GROUP_BUTTON)
-                        .h(HAIRLINE)
-                        .bg(move || theme().sidebar_border),
-                )
+                .child(rail_divider())
                 .child(each(
                     top,
                     |item: &Activity<T>| item.value,
                     move |entry, _| make_row(entry),
                 ))
-                .child(add_account)
+                .child(accounts)
                 .child(view().flex_1())
                 .child(tools)
                 .child(each(

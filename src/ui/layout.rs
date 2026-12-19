@@ -1,0 +1,19 @@
+//! How much room the app has. Pages ask [`is_compact`] instead of reading
+//! size classes or window widths themselves, so every surface switches at
+//! the same width.
+
+use nsh_core::prelude::*;
+
+/// Whether one column fits at a time: a phone, or a phone or tablet window
+/// as narrow as one (iPad split screen, Android multi-window). The desktops
+/// never are: the workbench keeps its own columns at every window size.
+/// Tracked: it follows the window as it resizes or turns.
+pub(crate) fn is_compact() -> bool {
+    !is_desktop() && horizontal_size_class() == SizeClass::Compact
+}
+
+/// Whether the app runs on a phone or tablet with room for more than one
+/// column. Tracked like [`is_compact`].
+pub(crate) fn is_regular_mobile() -> bool {
+    !is_desktop() && horizontal_size_class() == SizeClass::Regular
+}

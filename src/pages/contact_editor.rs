@@ -273,7 +273,7 @@ fn session(
                         ),
                 ),
         ));
-    let compact = !is_desktop() && horizontal_size_class() == SizeClass::Compact;
+    let compact = ui::is_compact();
     let (placement, body) = if compact {
         (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
     } else {

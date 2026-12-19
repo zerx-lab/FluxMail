@@ -89,7 +89,7 @@ pub(super) fn schedule_dialog(
             }
         };
         let title = tr("compose.schedule.title");
-        let placement = if horizontal_size_class() == SizeClass::Compact {
+        let placement = if ui::is_compact() {
             ModalPlacement::Fill
         } else {
             ModalPlacement::Center
