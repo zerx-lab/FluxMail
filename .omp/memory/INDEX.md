@@ -9,7 +9,7 @@
 - [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 - [netease-imap-id](entries/netease-imap-id.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送
 - [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID
-- [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已启动已配置账户的同步线程。Store 先订阅，再取 Accounts、Mailboxes、SyncStates 和 Outbox 快照，随后消费事件
+- [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已启动已配置账户的同步线程。Store 先订阅，再取全部启动快照(含 Tags、SavedSearches、ReplyReminders)，随后消费事件；测试假后端漏答任一快照查询则整个 Store 不加载
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
 - [engine-test-barriers](entries/engine-test-barriers.md) · gotcha · PushFlags 通常不发 Idle；限流等待期间发件箱到期可独立处理。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
 - [fts-trigram-search](entries/fts-trigram-search.md) · gotcha · message_search 是 FTS5 trigram 虚拟表。少于 3 个字符用 instr 做字面匹配。加列须重建表及删除触发器。通用文本条件限于 subject、sender、recipients、body。虚拟表由手写迁移管理
