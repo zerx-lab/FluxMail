@@ -1,14 +1,15 @@
 //! The rows of the virtualized mail list.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use nsh_base::{ButtonElement, checkbox, theme};
-use nsh_core::{AccessibilityValue, prelude::*};
+use nsh_core::{AccessibilityValue, TouchEvent, TouchPhase, drag::DragValue, prelude::*};
 
 use super::{
     avatar::list_avatar,
     icon::{Icon, IconSize, icon},
     list::selectable_row,
+    split::drag_card,
     tokens::{GUTTER, HAIRLINE, LIST_AVATAR_SIZE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT},
     tooltip::tip,
 };
@@ -49,6 +50,17 @@ pub(crate) fn star_color() -> AdaptiveColor {
     theme().color("star").unwrap_or(theme().primary)
 }
 
+/// A row's avatar as a drag handle.
+#[derive(Clone)]
+pub(crate) struct RowDrag {
+    /// What dragging it carries (tracked: a recycled row's value follows
+    /// its message) to the drop destinations.
+    pub(crate) value: Rc<dyn Fn() -> DragValue>,
+    /// A pointer went down on it: a drag from there is the message's, not
+    /// the list's own.
+    pub(crate) grab: Rc<dyn Fn()>,
+}
+
 // The wash is inset, but the hit target still reaches both edges of the cell.
 const ROW_INSET: Points = px(GUTTER.0 / 2.0);
 const AVATAR_GAP: Points = px(12.0);
@@ -58,16 +70,38 @@ const AVATAR_GAP: Points = px(12.0);
 /// with an inline account label in unified mailboxes. Touch rows keep the
 /// roomier avatar-led layout with up to two lines of text. The hairline under
 /// it runs from the texts' edge while `separated` holds (no neighbour is
-/// selected).
+/// selected). With `drag`, its avatar is a handle: dragging it carries the
+/// message, a card naming it following the pointer, while a drag from the
+/// rest of the row stays the list's own.
 pub(crate) fn message_row(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
+    drag: Option<RowDrag>,
 ) -> ButtonElement {
     let desktop = is_desktop();
     let name = move || data.with(|data| data.correspondent.clone());
     let unread = move || data.with(|data| data.unread);
     let picture = move || data.with(|data| data.picture.clone());
+    let avatar = list_avatar(name, picture, unread);
+    let avatar = match drag {
+        Some(RowDrag { value, grab }) => view()
+            .test_id("mail-row-handle")
+            .cursor(Cursor::Grab)
+            .on_touch(move |event: &TouchEvent| {
+                if event.phase == TouchPhase::Start {
+                    grab();
+                }
+            })
+            .drag_value(move || value())
+            .drag_preview(drag_card(
+                move || data.with(|data| data.subject.clone()),
+                name,
+            ))
+            .child(avatar)
+            .into_element(),
+        None => avatar.into_element(),
+    };
     let row = mail_row_button(data, selected)
         .flex_row()
         .items_start()
@@ -75,7 +109,7 @@ pub(crate) fn message_row(
         .gap(AVATAR_GAP)
         .py_2p5()
         .when(desktop, |row| row.min_h(MessageRowData::DESKTOP_HEIGHT))
-        .child(list_avatar(name, picture, unread));
+        .child(avatar);
 
     let lines = view()
         .flex_1()

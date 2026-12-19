@@ -1406,3 +1406,133 @@ fn same_language_message_hides_translate_button() -> Result<(), String> {
     }
     Ok(())
 }
+
+const READER_FIRST: &str = "id:reader-split >> First body.";
+const READER_SECOND: &str = "id:reader-split >> Second body.";
+const BESIDE_FIRST: &str = "id:reader-beside >> First body.";
+const BESIDE_SECOND: &str = "id:reader-beside >> Second body.";
+
+/// Two cached messages in Ada's inbox; the newer (`Second message`) opens
+/// by itself.
+fn split_fixture(data_dir: &Path) -> Headless {
+    {
+        let mut storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+        let id = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, id, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![
+                    cached_message(1, "First message", "First body."),
+                    cached_message(2, "Second message", "Second body."),
+                ],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(data_dir);
+    app.wait_for("Second body.").unwrap();
+    app
+}
+
+/// Drags the avatar of the row at `row` (newest first) to `share` of the
+/// reading pane's width, and lets go there.
+fn drag_row_to_reader(app: &mut Headless, row: usize, share: f32) -> Result<(), String> {
+    let handle = format!("id:mail-row-handle >> nth={row}");
+    let from = app.screen().layout(&handle)?.ok_or("no row handle")?.bounds;
+    let pane = app
+        .screen()
+        .layout("id:reader-split")?
+        .ok_or("no reading pane")?
+        .bounds;
+    let start = from.center();
+    let end = nsh_core::prelude::point(
+        pane.origin.x + pane.size.width * share,
+        pane.origin.y + pane.size.height / 2.0,
+    );
+    app.drag(
+        &handle,
+        nsh_core::prelude::point(end.x - start.x, end.y - start.y),
+        nsh_testing::DragOptions::default(),
+    )
+}
+
+#[test]
+fn dropping_a_row_beside_splits_the_reader_and_swaps_and_closes() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    drag_row_to_reader(&mut app, 1, 0.8)?;
+    app.wait_for(BESIDE_FIRST)?;
+    check(
+        app.screen().matches(READER_SECOND)?,
+        "the selected message stays",
+    )?;
+    // The drag carried the message; the list started no selection.
+    check(!app.screen().shows("1 selected"), "no rows selected")?;
+
+    app.press("id:reader-beside >> role:button[Swap sides]")?;
+    app.wait_for(BESIDE_SECOND)?;
+    check(app.screen().matches(READER_FIRST)?, "the sides swapped")?;
+    check(!app.screen().matches(BESIDE_FIRST)?, "one copy beside")?;
+
+    app.press("id:reader-beside >> role:button[Close side]")?;
+    app.wait_for_gone("id:reader-beside", GONE)?;
+    check(
+        app.screen().matches(READER_FIRST)?,
+        "the selected one stays",
+    )?;
+    check(!app.screen().matches(READER_SECOND)?, "the side closed")
+}
+
+#[test]
+fn dropping_a_row_on_the_start_side_opens_it_without_splitting() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    drag_row_to_reader(&mut app, 1, 0.2)?;
+    app.wait_for(READER_FIRST)?;
+    app.wait_for_gone(READER_SECOND, GONE)?;
+    check(!app.screen().matches("id:reader-beside")?, "no side opened")?;
+    check(!app.screen().shows("1 selected"), "no rows selected")
+}
+
+#[test]
+fn the_shortcut_keeps_the_selected_message_beside_while_another_opens() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    app.press_key("Meta+\\")?;
+    app.wait_for(BESIDE_SECOND)?;
+    app.press("id:pane-mailbox >> First message")?;
+    app.wait_for(READER_FIRST)?;
+    check(
+        app.screen().matches(BESIDE_SECOND)?,
+        "the side kept its message",
+    )?;
+
+    app.press_key("Meta+\\")?;
+    app.wait_for_gone("id:reader-beside", GONE)?;
+    check(!app.screen().matches(READER_SECOND)?, "the side closed")
+}
+
+#[test]
+fn the_reading_options_open_the_message_beside() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    app.press("role:button[More reading options]")?;
+    app.press("Open beside")?;
+    app.wait_for(BESIDE_SECOND)?;
+    // The message already beside offers no second copy.
+    app.press("id:reader-beside >> role:button[More reading options]")?;
+    app.wait_for("Translate this message")?;
+    check(!app.screen().shows("Open beside"), "no second copy offered")
+}
+
+fn check(holds: bool, what: &str) -> Result<(), String> {
+    if holds {
+        Ok(())
+    } else {
+        Err(format!("expected: {what}"))
+    }
+}

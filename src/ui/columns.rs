@@ -25,7 +25,8 @@ use nsh_core::{
 };
 
 use super::{
-    motion::{BASE_MS, settle},
+    motion::{BASE_MS, SLIDE_LG, settle, slide_in},
+    pane::ShownColumn,
     tokens::{LIST_WIDTH, SIDEBAR_WIDTH},
 };
 use crate::store::{ColumnLayout, ColumnWidths};
@@ -44,17 +45,21 @@ const LIST_MIN_WIDTH: Points = px(248.0);
 const DETAIL_MIN_WIDTH: Points = px(292.0);
 
 /// Platform split view on mobile: the platform owns how the columns
-/// present themselves, and the page follows its visibility changes.
+/// present themselves, and the page follows its visibility changes. The
+/// columns are built under the [`ShownColumn`] their panes read.
 pub(crate) fn compact_columns(
     visibility: impl Fn() -> ColumnVisibility + 'static,
     on_visibility_change: impl Fn(ColumnVisibility) + 'static,
-    sidebar: impl IntoElement,
-    list: impl IntoElement,
-    detail: impl IntoElement,
+    sidebar: impl FnOnce() -> AnyElement,
+    list: impl FnOnce() -> AnyElement,
+    detail: impl FnOnce() -> AnyElement,
 ) -> AnyElement {
+    let visibility = computed(visibility);
+    provide_context(ShownColumn(visibility));
+    let (sidebar, list, detail) = (sidebar(), list(), detail());
     split_view()
         .flex_1()
-        .column_visibility(move || Some(visibility()))
+        .column_visibility(move || Some(visibility.get()))
         .on_column_visibility_change(move |next: &ColumnVisibility| on_visibility_change(*next))
         .sidebar(sidebar)
         .content(list)
@@ -158,7 +163,7 @@ fn desktop_shell(
                 let previous = untracked(|| layout.widths());
                 layout.set_widths(ColumnWidths {
                     sidebar: Some(width.0),
-                    list: previous.list,
+                    ..previous
                 });
             })
             .child(view().w(px(1.0)))
@@ -243,8 +248,8 @@ fn desktop_dock(
         .on_layout_change(move |next: &DockAreaLayout| {
             let previous = untracked(|| layout.widths());
             layout.set_widths(ColumnWidths {
-                sidebar: previous.sidebar,
                 list: list_size(&next.center).map(|raw| untracked(|| fit_list(raw)).0),
+                ..previous
             });
         });
     view()
@@ -253,6 +258,131 @@ fn desktop_dock(
         .min_h(Points::ZERO)
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width))
         .child(dock)
+}
+
+/// The share of a split reading pane its start side takes until the
+/// person drags the seam.
+const SPLIT_SHARE: f32 = 0.5;
+/// The least share either side of a split reading pane keeps, however
+/// wide the pane.
+const SPLIT_MIN_SHARE: f32 = 0.25;
+
+/// The desktop reading pane: `primary` (the selected message) filling it,
+/// or at its start with `secondary` beside it while `split` holds
+/// (tracked). The person drags the seam between the two; the app keeps
+/// the share ([`ColumnLayout`]). The two sides animate their widths as the
+/// split opens and closes. The pane is returned for its caller to make a
+/// drop destination; `share` gets the start side's share (tracked) for
+/// what draws over the two.
+pub(crate) fn reader_split(
+    layout: ColumnLayout,
+    split: impl Fn() -> bool + Copy + 'static,
+    primary: impl IntoElement,
+    secondary: impl Fn() -> AnyElement + 'static,
+) -> (View, impl Fn() -> f32 + Copy + 'static) {
+    let reduced = reduce_motion();
+    let pane_ref = element_ref();
+    let width = signal(Points::ZERO);
+    let drag = signal(None::<(f32, f32)>);
+    let fit = move |raw: f32| fit_share(raw, width.get());
+    let share = computed(move || {
+        fit(match drag.get() {
+            Some((_, raw)) => raw,
+            None => layout.widths().split.unwrap_or(SPLIT_SHARE),
+        })
+    });
+    let shown = stored(untracked(split));
+    effect(move || {
+        let open = split();
+        if shown.replace(open) != open && !reduced {
+            pane_ref.animate_layout(LayoutTransition::new(LayoutCurve::EaseInEaseOut, BASE_MS));
+        }
+    });
+    let step = move |offset: Points| {
+        let total = width.get_untracked().0;
+        if total > 0.0 { offset.0 / total } else { 0.0 }
+    };
+    let seam = move || {
+        resize_handle()
+            .axis(Axis::Horizontal)
+            .edge(HandleEdge::Trailing)
+            .thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
+            .thumb_style(move |s: StyleRefinement| settle(s, reduced))
+            .accessibility_label(move || Some(SharedString::from(nsh_core::t!("mail.split.width"))))
+            .on_drag_start(move || {
+                let from = share.get_untracked();
+                drag.set(Some((from, from)));
+            })
+            .on_drag_move(move |offset: &Points| {
+                let delta = step(*offset);
+                drag.update(|state| {
+                    if let Some((from, raw)) = state {
+                        *raw = *from + delta;
+                    }
+                });
+            })
+            .on_drag_end(move |offset: &Points| {
+                let Some((from, _)) = drag.get_untracked() else {
+                    return;
+                };
+                drag.set(None);
+                let share = untracked(|| fit(from + step(*offset)));
+                let previous = untracked(|| layout.widths());
+                layout.set_widths(ColumnWidths {
+                    split: Some(share),
+                    ..previous
+                });
+            })
+            .child(view().w(px(1.0)))
+    };
+    let start = view()
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_grow(move || if split() { share.get() } else { 1.0 })
+        .child(primary)
+        .child(when(split, seam));
+    let side = when(split, move || {
+        view()
+            .test_id("reader-beside")
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex_grow(move || 1.0 - share.get())
+            .when(!reduced, |side| {
+                side.bind_motion(&motion().entering(slide_in(SLIDE_LG)))
+            })
+            .child(secondary())
+    });
+    let pane = view()
+        .test_id("reader-split")
+        .element_ref(&pane_ref)
+        .relative()
+        .flex_1()
+        .flex_row()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width))
+        .child(start)
+        .child(side);
+    (pane, move || share.get())
+}
+
+/// `raw`, the start side's share of a split reading pane `width` wide,
+/// leaving each side at least [`DETAIL_MIN_WIDTH`] where the pane has the
+/// room, and at least [`SPLIT_MIN_SHARE`] always.
+fn fit_share(raw: f32, width: Points) -> f32 {
+    let least = if width > Points::ZERO {
+        (DETAIL_MIN_WIDTH.0 / width.0).clamp(SPLIT_MIN_SHARE, 0.5)
+    } else {
+        SPLIT_MIN_SHARE
+    };
+    if raw.is_finite() {
+        raw.clamp(least, 1.0 - least)
+    } else {
+        SPLIT_SHARE
+    }
 }
 
 /// Keeps the sidebar mounted while its closing width reveal animates, and

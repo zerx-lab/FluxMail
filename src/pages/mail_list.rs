@@ -9,8 +9,11 @@ use std::{
 mod batch;
 mod conversation;
 mod pointer;
+mod split;
 
 pub(super) use conversation::conversation;
+use split::ReaderSplit;
+pub(super) use split::split_reader_surface;
 
 use fluxmail_proto::{
     AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, Mailbox as Folder,
@@ -234,6 +237,8 @@ pub(crate) struct MailWorkspace {
     pub(crate) selected: Memo<Option<Rc<MessageSummary>>>,
     pub(crate) auto_selected: Signal<bool>,
     pub(crate) outbox: Signal<bool>,
+    /// The message kept beside the selected one on the desktops.
+    pub(crate) split: ReaderSplit,
 }
 
 /// Creates and provides a fresh [`MailWorkspace`] in the current component scope.
@@ -248,6 +253,7 @@ pub(super) fn provide_mail_workspace(layout: Option<ColumnLayout>) -> MailWorksp
         selected,
         auto_selected: list.auto_selected,
         outbox,
+        split: ReaderSplit::new(),
     };
     provide_context(ws);
     ws
@@ -685,6 +691,33 @@ impl MailList {
         self.scroll_target.set(None);
         self.auto_selected.set(false);
         self.selection.set(id);
+    }
+
+    /// Opens message `id` in the reading pane as a press on its row does;
+    /// one the rows no longer hold opens by itself, once found.
+    fn open_row(self, store: Store, nav: Nav, id: MessageId) {
+        let row = self
+            .visible
+            .with_untracked(|rows| rows.iter().find(|row| row.id == id).cloned());
+        match row {
+            Some(_) => batch(|| {
+                nav.clear_pending_message();
+                self.set_selection(Some(id));
+                nav.show_message();
+            }),
+            None => {
+                spawn(async move {
+                    match store.message_summary(id).await {
+                        Ok(message) => batch(|| {
+                            nav.clear_pending_message();
+                            self.read_summary(Rc::new(message));
+                            nav.show_message();
+                        }),
+                        Err(error) => store.report("notifications.message_action", error),
+                    }
+                });
+            }
+        }
     }
 
     fn read_summary(self, message: Rc<MessageSummary>) {
@@ -1475,7 +1508,14 @@ fn rows(
             let opened = if compact {
                 ui::compact_message_row(data, selected, separated)
             } else {
-                ui::message_row(data, selected, separated)
+                // The desktops drag a row by its avatar onto the reading pane.
+                let drag = pointer.map(|pointer| ui::RowDrag {
+                    value: Rc::new(move || {
+                        split::drag_value(row.with(|row| row.as_ref().map(|message| message.id)))
+                    }),
+                    grab: Rc::new(move || pointer.grab()),
+                });
+                ui::message_row(data, selected, separated, drag)
             };
             let opened = opened.flex_1().min_w(px(0.0)).on_press(move || {
                 let Some(message) = row.get_untracked() else {
@@ -1492,11 +1532,7 @@ fn rows(
                 if compact {
                     nav.open_reader(message.id, message_subject(&message));
                 } else {
-                    batch(|| {
-                        nav.clear_pending_message();
-                        list.set_selection(Some(message.id));
-                        nav.show_message();
-                    });
+                    list.open_row(store, nav, message.id);
                 }
             });
             let band = computed(move || {

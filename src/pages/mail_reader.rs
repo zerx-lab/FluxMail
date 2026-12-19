@@ -24,7 +24,7 @@ use nsh_core::{
 };
 
 use super::{
-    mail_list::ensure_mail_workspace,
+    mail_list::{MailWorkspace, ensure_mail_workspace},
     people::{
         card_address, display_header, display_mailbox_address, mailbox_label, person_card,
         person_card_with_trigger,
@@ -718,7 +718,21 @@ fn selected_message(
     let translate_now = move || trigger_translate(prefs.translation().target.resolved_code());
     let has_translation = move || translated.with(Option::is_some);
     let (unsubscribe, notices) = actions::notices(store, id, body);
+    let split = use_context::<MailWorkspace>().map(|ws| ws.split);
+    let open_beside = dynamic(move || {
+        let split = split?;
+        split.can_keep_beside(id).then(|| {
+            ui::menu_item(
+                Some(Icon::Columns),
+                tr("mail.reader.open_beside"),
+                move || {
+                    split.keep_beside(id);
+                },
+            )
+        })
+    });
     let reading_options = ui::trailing_menu(styled::reading_options_trigger())
+        .child(open_beside)
         .child(unsubscribe)
         .child(
             ui::menu_item(

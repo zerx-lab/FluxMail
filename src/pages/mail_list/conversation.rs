@@ -244,6 +244,7 @@ fn history(
                                             data,
                                             || false,
                                             move || at.index() + 1 < count.get(),
+                                            None,
                                         )
                                         .accessibility_label(move || {
                                             data.with(|value| Some(value.subject.clone()))

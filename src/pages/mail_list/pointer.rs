@@ -16,6 +16,9 @@ pub(super) struct PointerSelection {
     cells: Stored<Vec<(ElementRef, Position)>>,
     modifiers: Stored<Modifiers>,
     gesture: Stored<Option<Drag>>,
+    /// The pointer went down on a row's drag handle: the drag carries the
+    /// message, and draws no selection band.
+    grabbed: Stored<bool>,
     preview: Signal<Option<HashSet<MessageId>>>,
     rect: Signal<Option<Bounds<Points>>>,
 }
@@ -43,6 +46,7 @@ impl PointerSelection {
             cells: stored(Vec::new()),
             modifiers: stored(Modifiers::default()),
             gesture: stored(None),
+            grabbed: stored(false),
             preview: signal(None),
             rect: signal(None),
         }
@@ -67,6 +71,13 @@ impl PointerSelection {
             .on_touch(move |event: &TouchEvent| self.touch(event))
             .child(rows)
             .child(ui::mail_selection_box(self.rect))
+    }
+
+    /// A pointer went down on a row's drag handle. The handle hears the
+    /// touch before the list around it (from the finger outwards), so the
+    /// list's own start reads it.
+    pub(super) fn grab(self) {
+        self.grabbed.replace(true);
     }
 
     pub(super) fn preview(self, id: MessageId) -> Option<bool> {
@@ -101,16 +112,17 @@ impl PointerSelection {
         match event.phase {
             TouchPhase::Start => {
                 self.modifiers.replace(event.modifiers);
-                self.gesture
-                    .replace((p.pointer_type == PointerType::Mouse).then_some(Drag {
-                        origin: p.page,
-                        current: p.page,
-                        additive: event.modifiers.ctrl || event.modifiers.cmd,
-                        measuring: false,
-                        released: false,
-                        layout: None,
-                        hits: None,
-                    }));
+                let grabbed = self.grabbed.replace(false);
+                let band = p.pointer_type == PointerType::Mouse && !grabbed;
+                self.gesture.replace(band.then_some(Drag {
+                    origin: p.page,
+                    current: p.page,
+                    additive: event.modifiers.ctrl || event.modifiers.cmd,
+                    measuring: false,
+                    released: false,
+                    layout: None,
+                    hits: None,
+                }));
             }
             TouchPhase::Cancel => self.cancel(),
             TouchPhase::Move | TouchPhase::End => {

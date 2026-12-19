@@ -361,7 +361,7 @@ fn history_rows(
             let button = if is_desktop() {
                 ui::search_message_row(data, || false, divider)
             } else {
-                ui::message_row(data, || false, divider)
+                ui::message_row(data, || false, divider, None)
             };
             button.on_press(move || {
                 if let Some(message) = row.get_untracked() {

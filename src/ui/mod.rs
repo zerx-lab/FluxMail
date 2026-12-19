@@ -70,6 +70,7 @@ mod provider;
 pub(crate) mod reader;
 mod slider;
 mod splash;
+mod split;
 mod state;
 mod switch;
 mod tabs;
@@ -87,7 +88,7 @@ pub(crate) use button::{
     sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option, option_label};
-pub(crate) use columns::{compact_columns, desktop_columns, desktop_mail_columns};
+pub(crate) use columns::{compact_columns, desktop_columns, desktop_mail_columns, reader_split};
 pub(crate) use composer::{
     RichDocSession, attachment_chip, compose_header_row, escape_plain_html, format_toolbar,
     inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
@@ -105,14 +106,14 @@ pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
-    MessageRowData, compact_message_row, date_band, mail_row_selection, mail_selection_box,
-    message_row, search_message_row, star_color,
+    MessageRowData, RowDrag, compact_message_row, date_band, mail_row_selection,
+    mail_selection_box, message_row, search_message_row, star_color,
 };
 pub(crate) use menu::{
     check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
     menu_item, menu_separator, menu_trigger, popover, trailing_menu,
 };
-pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
+pub(crate) use motion::{SLIDE_LG, cross_fade, settle, slide};
 pub(crate) use notifications::notification_layer;
 pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
@@ -123,6 +124,7 @@ pub(crate) use pane::{
 pub(crate) use provider::{EmailProvider, provider_badge};
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
+pub(crate) use split::{DropSide, beside_header, drop_overlay};
 pub(crate) use state::{
     empty_state, error_state, loading_banner, loading_state, note, pane_placeholder, retry_state,
 };

@@ -13,7 +13,9 @@ use nsh_core::prelude::*;
 use super::{
     compose::mobile_compose_dialog,
     confirm_remove_account,
-    mail_list::{ensure_mail_workspace, mail_list_surface, provide_mail_workspace},
+    mail_list::{
+        ensure_mail_workspace, mail_list_surface, provide_mail_workspace, split_reader_surface,
+    },
     mail_reader::mail_reader_surface,
     settings::mobile_over_pages,
     tasks::outbox_dialog,
@@ -57,15 +59,15 @@ fn mail_view() -> impl IntoElement {
             move || nav.mail_sidebar_open(),
             mail_sidebar_surface,
             mail_list_surface,
-            mail_reader_surface,
+            move || split_reader_surface(layout),
         )
     } else {
         ui::compact_columns(
             move || nav.columns(),
             move |next| nav.set_columns(next),
-            mail_sidebar_surface(),
-            mail_list_surface(),
-            mail_reader_surface(),
+            mail_sidebar_surface,
+            mail_list_surface,
+            mail_reader_surface,
         )
     };
     view()
