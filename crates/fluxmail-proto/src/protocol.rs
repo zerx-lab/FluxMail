@@ -18,8 +18,8 @@ use crate::{
 };
 
 use crate::{
-    DomainIcon, DomainLogo, MergeRequest, ReplyReminder, RetentionPolicy, Template, TemplateDraft,
-    TemplateId, TemplateRequest, TranslationRequest, TranslationResult,
+    DomainIcon, DomainLogo, KeywordHue, MergeRequest, ReplyReminder, RetentionPolicy, Tag, TagId,
+    Template, TemplateDraft, TemplateId, TemplateRequest, TranslationRequest, TranslationResult,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -311,6 +311,8 @@ pub enum Query {
     KeywordColors { account: AccountId },
     /// The saved searches (smart folders), by name regardless of case.
     SavedSearches,
+    /// The tags, by name regardless of case.
+    Tags,
     /// The contact groups of the address book, by name. Ask again after
     /// [`Event::ContactsChanged`].
     ContactGroups,
@@ -443,6 +445,7 @@ pub enum Response {
     SharingPrincipals(Vec<SharingPrincipal>),
     KeywordColors(Vec<crate::KeywordColor>),
     SavedSearches(Vec<SavedSearch>),
+    Tags(Vec<Tag>),
     ContactGroups(Vec<ContactGroup>),
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
@@ -1211,6 +1214,40 @@ pub enum Command {
     RemoveSavedSearch {
         id: SavedSearchId,
     },
+    /// Makes a tag named `name` (trimmed, not empty, unique regardless of
+    /// case; a name already taken is refused with
+    /// [`FailureKind::Conflict`](crate::FailureKind)). Answered with
+    /// [`Event::TagsChanged`].
+    AddTag {
+        name: String,
+        color: KeywordHue,
+    },
+    /// Renames or recolors a tag, as [`Command::AddTag`] checks the name.
+    /// The messages that carry it keep it; where the server holds the old
+    /// name, the new one replaces it at the next sync. Answered with
+    /// [`Event::TagsChanged`].
+    UpdateTag {
+        id: TagId,
+        name: String,
+        color: KeywordHue,
+    },
+    /// Forgets a tag and takes it off every message, here and, where the
+    /// server holds its name, there at the next sync. Answered with
+    /// [`Event::TagsChanged`], then [`Event::MessagesUpserted`] for the
+    /// messages that carried it.
+    RemoveTag {
+        id: TagId,
+    },
+    /// Puts the tags of `add` on messages and takes those of `remove` off
+    /// (removal wins), here at once and, where the server can hold a tag's
+    /// name (see [`Tag`]), there at the next sync. Unknown tags are refused
+    /// with [`FailureKind::NotFound`](crate::FailureKind). Answered with
+    /// [`Event::MessagesUpserted`].
+    SetTags {
+        messages: Vec<MessageId>,
+        add: Vec<TagId>,
+        remove: Vec<TagId>,
+    },
     /// Adds a contact group named `name` (empty names are refused) holding
     /// `members`. With `account`, the group is created as a card of its own
     /// in that account's first CardDAV address book at the next sync of its
@@ -1572,6 +1609,8 @@ pub enum Event {
     /// The saved searches after a change made here, by name, replacing what
     /// was known.
     SavedSearchesChanged(Vec<SavedSearch>),
+    /// The tags after a change made here, by name, replacing what was known.
+    TagsChanged(Vec<Tag>),
     /// The keyserver list after a change made here, replacing what was
     /// known.
     KeyserversChanged(Vec<Keyserver>),
@@ -1630,14 +1669,14 @@ mod tests {
         ComposeId, Correspondent, CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult,
         DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, Endpoint, FailureKind, GmailSettings,
         GraphSettings, ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, KeyPublicationState,
-        KeyserverProtocol, MailboxRole, MarkCertificate, MatchKind, MessageFlags, MessageSecurity,
-        NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention, Pop3Settings,
-        ProtectedHeaders, Protection, QuotaLimit, QuotaResource, QuoteKind, QuoteLabels,
-        QuoteStyle, ReceiptDisposition, ReceiptKind, RemoteSearch, Report, ReportKind,
-        ReportRecipient, ReportedAuthentication, ReportedDkim, RuleAction, RuleCondition, RuleHost,
-        SearchCriteria, SearchCursor, SearchScope, SearchSnippet, SecretKeyFormat, Security,
-        Signature, SignatureStatus, SpfCheck, SpfIdentity, SpfReport, SpfVerdict, TextMatch,
-        Unsubscribe, VerificationStatus,
+        KeyserverProtocol, MailCategory, MailView, MailboxRole, MarkCertificate, MatchKind,
+        MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind, OutboxState,
+        Pop3Retention, Pop3Settings, ProtectedHeaders, Protection, QuotaLimit, QuotaResource,
+        QuoteKind, QuoteLabels, QuoteStyle, ReceiptDisposition, ReceiptKind, RemoteSearch, Report,
+        ReportKind, ReportRecipient, ReportedAuthentication, ReportedDkim, RuleAction,
+        RuleCondition, RuleHost, SearchCriteria, SearchCursor, SearchScope, SearchSnippet,
+        SecretKeyFormat, Security, Signature, SignatureStatus, SpfCheck, SpfIdentity, SpfReport,
+        SpfVerdict, TextMatch, Unsubscribe, VerificationStatus,
     };
     use serde::de::DeserializeOwned;
 
@@ -1840,6 +1879,7 @@ mod tests {
                 due: Some(1_764_600_000),
                 completed: None,
             }),
+            tags: vec![TagId::new(4)],
         }
     }
 
@@ -3852,6 +3892,7 @@ mod tests {
                     text: Some("invoice".to_owned()),
                     unread: Some(true),
                     attachment_type: Some("application/pdf".to_owned()),
+                    tag: Some(TagId::new(3)),
                     ..SearchCriteria::default()
                 },
                 remote: false,
@@ -3872,6 +3913,50 @@ mod tests {
         });
         round_trip(&Command::RemoveSavedSearch { id: saved.id });
         round_trip(&Event::SavedSearchesChanged(vec![saved]));
+        let tag = Tag {
+            id: TagId::new(3),
+            name: "Design".to_owned(),
+            color: KeywordHue::Purple,
+        };
+        round_trip(&Query::Tags);
+        round_trip(&Response::Tags(vec![tag.clone()]));
+        round_trip(&Command::AddTag {
+            name: tag.name.clone(),
+            color: tag.color,
+        });
+        round_trip(&Command::UpdateTag {
+            id: tag.id,
+            name: "设计".to_owned(),
+            color: KeywordHue::Teal,
+        });
+        round_trip(&Command::RemoveTag { id: tag.id });
+        round_trip(&Command::SetTags {
+            messages: vec![MessageId::new(9)],
+            add: vec![tag.id],
+            remove: Vec::new(),
+        });
+        round_trip(&Event::TagsChanged(vec![tag]));
+        for view in [
+            MailView::Everything,
+            MailView::Starred,
+            MailView::Important,
+            MailView::Snoozed,
+            MailView::Reminders,
+            MailView::Category(MailCategory::Primary),
+            MailView::Category(MailCategory::Forums),
+            MailView::Tag(TagId::new(3)),
+        ] {
+            round_trip(&Query::Messages {
+                scope: MessageScope::View(view),
+                before: None,
+                limit: 50,
+            });
+        }
+        assert_eq!(
+            serde_json::to_value(MessageScope::View(MailView::Category(MailCategory::Social)))
+                .unwrap(),
+            serde_json::json!({ "type": "view", "data": { "type": "category", "data": "social" } })
+        );
         round_trip(&Query::Keyservers);
         round_trip(&Query::KeyPublications);
         let published = KeyPublication {

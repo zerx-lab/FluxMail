@@ -422,6 +422,9 @@ struct ServerData {
     append_limit: Option<usize>,
     /// `GENURLAUTH` is refused, as for a user who may not authorize URLs.
     urlauth_refused: bool,
+    /// The server takes no new keywords, as a mailbox without `\*`
+    /// PERMANENTFLAGS: added keywords are dropped.
+    refuse_keywords: bool,
     calls: Vec<Call>,
     hold_connect: Option<mpsc::Receiver<()>>,
     hold_list: Option<mpsc::Receiver<()>>,
@@ -680,6 +683,7 @@ impl FakeServer {
                 interrupts: 0,
                 append_limit: None,
                 urlauth_refused: false,
+                refuse_keywords: false,
                 calls: Vec::new(),
                 hold_connect: None,
                 hold_list: None,
@@ -742,6 +746,12 @@ impl FakeServer {
     /// The server refuses to authorize URLs (`GENURLAUTH`).
     pub(crate) fn set_urlauth_refused(&self, refused: bool) {
         self.update(|data| data.urlauth_refused = refused);
+    }
+
+    /// The server takes no new keywords, as a mailbox without `\*`
+    /// PERMANENTFLAGS.
+    pub(crate) fn set_refuse_keywords(&self, refused: bool) {
+        self.update(|data| data.refuse_keywords = refused);
     }
 
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
@@ -2050,6 +2060,7 @@ impl MailSession for FakeSession {
     }
 
     fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
+        let refuse_keywords = self.server.data().refuse_keywords;
         let remote = self.selected.clone().unwrap_or_default();
         let call = Call::Store {
             remote: remote.clone(),
@@ -2082,10 +2093,22 @@ impl MailSession for FakeSession {
                         .is_some_and(|since| message.mod_seq > since);
                     if features.condstore && stale {
                         refused.push(update.uid);
-                    } else if apply(message, update) {
-                        mailbox.mod_seq += 1;
-                        message.mod_seq = mailbox.mod_seq;
-                        moved = true;
+                    } else {
+                        let kept;
+                        let update = if refuse_keywords {
+                            kept = FlagUpdate {
+                                add_keywords: Vec::new(),
+                                ..update.clone()
+                            };
+                            &kept
+                        } else {
+                            update
+                        };
+                        if apply(message, update) {
+                            mailbox.mod_seq += 1;
+                            message.mod_seq = mailbox.mod_seq;
+                            moved = true;
+                        }
                     }
                 }
             }

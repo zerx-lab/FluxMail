@@ -20,7 +20,8 @@ use sea_orm::sea_query::Value;
 
 use crate::convert::{encode, role_text};
 use crate::db::{column, query};
-use crate::messages::summaries_in_order;
+use crate::messages::{listed_copy_sql, summaries_in_order};
+use crate::views;
 
 /// A text criterion as search takes it: trimmed; `None` when it is not one.
 fn needle(criterion: Option<&String>) -> Option<&str> {
@@ -165,6 +166,12 @@ pub(crate) fn search(
         );
         values.push(keyword.to_ascii_lowercase().into());
     }
+    if let Some(tag_id) = criteria.tag {
+        conditions.push(match views::tag(db, tag_id)? {
+            Some(tag) => views::tag_match_sql("m", &tag),
+            None => String::from("0"),
+        });
+    }
     let filter = if conditions.is_empty() {
         String::new()
     } else {
@@ -236,11 +243,13 @@ pub(crate) fn correspondence(
         ""
     };
     values.push(i64::from(limit).into());
+    let listed = listed_copy_sql("m");
     let rows = query(
         db,
         &format!(
             "WITH addresses(address) AS MATERIALIZED (SELECT value FROM json_each(?))
              SELECT m.id AS id FROM messages AS m WHERE m.draft = 0{scope}{cursor} AND ({matching})
+               AND {listed}
              ORDER BY m.date DESC, m.id DESC LIMIT ?"
         ),
         values,

@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use nsh_base::{ButtonElement, button, checkbox, theme};
+use nsh_base::{ButtonElement, button, theme};
 use nsh_core::{AccessibilityValue, TouchEvent, TouchPhase, drag::DragValue, prelude::*};
 
 use super::{
@@ -11,9 +11,10 @@ use super::{
     list::selectable_row,
     motion::{FAST_MS, RISE_SM, rise_in, settle},
     split::drag_card,
+    tag_color::TagChip,
     tokens::{
         GUTTER, HAIRLINE, LIST_AVATAR_SIZE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT,
-        surface_radius,
+        small_radius, surface_radius,
     },
     tooltip::tip,
 };
@@ -41,6 +42,8 @@ pub(crate) struct MessageRowData {
     /// Its state in words for screen readers ("Unread · Starred"), which
     /// see neither the dot nor the star.
     pub(crate) status: SharedString,
+    /// The tags the message carries, drawn as compact chips.
+    pub(crate) tags: Vec<TagChip>,
 }
 
 impl MessageRowData {
@@ -157,6 +160,7 @@ pub(crate) fn message_row(
                 .items_center()
                 .gap_1()
                 .child(subject(data).flex_1())
+                .child(tag_chips(data))
                 .child(needs_reply_icon(data))
                 .child(attachment(data))
                 .child(star(data)),
@@ -240,6 +244,43 @@ fn needs_reply_icon(data: Memo<MessageRowData>) -> impl IntoElement {
                 .accessibility_elements_hidden(true)
         },
     )
+}
+
+fn tag_chips(data: Memo<MessageRowData>) -> impl IntoElement {
+    dynamic(move || {
+        let tags = data.with(|data| data.tags.clone());
+        (!tags.is_empty()).then(|| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden()
+                .children(tags.into_iter().map(tag_chip))
+                .into_element()
+        })
+    })
+}
+
+fn tag_chip(chip: TagChip) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .h(px(18.0))
+        .px_1p5()
+        .rounded(small_radius)
+        .flex_shrink(0.0)
+        .bg(move || theme().muted)
+        .child(view().size(px(6.0)).rounded_full().bg(chip.color))
+        .child(
+            text(chip.name)
+                .max_w(px(64.0))
+                .truncate()
+                .text_xs()
+                .text_color(move || theme().secondary_foreground),
+        )
 }
 
 fn row_date(data: Memo<MessageRowData>) -> Text {
@@ -420,27 +461,8 @@ pub(crate) fn date_band(label: impl IntoReactive<SharedString>) -> impl IntoElem
     )
 }
 
-/// The rubber band is visual only. The underlying list keeps the pointer.
-pub(crate) fn mail_selection_box(rect: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
-    when(
-        move || rect.with(Option::is_some),
-        move || {
-            view()
-                .test_id("mail-selection-box")
-                .absolute()
-                .pointer_events(PointerEvents::None)
-                .left(move || rect.get().unwrap_or_default().origin.x)
-                .top(move || rect.get().unwrap_or_default().origin.y)
-                .w(move || rect.get().unwrap_or_default().size.width.max(px(1.0)))
-                .h(move || rect.get().unwrap_or_default().size.height.max(px(1.0)))
-                .bg(move || theme().primary.opacity(0.09))
-                .border_1()
-                .border_color(move || theme().primary.opacity(0.55))
-        },
-    )
-}
-
-/// Adds a semantic checkbox beside the row during batch selection.
+/// Adds a semantic checkbox, named after the message, beside the row during
+/// batch selection.
 pub(crate) fn mail_row_selection(
     row: ButtonElement,
     data: Memo<MessageRowData>,
@@ -449,42 +471,14 @@ pub(crate) fn mail_row_selection(
     disabled: Signal<bool>,
     toggle: impl Fn() + Copy + 'static,
 ) -> View {
-    view()
-        .flex_row()
-        .items_stretch()
-        .child(when(active, move || {
-            checkbox()
-                .checked(checked)
-                .disabled(disabled)
-                .accessibility_label(move || data.with(column_row_label))
-                .on_change(move |_: &bool| toggle())
-                .items_center()
-                .justify_center()
-                .w(if is_desktop() { px(32.0) } else { px(48.0) })
-                .flex_shrink(0.0)
-                .rounded(move || theme().radius)
-                .hover(|style| style.bg(move || theme().accent))
-                .active(|style| style.bg(move || theme().secondary))
-                .focus_visible(|style| style.ring(RING_WIDTH).ring_color(move || theme().ring))
-                .indicator_style(|style| {
-                    style
-                        .size(px(16.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(move || theme().input)
-                        .checked(|style| {
-                            style
-                                .bg(move || theme().primary)
-                                .border_color(move || theme().primary)
-                        })
-                })
-                .indicator(when(checked, || {
-                    icon(Icon::Check, IconSize::Sm).text_color(move || theme().primary_foreground)
-                }))
-        }))
-        .child(row)
+    super::band::row_selection(
+        row,
+        move || data.with(column_row_label),
+        active,
+        checked,
+        disabled,
+        toggle,
+    )
 }
 
 const COLUMN_GAP: Points = px(8.0);
@@ -537,6 +531,7 @@ fn column_message_row(
                 .flex_grow(1.0)
                 .flex_shrink(1.0),
         )
+        .child(tag_chips(data))
         .child((!with_preview).then(|| {
             when(
                 move || data.with(|data| data.account.is_some()),

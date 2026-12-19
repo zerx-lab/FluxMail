@@ -12,7 +12,7 @@ use crate::utf7;
 /// The header fields the engine reads: addressing, threading, the content
 /// type, unsubscribing, receipts and Autocrypt.
 const HEADER_FIELDS: &str = "DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES \
-CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT";
+CONTENT-TYPE LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT";
 
 /// What a list needs of a message and nothing of the body: the header
 /// fields, the structure (for the paperclip), and what the server offers
@@ -147,12 +147,15 @@ pub(crate) fn flag_states(answer: &Answer, uids: &RangeInclusive<Uid>) -> Vec<Fl
             // Gmail's labels, where the fetch asked for them, are keywords
             // (its system labels, `\Inbox` and the like, are mailboxes).
             if let Some(labels) = &fetch.gmail_labels {
-                keywords.extend(
-                    labels
-                        .iter()
-                        .filter(|label| !label.starts_with('\\'))
-                        .cloned(),
-                );
+                keywords.extend(labels.iter().filter_map(|label| {
+                    if label.eq_ignore_ascii_case("\\Important") {
+                        Some("IMPORTANT".to_owned())
+                    } else if label.starts_with('\\') {
+                        None
+                    } else {
+                        Some(label.clone())
+                    }
+                }));
                 keywords.sort_unstable();
                 keywords.dedup();
             }

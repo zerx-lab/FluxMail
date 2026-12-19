@@ -311,6 +311,12 @@ pub struct MessageSummary {
     /// the server keeps them (Outlook's flag). `None` when it has none.
     #[serde(default)]
     pub follow_up: Option<FollowUp>,
+    /// The [tags](crate::Tag) put on the message on this device, sorted,
+    /// without duplicates. Tags the server holds by name are not repeated
+    /// here: a client shows those found among [`keywords`](Self::keywords)
+    /// as well.
+    #[serde(default)]
+    pub tags: Vec<crate::TagId>,
 }
 
 impl MessageSummary {
@@ -802,6 +808,63 @@ pub enum MessageScope {
     Role(MailboxRole),
     /// A virtual view of one Gmail account's real All Mail folder.
     Gmail { all: MailboxId, view: GmailView },
+    /// A view across every account's folders.
+    View(MailView),
+}
+
+/// A view across every account's mail, as the sidebar of all accounts lists
+/// it ([`MessageScope::View`]).
+///
+/// Every view but [`Snoozed`](Self::Snoozed) leaves snoozed messages out,
+/// like the other scopes. Every view but `Snoozed` and
+/// [`Reminders`](Self::Reminders) leaves junk and trash out. A message its
+/// server files in several folders (a Gmail label, a JMAP mailbox) lists
+/// once: copies in one account that share a remote id or an object id
+/// (IMAP OBJECTID) count as one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum MailView {
+    /// All mail: every folder but junk and trash.
+    Everything,
+    /// Messages flagged (starred).
+    Starred,
+    /// Messages marked important: Gmail's `IMPORTANT` label, the
+    /// `$Important` keyword (RFC 8457), a copy in a JMAP `important`
+    /// mailbox, or a sender's high priority.
+    Important,
+    /// Messages [snoozed](crate::Command::Snooze) until later.
+    Snoozed,
+    /// Sent messages with a [reply reminder](crate::ReplyReminder), due or
+    /// fired.
+    Reminders,
+    /// Inbox messages of one category (split inbox).
+    Category(MailCategory),
+    /// Messages carrying a [tag](crate::Tag): put on them here
+    /// ([`MessageSummary::tags`]), or held on the server under the tag's
+    /// name regardless of case (a keyword, an Outlook category, a Gmail
+    /// label).
+    Tag(crate::TagId),
+}
+
+/// Which part of a split inbox a message belongs to.
+///
+/// Gmail says so for its own messages (the `CATEGORY_*` labels). Every other
+/// message is sorted here, in this order: a sender domain of a known social
+/// network is [`Social`](Self::Social); an automated sender (`noreply`,
+/// `notification` and the like) is [`Updates`](Self::Updates); a message
+/// offering to unsubscribe is [`Promotions`](Self::Promotions); one that came
+/// through a mailing list (`List-Id`) is [`Forums`](Self::Forums); the rest
+/// is [`Primary`](Self::Primary). A message Outlook's Focused Inbox files
+/// under Focused is `Primary`; one filed under Other is never `Primary`
+/// (`Updates` instead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailCategory {
+    Primary,
+    Social,
+    Promotions,
+    Updates,
+    Forums,
 }
 
 /// How to filter the messages cached in Gmail's All Mail folder.
@@ -1001,6 +1064,7 @@ mod tests {
             list_id: None,
             unsubscribe_hint: None,
             follow_up: None,
+            tags: Vec::new(),
         }
     }
 

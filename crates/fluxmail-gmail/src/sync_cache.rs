@@ -23,6 +23,8 @@ type MessageRead = Result<Option<RemoteItem>, RemoteError>;
 pub(crate) struct SyncCache {
     round: Option<RoundCache>,
     sync_error: Option<RemoteError>,
+    /// User label names by label id, read with the folders of the account.
+    user_labels: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -54,6 +56,14 @@ impl SyncCache {
     pub(crate) fn end(&mut self) {
         self.round = None;
         self.sync_error = None;
+    }
+
+    pub(crate) fn set_user_labels(&mut self, labels: HashMap<String, String>) {
+        self.user_labels = labels;
+    }
+
+    pub(crate) fn user_labels(&self) -> &HashMap<String, String> {
+        &self.user_labels
     }
 
     // Do this before a write. A failed write can still have applied some
@@ -147,7 +157,7 @@ impl SyncCache {
             return Ok(Vec::new());
         }
         let (Some(round), Some(watermark)) = (&mut self.round, watermark) else {
-            return message::get_many(http, ids);
+            return message::get_many(http, ids, &self.user_labels);
         };
         round.observe(watermark);
 
@@ -165,7 +175,7 @@ impl SyncCache {
         let mut fetched = if missing.is_empty() {
             Vec::new().into_iter()
         } else {
-            message::get_many(http, &missing)?.into_iter()
+            message::get_many(http, &missing, &self.user_labels)?.into_iter()
         };
         reads
             .into_iter()

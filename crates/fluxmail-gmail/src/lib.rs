@@ -305,7 +305,11 @@ impl StoreSession for Session {
         self.sync_cache.take_sync_error()
     }
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        self.http.background(|| folders::folders(&self.http))
+        let (folders, labels) = self
+            .http
+            .background(|| folders::folders_and_labels(&self.http))?;
+        self.sync_cache.set_user_labels(labels);
+        Ok(folders)
     }
     fn changes(
         &mut self,
@@ -331,7 +335,7 @@ impl StoreSession for Session {
     }
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
         self.sync_cache.invalidate_messages();
-        message::thread(&self.http, id)
+        message::thread(&self.http, id, self.sync_cache.user_labels())
     }
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         message::fetch_raw(&self.http, id)
@@ -350,8 +354,25 @@ impl StoreSession for Session {
         &mut self,
         changes: &[(String, MessageFlags, Vec<String>)],
     ) -> Result<(), RemoteError> {
+        let plain: Vec<_> = changes
+            .iter()
+            .map(|(id, flags, keywords)| (id.clone(), *flags, keywords.clone(), Vec::new()))
+            .collect();
+        self.set_flags_with_removed(&plain)
+    }
+
+    fn set_flags_with_removed(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
+    ) -> Result<(), RemoteError> {
         self.sync_cache.invalidate();
-        write::set_flags(&self.http, changes)
+        let labels_changed = write::set_flags(&self.http, changes)?;
+        if labels_changed {
+            let labels = folders::user_labels(&self.http)?;
+            self.sync_cache
+                .set_user_labels(labels.into_iter().collect());
+        }
+        Ok(())
     }
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
         sync::unread_ids(&self.http, folder, before)

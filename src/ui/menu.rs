@@ -2,10 +2,13 @@
 //! holds. Every menu shares one popup surface and one motion: it grows out
 //! of the side its trigger is on, and leaves the same way.
 
+use std::rc::Rc;
+
 use nsh_base::{
     ContextMenuElement, MenuElement, MenuItemElement, MenuSeparatorElement, PopoverElement,
-    context_menu as base_context_menu, menu as base_menu, menu_item as base_menu_item,
-    menu_separator as base_menu_separator, popover as base_popover, theme,
+    SubmenuElement, context_menu as base_context_menu, menu as base_menu,
+    menu_item as base_menu_item, menu_separator as base_menu_separator, popover as base_popover,
+    submenu as base_submenu, theme,
 };
 use nsh_core::{
     element::{IntoChild, Style, StyleRefinement},
@@ -331,16 +334,39 @@ pub(crate) fn danger_menu_item(
 /// readers hear a radio item, and a check mark fills the row's slot.
 pub(crate) fn check_menu_item(
     label: impl Fn() -> String + 'static,
-    checked: impl Fn() -> bool + Copy + 'static,
+    checked: impl Fn() -> bool + 'static,
     on_select: impl Fn() + 'static,
 ) -> MenuItemElement {
+    let state = Rc::new(checked);
+    let marker = Rc::clone(&state);
     row(base_menu_item())
         .role(AccessibilityRole::MenuItemRadio)
-        .checked(move || Some(checked()))
+        .checked(move || Some(state()))
         .on_select(on_select)
         .text_color(move || theme().popover_foreground)
-        .child(slot(when(checked, || icon(Icon::Check, IconSize::Md))))
+        .child(slot(dynamic(move || {
+            marker().then(|| icon(Icon::Check, IconSize::Md))
+        })))
         .child(row_label(label))
+}
+
+/// A submenu among a menu's rows: `glyph` and `label` open its `children`,
+/// made afresh each time it opens so they see the current tags and state.
+pub(crate) fn submenu(
+    glyph: Option<Icon>,
+    label: impl Fn() -> String + 'static,
+    children: impl Fn() -> Vec<AnyElement> + 'static,
+) -> SubmenuElement {
+    let trigger = row(base_menu_item())
+        .text_color(move || theme().popover_foreground)
+        .child(slot(glyph.map(|glyph| icon(glyph, IconSize::Md))))
+        .child(row_label(label))
+        .child(icon(Icon::ChevronRight, IconSize::Sm).text_color(move || theme().muted_foreground));
+    let children = Rc::new(children);
+    base_submenu().trigger(trigger).child(dynamic(move || {
+        let items = children();
+        Some(view().children(items).into_element())
+    }))
 }
 
 /// A hairline between groups of rows.

@@ -1,5 +1,7 @@
 //! Gmail message metadata and decoded content.
 
+use std::collections::HashMap;
+
 use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -20,6 +22,7 @@ pub(crate) const METADATA_QUERY: &str = concat!(
     "?format=metadata&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To",
     "&metadataHeaders=References&metadataHeaders=Subject&metadataHeaders=From",
     "&metadataHeaders=To&metadataHeaders=Cc",
+    "&metadataHeaders=List-Id",
     "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post",
 );
 
@@ -161,7 +164,11 @@ impl Message {
         self.label_ids.iter().any(|current| current == label)
     }
 
-    fn into_item(self, detailed: bool) -> Result<RemoteItem, RemoteError> {
+    fn into_item(
+        self,
+        detailed: bool,
+        user_labels: &HashMap<String, String>,
+    ) -> Result<RemoteItem, RemoteError> {
         let flags = MessageFlags {
             seen: !self.has_label("UNREAD"),
             flagged: self.has_label("STARRED"),
@@ -182,12 +189,18 @@ impl Message {
         for label in self.label_ids {
             if KEYWORD_LABELS.contains(&label.as_str()) {
                 keywords.push(label);
-            } else if includes_spam_trash(Some(&label))
-                || (all
-                    && (matches!(label.as_str(), "INBOX" | "SENT" | "DRAFT")
-                        || label.starts_with("Label_")))
-            {
-                folders.push(label);
+            } else {
+                let named = user_labels.get(&label);
+                if let Some(name) = named {
+                    keywords.push(name.clone());
+                }
+                if includes_spam_trash(Some(&label))
+                    || (all
+                        && (matches!(label.as_str(), "INBOX" | "SENT" | "DRAFT")
+                            || label.starts_with("Label_")))
+                {
+                    folders.push(label);
+                }
             }
         }
         if all {
@@ -202,6 +215,7 @@ impl Message {
             references: listing.references,
             subject: listing.subject,
             unsubscribe_hint: listing.unsubscribe.as_ref().map(|list| list.hint()),
+            list_id: listing.list_id,
             from: listing.from,
             to: listing.to,
             cc: listing.cc,
@@ -231,6 +245,7 @@ fn epoch_millis(internal_date: &str) -> Result<i64, RemoteError> {
 pub(crate) fn get_many(
     http: &Http,
     ids: &[&str],
+    user_labels: &HashMap<String, String>,
 ) -> Result<Vec<Result<Option<RemoteItem>, RemoteError>>, RemoteError> {
     let path = |id| format!("/messages/{}{METADATA_QUERY}", segment(id));
     let summary = |id: &str, result: Result<Option<Message>, RemoteError>| {
@@ -239,7 +254,7 @@ pub(crate) fn get_many(
                 if message.id != id {
                     return Err(protocol("Gmail returned metadata for a different message"));
                 }
-                message.into_item(false)
+                message.into_item(false, user_labels)
             })
             .transpose()
     };
@@ -524,7 +539,11 @@ fn decode(value: &str) -> Result<Vec<u8>, RemoteError> {
 
 /// Every message of Gmail thread `id`, as items; none when the thread is
 /// gone.
-pub(crate) fn thread(http: &Http, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+pub(crate) fn thread(
+    http: &Http,
+    id: &str,
+    user_labels: &HashMap<String, String>,
+) -> Result<Vec<RemoteItem>, RemoteError> {
     #[derive(Deserialize)]
     struct Thread {
         #[serde(default)]
@@ -537,7 +556,7 @@ pub(crate) fn thread(http: &Http, id: &str) -> Result<Vec<RemoteItem>, RemoteErr
             found
                 .messages
                 .into_iter()
-                .map(|message| message.into_item(true))
+                .map(|message| message.into_item(true, user_labels))
                 .collect()
         })
         .unwrap_or_else(|| Ok(Vec::new()))
@@ -576,7 +595,7 @@ mod tests {
         });
         let item = serde_json::from_value::<Message>(wire.clone())
             .unwrap()
-            .into_item(true)
+            .into_item(true, &HashMap::new())
             .unwrap();
         assert_eq!(item.has_attachments, Some(false));
         assert_eq!(item.subject, "Café");
@@ -593,7 +612,7 @@ mod tests {
         }));
         let item = serde_json::from_value::<Message>(wire)
             .unwrap()
-            .into_item(true)
+            .into_item(true, &HashMap::new())
             .unwrap();
         assert_eq!(item.has_attachments, Some(true));
     }
@@ -620,7 +639,7 @@ mod tests {
                 ]}
             }),
         )]);
-        let rows = get_many(&http, &["m/1"]).unwrap();
+        let rows = get_many(&http, &["m/1"], &HashMap::new()).unwrap();
         let item = rows.first().unwrap().as_ref().unwrap().as_ref().unwrap();
         assert_eq!(item.subject, "Café");
         assert_eq!(
@@ -679,7 +698,7 @@ mod tests {
             ),
             ("GET", "/threads/gone?format=full", 404, json!({})),
         ]);
-        let items = thread(&http, "t/1").unwrap();
+        let items = thread(&http, "t/1", &HashMap::new()).unwrap();
         let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["m1", "m2"]);
         assert_eq!(items[0].folders, ["INBOX", ALL]);
@@ -690,7 +709,7 @@ mod tests {
                 .iter()
                 .all(|item| item.thread.as_deref() == Some("t/1"))
         );
-        assert!(thread(&http, "gone").unwrap().is_empty());
+        assert!(thread(&http, "gone", &HashMap::new()).unwrap().is_empty());
         server.join().unwrap();
     }
 }

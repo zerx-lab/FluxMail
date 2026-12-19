@@ -1,47 +1,76 @@
-//! Desktop selection uses the current virtual cells' measured frames. A drag
+//! Desktop multi-selection of a virtual list's rows: Cmd/Ctrl-click toggles,
+//! Shift-click extends from the anchor, and a mouse drag across rows draws a
+//! band. The band uses the current virtual cells' measured frames and
 //! previews rows without inserting checkboxes or resizing the list until up.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, hash::Hash};
 
-use fluxmail_proto::MessageId;
+use nsh_base::{ButtonElement, checkbox, theme};
 use nsh_core::{TouchEvent, TouchPhase, input::PRESS_SLOP, keymap::Modifiers, prelude::*};
 
-use super::MailList;
-use crate::ui;
+use super::{Icon, IconSize, icon, tokens::RING_WIDTH};
 
-#[derive(Clone, Copy)]
-pub(super) struct PointerSelection {
-    list: MailList,
+/// The selection a list keeps, as the pointer gestures change it.
+pub(crate) trait BandRows: Copy + 'static {
+    type Id: Copy + Eq + Hash + 'static;
+
+    /// The row at `index` of the list as it is now (untracked).
+    fn id_at(self, index: usize) -> Option<Self::Id>;
+    /// A batch action is running; selection does not change meanwhile.
+    fn busy(self) -> bool;
+    /// The list shows checkboxes: a plain click toggles a row.
+    fn checking(self) -> bool;
+    /// The selection is shown.
+    fn active(self) -> bool;
+    /// What a gesture starts from: nothing, or with `additive` what is
+    /// selected (the open row counts while no selection is shown).
+    fn base(self, additive: bool) -> HashSet<Self::Id>;
+    fn select(self, ids: HashSet<Self::Id>, anchor: Option<Self::Id>);
+    fn toggle(self, id: Self::Id);
+    fn range(self, id: Self::Id, additive: bool);
+    fn clear(self);
+}
+
+pub(crate) struct PointerSelection<R: BandRows> {
+    rows: R,
     viewport: ElementRef,
     cells: Stored<Vec<(ElementRef, Position)>>,
     modifiers: Stored<Modifiers>,
-    gesture: Stored<Option<Drag>>,
+    gesture: Stored<Option<Drag<R::Id>>>,
     /// The pointer went down on a row's drag handle: the drag carries the
-    /// message, and draws no selection band.
+    /// row, and draws no selection band.
     grabbed: Stored<bool>,
-    preview: Signal<Option<HashSet<MessageId>>>,
+    preview: Signal<Option<HashSet<R::Id>>>,
     rect: Signal<Option<Bounds<Points>>>,
 }
 
-struct Drag {
+impl<R: BandRows> Clone for PointerSelection<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R: BandRows> Copy for PointerSelection<R> {}
+
+struct Drag<Id> {
     origin: Point<Points>,
     current: Point<Points>,
     additive: bool,
     measuring: bool,
     released: bool,
-    layout: Option<Layout>,
+    layout: Option<Layout<Id>>,
     hits: Option<(usize, usize)>,
 }
 
-struct Layout {
+struct Layout<Id> {
     viewport: Bounds<Points>,
-    rows: Vec<(MessageId, Bounds<Points>)>,
+    rows: Vec<(Id, Bounds<Points>)>,
 }
 
-impl PointerSelection {
-    pub(super) fn new(list: MailList) -> Self {
+impl<R: BandRows> PointerSelection<R> {
+    pub(crate) fn new(rows: R) -> Self {
         Self {
-            list,
+            rows,
             viewport: element_ref(),
             cells: stored(Vec::new()),
             modifiers: stored(Modifiers::default()),
@@ -52,7 +81,7 @@ impl PointerSelection {
         }
     }
 
-    pub(super) fn cell(self, row: View, at: Position) -> View {
+    pub(crate) fn cell(self, row: View, at: Position) -> View {
         let cell = element_ref();
         self.cells.with(|cells| cells.push((cell, at)));
         cleanup(move || {
@@ -62,7 +91,7 @@ impl PointerSelection {
         row.element_ref(&cell)
     }
 
-    pub(super) fn wrap(self, rows: impl IntoElement) -> View {
+    pub(crate) fn wrap(self, rows: impl IntoElement) -> View {
         view()
             .relative()
             .flex_1()
@@ -70,35 +99,39 @@ impl PointerSelection {
             .element_ref(&self.viewport)
             .on_touch(move |event: &TouchEvent| self.touch(event))
             .child(rows)
-            .child(ui::mail_selection_box(self.rect))
+            .child(selection_box(self.rect))
     }
 
     /// A pointer went down on a row's drag handle. The handle hears the
     /// touch before the list around it (from the finger outwards), so the
     /// list's own start reads it.
-    pub(super) fn grab(self) {
+    pub(crate) fn grab(self) {
         self.grabbed.replace(true);
     }
 
-    pub(super) fn preview(self, id: MessageId) -> Option<bool> {
+    /// Whether the band in progress covers `id` (tracked); `None` while no
+    /// band is drawn.
+    pub(crate) fn preview(self, id: R::Id) -> Option<bool> {
         self.preview
             .with(|ids| ids.as_ref().map(|ids| ids.contains(&id)))
     }
 
-    pub(super) fn click(self, id: MessageId, checkbox: bool) -> bool {
+    /// A press on the row `id` (or its `checkbox`), read with the modifier
+    /// keys held when the pointer went down. `true` when it changed the
+    /// selection; `false` leaves the press to open the row.
+    pub(crate) fn click(self, id: R::Id, checkbox: bool) -> bool {
         let keys = self.modifiers.replace(Modifiers::default());
-        let selection = self.list.batch;
-        if selection.busy.get_untracked() {
+        if self.rows.busy() {
             return true;
         }
         let additive = keys.ctrl || keys.cmd;
         if keys.shift {
-            selection.range(self.list, id, additive);
-        } else if additive || checkbox || selection.check_mode() {
-            selection.toggle(self.list, id);
+            self.rows.range(id, additive);
+        } else if additive || checkbox || self.rows.checking() {
+            self.rows.toggle(id);
         } else {
-            if selection.active.get_untracked() {
-                selection.clear();
+            if self.rows.active() {
+                self.rows.clear();
             }
             return false;
         }
@@ -164,15 +197,13 @@ impl PointerSelection {
 
     fn measure(self) {
         // Queue all measurements in one commit, including partially visible
-        // cells. A recycled cell is identified by its current message ID.
+        // cells. A recycled cell is identified by its current row ID.
         let viewport = self.viewport.measure();
-        let cells = self.list.visible.with_untracked(|rows| {
-            self.cells.with(|cells| {
-                cells
-                    .iter()
-                    .filter_map(|(cell, at)| Some((rows.get(at.index())?.id, cell.measure())))
-                    .collect::<Vec<_>>()
-            })
+        let cells = self.cells.with(|cells| {
+            cells
+                .iter()
+                .filter_map(|(cell, at)| Some((self.rows.id_at(at.index())?, cell.measure())))
+                .collect::<Vec<_>>()
         });
         spawn(async move {
             let Some(frame) = viewport.await else { return };
@@ -198,7 +229,7 @@ impl PointerSelection {
     }
 
     fn update(self) {
-        if self.list.batch.busy.get_untracked() {
+        if self.rows.busy() {
             self.cancel();
             return;
         }
@@ -227,9 +258,9 @@ impl PointerSelection {
                     return;
                 }
             }
-            let mut ids = self.list.batch.base(self.list, drag.additive);
+            let mut ids = self.rows.base(drag.additive);
             let hits = layout.rows.get(first..last).unwrap_or_default();
-            ids.extend(hits.iter().map(|(id, _)| id));
+            ids.extend(hits.iter().map(|(id, _)| *id));
             let anchor = hits
                 .iter()
                 .find(|(_, row)| row.contains(&start))
@@ -240,7 +271,7 @@ impl PointerSelection {
                     self.preview.set(None);
                     self.rect.set(None);
                     if !ids.is_empty() {
-                        self.list.batch.select(ids, anchor);
+                        self.rows.select(ids, anchor);
                     }
                 });
             } else {
@@ -255,4 +286,73 @@ impl PointerSelection {
         self.preview.set(None);
         self.rect.set(None);
     }
+}
+
+/// The rubber band is visual only. The underlying list keeps the pointer.
+fn selection_box(rect: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
+    when(
+        move || rect.with(Option::is_some),
+        move || {
+            view()
+                .test_id("selection-box")
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .left(move || rect.get().unwrap_or_default().origin.x)
+                .top(move || rect.get().unwrap_or_default().origin.y)
+                .w(move || rect.get().unwrap_or_default().size.width.max(px(1.0)))
+                .h(move || rect.get().unwrap_or_default().size.height.max(px(1.0)))
+                .bg(move || theme().primary.opacity(0.09))
+                .border_1()
+                .border_color(move || theme().primary.opacity(0.55))
+        },
+    )
+}
+
+/// Adds a semantic checkbox, named `label`, beside the row while `active`.
+pub(crate) fn row_selection(
+    row: ButtonElement,
+    label: impl Fn() -> Option<SharedString> + 'static,
+    active: Signal<bool>,
+    checked: impl Fn() -> bool + Copy + 'static,
+    disabled: Signal<bool>,
+    toggle: impl Fn() + Copy + 'static,
+) -> View {
+    let label = std::rc::Rc::new(label);
+    view()
+        .flex_row()
+        .items_stretch()
+        .child(when(active, move || {
+            let label = std::rc::Rc::clone(&label);
+            checkbox()
+                .checked(checked)
+                .disabled(disabled)
+                .accessibility_label(move || label())
+                .on_change(move |_: &bool| toggle())
+                .items_center()
+                .justify_center()
+                .w(if is_desktop() { px(32.0) } else { px(48.0) })
+                .flex_shrink(0.0)
+                .rounded(move || theme().radius)
+                .hover(|style| style.bg(move || theme().accent))
+                .active(|style| style.bg(move || theme().secondary))
+                .focus_visible(|style| style.ring(RING_WIDTH).ring_color(move || theme().ring))
+                .indicator_style(|style| {
+                    style
+                        .size(px(16.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .checked(|style| {
+                            style
+                                .bg(move || theme().primary)
+                                .border_color(move || theme().primary)
+                        })
+                })
+                .indicator(when(checked, || {
+                    icon(Icon::Check, IconSize::Sm).text_color(move || theme().primary_foreground)
+                }))
+        }))
+        .child(row)
 }

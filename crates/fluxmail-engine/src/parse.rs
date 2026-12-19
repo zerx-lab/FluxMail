@@ -357,13 +357,15 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
     let listing = listing(&remote.header);
     let mut keywords = imap_keywords(&remote.keywords);
     if !remote.gmail_labels.is_empty() {
-        keywords.extend(
-            remote
-                .gmail_labels
-                .iter()
-                .filter(|label| !label.starts_with('\\'))
-                .cloned(),
-        );
+        keywords.extend(remote.gmail_labels.iter().filter_map(|label| {
+            if label.eq_ignore_ascii_case("\\Important") {
+                Some("IMPORTANT".to_owned())
+            } else if label.starts_with('\\') {
+                None
+            } else {
+                Some(label.clone())
+            }
+        }));
         keywords.sort_unstable();
         keywords.dedup();
     }
@@ -1714,11 +1716,13 @@ mod tests {
     fn imap_envelopes_deduplicate_flags_without_folding_gmail_label_names() {
         let mut remote = remote(b"Subject: Tagged\r\n\r\n", None);
         remote.keywords = ["$junk", "$Junk", "work", "WORK"].map(str::to_owned).into();
-        remote.gmail_labels = ["Work Review", "work review"].map(str::to_owned).into();
+        remote.gmail_labels = ["Work Review", "work review", r"\Important"]
+            .map(str::to_owned)
+            .into();
 
         assert_eq!(
             envelope(&remote).keywords,
-            ["$junk", "Work Review", "work", "work review"]
+            ["$junk", "IMPORTANT", "Work Review", "work", "work review"]
         );
     }
 

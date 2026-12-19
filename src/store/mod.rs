@@ -22,9 +22,12 @@ mod notification_tests;
 mod notifications;
 mod preferences;
 mod reader_actions;
+mod reminders;
 mod residency;
 mod rules;
+mod saved_searches;
 mod server_settings;
+mod tags;
 mod threads;
 use std::{
     collections::{HashMap, VecDeque},
@@ -35,7 +38,7 @@ use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
     MessageBody, MessageId, NewAccount, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    PendingOperation, Query, Response, SyncState,
+    PendingOperation, Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
 };
 use nsh_core::prelude::*;
 
@@ -188,6 +191,11 @@ pub(crate) struct Store {
     contact_photos: Signal<HashMap<String, Option<nsh_core::element::ImageSrc>>>,
     photo_requests: Stored<avatars::PhotoRequests>,
     remote_rules_revision: Signal<u64>,
+    tags: Signal<Vec<Tag>>,
+    saved_searches: Signal<Vec<SavedSearch>>,
+    reply_reminders: Signal<Vec<ReplyReminder>>,
+    pending_tag_messages: Signal<Vec<MessageId>>,
+    new_tag_memberships: Signal<Vec<(String, Vec<MessageId>)>>,
     body_cache: Stored<BodyCache>,
     backend: Stored<Option<SharedBackend>>,
     /// Retry requests for the task that follows the backend. The task, not
@@ -249,6 +257,11 @@ impl Store {
             contact_photos: signal(HashMap::new()),
             photo_requests: stored(avatars::PhotoRequests::default()),
             remote_rules_revision: signal(0),
+            tags: signal(Vec::new()),
+            saved_searches: signal(Vec::new()),
+            reply_reminders: signal(Vec::new()),
+            pending_tag_messages: signal(Vec::new()),
+            new_tag_memberships: signal(Vec::new()),
             body_cache: stored(BodyCache::default()),
             backend: stored(None),
             requests: stored(requests),
@@ -536,6 +549,18 @@ impl Store {
             Response::Outbox(outbox) => outbox,
             _ => return unexpected_snapshot("outbox"),
         };
+        let tags = match backend.request(Query::Tags).await? {
+            Response::Tags(tags) => tags,
+            _ => return unexpected_snapshot("tags"),
+        };
+        let saved_searches = match backend.request(Query::SavedSearches).await? {
+            Response::SavedSearches(searches) => searches,
+            _ => return unexpected_snapshot("saved searches"),
+        };
+        let reply_reminders = match backend.request(Query::ReplyReminders).await? {
+            Response::ReplyReminders(reminders) => reminders,
+            _ => return unexpected_snapshot("reply reminders"),
+        };
         let logos = match backend.request(Query::SenderLogos).await? {
             Response::SenderLogos(logos) => logos,
             _ => return unexpected_snapshot("sender logos"),
@@ -557,6 +582,9 @@ impl Store {
             }
             self.sync.set(sync);
             self.update_outbox(outbox);
+            self.tags.set(tags);
+            self.saved_searches.set(saved_searches);
+            self.reply_reminders.set(reply_reminders);
         });
         self.backend.replace(Some(backend));
         self.push_site_icons();
@@ -701,18 +729,30 @@ impl Store {
             | Event::RulesChanged { .. }
             | Event::VacationChanged { .. }
             | Event::SieveWarnings { .. }
-            | Event::ReceiptPolicyChanged { .. }
-            | Event::SavedSearchesChanged(_)
-            | Event::KeyserversChanged(_)
-            | Event::KeyPublicationsChanged(_) => {}
+            | Event::ReceiptPolicyChanged { .. } => {}
+            Event::SavedSearchesChanged(searches) => batch(|| {
+                self.saved_searches.set(searches);
+                self.mail_changed();
+            }),
+            Event::TagsChanged(tags) => {
+                batch(|| {
+                    self.tags.set(tags);
+                    self.mail_changed();
+                });
+                self.apply_new_tag_memberships();
+            }
+            Event::ReplyRemindersChanged(reminders) => batch(|| {
+                self.reply_reminders.set(reminders);
+                self.mail_changed();
+            }),
+            Event::FollowUpNeeded { .. } => self.mail_changed(),
+            Event::KeyserversChanged(_) | Event::KeyPublicationsChanged(_) => {}
             Event::RemoteContentRulesChanged(_) => {
                 self.body_cache.with(BodyCache::clear);
                 self.remote_rules_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
             }
             Event::TemplatesChanged(_)
-            | Event::ReplyRemindersChanged(_)
-            | Event::FollowUpNeeded { .. }
             | Event::RetentionChanged(_)
             | Event::BackupRestored(_)
             | Event::NewMailSettingsChanged(_) => {}

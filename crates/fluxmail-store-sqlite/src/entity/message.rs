@@ -97,6 +97,13 @@ pub struct Model {
     /// epoch; `NULL` while it is not.
     #[sea_orm(column_type = "Integer")]
     pub follow_up_done: Option<i64>,
+    /// JSON array of the local tag ids on the message, sorted.
+    #[sea_orm(column_type = "Text", default_value = "[]")]
+    pub tags: String,
+    /// JSON array of keywords removed here since the last push to the
+    /// server, sorted.
+    #[sea_orm(column_type = "Text", default_value = "[]")]
+    pub removed_keywords: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

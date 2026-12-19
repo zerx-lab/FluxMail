@@ -877,7 +877,7 @@ impl Round<'_, '_, '_> {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
-            let result = self.driver.session.set_flags(&changes);
+            let result = self.driver.session.set_flags_with_removed(&changes);
             if self.accept(result)?.is_some() {
                 self.ctx.lock()?.clear_dirty(batch)?;
                 continue;
@@ -891,7 +891,7 @@ impl Round<'_, '_, '_> {
                 if self.pause() {
                     return Ok(ControlFlow::Break(()));
                 }
-                let result = self.driver.session.set_flags(&[change]);
+                let result = self.driver.session.set_flags_with_removed(&[change]);
                 let refused = self.accept(result)?.is_none();
                 let mut storage = self.ctx.lock()?;
                 storage.clear_dirty(slice::from_ref(item))?;
@@ -913,6 +913,11 @@ fn original_flags(item: &Origin) -> MessageFlags {
     })
 }
 
-fn flag_change(item: &DirtyMessage) -> Option<(String, MessageFlags, Vec<String>)> {
-    Some((item.remote_id.clone()?, item.flags, item.keywords.clone()))
+fn flag_change(item: &DirtyMessage) -> Option<(String, MessageFlags, Vec<String>, Vec<String>)> {
+    Some((
+        item.remote_id.clone()?,
+        item.flags,
+        item.keywords.clone(),
+        item.removed_keywords.clone(),
+    ))
 }

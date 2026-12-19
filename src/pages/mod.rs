@@ -25,6 +25,7 @@ mod general;
 mod mail;
 mod mail_list;
 mod mail_reader;
+mod message_actions;
 mod notifications;
 mod people;
 mod server_settings;

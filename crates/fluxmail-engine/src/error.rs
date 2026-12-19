@@ -1,6 +1,7 @@
 use fluxmail_proto::{
     AccountId, ContactId, DirectoryId, EmailAddress, Failure, FailureKind, IdentityId, KeyId,
-    MailboxId, MailboxRole, MessageId, OperationId, OutboxId, SavedSearchId, TemplateId, ThreadId,
+    MailboxId, MailboxRole, MessageId, OperationId, OutboxId, SavedSearchId, TagId, TemplateId,
+    ThreadId,
 };
 
 use crate::{
@@ -193,6 +194,13 @@ pub enum Error {
     SavedSearchNotFound(SavedSearchId),
     #[error("a saved search named {0:?} exists already")]
     SavedSearchExists(String),
+    #[error("no tag has id {0}")]
+    TagNotFound(TagId),
+    #[error("a tag named {0:?} exists already")]
+    TagExists(String),
+    /// A tag that cannot be kept as given: an empty name or one too long.
+    #[error("{0}")]
+    InvalidTag(String),
     /// A search or saved search that cannot be run or kept as given: a
     /// cursor no search gave, or a name that is empty or too long.
     #[error("{0}")]
@@ -259,6 +267,7 @@ impl From<Error> for Failure {
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)
             | Error::SavedSearchExists(_)
+            | Error::TagExists(_)
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
             | Error::ContactSyncConflict
@@ -269,6 +278,7 @@ impl From<Error> for Failure {
             | Error::DirectoryNotFound(_)
             | Error::ContactNotFound(_)
             | Error::SavedSearchNotFound(_)
+            | Error::TagNotFound(_)
             | Error::TemplateNotFound(_)
             | Error::ReminderNotFound(_)
             | Error::RetentionNotFound(_)
@@ -314,6 +324,7 @@ impl From<Error> for Failure {
             | Error::InvalidDirectory(_)
             | Error::InvalidContact(_)
             | Error::InvalidSearch(_)
+            | Error::InvalidTag(_)
             | Error::InvalidKeyserver(_)
             | Error::InvalidTemplate(_)
             | Error::InvalidReminder(_)

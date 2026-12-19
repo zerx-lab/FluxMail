@@ -244,6 +244,7 @@ fn apply_flags(
 ) -> Result<(), Error> {
     let mut flags = Vec::new();
     let mut keywords = Vec::new();
+    let mut removed_keywords = Vec::new();
     let mut reads = Vec::new();
     let edits_keywords = !change.add_keywords.is_empty() || !change.remove_keywords.is_empty();
     let mut keyword_rules = BTreeMap::new();
@@ -276,6 +277,18 @@ fn apply_flags(
             if let Some(rules) = rules {
                 let keywords_after = rules.apply(change, &keywords_before);
                 if keywords_after != keywords_before {
+                    let gone: Vec<String> = keywords_before
+                        .iter()
+                        .filter(|keyword| {
+                            !keywords_after
+                                .iter()
+                                .any(|kept| kept.eq_ignore_ascii_case(keyword))
+                        })
+                        .cloned()
+                        .collect();
+                    if !gone.is_empty() {
+                        removed_keywords.push((id, gone));
+                    }
                     keywords.push((id, keywords_after));
                 }
             }
@@ -299,6 +312,9 @@ fn apply_flags(
         for summary in storage.set_keywords(&keywords, true)? {
             upsert(&mut applied.messages, summary);
         }
+    }
+    if !removed_keywords.is_empty() {
+        storage.record_keyword_removals(&removed_keywords)?;
     }
     for moved in reads {
         applied.changed.insert(moved.account);

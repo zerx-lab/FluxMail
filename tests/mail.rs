@@ -163,7 +163,7 @@ fn an_account_turns_the_welcome_into_the_mail() {
     assert_eq!(mail_tab_now.size.height, toggle.size.height);
     assert!(app.screen().selected(INBOX).unwrap());
     app.wait_for("No messages").unwrap();
-    assert!(app.screen().shows("Ask anything."));
+    assert!(app.screen().shows("No message selected"));
     // The sidebar, the mailbox (with filter bar) and the reader side by side;
     // the accounts are on the rail, left of the folder pane, every account's
     // mail first and chosen.
@@ -292,10 +292,10 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     assert!(app.screen().selected("role:tab[Drafts]").unwrap());
     app.press(SENT).unwrap();
     assert!(app.screen().selected(SENT).unwrap());
-    app.press("role:tab[Archive]").unwrap();
+    app.press("role:tab[Done]").unwrap();
     app.wait_for("Messages you archive are kept here, out of your inbox.")
         .unwrap();
-    assert!(app.screen().selected("role:tab[Archive]").unwrap());
+    assert!(app.screen().selected("role:tab[Done]").unwrap());
     app.press(JUNK).unwrap();
     app.wait_for("Spam from all your accounts appears here.")
         .unwrap();

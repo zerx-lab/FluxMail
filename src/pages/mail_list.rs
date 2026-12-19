@@ -8,7 +8,6 @@ use std::{
 
 mod batch;
 mod conversation;
-mod pointer;
 mod split;
 
 pub(super) use conversation::conversation;
@@ -16,8 +15,9 @@ use split::ReaderSplit;
 pub(super) use split::{reader_handle, split_options, split_reader_surface};
 
 use fluxmail_proto::{
-    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, Mailbox as Folder,
-    MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary, SyncState,
+    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
+    Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
+    SavedSearchId, SearchCursor, SyncState,
 };
 use nsh_core::{element::StyleRefinement, prelude::*};
 
@@ -56,6 +56,7 @@ enum Source {
     Archives(Rc<[ArchiveSource]>),
     Empty(AccountId),
     Search(SharedString, Option<AccountId>),
+    SmartFolder(SavedSearchId),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,6 +88,7 @@ struct Page {
     source: Source,
     rows: Vec<Rc<MessageSummary>>,
     more: bool,
+    next: Option<SearchCursor>,
 }
 
 enum RowChange<'a> {
@@ -130,7 +132,13 @@ impl Page {
                     if new == row {
                         return RowChange::Keep;
                     }
-                    if !matches!(self.source, Source::Search(..)) && new.snoozed_until.is_some() {
+                    let keeps_snoozed =
+                        matches!(self.source, Source::Search(..) | Source::SmartFolder(_))
+                            || matches!(
+                                self.source,
+                                Source::Mailbox(MessageScope::View(MailView::Snoozed))
+                            );
+                    if !keeps_snoozed && new.snoozed_until.is_some() {
                         return RowChange::Remove;
                     }
                     if new.mailbox != row.mailbox
@@ -183,6 +191,7 @@ impl Page {
             source: self.source.clone(),
             rows,
             more: self.more,
+            next: self.next.clone(),
         })
     }
 }
@@ -193,9 +202,11 @@ impl Source {
             Self::Mailbox(MessageScope::Mailbox(id)) => folder.id == *id,
             Self::Mailbox(MessageScope::Role(role)) => folder.role == *role,
             Self::Mailbox(MessageScope::Gmail { all, .. }) => folder.id == *all,
+            Self::Mailbox(MessageScope::View(_)) => folder.selectable,
             Self::Archives(sources) => sources.iter().any(|source| source.id() == folder.id),
             Self::Empty(_) => false,
             Self::Search(_, account) => account.is_none_or(|id| folder.account == id),
+            Self::SmartFolder(_) => true,
         }
     }
 }
@@ -246,6 +257,7 @@ pub(super) fn provide_mail_workspace(layout: Option<ColumnLayout>) -> MailWorksp
     let store = use_store();
     let nav = ensure_nav();
     let list = MailList::new(store, nav, layout);
+    super::mail::follow_mail_target(store, nav);
     let selected = list.selected();
     let outbox = signal(false);
     let ws = MailWorkspace {
@@ -290,17 +302,21 @@ impl MailList {
         let search = signal(None::<SharedString>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
-        let mailbox_scope =
-            computed(move || {
-                folder_id.get().map_or_else(
-                    || MessageScope::Role(nav.mailbox().role()),
-                    |id| {
-                        nav.gmail_view().map_or(MessageScope::Mailbox(id), |view| {
-                            MessageScope::Gmail { all: id, view }
-                        })
-                    },
-                )
-            });
+        let mailbox_scope = computed(move || {
+            if let Some(id) = folder_id.get() {
+                return nav.gmail_view().map_or(MessageScope::Mailbox(id), |view| {
+                    MessageScope::Gmail { all: id, view }
+                });
+            }
+            match nav.unified_mailbox() {
+                Some(mailbox) => mailbox
+                    .view()
+                    .map(MessageScope::View)
+                    .or_else(|| mailbox.role().map(MessageScope::Role))
+                    .unwrap_or(MessageScope::Role(MailboxRole::Inbox)),
+                None => MessageScope::Role(MailboxRole::Inbox),
+            }
+        });
         let prefs = use_preferences();
         let source = computed(move || {
             if let Some(term) = search.get() {
@@ -311,6 +327,9 @@ impl MailList {
                 && folder_id.get().is_none()
             {
                 return Source::Empty(id);
+            }
+            if let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() {
+                return Source::SmartFolder(id);
             }
             let scope = mailbox_scope.get();
             if scope == MessageScope::Role(MailboxRole::Archive) {
@@ -350,7 +369,7 @@ impl MailList {
         let selection_batch = batch::Selection::new();
         // Switching folders must not retain selection, search or page depth.
         effect(move || {
-            let _scope = (account.get(), mailbox_scope.get());
+            let _scope = (account.get(), mailbox_scope.get(), nav.unified_mailbox());
             batch(|| {
                 draft.set(String::new());
                 search.set(None);
@@ -462,11 +481,14 @@ impl MailList {
                     });
                     const PREFIX: usize = PAGE_SIZE as usize;
                     let prefix =
-                        if !matches!(page.source, Source::Search(..)) && page.rows.len() > PREFIX {
+                        if !matches!(page.source, Source::Search(..) | Source::SmartFolder(_))
+                            && page.rows.len() > PREFIX
+                        {
                             Rc::new(Page {
                                 source: page.source.clone(),
                                 rows: page.rows.iter().take(PREFIX).cloned().collect(),
                                 more: true,
+                                next: None,
                             })
                         } else {
                             page
@@ -814,6 +836,70 @@ async fn load(
                 source,
                 rows,
                 more: false,
+                next: None,
+            });
+        }
+        Source::SmartFolder(id) => {
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let need = u32::try_from(limit.saturating_sub(prefix)).unwrap_or(u32::MAX);
+            if need == 0 {
+                let next = previous.and_then(|page| page.next.clone());
+                rows.truncate(limit);
+                return Ok(Page {
+                    source,
+                    rows,
+                    more: next.is_some(),
+                    next,
+                });
+            }
+            let Some(saved) = store.saved_search(*id) else {
+                return Ok(Page {
+                    source,
+                    rows: Vec::new(),
+                    more: false,
+                    next: None,
+                });
+            };
+            let cursor = if prefix == 0 {
+                None
+            } else {
+                previous.and_then(|page| page.next.clone())
+            };
+            if prefix > 0 && cursor.is_none() {
+                return Ok(Page {
+                    source,
+                    rows,
+                    more: false,
+                    next: None,
+                });
+            }
+            let mut search = saved.search.clone();
+            search.limit = need;
+            search.cursor = cursor;
+            let next = loop {
+                let result = store.search_page(search.clone()).await?;
+                if result.messages.is_empty() {
+                    break result.next;
+                }
+                rows.extend(result.messages.into_iter().map(Rc::new));
+                let next = result.next;
+                if rows.len() >= limit || next.is_none() {
+                    break next;
+                }
+                let remaining = u32::try_from(limit.saturating_sub(rows.len())).unwrap_or(u32::MAX);
+                if remaining == 0 {
+                    break next;
+                }
+                search.limit = remaining;
+                search.cursor = next;
+            };
+            let more = next.is_some();
+            rows.truncate(limit);
+            return Ok(Page {
+                source,
+                rows,
+                more,
+                next,
             });
         }
         Source::Mailbox(scope) => {
@@ -840,7 +926,12 @@ async fn load(
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let more = rows.len() > limit;
     rows.truncate(limit);
-    Ok(Page { source, rows, more })
+    Ok(Page {
+        source,
+        rows,
+        more,
+        next: None,
+    })
 }
 
 async fn append_page(
@@ -976,7 +1067,17 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         }
         list.folder.with(|folder| {
             folder.as_ref().map_or_else(
-                || nsh_core::t!(nav.mailbox().label()),
+                || match nav.mailbox() {
+                    Mailbox::Tag(id) => store
+                        .tag(id)
+                        .map(|tag| tag.name)
+                        .unwrap_or_else(|| nsh_core::t!("mailbox.tag")),
+                    Mailbox::SmartFolder(id) => store
+                        .saved_search(id)
+                        .map(|saved| saved.name)
+                        .unwrap_or_else(|| nsh_core::t!("mailbox.smart")),
+                    mailbox => nsh_core::t!(mailbox.label()),
+                },
                 crate::nav::folder_display_name,
             )
         })
@@ -1231,6 +1332,18 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
             )
             .into_element();
         }
+        if let Source::SmartFolder(id) = source {
+            let name = store
+                .saved_search(id)
+                .map(|saved| saved.name)
+                .unwrap_or_else(|| nsh_core::t!("mailbox.smart"));
+            return ui::pane_placeholder(
+                Icon::Filter,
+                move || name.clone(),
+                tr("mail.smart.empty"),
+            )
+            .into_element();
+        }
         let mailbox = nav.mailbox();
         let account = list.account.get();
         let states = store.sync_states();
@@ -1303,7 +1416,7 @@ fn row_data(
 ) -> ui::MessageRowData {
     let searching = list
         .source
-        .with(|source| matches!(source, Source::Search(..)));
+        .with(|source| matches!(source, Source::Search(..) | Source::SmartFolder(_)));
     let show_account = list.account.get().is_none()
         || list
             .source
@@ -1410,6 +1523,14 @@ fn build_message_row_data(
         (false, true) => nsh_core::t!("mail.starred"),
         (false, false) => String::new(),
     };
+    let tags = store
+        .message_tags(message)
+        .into_iter()
+        .map(|tag| ui::TagChip {
+            name: SharedString::from(tag.name),
+            color: ui::hue_color(tag.color),
+        })
+        .collect();
     let status = if needs_reply {
         let label = nsh_core::t!("mail.needs_reply");
         if status.is_empty() {
@@ -1435,6 +1556,7 @@ fn build_message_row_data(
         attachment: message.has_attachments == Some(true),
         needs_reply,
         status: status.into(),
+        tags,
     }
 }
 
@@ -1468,7 +1590,7 @@ fn rows(
             list.scroll_target.set(None);
         }
     });
-    let pointer = is_desktop().then(|| pointer::PointerSelection::new(list));
+    let pointer = is_desktop().then(|| ui::PointerSelection::new(list));
     // While a pane beside the main one has the focus, its message is the
     // one marked.
     let split = use_context::<MailWorkspace>().map(|ws| ws.split);
@@ -1583,6 +1705,12 @@ fn rows(
                         }
                     },
                 ));
+            let targets: crate::pages::message_actions::Targets = Rc::new(move || {
+                row.with(|row| row.iter().map(|message| (**message).clone()).collect())
+            });
+            let cell = view().child(
+                ui::context_menu(cell).child(crate::pages::message_actions::menu(store, targets)),
+            );
             match pointer {
                 Some(pointer) => pointer.cell(cell, at),
                 None => cell,

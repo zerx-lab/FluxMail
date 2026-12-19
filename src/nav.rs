@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use fluxmail_proto::{AccountId, GmailView, MailboxId, MailboxRole, MessageId};
+use fluxmail_proto::{
+    AccountId, GmailView, MailCategory, MailView, MailboxId, MailboxRole, MessageId, SavedSearchId,
+    TagId,
+};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -69,7 +72,8 @@ pub(crate) enum AddStep {
     Form(AddMethod),
 }
 
-/// A mailbox of the sidebar: every account's mail of one kind, together.
+/// A mailbox of the sidebar: every account's mail of one kind, together, or
+/// a unified view, tag or smart folder across every account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum Mailbox {
     #[default]
@@ -79,28 +83,80 @@ pub(crate) enum Mailbox {
     Archive,
     Junk,
     Trash,
+    Starred,
+    Important,
+    Snoozed,
+    Reminders,
+    AllMail,
+    Category(MailCategory),
+    Tag(TagId),
+    SmartFolder(SavedSearchId),
 }
 
 impl Mailbox {
-    /// The sidebar's order.
-    pub(crate) const ALL: [Mailbox; 6] = [
+    /// The split inbox: Inbox followed by its categories, in the reference's
+    /// order.
+    pub(crate) const SPLIT_INBOX: [Mailbox; 6] = [
         Mailbox::Inbox,
+        Mailbox::Category(MailCategory::Primary),
+        Mailbox::Category(MailCategory::Updates),
+        Mailbox::Category(MailCategory::Promotions),
+        Mailbox::Category(MailCategory::Social),
+        Mailbox::Category(MailCategory::Forums),
+    ];
+
+    /// The unified places under the split inbox.
+    pub(crate) const PLACES: [Mailbox; 10] = [
+        Mailbox::Starred,
+        Mailbox::Important,
+        Mailbox::Snoozed,
+        Mailbox::Reminders,
         Mailbox::Drafts,
         Mailbox::Sent,
         Mailbox::Archive,
+        Mailbox::AllMail,
         Mailbox::Junk,
         Mailbox::Trash,
     ];
 
-    /// The locale key of its name.
+    /// The sidebar's fixed order for command palette entries.
+    pub(crate) const ALL: [Mailbox; 16] = [
+        Mailbox::Inbox,
+        Mailbox::Category(MailCategory::Primary),
+        Mailbox::Category(MailCategory::Updates),
+        Mailbox::Category(MailCategory::Promotions),
+        Mailbox::Category(MailCategory::Social),
+        Mailbox::Category(MailCategory::Forums),
+        Mailbox::Starred,
+        Mailbox::Important,
+        Mailbox::Snoozed,
+        Mailbox::Reminders,
+        Mailbox::Drafts,
+        Mailbox::Sent,
+        Mailbox::Archive,
+        Mailbox::AllMail,
+        Mailbox::Junk,
+        Mailbox::Trash,
+    ];
+
+    /// The locale key of its name. Tags and smart folders carry their names as
+    /// data, so their keys are generic fallbacks.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Mailbox::Inbox => "mailbox.inbox",
             Mailbox::Drafts => "mailbox.drafts",
             Mailbox::Sent => "mailbox.sent",
-            Mailbox::Archive => "mailbox.archive",
+            Mailbox::Archive => "mailbox.done",
             Mailbox::Junk => "mailbox.junk",
             Mailbox::Trash => "mailbox.trash",
+            Mailbox::Starred => "mailbox.flagged",
+            Mailbox::Important => "mailbox.important",
+            Mailbox::Snoozed => "mailbox.snoozed",
+            Mailbox::Reminders => "mailbox.reminders",
+            Mailbox::AllMail => "mailbox.all",
+            Mailbox::Category(category) => mail_category_label(category),
+            Mailbox::Tag(_) => "mailbox.tag",
+            Mailbox::SmartFolder(_) => "mailbox.smart",
         }
     }
 
@@ -113,42 +169,115 @@ impl Mailbox {
             Mailbox::Archive => "mailbox.archive.empty",
             Mailbox::Junk => "mailbox.junk.empty",
             Mailbox::Trash => "mailbox.trash.empty",
+            Mailbox::Starred => "mailbox.flagged.empty",
+            Mailbox::Important => "mailbox.important.empty",
+            Mailbox::Snoozed => "mailbox.snoozed.empty",
+            Mailbox::Reminders => "mailbox.reminders.empty",
+            Mailbox::AllMail => "mailbox.all.empty",
+            Mailbox::Category(category) => mail_category_empty_hint(category),
+            Mailbox::Tag(_) => "mail.tag.empty",
+            Mailbox::SmartFolder(_) => "mail.smart.empty",
         }
     }
 
-    pub(crate) fn role(self) -> MailboxRole {
+    /// The folder role this place lists, when it lists one role.
+    pub(crate) fn role(self) -> Option<MailboxRole> {
         match self {
-            Self::Inbox => MailboxRole::Inbox,
-            Self::Drafts => MailboxRole::Drafts,
-            Self::Sent => MailboxRole::Sent,
-            Self::Archive => MailboxRole::Archive,
-            Self::Junk => MailboxRole::Junk,
-            Self::Trash => MailboxRole::Trash,
+            Self::Inbox => Some(MailboxRole::Inbox),
+            Self::Drafts => Some(MailboxRole::Drafts),
+            Self::Sent => Some(MailboxRole::Sent),
+            Self::Archive => Some(MailboxRole::Archive),
+            Self::Junk => Some(MailboxRole::Junk),
+            Self::Trash => Some(MailboxRole::Trash),
+            Self::Starred
+            | Self::Important
+            | Self::Snoozed
+            | Self::Reminders
+            | Self::AllMail
+            | Self::Category(_)
+            | Self::Tag(_)
+            | Self::SmartFolder(_) => None,
+        }
+    }
+
+    /// The view this place lists, when the engine serves it as one.
+    pub(crate) fn view(self) -> Option<MailView> {
+        match self {
+            Self::Starred => Some(MailView::Starred),
+            Self::Important => Some(MailView::Important),
+            Self::Snoozed => Some(MailView::Snoozed),
+            Self::Reminders => Some(MailView::Reminders),
+            Self::AllMail => Some(MailView::Everything),
+            Self::Category(category) => Some(MailView::Category(category)),
+            Self::Tag(id) => Some(MailView::Tag(id)),
+            Self::Inbox
+            | Self::Drafts
+            | Self::Sent
+            | Self::Archive
+            | Self::Junk
+            | Self::Trash
+            | Self::SmartFolder(_) => None,
         }
     }
 
     /// Stable identifier used in slot contexts and TSX navigation helpers.
-    pub(crate) fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> String {
         match self {
-            Self::Inbox => "inbox",
-            Self::Drafts => "drafts",
-            Self::Sent => "sent",
-            Self::Archive => "archive",
-            Self::Junk => "junk",
-            Self::Trash => "trash",
+            Self::Inbox => "inbox".to_owned(),
+            Self::Drafts => "drafts".to_owned(),
+            Self::Sent => "sent".to_owned(),
+            Self::Archive => "archive".to_owned(),
+            Self::Junk => "junk".to_owned(),
+            Self::Trash => "trash".to_owned(),
+            Self::Starred => "starred".to_owned(),
+            Self::Important => "important".to_owned(),
+            Self::Snoozed => "snoozed".to_owned(),
+            Self::Reminders => "reminders".to_owned(),
+            Self::AllMail => "all".to_owned(),
+            Self::Category(category) => format!("category.{}", mail_category_key(category)),
+            Self::Tag(id) => format!("tag.{}", id.get()),
+            Self::SmartFolder(id) => format!("smart.{}", id.get()),
         }
     }
 
     /// Parses a unified mailbox key.
     pub(crate) fn from_key(key: &str) -> Option<Self> {
-        match key.trim().to_ascii_lowercase().as_str() {
+        let key = key.trim().to_ascii_lowercase();
+        match key.as_str() {
             "inbox" => Some(Self::Inbox),
             "drafts" | "draft" => Some(Self::Drafts),
             "sent" => Some(Self::Sent),
-            "archive" => Some(Self::Archive),
-            "junk" => Some(Self::Junk),
+            "archive" | "done" => Some(Self::Archive),
+            "junk" | "spam" => Some(Self::Junk),
             "trash" => Some(Self::Trash),
-            _ => None,
+            "starred" | "flagged" => Some(Self::Starred),
+            "important" => Some(Self::Important),
+            "snoozed" => Some(Self::Snoozed),
+            "reminders" => Some(Self::Reminders),
+            "all" | "all_mail" | "all-mail" | "all mail" => Some(Self::AllMail),
+            "primary" | "category.primary" => Some(Self::Category(MailCategory::Primary)),
+            "updates" | "category.updates" => Some(Self::Category(MailCategory::Updates)),
+            "promotions" | "category.promotions" => Some(Self::Category(MailCategory::Promotions)),
+            "social" | "category.social" => Some(Self::Category(MailCategory::Social)),
+            "forums" | "category.forums" => Some(Self::Category(MailCategory::Forums)),
+            _ => {
+                if let Some(rest) = key
+                    .strip_prefix("tag.")
+                    .or_else(|| key.strip_prefix("tag:"))
+                {
+                    return rest.parse::<i64>().ok().map(|id| Self::Tag(TagId::new(id)));
+                }
+                if let Some(rest) = key
+                    .strip_prefix("smart.")
+                    .or_else(|| key.strip_prefix("smart:"))
+                {
+                    return rest
+                        .parse::<i64>()
+                        .ok()
+                        .map(|id| Self::SmartFolder(SavedSearchId::new(id)));
+                }
+                None
+            }
         }
     }
 
@@ -158,10 +287,54 @@ impl Mailbox {
             Self::Inbox => Icon::Inbox,
             Self::Drafts => Icon::Drafts,
             Self::Sent => Icon::Send,
-            Self::Archive => Icon::Archive,
+            Self::Archive => Icon::CheckCircle,
             Self::Junk => Icon::Junk,
             Self::Trash => Icon::Trash,
+            Self::Starred => Icon::Star,
+            Self::Important => Icon::Bookmark,
+            Self::Snoozed => Icon::Clock,
+            Self::Reminders => Icon::Bell,
+            Self::AllMail => Icon::Mail,
+            Self::Category(category) => match category {
+                MailCategory::Primary => Icon::Inbox,
+                MailCategory::Updates => Icon::Bell,
+                MailCategory::Promotions => Icon::Megaphone,
+                MailCategory::Social => Icon::Users,
+                MailCategory::Forums => Icon::MessagesSquare,
+            },
+            Self::Tag(_) => Icon::Tag,
+            Self::SmartFolder(_) => Icon::Filter,
         }
+    }
+}
+
+fn mail_category_key(category: MailCategory) -> &'static str {
+    match category {
+        MailCategory::Primary => "primary",
+        MailCategory::Updates => "updates",
+        MailCategory::Promotions => "promotions",
+        MailCategory::Social => "social",
+        MailCategory::Forums => "forums",
+    }
+}
+
+fn mail_category_label(category: MailCategory) -> &'static str {
+    match category {
+        MailCategory::Primary => "mail.gmail.primary",
+        MailCategory::Updates => "mail.gmail.updates",
+        MailCategory::Promotions => "mail.gmail.promotions",
+        MailCategory::Social => "mail.gmail.social",
+        MailCategory::Forums => "mail.gmail.forums",
+    }
+}
+
+fn mail_category_empty_hint(category: MailCategory) -> &'static str {
+    match category {
+        MailCategory::Primary => "mailbox.category.primary.empty",
+        MailCategory::Updates => "mailbox.category.updates.empty",
+        MailCategory::Promotions => "mailbox.category.promotions.empty",
+        MailCategory::Social => "mailbox.category.social.empty",
+        MailCategory::Forums => "mailbox.category.forums.empty",
     }
 }
 
@@ -444,9 +617,14 @@ impl Nav {
     }
     /// The mailbox shown (tracked).
     pub(crate) fn mailbox(self) -> Mailbox {
+        self.unified_mailbox().unwrap_or(Mailbox::Inbox)
+    }
+
+    /// The unified place shown, when the mail target is one (tracked).
+    pub(crate) fn unified_mailbox(self) -> Option<Mailbox> {
         match self.mail_target.get() {
-            MailTarget::Unified(mailbox) => mailbox,
-            _ => Mailbox::Inbox,
+            MailTarget::Unified(mailbox) => Some(mailbox),
+            _ => None,
         }
     }
 

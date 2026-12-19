@@ -19,12 +19,13 @@ use fluxmail_proto::{
     Account, AccountId, Auth, CardDavSettings, CertificateInfo, CertificatePin, Command, ComposeId,
     Contact, ContactEmail, ContactFields, ContactId, ContactSource, Correspondent, CryptoScheme,
     EmailAddress, Endpoint, Event, Failure, FailureKind, GmailView, IdentityFields, IdentityId,
-    ImapSettings, InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights,
-    MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind,
-    OutboxState, PartId, Participant, ParticipantRole, ParticipationStatus, Proxy, ProxyKind,
-    Query, ReplyReminder, Response, RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId,
-    Scheduled, Search, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, Template,
-    TemplateDraft, TemplateId, ThreadId, TrustedCertificate,
+    ImapSettings, InvitationResponse, KeyId, KeyOrigin, KeyVerification, KeywordHue, MailCategory,
+    MailView, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope,
+    NewAccount, OutboxId, OutboxKind, OutboxState, PartId, Participant, ParticipantRole,
+    ParticipationStatus, Priority, Proxy, ProxyKind, Query, ReplyReminder, Response,
+    RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId, Scheduled, Search,
+    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, TagId, Template,
+    TemplateDraft, TemplateId, ThreadId, TrustedCertificate, UnsubscribeHint,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -1308,6 +1309,7 @@ fn sent(id: MessageId, flags: MessageFlags) -> DirtyMessage {
         remote_id: None,
         flags,
         keywords: Vec::new(),
+        removed_keywords: Vec::new(),
     }
 }
 
@@ -8847,4 +8849,707 @@ fn sender_logos_are_kept_by_domain_and_replaced() {
     };
     storage.put_sender_logo(&gone).unwrap();
     assert_eq!(storage.sender_logos().unwrap(), [none, gone]);
+}
+
+fn view_ids(storage: &SqliteStorage, view: MailView) -> Vec<MessageId> {
+    ids(&storage
+        .messages(MessageScope::View(view), None, 100)
+        .unwrap())
+}
+
+#[test]
+fn tags_are_unique_by_name_and_strip_from_messages_when_removed() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    assert!(storage.tags().unwrap().is_empty());
+
+    let work = storage.insert_tag("Work", KeywordHue::Blue).unwrap();
+    let home = storage.insert_tag("home", KeywordHue::Green).unwrap();
+    assert_eq!(work.name, "Work");
+    assert_eq!(work.color, KeywordHue::Blue);
+    assert_eq!(
+        storage.tags().unwrap(),
+        [home.clone(), work.clone()],
+        "by name regardless of case"
+    );
+    assert!(matches!(
+        storage.insert_tag("work", KeywordHue::Red),
+        Err(StorageError::Duplicate)
+    ));
+    assert!(matches!(
+        storage.insert_tag("HOME", KeywordHue::Red),
+        Err(StorageError::Duplicate)
+    ));
+
+    let updated = storage
+        .update_tag(home.id, "Home", KeywordHue::Teal)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.name, "Home");
+    assert_eq!(updated.color, KeywordHue::Teal);
+    assert_eq!(updated.id, home.id);
+    assert!(
+        storage
+            .update_tag(TagId::new(99), "x", KeywordHue::Red)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        storage.update_tag(home.id, "WORK", KeywordHue::Red),
+        Err(StorageError::Duplicate)
+    ));
+
+    let (mut storage, _ada, inbox) = with_inbox();
+    let work = storage.insert_tag("Work", KeywordHue::Blue).unwrap();
+    let home = storage.insert_tag("Home", KeywordHue::Green).unwrap();
+    let m1 = storage
+        .insert_messages(inbox, vec![message(1, 1)])
+        .unwrap()
+        .added[0]
+        .id;
+    let m2 = storage
+        .insert_messages(inbox, vec![message(2, 2)])
+        .unwrap()
+        .added[0]
+        .id;
+    assert_eq!(
+        storage
+            .set_message_tags(&[(m1, vec![work.id, home.id, work.id])])
+            .unwrap()[0]
+            .tags,
+        [work.id, home.id],
+        "sorted and without duplicates"
+    );
+    assert_eq!(
+        ids(&storage.tagged_messages(work.id).unwrap()),
+        [m1],
+        "only local tags"
+    );
+    assert!(
+        storage
+            .set_message_tags(&[(m2, vec![home.id])])
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert_eq!(ids(&storage.tagged_messages(home.id).unwrap()), [m1, m2]);
+
+    assert!(storage.delete_tag(TagId::new(99)).unwrap().is_none());
+    let removed = storage.delete_tag(work.id).unwrap().unwrap();
+    assert_eq!(removed.id, work.id);
+    assert_eq!(storage.tags().unwrap(), vec![home.clone()]);
+    assert_eq!(storage.summaries(&[m1]).unwrap()[0].tags, [home.id]);
+    assert!(storage.tagged_messages(work.id).unwrap().is_empty());
+}
+
+#[test]
+fn views_leave_out_snoozed_junk_and_trash_and_page_newest_first() {
+    let (mut storage, account, inbox) = with_inbox();
+    let junk = add_mailbox(&mut storage, account.id, "Junk", MailboxRole::Junk);
+    let trash = add_mailbox(&mut storage, account.id, "Trash", MailboxRole::Trash);
+
+    let mut starred = message(2, 20);
+    starred.flags.flagged = true;
+    let mut snoozed = message(3, 30);
+    snoozed.flags.flagged = true;
+    let mut junk_message = message(4, 40);
+    junk_message.keywords = vec!["IMPORTANT".to_owned()];
+    junk_message.priority = Some(Priority::High);
+    let mut trash_message = message(5, 50);
+    trash_message.keywords = vec!["Important".to_owned()];
+    let mut snoozed_trash = message(7, 60);
+
+    let plain = storage
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    let starred_id = storage.insert_messages(inbox, vec![starred]).unwrap().added[0].id;
+    let snoozed_id = storage.insert_messages(inbox, vec![snoozed]).unwrap().added[0].id;
+    let _junk = storage
+        .insert_messages(junk, vec![junk_message])
+        .unwrap()
+        .added[0]
+        .id;
+    let trash_id = storage
+        .insert_messages(trash, vec![trash_message])
+        .unwrap()
+        .added[0]
+        .id;
+    let snoozed_trash_id = storage
+        .insert_messages(trash, vec![std::mem::take(&mut snoozed_trash)])
+        .unwrap()
+        .added[0]
+        .id;
+    storage.set_snoozed(&[snoozed_id], Some(1_000)).unwrap();
+    storage
+        .set_snoozed(&[snoozed_trash_id], Some(1_000))
+        .unwrap();
+    storage
+        .put_reply_reminder(&ReplyReminder {
+            message: trash_id,
+            account: account.id,
+            due: 50,
+            fired: false,
+        })
+        .unwrap();
+    storage
+        .put_reply_reminder(&ReplyReminder {
+            message: snoozed_id,
+            account: account.id,
+            due: 30,
+            fired: false,
+        })
+        .unwrap();
+
+    assert_eq!(
+        view_ids(&storage, MailView::Everything),
+        [starred_id, plain],
+        "snoozed, junk and trash are out; newest first"
+    );
+    assert_eq!(view_ids(&storage, MailView::Starred), [starred_id]);
+    assert_eq!(
+        view_ids(&storage, MailView::Snoozed),
+        [snoozed_trash_id, snoozed_id],
+        "snoozed includes trash"
+    );
+    assert_eq!(
+        view_ids(&storage, MailView::Reminders),
+        [trash_id],
+        "reminders include trash but leave out snoozed messages"
+    );
+    assert_eq!(
+        view_ids(&storage, MailView::Important),
+        Vec::<MessageId>::new(),
+        "junk and trash are out even when important"
+    );
+
+    let first = storage
+        .messages(MessageScope::View(MailView::Everything), None, 1)
+        .unwrap();
+    assert_eq!(ids(&first), [starred_id]);
+    let second = storage
+        .messages(
+            MessageScope::View(MailView::Everything),
+            Some(first[0].id),
+            1,
+        )
+        .unwrap();
+    assert_eq!(ids(&second), [plain]);
+
+    let threads = storage
+        .threads(MessageScope::View(MailView::Everything), None, 10)
+        .unwrap();
+    assert_eq!(threads.len(), 2);
+}
+
+#[test]
+fn important_view_reads_keywords_priority_and_a_copy_in_an_important_folder() {
+    let (mut storage, account, inbox) = with_inbox();
+    let important_folder = add_mailbox(
+        &mut storage,
+        account.id,
+        "Important",
+        MailboxRole::Important,
+    );
+    let junk = add_mailbox(&mut storage, account.id, "Junk", MailboxRole::Junk);
+    let trash = add_mailbox(&mut storage, account.id, "Trash", MailboxRole::Trash);
+
+    let mut by_keyword = message(1, 10);
+    by_keyword.keywords = vec!["important".to_owned()];
+    let mut by_dollar = message(2, 20);
+    by_dollar.keywords = vec!["$Important".to_owned()];
+    let mut by_priority = message(3, 30);
+    by_priority.priority = Some(Priority::High);
+    let plain = message(4, 40);
+    let mut by_copy = message(5, 50);
+    by_copy.remote_id = Some("shared-remote".to_owned());
+    let copy = by_copy.clone();
+    let mut by_object = message(6, 60);
+    by_object.email_id = Some("shared-object".to_owned());
+    let object_copy = by_object.clone();
+    let mut junk_important = message(7, 70);
+    junk_important.keywords = vec!["IMPORTANT".to_owned()];
+    let mut snoozed_important = message(9, 90);
+    snoozed_important.keywords = vec!["IMPORTANT".to_owned()];
+
+    let keyword_id = storage
+        .insert_messages(inbox, vec![by_keyword])
+        .unwrap()
+        .added[0]
+        .id;
+    let dollar_id = storage
+        .insert_messages(inbox, vec![by_dollar])
+        .unwrap()
+        .added[0]
+        .id;
+    let priority_id = storage
+        .insert_messages(inbox, vec![by_priority])
+        .unwrap()
+        .added[0]
+        .id;
+    let _plain = storage.insert_messages(inbox, vec![plain]).unwrap().added[0].id;
+    let copy_id = storage.insert_messages(inbox, vec![by_copy]).unwrap().added[0].id;
+    storage
+        .insert_messages(important_folder, vec![copy])
+        .unwrap();
+    let object_id = storage
+        .insert_messages(inbox, vec![by_object])
+        .unwrap()
+        .added[0]
+        .id;
+    storage
+        .insert_messages(important_folder, vec![object_copy])
+        .unwrap();
+    storage.insert_messages(junk, vec![junk_important]).unwrap();
+    let mut trash_important = message(8, 80);
+    trash_important.priority = Some(Priority::High);
+    storage
+        .insert_messages(trash, vec![trash_important])
+        .unwrap();
+    let snoozed_id = storage
+        .insert_messages(inbox, vec![snoozed_important])
+        .unwrap()
+        .added[0]
+        .id;
+    storage.set_snoozed(&[snoozed_id], Some(1_000)).unwrap();
+
+    assert_eq!(
+        view_ids(&storage, MailView::Important),
+        [object_id, copy_id, priority_id, dollar_id, keyword_id]
+    );
+}
+
+#[test]
+fn category_views_agree_with_the_classifier_on_a_fixture_set() {
+    let (mut storage, _account, inbox) = with_inbox();
+    let fixture = |uid: u32,
+                   from: &str,
+                   keywords: &[&str],
+                   focused: Option<bool>,
+                   hint: Option<UnsubscribeHint>,
+                   list_id: Option<&str>|
+     -> NewMessage {
+        let mut message = message(uid, i64::from(uid));
+        message.from = Some(person(from));
+        message.keywords = keywords.iter().map(|word| (*word).to_owned()).collect();
+        message.focused = focused;
+        message.unsubscribe_hint = hint;
+        message.list_id = list_id.map(str::to_owned);
+        message
+    };
+    let fixtures = vec![
+        (
+            "ada@example.com",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Primary,
+        ),
+        (
+            "ada@example.com",
+            vec![],
+            Some(true),
+            None,
+            None,
+            MailCategory::Primary,
+        ),
+        (
+            "alice@facebookmail.com",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "bob@email.linkedin.com",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "notifications@github.com",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "no-reply+tag@example.org",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "alerts@example.org",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "mailer-daemon@example.org",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "system@example.org",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "news@shop.example",
+            vec![],
+            None,
+            Some(UnsubscribeHint::Web),
+            None,
+            MailCategory::Promotions,
+        ),
+        (
+            "announce@lists.example",
+            vec![],
+            None,
+            None,
+            Some("dev.lists.example"),
+            MailCategory::Forums,
+        ),
+        (
+            "news@shop.example",
+            vec![],
+            Some(true),
+            Some(UnsubscribeHint::Web),
+            None,
+            MailCategory::Primary,
+        ),
+        (
+            "ada@example.org",
+            vec![],
+            Some(false),
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "bob@linkedin.com",
+            vec![],
+            Some(false),
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "alice@facebookmail.com",
+            vec!["CATEGORY_PERSONAL"],
+            Some(false),
+            Some(UnsubscribeHint::Mail),
+            Some("x"),
+            MailCategory::Primary,
+        ),
+        (
+            "x@example.org",
+            vec!["CATEGORY_SOCIAL"],
+            Some(false),
+            Some(UnsubscribeHint::Web),
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "x@example.org",
+            vec!["CATEGORY_PROMOTIONS"],
+            None,
+            None,
+            None,
+            MailCategory::Promotions,
+        ),
+        (
+            "x@example.org",
+            vec!["CATEGORY_UPDATES"],
+            None,
+            None,
+            None,
+            MailCategory::Updates,
+        ),
+        (
+            "x@example.org",
+            vec!["CATEGORY_FORUMS"],
+            None,
+            None,
+            None,
+            MailCategory::Forums,
+        ),
+        (
+            "x@example.org",
+            vec!["category_social"],
+            None,
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "news@shop.example",
+            vec![],
+            None,
+            Some(UnsubscribeHint::OneClick),
+            Some("l"),
+            MailCategory::Promotions,
+        ),
+        (
+            "notifications@facebookmail.com",
+            vec![],
+            None,
+            None,
+            None,
+            MailCategory::Social,
+        ),
+        (
+            "foo@bar.example",
+            vec![],
+            None,
+            None,
+            Some("list"),
+            MailCategory::Forums,
+        ),
+    ];
+    let mut messages = Vec::new();
+    let mut intended = Vec::new();
+    for (index, (from, keywords, focused, hint, list_id, category)) in fixtures.iter().enumerate() {
+        messages.push(fixture(
+            u32::try_from(index + 1).unwrap(),
+            from,
+            keywords,
+            *focused,
+            *hint,
+            *list_id,
+        ));
+        intended.push(*category);
+    }
+    let added = storage.insert_messages(inbox, messages).unwrap().added;
+    for (summary, category) in added.iter().zip(&intended) {
+        assert_eq!(
+            engine::category::classify(summary),
+            *category,
+            "{}",
+            summary.subject
+        );
+    }
+    for category in [
+        MailCategory::Primary,
+        MailCategory::Social,
+        MailCategory::Promotions,
+        MailCategory::Updates,
+        MailCategory::Forums,
+    ] {
+        let mut expected: Vec<&fluxmail_proto::MessageSummary> = added
+            .iter()
+            .filter(|summary| engine::category::classify(summary) == category)
+            .collect();
+        expected.sort_by_key(|summary| std::cmp::Reverse((summary.date, summary.id.get())));
+        let expected: Vec<MessageId> = expected.iter().map(|summary| summary.id).collect();
+        assert_eq!(
+            view_ids(&storage, MailView::Category(category)),
+            expected,
+            "{category:?}"
+        );
+    }
+}
+
+#[test]
+fn tag_view_finds_local_tags_keywords_and_label_folders_and_search_filters_by_tag() {
+    let (mut storage, ada, ada_inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, ada.id, "All Mail", MailboxRole::All);
+    let _ = all;
+    let projects_folder = upsert(
+        &mut storage,
+        ada.id,
+        &MailboxRecord {
+            remote: "Label_1".to_owned(),
+            path: vec!["Labels".to_owned(), "Projects".to_owned()],
+            role: MailboxRole::Other,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
+        },
+    )
+    .mailbox
+    .id;
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let bob_projects = upsert(
+        &mut storage,
+        bob.id,
+        &MailboxRecord {
+            remote: "Projects".to_owned(),
+            path: vec!["Projects".to_owned()],
+            role: MailboxRole::Other,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
+        },
+    )
+    .mailbox
+    .id;
+
+    let work = storage.insert_tag("Work", KeywordHue::Blue).unwrap();
+    let projects = storage.insert_tag("projects", KeywordHue::Teal).unwrap();
+    let local_id = storage
+        .insert_messages(ada_inbox, vec![message(1, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    let mut keyword_message = message(2, 20);
+    keyword_message.keywords = vec!["work".to_owned()];
+    let keyword_id = storage
+        .insert_messages(ada_inbox, vec![keyword_message])
+        .unwrap()
+        .added[0]
+        .id;
+    let folder_id = storage
+        .insert_messages(projects_folder, vec![message(3, 30)])
+        .unwrap()
+        .added[0]
+        .id;
+    let bob_folder_id = storage
+        .insert_messages(bob_projects, vec![message(4, 40)])
+        .unwrap()
+        .added[0]
+        .id;
+    let mut local_copy = message(5, 50);
+    local_copy.remote_id = Some("tag-copy".to_owned());
+    let copy = local_copy.clone();
+    let copy_base_id = storage
+        .insert_messages(all, vec![local_copy])
+        .unwrap()
+        .added[0]
+        .id;
+    let copy_inbox_id = storage
+        .insert_messages(ada_inbox, vec![copy])
+        .unwrap()
+        .added[0]
+        .id;
+
+    storage
+        .set_message_tags(&[(local_id, vec![work.id]), (copy_base_id, vec![projects.id])])
+        .unwrap();
+    assert_eq!(storage.summaries(&[local_id]).unwrap()[0].tags, [work.id]);
+
+    assert_eq!(
+        view_ids(&storage, MailView::Tag(work.id)),
+        [keyword_id, local_id],
+        "local tag and a keyword equal to the name regardless of case"
+    );
+    assert_eq!(
+        view_ids(&storage, MailView::Tag(projects.id)),
+        [copy_inbox_id, folder_id],
+        "a tag on a Gmail copy, and a label folder of an account with All Mail; \
+         Bob has no All Mail so his folder is out"
+    );
+    assert_ne!(folder_id, bob_folder_id);
+
+    let by_tag = |tag: TagId| {
+        ids(&storage
+            .search(
+                SearchScope::All,
+                &SearchCriteria {
+                    tag: Some(tag),
+                    ..SearchCriteria::default()
+                },
+                None,
+                100,
+            )
+            .unwrap())
+    };
+    assert_eq!(by_tag(work.id), [keyword_id, local_id]);
+    assert_eq!(
+        by_tag(projects.id),
+        [copy_inbox_id, copy_base_id, folder_id]
+    );
+    assert!(by_tag(TagId::new(99)).is_empty());
+
+    let removed = storage.delete_tag(work.id).unwrap().unwrap();
+    assert_eq!(removed.id, work.id);
+    assert!(storage.summaries(&[local_id]).unwrap()[0].tags.is_empty());
+    assert!(view_ids(&storage, MailView::Tag(work.id)).is_empty());
+    assert_eq!(
+        view_ids(&storage, MailView::Tag(projects.id)),
+        [copy_inbox_id, folder_id]
+    );
+}
+
+#[test]
+fn gmail_copies_of_one_message_list_once_in_a_view() {
+    let (mut storage, account, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, account.id, "All Mail", MailboxRole::All);
+    let sent = add_mailbox(&mut storage, account.id, "Sent", MailboxRole::Sent);
+
+    let mut first = remote_message("remote-1", 10);
+    first.subject = "First".to_owned();
+    let all_first = storage
+        .insert_messages(all, vec![first.clone()])
+        .unwrap()
+        .added[0]
+        .id;
+    let inbox_first = storage.insert_messages(inbox, vec![first]).unwrap().added[0].id;
+    assert!(all_first < inbox_first);
+
+    let mut second = remote_message("remote-2", 20);
+    second.subject = "Second".to_owned();
+    let inbox_second = storage
+        .insert_messages(inbox, vec![second.clone()])
+        .unwrap()
+        .added[0]
+        .id;
+    let all_second = storage.insert_messages(all, vec![second]).unwrap().added[0].id;
+    assert!(inbox_second < all_second);
+
+    let mut third = remote_message("", 30);
+    third.remote_id = None;
+    third.email_id = Some("object-3".to_owned());
+    third.subject = "Third".to_owned();
+    let all_third = storage
+        .insert_messages(all, vec![third.clone()])
+        .unwrap()
+        .added[0]
+        .id;
+    let inbox_third = storage.insert_messages(inbox, vec![third]).unwrap().added[0].id;
+    assert!(all_third < inbox_third);
+
+    // A copy in another folder is the same message, once.
+    let mut fourth = remote_message("remote-4", 40);
+    fourth.subject = "Fourth".to_owned();
+    let inbox_fourth = storage
+        .insert_messages(inbox, vec![fourth.clone()])
+        .unwrap()
+        .added[0]
+        .id;
+    let _sent_fourth = storage.insert_messages(sent, vec![fourth]).unwrap().added[0].id;
+
+    assert_eq!(
+        view_ids(&storage, MailView::Everything),
+        [inbox_fourth, inbox_third, inbox_second, inbox_first],
+        "one row per message, the copy outside All Mail"
+    );
+
+    let tag = storage.insert_tag("work", KeywordHue::Blue).unwrap();
+    storage
+        .set_message_tags(&[(all_first, vec![tag.id])])
+        .unwrap();
+    assert_eq!(
+        view_ids(&storage, MailView::Tag(tag.id)),
+        [inbox_first],
+        "the tag on a copy counts for the message"
+    );
 }

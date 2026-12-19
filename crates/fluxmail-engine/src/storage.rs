@@ -6,12 +6,12 @@ use fluxmail_proto::{
     Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ComposeId, ContactId,
     Correspondent, CryptoScheme, Directory, DirectoryId, DirectorySearch, DkimAlgorithm, Identity,
     IdentityFields, IdentityId, InvitationResponse, KeyId, KeyInfo, KeyOrigin, KeyPublication,
-    Keyserver, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
+    Keyserver, KeywordHue, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
     MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState,
     PartId, Participant, Priority, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RemoteContentRule,
     RevocationPolicy, Rule, SavedSearch, SavedSearchId, Scheduled, Search, SearchCriteria,
-    SearchScope, Security, SendUndo, Sensitivity, ServerSettings, ThreadId, ThreadSummary,
-    TrustedCertificate, Vacation,
+    SearchScope, Security, SendUndo, Sensitivity, ServerSettings, Tag, TagId, ThreadId,
+    ThreadSummary, TrustedCertificate, Vacation,
 };
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
@@ -670,6 +670,57 @@ pub trait Storage: Send {
 
     /// Forgets a saved search; `Ok(false)` when there is none.
     fn delete_saved_search(&mut self, id: SavedSearchId) -> Result<bool, StorageError>;
+
+    // Tags
+
+    /// Every tag, by name regardless of case (ASCII letters), then id.
+    fn tags(&self) -> Result<Vec<Tag>, StorageError>;
+
+    /// Keeps a tag under `name` and returns it with its new id.
+    /// [`StorageError::Duplicate`] when another tag has the name, regardless
+    /// of case.
+    fn insert_tag(&mut self, name: &str, color: KeywordHue) -> Result<Tag, StorageError>;
+
+    /// Replaces the name and color of a tag and returns it; `Ok(None)` when
+    /// there is none with `id`. [`StorageError::Duplicate`] when another tag
+    /// has the name, regardless of case. The messages that carry the tag
+    /// keep it.
+    fn update_tag(
+        &mut self,
+        id: TagId,
+        name: &str,
+        color: KeywordHue,
+    ) -> Result<Option<Tag>, StorageError>;
+
+    /// Deletes the tag, taking it off every message, and returns the tag it
+    /// was; `Ok(None)` when there is none with `id`.
+    fn delete_tag(&mut self, id: TagId) -> Result<Option<Tag>, StorageError>;
+
+    /// Sets each message's local tags (stored sorted, without duplicates) and
+    /// returns the messages that exist as stored, in the order given.
+    fn set_message_tags(
+        &mut self,
+        changes: &[(MessageId, Vec<TagId>)],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// The messages whose local tags include `tag`, in id order.
+    fn tagged_messages(&self, tag: TagId) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// The messages carrying a keyword equal to `keyword` regardless of
+    /// case, in id order.
+    fn keyword_messages(&self, keyword: &str) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Every copy of the message with `id` in its account, including it:
+    /// the rows sharing its `remote_id`, or without one its `email_id`, and
+    /// its draft state, in id order. Empty when there is no such message.
+    fn message_copies(&self, id: MessageId) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Records keywords explicitly removed from each message, to reach the
+    /// server with its dirty flag.
+    fn record_keyword_removals(
+        &mut self,
+        changes: &[(MessageId, Vec<String>)],
+    ) -> Result<(), StorageError>;
 
     // Junk filter
 
@@ -1641,6 +1692,8 @@ pub struct DirtyMessage {
     pub remote_id: Option<String>,
     pub flags: MessageFlags,
     pub keywords: Vec<String>,
+    /// Keywords removed here since the last push to the server.
+    pub removed_keywords: Vec<String>,
 }
 
 /// Where a message lives on its server.

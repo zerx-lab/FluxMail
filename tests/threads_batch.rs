@@ -19,7 +19,7 @@ use tempfile::tempdir;
 
 const INBOX: &str = "role:tab[Inbox]";
 const SENT: &str = "role:tab[Sent]";
-const ARCHIVE: &str = "role:tab[Archive]";
+const ARCHIVE: &str = "role:tab[Done]";
 const TRASH: &str = "role:tab[Trash]";
 const SPAM: &str = "role:tab[Spam]";
 const SELECT: &str = "role:button[Select messages]";
@@ -159,7 +159,7 @@ fn wait_for_inbox(app: &mut Headless) {
 fn wait_for_empty(app: &mut Headless) {
     app.wait_for("id:pane-mailbox >> text:Mail sync is incomplete")
         .unwrap();
-    app.wait_for("Ask anything.").unwrap();
+    app.wait_for("No message selected").unwrap();
     assert!(!app.shows(FIRST));
     assert!(!app.shows(SECOND));
     assert!(!app.shows("Unrelated delivery"));
@@ -592,10 +592,10 @@ fn dragging_across_mail_rows_selects_in_both_directions_without_opening() -> Res
             point(px(35.0), end.y - start.y),
             DragOptions::default(),
         )?;
-        app.wait_for("id:mail-selection-box")?;
+        app.wait_for("id:selection-box")?;
         app.drop_held()?;
         app.wait_for("text:2 selected")?;
-        assert!(!app.screen().matches("id:mail-selection-box")?);
+        assert!(!app.screen().matches("id:selection-box")?);
         assert!(app.shows("Results from night two."));
         app.press_key("escape")?;
         app.wait_for(SELECT)?;

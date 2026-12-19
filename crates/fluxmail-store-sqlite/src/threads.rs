@@ -24,6 +24,7 @@ use crate::convert::{SummaryRow, role_text};
 use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query};
 use crate::entity::{message, message_link};
 use crate::messages::{gmail_view_sql, summaries_of, summary_select};
+use crate::views;
 
 /// Every id the links name, the message's own included, once.
 fn named(links: &ThreadLinks) -> Vec<&str> {
@@ -217,18 +218,22 @@ pub(crate) fn join(
 }
 
 /// How a scope reads in SQL for messages aliased `alias`: what it joins,
-/// the condition and its value.
-fn scope_sql(scope: MessageScope, alias: &str) -> (String, String, Value) {
+/// the condition and its values.
+fn scope_sql(
+    scope: MessageScope,
+    alias: &str,
+    tag: Option<&fluxmail_proto::Tag>,
+) -> (String, String, Vec<Value>) {
     match scope {
         MessageScope::Mailbox(mailbox) => (
             String::new(),
             format!("{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL"),
-            mailbox.get().into(),
+            vec![mailbox.get().into()],
         ),
         MessageScope::Role(role) => (
             format!("JOIN mailboxes AS {alias}b ON {alias}b.id = {alias}.mailbox_id"),
             format!("{alias}b.role = ? AND {alias}.snoozed_until IS NULL"),
-            role_text(role).into(),
+            vec![role_text(role).into()],
         ),
         MessageScope::Gmail { all, view } => {
             let folder = format!("{alias}b");
@@ -240,9 +245,10 @@ fn scope_sql(scope: MessageScope, alias: &str) -> (String, String, Value) {
                     "{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL \
                      AND {folder}.role = '{all_role}' AND {folder}.local = 0 AND {view_sql}"
                 ),
-                all.get().into(),
+                vec![all.get().into()],
             )
         }
+        MessageScope::View(view) => (String::new(), views::view_sql(view, alias, tag), Vec::new()),
     }
 }
 
@@ -262,14 +268,20 @@ pub(crate) fn threads(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let (join_m, cond_m, value_m) = scope_sql(scope, "m");
-    let (join_x, cond_x, value_x) = scope_sql(scope, "x");
+    let tag = match scope {
+        MessageScope::View(view) => views::view_tag(db, view)?,
+        _ => None,
+    };
+    let (join_m, cond_m, values_m) = scope_sql(scope, "m", tag.as_ref());
+    let (join_x, cond_x, values_x) = scope_sql(scope, "x", tag.as_ref());
 
-    // The placeholders read in order: the scope, the cursor, the inner
+    // The placeholders read in order: the cursor, the scope, the inner
     // scope, the limit.
-    let mut values = vec![value_m.clone()];
+    let mut values = values_m.clone();
     let mut after = "";
     if let Some(before) = before {
+        let mut anchor_values: Vec<Value> = vec![before.get().into()];
+        anchor_values.extend(values_m.iter().cloned());
         let anchor = query(
             db,
             &format!(
@@ -277,7 +289,7 @@ pub(crate) fn threads(
                  WHERE m.thread = ? AND {cond_m}
                  ORDER BY m.date DESC, m.id DESC LIMIT 1"
             ),
-            vec![before.get().into(), value_m.clone()],
+            anchor_values,
         )?;
         let Some(anchor) = anchor.first() else {
             return Ok(Vec::new());
@@ -286,7 +298,7 @@ pub(crate) fn threads(
         values.push(column::<i64>(anchor, "date")?.into());
         values.push(column::<i64>(anchor, "id")?.into());
     }
-    values.push(value_x);
+    values.extend(values_x);
     values.push(i64::from(limit).into());
     let statement = format!(
         "SELECT m.thread AS thread, m.id AS latest FROM messages AS m {join_m}
@@ -309,7 +321,7 @@ pub(crate) fn threads(
     let thread_ids: Vec<i64> = found.iter().map(|(thread, _)| *thread).collect();
     for chunk in thread_ids.chunks(CHUNK - 1) {
         let mut values = id_values(chunk);
-        values.push(value_m.clone());
+        values.extend(values_m.iter().cloned());
         let rows = query(
             db,
             &format!(

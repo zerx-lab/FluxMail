@@ -151,8 +151,21 @@ pub(crate) fn user_labels(http: &Http) -> Result<Vec<(String, String)>, RemoteEr
         .collect())
 }
 
+#[cfg(test)]
 pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
+    Ok(folders_and_labels(http)?.0)
+}
+
+/// The folders and the names of the account's user labels, by label id.
+pub(crate) fn folders_and_labels(
+    http: &Http,
+) -> Result<(Vec<RemoteFolder>, HashMap<String, String>), RemoteError> {
     let labels = folder_labels(http)?;
+    let names: HashMap<String, String> = labels
+        .iter()
+        .filter(|label| label.kind == "user")
+        .map(|label| (label.id.clone(), label.name.clone()))
+        .collect();
     let by_name: HashMap<_, _> = labels
         .iter()
         .filter(|label| label.kind == "user")
@@ -215,7 +228,7 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
         shared: false,
         rights: None,
     });
-    Ok(folders)
+    Ok((folders, names))
 }
 
 fn user_label<'a>(labels: &'a [Label], id: &str) -> Result<&'a Label, RemoteError> {

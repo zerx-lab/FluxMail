@@ -2179,6 +2179,11 @@ mod tests {
                 Query::Outbox => Box::pin(async { Ok(Response::Outbox(Vec::new())) }),
                 Query::SenderLogos => Box::pin(async { Ok(Response::SenderLogos(Vec::new())) }),
                 Query::SiteIcons => Box::pin(async { Ok(Response::SiteIcons(Vec::new())) }),
+                Query::Tags => Box::pin(async { Ok(Response::Tags(Vec::new())) }),
+                Query::SavedSearches => Box::pin(async { Ok(Response::SavedSearches(Vec::new())) }),
+                Query::ReplyReminders => {
+                    Box::pin(async { Ok(Response::ReplyReminders(Vec::new())) })
+                }
                 Query::QuotedDraft { .. } => {
                     let gate = self.gate.clone();
                     Box::pin(async move {

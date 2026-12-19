@@ -89,7 +89,6 @@ pub enum Icon {
     ShieldOff,
     ChevronLeft,
     ChevronUp,
-    Sparkles,
     /// Two panes side by side: the reading pane split.
     Columns,
     /// Two panes one above the other: the reading pane split stacked.
@@ -98,6 +97,20 @@ pub enum Icon {
     Maximize,
     /// Arrows in from two corners: the grid's panes back in their places.
     Minimize,
+    /// A label's tag shape.
+    Tag,
+    /// A bookmark: the important mark.
+    Bookmark,
+    /// A megaphone: promotions.
+    Megaphone,
+    /// A group of people: social categories.
+    Users,
+    /// Overlapping speech bubbles: forums.
+    MessagesSquare,
+    /// A funnel: smart folders.
+    Filter,
+    /// A pencil: edit and rename.
+    Pencil,
 }
 
 /// How large an icon draws.
@@ -334,8 +347,22 @@ fn paths(icon: Icon) -> &'static str {
         Icon::Minimize => {
             r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#
         }
-        Icon::Sparkles => {
-            r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/>"#
+        Icon::Tag => {
+            r#"<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>"#
+        }
+        Icon::Bookmark => r#"<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>"#,
+        Icon::Megaphone => {
+            r#"<path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>"#
+        }
+        Icon::Users => {
+            r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>"#
+        }
+        Icon::MessagesSquare => {
+            r#"<path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/>"#
+        }
+        Icon::Filter => r#"<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>"#,
+        Icon::Pencil => {
+            r#"<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>"#
         }
     }
 }

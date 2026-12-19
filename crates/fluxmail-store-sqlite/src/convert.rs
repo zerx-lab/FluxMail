@@ -2,8 +2,9 @@
 
 use fluxmail_engine::{MailboxStatus, OpKind, StorageError, StoredMailbox};
 use fluxmail_proto::{
-    Account, AccountId, Correspondent, EmailAddress, FollowUp, Mailbox, MailboxId, MailboxRole,
-    MessageFlags, MessageId, MessageSummary, Priority, Sensitivity, ThreadId, UnsubscribeHint,
+    Account, AccountId, Correspondent, EmailAddress, FollowUp, KeywordHue, Mailbox, MailboxId,
+    MailboxRole, MessageFlags, MessageId, MessageSummary, Priority, Sensitivity, TagId, ThreadId,
+    UnsubscribeHint,
 };
 use sea_orm::FromQueryResult;
 use serde::Serialize;
@@ -239,6 +240,22 @@ pub(crate) fn keywords_text(keywords: &[String]) -> Result<String, StorageError>
     encode(&sorted)
 }
 
+/// Local tags as stored: sorted, without duplicates, as JSON.
+pub(crate) fn tags_text(tags: &[TagId]) -> Result<String, StorageError> {
+    let mut sorted = tags.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    encode(&sorted)
+}
+
+pub(crate) fn tag_color_text(color: fluxmail_proto::KeywordHue) -> Result<String, StorageError> {
+    encode(&color)
+}
+
+pub(crate) fn tag_color_from_text(text: &str) -> Result<KeywordHue, StorageError> {
+    decode(text)
+}
+
 /// The names and addresses of `people` as search matches them: each person
 /// is "name address", or the address alone; people are joined by a space.
 pub(crate) fn people_text<'a>(people: impl IntoIterator<Item = &'a Correspondent>) -> String {
@@ -274,6 +291,7 @@ pub(crate) struct SummaryRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    tags: String,
     size: u32,
     has_attachments: Option<bool>,
     preview: Option<String>,
@@ -307,6 +325,7 @@ impl SummaryRow {
                 self.forwarded,
             ),
             keywords: decode(&self.keywords)?,
+            tags: decode(&self.tags)?,
             size: self.size,
             has_attachments: self.has_attachments,
             preview: self.preview,

@@ -1022,13 +1022,16 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
         let mut steps = select_inbox(4);
         steps.push(expect(
             "UID FETCH 101:102 (UID FLAGS X-GM-LABELS)",
-            "* 1 FETCH (UID 101 FLAGS (\\Seen $Junk) X-GM-LABELS (\"\\\\Inbox\" Work \"Two Words\"))\r\n\
+            "* 1 FETCH (UID 101 FLAGS (\\Seen $Junk) X-GM-LABELS (\"\\\\Inbox\" Work \"Two Words\" \"\\\\Important\"))\r\n\
 * 2 FETCH (UID 102 FLAGS () X-GM-LABELS ())\r\n<TAG> OK Fetch completed\r\n",
         ));
         after_login_with("X-GM-EXT-1", steps, |session| {
             session.select("INBOX").unwrap();
             let states = session.fetch_flags(101..=102, None).unwrap();
-            assert_eq!(states[0].keywords, ["$Junk", "Two Words", "Work"]);
+            assert_eq!(
+                states[0].keywords,
+                ["$Junk", "IMPORTANT", "Two Words", "Work"]
+            );
             assert!(states[1].keywords.is_empty());
         });
     }

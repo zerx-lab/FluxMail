@@ -10,13 +10,15 @@ use fluxmail_proto::{
     Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ContactId, ContactSource,
     ContactSummary, Correspondent, CryptoScheme, Directory, DirectoryId, GmailView, Identity,
     IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver,
-    Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
-    NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy,
-    RemoteContentRule, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope,
-    ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
+    KeywordHue, MailView, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
+    MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Priority, Proxy,
+    ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, Search,
+    SearchCriteria, SearchScope, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
+    TrustedCertificate,
 };
 
 use super::locked;
+use crate::category;
 use crate::threading::{SUBJECT_WINDOW, SubjectKey, subject_key};
 use crate::{
     Authority, AutocryptPeer, BodyState, ContactCandidate, ContactState, DirectoryFields,
@@ -82,12 +84,14 @@ struct StorageData {
     reminders: Vec<ReplyReminder>,
     retention: Vec<RetentionPolicy>,
     saved_searches: Vec<SavedSearch>,
+    tags: Vec<Tag>,
     /// What the person decided about announcing each mailbox's new mail.
     notifications: HashMap<MailboxId, bool>,
     vip_senders: Vec<String>,
     sender_logos: HashMap<String, SenderLogoRecord>,
     site_icons: HashMap<String, SiteIconRecord>,
     last_saved_search: i64,
+    last_tag: i64,
     last_op: i64,
     last_part: u64,
     /// Calls that changed what is stored.
@@ -115,6 +119,19 @@ struct StoredMessage {
     parts: Vec<CachedPart>,
     /// How the junk filter learned this message, if it did.
     trained: Option<JunkTraining>,
+    /// Keywords removed here since the last push to the server.
+    removed_keywords: Vec<String>,
+}
+
+/// Whether `a` and `b` are copies of one server message of an account: the
+/// same `remote_id`, or without one the same `email_id`.
+fn same_server_message(a: &StoredMessage, b: &StoredMessage) -> bool {
+    a.summary.account == b.summary.account
+        && match (&a.remote_id, &b.remote_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => a.email_id.is_some() && a.email_id == b.email_id,
+            _ => false,
+        }
 }
 
 /// What one account's junk filter keeps.
@@ -271,6 +288,24 @@ impl StorageData {
         self.mailboxes
             .iter()
             .find(|mailbox| mailbox.mailbox.id == id)
+    }
+
+    /// Whether `message` is the copy that stands for its server message, as
+    /// [`Storage::correspondence`] tells: no other copy of it in its
+    /// account is outside All Mail when it is not, or has a lower id.
+    fn listed_copy(&self, message: &StoredMessage) -> bool {
+        let rank = |copy: &StoredMessage| {
+            let all = self
+                .mailbox(copy.summary.mailbox)
+                .is_some_and(|mailbox| mailbox.mailbox.role == MailboxRole::All);
+            (all, copy.summary.id)
+        };
+        let own = rank(message);
+        !self.messages.iter().any(|twin| {
+            twin.summary.flags.draft == message.summary.flags.draft
+                && same_server_message(twin, message)
+                && rank(twin) < own
+        })
     }
 
     fn mailbox_mut(&mut self, id: MailboxId) -> Option<&mut StoredMailbox> {
@@ -501,6 +536,9 @@ impl StorageData {
 
     fn in_scope(&self, scope: MessageScope, message: &StoredMessage) -> bool {
         let summary = &message.summary;
+        if let MessageScope::View(view) = scope {
+            return self.in_view(view, message);
+        }
         summary.snoozed_until.is_none()
             && match scope {
                 MessageScope::Mailbox(id) => summary.mailbox == id,
@@ -514,7 +552,107 @@ impl StorageData {
                         })
                         && self.in_gmail_view(view, message)
                 }
+                MessageScope::View(_) => false,
             }
+    }
+
+    /// Whether `message` is in the sidebar view `view`: snoozed messages are
+    /// left out except by `Snoozed`, junk and trash except by `Snoozed` and
+    /// `Reminders`, and copies of one server message list once.
+    fn in_view(&self, view: MailView, message: &StoredMessage) -> bool {
+        let summary = &message.summary;
+        if matches!(view, MailView::Snoozed) {
+            if summary.snoozed_until.is_none() {
+                return false;
+            }
+        } else if summary.snoozed_until.is_some() {
+            return false;
+        }
+        let role = self
+            .mailbox(summary.mailbox)
+            .map(|mailbox| mailbox.mailbox.role);
+        if !matches!(view, MailView::Snoozed | MailView::Reminders)
+            && matches!(role, Some(MailboxRole::Junk | MailboxRole::Trash))
+        {
+            return false;
+        }
+        if !self.listed_copy(message) {
+            return false;
+        }
+        match view {
+            MailView::Everything => true,
+            MailView::Starred => summary.flags.flagged,
+            MailView::Important => {
+                summary.keywords.iter().any(|keyword| {
+                    keyword.eq_ignore_ascii_case("IMPORTANT")
+                        || keyword.eq_ignore_ascii_case("$Important")
+                }) || summary.priority == Some(Priority::High)
+                    || self.copy_in_role(message, MailboxRole::Important)
+            }
+            MailView::Snoozed => true,
+            MailView::Reminders => self
+                .reminders
+                .iter()
+                .any(|reminder| reminder.message == summary.id),
+            MailView::Category(category) => {
+                role == Some(MailboxRole::Inbox) && category::classify(summary) == category
+            }
+            MailView::Tag(id) => self
+                .tag_by_id(id)
+                .is_some_and(|tag| self.carries_tag(message, tag)),
+        }
+    }
+
+    fn tag_by_id(&self, id: TagId) -> Option<&Tag> {
+        self.tags.iter().find(|tag| tag.id == id)
+    }
+
+    fn account_has_all(&self, account: AccountId) -> bool {
+        self.mailboxes.iter().any(|mailbox| {
+            mailbox.mailbox.account == account && mailbox.mailbox.role == MailboxRole::All
+        })
+    }
+
+    fn copy_in_role(&self, message: &StoredMessage, role: MailboxRole) -> bool {
+        self.messages.iter().any(|copy| {
+            copy.summary.account == message.summary.account
+                && copy.summary.flags.draft == message.summary.flags.draft
+                && (copy.summary.id == message.summary.id || same_server_message(copy, message))
+                && self
+                    .mailbox(copy.summary.mailbox)
+                    .is_some_and(|mailbox| mailbox.mailbox.role == role)
+        })
+    }
+
+    /// Whether `message`, or a copy of its server message, carries `tag`:
+    /// locally in its tags, as a keyword equal to its name, or in a folder
+    /// named as it in an account with an All Mail mailbox.
+    fn carries_tag(&self, message: &StoredMessage, tag: &Tag) -> bool {
+        let in_row = |copy: &StoredMessage| {
+            copy.summary.tags.contains(&tag.id)
+                || copy
+                    .summary
+                    .keywords
+                    .iter()
+                    .any(|keyword| keyword.eq_ignore_ascii_case(&tag.name))
+                || (self.account_has_all(copy.summary.account)
+                    && self.mailbox(copy.summary.mailbox).is_some_and(|mailbox| {
+                        mailbox.mailbox.role == MailboxRole::Other
+                            && mailbox
+                                .mailbox
+                                .path
+                                .last()
+                                .is_some_and(|segment| segment.eq_ignore_ascii_case(&tag.name))
+                    }))
+        };
+        in_row(message)
+            || self.messages.iter().any(|copy| {
+                copy.summary.id != message.summary.id
+                    && copy.summary.account == message.summary.account
+                    && copy.summary.flags.draft == message.summary.flags.draft
+                    && same_server_message(copy, message)
+                    && in_row(copy)
+            })
     }
 
     fn in_gmail_view(&self, view: GmailView, message: &StoredMessage) -> bool {
@@ -1375,6 +1513,7 @@ impl Storage for MemoryStorage {
                 date: new.date,
                 flags: new.flags,
                 keywords: sorted(new.keywords),
+                tags: Vec::new(),
                 size: new.size,
                 has_attachments: new.has_attachments,
                 focused: new.focused,
@@ -1409,6 +1548,7 @@ impl Storage for MemoryStorage {
                 structure: None,
                 parts: Vec::new(),
                 trained: None,
+                removed_keywords: Vec::new(),
             });
             batch.push(id);
             // Join the lowest linked thread, merging the others into it.
@@ -1505,6 +1645,10 @@ impl Storage for MemoryStorage {
             if message.summary.keywords != keywords || message.dirty != dirty {
                 message.summary.keywords = keywords;
                 message.dirty = dirty;
+                written = true;
+            }
+            if !dirty && !message.removed_keywords.is_empty() {
+                message.removed_keywords.clear();
                 written = true;
             }
             found.push(message.summary.clone());
@@ -1637,6 +1781,7 @@ impl Storage for MemoryStorage {
                 && message.summary.keywords == sent.keywords
             {
                 message.dirty = false;
+                message.removed_keywords.clear();
                 written = true;
             }
         }
@@ -1675,6 +1820,7 @@ impl Storage for MemoryStorage {
                     remote_id: message.remote_id.clone(),
                     flags: message.summary.flags,
                     keywords: message.summary.keywords.clone(),
+                    removed_keywords: message.removed_keywords.clone(),
                 })
             })
             .collect();
@@ -1806,6 +1952,7 @@ impl Storage for MemoryStorage {
                 structure: None,
                 parts: Vec::new(),
                 trained: None,
+                removed_keywords: Vec::new(),
             };
             data.last_message += 1;
             copy.summary.id = MessageId::new(data.last_message);
@@ -2197,15 +2344,22 @@ impl Storage for MemoryStorage {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError> {
         let data = locked(&self.0);
+        let open = data
+            .messages
+            .iter()
+            .find(|message| message.summary.id == exclude);
         let mut rows: Vec<_> = data
             .messages
             .iter()
-            .map(|message| &message.summary)
-            .filter(|row| {
+            .filter(|message| {
+                let row = &message.summary;
                 row.thread == id
                     && row.id != exclude
                     && after.is_none_or(|cursor| (row.date, row.id) < cursor)
+                    && open.is_none_or(|open| !same_server_message(open, message))
+                    && data.listed_copy(message)
             })
+            .map(|message| &message.summary)
             .collect();
         rows.sort_unstable_by_key(|row| std::cmp::Reverse((row.date, row.id)));
         Ok(rows
@@ -2306,6 +2460,10 @@ impl Storage for MemoryStorage {
                             .iter()
                             .any(|held| held.eq_ignore_ascii_case(keyword))
                     })
+                    && criteria.tag.is_none_or(|id| {
+                        data.tag_by_id(id)
+                            .is_some_and(|tag| data.carries_tag(message, tag))
+                    })
             })
             .collect();
         found.sort_by_key(|message| std::cmp::Reverse((message.summary.date, message.summary.id)));
@@ -2333,8 +2491,8 @@ impl Storage for MemoryStorage {
         let mut messages: Vec<_> = data
             .messages
             .iter()
-            .map(|message| &message.summary)
-            .filter(|summary| {
+            .filter(|message| {
+                let summary = &message.summary;
                 !summary.flags.draft
                     && request
                         .account
@@ -2347,7 +2505,9 @@ impl Storage for MemoryStorage {
                         && summary.from.as_ref().is_some_and(matches_address))
                         || (matches!(request.direction, All | To)
                             && summary.to.iter().chain(&summary.cc).any(matches_address)))
+                    && data.listed_copy(message)
             })
+            .map(|message| &message.summary)
             .collect();
         messages.sort_unstable_by_key(|summary| std::cmp::Reverse((summary.date, summary.id)));
         Ok(messages
@@ -2446,6 +2606,171 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(removed)
+    }
+
+    fn tags(&self) -> Result<Vec<Tag>, StorageError> {
+        let mut found = locked(&self.0).tags.clone();
+        found.sort_by_key(|tag| (tag.name.to_ascii_lowercase(), tag.id));
+        Ok(found)
+    }
+
+    fn insert_tag(&mut self, name: &str, color: KeywordHue) -> Result<Tag, StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .tags
+            .iter()
+            .any(|tag| tag.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        data.last_tag += 1;
+        let tag = Tag {
+            id: TagId::new(data.last_tag),
+            name: name.to_owned(),
+            color,
+        };
+        data.tags.push(tag.clone());
+        data.writes += 1;
+        Ok(tag)
+    }
+
+    fn update_tag(
+        &mut self,
+        id: TagId,
+        name: &str,
+        color: KeywordHue,
+    ) -> Result<Option<Tag>, StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .tags
+            .iter()
+            .any(|tag| tag.id != id && tag.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        let Some(tag) = data.tags.iter_mut().find(|tag| tag.id == id) else {
+            return Ok(None);
+        };
+        tag.name = name.to_owned();
+        tag.color = color;
+        let tag = tag.clone();
+        data.writes += 1;
+        Ok(Some(tag))
+    }
+
+    fn delete_tag(&mut self, id: TagId) -> Result<Option<Tag>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(index) = data.tags.iter().position(|tag| tag.id == id) else {
+            return Ok(None);
+        };
+        let removed = data.tags.remove(index);
+        for message in &mut data.messages {
+            message.summary.tags.retain(|held| *held != id);
+        }
+        data.writes += 1;
+        Ok(Some(removed))
+    }
+
+    fn set_message_tags(
+        &mut self,
+        changes: &[(MessageId, Vec<TagId>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut found = Vec::with_capacity(changes.len());
+        let mut written = false;
+        for (id, tags) in changes {
+            let Some(message) = data.message_mut(*id) else {
+                continue;
+            };
+            let mut tags = tags.clone();
+            tags.sort_unstable();
+            tags.dedup();
+            if message.summary.tags != tags {
+                message.summary.tags = tags;
+                written = true;
+            }
+            found.push(message.summary.clone());
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(found)
+    }
+
+    fn tagged_messages(&self, tag: TagId) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let mut found: Vec<MessageSummary> = data
+            .messages
+            .iter()
+            .filter(|message| message.summary.tags.contains(&tag))
+            .map(|message| message.summary.clone())
+            .collect();
+        found.sort_by_key(|summary| summary.id);
+        Ok(found)
+    }
+
+    fn message_copies(&self, id: MessageId) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let Some(target) = data.location(id).map(|(message, _)| message) else {
+            return Ok(Vec::new());
+        };
+        let mut copies: Vec<MessageSummary> = data
+            .messages
+            .iter()
+            .filter(|copy| {
+                copy.summary.flags.draft == target.summary.flags.draft
+                    && (copy.summary.id == target.summary.id || same_server_message(copy, target))
+            })
+            .map(|copy| copy.summary.clone())
+            .collect();
+        copies.sort_by_key(|summary| summary.id);
+        Ok(copies)
+    }
+
+    fn record_keyword_removals(
+        &mut self,
+        changes: &[(MessageId, Vec<String>)],
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut written = false;
+        for (id, removed) in changes {
+            let Some(message) = data.message_mut(*id) else {
+                continue;
+            };
+            for name in removed {
+                if !message
+                    .removed_keywords
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(name))
+                {
+                    message.removed_keywords.push(name.clone());
+                    written = true;
+                }
+            }
+            message.removed_keywords.sort_unstable();
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
+    fn keyword_messages(&self, keyword: &str) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let mut found: Vec<MessageSummary> = data
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .summary
+                    .keywords
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(keyword))
+            })
+            .map(|message| message.summary.clone())
+            .collect();
+        found.sort_by_key(|summary| summary.id);
+        Ok(found)
     }
 
     fn junk_filter(

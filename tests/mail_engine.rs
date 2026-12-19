@@ -836,7 +836,7 @@ fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<
         app.wait_for_gone(CURRENT, GONE)?;
     }
     app.press("role:button[All accounts]")?;
-    app.press("role:tab[Archive]")?;
+    app.press("role:tab[Done]")?;
     app.wait_for(SAVED)?;
     app.wait_for_gone(CURRENT, GONE)?;
     app.press("role:button[Move to…]")?;
@@ -1028,7 +1028,7 @@ fn archive_undo_shortcut_skips_text_editing() -> Result<(), String> {
         app.press_key(chord)?;
         app.wait_for_gone(UNDO, GONE)?;
         app.wait_for("Meet tomorrow.")?;
-        app.press("role:tab[Archive]")?;
+        app.press("role:tab[Done]")?;
         app.wait_for("Old notes")?;
         if app.screen().matches("id:pane-mailbox >> text:Meeting")? {
             return Err("The restored message still appears in Archive".into());

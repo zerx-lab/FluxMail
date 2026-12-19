@@ -130,6 +130,47 @@ impl Selection {
     }
 }
 
+impl ui::BandRows for MailList {
+    type Id = MessageId;
+
+    fn id_at(self, index: usize) -> Option<MessageId> {
+        self.visible
+            .with_untracked(|rows| rows.get(index).map(|row| row.id))
+    }
+
+    fn busy(self) -> bool {
+        self.batch.busy.get_untracked()
+    }
+
+    fn checking(self) -> bool {
+        self.batch.check_mode()
+    }
+
+    fn active(self) -> bool {
+        self.batch.active.get_untracked()
+    }
+
+    fn base(self, additive: bool) -> HashSet<MessageId> {
+        self.batch.base(self, additive)
+    }
+
+    fn select(self, ids: HashSet<MessageId>, anchor: Option<MessageId>) {
+        self.batch.select(ids, anchor);
+    }
+
+    fn toggle(self, id: MessageId) {
+        self.batch.toggle(self, id);
+    }
+
+    fn range(self, id: MessageId, additive: bool) {
+        self.batch.range(self, id, additive);
+    }
+
+    fn clear(self) {
+        self.batch.clear();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Seen(bool),
@@ -433,6 +474,15 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
     let outcome = Owner::current();
     let prefs = use_preferences();
     let actions = computed(move || selected_actions(store, list, prefs));
+    let action_targets: crate::pages::message_actions::Targets = Rc::new(move || {
+        actions.with(|actions| {
+            actions
+                .messages
+                .iter()
+                .map(|message| (**message).clone())
+                .collect()
+        })
+    });
     let count = computed(move || actions.with(|actions| actions.messages.len()));
     let visible_count = computed(move || list.visible.with(Vec::len));
     let picker = selection.picker;
@@ -518,8 +568,10 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                 .collect::<Vec<_>>()
         })
     };
+    let batch_action_targets = Rc::clone(&action_targets);
     view()
         .child(when(selection.active, move || {
+            let batch_action_targets = Rc::clone(&batch_action_targets);
             use nsh_core::{
                 element::{KeyOptions, on_key_with},
                 keymap::When,
@@ -599,11 +651,17 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         actions.with(|a| a.plan(Action::Delete).map(|plan| plan.permanent > 0))
                     });
                     // With a mixed selection, keep both directions available.
+                    let more_targets = Rc::clone(&batch_action_targets);
                     let more = ui::trailing_menu(ui::menu_trigger(
                         ButtonSize::Sm,
                         Icon::More,
                         tr("mail.batch.actions"),
                     ))
+                    .child(crate::pages::message_actions::menu(
+                        store,
+                        Rc::clone(&more_targets),
+                    ))
+                    .child(ui::menu_separator())
                     .child(when(
                         move || {
                             !seen.get() && actions.with(|a| a.messages.iter().any(|m| m.flags.seen))

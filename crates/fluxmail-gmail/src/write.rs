@@ -1,7 +1,7 @@
 //! Message writes use Gmail label deltas so unrelated labels stay on the message.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fluxmail_engine::{Envelope, RemoteError, RemoteErrorKind};
 use fluxmail_proto::MessageFlags;
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use ureq::http::Method;
 
-use crate::folders::ALL;
+use crate::folders::{self, ALL};
 use crate::http::{Http, protocol, segment, unsupported};
 use crate::{batch, upload::upload};
 
@@ -31,6 +31,88 @@ const SENT: &str = "SENT";
 const TRASH: &str = "TRASH";
 const SPAM: &str = "SPAM";
 const BATCH_SIZE: usize = 1000;
+
+/// Gmail's own label ids and system keywords: never mapped to a user label by
+/// their name.
+const SYSTEM_LABELS: &[&str] = &[
+    "INBOX",
+    "UNREAD",
+    "STARRED",
+    "DRAFT",
+    "SENT",
+    "TRASH",
+    "SPAM",
+    "IMPORTANT",
+    "CHAT",
+    "CATEGORY_PERSONAL",
+    "CATEGORY_SOCIAL",
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_UPDATES",
+    "CATEGORY_FORUMS",
+];
+
+/// Whether `keyword` is a tag name to mirror as a Gmail user label.
+fn is_user_keyword(keyword: &str) -> bool {
+    !keyword.is_empty()
+        && !keyword.starts_with(['$', '\\'])
+        && !SYSTEM_LABELS
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(keyword))
+}
+
+/// The account's user labels, by id and by lowercased name, loaded once
+/// while a batch creates the labels it needs.
+struct UserLabels {
+    by_id: HashMap<String, String>,
+    by_name: HashMap<String, String>,
+}
+
+impl UserLabels {
+    fn load(http: &Http) -> Result<Self, RemoteError> {
+        let mut labels = Self {
+            by_id: HashMap::new(),
+            by_name: HashMap::new(),
+        };
+        for (id, name) in folders::user_labels(http)? {
+            labels.by_name.insert(name.to_lowercase(), id.clone());
+            labels.by_id.insert(id, name);
+        }
+        Ok(labels)
+    }
+
+    /// The id of the label named `name`, creating it when absent. Returns
+    /// `(id, labels_changed)`; `labels_changed` is true when the label was
+    /// created or a concurrent creation made this reload the label list.
+    fn id_for(&mut self, http: &Http, name: &str) -> Result<(String, bool), RemoteError> {
+        let lower = name.to_lowercase();
+        if let Some(id) = self.by_name.get(&lower) {
+            return Ok((id.clone(), false));
+        }
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        match http.post::<Created>("/labels", &json!({"name": name})) {
+            Ok(created) => {
+                self.by_name.insert(lower, created.id.clone());
+                self.by_id.insert(created.id.clone(), name.to_owned());
+                Ok((created.id, true))
+            }
+            Err(error) => {
+                // Another client may have created the same label between
+                // the listing and the POST (409). Reload and reuse it.
+                if let Ok(fresh) = Self::load(http) {
+                    let found = fresh.by_name.get(&lower).cloned();
+                    if let Some(id) = found {
+                        *self = fresh;
+                        return Ok((id, true));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,7 +139,7 @@ fn labels(http: &Http, ids: &[&str]) -> Result<Vec<Option<Labels>>, RemoteError>
         .collect()
 }
 
-type Modifications<'a> = std::collections::BTreeMap<(Vec<&'a str>, Vec<&'a str>), Vec<&'a str>>;
+type Modifications<'a> = std::collections::BTreeMap<(Vec<String>, Vec<String>), Vec<&'a str>>;
 
 fn modify(http: &Http, groups: Modifications<'_>) -> Result<(), RemoteError> {
     for ((add, remove), ids) in groups {
@@ -71,12 +153,7 @@ fn modify(http: &Http, groups: Modifications<'_>) -> Result<(), RemoteError> {
     Ok(())
 }
 
-fn change<'a>(
-    groups: &mut Modifications<'a>,
-    id: &'a str,
-    add: Vec<&'a str>,
-    remove: Vec<&'a str>,
-) {
+fn change<'a>(groups: &mut Modifications<'a>, id: &'a str, add: Vec<String>, remove: Vec<String>) {
     if !add.is_empty() || !remove.is_empty() {
         groups.entry((add, remove)).or_default().push(id);
     }
@@ -88,16 +165,18 @@ fn flag_labels(flags: MessageFlags) -> [(&'static str, bool); 2] {
 
 pub(crate) fn set_flags(
     http: &Http,
-    changes: &[(String, MessageFlags, Vec<String>)],
-) -> Result<(), RemoteError> {
+    changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
+) -> Result<bool, RemoteError> {
     let mut groups = Modifications::new();
+    let mut user_labels: Option<UserLabels> = None;
+    let mut labels_changed = false;
     let mut rest = changes;
     while !rest.is_empty() {
         let size = http.batch_limit().min(rest.len());
         let (chunk, tail) = rest.split_at(size);
         rest = tail;
-        let ids: Vec<_> = chunk.iter().map(|(id, _, _)| id.as_str()).collect();
-        for ((id, flags, keywords), current) in chunk.iter().zip(labels(http, &ids)?) {
+        let ids: Vec<_> = chunk.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        for ((id, flags, keywords, removed), current) in chunk.iter().zip(labels(http, &ids)?) {
             let Some(current) = current else { continue };
             // Gmail drafts can have no label besides DRAFT. Answered and
             // forwarded also have no writable Gmail message label.
@@ -113,22 +192,72 @@ pub(crate) fn set_flags(
             );
             for (label, enabled) in desired {
                 match (enabled, current.has(label)) {
-                    (true, false) => add.push(label),
-                    (false, true) => remove.push(label),
+                    (true, false) => add.push(label.to_owned()),
+                    (false, true) => remove.push(label.to_owned()),
                     _ => {}
+                }
+            }
+            let user_keywords: Vec<&str> = keywords
+                .iter()
+                .map(String::as_str)
+                .filter(|keyword| is_user_keyword(keyword))
+                .collect();
+            let removed_user: Vec<&str> = removed
+                .iter()
+                .map(String::as_str)
+                .filter(|keyword| is_user_keyword(keyword))
+                .collect();
+            if !user_keywords.is_empty() || !removed_user.is_empty() {
+                if user_labels.is_none() {
+                    user_labels = Some(UserLabels::load(http)?);
+                }
+                let known = user_labels
+                    .as_mut()
+                    .ok_or_else(|| protocol("Gmail user labels could not be read"))?;
+                let desired_lower: HashSet<String> = user_keywords
+                    .iter()
+                    .map(|name| name.to_lowercase())
+                    .collect();
+                // Only labels the change explicitly cleared are removed:
+                // labels from a stale or pre-upgrade keyword cache stay.
+                for name in &removed_user {
+                    let lower = name.to_lowercase();
+                    if desired_lower.contains(&lower) {
+                        continue;
+                    }
+                    let Some(label) = known.by_name.get(&lower) else {
+                        continue;
+                    };
+                    if current.has(label) && !remove.contains(label) {
+                        remove.push(label.clone());
+                    }
+                }
+                let mut desired_ids = Vec::new();
+                for name in &user_keywords {
+                    let (label, changed) = known.id_for(http, name)?;
+                    labels_changed |= changed;
+                    if !desired_ids.contains(&label) {
+                        desired_ids.push(label);
+                    }
+                }
+                for label in desired_ids {
+                    if !current.has(&label) && !add.contains(&label) {
+                        add.push(label);
+                    }
                 }
             }
             change(&mut groups, id, add, remove);
         }
     }
-    modify(http, groups)
+    modify(http, groups)?;
+    Ok(labels_changed)
 }
 
 /// Marks the messages read in as few `batchModify` calls as Gmail takes.
 pub(crate) fn mark_read(http: &Http, ids: &[String]) -> Result<(), RemoteError> {
     let mut groups = Modifications::new();
     groups.insert(
-        (Vec::new(), vec![UNREAD]),
+        (Vec::new(), vec![UNREAD.to_owned()]),
         ids.iter().map(String::as_str).collect(),
     );
     modify(http, groups)
@@ -192,7 +321,7 @@ fn relocate(
                     return Err(protocol("the Gmail message is in Spam or Trash"));
                 }
                 if current.has(SPAM) {
-                    remove.push(SPAM);
+                    remove.push(SPAM.to_owned());
                 }
             }
             if let Some(source) = source.filter(|source| current.has(source)) {
@@ -202,7 +331,9 @@ fn relocate(
                     SENT | DRAFT => {
                         return Err(protocol("Gmail cannot remove the Sent or Drafts label"));
                     }
-                    _ if !remove.contains(&source) => remove.push(source),
+                    _ if !remove.iter().any(|label| label == source) => {
+                        remove.push(source.to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -214,7 +345,10 @@ fn relocate(
             change(
                 &mut groups,
                 id,
-                add.into_iter().filter(|label| *label != TRASH).collect(),
+                add.into_iter()
+                    .filter(|label| *label != TRASH)
+                    .map(str::to_owned)
+                    .collect(),
                 remove,
             );
             placed.push(id);
@@ -714,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_only_owned_keywords_and_flags() {
+    fn updates_only_owned_keywords_and_flags_and_keeps_labels_not_explicitly_removed() {
         let (http, server) = serve_wire(vec![
             batch_wire(
                 "GET",
@@ -750,18 +884,134 @@ mod tests {
             flagged: true,
             ..MessageFlags::default()
         };
-        set_flags(
+        let changed = set_flags(
             &http,
             &[
                 (
                     "m1".into(),
                     flags,
                     vec!["CATEGORY_PERSONAL".into(), "SENT".into()],
+                    Vec::new(),
                 ),
-                ("m2".into(), flags, Vec::new()),
+                ("m2".into(), flags, Vec::new(), Vec::new()),
             ],
         )
         .unwrap();
+        assert!(!changed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn removes_only_explicitly_cleared_user_labels_and_never_mirrors_control_keywords() {
+        let (http, server) = serve_wire(vec![
+            batch_wire(
+                "GET",
+                &[(
+                    "/messages/m1?format=minimal",
+                    200,
+                    json!({"labelIds":["UNREAD","Label_1","Label_9"]}),
+                )],
+            ),
+            json_wire(
+                "GET",
+                "/labels",
+                200,
+                json!({"labels":[
+                    {"id":"Label_1","name":"Work","type":"user"},
+                    {"id":"Label_9","name":"Other","type":"user"}
+                ]}),
+            ),
+            wire(
+                "POST",
+                "/messages/batchModify",
+                204,
+                "",
+                String::new(),
+                |_, body| {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                        json!({"ids":["m1"],"addLabelIds":["CATEGORY_PERSONAL"],"removeLabelIds":["UNREAD","Label_1"]})
+                    );
+                },
+            ),
+        ]);
+        let changed = set_flags(
+            &http,
+            &[(
+                "m1".into(),
+                MessageFlags::default(),
+                vec![
+                    "CATEGORY_PERSONAL".into(),
+                    "$Junk".into(),
+                    "$NotJunk".into(),
+                    "$MDNSent".into(),
+                    "IMPORTANT".into(),
+                ],
+                vec!["Work".into(), "$Phishing".into()],
+            )],
+        )
+        .unwrap();
+        assert!(!changed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reuses_a_user_label_created_concurrently_after_a_conflict() {
+        let (http, server) = serve_wire(vec![
+            batch_wire(
+                "GET",
+                &[(
+                    "/messages/m1?format=minimal",
+                    200,
+                    json!({"labelIds":["UNREAD","Label_1"]}),
+                )],
+            ),
+            json_wire(
+                "GET",
+                "/labels",
+                200,
+                json!({"labels":[{"id":"Label_1","name":"Work","type":"user"}]}),
+            ),
+            wire("POST", "/labels", 409, "", String::new(), |_, body| {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                    json!({"name":"Brand New"})
+                );
+            }),
+            json_wire(
+                "GET",
+                "/labels",
+                200,
+                json!({"labels":[
+                    {"id":"Label_1","name":"Work","type":"user"},
+                    {"id":"Label_2","name":"Brand New","type":"user"}
+                ]}),
+            ),
+            wire(
+                "POST",
+                "/messages/batchModify",
+                204,
+                "",
+                String::new(),
+                |_, body| {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                        json!({"ids":["m1"],"addLabelIds":["CATEGORY_PERSONAL","Label_2"],"removeLabelIds":["UNREAD"]})
+                    );
+                },
+            ),
+        ]);
+        let changed = set_flags(
+            &http,
+            &[(
+                "m1".into(),
+                MessageFlags::default(),
+                vec!["CATEGORY_PERSONAL".into(), "Brand New".into()],
+                Vec::new(),
+            )],
+        )
+        .unwrap();
+        assert!(changed);
         server.join().unwrap();
     }
 

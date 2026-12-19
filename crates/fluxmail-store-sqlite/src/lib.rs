@@ -37,9 +37,11 @@ mod search;
 mod sender_logos;
 mod site_icons;
 mod smime;
+mod tags;
 mod templates;
 mod threads;
 mod uids;
+mod views;
 mod worker;
 
 use std::collections::HashMap;
@@ -59,10 +61,10 @@ use fluxmail_engine::{
 use fluxmail_proto::{
     Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
     DirectoryId, Failure, FailureKind, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
-    KeyPublication, Keyserver, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
-    MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy,
-    RemoteContentRule, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope,
-    ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
+    KeyPublication, Keyserver, KeywordHue, MailboxId, MailboxRole, MessageFlags, MessageId,
+    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute,
+    ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, Search, SearchCriteria,
+    SearchScope, ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate,
 };
 use rusqlite::Connection;
 
@@ -781,6 +783,64 @@ impl Storage for SqliteStorage {
 
     fn delete_saved_search(&mut self, id: SavedSearchId) -> Result<bool, StorageError> {
         self.worker.run(move |db| saved_searches::delete(db, id))
+    }
+
+    // Tags
+
+    fn tags(&self) -> Result<Vec<Tag>, StorageError> {
+        self.worker.run(tags::list)
+    }
+
+    fn insert_tag(&mut self, name: &str, color: KeywordHue) -> Result<Tag, StorageError> {
+        let name = name.to_owned();
+        self.worker.run(move |db| tags::insert(db, &name, color))
+    }
+
+    fn update_tag(
+        &mut self,
+        id: TagId,
+        name: &str,
+        color: KeywordHue,
+    ) -> Result<Option<Tag>, StorageError> {
+        let name = name.to_owned();
+        self.worker
+            .run(move |db| tags::update(db, id, &name, color))
+    }
+
+    fn delete_tag(&mut self, id: TagId) -> Result<Option<Tag>, StorageError> {
+        self.worker.run(move |db| tags::delete(db, id))
+    }
+
+    fn set_message_tags(
+        &mut self,
+        changes: &[(MessageId, Vec<TagId>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| tags::set_message_tags(db, &changes))
+    }
+
+    fn tagged_messages(&self, tag: TagId) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker.run(move |db| tags::tagged_messages(db, tag))
+    }
+
+    fn keyword_messages(&self, keyword: &str) -> Result<Vec<MessageSummary>, StorageError> {
+        let keyword = keyword.to_owned();
+        self.worker
+            .run(move |db| tags::keyword_messages(db, &keyword))
+    }
+
+    fn message_copies(&self, id: MessageId) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker.run(move |db| messages::copies_of(db, id))
+    }
+
+    fn record_keyword_removals(
+        &mut self,
+        changes: &[(MessageId, Vec<String>)],
+    ) -> Result<(), StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| messages::record_keyword_removals(db, &changes))
     }
 
     // Junk filter

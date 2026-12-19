@@ -29,6 +29,7 @@ use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query, wr
 use crate::entity::{mailbox, message, message_body, message_link};
 use crate::threads::Subject;
 use crate::uids;
+use crate::views;
 
 /// The original header identifiers without downloading a message.
 pub(crate) fn links(
@@ -91,6 +92,7 @@ pub(crate) fn summary_select() -> Select<message::Entity> {
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::Tags,
             Column::Size,
             Column::HasAttachments,
             Column::Preview,
@@ -178,27 +180,74 @@ pub(crate) fn gmail_view_sql(view: GmailView, message: &str, mailbox: &str) -> S
 /// The cursor is compared as a row value, so the page is an index range scan
 /// in order: `messages_by_mailbox_date` for a folder or Gmail view,
 /// `messages_by_date` for a role.
+#[cfg(test)]
 pub(crate) fn page_query(
     scope: MessageScope,
+    cursor: Option<(i64, i64)>,
+    limit: u32,
+) -> Select<message::Entity> {
+    page_query_with_tag(scope, None, cursor, limit)
+}
+
+/// Like [`page_query`], with the named tag's row for a [`MailView::Tag`]
+/// scope (its name is needed by the SQL).
+pub(crate) fn page_query_with_tag(
+    scope: MessageScope,
+    tag: Option<&fluxmail_proto::Tag>,
     cursor: Option<(i64, i64)>,
     limit: u32,
 ) -> Select<message::Entity> {
     use message::Column;
 
     let query = match scope {
-        MessageScope::Mailbox(mailbox) => {
-            summary_select().filter(Column::MailboxId.eq(mailbox.get()))
-        }
-        MessageScope::Role(role) => {
-            summary_select().filter(mailbox::Column::Role.eq(role_text(role)))
-        }
+        MessageScope::Mailbox(mailbox) => summary_select()
+            .filter(Column::MailboxId.eq(mailbox.get()))
+            .filter(Column::SnoozedUntil.is_null()),
+        MessageScope::Role(role) => summary_select()
+            .filter(mailbox::Column::Role.eq(role_text(role)))
+            .filter(Column::SnoozedUntil.is_null()),
         MessageScope::Gmail { all, view } => summary_select()
             .filter(Column::MailboxId.eq(all.get()))
             .filter(mailbox::Column::Role.eq(role_text(MailboxRole::All)))
             .filter(mailbox::Column::Local.eq(false))
+            .filter(Column::SnoozedUntil.is_null())
             .filter(Expr::cust(gmail_view_sql(view, "messages", "mailboxes"))),
+        MessageScope::View(view) => {
+            summary_select().filter(Expr::cust(views::view_sql(view, "messages", tag)))
+        }
     };
-    newest_first(query.filter(Column::SnoozedUntil.is_null()), cursor, limit)
+    newest_first(query, cursor, limit)
+}
+
+/// SQL true when the messages aliased `a` and `b`, of one account, are
+/// copies of one server message: the same `remote_id`, or without one the
+/// same `email_id`.
+pub(crate) fn same_server_message_sql(a: &str, b: &str) -> String {
+    format!(
+        "({a}.remote_id = {b}.remote_id \
+         OR {a}.remote_id IS NULL AND {b}.remote_id IS NULL AND {a}.email_id = {b}.email_id)"
+    )
+}
+
+/// SQL true when the message aliased `message` is the copy that stands for
+/// its server message in lists across folders: no other copy of it in its
+/// account ranks before it, a copy outside All Mail before one in it, then
+/// the lower id. The `messages_by_remote` and `messages_by_email_id`
+/// indexes answer the lookup.
+pub(crate) fn listed_copy_sql(message: &str) -> String {
+    let all = role_text(MailboxRole::All);
+    let same = same_server_message_sql("twin", message);
+    format!(
+        "({message}.remote_id IS NULL AND {message}.email_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM mailboxes AS home
+             JOIN mailboxes AS twin_box ON twin_box.account_id = home.account_id
+             JOIN messages AS twin ON twin.mailbox_id = twin_box.id
+             WHERE home.id = {message}.mailbox_id
+               AND twin.draft = {message}.draft
+               AND {same}
+               AND (twin_box.role = '{all}', twin.id) < (home.role = '{all}', {message}.id)
+         ))"
+    )
 }
 
 pub(crate) fn thread_page(
@@ -208,9 +257,23 @@ pub(crate) fn thread_page(
     after: Option<(i64, MessageId)>,
     limit: u32,
 ) -> Result<Vec<MessageSummary>, StorageError> {
+    // The open message's other copies are the open message too.
+    let same = same_server_message_sql("open", "messages");
     let query = summary_select()
         .filter(message::Column::Thread.eq(id.get()))
-        .filter(message::Column::Id.ne(exclude.get()));
+        .filter(message::Column::Id.ne(exclude.get()))
+        .filter(Expr::cust_with_values(
+            format!(
+                "NOT EXISTS (
+                     SELECT 1 FROM messages AS open
+                     JOIN mailboxes AS open_box ON open_box.id = open.mailbox_id
+                     JOIN mailboxes AS here ON here.id = messages.mailbox_id
+                     WHERE open.id = ? AND here.account_id = open_box.account_id AND {same}
+                 )"
+            ),
+            [exclude.get()],
+        ))
+        .filter(Expr::cust(listed_copy_sql("messages")));
     let cursor = after.map(|(date, id)| (date, id.get()));
     let rows = newest_first(query, cursor, limit)
         .into_model::<SummaryRow>()
@@ -301,7 +364,11 @@ pub(crate) fn page(
             None => return Ok(Vec::new()),
         },
     };
-    let rows = page_query(scope, cursor, limit)
+    let tag = match scope {
+        MessageScope::View(view) => views::view_tag(db, view)?,
+        _ => None,
+    };
+    let rows = page_query_with_tag(scope, tag.as_ref(), cursor, limit)
         .into_model::<SummaryRow>()
         .all(db)
         .map_err(backend)?;
@@ -611,6 +678,8 @@ pub(crate) fn insert(
                         draft: Set(new.flags.draft),
                         forwarded: Set(new.flags.forwarded),
                         keywords: Set(keywords_text(&new.keywords)?),
+                        tags: Set(String::from("[]")),
+                        removed_keywords: Set(String::from("[]")),
                         size: Set(new.size),
                         has_attachments: Set(new.has_attachments),
                         remote_id: Set(new.remote_id.clone()),
@@ -926,13 +995,15 @@ pub(crate) fn set_keywords(
                 .set(message::ActiveModel {
                     keywords: Set(keywords.clone()),
                     dirty: Set(dirty),
+                    removed_keywords: Set(String::from("[]")),
                     ..Default::default()
                 })
                 .filter(Column::Id.eq(id.get()))
                 .filter(
                     Condition::any()
                         .add(Expr::col(Column::Keywords).is_not(keywords))
-                        .add(Expr::col(Column::Dirty).is_not(dirty)),
+                        .add(Expr::col(Column::Dirty).is_not(dirty))
+                        .add(Expr::col(Column::RemovedKeywords).ne("[]")),
                 )
                 .exec(txn)
                 .map_err(backend)?;
@@ -1113,6 +1184,7 @@ pub(crate) fn clear_dirty(
             message::Entity::update_many()
                 .set(message::ActiveModel {
                     dirty: Set(false),
+                    removed_keywords: Set(String::from("[]")),
                     ..Default::default()
                 })
                 .filter(Column::Id.eq(message.id.get()))
@@ -1158,6 +1230,7 @@ struct DirtyRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    removed_keywords: String,
 }
 
 /// The query of the account's settled messages whose flags or keywords have
@@ -1181,6 +1254,7 @@ pub(crate) fn dirty_query(account: AccountId) -> Select<message::Entity> {
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::RemovedKeywords,
         ])
         .column(mailbox::Column::Remote)
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
@@ -1215,9 +1289,78 @@ pub(crate) fn dirty(
                     row.forwarded,
                 ),
                 keywords: decode(&row.keywords)?,
+                removed_keywords: decode(&row.removed_keywords)?,
             })
         })
         .collect()
+}
+
+/// Records keywords explicitly removed from each message, merged with
+/// removals not yet pushed.
+pub(crate) fn record_keyword_removals(
+    db: &DatabaseConnection,
+    changes: &[(MessageId, Vec<String>)],
+) -> Result<(), StorageError> {
+    use message::Column;
+
+
+    if changes.is_empty() {
+        return Ok(());
+    }
+    write(db, |txn| {
+        for (id, removed) in changes {
+            let Some(current) = message::Entity::find_by_id(id.get())
+                .select_only()
+                .column(Column::RemovedKeywords)
+                .into_tuple::<String>()
+                .one(txn)
+                .map_err(backend)?
+            else {
+                continue;
+            };
+            let mut names: Vec<String> = decode(&current)?;
+            for name in removed {
+                if !names.iter().any(|held| held.eq_ignore_ascii_case(name)) {
+                    names.push(name.clone());
+                }
+            }
+            names.sort_unstable();
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    removed_keywords: Set(encode(&names)?),
+                    ..Default::default()
+                })
+                .filter(Column::Id.eq(id.get()))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        Ok(())
+    })
+}
+
+/// Every copy of the message with `id` in its account, in id order.
+pub(crate) fn copies_of(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    let same = same_server_message_sql("copy", "home");
+    let sql = format!(
+        "SELECT m.id FROM messages AS m
+         JOIN messages AS home ON home.id = ?
+         JOIN mailboxes AS home_box ON home_box.id = home.mailbox_id
+         WHERE m.mailbox_id IN (
+             SELECT id FROM mailboxes WHERE account_id = home_box.account_id
+         )
+           AND m.draft = home.draft
+           AND (m.id = home.id OR {same})
+         ORDER BY m.id"
+    );
+    let rows = query(db, &sql, vec![id.get().into()])?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| column(row, "id"))
+        .collect::<Result<_, StorageError>>()?;
+    summaries_in_order(db, &ids)
 }
 
 #[derive(Debug, FromQueryResult)]

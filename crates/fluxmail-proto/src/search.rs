@@ -75,6 +75,11 @@ pub struct SearchCriteria {
     /// Judged like [`attachment_name`](Self::attachment_name).
     #[serde(default)]
     pub attachment_type: Option<String>,
+    /// Carries the tag, as [`MailView::Tag`](crate::MailView::Tag) counts
+    /// it. Judged on the stored messages, so a search with it asks no
+    /// server.
+    #[serde(default)]
+    pub tag: Option<crate::TagId>,
 }
 
 impl SearchCriteria {
@@ -208,6 +213,9 @@ pub struct CorrespondenceCursor {
 }
 
 /// One page of local correspondence, newest first (descending date and id).
+/// Each server message is listed once: of its copies in the mailboxes of
+/// its account (Gmail labels, one EMAILID in several folders), the list
+/// shows one outside All Mail when there is one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Correspondence {
     /// Complete mailbox addresses, compared without regard to ASCII case.

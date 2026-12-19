@@ -598,7 +598,30 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CONTACT_SCAN_STEP,
     SENDER_LOGO_STEP,
     SITE_ICON_STEP,
+    TAGS_STEP,
+    KEYWORD_REMOVALS_STEP,
 ];
+
+/// Schema step of explicit keyword removals: `messages.removed_keywords`
+/// (a JSON array, default `[]`) carries the keywords a local change removed
+/// until the server has received them, so a driver can remove exactly those
+/// labels instead of guessing from a stale keyword list.
+const KEYWORD_REMOVALS_STEP: &str =
+    "ALTER TABLE messages ADD COLUMN removed_keywords TEXT NOT NULL DEFAULT '[]';";
+
+/// Schema step of tags: per-message local tags (`messages.tags`, a JSON
+/// array of tag ids, default `[]`) and the tags themselves (`tags`: a name
+/// unique regardless of case and a color). The deduplication of copies in
+/// views probes `remote_id` across an account, which
+/// `messages_by_remote_value` answers.
+const TAGS_STEP: &str = "ALTER TABLE messages ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+    CREATE TABLE tags (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        color TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX messages_by_remote_value ON messages (remote_id)
+        WHERE remote_id IS NOT NULL;";
 
 /// Schema step of site icons: what was last found of each sender domain's
 /// website icon (`media_type` and `data` are `NULL` when there is none).

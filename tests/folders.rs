@@ -689,7 +689,7 @@ fn batch_archive_creates_a_folder_and_moves_the_selection() -> Result<(), String
     app.press("role:menuitem[Archive]")?;
     app.press("role:option[Create “Archive” and archive here]")?;
     app.wait_for_gone("id:pane-mailbox >> text:Project letter", GONE)?;
-    app.press("role:tab[Archive]")?;
+    app.press("role:tab[Done]")?;
     app.wait_for("Local mail.")?;
     if app
         .screen()

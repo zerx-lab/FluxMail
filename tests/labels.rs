@@ -1,0 +1,325 @@
+#![cfg(test)]
+
+//! Unified sidebar labels, smart folders, snoozing and reply reminders,
+//! driven through the real workbench, engine and SQLite cache.
+
+use std::{
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_proto::{
+    AccountId, Correspondent, EmailAddress, GmailSettings, MailboxId, MailboxRole, MessageFlags,
+    NewAccount, ServerSettings,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os},
+    prelude::px,
+};
+use nsh_engine::{Clock, EngineConfig};
+use nsh_testing::{DialogAnswer, Headless};
+use tempfile::tempdir;
+
+const GONE: Duration = Duration::from_secs(5);
+const INBOX: &str = "role:tab[Inbox]";
+const SNOOZED: &str = "role:tab[Snoozed]";
+const SENT: &str = "role:tab[Sent]";
+const OPTIONS: &str = "role:button[More reading options]";
+
+fn desktop(dir: &Path) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(dir.to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).unwrap()
+}
+
+fn account(storage: &mut SqliteStorage, address: &str) -> AccountId {
+    let id = storage
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse(address).unwrap(),
+        })
+        .unwrap()
+        .0
+        .id;
+    storage
+        .set_account_settings(id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    id
+}
+
+fn mailbox(
+    storage: &mut SqliteStorage,
+    account: AccountId,
+    name: &str,
+    role: MailboxRole,
+) -> MailboxId {
+    storage
+        .insert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: name.to_owned(),
+                path: vec![name.to_owned()],
+                role,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox
+        .id
+}
+
+fn message(uid: u32, subject: &str) -> NewMessage {
+    NewMessage {
+        uid,
+        subject: subject.to_owned(),
+        from: Some(Correspondent {
+            name: Some("Observatory".to_owned()),
+            address: "observatory@example.org".to_owned(),
+        }),
+        date: 1_700_000_000 + i64::from(uid),
+        flags: MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        },
+        raw: Some(
+            format!(
+                "From: Observatory <observatory@example.org>\r\n\
+                 To: Ada <ada@example.org>\r\n\
+                 Subject: {subject}\r\n\
+                 MIME-Version: 1.0\r\n\
+                 Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                 Body of {subject}."
+            )
+            .into_bytes(),
+        ),
+        ..NewMessage::default()
+    }
+}
+
+/// One account with two inbox messages and one sent message.
+fn seed(dir: &Path) {
+    let mut storage = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+    let ada = account(&mut storage, "ada@example.org");
+    let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+    let sent = mailbox(&mut storage, ada, "Sent", MailboxRole::Sent);
+    storage
+        .insert_messages(
+            inbox,
+            vec![message(1, "Alpha report"), message(2, "Beta report")],
+        )
+        .unwrap();
+    storage.set_mailbox_counts(inbox, 2, 0).unwrap();
+    storage
+        .insert_messages(sent, vec![message(3, "Waiting reply")])
+        .unwrap();
+    storage.set_mailbox_counts(sent, 1, 0).unwrap();
+    let work = mailbox(&mut storage, ada, "Work", MailboxRole::Other);
+    storage.set_mailbox_counts(work, 0, 0).unwrap();
+}
+
+fn open_reader(app: &mut Headless, subject: &str) -> Result<(), String> {
+    let row = format!("id:pane-mailbox >> text:{subject}");
+    app.wait_for(&row)?;
+    app.press(&row)?;
+    app.wait_for(OPTIONS)?;
+    app.press(OPTIONS)?;
+    Ok(())
+}
+
+fn expect_message(app: &mut Headless, subject: &str) -> Result<(), String> {
+    let row = format!("id:pane-mailbox >> text:{subject}");
+    if let Err(error) = app.wait_for(&row) {
+        return Err(format!("{error}; screen: {:?}", app.screen().texts()));
+    }
+    Ok(())
+}
+
+#[test]
+fn unified_sidebar_shows_the_new_sections_and_rows() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    for heading in ["Split inbox", "Mailboxes", "Tags", "Smart folders"] {
+        app.wait_for(&format!("text:{heading}"))?;
+    }
+    for row in [
+        "Primary",
+        "Updates",
+        "Promotions",
+        "Social",
+        "Forums",
+        "Starred",
+        "Important",
+        "Snoozed",
+        "Reminders",
+        "Drafts",
+        "Sent",
+        "Done",
+        "All Mail",
+        "Spam",
+        "Trash",
+    ] {
+        app.wait_for(&format!("role:tab[{row}]"))?;
+    }
+    app.wait_for("role:button[New tag]")?;
+    app.wait_for("role:button[New smart folder]")?;
+    Ok(())
+}
+
+#[test]
+fn creating_a_tag_and_tagging_a_message_lists_it_under_the_tag() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[New tag]")?;
+    app.wait_for("role:button[Create tag]")?;
+    app.type_text("label:Name", "Work")?;
+    app.press("role:button[Create tag]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Tags]")?;
+    app.wait_for("role:menuitemradio[Work]")?;
+    app.press("role:menuitemradio[Work]")?;
+    app.press_key("escape")?;
+
+    app.press("id:pane-sidebar >> role:button[Work]")?;
+    expect_message(&mut app, "Alpha report")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
+    Ok(())
+}
+
+#[test]
+fn creating_a_smart_folder_lists_only_matching_messages() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[New smart folder]")?;
+    app.wait_for("role:button[Create smart folder]")?;
+    app.type_text("label:Name", "Reports")?;
+    app.type_text("label:Subject", "Alpha")?;
+    app.press("role:button[Create smart folder]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Reports]")?;
+    app.press("id:pane-sidebar >> role:button[Reports]")?;
+    expect_message(&mut app, "Alpha report")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
+    Ok(())
+}
+
+#[test]
+fn snoozing_moves_a_message_from_inbox_to_snoozed() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Beta report")?;
+    app.press("role:menuitem[Snooze]")?;
+    app.press("role:menuitem[Later today]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
+    app.press(SNOOZED)?;
+    expect_message(&mut app, "Beta report")?;
+    Ok(())
+}
+
+#[test]
+fn reply_reminder_is_only_offered_for_a_sent_message() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Alpha report")?;
+    if app.screen().matches("Remind me if no reply")? {
+        return Err("reply reminder offered for an inbox message".into());
+    }
+    app.press_key("escape")?;
+    app.press(SENT)?;
+    app.wait_for("id:pane-mailbox >> text:Waiting reply")?;
+    open_reader(&mut app, "Waiting reply")?;
+    app.wait_for("role:menuitem[Remind me if no reply]")?;
+    Ok(())
+}
+
+#[test]
+fn smart_folder_editor_shows_a_missing_tag_and_clears_it_on_save() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[New tag]")?;
+    app.type_text("label:Name", "Work")?;
+    app.press("role:button[Create tag]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+
+    app.press("role:button[New smart folder]")?;
+    app.type_text("label:Name", "Tagged")?;
+    app.press("role:button[Tag]")?;
+    app.wait_for("role:menuitemradio[Work]")?;
+    app.press("role:menuitemradio[Work]")?;
+    app.press("role:button[Create smart folder]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Tagged]")?;
+
+    app.on_dialog(|_| DialogAnswer::Press("Delete tag".to_owned()));
+    app.right_click("id:pane-sidebar >> role:button[Work]")?;
+    app.wait_for("role:menuitem[Delete tag…]")?;
+    app.press("role:menuitem[Delete tag…]")?;
+    app.wait_for_gone("id:pane-sidebar >> role:button[Work]", GONE)?;
+
+    app.right_click("id:pane-sidebar >> role:button[Tagged]")?;
+    app.press("role:menuitem[Edit smart folder…]")?;
+    app.wait_for("text:Missing tag")?;
+    app.press("role:button[Save]")?;
+    app.wait_for_gone("role:button[Save]", GONE)?;
+
+    app.right_click("id:pane-sidebar >> role:button[Tagged]")?;
+    app.press("role:menuitem[Edit smart folder…]")?;
+    app.wait_for("text:Any tag")?;
+    app.press_key("escape")?;
+    Ok(())
+}
+
+#[test]
+fn moved_sent_message_keeps_only_cancel_reminder() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press(SENT)?;
+    open_reader(&mut app, "Waiting reply")?;
+    app.press("role:menuitem[Remind me if no reply]")?;
+    app.press("role:menuitem[1 day]")?;
+    app.wait_for_gone("role:menuitem[1 day]", GONE)?;
+    app.press(OPTIONS)?;
+    app.press("role:menuitem[Remind me if no reply]")?;
+    app.wait_for("role:menuitem[Cancel reminder]")?;
+    app.press_key("escape")?;
+    app.press_key("escape")?;
+
+    app.press("role:button[Move to…]")?;
+    app.press("role:option[Work]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Waiting reply", GONE)?;
+    app.press("role:button[ada@example.org]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+    app.press("id:pane-sidebar >> role:button[Work]")?;
+    open_reader(&mut app, "Waiting reply")?;
+    app.press("role:menuitem[Remind me if no reply]")?;
+    app.wait_for("role:menuitem[Cancel reminder]")?;
+    if app.screen().matches("role:menuitem[1 day]")? {
+        return Err("set-reminder option offered for a message no longer in Sent".into());
+    }
+    app.press("role:menuitem[Cancel reminder]")?;
+    Ok(())
+}

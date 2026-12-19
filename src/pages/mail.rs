@@ -5,6 +5,7 @@
 //! shows at a time.
 
 mod folders;
+pub(super) mod labels;
 
 use fluxmail_proto::{Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole};
 use nsh_base::ColumnVisibility;
@@ -50,6 +51,8 @@ pub(crate) fn mail_sidebar_surface() -> AnyElement {
 
 fn mail_view() -> impl IntoElement {
     let nav = ensure_nav();
+    let store = use_store();
+    let _dialogs = labels::LabelDialogs::ensure();
     let layout =
         is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
     let ws = provide_mail_workspace(layout);
@@ -78,6 +81,7 @@ fn mail_view() -> impl IntoElement {
         .min_h(px(0.0))
         .child(columns)
         .child(outbox_dialog(ws.outbox))
+        .child(labels::dialogs(store))
 }
 
 /// The extension workspaces off the desktops, where the activity rail's
@@ -133,7 +137,9 @@ fn unread(store: Store, prefs: Preferences, mailbox: Mailbox) -> u32 {
     if matches!(mailbox, Mailbox::Drafts | Mailbox::Sent) {
         return 0;
     }
-    let role = mailbox.role();
+    let Some(role) = mailbox.role() else {
+        return 0;
+    };
     store
         .mailboxes()
         .iter()
@@ -148,14 +154,20 @@ fn unread(store: Store, prefs: Preferences, mailbox: Mailbox) -> u32 {
 }
 
 /// Keep the target valid even while the desktop sidebar is hidden.
-fn follow_mail_target(store: Store, nav: Nav) {
+pub(super) fn follow_mail_target(store: Store, nav: Nav) {
     effect(move || {
         if nav.active() != Tab::Mail {
             return;
         }
-        if nav
-            .folder(store)
-            .is_some_and(|id| !store.folder_selectable(id))
+        let removed_place = match nav.unified_mailbox() {
+            Some(Mailbox::Tag(id)) => store.tag(id).is_none(),
+            Some(Mailbox::SmartFolder(id)) => store.saved_search(id).is_none(),
+            _ => false,
+        };
+        if removed_place
+            || nav
+                .folder(store)
+                .is_some_and(|id| !store.folder_selectable(id))
             || nav
                 .mail_account(store)
                 .is_some_and(|id| store.folder_support(id).is_none())
@@ -199,27 +211,50 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
     // tablet, a standalone sidebar) it shows the unified places and every
     // account's folders, the one way back to every account's mail.
     let scoped = nav.has_account_rail();
-    follow_mail_target(store, nav);
     let selected = computed(move || nav.mail_account(store));
     let prefs = use_preferences();
     let unified = when(
         move || !scoped || selected.get().is_none(),
         move || {
+            let badge = move |mailbox: Mailbox| match mailbox {
+                Mailbox::Reminders => store.fired_reminders(),
+                _ => unread(store, prefs, mailbox),
+            };
             view()
+                .child(ui::sidebar_heading(tr("mail.split_inbox"), None))
+                .child(ui::tab_list(
+                    TabsVariant::Sidebar,
+                    "mail.split_inbox",
+                    move || {
+                        Mailbox::SPLIT_INBOX
+                            .into_iter()
+                            .map(|mailbox| {
+                                tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
+                                    .badge(move || badge(mailbox))
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    move || nav.unified_mailbox(),
+                    move |mailbox| {
+                        if let Some(mailbox) = mailbox {
+                            nav.select_mailbox(mailbox);
+                        }
+                    },
+                ))
                 .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
                 .child(ui::tab_list(
                     TabsVariant::Sidebar,
                     "mail.mailboxes",
                     move || {
-                        Mailbox::ALL
+                        Mailbox::PLACES
                             .into_iter()
                             .map(|mailbox| {
                                 tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
-                                    .badge(move || unread(store, prefs, mailbox))
+                                    .badge(move || badge(mailbox))
                             })
                             .collect::<Vec<_>>()
                     },
-                    move || selected.get().is_none().then(|| nav.mailbox()),
+                    move || nav.unified_mailbox(),
                     move |mailbox| {
                         if let Some(mailbox) = mailbox {
                             nav.select_mailbox(mailbox);
@@ -263,7 +298,8 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                         move |account, _| account_section(store, nav, account, managing, scoped),
                     ))
                     // Tags and smart folders follow the mailboxes they refine.
-                    .child(tags(store, nav))
+                    .child(labels::tags_section(store, nav))
+                    .child(labels::smart_folders_section(store, nav))
                     .child((!scoped).then(|| {
                         view().pt_2().child(
                             ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
@@ -491,56 +527,6 @@ fn gmail_categories(
                 .map(move |filter| gmail_row(nav, selected, all, filter)),
             )
         }))
-}
-
-/// The account's colored folders, as tags with a dot of their color.
-fn tags(store: Store, nav: Nav) -> impl IntoElement {
-    let labels = computed(move || {
-        let mut labels: Vec<Folder> = store
-            .accounts()
-            .into_iter()
-            .flat_map(|account| store.account_folders(account.id))
-            .filter(|folder| folder.color.is_some())
-            .collect();
-        labels.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        labels
-    });
-    view()
-        .child(ui::sidebar_heading(tr("sidebar.tags"), None))
-        .child(
-            view()
-                .child(each(
-                    labels,
-                    |folder: &Folder| folder.id,
-                    move |folder, _| {
-                        let selected = computed(move || {
-                            let id = folder.with(|folder| folder.id);
-                            nav.folder(store) == Some(id) && nav.gmail_view().is_none()
-                        });
-                        let paint = move || {
-                            folder
-                                .with(|folder| folders::color_indicator(folder.color.as_ref()))
-                                .unwrap_or_else(|| nsh_base::theme().muted_foreground)
-                        };
-                        let unread = move || folder.with(|folder| folder.unread);
-                        ui::sidebar_row_with_leading(
-                            view()
-                                .ps_1()
-                                .pe_0p5()
-                                .child(view().size(px(9.0)).rounded_full().bg(paint)),
-                            move || folder.with(crate::nav::folder_display_name),
-                            move || selected.get(),
-                        )
-                        .child(ui::count_badge(std::rc::Rc::new(unread)))
-                        .on_press(move || {
-                            nav.select_folder(folder.with_untracked(|folder| folder.id));
-                        })
-                    },
-                ))
-                .child(ui::sidebar_row(Icon::Plus, tr("sidebar.new_tag"), || false).disabled(true)),
-        )
-        .child(ui::sidebar_heading(tr("sidebar.smart_folders"), None))
-        .child(ui::sidebar_row(Icon::Plus, tr("sidebar.new_smart_folder"), || false).disabled(true))
 }
 
 /// A folder of an account: its role's glyph, its path, and its unread

@@ -3,10 +3,9 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, Correspondence, CorrespondencePage, FlagChange, Mailbox,
-    MailboxId, MessageBody, MessageId, MessageScope, MessageSummary, OutboxItem, PartId, Query,
-    RemoteContentRule, Response, Search, SearchCriteria, SearchScope, TranslationRequest,
-    TranslationResult,
+    AccountId, AccountSync, Command, Correspondence, CorrespondencePage,     FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageScope, MessageSummary,
+    OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchCriteria, SearchResult,
+    SearchScope, TranslationRequest, TranslationResult,
 };
 
 use super::{BodyResult, Message, MoveReceipt, PendingBody, Store};
@@ -93,6 +92,18 @@ impl Store {
             .map_err(mail_failure)?
         {
             Response::Search(result) => Ok(result.messages),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Runs a full search with the engine's cursor, for smart folders.
+    pub(crate) async fn search_page(self, search: Search) -> Result<SearchResult, Message> {
+        match self
+            .request(Query::Search(search))
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::Search(result) => Ok(result),
             _ => Err(Message::MailOperation),
         }
     }

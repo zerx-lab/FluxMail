@@ -199,6 +199,8 @@ pub struct RemoteItem {
     pub priority: Option<fluxmail_proto::Priority>,
     /// From the listing headers; never proof that one-click is authorized.
     pub unsubscribe_hint: Option<fluxmail_proto::UnsubscribeHint>,
+    /// The `List-Id` header, without angle brackets.
+    pub list_id: Option<String>,
     /// The follow-up flag's due and completion dates, when the server keeps
     /// them (Graph's `flag`). `None` when it has none.
     pub follow_up: Option<fluxmail_proto::FollowUp>,
@@ -368,6 +370,21 @@ pub trait StoreSession: Send {
         &mut self,
         changes: &[(String, MessageFlags, Vec<String>)],
     ) -> Result<(), RemoteError>;
+
+    /// [`set_flags`](Self::set_flags), with the keywords a local change
+    /// explicitly removed from each message since the last push. Drivers
+    /// that can remove labels by name use the removals instead of guessing
+    /// from a possibly stale keyword list; the default ignores them.
+    fn set_flags_with_removed(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        let plain: Vec<(String, MessageFlags, Vec<String>)> = changes
+            .iter()
+            .map(|(id, flags, keywords, _)| (id.clone(), *flags, keywords.clone()))
+            .collect();
+        self.set_flags(&plain)
+    }
 
     /// Moves messages from folder `from` to folder `to`. Returns (old id,
     /// new id) per moved item; equal ids where the server keeps them.

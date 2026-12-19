@@ -123,7 +123,7 @@ impl Driver for StoreDriver {
                     Some(MessageScope::Gmail { all, .. }) => {
                         stored.mailbox.id == all && stored.mailbox.role == MailboxRole::All
                     }
-                    None => false,
+                    Some(MessageScope::View(_)) | None => false,
                 }) && let Some(prefix) = remaining.get_mut(..=index)
                 {
                     prefix.rotate_right(1);

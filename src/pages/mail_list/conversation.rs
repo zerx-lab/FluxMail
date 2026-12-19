@@ -39,9 +39,9 @@ pub(in crate::pages) fn conversation(
         source.get().map(|(thread, account, address)| {
             untracked(|| {
                 let sender = address.map(stored);
-                let conversation = history(store, nav, id, thread, account, None);
-                let related =
-                    sender.map(|sender| history(store, nav, id, thread, account, Some(sender)));
+                let conversation = history(store, nav, id, selected, thread, account, None);
+                let related = sender
+                    .map(|sender| history(store, nav, id, selected, thread, account, Some(sender)));
                 view()
                     .gap_2()
                     .child(conversation)
@@ -53,10 +53,23 @@ pub(in crate::pages) fn conversation(
     .into_element()
 }
 
+/// Whether `a` and `b` read as copies of one message in two folders of an
+/// account (Gmail labels): pages from the engine list one of them, while
+/// events name every copy.
+fn copies(a: &MessageSummary, b: &MessageSummary) -> bool {
+    a.id != b.id
+        && a.account == b.account
+        && a.thread == b.thread
+        && a.date == b.date
+        && a.subject == b.subject
+        && a.from.as_ref().map(|from| &from.address) == b.from.as_ref().map(|from| &from.address)
+}
+
 fn history(
     store: Store,
     nav: Nav,
     id: MessageId,
+    open: Memo<Option<Rc<MessageSummary>>>,
     thread: ThreadId,
     account: AccountId,
     sender: Option<Stored<String>>,
@@ -148,6 +161,10 @@ fn history(
                             }
                         } else if anchor.is_some_and(|a| (row.date, row.id) >= (a.date, a.id))
                             && matches(row)
+                            && !rows.iter().any(|old| copies(old, row))
+                            && !open.with_untracked(|open| {
+                                open.as_ref().is_some_and(|open| copies(open, row))
+                            })
                         {
                             rows.push(row.clone());
                             reorder = true;

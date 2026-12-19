@@ -74,6 +74,9 @@ impl Backend for ScriptedBackend {
             Query::Outbox => Response::Outbox(Vec::new()),
             Query::SenderLogos => Response::SenderLogos(Vec::new()),
             Query::SiteIcons => Response::SiteIcons(Vec::new()),
+            Query::Tags => Response::Tags(Vec::new()),
+            Query::SavedSearches => Response::SavedSearches(Vec::new()),
+            Query::ReplyReminders => Response::ReplyReminders(Vec::new()),
             Query::Messages { .. } => Response::Messages(
                 self.inbox
                     .as_ref()
@@ -117,6 +120,7 @@ impl Backend for ScriptedBackend {
             let id = i64::try_from(rows.len()).unwrap() + 1;
             let row = MessageSummary {
                 id: MessageId::new(id),
+                tags: Vec::new(),
                 account: ACCOUNT,
                 mailbox: MailboxId::new(1),
                 thread: ThreadId::new(id),

@@ -53,6 +53,7 @@ pub mod sender_logo;
 pub mod site_icon;
 pub mod smime_authority;
 pub mod smime_trust;
+pub mod tag;
 pub mod template;
 pub mod trusted_authority;
 pub mod vacation_reply;

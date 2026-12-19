@@ -37,6 +37,52 @@ pub(super) fn now(zone: TimeZone) -> Option<ZonedDateTime> {
         .map(|at| at.to_zoned_datetime(zone))
 }
 
+/// The present in Unix seconds, by the app's clock (manual in tests).
+pub(crate) fn now_seconds() -> Option<i64> {
+    let seconds = SignedDuration::try_from_secs_f64(nsh_core::time::unix_ms() / 1000.0).ok()?;
+    Timestamp::from_duration(seconds)
+        .ok()
+        .map(|at| at.as_second())
+}
+
+/// Later today: three hours from now.
+pub(crate) fn snooze_later_today() -> Option<i64> {
+    now_seconds()?.checked_add(3 * 3600)
+}
+
+/// Tomorrow morning at 08:00 in the system's time zone.
+pub(crate) fn snooze_tomorrow_morning() -> Option<i64> {
+    let zone = local_zone();
+    let now = now(zone.clone())?;
+    let tomorrow = now.date().tomorrow().ok()?;
+    morning(tomorrow, zone)
+}
+
+/// Next Monday morning at 08:00 in the system's time zone.
+pub(crate) fn snooze_next_week() -> Option<i64> {
+    let zone = local_zone();
+    let now = now(zone.clone())?;
+    let today = now.date();
+    let days = 7 - today.weekday().to_monday_zero_offset();
+    let mut date = today;
+    for _ in 0..usize::try_from(days).ok()?.max(1) {
+        date = date.tomorrow().ok()?;
+    }
+    morning(date, zone)
+}
+
+/// When a reply reminder `days` from now comes due.
+pub(crate) fn reminder_due(days: u32) -> Option<i64> {
+    now_seconds()?.checked_add(i64::from(days).checked_mul(24 * 3600)?)
+}
+
+fn morning(date: jiff::civil::Date, zone: TimeZone) -> Option<i64> {
+    date.at(8, 0, 0, 0)
+        .to_zoned_datetime(zone)
+        .ok()
+        .map(|at| at.timestamp().as_second())
+}
+
 /// A message's date in its list row: the time today, "Yesterday", the
 /// month and day this year, the full date before. Empty where `seconds`
 /// is out of range.

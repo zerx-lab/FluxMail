@@ -586,7 +586,7 @@ fn opening_a_cancellation_updates_the_previously_read_invitation() {
     app.wait_for("role:button[Accept]").unwrap();
     // Keeping the cancellation in another folder prevents inbox prefetch
     // from reading it before the original invitation has been shown.
-    app.press("role:tab[Archive]").unwrap();
+    app.press("role:tab[Done]").unwrap();
     app.wait_for("Cancellation details").unwrap();
     app.wait_for("Meeting cancelled").unwrap();
     app.press("role:tab[Inbox]").unwrap();

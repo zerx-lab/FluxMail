@@ -37,6 +37,7 @@ mod saved_searches;
 pub(crate) mod sieve;
 pub(crate) mod site_icons;
 pub(crate) mod snooze;
+mod tags;
 mod templates;
 mod transfer;
 mod translate;
@@ -264,6 +265,7 @@ impl Engine {
                 self.keyword_colors(account).map(Response::KeywordColors)
             }
             Query::SavedSearches => self.saved_searches().map(Response::SavedSearches),
+            Query::Tags => self.tags().map(Response::Tags),
             Query::Templates => self.templates().map(Response::Templates),
             Query::TemplateDraft { request } => {
                 self.template_draft(&request).map(Response::TemplateDraft)
@@ -478,6 +480,14 @@ impl Engine {
                 self.update_saved_search(id, &name, search)
             }
             Command::RemoveSavedSearch { id } => self.remove_saved_search(id),
+            Command::AddTag { name, color } => self.add_tag(&name, color),
+            Command::UpdateTag { id, name, color } => self.update_tag(id, &name, color),
+            Command::RemoveTag { id } => self.remove_tag(id),
+            Command::SetTags {
+                messages,
+                add,
+                remove,
+            } => self.set_tags(messages, add, remove),
             Command::AddTemplate { name, draft } => self.add_template(&name, &draft),
             Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, &draft),
             Command::RemoveTemplate { id } => self.remove_template(id),

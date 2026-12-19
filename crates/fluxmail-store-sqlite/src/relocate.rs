@@ -187,12 +187,13 @@ pub(crate) fn copy_messages(
             let rows = query(
                 txn,
                 "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
-                     seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
-                     preview, focused, follow_up_due, follow_up_done, thread, remote_id, email_id,
-                     pending, dirty)
+                     seen, flagged, answered, draft, forwarded, keywords, tags, size,
+                     has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
+                     remote_id, email_id, pending, dirty)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
-                     seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
-                     preview, focused, follow_up_due, follow_up_done, thread, ?, email_id, ?, 0
+                     seen, flagged, answered, draft, forwarded, keywords, tags, size,
+                     has_attachments, preview, focused, follow_up_due, follow_up_done, thread, ?,
+                     email_id, ?, 0
                  FROM messages WHERE id = ?
                  RETURNING id",
                 vec![

@@ -15,7 +15,7 @@ use crate::api::nullable;
 
 /// What `Email/get` fetches for a listing: everything a [`RemoteItem`]
 /// holds, and the blob a later download needs.
-pub(crate) const LIST_PROPERTIES: [&str; 19] = [
+pub(crate) const LIST_PROPERTIES: [&str; 20] = [
     "id",
     "blobId",
     "threadId",
@@ -33,6 +33,7 @@ pub(crate) const LIST_PROPERTIES: [&str; 19] = [
     "size",
     "hasAttachment",
     "preview",
+    "header:List-Id",
     "header:List-Unsubscribe",
     "header:List-Unsubscribe-Post",
 ];
@@ -145,6 +146,8 @@ pub(crate) struct EmailDoc {
     preview: Option<String>,
     #[serde(rename = "header:List-Unsubscribe")]
     list_unsubscribe: Option<String>,
+    #[serde(rename = "header:List-Id")]
+    list_id: Option<String>,
     #[serde(rename = "header:List-Unsubscribe-Post")]
     list_unsubscribe_post: Option<String>,
 }
@@ -163,6 +166,22 @@ impl EmailDoc {
             .and_then(parse_date)
             .or_else(|| self.received_at.as_deref().and_then(parse_date))
             .unwrap_or(0);
+        let listing = if self.list_unsubscribe.is_some()
+            || self.list_unsubscribe_post.is_some()
+            || self.list_id.is_some()
+        {
+            parse::listing(&parse::header_block(
+                [
+                    ("List-Id", self.list_id.as_deref()),
+                    ("List-Unsubscribe", self.list_unsubscribe.as_deref()),
+                    ("List-Unsubscribe-Post", self.list_unsubscribe_post.as_deref()),
+                ]
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|value| (name, value))),
+            ))
+        } else {
+            parse::Listing::default()
+        };
         RemoteItem {
             id: self.id,
             folders: self
@@ -185,16 +204,8 @@ impl EmailDoc {
             keywords,
             has_attachments: self.has_attachment,
             preview: self.preview.filter(|preview| !preview.is_empty()),
-            unsubscribe_hint: self.list_unsubscribe.as_deref().and_then(|list| {
-                let headers = std::iter::once(("List-Unsubscribe", list)).chain(
-                    self.list_unsubscribe_post
-                        .as_deref()
-                        .map(|post| ("List-Unsubscribe-Post", post)),
-                );
-                parse::header_fields(&parse::header_block(headers))
-                    .unsubscribe
-                    .map(|list| list.hint())
-            }),
+            unsubscribe_hint: listing.unsubscribe.as_ref().map(|list| list.hint()),
+            list_id: listing.list_id,
             focused: None,
             priority: None,
             follow_up: None,

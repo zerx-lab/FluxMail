@@ -47,6 +47,7 @@ pub(crate) mod accounts;
 pub(crate) mod appearance;
 pub(crate) mod attachment_viewer;
 mod avatar;
+mod band;
 mod button;
 mod choice;
 mod columns;
@@ -78,6 +79,7 @@ mod split;
 mod state;
 mod switch;
 mod tabs;
+mod tag_color;
 pub(crate) mod theme;
 mod titlebar;
 mod tokens;
@@ -85,10 +87,11 @@ mod tooltip;
 mod verification;
 mod workbench;
 
+pub(crate) use band::{BandRows, PointerSelection, row_selection};
 pub(crate) use avatar::person_avatar;
 pub(crate) use button::{
-    ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, disclosure_button, header_button,
-    icon_label_button, option_button, search_button, sized_button, sized_icon_button,
+    ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, disclosure_button,
+    header_button, icon_label_button, option_button, search_button, sized_button,
     sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option, option_label};
@@ -100,7 +103,10 @@ pub(crate) use composer::{
     inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
     recipient_chip, recipient_suggestion_option, recipient_suggestions_popover, rich_text_editor,
 };
-pub(crate) use date::{date_group, list_date, message_date};
+pub(crate) use date::{
+    date_group, list_date, message_date, reminder_due, snooze_later_today, snooze_next_week,
+    snooze_tomorrow_morning,
+};
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
     ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, dialog_notice,
@@ -116,11 +122,11 @@ pub(crate) use layout::{is_compact, is_regular_mobile};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
     MessageRowData, RowDrag, compact_message_row, date_band, mail_page, mail_row_selection,
-    mail_selection_box, mail_spread, mail_stack, message_row, search_message_row, star_color,
+    mail_spread, mail_stack, message_row, search_message_row, star_color,
 };
 pub(crate) use menu::{
     check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
-    menu_item, menu_separator, menu_trigger, popover, trailing_menu,
+    menu_item, menu_separator, menu_trigger, popover, submenu, trailing_menu,
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, settle, slide};
 pub(crate) use notifications::notification_layer;
@@ -141,6 +147,7 @@ pub(crate) use state::{
 };
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
+pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, tag_glyph};
 pub(crate) use tokens::{DIALOG_WIDTH, GUTTER, HAIRLINE, sidebar_row_height};
 pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{

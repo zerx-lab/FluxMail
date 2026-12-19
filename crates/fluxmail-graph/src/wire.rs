@@ -249,17 +249,17 @@ impl WireMessage {
             .filter_map(|header| {
                 let name = header.name.as_deref()?;
                 (name.eq_ignore_ascii_case("List-Unsubscribe")
-                    || name.eq_ignore_ascii_case("List-Unsubscribe-Post"))
+                    || name.eq_ignore_ascii_case("List-Unsubscribe-Post")
+                    || name.eq_ignore_ascii_case("List-Id"))
                 .then_some((name, header.value.as_deref()?))
             })
             .peekable();
-        let unsubscribe_hint = if list_headers.peek().is_some() {
-            parse::header_fields(&parse::header_block(list_headers))
-                .unsubscribe
-                .map(|list| list.hint())
+        let listing = if list_headers.peek().is_some() {
+            parse::listing(&parse::header_block(list_headers))
         } else {
-            None
+            parse::Listing::default()
         };
+        let unsubscribe_hint = listing.unsubscribe.as_ref().map(|list| list.hint());
 
         let flags = MessageFlags {
             seen: self.is_read.unwrap_or(false),
@@ -321,6 +321,7 @@ impl WireMessage {
             },
             priority,
             unsubscribe_hint,
+            list_id: listing.list_id,
             follow_up,
             preview: self.body_preview.filter(|text| !text.is_empty()),
             id: self.id,

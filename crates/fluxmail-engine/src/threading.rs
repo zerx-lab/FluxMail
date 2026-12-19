@@ -419,6 +419,7 @@ mod tests {
                 date,
                 flags: MessageFlags::default(),
                 keywords: Vec::new(),
+                tags: Vec::new(),
                 size: 0,
                 has_attachments: Some(false),
                 preview: None,

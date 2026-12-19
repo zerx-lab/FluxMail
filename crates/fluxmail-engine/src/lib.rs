@@ -14,6 +14,7 @@
 //! authentication and tenant isolation in its own layer.
 
 mod calendar;
+pub mod category;
 mod clock;
 pub mod compose;
 mod contacts;
