@@ -378,7 +378,11 @@ fn history_rows(
                 })
         })
     })
-    .estimated_item_size(px(if is_desktop() { 56.0 } else { 104.0 }))
+    .estimated_item_size(if is_desktop() {
+        px(56.0)
+    } else {
+        ui::MessageRowData::envelope_height()
+    })
     .flex_1()
 }
 

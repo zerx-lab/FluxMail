@@ -173,6 +173,61 @@ fn unsigned_one_click_falls_back_to_the_confirmed_unsubscribe_email() {
 }
 
 #[test]
+fn html_keeps_its_height_until_its_images_finish_loading() {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    const HTML: &str = "id:reader-html";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![
+            message(
+                2,
+                "Sky chart",
+                "Content-Type: text/html; charset=utf-8\r\n\r\n<p>Visible at sunset.</p>",
+            ),
+            message(
+                1,
+                "Lens",
+                "Content-Type: text/plain; charset=utf-8\r\n\r\nClean the lens.",
+            ),
+        ],
+    );
+    let mut app = desktop(dir.path());
+    let layout = |app: &mut Headless, height: u32, complete: bool| {
+        let web = app.screen().id(HTML).unwrap();
+        let data =
+            format!(r#"{{"type":"layout","width":0,"height":{height},"complete":{complete}}}"#);
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))]),
+        );
+        app.settle();
+        app.screen()
+            .layout(HTML)
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .height
+    };
+    app.wait_for(HTML).unwrap();
+    assert_eq!(layout(&mut app, 900, false), px(900.0));
+    // Shorter before its images load: a reader scrolled into it stays put.
+    assert_eq!(layout(&mut app, 400, false), px(900.0));
+    assert_eq!(layout(&mut app, 600, true), px(600.0));
+
+    app.press("id:pane-mailbox >> text:Lens").unwrap();
+    app.wait_for("Clean the lens.").unwrap();
+    app.press("id:pane-mailbox >> text:Sky chart").unwrap();
+    app.wait_for(HTML).unwrap();
+    // Reopened, it starts at its complete height while its images load again.
+    assert_eq!(layout(&mut app, 300, false), px(600.0));
+}
+
+#[test]
 fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
 
@@ -200,7 +255,8 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
         .dispatch_event(web, EventKind::Load, EventPayload::None);
     app.type_text(DRAFT, "Meet at the observatory").unwrap();
     let layout = |app: &Headless, width: u32, height: u32| {
-        let data = format!(r#"{{"type":"layout","width":{width},"height":{height}}}"#);
+        let data =
+            format!(r#"{{"type":"layout","width":{width},"height":{height},"complete":true}}"#);
         app.engine().control().dispatch_event(
             web,
             EventKind::Message,

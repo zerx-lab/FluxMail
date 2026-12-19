@@ -393,7 +393,7 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
         EventKind::Message,
         EventPayload::Map(vec![(
             "data",
-            PayloadValue::Str(r#"{"type":"layout","width":0,"height":630}"#.into()),
+            PayloadValue::Str(r#"{"type":"layout","width":0,"height":630,"complete":true}"#.into()),
         )]),
     );
     app.wait_for_gone("Loading message…", GONE)?;
@@ -590,7 +590,8 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(),
     let mut app = desktop(dir.path());
     app.wait_for("role:button[Switch to split layout]")?;
     app.wait_for("Dispatch 51")?;
-    app.press(LOAD_MORE)?;
+    // The list layout's short rows end within three screens: the next page
+    // loads without a press.
     app.wait_for_gone(LOAD_MORE, GONE)?;
     app.scroll("Dispatch 51", px(5000.0))?;
     app.press("Dispatch 01")?;
@@ -1407,8 +1408,8 @@ fn same_language_message_hides_translate_button() -> Result<(), String> {
     Ok(())
 }
 
-const READER_FIRST: &str = "id:reader-split >> First body.";
-const READER_SECOND: &str = "id:reader-split >> Second body.";
+const READER_FIRST: &str = "id:reader-main >> First body.";
+const READER_SECOND: &str = "id:reader-main >> Second body.";
 const BESIDE_FIRST: &str = "id:reader-beside >> First body.";
 const BESIDE_SECOND: &str = "id:reader-beside >> Second body.";
 
@@ -1434,62 +1435,233 @@ fn split_fixture(data_dir: &Path) -> Headless {
     app
 }
 
-/// Drags the avatar of the row at `row` (newest first) to `share` of the
-/// reading pane's width, and lets go there.
-fn drag_row_to_reader(app: &mut Headless, row: usize, share: f32) -> Result<(), String> {
-    let handle = format!("id:mail-row-handle >> nth={row}");
-    let from = app.screen().layout(&handle)?.ok_or("no row handle")?.bounds;
-    let pane = app
+const BESIDE_OPTIONS: &str = "id:reader-beside >> role:button[More reading options]";
+const BESIDE_HANDLE: &str = "id:reader-beside >> id:reader-handle";
+
+fn bounds(
+    app: &mut Headless,
+    selector: &str,
+) -> Result<nsh_core::prelude::Bounds<nsh_core::prelude::Points>, String> {
+    Ok(app
         .screen()
-        .layout("id:reader-split")?
-        .ok_or("no reading pane")?
-        .bounds;
-    let start = from.center();
+        .layout(selector)?
+        .ok_or_else(|| format!("no {selector}"))?
+        .bounds)
+}
+
+/// Drags `handle` to `x`, `y` (shares of the reading pane's width and
+/// height), and lets go there.
+fn drag_to_reader(app: &mut Headless, handle: &str, x: f32, y: f32) -> Result<(), String> {
+    let start = bounds(app, handle)?.center();
+    let pane = bounds(app, "id:reader-split")?;
     let end = nsh_core::prelude::point(
-        pane.origin.x + pane.size.width * share,
-        pane.origin.y + pane.size.height / 2.0,
+        pane.origin.x + pane.size.width * x,
+        pane.origin.y + pane.size.height * y,
     );
     app.drag(
-        &handle,
+        handle,
         nsh_core::prelude::point(end.x - start.x, end.y - start.y),
         nsh_testing::DragOptions::default(),
     )
 }
 
+/// Drags the avatar of the row at `row` (newest first) to `x`, `y` of the
+/// reading pane.
+fn drag_row_to_reader(app: &mut Headless, row: usize, x: f32, y: f32) -> Result<(), String> {
+    drag_to_reader(app, &format!("id:mail-row-handle >> nth={row}"), x, y)
+}
+
+/// Where the pane `selector` names sits in the reading pane on `screen`:
+/// the shares of the reading pane's width and height before its left and
+/// top edges, and of its width it takes.
+fn pane_at(screen: &nsh_testing::Screen, selector: &str) -> Option<(f32, f32, f32)> {
+    let grid = screen.layout("id:reader-split").ok()??.bounds;
+    let pane = screen.layout(selector).ok()??.bounds;
+    Some((
+        (pane.origin.x - grid.origin.x).0 / grid.size.width.0,
+        (pane.origin.y - grid.origin.y).0 / grid.size.height.0,
+        pane.size.width.0 / grid.size.width.0,
+    ))
+}
+
+/// Waits for the first pane beside to sit where `at` (of [`pane_at`])
+/// holds.
+fn wait_beside(
+    app: &mut Headless,
+    what: &str,
+    at: impl Fn(f32, f32) -> bool,
+) -> Result<(), String> {
+    app.wait_until(what, GONE, |screen| {
+        pane_at(screen, "id:reader-beside").is_some_and(|(x, y, _)| at(x, y))
+    })
+}
+
+/// How many panes beside the main one show on `screen`.
+fn beside_count(screen: &nsh_testing::Screen) -> usize {
+    (0..4)
+        .take_while(|nth| {
+            screen
+                .layout(&format!("id:reader-beside >> nth={nth}"))
+                .is_ok_and(|layout| layout.is_some())
+        })
+        .count()
+}
+
 #[test]
-fn dropping_a_row_beside_splits_the_reader_and_swaps_and_closes() -> Result<(), String> {
+fn dropping_a_row_beside_splits_the_reader_and_closes() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let mut app = split_fixture(dir.path());
 
-    drag_row_to_reader(&mut app, 1, 0.8)?;
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
     app.wait_for(BESIDE_FIRST)?;
     check(
         app.screen().matches(READER_SECOND)?,
         "the selected message stays",
     )?;
+    wait_beside(&mut app, "the side on the right", |x, y| {
+        x > 0.3 && y < 0.01
+    })?;
     // The drag carried the message; the list started no selection.
     check(!app.screen().shows("1 selected"), "no rows selected")?;
 
-    app.press("id:reader-beside >> role:button[Swap sides]")?;
-    app.wait_for(BESIDE_SECOND)?;
-    check(app.screen().matches(READER_FIRST)?, "the sides swapped")?;
-    check(!app.screen().matches(BESIDE_FIRST)?, "one copy beside")?;
-
-    app.press("id:reader-beside >> role:button[Close side]")?;
+    app.press(BESIDE_OPTIONS)?;
+    app.press("Close side")?;
     app.wait_for_gone("id:reader-beside", GONE)?;
     check(
-        app.screen().matches(READER_FIRST)?,
+        app.screen().matches(READER_SECOND)?,
         "the selected one stays",
     )?;
-    check(!app.screen().matches(READER_SECOND)?, "the side closed")
+    check(!app.screen().matches(BESIDE_FIRST)?, "the side closed")
 }
 
 #[test]
-fn dropping_a_row_on_the_start_side_opens_it_without_splitting() -> Result<(), String> {
+fn panes_keep_opening_while_they_fit() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let mut app = split_fixture(dir.path());
 
-    drag_row_to_reader(&mut app, 1, 0.2)?;
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
+    app.wait_for(BESIDE_FIRST)?;
+    wait_beside(&mut app, "the pane on the right", |x, _| x > 0.3)?;
+    // No third column fits the reading pane: the right edge of the pane
+    // beside opens the message in its place.
+    drag_row_to_reader(&mut app, 0, 0.97, 0.5)?;
+    app.wait_for(BESIDE_SECOND)?;
+    check(beside_count(app.screen()) == 1, "one pane beside")?;
+    check(!app.screen().matches(BESIDE_FIRST)?, "the message replaced")?;
+
+    // Below it there is room: a third pane opens.
+    drag_row_to_reader(&mut app, 1, 0.75, 0.97)?;
+    app.wait_until("a third pane", GONE, |screen| beside_count(screen) == 2)?;
+    check(app.screen().matches(BESIDE_FIRST)?, "the new pane reads")?;
+    check(app.screen().matches(BESIDE_SECOND)?, "the old pane stays")?;
+    check(app.screen().matches(READER_SECOND)?, "the main pane stays")
+}
+
+#[test]
+fn a_pane_fills_the_reader_until_restored() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+    check(
+        !app.screen().matches("role:button[Maximize pane]")?,
+        "one pane has nothing to fill",
+    )?;
+
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
+    app.wait_for(BESIDE_FIRST)?;
+    wait_beside(&mut app, "the pane on the right", |x, _| x > 0.3)?;
+    app.press("id:reader-beside >> role:button[Maximize pane]")?;
+    app.wait_until("the pane beside filling the reader", GONE, |screen| {
+        pane_at(screen, "id:reader-beside").is_some_and(|(x, _, width)| x < 0.01 && width > 0.99)
+    })?;
+    check(hidden(&app, "id:reader-main")?, "the main pane hidden")?;
+
+    app.press("id:reader-beside >> role:button[Restore panes]")?;
+    wait_beside(&mut app, "the pane back on the right", |x, _| x > 0.3)?;
+    check(!hidden(&app, "id:reader-main")?, "the main pane back")?;
+    check(app.screen().matches(READER_SECOND)?, "the main pane kept")?;
+
+    // The main pane fills the reader the same way, the pane beside hidden.
+    app.press("id:reader-main >> role:button[Maximize pane]")?;
+    app.wait_until("the main pane filling the reader", GONE, |screen| {
+        pane_at(screen, "id:reader-main").is_some_and(|(x, _, width)| x < 0.01 && width > 0.99)
+    })?;
+    check(hidden(&app, "id:reader-beside")?, "the pane beside hidden")
+}
+
+/// Whether the view `selector` names, shown before, is hidden now: the
+/// screen leaves an invisible view out.
+fn hidden(app: &Headless, selector: &str) -> Result<bool, String> {
+    Ok(app
+        .screen()
+        .layout(selector)?
+        .is_none_or(|layout| layout.hidden))
+}
+
+#[test]
+fn dropping_a_row_at_the_bottom_stacks_the_reader_and_the_split_turns() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    drag_row_to_reader(&mut app, 1, 0.5, 0.95)?;
+    app.wait_for(BESIDE_FIRST)?;
+    check(
+        app.screen().matches(READER_SECOND)?,
+        "the selected one stays",
+    )?;
+    wait_beside(&mut app, "the side below", |x, y| x < 0.01 && y > 0.3)?;
+
+    app.press(BESIDE_OPTIONS)?;
+    app.press("Side by side")?;
+    wait_beside(&mut app, "the side on the right", |x, y| {
+        x > 0.3 && y < 0.01
+    })?;
+    check(
+        app.screen().matches(BESIDE_FIRST)?,
+        "the side kept its message",
+    )
+}
+
+#[test]
+fn dragging_a_reader_moves_its_pane_and_trades_places() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    drag_row_to_reader(&mut app, 1, 0.9, 0.5)?;
+    app.wait_for(BESIDE_FIRST)?;
+
+    // To the main pane's left edge: the pane moves there, keeping its
+    // message.
+    wait_beside(&mut app, "the pane on the right", |x, _| x > 0.3)?;
+    drag_to_reader(&mut app, BESIDE_HANDLE, 0.05, 0.5)?;
+    wait_beside(&mut app, "the pane on the left", |x, y| {
+        x < 0.01 && y < 0.01
+    })?;
+    check(
+        app.screen().matches(BESIDE_FIRST)?,
+        "the pane kept its message",
+    )?;
+    check(
+        app.screen().matches(READER_SECOND)?,
+        "the selected one stays",
+    )?;
+
+    // Onto the middle of the main pane, now on the right: they trade
+    // places, each keeping its message.
+    drag_to_reader(&mut app, BESIDE_HANDLE, 0.75, 0.5)?;
+    wait_beside(&mut app, "the pane back on the right", |x, _| x > 0.3)?;
+    check(
+        app.screen().matches(BESIDE_FIRST)?,
+        "the pane kept its message",
+    )?;
+    check(app.screen().matches(READER_SECOND)?, "the main one too")
+}
+
+#[test]
+fn dropping_a_row_in_the_middle_opens_it_without_splitting() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+
+    drag_row_to_reader(&mut app, 1, 0.5, 0.5)?;
     app.wait_for(READER_FIRST)?;
     app.wait_for_gone(READER_SECOND, GONE)?;
     check(!app.screen().matches("id:reader-beside")?, "no side opened")?;
@@ -1510,9 +1682,10 @@ fn the_shortcut_keeps_the_selected_message_beside_while_another_opens() -> Resul
         "the side kept its message",
     )?;
 
-    app.press_key("Meta+\\")?;
+    app.press(BESIDE_OPTIONS)?;
+    app.press("Close side")?;
     app.wait_for_gone("id:reader-beside", GONE)?;
-    check(!app.screen().matches(READER_SECOND)?, "the side closed")
+    check(app.screen().matches(READER_FIRST)?, "the main pane stays")
 }
 
 #[test]

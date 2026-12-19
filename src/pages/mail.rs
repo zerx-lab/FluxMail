@@ -59,7 +59,7 @@ fn mail_view() -> impl IntoElement {
             move || nav.mail_sidebar_open(),
             mail_sidebar_surface,
             mail_list_surface,
-            move || split_reader_surface(layout),
+            split_reader_surface,
         )
     } else {
         ui::compact_columns(

@@ -127,7 +127,8 @@ impl Store {
         self.body_cache.with(|cache| cache.get(id, revision))
     }
 
-    /// The HTML view height last laid out for a cached body.
+    /// The HTML view height a cached body last had once its document and
+    /// images finished loading.
     pub(crate) fn cached_body_height(self, id: MessageId) -> Option<f32> {
         self.body_cache
             .with(|cache| cache.heights.get(&id).copied())

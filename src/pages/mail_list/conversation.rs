@@ -4,6 +4,7 @@ use fluxmail_proto::{
     AccountId, Correspondence, CorrespondenceCursor, CorrespondenceDirection, Event, MessageId,
     MessageSummary, SearchCursor, ServerSettings, ThreadId,
 };
+use nsh_base::ButtonElement;
 use nsh_core::{element::list, prelude::*};
 
 use super::{MailWorkspace, message_row_data, message_subject};
@@ -100,7 +101,7 @@ fn history(
                         account: Some(account),
                         exclude_thread: Some(thread),
                         after: cursor,
-                        limit: 20,
+                        limit: SENDER_PAGE,
                     })
                     .await?
             } else {
@@ -207,6 +208,79 @@ fn history(
             nav.open_reader(message.id, message_subject(message));
         }
     };
+    // The conversation is part of the message, so it stays spread and pages
+    // in as the reader nears its end. The sender's other mail is a side
+    // trail: it starts piled up and pages only when asked.
+    let piled = sender.is_some();
+    let expanded = signal(!piled);
+    let rows_list = move || {
+        let rows_list = list(
+            move || count.get(),
+            move |at| {
+                history_row(
+                    store,
+                    rows,
+                    move || at.index(),
+                    move || at.index() + 1 < count.get(),
+                    select,
+                )
+            },
+        )
+        .keys(move || rows.with(|rows| rows.iter().map(|row| row.id.get()).collect::<Vec<_>>()))
+        .estimated_item_size(ui::MessageRowData::envelope_height())
+        .viewport(ListViewport::Parent);
+        if piled {
+            rows_list
+        } else {
+            rows_list.on_load_more(advance)
+        }
+    };
+    let heading = move || {
+        let toggle = when(
+            move || count.get() > 1 || more(),
+            move || {
+                ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
+                    if expanded.get() {
+                        tr("mail.thread.sender_collapse")()
+                    } else {
+                        tr("mail.thread.sender_expand")()
+                    }
+                })
+                .on_press(move || expanded.update(|open| *open = !*open))
+            },
+        );
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(ui::caption(tr(title)).role(AccessibilityRole::Header))
+            .child(piled.then_some(toggle))
+    };
+    let content = move || {
+        if !piled {
+            return rows_list().into_element();
+        }
+        view()
+            .child(when(
+                move || expanded.get(),
+                move || ui::mail_spread(rows_list()),
+            ))
+            .child(when(
+                move || !expanded.get(),
+                move || {
+                    ui::mail_stack(
+                        move || count.get().saturating_sub(1),
+                        move |depth| {
+                            ui::mail_page(history_data(store, rows, move || depth), depth)
+                                .on_press(move || open_at(rows, depth, select))
+                        },
+                        history_row(store, rows, || 0, || false, select),
+                    )
+                },
+            ))
+            .into_element()
+    };
     when(
         move || count.get() > 0 || failed() || more(),
         move || {
@@ -215,76 +289,17 @@ fn history(
                 .gap_1()
                 .child(when(
                     move || count.get() > 0,
-                    move || {
-                        view()
-                            .gap_1()
-                            .child(ui::caption(tr(title)).role(AccessibilityRole::Header))
-                            .child(
-                                list(
-                                    move || count.get(),
-                                    move |at| {
-                                        let data = computed(move || {
-                                            rows.with(|rows| {
-                                                rows.get(at.index()).map_or_else(
-                                                    ui::MessageRowData::default,
-                                                    |message| {
-                                                        let mut data = message_row_data(
-                                                            store,
-                                                            message,
-                                                            message.from.as_ref(),
-                                                            false,
-                                                        );
-                                                        data.preview = None;
-                                                        data
-                                                    },
-                                                )
-                                            })
-                                        });
-                                        ui::message_row(
-                                            data,
-                                            || false,
-                                            move || at.index() + 1 < count.get(),
-                                            None,
-                                        )
-                                        .accessibility_label(move || {
-                                            data.with(|value| Some(value.subject.clone()))
-                                        })
-                                        .on_press(
-                                            move || {
-                                                rows.with_untracked(|rows| {
-                                                    if let Some(message) = rows.get(at.index()) {
-                                                        select(message);
-                                                    }
-                                                });
-                                            },
-                                        )
-                                    },
-                                )
-                                .keys(move || {
-                                    rows.with(|rows| {
-                                        rows.iter().map(|row| row.id.get()).collect::<Vec<_>>()
-                                    })
-                                })
-                                .estimated_item_size(if is_desktop() {
-                                    ui::MessageRowData::DESKTOP_HEIGHT
-                                } else {
-                                    px(64.0)
-                                })
-                                .viewport(ListViewport::Parent)
-                                .load_more_threshold(0.5)
-                                .on_load_more(advance),
-                            )
-                    },
+                    move || view().gap_1().child(heading()).child(content()),
                 ))
                 .child(when(
-                    move || page.loading(),
+                    move || page.loading() && (expanded.get() || count.get() == 0),
                     || ui::loading_banner("mail.thread.loading"),
                 ))
                 .child(when(failed, move || {
                     ui::retry_state(failed_label, move || page.refetch())
                 }))
                 .child(when(
-                    move || !page.loading() && !failed() && more(),
+                    move || expanded.get() && !page.loading() && !failed() && more(),
                     move || {
                         ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
                             .on_press(advance)
@@ -293,6 +308,54 @@ fn history(
         },
     )
     .into_element()
+}
+
+/// How many of the sender's other messages one page brings.
+const SENDER_PAGE: u32 = 10;
+
+/// What the history shows of the message at `index` in `rows`: its
+/// envelope, not its text.
+fn history_data(
+    store: Store,
+    rows: Signal<Vec<MessageSummary>>,
+    index: impl Fn() -> usize + 'static,
+) -> Memo<ui::MessageRowData> {
+    computed(move || {
+        rows.with(|rows| {
+            rows.get(index())
+                .map_or_else(ui::MessageRowData::default, |message| {
+                    let mut data = message_row_data(store, message, message.from.as_ref(), false);
+                    data.preview = None;
+                    data
+                })
+        })
+    })
+}
+
+/// Opens the message at `index` in `rows`.
+fn open_at(rows: Signal<Vec<MessageSummary>>, index: usize, select: impl Fn(&MessageSummary)) {
+    rows.with_untracked(|rows| {
+        if let Some(message) = rows.get(index) {
+            select(message);
+        }
+    });
+}
+
+/// The history row of the message at `index` in `rows`, opening it on press.
+/// Without a text line it is only as tall as its envelope, which its list
+/// estimates.
+fn history_row(
+    store: Store,
+    rows: Signal<Vec<MessageSummary>>,
+    index: impl Fn() -> usize + Copy + 'static,
+    separated: impl Fn() -> bool + Copy + 'static,
+    select: impl Fn(&MessageSummary) + Copy + 'static,
+) -> ButtonElement {
+    let data = history_data(store, rows, index);
+    ui::message_row(data, || false, separated, None)
+        .min_h(ui::MessageRowData::envelope_height())
+        .accessibility_label(move || data.with(|value| Some(value.subject.clone())))
+        .on_press(move || open_at(rows, index(), select))
 }
 
 fn server_actions(

@@ -305,7 +305,39 @@ fn sender_history_pages_independent_subjects_only_within_the_open_account() {
     }
     let mut app = desktop(dir.path());
     let first = "id:mail-sender-history >> role:button[Invoice 23]";
+    let fifth = "id:mail-sender-history >> role:button[Invoice 19]";
+    let more = "id:mail-sender-history >> role:button[Load more]";
     app.wait_for(first).unwrap();
+    // The pile shows the newest message and three pages behind it until it
+    // is spread.
+    for page in ["Invoice 22", "Invoice 21", "Invoice 20"] {
+        app.wait_for(&format!("id:mail-sender-history >> role:button[{page}]"))
+            .unwrap();
+    }
+    assert!(!app.screen().matches(fifth).unwrap());
+    assert!(!app.screen().matches(more).unwrap());
+    app.press("id:mail-sender-history >> role:button[Show all]")
+        .unwrap();
+    app.wait_for(fifth).unwrap();
+    // Reaching the end of a page does not bring the next one by itself.
+    let last = "id:mail-sender-history >> role:button[Invoice 14]";
+    app.scroll(last, px(5000.0)).unwrap();
+    app.settle();
+    assert!(
+        !app.screen()
+            .matches("id:mail-sender-history >> role:button[Invoice 13]")
+            .unwrap()
+    );
+    // Pages of ten: 23–14, 13–04, then 03–01 and no further page.
+    app.press(more).unwrap();
+    app.wait_for("id:mail-sender-history >> role:button[Invoice 13]")
+        .unwrap();
+    app.wait_for(more).unwrap();
+    app.press(more).unwrap();
+    let oldest = "id:mail-sender-history >> role:button[Invoice 01]";
+    app.scroll(last, px(5000.0)).unwrap();
+    app.wait_for(oldest).unwrap();
+    app.wait_for_gone(more, Duration::from_secs(3)).unwrap();
     for excluded in ["New order", "Another address", "Private invoice"] {
         assert!(
             !app.screen()
@@ -315,10 +347,6 @@ fn sender_history_pages_independent_subjects_only_within_the_open_account() {
                 .unwrap()
         );
     }
-    app.scroll(first, px(5000.0)).unwrap();
-    let oldest = "id:mail-sender-history >> role:button[Invoice 01]";
-    app.wait_for(oldest).unwrap();
-    app.scroll(oldest, px(5000.0)).unwrap();
     app.press(oldest).unwrap();
     app.wait_for("Older invoice.").unwrap();
     app.wait_for("id:mail-sender-history >> role:button[New order]")
@@ -392,6 +420,62 @@ fn conversation_scrolls_through_pages_and_retries_only_the_failed_page() -> Resu
 }
 
 #[test]
+fn conversation_rows_never_shorten_the_reader_as_they_lay_out() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        let sent = folder(&mut db, owner, MailboxRole::Sent, "Sent");
+        let mut current = message(41, "Latest report", "Current report body.", true);
+        current.links.message_id = Some("current@example.org".into());
+        db.insert_messages(inbox, vec![current]).unwrap();
+        let history = (1..=40)
+            .map(|uid| {
+                let mut row = message(
+                    uid,
+                    &format!("Report {uid:02}"),
+                    &format!("Body {uid:02}."),
+                    true,
+                );
+                row.links.references = vec!["current@example.org".into()];
+                row
+            })
+            .collect();
+        db.insert_messages(sent, history).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let oldest = "id:mail-conversation >> role:button[Report 01]";
+    app.wait_for("id:mail-conversation >> role:button[Report 40]")?;
+    // Rows laid out shorter than estimated would shorten the reader under a
+    // scroll near its end and pull it back.
+    let length = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| node.test_id.as_deref() == Some("reader-scroll"))
+            .and_then(|node| node.scroll?.content_size)
+            .map(|size| size.height)
+    };
+    let mut last = length(&app);
+    for _ in 0..60 {
+        if app.screen().matches(oldest)? {
+            return Ok(());
+        }
+        // At the end while the next page loads: wait for it.
+        if app.scroll("id:reader-scroll", px(400.0)).is_err() {
+            app.idle(Duration::from_millis(200))?;
+        }
+        let now = length(&app);
+        if now < last {
+            return Err(format!("the reader shortened from {last:?} to {now:?}"));
+        }
+        last = now;
+    }
+    Err("never reached the oldest message of the conversation".into())
+}
+
+#[test]
 fn old_sender_mail_keeps_inbox_order_and_starts_at_the_top() -> Result<(), String> {
     let dir = tempdir().unwrap();
     {
@@ -422,8 +506,13 @@ fn old_sender_mail_keeps_inbox_order_and_starts_at_the_top() -> Result<(), Strin
         Ok(header.bounds.origin.y - scroll.bounds.origin.y)
     };
     let inset = header_inset(&app, title)?;
-    app.scroll(first, px(5000.0))?;
+    app.press("id:mail-sender-history >> role:button[Show all]")?;
+    let more = "id:mail-sender-history >> role:button[Load more]";
+    app.wait_for(more)?;
+    app.scroll(more, px(5000.0))?;
+    app.press(more)?;
     app.wait_for(old)?;
+    app.scroll(old, px(5000.0))?;
     app.press(old)?;
     app.wait_for("Report 1.")?;
     assert_eq!(app.screen().layout(top)?.unwrap().bounds, before);
@@ -744,7 +833,10 @@ fn moving_the_selected_batch_message_advances_the_split_reader() {
     app.wait_for(SELECT).unwrap();
     app.wait_for("id:pane-reader >> text:Results from night one.")
         .unwrap();
-    app.wait_for("id:mail-sender-history >> role:button[Second survey]")
+    // A page behind the pile's top card opens its message by its line.
+    app.press("id:mail-sender-history >> role:button[Second survey]")
+        .unwrap();
+    app.wait_for("id:pane-reader >> text:Results from night two.")
         .unwrap();
 }
 

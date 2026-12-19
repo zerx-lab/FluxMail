@@ -2,15 +2,19 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use nsh_base::{ButtonElement, checkbox, theme};
+use nsh_base::{ButtonElement, button, checkbox, theme};
 use nsh_core::{AccessibilityValue, TouchEvent, TouchPhase, drag::DragValue, prelude::*};
 
 use super::{
     avatar::list_avatar,
     icon::{Icon, IconSize, icon},
     list::selectable_row,
+    motion::{FAST_MS, RISE_SM, rise_in, settle},
     split::drag_card,
-    tokens::{GUTTER, HAIRLINE, LIST_AVATAR_SIZE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT},
+    tokens::{
+        GUTTER, HAIRLINE, LIST_AVATAR_SIZE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT,
+        surface_radius,
+    },
     tooltip::tip,
 };
 use crate::i18n::tr;
@@ -43,6 +47,16 @@ impl MessageRowData {
     /// The height a desktop mailbox row reserves, shared with the virtual
     /// list's estimated item size so virtualization matches the rendered rows.
     pub(crate) const DESKTOP_HEIGHT: Points = MESSAGE_ROW_HEIGHT;
+
+    /// The least height of a row without its text line (sender and date,
+    /// then subject): a touch row before its text arrives, and a history
+    /// row in the reader. These rows reserve it and their lists estimate
+    /// unmeasured rows at it, so measuring a row can only lengthen a list.
+    /// An estimate above the rows shortens the list as they lay out, and
+    /// pulls a scroll near its end back.
+    pub(crate) fn envelope_height() -> Points {
+        if is_desktop() { px(64.0) } else { px(70.0) }
+    }
 }
 
 /// The color of a star, the theme's `star` where it sets one.
@@ -108,7 +122,11 @@ pub(crate) fn message_row(
         .justify_start()
         .gap(AVATAR_GAP)
         .py_2p5()
-        .when(desktop, |row| row.min_h(MessageRowData::DESKTOP_HEIGHT))
+        .min_h(if desktop {
+            MessageRowData::DESKTOP_HEIGHT
+        } else {
+            MessageRowData::envelope_height()
+        })
         .child(avatar);
 
     let lines = view()
@@ -248,6 +266,137 @@ fn star(data: Memo<MessageRowData>) -> impl IntoElement {
         move || data.with(|data| data.starred),
         || icon(Icon::StarFilled, IconSize::Sm).text_color(star_color),
     )
+}
+
+/// Pages a pile shows behind its top card at most.
+pub(crate) const STACK_PAGES: u8 = 3;
+
+/// How much of each page behind the top card shows above it: one line.
+const PAGE_PEEK: f32 = 30.0;
+
+/// How much narrower each page is on either side than the one in front.
+const PAGE_INSET: f32 = 14.0;
+
+/// How far each page reaches under the one in front, hiding its lower
+/// corners there.
+const PAGE_TUCK: f32 = 12.0;
+
+/// How far a page lifts under the pointer, as if picked up by its edge.
+const PAGE_LIFT: f32 = 3.0;
+
+/// How much each page's line fades with depth, so the pile recedes.
+const PAGE_FADE: f32 = 0.18;
+
+/// The top card's place in the pile's stacking order; pages sit below it.
+const TOP_Z: i32 = 10;
+
+/// A bordered card of message rows, on the reading pane's own surface.
+fn mail_card() -> View {
+    view()
+        .rounded(surface_radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .py_1()
+}
+
+/// Messages piled like the pages of a book: `top` (the newest message's
+/// row) on a raised card in front, and behind it up to [`STACK_PAGES`]
+/// older messages (`page`, given a depth from 1) receding downward, each
+/// narrower and fainter, with one line of it showing below the page in
+/// front. `behind` counts the messages there are behind the top one.
+pub(crate) fn mail_stack(
+    behind: impl Fn() -> usize + Copy + 'static,
+    page: impl Fn(usize) -> ButtonElement + Copy + 'static,
+    top: impl IntoElement,
+) -> View {
+    let shown = move || u8::try_from(behind()).map_or(STACK_PAGES, |count| count.min(STACK_PAGES));
+    // The top card stays in the flow above the pages' lines. Each page
+    // tucks under the one in front, so only its line shows and a press on
+    // the line reaches it.
+    let mut pile = view().relative().child(
+        mail_card()
+            .z_index(TOP_Z)
+            .shadow_sm()
+            .mb(move || px(PAGE_PEEK * f32::from(shown())))
+            .child(top),
+    );
+    for depth in 1..=STACK_PAGES {
+        let inset = px(PAGE_INSET * f32::from(depth));
+        pile = pile.child(when(
+            move || shown() >= depth,
+            move || {
+                page(usize::from(depth))
+                    .absolute()
+                    .z_index(TOP_Z - i32::from(depth))
+                    .bottom(move || px(PAGE_PEEK * f32::from(shown().saturating_sub(depth))))
+                    .left(inset)
+                    .right(inset)
+                    .h(px(PAGE_PEEK + PAGE_TUCK))
+            },
+        ));
+    }
+    pile
+}
+
+/// A page behind the top card of a pile, `depth` pages back: a card whose
+/// bottom line shows the message's correspondent, subject and date, lifting
+/// out a little under the pointer.
+pub(crate) fn mail_page(data: Memo<MessageRowData>, depth: usize) -> ButtonElement {
+    let reduced = reduce_motion();
+    let fade =
+        u8::try_from(depth).map_or(0.0, |depth| (1.0 - PAGE_FADE * f32::from(depth)).max(0.0));
+    let line = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(PAGE_PEEK))
+        .px_3()
+        .opacity(fade)
+        .child(
+            text(move || data.with(|data| data.correspondent.clone()))
+                .max_w(CORRESPONDENT_WIDTH)
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || data.with(|data| data.subject.clone()))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(row_date(data).flex_shrink(0.0));
+    settle(button(), reduced)
+        .justify_end()
+        .rounded(surface_radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .hover(move |s| {
+            let s = s.border_color(move || theme().ring);
+            if reduced {
+                s
+            } else {
+                s.translate_y(px(PAGE_LIFT))
+            }
+        })
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || data.with(|data| Some(data.subject.clone())))
+        .child(line)
+}
+
+/// The pile spread out: every row of `rows` on one card, rising in where
+/// the pile was.
+pub(crate) fn mail_spread(rows: impl IntoElement) -> View {
+    mail_card()
+        .when(!reduce_motion(), |card| {
+            card.bind_motion(&motion().entering(rise_in(RISE_SM, FAST_MS, 0.0)))
+        })
+        .child(rows)
 }
 
 /// A quiet band above the first row of a date group in the list.

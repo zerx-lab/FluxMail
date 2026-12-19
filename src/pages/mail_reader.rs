@@ -24,7 +24,7 @@ use nsh_core::{
 };
 
 use super::{
-    mail_list::{MailWorkspace, ensure_mail_workspace},
+    mail_list::{ensure_mail_workspace, reader_handle, split_options},
     people::{
         card_address, display_header, display_mailbox_address, mailbox_label, person_card,
         person_card_with_trigger,
@@ -718,21 +718,7 @@ fn selected_message(
     let translate_now = move || trigger_translate(prefs.translation().target.resolved_code());
     let has_translation = move || translated.with(Option::is_some);
     let (unsubscribe, notices) = actions::notices(store, id, body);
-    let split = use_context::<MailWorkspace>().map(|ws| ws.split);
-    let open_beside = dynamic(move || {
-        let split = split?;
-        split.can_keep_beside(id).then(|| {
-            ui::menu_item(
-                Some(Icon::Columns),
-                tr("mail.reader.open_beside"),
-                move || {
-                    split.keep_beside(id);
-                },
-            )
-        })
-    });
-    let reading_options = ui::trailing_menu(styled::reading_options_trigger())
-        .child(open_beside)
+    let reading_options = split_options(ui::trailing_menu(styled::reading_options_trigger()), id)
         .child(unsubscribe)
         .child(
             ui::menu_item(
@@ -838,14 +824,16 @@ fn selected_message(
     view()
         .flex_1()
         .min_h(px(0.0))
-        .child(
+        .child(reader_handle(
             styled::toolbar()
                 .child(respond)
                 .child(file)
                 .child(mark)
                 .child(inspect)
                 .child(extensions.render_slot_with(SlotId::ReaderActions, message_ctx)),
-        )
+            selected,
+            id,
+        ))
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
         // NSH reconciles unkeyed native nodes across dynamic rebuilds. A
         // different document must not inherit scroll offset or WebView state.
@@ -1626,13 +1614,29 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
                     return;
                 };
                 match message {
-                    BridgeMessage::Layout { width, height } => {
+                    BridgeMessage::Layout {
+                        width,
+                        height,
+                        complete,
+                    } => {
+                        // A page whose images are still loading only grows.
+                        // Until it completes, keep the taller height shown
+                        // (a reopened message's last one, a reload's
+                        // previous page): shrinking first would pull a
+                        // reader already scrolled into it back.
+                        let height = if complete {
+                            height
+                        } else {
+                            height.max(web_height.get_untracked())
+                        };
                         batch(|| {
                             extent.set(width);
                             web_height.set(height);
                             web_ready.set(true);
                         });
-                        store.remember_body_height(id, height);
+                        if complete {
+                            store.remember_body_height(id, height);
+                        }
                     }
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {

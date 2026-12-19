@@ -8,15 +8,13 @@ use serde::{Deserialize, Serialize};
 const KEY: &str = "fluxmail.columns";
 const MAIL_LIST_ONLY_KEY: &str = "fluxmail.mailListOnly";
 
-/// The widths of the columns before the reading pane, in points, and the
-/// share of a split reading pane its start side takes: `None` for one the
-/// person has not resized, which opens at the app's default.
+/// The widths of the columns before the reading pane, in points: `None`
+/// for one the person has not resized, which opens at the app's default.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ColumnWidths {
     pub(crate) sidebar: Option<f32>,
     pub(crate) list: Option<f32>,
-    pub(crate) split: Option<f32>,
 }
 
 impl ColumnWidths {
@@ -27,9 +25,6 @@ impl ColumnWidths {
         Self {
             sidebar: usable(self.sidebar),
             list: usable(self.list),
-            split: self
-                .split
-                .filter(|share| share.is_finite() && *share > 0.0 && *share < 1.0),
         }
     }
 }
@@ -104,16 +99,15 @@ mod tests {
 
     #[test]
     fn widths_no_column_can_take_open_at_the_default() {
-        let saved: ColumnWidths =
-            serde_json::from_str(r#"{"sidebar":-4,"list":0,"split":1.5}"#).unwrap();
+        let saved: ColumnWidths = serde_json::from_str(r#"{"sidebar":-4,"list":0}"#).unwrap();
         assert_eq!(saved.sanitized(), ColumnWidths::default());
+        // A share an earlier split reading pane kept is no width.
         let saved: ColumnWidths = serde_json::from_str(r#"{"sidebar":280.5,"split":0.4}"#).unwrap();
         assert_eq!(
             saved.sanitized(),
             ColumnWidths {
                 sidebar: Some(280.5),
                 list: None,
-                split: Some(0.4),
             }
         );
     }

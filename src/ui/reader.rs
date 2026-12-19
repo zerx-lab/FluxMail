@@ -147,8 +147,8 @@ fn reading_column() -> View {
     view().w_full().max_w(READING_MAX_WIDTH).self_center()
 }
 
-/// One vertical scroll owner for the whole message. Only the sender's HTML
-/// can use the extra width outside the centered text column.
+/// One vertical scroll owner for the whole message. The sender's HTML and
+/// the history below it use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents.
 pub(crate) fn message(
     hovered: Signal<Option<SharedString>>,
@@ -175,7 +175,7 @@ pub(crate) fn message(
                     .flex_grow(1.0)
                     .gap_4()
                     .child(body)
-                    .child(reading_column().child(conversation)),
+                    .child(conversation),
             ),
     );
     view()

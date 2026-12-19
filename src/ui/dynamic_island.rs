@@ -331,7 +331,7 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
             .current_alert()
             .map_or_else(SharedString::default, |a| a.subtitle())
     };
-    let avatar = island_avatar(sender_name);
+    let avatar = island_avatar(sender_name, move || alerts.sender_picture());
 
     let open = button()
         .test_id("dynamic-island-header")
@@ -686,8 +686,13 @@ fn sent_pill() -> impl IntoElement {
         )
 }
 
-fn island_avatar(name: impl Fn() -> String + Copy + 'static) -> impl IntoElement {
+fn island_avatar(
+    name: impl Fn() -> String + Copy + 'static,
+    picture: impl Fn() -> Option<nsh_core::element::ImageSrc> + 'static,
+) -> impl IntoElement {
     base_avatar()
+        .src(picture)
+        .image_class(|| Some(SharedString::from("object-cover")))
         .name(move || Some(SharedString::from(name())))
         .accessibility_label(|| Some(SharedString::default()))
         .size(ISLAND_AVATAR_SIZE)

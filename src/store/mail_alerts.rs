@@ -12,9 +12,9 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ComposeId, Event, FlagChange, MailboxId, MailboxRole, MessageId, MessageScope,
-    MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
-    VerificationCode,
+    AccountId, ComposeId, Event, FlagChange, JunkState, MailboxId, MailboxRole, MessageId,
+    MessageScope, MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest,
+    QuoteStyle, VerificationCode,
 };
 use nsh_core::{
     notifications::{Notification, NotificationPermission},
@@ -64,6 +64,9 @@ pub(crate) struct IncomingMailAlert {
     pub(crate) preview: Option<SharedString>,
     pub(crate) is_vip: bool,
     pub(crate) phishing: bool,
+    /// The sender may show their domain's logo or site icon: the message
+    /// has a `From` and is neither marked junk nor phishing.
+    pub(crate) domain_pictures: bool,
     pub(crate) verification: Option<VerificationCode>,
 }
 
@@ -107,6 +110,9 @@ impl IncomingMailAlert {
             preview,
             is_vip,
             phishing: summary.phishing(),
+            domain_pictures: summary.from.is_some()
+                && summary.junk_state() != JunkState::Junk
+                && !summary.phishing(),
             verification: None,
         }
     }
@@ -128,6 +134,7 @@ impl IncomingMailAlert {
             preview: None,
             is_vip: false,
             phishing: false,
+            domain_pictures: false,
             verification: None,
         }
     }
@@ -315,6 +322,20 @@ impl MailAlerts {
     /// Active alert shown in the Dynamic Island (tracked).
     pub(crate) fn current_alert(self) -> Option<IncomingMailAlert> {
         self.alert.get()
+    }
+
+    /// The current sender's picture as the mail list shows it: their
+    /// contact's photo, else their domain's logo or site icon (tracked).
+    pub(crate) fn sender_picture(self) -> Option<nsh_core::element::ImageSrc> {
+        let (address, domain_pictures, mailbox) = self.alert.with(|alert| {
+            alert
+                .as_ref()
+                .map(|a| (a.sender_address.clone(), a.domain_pictures, a.mailbox_id))
+        })?;
+        let domain_pictures =
+            domain_pictures && !mailbox.is_some_and(|mailbox| self.store.is_junk_folder(mailbox));
+        self.store
+            .avatar(&address, domain_pictures, self.prefs.site_icons())
     }
 
     /// Signal holding the current quick-reply input text.

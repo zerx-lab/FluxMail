@@ -152,8 +152,17 @@ pub(crate) enum LinkDecision {
 /// Messages posted by [`READER_BRIDGE_JS`] through `window.nsh.postMessage`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BridgeMessage {
-    Layout { width: f32, height: f32 },
-    Link { href: String, text: String },
+    /// `complete`: the document and its images finished loading. Before
+    /// that, images still loading only add height.
+    Layout {
+        width: f32,
+        height: f32,
+        complete: bool,
+    },
+    Link {
+        href: String,
+        text: String,
+    },
     Hover(Option<String>),
 }
 
@@ -201,14 +210,17 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
   // Never feed that expanded WebView width back into the fit calculation.
   var viewport = document.documentElement.clientWidth;
   var minScale = 'zoom' in root.style ? 0.8 : 1;
-  var extent = 0, scale = 1, lastWidth = -1, lastHeight = 0, pending = false;
+  var extent = 0, scale = 1, lastWidth = -1, lastHeight = 0, lastComplete = false, pending = false;
   function reportSize() {
     if (pending || !viewport) return;
     var height = Math.ceil(Math.max(1, root.getBoundingClientRect().height, root.scrollHeight * scale));
-    if (height !== lastHeight || extent !== lastWidth) {
+    // Until its images load, the page is shorter than it will be.
+    var complete = document.readyState === 'complete';
+    if (height !== lastHeight || extent !== lastWidth || complete !== lastComplete) {
       lastHeight = height;
       lastWidth = extent;
-      post({ type: 'layout', width: extent, height: height });
+      lastComplete = complete;
+      post({ type: 'layout', width: extent, height: height, complete: complete });
     }
   }
   function fit() {
@@ -284,6 +296,7 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
   if (typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(reportSize).observe(root);
   }
+  window.addEventListener('load', reportSize);
   window.addEventListener('resize', function () {
     if (!viewport) {
       viewport = document.documentElement.clientWidth;
@@ -303,6 +316,7 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
         "layout" => {
             let width = value.get("width")?.as_f64()?;
             let height = value.get("height")?.as_f64()?;
+            let complete = value.get("complete")?.as_bool()?;
             if !width.is_finite() || width < 0.0 || !height.is_finite() || height <= 0.0 {
                 return None;
             }
@@ -314,6 +328,7 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
             let layout = BridgeMessage::Layout {
                 width: width.min(200_000.0) as f32,
                 height: height.clamp(24.0, 200_000.0) as f32,
+                complete,
             };
             Some(layout)
         }
@@ -1714,25 +1729,27 @@ mod tests {
     #[test]
     fn bridge_messages_parse_safely() {
         assert_eq!(
-            parse_bridge_message(r#"{"type":"layout","width":0,"height":420}"#),
+            parse_bridge_message(r#"{"type":"layout","width":0,"height":420,"complete":false}"#),
             Some(BridgeMessage::Layout {
                 width: 0.0,
                 height: 420.0,
+                complete: false,
             })
         );
         assert_eq!(
-            parse_bridge_message(r#"{"type":"layout","width":1e12,"height":1}"#),
+            parse_bridge_message(r#"{"type":"layout","width":1e12,"height":1,"complete":true}"#),
             Some(BridgeMessage::Layout {
                 width: 200_000.0,
                 height: 24.0,
+                complete: true,
             })
         );
         assert_eq!(
-            parse_bridge_message(r#"{"type":"layout","width":-1,"height":420}"#),
+            parse_bridge_message(r#"{"type":"layout","width":-1,"height":420,"complete":true}"#),
             None
         );
         assert_eq!(
-            parse_bridge_message(r#"{"type":"layout","width":500,"height":0}"#),
+            parse_bridge_message(r#"{"type":"layout","width":500,"height":0,"complete":true}"#),
             None
         );
         assert_eq!(

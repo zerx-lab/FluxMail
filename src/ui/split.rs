@@ -1,90 +1,83 @@
-//! The desktop reading pane split in two: where a dragged message would
-//! open while it hovers the pane, the bar over the message kept beside the
-//! selected one, and the card that follows the pointer while a message
-//! drags.
+//! The desktop reading pane's grid while a message drags over it: where
+//! a drop would put the message, and the card that follows the pointer.
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{
-    button::header_button,
     icon::{Icon, IconSize, icon},
-    motion::{ENTER_SCALE, FAST_MS, fade_in, settle},
-    tokens::{GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, surface_radius},
+    motion::{FAST_MS, fade_in, settle},
+    pane_grid::{Edge, PaneRect, Zone},
+    tokens::{HAIRLINE, surface_radius},
 };
 use crate::i18n::tr;
 
-/// The side of the reading pane a dragged message would open in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DropSide {
-    /// Where the selected message reads: the drop selects it.
-    Selected,
-    /// Beside it: the drop keeps it there.
-    Beside,
-}
+/// How far the drop zone keeps from the edges of the part it covers.
+const ZONE_INSET: f32 = 8.0;
 
-/// How far the drop zones keep from the pane's edges and from each other.
-const ZONE_INSET: Points = px(8.0);
-
-/// The wash a zone takes while a drop there would open the message.
+/// The wash the drop zone takes.
 const ZONE_WASH: f32 = 0.08;
 
-/// Over the reading pane while a message drags over it: its two sides,
-/// the start one `share` (tracked) of the width, the one `over` names
-/// (tracked) lit and labelled with what a drop there does. It takes no
-/// pointer: the pane under it stays the drop destination.
+/// Over the reading pane while a message drags over it: the part of it a
+/// drop gives the message and where that is (`over`, tracked; none while
+/// a drop would do nothing), outlined and labelled. It takes no pointer:
+/// the pane under it stays the drop destination.
 pub(crate) fn drop_overlay(
-    share: impl Fn() -> f32 + Copy + 'static,
-    over: impl Fn() -> Option<DropSide> + Copy + 'static,
+    over: impl Fn() -> Option<(PaneRect, Zone)> + Copy + 'static,
 ) -> impl IntoElement {
     when(
         move || over().is_some(),
         move || {
             let reduced = reduce_motion();
+            let target = computed(move || over().unwrap_or((PaneRect::default(), Zone::Center)));
+            let rect = move || {
+                let (rect, _) = target.get();
+                PaneRect {
+                    x: rect.x + ZONE_INSET,
+                    y: rect.y + ZONE_INSET,
+                    width: (rect.width - ZONE_INSET * 2.0).max(0.0),
+                    height: (rect.height - ZONE_INSET * 2.0).max(0.0),
+                }
+            };
+            let zone = settle(view(), reduced)
+                .test_id("reader-drop-zone")
+                .absolute()
+                .left(move || px(rect().x))
+                .top(move || px(rect().y))
+                .w(move || px(rect().width))
+                .h(move || px(rect().height))
+                .items_center()
+                .justify_center()
+                .rounded(surface_radius)
+                .border(px(1.5))
+                .border_dashed()
+                .border_color(move || theme().primary.opacity(0.7))
+                .bg(move || theme().primary.opacity(ZONE_WASH))
+                .child(dynamic(move || drop_badge(target.get().1)));
             view()
                 .test_id("reader-drop-overlay")
                 .absolute()
                 .inset_0()
-                .flex_row()
-                .p(ZONE_INSET)
-                .gap(ZONE_INSET)
                 .pointer_events(PointerEvents::None)
                 .bg(move || theme().background.opacity(0.6))
                 .when(!reduced, |overlay| {
                     overlay.bind_motion(&motion().entering(fade_in(FAST_MS)))
                 })
-                .child(drop_zone(
-                    DropSide::Selected,
-                    share,
-                    over,
-                    Icon::MailOpen,
-                    "mail.split.drop_here",
-                    reduced,
-                ))
-                .child(drop_zone(
-                    DropSide::Beside,
-                    move || 1.0 - share(),
-                    over,
-                    Icon::Columns,
-                    "mail.split.drop_beside",
-                    reduced,
-                ))
+                .child(zone)
         },
     )
 }
 
-/// One side of [`drop_overlay`]: a dashed outline, filled and labelled
-/// while the pointer is over it.
-fn drop_zone(
-    side: DropSide,
-    grow: impl Fn() -> f32 + 'static,
-    over: impl Fn() -> Option<DropSide> + Copy + 'static,
-    glyph: Icon,
-    label: &'static str,
-    reduced: bool,
-) -> View {
-    let lit = move || over() == Some(side);
-    let badge = settle(view(), reduced)
+/// The label in the drop zone: where a drop in `zone` puts the message.
+fn drop_badge(zone: Zone) -> View {
+    let (glyph, label) = match zone {
+        Zone::Center => (Icon::MailOpen, "mail.split.drop_here"),
+        Zone::Edge(Edge::Left) => (Icon::Columns, "mail.split.drop_left"),
+        Zone::Edge(Edge::Right) => (Icon::Columns, "mail.split.drop_right"),
+        Zone::Edge(Edge::Top) => (Icon::Rows, "mail.split.drop_top"),
+        Zone::Edge(Edge::Bottom) => (Icon::Rows, "mail.split.drop_bottom"),
+    };
+    view()
         .flex_row()
         .items_center()
         .gap_2()
@@ -95,74 +88,13 @@ fn drop_zone(
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .shadow_md()
-        .opacity(move || if lit() { 1.0_f32 } else { 0.0 })
-        .scale(move || if lit() { 1.0_f32 } else { ENTER_SCALE })
         .child(icon(glyph, IconSize::Md).text_color(move || theme().primary))
         .child(
             text(tr(label))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().popover_foreground),
-        );
-    settle(view(), reduced)
-        .test_id(match side {
-            DropSide::Selected => "reader-drop-selected",
-            DropSide::Beside => "reader-drop-beside",
-        })
-        .flex_1()
-        .flex_grow(grow)
-        .min_w(px(0.0))
-        .items_center()
-        .justify_center()
-        .rounded(surface_radius)
-        .border(px(1.5))
-        .border_dashed()
-        .border_color(move || {
-            if lit() {
-                theme().primary.opacity(0.7)
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if lit() {
-                theme().primary.opacity(ZONE_WASH)
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .child(badge)
-}
-
-/// The band over the message kept beside the selected one: its subject
-/// (tracked), and the commands that swap the two and close the side.
-pub(crate) fn beside_header(
-    subject: impl Fn() -> SharedString + 'static,
-    on_swap: impl Fn() + 'static,
-    on_close: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .min_h(PANE_HEADER_HEIGHT)
-        .pl(GUTTER)
-        .pr_2()
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
-        .child(icon(Icon::Columns, IconSize::Md).text_color(move || theme().muted_foreground))
-        .child(
-            text(subject)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
         )
-        .child(header_button(Icon::ArrowLeftRight, "mail.split.swap", || false).on_press(on_swap))
-        .child(header_button(Icon::Close, "mail.split.close", || false).on_press(on_close))
 }
 
 /// The card that follows the pointer while a message drags: its subject

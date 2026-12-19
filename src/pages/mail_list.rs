@@ -13,7 +13,7 @@ mod split;
 
 pub(super) use conversation::conversation;
 use split::ReaderSplit;
-pub(super) use split::split_reader_surface;
+pub(super) use split::{reader_handle, split_options, split_reader_surface};
 
 use fluxmail_proto::{
     AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, Mailbox as Folder,
@@ -549,17 +549,20 @@ impl MailList {
                 let rows = page.as_ref().map_or(&[][..], |page| page.rows.as_slice());
                 // In list-only mode a notification's exact destination must
                 // still be reachable after closing its standalone reader tab.
+                // It stays first while detached: a page loading beneath it
+                // must not carry it out of view.
                 let destination = layout
                     .is_some_and(ColumnLayout::mail_list_only)
                     .then(|| detached.get())
-                    .flatten()
-                    .filter(|target| !rows.iter().any(|row| row.id == target.id));
+                    .flatten();
+                let pinned = destination.as_ref().map(|target| target.id);
                 destination
                     .into_iter()
                     .chain(
                         rows.iter()
                             .filter(|row| {
-                                selected_id == Some(row.id) || current_filter.matches(row)
+                                pinned != Some(row.id)
+                                    && (selected_id == Some(row.id) || current_filter.matches(row))
                             })
                             .cloned(),
                     )
@@ -1582,7 +1585,7 @@ fn rows(
     } else if is_desktop() {
         ui::MessageRowData::DESKTOP_HEIGHT
     } else {
-        px(104.0)
+        ui::MessageRowData::envelope_height()
     })
     .refreshing(pulling)
     .on_refresh(on_pull)
@@ -1596,6 +1599,10 @@ fn rows(
     // Reaching the end of the whole mailbox's rows shows the next ones. A
     // filter that hides most rows keeps to the command under the list:
     // its few rows always sit at the end, and would walk the whole cache.
+    // A fling glides on for several screens while the next page loads; one
+    // asked for three screens ahead arrives before the glide meets the end,
+    // which would spring it back from rows that are still coming.
+    .load_more_threshold(3.0)
     .on_load_more(move || {
         if list.filter.get_untracked() == Filter::All {
             list.load_more();
@@ -1611,10 +1618,17 @@ fn rows(
             None => rows.into_element(),
         })
         .child(when(show_top, move || {
+            // It floats over rows: an opaque surface keeps the arrow
+            // readable on any row, not only under the pointer.
             ui::reader::toolbar_group()
                 .absolute()
                 .right(ui::GUTTER)
                 .bottom(ui::GUTTER)
+                .rounded_full()
+                .bg(move || nsh_base::theme().popover)
+                .border(ui::HAIRLINE)
+                .border_color(move || nsh_base::theme().border)
+                .shadow_sm()
                 .child(
                     ui::header_button(Icon::ArrowUp, "mail.back_to_top", || false)
                         .on_press(move || list_ref.scroll_to_offset(px(0.0), !reduce_motion())),

@@ -91,8 +91,12 @@ pub enum Icon {
     Sparkles,
     /// Two panes side by side: the reading pane split.
     Columns,
-    /// Two arrows pointing apart: swap two places.
-    ArrowLeftRight,
+    /// Two panes one above the other: the reading pane split stacked.
+    Rows,
+    /// Arrows out to two corners: a pane filling its grid.
+    Maximize,
+    /// Arrows in from two corners: the grid's panes back in their places.
+    Minimize,
 }
 
 /// How large an icon draws.
@@ -321,8 +325,12 @@ fn paths(icon: Icon) -> &'static str {
         }
         Icon::ChevronLeft => r#"<path d="m15 18-6-6 6-6"/>"#,
         Icon::Columns => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#,
-        Icon::ArrowLeftRight => {
-            r#"<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/>"#
+        Icon::Rows => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/>"#,
+        Icon::Maximize => {
+            r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#
+        }
+        Icon::Minimize => {
+            r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#
         }
         Icon::Sparkles => {
             r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/>"#
