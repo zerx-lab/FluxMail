@@ -4,8 +4,10 @@
 //! The icon is fetched from the domain's own site (or its parents', up to
 //! the last two labels) through the host's [`CertificateFetcher`], which
 //! keeps requests out of the person's own network and bounds their size and
-//! time. Only PNG and JPEG are kept; an ICO file gives its largest PNG
-//! image. What a domain showed is kept and asked again after a while.
+//! time. PNG and JPEG are kept as they are; ICO, BMP, GIF, WebP and SVG
+//! icons, and those a page inlines as `data:` URLs, are re-encoded as PNG
+//! of at most [`ICON_SIDE`] pixels a side. What a domain showed is kept and
+//! asked again after a while.
 //!
 //! Fetching runs on a few short-lived threads that drain a queue, so that
 //! neither a request nor a sync round waits on a slow site. The domains of
@@ -44,6 +46,13 @@ const MAX_PAGE: usize = 512 * 1024;
 const FETCHERS: usize = 4;
 /// How many domains one round's arrivals queue at most.
 const DOMAINS_PER_ROUND: usize = 16;
+/// The largest side of a re-encoded icon, in pixels: a larger image is
+/// scaled down, an SVG is drawn at this size.
+const ICON_SIDE: u16 = 256;
+/// The largest image decoded, in pixels a side.
+const MAX_DECODED_SIDE: u32 = 4096;
+/// The most memory one decoding may take, in bytes.
+const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The domains waiting for their icon, and those being fetched.
 #[derive(Default)]
@@ -334,7 +343,12 @@ fn find_icon(
             }
         }
         for url in urls {
-            if let Some(icon) = fetch(&url).and_then(icon_of) {
+            let body = if url.starts_with("data:") {
+                data_url(&url)
+            } else {
+                fetch(&url)
+            };
+            if let Some(icon) = body.and_then(icon_of) {
                 return Some(Some(icon));
             }
         }
@@ -342,16 +356,19 @@ fn find_icon(
     answered.then_some(None)
 }
 
-/// The image of a fetched icon file, when it is one the app shows: a PNG or
-/// a JPEG, or the largest PNG inside an ICO file.
+/// The image of a fetched icon file as one the app shows: a PNG or a JPEG
+/// as it is, any other image (the largest of an ICO file, the first frame
+/// of an animation) as PNG. `None` for what is no image, or a blank one.
 fn icon_of(body: Vec<u8>) -> Option<SiteIcon> {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
     let (media_type, data) = if body.starts_with(PNG) {
         ("image/png", body)
     } else if body.starts_with(&[0xff, 0xd8, 0xff]) {
         ("image/jpeg", body)
+    } else if is_svg(&body) {
+        ("image/png", svg_png(&body)?)
     } else {
-        ("image/png", ico_png(&body)?.to_vec())
+        ("image/png", raster_png(&body)?)
     };
     (data.len() <= MAX_ICON).then(|| SiteIcon {
         media_type: media_type.to_owned(),
@@ -359,38 +376,100 @@ fn icon_of(body: Vec<u8>) -> Option<SiteIcon> {
     })
 }
 
-/// The largest PNG image of an ICO file.
-fn ico_png(ico: &[u8]) -> Option<&[u8]> {
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    let header = ico.get(..6)?;
-    if header.get(..4)? != [0, 0, 1, 0] {
-        return None;
-    }
-    let count = usize::from(u16::from_le_bytes([*header.get(4)?, *header.get(5)?]));
-    let u32_at = |at: usize| -> Option<usize> {
-        let bytes: [u8; 4] = ico.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        usize::try_from(u32::from_le_bytes(bytes)).ok()
-    };
-    (0..count)
-        .filter_map(|index| {
-            let entry = 6 + index * 16;
-            // A width of 0 means 256 pixels.
-            let width = match *ico.get(entry)? {
-                0 => 256,
-                width => u16::from(width),
-            };
-            let size = u32_at(entry + 8)?;
-            let offset = u32_at(entry + 12)?;
-            let image = ico.get(offset..offset.checked_add(size)?)?;
-            image.starts_with(PNG).then_some((width, image))
-        })
-        .max_by_key(|(width, _)| *width)
-        .map(|(_, image)| image)
+/// Whether the file is an SVG document: markup whose start names `<svg`.
+fn is_svg(body: &[u8]) -> bool {
+    let head = body.get(..1024).unwrap_or(body);
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    head.trim_ascii_start().starts_with(b"<")
+        && head
+            .windows(4)
+            .any(|window| window.eq_ignore_ascii_case(b"<svg"))
 }
 
-/// The icons a home page links to, as `https` URLs: its touch icons, then
-/// its PNG or JPEG icons, each larger first. `base` is the page's
-/// `https://host`.
+/// An SVG drawn as a square PNG of [`ICON_SIDE`] pixels, centered. Only
+/// images inside the file are drawn: an `href` naming a local file is not
+/// read.
+fn svg_png(svg: &[u8]) -> Option<Vec<u8>> {
+    use resvg::{tiny_skia, usvg};
+
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(svg, &options).ok()?;
+    let size = tree.size();
+    let side = f32::from(ICON_SIDE);
+    let scale = side / size.width().max(size.height());
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
+        (side - size.width() * scale) / 2.0,
+        (side - size.height() * scale) / 2.0,
+    );
+    let mut pixmap = tiny_skia::Pixmap::new(u32::from(ICON_SIDE), u32::from(ICON_SIDE))?;
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let image =
+        image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take_demultiplied())?;
+    png_of(&image)
+}
+
+/// A raster image of any decoded format as PNG, scaled down to
+/// [`ICON_SIDE`] pixels a side.
+fn raster_png(body: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(body))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_SIDE);
+    limits.max_image_height = Some(MAX_DECODED_SIDE);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let side = u32::from(ICON_SIDE);
+    let image = if image.width() > side || image.height() > side {
+        image.resize(side, side, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    png_of(&image.into_rgba8())
+}
+
+/// The image as PNG; `None` when every pixel is transparent.
+fn png_of(image: &image::RgbaImage) -> Option<Vec<u8>> {
+    if image.pixels().all(|pixel| {
+        let [.., alpha] = pixel.0;
+        alpha == 0
+    }) {
+        return None;
+    }
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+/// The bytes of a `data:` URL, base64 or percent-encoded.
+fn data_url(url: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+
+    let (meta, data) = url.strip_prefix("data:")?.split_once(',')?;
+    let data: Vec<u8> = percent_encoding::percent_decode_str(data).collect();
+    if meta.to_ascii_lowercase().ends_with(";base64") {
+        let data: Vec<u8> = data
+            .into_iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        base64::engine::general_purpose::STANDARD.decode(data).ok()
+    } else {
+        Some(data)
+    }
+}
+
+/// The icons a home page links to, as `https` or `data:` URLs: its touch
+/// icons, then its other icons, each larger first (a scalable one, SVG or
+/// of `sizes="any"`, largest). `base` is the page's `https://host`.
 fn page_icons(page: &[u8], base: &str) -> (Vec<String>, Vec<String>) {
     let page = String::from_utf8_lossy(page);
     let lower = page.to_ascii_lowercase();
@@ -418,39 +497,44 @@ fn page_icons(page: &[u8], base: &str) -> (Vec<String>, Vec<String>) {
         let Some(href) = value("href").and_then(|href| absolute(href, base)) else {
             continue;
         };
-        let size = value("sizes")
-            .and_then(|sizes| sizes.split(['x', 'X']).next()?.trim().parse().ok())
-            .unwrap_or(0);
         let rank = if rels.iter().any(|rel| rel.starts_with("apple-touch-icon")) {
             0
         } else if rels.contains(&"icon") {
-            let kind = value("type").unwrap_or_default().to_ascii_lowercase();
-            let path = href
-                .split(['?', '#'])
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let raster = kind.contains("png")
-                || kind.contains("jpeg")
-                || [".png", ".jpg", ".jpeg"]
-                    .iter()
-                    .any(|suffix| path.ends_with(suffix));
-            if !raster {
-                continue;
-            }
             1
         } else {
             continue;
+        };
+        let sizes = value("sizes").unwrap_or_default();
+        let path = href
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let scalable = sizes.trim().eq_ignore_ascii_case("any")
+            || value("type")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("svg")
+            || path.ends_with(".svg")
+            || path.starts_with("data:image/svg");
+        let size = if scalable {
+            u32::MAX
+        } else {
+            sizes
+                .split(['x', 'X'])
+                .next()
+                .and_then(|side| side.trim().parse().ok())
+                .unwrap_or(0)
         };
         found.push((rank, size, href));
     }
     // Stable: equal sizes keep the page's order.
     found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let (touch, raster): (Vec<_>, Vec<_>) = found.into_iter().partition(|(rank, ..)| *rank == 0);
+    let (touch, icons): (Vec<_>, Vec<_>) = found.into_iter().partition(|(rank, ..)| *rank == 0);
     let urls = |found: Vec<(u8, u32, String)>| -> Vec<String> {
         found.into_iter().map(|(_, _, url)| url).collect()
     };
-    (urls(touch), urls(raster))
+    (urls(touch), urls(icons))
 }
 
 /// The attributes of a tag's text (`<link …`), names lowercased and values
@@ -516,12 +600,12 @@ fn attributes(tag: &str, lower: &str) -> Vec<(String, String)> {
     found
 }
 
-/// `href` as an `https` URL against `base` (`https://host`); `None` for
-/// any other scheme.
+/// `href` as an `https` URL against `base` (`https://host`), or an image
+/// `data:` URL as it is; `None` for any other scheme.
 fn absolute(href: &str, base: &str) -> Option<String> {
     let href = href.trim();
     let lower = href.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    if lower.starts_with("https://") || lower.starts_with("data:image/") {
         Some(href.to_owned())
     } else if let Some(rest) = href.strip_prefix("//") {
         Some(format!("https://{rest}"))

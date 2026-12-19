@@ -4,7 +4,7 @@ use fluxmail_proto::{
     SyncState,
 };
 
-use super::{Engine, absolute, hosts, ico_png, page_icons};
+use super::{Engine, absolute, hosts, icon_of, page_icons};
 use crate::testing::{Fixture, manual_sync, unseen};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nicon";
@@ -112,22 +112,23 @@ fn the_home_page_touch_icon_is_kept_and_told_once() {
 }
 
 #[test]
-fn a_subdomain_falls_back_to_its_parent_and_an_ico_gives_its_largest_png() {
+fn a_subdomain_falls_back_to_its_parent_and_an_ico_gives_its_largest_image() {
     let fixture = Fixture::new();
+    let small = encoded(&solid(16, 16, BLUE), image::ImageFormat::Png);
+    let large = encoded(&solid(48, 48, RED), image::ImageFormat::Png);
     fixture.certificates.serve(
         "https://anthropic.com/favicon.ico",
-        &ico(&[(16, b"\x89PNG\r\n\x1a\nsmall"), (48, PNG), (32, b"BMP")]),
+        &ico(&[(16, &small), (48, &large)]),
     );
     let engine = Engine::new(fixture.services(), manual_sync(50));
 
     fetch(&engine, "mail.anthropic.com");
-    assert_eq!(
-        icons(&engine),
-        [DomainIcon {
-            domain: "mail.anthropic.com".to_owned(),
-            icon: png(PNG),
-        }]
-    );
+    let icons = icons(&engine);
+    let [DomainIcon { domain, icon }] = icons.as_slice() else {
+        panic!("one icon expected: {icons:?}");
+    };
+    assert_eq!(domain, "mail.anthropic.com");
+    assert_eq!(pixels(icon), (48, 48, RED));
     assert_eq!(
         fixture.certificates.requests(),
         [
@@ -301,18 +302,20 @@ fn hosts_stop_at_two_labels() {
 }
 
 #[test]
-fn page_icons_rank_touch_icons_then_raster_icons_and_resolve_urls() {
+fn page_icons_rank_touch_icons_then_other_icons_and_resolve_urls() {
     let page = br#"
         <LINK REL="shortcut icon" HREF="/favicon.ico">
         <link rel='icon' href='icons/a.png?v=1&amp;x=2'>
-        <link rel=icon type=image/png href=//cdn.example.net/b>
+        <link rel=icon type=image/png href=//cdn.example.net/b sizes=32x32>
+        <link rel="icon" href="/logo.svg">
+        <link rel="mask-icon" href="/pinned.svg">
         <link rel="apple-touch-icon" href="/small.png" sizes="120x120"/>
         <link rel="apple-touch-icon" href="https://cdn.example.net/big.png" sizes="180x180">
         <link rel="icon" href="javascript:alert(1)">
         <link rel="icon" href="http://example.com/plain.png">
         <link rel="stylesheet" href="/site.css">
     "#;
-    let (touch, raster) = page_icons(page, "https://example.com");
+    let (touch, icons) = page_icons(page, "https://example.com");
     assert_eq!(
         touch,
         [
@@ -321,17 +324,23 @@ fn page_icons_rank_touch_icons_then_raster_icons_and_resolve_urls() {
         ]
     );
     assert_eq!(
-        raster,
+        icons,
         [
-            "https://example.com/icons/a.png?v=1&x=2",
+            "https://example.com/logo.svg",
             "https://cdn.example.net/b",
+            "https://example.com/favicon.ico",
+            "https://example.com/icons/a.png?v=1&x=2",
         ]
     );
 }
 
 #[test]
-fn only_https_and_relative_links_resolve() {
-    assert_eq!(absolute("data:image/png;base64,AA", "https://a.com"), None);
+fn only_https_relative_and_image_data_links_resolve() {
+    assert_eq!(
+        absolute("data:image/png;base64,AA", "https://a.com").as_deref(),
+        Some("data:image/png;base64,AA")
+    );
+    assert_eq!(absolute("data:text/html,x", "https://a.com"), None);
     assert_eq!(absolute("", "https://a.com"), None);
     assert_eq!(
         absolute("x.png", "https://a.com").as_deref(),
@@ -339,11 +348,181 @@ fn only_https_and_relative_links_resolve() {
     );
 }
 
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+/// A `width` × `height` image of one color.
+fn solid(width: u32, height: u32, color: [u8; 4]) -> image::RgbaImage {
+    image::RgbaImage::from_pixel(width, height, image::Rgba(color))
+}
+
+fn encoded(image: &image::RgbaImage, format: image::ImageFormat) -> Vec<u8> {
+    let mut file = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut file), format)
+        .unwrap();
+    file
+}
+
+/// The size of a PNG icon and its top-left pixel.
+fn pixels(icon: &SiteIcon) -> (u32, u32, [u8; 4]) {
+    assert_eq!(icon.media_type, "image/png");
+    let image = image::load_from_memory(&icon.data.0).unwrap().into_rgba8();
+    (image.width(), image.height(), image.get_pixel(0, 0).0)
+}
+
+/// A bitmap of an ICO file: `width` × `height`, `bits` per pixel, then
+/// `palette` (BGRA), `pixels` (bottom-up rows, padded) and `mask`.
+fn bitmap(
+    width: u32,
+    height: u32,
+    bits: u16,
+    palette: &[u8],
+    pixels: &[u8],
+    mask: &[u8],
+) -> Vec<u8> {
+    let mut dib = Vec::new();
+    dib.extend(40u32.to_le_bytes());
+    dib.extend(width.to_le_bytes());
+    dib.extend((height * 2).to_le_bytes());
+    dib.extend(1u16.to_le_bytes());
+    dib.extend(bits.to_le_bytes());
+    dib.extend([0; 16]);
+    dib.extend(u32::try_from(palette.len() / 4).unwrap().to_le_bytes());
+    dib.extend([0; 4]);
+    dib.extend(palette);
+    dib.extend(pixels);
+    dib.extend(mask);
+    dib
+}
+
+/// The size and RGBA pixels of an icon re-encoded as PNG, top row first.
+fn decode(file: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let icon = icon_of(file).unwrap();
+    assert_eq!(icon.media_type, "image/png");
+    let image = image::load_from_memory_with_format(&icon.data.0, image::ImageFormat::Png)
+        .unwrap()
+        .into_rgba8();
+    (image.width(), image.height(), image.into_raw())
+}
+
 #[test]
-fn an_ico_without_png_images_or_with_bad_offsets_gives_none() {
-    assert_eq!(ico_png(&ico(&[(16, b"BMPDATA")])), None);
+fn an_ico_of_bitmaps_gives_its_largest_as_png() {
+    // 32-bit, 2×2, its own alpha: bottom row first.
+    let rows = [
+        [0, 0, 255, 255, 0, 255, 0, 128], // bottom: red, half-green
+        [255, 0, 0, 255, 0, 0, 0, 0],     // top: blue, clear
+    ];
+    let pixels: Vec<u8> = rows.concat();
+    let large = bitmap(2, 2, 32, &[], &pixels, &[0; 8]);
+    let small = bitmap(1, 1, 32, &[], &[1, 2, 3, 255], &[0, 0, 0, 0]);
+    assert_eq!(
+        decode(ico(&[(1, &small), (2, &large)])),
+        (
+            2,
+            2,
+            vec![
+                0, 0, 255, 255, 0, 0, 0, 0, //
+                255, 0, 0, 255, 0, 255, 0, 128,
+            ]
+        )
+    );
+
+    // 4-bit, 2×2 with a palette (black, white), bottom row first; the mask
+    // clears the bottom row's black pixel.
+    let palette = [0, 0, 0, 0, 255, 255, 255, 0];
+    let pixels = [0x10, 0, 0, 0, 0x01, 0, 0, 0];
+    let mask = [0b0100_0000, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        decode(ico(&[(2, &bitmap(2, 2, 4, &palette, &pixels, &mask))])),
+        (
+            2,
+            2,
+            vec![
+                0, 0, 0, 255, 255, 255, 255, 255, //
+                255, 255, 255, 255, 0, 0, 0, 0,
+            ]
+        )
+    );
+}
+
+#[test]
+fn an_ico_without_images_or_with_bad_offsets_gives_none() {
+    assert_eq!(icon_of(ico(&[(16, b"BMPDATA")])), None);
     let mut broken = ico(&[(16, PNG)]);
     broken.truncate(30);
-    assert_eq!(ico_png(&broken), None);
-    assert_eq!(ico_png(b"\0\0\x01\0"), None);
+    assert_eq!(icon_of(broken), None);
+    assert_eq!(icon_of(b"\0\0\x01\0".to_vec()), None);
+}
+
+#[test]
+fn bmp_gif_and_webp_icons_are_re_encoded_as_png() {
+    for format in [
+        image::ImageFormat::Bmp,
+        image::ImageFormat::Gif,
+        image::ImageFormat::WebP,
+        image::ImageFormat::Ico,
+    ] {
+        let file = encoded(&solid(5, 3, RED), format);
+        let (width, height, pixels) = decode(file);
+        assert_eq!((width, height), (5, 3), "{format:?}");
+        assert_eq!(pixels.get(..4), Some(RED.as_slice()), "{format:?}");
+    }
+}
+
+#[test]
+fn a_large_icon_is_scaled_down_keeping_its_shape() {
+    let file = encoded(&solid(1024, 512, BLUE), image::ImageFormat::Bmp);
+    let (width, height, _) = decode(file);
+    assert_eq!((width, height), (256, 128));
+}
+
+#[test]
+fn an_svg_is_drawn_square_and_centered_without_reading_local_files() {
+    let svg = br#"<?xml version="1.0"?>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">
+          <rect width="20" height="10" fill="lime"/>
+          <image href="/etc/hosts.png" width="20" height="10"/>
+        </svg>"#;
+    let (width, height, pixels) = decode(svg.to_vec());
+    assert_eq!((width, height), (256, 256));
+    let at = |x: usize, y: usize| pixels.get((y * 256 + x) * 4..(y * 256 + x) * 4 + 4);
+    // 20×10 drawn 256×128, centered: blank above and below.
+    assert_eq!(at(128, 10), Some([0, 0, 0, 0].as_slice()));
+    assert_eq!(at(128, 128), Some([0, 255, 0, 255].as_slice()));
+}
+
+#[test]
+fn blank_or_unknown_files_give_no_icon() {
+    let blank = encoded(&solid(4, 4, [0, 0, 0, 0]), image::ImageFormat::Gif);
+    assert_eq!(icon_of(blank), None);
+    assert_eq!(icon_of(b"<html>not found</html>".to_vec()), None);
+    assert_eq!(icon_of(b"<svg".to_vec()), None);
+}
+
+#[test]
+fn a_page_s_svg_data_url_icon_is_used() {
+    let fixture = Fixture::new();
+    fixture.certificates.serve(
+        "https://example.org/",
+        br#"<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3Crect width='1' height='1' fill='red'/%3E%3C/svg%3E">
+            <link rel="icon" type="image/png" href="/small.png" sizes="16x16">"#,
+    );
+    let engine = Engine::new(fixture.services(), manual_sync(50));
+
+    fetch(&engine, "example.org");
+    let icons = icons(&engine);
+    let [DomainIcon { icon, .. }] = icons.as_slice() else {
+        panic!("one icon expected: {icons:?}");
+    };
+    assert_eq!(pixels(icon), (256, 256, RED));
+    // The inline SVG outranks the small PNG; only the well-known touch
+    // icon goes before it.
+    assert_eq!(
+        fixture.certificates.requests(),
+        [
+            "GET https://example.org/",
+            "GET https://example.org/apple-touch-icon.png",
+        ]
+    );
 }

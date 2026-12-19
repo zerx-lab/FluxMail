@@ -45,6 +45,10 @@ http = "1"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# fluxmail-engine: site icons of other formats (ICO, BMP, GIF, WebP, SVG) are
+# re-encoded as PNG. Pure Rust decoders only; SVG text needs fonts and is not drawn.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+resvg = { version = "0.48", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
 webpki-roots = "1"
