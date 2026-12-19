@@ -304,7 +304,10 @@ fn relocate(
             let add = (to != ALL && !current.has(to)).then_some(to);
             let mut remove = Vec::new();
 
-            if add.is_some() && (matches!(to, SENT | DRAFT) || current.has(DRAFT)) {
+            // Trash is no label: `messages.trash` takes a draft too, which
+            // keeps its Drafts label there for `untrash`.
+            if add.is_some() && (matches!(to, SENT | DRAFT) || (current.has(DRAFT) && to != TRASH))
+            {
                 return Err(protocol(
                     "Gmail does not let messages be labeled as Sent or Drafts, or labels be applied to drafts",
                 ));
@@ -325,6 +328,7 @@ fn relocate(
             if let Some(source) = source.filter(|source| current.has(source)) {
                 match source {
                     SENT if hidden(to) => {} // Gmail hides Sent messages that go to Spam or Trash.
+                    DRAFT if to == TRASH => {}
                     TRASH => {}
                     SENT | DRAFT => {
                         return Err(protocol("Gmail cannot remove the Sent or Drafts label"));
@@ -1215,6 +1219,43 @@ mod tests {
             move_items(&http, &["m1".into()], TRASH, SENT).unwrap(),
             [("m1".into(), "m1".into())]
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn draft_moves_to_trash_and_back_but_not_to_spam() {
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                "/messages/m1?format=minimal",
+                200,
+                json!({"labelIds":["DRAFT"]}),
+            ),
+            batch_wire("POST", &[("/messages/m1/trash", 200, json!({}))]),
+            json_wire(
+                "GET",
+                "/messages/m1?format=minimal",
+                200,
+                json!({"labelIds":["DRAFT","TRASH"]}),
+            ),
+            batch_wire("POST", &[("/messages/m1/untrash", 200, json!({}))]),
+            json_wire(
+                "GET",
+                "/messages/m1?format=minimal",
+                200,
+                json!({"labelIds":["DRAFT"]}),
+            ),
+        ]);
+        assert_eq!(
+            move_items(&http, &["m1".into()], DRAFT, TRASH).unwrap(),
+            [("m1".to_owned(), "m1".to_owned())],
+        );
+        assert_eq!(
+            move_items(&http, &["m1".into()], TRASH, DRAFT).unwrap(),
+            [("m1".to_owned(), "m1".to_owned())],
+        );
+        let error = move_items(&http, &["m1".into()], DRAFT, SPAM).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
         server.join().unwrap();
     }
 }
