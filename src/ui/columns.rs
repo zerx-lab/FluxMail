@@ -2,7 +2,8 @@
 //! reading pane, each one of the app's navigation stacks.
 //!
 //! On the desktops the sidebar lives in a persistent clipped shell whose width
-//! animates cleanly in both directions (`ElementRef::animate_layout`), beside a
+//! animates cleanly in both directions (the commit's [`animate_layout`], so
+//! the list and the reader's content widen and narrow with it), beside a
 //! dock area holding the list and detail panes. Mail can show a full-width list
 //! instead. The person drags the sidebar and list to the widths they want;
 //! the app keeps those and the desktop mail layout ([`ColumnLayout`]).
@@ -19,7 +20,7 @@ use nsh_base::{
     dock_area, resize_handle, split_view, theme,
 };
 use nsh_core::{
-    element::{LayoutCurve, LayoutTransition, StyleRefinement},
+    element::{LayoutAnimation, LayoutCurve, LayoutTransition, StyleRefinement},
     geometry::Axis,
     prelude::*,
 };
@@ -138,8 +139,7 @@ fn desktop_shell(
     let reduced = reduce_motion();
     let area_width = signal(Points::ZERO);
     let drag = signal(None::<(Points, Points)>);
-    let sidebar_ref = element_ref();
-    let mounted = follow_sidebar_open(sidebar_open, sidebar_ref);
+    let mounted = follow_sidebar_open(sidebar_open);
 
     let sidebar_width = move |raw| {
         let reserve = if split() {
@@ -193,7 +193,6 @@ fn desktop_shell(
     };
 
     let sidebar_shell = view()
-        .element_ref(&sidebar_ref)
         .relative()
         .flex_grow(0.0)
         .min_w(px(0.0))
@@ -284,11 +283,11 @@ fn desktop_dock(
 }
 
 /// Keeps the sidebar mounted while its closing width reveal animates, and
-/// scopes the native layout animation to `sidebar_ref` on every open/close.
-fn follow_sidebar_open(
-    sidebar_open: impl Fn() -> bool + Copy + 'static,
-    sidebar_ref: ElementRef,
-) -> Signal<bool> {
+/// animates the frames of the commit that opens or closes it: the shell's
+/// width, and everything it pushes along, down into the reading pane's
+/// scrolled content (the envelope and its fields), which an animation
+/// scoped to the shell leaves to snap to the new width.
+fn follow_sidebar_open(sidebar_open: impl Fn() -> bool + Copy + 'static) -> Signal<bool> {
     let initial = untracked(sidebar_open);
     let mounted = signal(initial);
     let was_open = stored(initial);
@@ -303,8 +302,10 @@ fn follow_sidebar_open(
             generation.replace(current);
             let animated = !reduce_motion();
             if animated {
-                sidebar_ref
-                    .animate_layout(LayoutTransition::new(LayoutCurve::EaseInEaseOut, BASE_MS));
+                animate_layout(LayoutAnimation {
+                    update: Some(LayoutTransition::new(LayoutCurve::EaseInEaseOut, BASE_MS)),
+                    ..LayoutAnimation::default()
+                });
             }
             if open || !animated {
                 mounted.set(open);

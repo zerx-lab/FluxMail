@@ -143,13 +143,18 @@ pub(crate) fn delete_button(name: impl Fn() -> String + Copy + 'static) -> Butto
     toolbar_button(|| (Icon::Trash, Some(theme().destructive)), name)
 }
 
+/// The pane's full width inside its gutters: the envelope, notices,
+/// attachments and quick reply follow the pane edge to edge, so they move
+/// with it when a column opens or closes instead of snapping to a centered
+/// cap.
 fn reading_column() -> View {
-    view().w_full().max_w(READING_MAX_WIDTH).self_center()
+    view().w_full()
 }
 
 /// One vertical scroll owner for the whole message. The sender's HTML and
 /// the history below it use the extra width outside the centered text column.
-/// A new message starts at the top without translating its scroll contents.
+/// A new message starts at the top without translating its scroll contents,
+/// also when it reuses the previous message's scroll view.
 pub(crate) fn message(
     hovered: Signal<Option<SharedString>>,
     envelope: impl IntoElement,
@@ -157,27 +162,35 @@ pub(crate) fn message(
     body: impl IntoElement,
     conversation: impl IntoElement,
 ) -> View {
-    let reading = scroll().test_id("reader-scroll").flex_1().child(
-        view()
-            .w_full()
-            .flex_grow(1.0)
-            .gap_4()
-            .px(GUTTER)
-            .pt_4()
-            .pb_safe_area_plus(px(32.0))
-            .when(!reduce_motion(), |column| {
-                column.bind_motion(&motion().entering(fade_in(FAST_MS)))
-            })
-            .child(reading_column().gap_3().child(envelope).child(notices))
-            .child(view().h(HAIRLINE).bg(move || theme().border))
-            .child(
-                view()
-                    .flex_grow(1.0)
-                    .gap_4()
-                    .child(body)
-                    .child(conversation),
-            ),
-    );
+    let scroller = element_ref();
+    nsh_core::element::after_render(move || {
+        scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
+    });
+    let reading = scroll()
+        .test_id("reader-scroll")
+        .element_ref(&scroller)
+        .flex_1()
+        .child(
+            view()
+                .w_full()
+                .flex_grow(1.0)
+                .gap_4()
+                .px(GUTTER)
+                .pt_4()
+                .pb_safe_area_plus(px(32.0))
+                .when(!reduce_motion(), |column| {
+                    column.bind_motion(&motion().entering(fade_in(FAST_MS)))
+                })
+                .child(reading_column().gap_3().child(envelope).child(notices))
+                .child(view().h(HAIRLINE).bg(move || theme().border))
+                .child(
+                    view()
+                        .flex_grow(1.0)
+                        .gap_4()
+                        .child(body)
+                        .child(conversation),
+                ),
+        );
     view()
         .relative()
         .flex_1()
@@ -484,6 +497,7 @@ pub(crate) fn person_copy_button(on_copy: impl Fn(CopyDone) + 'static) -> Button
 pub(crate) fn plain_text(value: SharedString) -> impl IntoElement {
     reading_column().child(
         text(value)
+            .max_w(READING_MAX_WIDTH)
             .text_sm()
             .when(!is_desktop(), |body| body.text_base())
             .line_height(LineHeight::Multiple(1.6))
@@ -493,7 +507,7 @@ pub(crate) fn plain_text(value: SharedString) -> impl IntoElement {
 }
 
 /// The reply bar's open-composer button, with a pointer.
-const QUICK_REPLY_BUTTON: Points = px(26.0);
+const QUICK_REPLY_BUTTON: Points = px(24.0);
 
 /// The download button at the end of an attachment's card.
 const ATTACHMENT_ACTION: Points = px(30.0);
@@ -534,8 +548,8 @@ pub(crate) fn quick_reply_bar(
             .items_center()
             .gap_2()
             .ps_3()
-            .pe_1p5()
-            .py_1p5()
+            .pe_1()
+            .py_1()
             .rounded(surface_radius)
             .bg(move || theme().card)
             .border(HAIRLINE)
@@ -1087,7 +1101,7 @@ pub(crate) fn attachment_card(
 /// WebKit passes both wheel axes to NSH with scrolling disabled. Give just
 /// the HTML its own horizontal scroll view, not a second vertical one.
 pub(crate) fn html_body(
-    html_doc: String,
+    html_doc: impl IntoReactive<String>,
     extent: Signal<f32>,
     height: Signal<f32>,
     ready: Signal<bool>,
@@ -1208,42 +1222,36 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                 .right(GUTTER)
                 .bottom(px(4.0))
                 .child(
-                    view()
-                        .w_full()
-                        .max_w(READING_MAX_WIDTH)
-                        .self_center()
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            view()
-                                .test_id("link-destination")
-                                .max_w(px(420.0))
-                                .min_w(px(0.0))
-                                .flex_shrink(1.0)
-                                .overflow_hidden()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2p5()
-                                .py_1()
-                                .rounded(small_radius)
-                                .bg(move || theme().popover)
-                                .border(HAIRLINE)
-                                .border_color(move || theme().border)
-                                .shadow_sm()
-                                .child(
-                                    icon(Icon::ExternalLink, IconSize::Sm)
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    text(url)
-                                        .min_w(px(0.0))
-                                        .flex_shrink(1.0)
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
+                    view().w_full().flex_row().items_center().child(
+                        view()
+                            .test_id("link-destination")
+                            .max_w(px(420.0))
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .overflow_hidden()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(small_radius)
+                            .bg(move || theme().popover)
+                            .border(HAIRLINE)
+                            .border_color(move || theme().border)
+                            .shadow_sm()
+                            .child(
+                                icon(Icon::ExternalLink, IconSize::Sm)
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                text(url)
+                                    .min_w(px(0.0))
+                                    .flex_shrink(1.0)
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    ),
                 )
                 .into_element()
         })

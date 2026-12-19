@@ -876,6 +876,13 @@ fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
             .any(|&(anim, x, w)| anim && x == 0.0 && w == 0.0)),
         "expected collapse to animate sidebar shell to width 0"
     );
+    // The columns it frees widen in the same animation, not at once.
+    assert!(
+        collapse.iter().any(|frames| frames
+            .iter()
+            .any(|&(anim, x, w)| anim && x == 0.0 && w > 1000.0)),
+        "expected the center columns to widen with the collapse"
+    );
 
     // Wait for the close timeout to unmount the sidebar, then expand again.
     app.wait_for_gone(INBOX, GONE).unwrap();

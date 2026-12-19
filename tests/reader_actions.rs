@@ -299,7 +299,8 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     app.wait_for_gone(RIGHT, GONE).unwrap();
     let wide = bounds(&app, VIEWPORT);
     assert!(wide.size.width > px(1056.0));
-    assert!(wide.size.width > bounds(&app, TITLE).size.width);
+    // The envelope spans the pane like the HTML: their start edges line up.
+    assert_eq!(wide.origin.x, bounds(&app, TITLE).origin.x);
     let expected_width = wide.size.width.0.to_string();
     assert!(app.screen().commands().iter().any(|(node, command)| {
         *node == web && matches!(command, Command::PostMessage(value) if value == &expected_width)

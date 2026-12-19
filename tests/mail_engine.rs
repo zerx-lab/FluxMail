@@ -412,6 +412,72 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
 }
 
 #[test]
+fn reopened_html_loads_into_the_previous_messages_web_view() -> Result<(), String> {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        // The same HTML: the reused web view must still load the other message.
+        let html = |uid: u32, subject: &str| {
+            NewMessage {
+            raw: Some(
+                format!(
+                    "Subject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Clear skies tonight.</p>"
+                )
+                .into_bytes(),
+            ),
+            ..cached_message(uid, subject, "")
+        }
+        };
+        storage
+            .insert_messages(inbox, vec![html(2, "Sky map"), html(1, "Star map")])
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let html = "id:pane-reader >> id:reader-html";
+    let laid_out = |app: &mut Headless, web| {
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![(
+                "data",
+                PayloadValue::Str(
+                    r#"{"type":"layout","width":0,"height":420,"complete":true}"#.into(),
+                ),
+            )]),
+        );
+    };
+
+    app.wait_for("id:pane-reader >> role:header[Sky map]")?;
+    app.wait_for(html)?;
+    let web = app.screen().id(html)?;
+    laid_out(&mut app, web);
+    app.press("id:pane-mailbox >> text:Star map")?;
+    app.wait_for("id:pane-reader >> role:header[Star map]")?;
+    app.wait_for(html)?;
+    let web = app.screen().id(html)?;
+    laid_out(&mut app, web);
+    app.wait_for_gone("Loading message…", GONE)?;
+
+    app.press("id:pane-mailbox >> text:Sky map")?;
+    app.wait_for("id:pane-reader >> role:header[Sky map]")?;
+    if app.screen().id(html)? != web {
+        return Err("Sky map made a new web view instead of reusing Star map's".into());
+    }
+    // Sky map's own readiness, not Star map's, ends the indicator.
+    app.run_for(Duration::from_millis(400))?;
+    if !app.shows("Loading message…") {
+        return Err("Star map's readiness carried over to Sky map".into());
+    }
+    laid_out(&mut app, web);
+    app.wait_for_gone("Loading message…", GONE)?;
+    Ok(())
+}
+
+#[test]
 fn cached_mail_opens_and_selection_clears_on_folder_and_search_changes() -> Result<(), String> {
     const INBOX_SUBJECT: &str = "Observation schedule";
     const OTHER_INBOX_SUBJECT: &str = "Weather update";

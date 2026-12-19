@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use fluxmail_proto::{
@@ -84,14 +84,21 @@ fn reader(
     // Flag updates and list refreshes can replace the summary for the same ID.
     // Only a different ID may dispose the body request and reset its scroll.
     let id = computed(move || selected.with(|message| message.as_ref().map(|message| message.id)));
+    let cid_route = CidRoute::default();
     ui::pane(PaneSurface::Reader, tr("mail.message"))
         .untitled()
         .back("nav.back", move || nav.show_message_list())
         .content(dynamic(move || match id.get() {
             Some(id) => untracked(|| {
-                selected_message(store, nav, selected, auto_selected, id, move || {
-                    nav.show_message_list()
-                })
+                selected_message(
+                    store,
+                    nav,
+                    selected,
+                    auto_selected,
+                    id,
+                    cid_route.clone(),
+                    move || nav.show_message_list(),
+                )
             }),
             None => assistant(store, nav),
         }))
@@ -238,9 +245,45 @@ pub(super) fn standalone_message_reader(
     let auto_selected = signal(false);
     ensure_extensions()
         .render_surface(SurfaceId::MAIL_READER, move || {
-            selected_message(store, nav, selected, auto_selected, id, on_departure)
+            selected_message(
+                store,
+                nav,
+                selected,
+                auto_selected,
+                id,
+                CidRoute::default(),
+                on_departure,
+            )
         })
         .into_element()
+}
+
+/// Where a reader's web view sends its `cid:` requests. A web view keeps the
+/// URL scheme handler it was made with, and the pane's next message reuses
+/// that web view: the route leads it to the current message's parts.
+#[derive(Clone, Default)]
+struct CidRoute(Arc<Mutex<Option<async_channel::Sender<WebResourceRequest>>>>);
+
+impl CidRoute {
+    fn connect(&self, tx: async_channel::Sender<WebResourceRequest>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    fn send(&self, request: WebResourceRequest) {
+        let Ok(slot) = self.0.lock() else {
+            request.fail();
+            return;
+        };
+        let Some(tx) = slot.as_ref() else {
+            request.fail();
+            return;
+        };
+        if let Err(err) = tx.try_send(request) {
+            err.into_inner().fail();
+        }
+    }
 }
 
 fn selected_message(
@@ -249,6 +292,7 @@ fn selected_message(
     selected: Memo<Option<Rc<MessageSummary>>>,
     auto_selected: Signal<bool>,
     id: MessageId,
+    cid_route: CidRoute,
     on_departure: impl Fn() + Copy + 'static,
 ) -> AnyElement {
     let body = BodyHandle::new(store, id);
@@ -310,12 +354,18 @@ fn selected_message(
                 } else {
                     None
                 };
-                Some(Rc::new(build_safe_html_document(
+                let mut prepared = build_safe_html_document(
                     rendered.as_deref().unwrap_or(html),
                     &data.attachments,
                     data.remote_allowed,
                     once.is_some(),
-                )))
+                );
+                // A reused web view loads only a changed source: two
+                // messages with the same HTML must still differ.
+                prepared
+                    .document
+                    .push_str(&format!("\n<!-- {} -->", id.get()));
+                Some(Rc::new(prepared))
             })
         })
     });
@@ -328,6 +378,16 @@ fn selected_message(
                 && !web_ready.get()
                 && body.with_error(|error| error.is_none())
                 && prepared_html.with(Option::is_some))
+    });
+    // The single source of truth for whether the HTML, not a fallback, shows.
+    let shows_html = computed(move || {
+        !body.loading()
+            && body.with_error(|error| error.is_none())
+            && !web_unavailable.get()
+            && body.with(|body| body.is_some_and(|body| body.safe_html.is_some()))
+            && prepared_html.with(Option::is_some)
+            && !(show_translated.get()
+                && translated.with(|t| t.as_ref().is_some_and(|t| t.plain.is_some())))
     });
     let show_loading = signal(false);
     let loading_seq = signal(0u64);
@@ -348,6 +408,7 @@ fn selected_message(
     let part_cache: Stored<HashMap<String, Vec<u8>>> = stored(HashMap::new());
 
     let (cid_tx, cid_rx) = async_channel::unbounded::<WebResourceRequest>();
+    cid_route.connect(cid_tx);
     spawn(async move {
         while let Ok(request) = cid_rx.recv().await {
             if request.is_cancelled() {
@@ -841,79 +902,88 @@ fn selected_message(
             id,
         ))
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
-        // NSH reconciles unkeyed native nodes across dynamic rebuilds. A
-        // different document must not inherit scroll offset or WebView state.
-        .child(
-            styled::message(
-                hovered_link,
-                extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
-                    dynamic(move || {
-                        envelope.with(|envelope| {
-                            envelope.as_ref().map_or_else(
-                                || view().into_element(),
-                                |envelope| envelope.view(store),
-                            )
-                        })
+        // Unkeyed, the next message reuses these native nodes: its HTML loads
+        // into the warm WebView instead of a new one (process, data store and
+        // a few frames). `styled::message` resets the scroll offset.
+        .child(styled::message(
+            hovered_link,
+            extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
+                dynamic(move || {
+                    envelope.with(|envelope| {
+                        envelope
+                            .as_ref()
+                            .map_or_else(|| view().into_element(), |envelope| envelope.view(store))
                     })
-                }),
+                })
+            }),
+            view()
+                .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                .child(notices)
+                .child(dynamic(move || {
+                    message_notices(
+                        store,
+                        message_owner,
+                        id,
+                        body,
+                        prepared_html,
+                        is_phishing,
+                        sender_address,
+                        web_unavailable,
+                        once_remote_html,
+                        loading_remote,
+                        inspecting_blocked,
+                        translated,
+                        show_translated,
+                        translating,
+                        prefs.translation().target.resolved_code(),
+                        trigger_translate,
+                        dismiss_translation,
+                    )
+                })),
+            styled::body_slot(
+                move || show_loading.get(),
                 view()
-                    .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
-                    .child(notices)
+                    .gap_4()
                     .child(dynamic(move || {
-                        message_notices(
-                            store,
-                            message_owner,
-                            id,
-                            body,
-                            prepared_html,
-                            is_phishing,
-                            sender_address,
-                            web_unavailable,
-                            once_remote_html,
-                            loading_remote,
-                            inspecting_blocked,
-                            translated,
-                            show_translated,
-                            translating,
-                            prefs.translation().target.resolved_code(),
-                            trigger_translate,
-                            dismiss_translation,
-                        )
-                    })),
-                styled::body_slot(
-                    move || show_loading.get(),
-                    dynamic(move || {
                         message_content(ReaderContentCtx {
                             store,
                             id,
                             body,
                             prepared_html,
-                            nav,
-                            is_phishing,
+                            shows_html,
                             translated,
                             show_translated,
                             web_unavailable,
-                            web_height,
-                            web_ready,
-                            hovered_link,
-                            pending_link,
                             downloading,
                             saving_all,
                             preview,
                             part_cache,
-                            cid_tx: cid_tx.clone(),
                             message_owner,
                         })
-                    }),
-                ),
-                // Fetch history in parallel, but don't let it flash in the empty
-                // body slot and jump down when the first HTML height arrives.
-                view()
-                    .style_when(move || body_loading.get(), |style| style.hidden())
-                    .child(super::mail_list::conversation(store, nav, id, selected)),
-            )
-            .key(id.get().to_string()),
-        )
+                    }))
+                    // Outside the region above: the pane's next message
+                    // reconciles onto this web view and only loads its HTML.
+                    .child(message_web(MessageWeb {
+                        store,
+                        nav,
+                        id,
+                        prepared_html,
+                        shows_html,
+                        is_phishing,
+                        web_unavailable,
+                        web_height,
+                        web_ready,
+                        hovered_link,
+                        pending_link,
+                        cid_route,
+                    })),
+            ),
+            // Fetch history in parallel, but don't let it flash in the empty
+            // body slot and jump down when the first HTML height arrives.
+            view()
+                .style_when(move || body_loading.get(), |style| style.hidden())
+                .child(super::mail_list::conversation(store, nav, id, selected)),
+        ))
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
         // appear: they keep above it.
@@ -1285,21 +1355,112 @@ struct ReaderContentCtx {
     id: MessageId,
     body: BodyHandle,
     prepared_html: Memo<Option<Rc<PreparedHtml>>>,
-    nav: Nav,
-    is_phishing: Memo<bool>,
+    shows_html: Memo<bool>,
     translated: Signal<Option<Rc<TranslatedMessage>>>,
     show_translated: Signal<bool>,
+    web_unavailable: Signal<bool>,
+    downloading: Signal<HashSet<String>>,
+    saving_all: Signal<bool>,
+    preview: Signal<Option<AttachmentPreviewState>>,
+    part_cache: Stored<HashMap<String, Vec<u8>>>,
+    message_owner: Owner,
+}
+
+/// What the message's web view reads and reports to.
+struct MessageWeb {
+    store: Store,
+    nav: Nav,
+    id: MessageId,
+    prepared_html: Memo<Option<Rc<PreparedHtml>>>,
+    shows_html: Memo<bool>,
+    is_phishing: Memo<bool>,
     web_unavailable: Signal<bool>,
     web_height: Signal<f32>,
     web_ready: Signal<bool>,
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
-    downloading: Signal<HashSet<String>>,
-    saving_all: Signal<bool>,
-    preview: Signal<Option<AttachmentPreviewState>>,
-    part_cache: Stored<HashMap<String, Vec<u8>>>,
-    cid_tx: async_channel::Sender<WebResourceRequest>,
-    message_owner: Owner,
+    cid_route: CidRoute,
+}
+
+/// The message's HTML, hidden while a fallback or nothing shows. It stays in
+/// the tree then too, so the web view outlives plain and loading messages.
+/// Without HTML it loads an empty page: a reused web view never shows the
+/// previous message under this one's envelope while its body loads.
+fn message_web(web: MessageWeb) -> impl IntoElement {
+    let MessageWeb {
+        store,
+        nav,
+        id,
+        prepared_html,
+        shows_html,
+        is_phishing,
+        web_unavailable,
+        web_height,
+        web_ready,
+        hovered_link,
+        pending_link,
+        cid_route,
+    } = web;
+    let extent = signal(0.0_f32);
+    let document = move || {
+        prepared_html.with(|prepared| {
+            prepared
+                .as_ref()
+                .map_or_else(String::new, |prepared| prepared.document.clone())
+        })
+    };
+    view()
+        .style_when(move || !shows_html.get(), |style| style.hidden())
+        .child(styled::html_body(
+            document,
+            extent,
+            web_height,
+            web_ready,
+            move |raw: &str| {
+                let Some(message) = parse_bridge_message(raw) else {
+                    return;
+                };
+                match message {
+                    BridgeMessage::Layout {
+                        width,
+                        height,
+                        complete,
+                    } => {
+                        // A page whose images are still loading only grows.
+                        // Until it completes, keep the taller height shown
+                        // (a reopened message's last one, a reload's
+                        // previous page): shrinking first would pull a
+                        // reader already scrolled into it back.
+                        let height = if complete {
+                            height
+                        } else {
+                            height.max(web_height.get_untracked())
+                        };
+                        batch(|| {
+                            extent.set(width);
+                            web_height.set(height);
+                            web_ready.set(true);
+                        });
+                        if complete {
+                            store.remember_body_height(id, height);
+                        }
+                    }
+                    BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
+                    BridgeMessage::Link { href, text } => {
+                        handle_link_click(
+                            &href,
+                            &text,
+                            is_phishing.get_untracked(),
+                            store,
+                            nav,
+                            pending_link,
+                        );
+                    }
+                }
+            },
+            move |_: &str| web_unavailable.set(true),
+            move |request| cid_route.send(request),
+        ))
 }
 
 #[expect(
@@ -1484,16 +1645,18 @@ fn message_notices(
     Some(view().gap_2p5().children(notices).into_element())
 }
 
-fn message_content(ctx: ReaderContentCtx) -> AnyElement {
+/// Everything of the body but its HTML ([`message_web`]): nothing while it
+/// loads or when only the HTML shows.
+fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
     if ctx.body.loading() {
-        return view().into_element();
+        return None;
     }
     if ctx.body.with_error(|error| error.is_some()) {
         let body = ctx.body;
-        return ui::retry_state("mail.reader.failed", move || body.refetch()).into_element();
+        return Some(ui::retry_state("mail.reader.failed", move || body.refetch()).into_element());
     }
     let Some(body_data) = ctx.body.with(|body| body.cloned()) else {
-        return ui::note(tr("mail.reader.empty_body")).into_element();
+        return Some(ui::note(tr("mail.reader.empty_body")).into_element());
     };
 
     let show_plain = ctx.web_unavailable.get() || body_data.safe_html.is_none();
@@ -1508,8 +1671,10 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
             .collect();
 
     let mut column = view().gap_4();
+    let mut empty = true;
 
     if !visible.is_empty() {
+        empty = false;
         let total_bytes: u64 = visible
             .iter()
             .map(|att| att.size)
@@ -1592,85 +1757,22 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         None
     };
 
+    if ctx.shows_html.get() {
+        return (!empty).then(|| column.into_element());
+    }
     if let Some(translated_text) = translated_plain {
         if translated_text.trim().is_empty() {
             column = column.child(ui::note(tr("mail.reader.empty_body")));
         } else {
             column = column.child(styled::plain_text(translated_text.into()));
         }
-    } else if !show_plain && let Some(prepared) = prepared {
-        let web_height = ctx.web_height;
-        let web_ready = ctx.web_ready;
-        let hovered_link = ctx.hovered_link;
-        let pending_link = ctx.pending_link;
-        let nav = ctx.nav;
-        let is_phishing = ctx.is_phishing;
-        let store = ctx.store;
-        let id = ctx.id;
-        let web_unavailable = ctx.web_unavailable;
-        let cid_tx = ctx.cid_tx;
-        let extent = signal(0.0_f32);
-        column = column.child(styled::html_body(
-            prepared.document.clone(),
-            extent,
-            web_height,
-            web_ready,
-            move |raw: &str| {
-                let Some(message) = parse_bridge_message(raw) else {
-                    return;
-                };
-                match message {
-                    BridgeMessage::Layout {
-                        width,
-                        height,
-                        complete,
-                    } => {
-                        // A page whose images are still loading only grows.
-                        // Until it completes, keep the taller height shown
-                        // (a reopened message's last one, a reload's
-                        // previous page): shrinking first would pull a
-                        // reader already scrolled into it back.
-                        let height = if complete {
-                            height
-                        } else {
-                            height.max(web_height.get_untracked())
-                        };
-                        batch(|| {
-                            extent.set(width);
-                            web_height.set(height);
-                            web_ready.set(true);
-                        });
-                        if complete {
-                            store.remember_body_height(id, height);
-                        }
-                    }
-                    BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
-                    BridgeMessage::Link { href, text } => {
-                        handle_link_click(
-                            &href,
-                            &text,
-                            is_phishing.get_untracked(),
-                            store,
-                            nav,
-                            pending_link,
-                        );
-                    }
-                }
-            },
-            move |_: &str| web_unavailable.set(true),
-            move |request| {
-                if let Err(err) = cid_tx.try_send(request) {
-                    err.into_inner().fail();
-                }
-            },
-        ));
     } else if let Some(text) = body_data.text {
         column = column.child(styled::plain_text(text));
     } else {
         column = column.child(ui::note(tr("mail.reader.empty_body")));
     }
 
-    column.into_element()
+    Some(column.into_element())
 }
 
 fn handle_link_click(
