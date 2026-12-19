@@ -666,6 +666,7 @@ mod tests {
 
     use super::*;
     use crate::tests::{batch_wire, json_wire, serve_wire};
+    use std::collections::HashMap;
 
     fn serve(steps: Vec<(&str, &str, u16, Value)>) -> (Http, std::thread::JoinHandle<()>) {
         let mut steps = steps
@@ -1010,6 +1011,10 @@ mod tests {
             ("GET", "/messages/vanished?format=metadata", 404, json!({})),
         ]);
         let mut cache = SyncCache::default();
+        cache.set_user_labels(HashMap::from([(
+            "Label_42".to_owned(),
+            "Projects".to_owned(),
+        )]));
         let page = changes(&http, &mut cache, "Label_42", Some(&state_for("10")), 5).unwrap();
         assert!(page.more);
         assert_eq!(page.removed, ["archived", "gone", "trashed"]);
@@ -1257,9 +1262,14 @@ mod tests {
                 metadata("unread", &["Label_42", "IMPORTANT", "UNREAD"]),
             ),
         ]);
+        let mut cache = SyncCache::default();
+        cache.set_user_labels(HashMap::from([(
+            "Label_42".to_owned(),
+            "Projects".to_owned(),
+        )]));
         let items = search(
             &http,
-            &mut SyncCache::default(),
+            &mut cache,
             Some("Label_42"),
             &SearchCriteria {
                 subject: Some("quarterly".to_owned()),

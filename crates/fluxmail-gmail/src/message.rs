@@ -248,27 +248,59 @@ pub(crate) fn get_many(
     user_labels: &HashMap<String, String>,
 ) -> Result<Vec<Result<Option<RemoteItem>, RemoteError>>, RemoteError> {
     let path = |id| format!("/messages/{}{METADATA_QUERY}", segment(id));
-    let summary = |id: &str, result: Result<Option<Message>, RemoteError>| {
-        result?
-            .map(|message| {
-                if message.id != id {
-                    return Err(protocol("Gmail returned metadata for a different message"));
-                }
-                message.into_item(false, user_labels)
-            })
-            .transpose()
-    };
-    if let [id] = ids {
-        return Ok(vec![summary(id, http.get_optional(&path(id)))]);
-    }
-    let paths: Vec<_> = ids.iter().map(|id| path(id)).collect();
-    Ok(
+    let fetched: Vec<(String, Result<Option<Message>, RemoteError>)> = if let [id] = ids {
+        vec![((*id).to_owned(), http.get_optional(&path(id)))]
+    } else {
+        let paths: Vec<_> = ids.iter().map(|id| path(id)).collect();
         crate::batch::request(http, ureq::http::Method::GET, &paths)?
             .into_iter()
             .zip(ids)
-            .map(|(part, id)| summary(id, part.optional()))
-            .collect(),
-    )
+            .map(|(part, id)| ((*id).to_owned(), part.optional()))
+            .collect()
+    };
+    let messages: Vec<&Message> = fetched
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().ok().and_then(Option::as_ref))
+        .collect();
+    let resolved = resolve_user_labels(http, &messages, user_labels)?;
+    let labels = resolved.as_ref().unwrap_or(user_labels);
+    Ok(fetched
+        .into_iter()
+        .map(|(id, result)| match result {
+            Ok(Some(message)) => {
+                if message.id != id {
+                    Err(protocol("Gmail returned metadata for a different message"))
+                } else {
+                    message.into_item(false, labels).map(Some)
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        })
+        .collect())
+}
+
+/// Loads the account's user label names when a message carries one the
+/// cache does not know, so no label is silently dropped. `None` when the
+/// cache covers every label.
+fn resolve_user_labels(
+    http: &Http,
+    messages: &[&Message],
+    user_labels: &HashMap<String, String>,
+) -> Result<Option<HashMap<String, String>>, RemoteError> {
+    let missing = messages.iter().any(|message| {
+        message.label_ids.iter().any(|label| {
+            label.starts_with("Label_")
+                && !KEYWORD_LABELS.contains(&label.as_str())
+                && !user_labels.contains_key(label)
+        })
+    });
+    if !missing {
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::folders::user_labels(http)?.into_iter().collect(),
+    ))
 }
 
 pub(crate) fn fetch_raw(http: &Http, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
@@ -551,15 +583,19 @@ pub(crate) fn thread(
     }
     let found: Option<Thread> =
         http.get_optional(&format!("/threads/{}?format=full", segment(id)))?;
+    let Some(mut found) = found else {
+        return Ok(Vec::new());
+    };
+    let resolved = {
+        let messages: Vec<&Message> = found.messages.iter().collect();
+        resolve_user_labels(http, &messages, user_labels)?
+    };
+    let labels = resolved.as_ref().unwrap_or(user_labels);
     found
-        .map(|found| {
-            found
-                .messages
-                .into_iter()
-                .map(|message| message.into_item(true, user_labels))
-                .collect()
-        })
-        .unwrap_or_else(|| Ok(Vec::new()))
+        .messages
+        .drain(..)
+        .map(|message| message.into_item(true, labels))
+        .collect()
 }
 
 #[cfg(test)]
@@ -625,6 +661,7 @@ mod tests {
                 "/messages/m%2F1?format=metadata&metadataHeaders=Message-ID",
                 "&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=Subject",
                 "&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc",
+                "&metadataHeaders=List-Id",
                 "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post",
             ),
             200,
@@ -633,6 +670,7 @@ mod tests {
                 "sizeEstimate":250, "labelIds":["INBOX", "UNREAD"], "snippet":"Short preview",
                 "payload":{"headers":[
                     {"name":"Subject", "value":"=?UTF-8?Q?Caf=C3=A9?="},
+                    {"name":"List-Id", "value":"Dev <dev.example.org>"},
                     {"name":"List-Unsubscribe", "value":"<mailto:leave@example.org>"},
                     {"name":"Message-ID", "value":"<m@example.org>"},
                     {"name":"In-Reply-To", "value":"<root@example.org>"}
@@ -648,9 +686,43 @@ mod tests {
         );
         assert_eq!(item.message_id.as_deref(), Some("m@example.org"));
         assert_eq!(item.in_reply_to, ["root@example.org"]);
+        assert_eq!(item.list_id.as_deref(), Some("dev.example.org"));
         assert_eq!(item.date, 1_700_000_001);
         assert_eq!(item.preview.as_deref(), Some("Short preview"));
         assert_eq!(item.has_attachments, None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unknown_user_label_is_resolved_from_the_label_list() {
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                concat!(
+                    "/messages/m?format=metadata&metadataHeaders=Message-ID",
+                    "&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=Subject",
+                    "&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc",
+                    "&metadataHeaders=List-Id",
+                    "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post",
+                ),
+                200,
+                json!({
+                    "id":"m", "threadId":"t", "internalDate":"1700000000000",
+                    "sizeEstimate":1, "labelIds":["INBOX", "Label_42"],
+                    "payload":{"headers":[]}
+                }),
+            ),
+            (
+                "GET",
+                "/labels",
+                200,
+                json!({"labels":[{"id":"Label_42","name":"Research","type":"user"}]}),
+            ),
+        ]);
+        let rows = get_many(&http, &["m"], &HashMap::new()).unwrap();
+        let item = rows[0].as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(item.folders, ["INBOX", "Label_42", ALL]);
+        assert_eq!(item.keywords, ["Research"]);
         server.join().unwrap();
     }
 
@@ -696,6 +768,12 @@ mod tests {
                      "labelIds": ["Label_1", "UNREAD"]},
                 ]}),
             ),
+            (
+                "GET",
+                "/labels",
+                200,
+                json!({"labels":[{"id":"Label_1","name":"Projects","type":"user"}]}),
+            ),
             ("GET", "/threads/gone?format=full", 404, json!({})),
         ]);
         let items = thread(&http, "t/1", &HashMap::new()).unwrap();
@@ -703,6 +781,7 @@ mod tests {
         assert_eq!(ids, ["m1", "m2"]);
         assert_eq!(items[0].folders, ["INBOX", ALL]);
         assert_eq!(items[1].folders, ["Label_1", ALL]);
+        assert_eq!(items[1].keywords, ["Projects"]);
         assert!(!items[1].flags.seen);
         assert!(
             items

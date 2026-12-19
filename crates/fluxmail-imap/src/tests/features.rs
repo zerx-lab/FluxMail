@@ -987,7 +987,7 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
                 "<TAG> OK Store completed\r\n",
             ),
             expect(
-                "UID STORE 101:102 +X-GM-LABELS (\"Work Review\" \"Z\\\\Q\")",
+                "UID STORE 101:102 +X-GM-LABELS (\"$Two Words\" \"Work Review\" \"Z\\\\Q\")",
                 "<TAG> OK Store completed\r\n",
             ),
             expect(
@@ -1003,6 +1003,7 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
                 add_keywords: vec![
                     "Work Review".to_owned(),
                     "$Junk".to_owned(),
+                    "$Two Words".to_owned(),
                     "Z\\Q".to_owned(),
                 ],
                 remove_keywords: vec!["Old".to_owned()],
@@ -1014,6 +1015,24 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
                     .unwrap()
                     .is_empty()
             );
+        });
+    }
+
+    #[test]
+    fn the_important_system_label_is_written_back_as_important() {
+        let mut steps = select_inbox(1);
+        steps.push(expect(
+            "UID STORE 101 +X-GM-LABELS (\"\\\\Important\")",
+            "<TAG> OK Store completed\r\n",
+        ));
+        after_login_with("X-GM-EXT-1", steps, |session| {
+            session.select("INBOX").unwrap();
+            let update = FlagUpdate {
+                uid: 101,
+                add_keywords: vec!["IMPORTANT".to_owned()],
+                ..FlagUpdate::default()
+            };
+            session.store_flags(&[update]).unwrap();
         });
     }
 

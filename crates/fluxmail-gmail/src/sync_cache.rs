@@ -219,6 +219,8 @@ impl RoundCache {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use fluxmail_engine::{Delta, StoreSession as _};
     use serde_json::{Value, json};
 
@@ -292,6 +294,10 @@ mod tests {
             json_wire("GET", &item, 200, metadata(&["INBOX", "STARRED"])),
         ]);
         let mut session = Session::new(http);
+        session.sync_cache.set_user_labels(HashMap::from([(
+            "Label_1".to_owned(),
+            "Projects".to_owned(),
+        )]));
         session.begin_sync_round();
         let start = state("10");
         for label in ["INBOX", "Label_1"] {
@@ -334,6 +340,10 @@ mod tests {
             ("GET", &item, 200, metadata(&["INBOX", "STARRED"])),
         ]);
         let mut session = Session::new(http);
+        session.sync_cache.set_user_labels(HashMap::from([(
+            "Label_1".to_owned(),
+            "Projects".to_owned(),
+        )]));
         session.begin_sync_round();
         let start = state("100");
         let first = session.changes("INBOX", Some(&start), 2).unwrap();
@@ -361,6 +371,10 @@ mod tests {
             ("GET", &item, 200, metadata(&["INBOX", "Label_1"])),
         ]);
         let mut session = Session::new(http);
+        session.sync_cache.set_user_labels(HashMap::from([(
+            "Label_1".to_owned(),
+            "Projects".to_owned(),
+        )]));
         session.begin_sync_round();
         let start = state("10");
         let unread = session.changes("INBOX", Some(&start), 2).unwrap();

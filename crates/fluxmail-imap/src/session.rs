@@ -558,16 +558,24 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
     }
 
     /// Writes the Gmail labels `updates` add and remove (`X-GM-LABELS`):
-    /// the keywords that are not flags (`\...`) and not reserved
-    /// (`$...`). Messages that change the same way go in one command.
+    /// the keywords that are not flags (`\...`) and not reserved control
+    /// keywords. `IMPORTANT` is Gmail's `\Important` label, so a keyword
+    /// read from that system label is written back as the same label.
     fn store_labels(&mut self, updates: &[FlagUpdate]) -> Result<(), RemoteError> {
         let mut groups: BTreeMap<(Vec<String>, Vec<String>), Vec<Uid>> = BTreeMap::new();
         for update in updates {
             let labels = |names: &[String]| {
                 let mut labels: Vec<String> = names
                     .iter()
-                    .filter(|name| is_label(name))
-                    .cloned()
+                    .filter_map(|name| {
+                        if name.eq_ignore_ascii_case("IMPORTANT") {
+                            Some(String::from("\\Important"))
+                        } else if is_label(name) {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    })
                     .collect();
                 labels.sort_unstable();
                 labels.dedup();
@@ -2562,9 +2570,29 @@ impl QuotaAnswers {
 /// numbers count (RFC 9208 section 5: storage is counted in units of 1024
 /// octets).
 /// Whether the keyword `name` is a Gmail label: not a flag (`\...`) and not
-/// in the reserved space of `$...` keywords.
+/// one of the reserved `$...` control keywords. Other `$` names (such as
+/// `$Two Words`) are ordinary Gmail labels.
 fn is_label(name: &str) -> bool {
-    !name.starts_with(['\\', '$'])
+    !name.starts_with('\\') && !is_control_keyword(name)
+}
+
+/// The `$...` keywords that name control state rather than a Gmail label.
+fn is_control_keyword(name: &str) -> bool {
+    [
+        "$junk",
+        "$notjunk",
+        "$phishing",
+        "$mdnsent",
+        "$forwarded",
+        "$seen",
+        "$flagged",
+        "$answered",
+        "$draft",
+        "$deleted",
+        "$recent",
+    ]
+    .iter()
+    .any(|control| name.eq_ignore_ascii_case(control))
 }
 
 /// The name `SETQUOTA` gives `resource` and the bytes or items one of its

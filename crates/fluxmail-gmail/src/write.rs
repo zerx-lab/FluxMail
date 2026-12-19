@@ -166,10 +166,9 @@ fn flag_labels(flags: MessageFlags) -> [(&'static str, bool); 2] {
 pub(crate) fn set_flags(
     http: &Http,
     changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
-) -> Result<bool, RemoteError> {
+) -> Result<Option<HashMap<String, String>>, RemoteError> {
     let mut groups = Modifications::new();
     let mut user_labels: Option<UserLabels> = None;
-    let mut labels_changed = false;
     let mut rest = changes;
     while !rest.is_empty() {
         let size = http.batch_limit().min(rest.len());
@@ -234,8 +233,7 @@ pub(crate) fn set_flags(
                 }
                 let mut desired_ids = Vec::new();
                 for name in &user_keywords {
-                    let (label, changed) = known.id_for(http, name)?;
-                    labels_changed |= changed;
+                    let (label, _) = known.id_for(http, name)?;
                     if !desired_ids.contains(&label) {
                         desired_ids.push(label);
                     }
@@ -250,7 +248,7 @@ pub(crate) fn set_flags(
         }
     }
     modify(http, groups)?;
-    Ok(labels_changed)
+    Ok(user_labels.map(|known| known.by_id))
 }
 
 /// Marks the messages read in as few `batchModify` calls as Gmail takes.
@@ -884,7 +882,7 @@ mod tests {
             flagged: true,
             ..MessageFlags::default()
         };
-        let changed = set_flags(
+        let labels = set_flags(
             &http,
             &[
                 (
@@ -897,7 +895,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(!changed);
+        assert!(labels.is_none());
         server.join().unwrap();
     }
 
@@ -933,7 +931,7 @@ mod tests {
                 },
             ),
         ]);
-        let changed = set_flags(
+        let labels = set_flags(
             &http,
             &[(
                 "m1".into(),
@@ -949,7 +947,7 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(!changed);
+        assert!(labels.is_some_and(|known| !known.is_empty()));
         server.join().unwrap();
     }
 
@@ -997,7 +995,7 @@ mod tests {
                 },
             ),
         ]);
-        let changed = set_flags(
+        let labels = set_flags(
             &http,
             &[(
                 "m1".into(),
@@ -1007,7 +1005,10 @@ mod tests {
             )],
         )
         .unwrap();
-        assert!(changed);
+        assert_eq!(
+            labels.unwrap().get("Label_2").map(String::as_str),
+            Some("Brand New")
+        );
         server.join().unwrap();
     }
 

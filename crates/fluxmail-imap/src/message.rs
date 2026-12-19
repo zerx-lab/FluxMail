@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn envelope_items_follow_the_features() {
         let plain = envelope_items(SessionFeatures::default());
-        assert!(plain.starts_with("(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT)]"));
+        assert!(plain.starts_with("(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT)]"));
         assert!(plain.ends_with("AUTOCRYPT)])"));
         let rich = envelope_items(SessionFeatures {
             condstore: true,

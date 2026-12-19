@@ -366,11 +366,8 @@ impl StoreSession for Session {
         changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
     ) -> Result<(), RemoteError> {
         self.sync_cache.invalidate();
-        let labels_changed = write::set_flags(&self.http, changes)?;
-        if labels_changed {
-            let labels = folders::user_labels(&self.http)?;
-            self.sync_cache
-                .set_user_labels(labels.into_iter().collect());
+        if let Some(labels) = write::set_flags(&self.http, changes)? {
+            self.sync_cache.set_user_labels(labels);
         }
         Ok(())
     }
