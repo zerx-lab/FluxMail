@@ -1,6 +1,6 @@
 {
   "name": "FluxMail",
-  "id": "com.example.fluxmail",
+  "id": "cn.fluxmail.app",
   "version": "1.0.0",
   "build": 1,
   "rust": ".",

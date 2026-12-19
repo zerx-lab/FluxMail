@@ -15,16 +15,16 @@ fn main() -> impl std::process::Termination {
     platform::run_app(
         platform::AppSource::Rust(
             nsh_app_fluxmail::root()
-                .app_id("com.example.fluxmail")
+                .app_id("cn.fluxmail.app")
                 .app_info_json(
-                    r#"{"id":"com.example.fluxmail","name":"FluxMail","version":"1.0.0","build":1,"development":true}"#,
+                    r#"{"id":"cn.fluxmail.app","name":"FluxMail","version":"1.0.0","build":1,"development":true}"#,
                 )
                 .capabilities_json(nsh_app_fluxmail::CAPABILITIES_JSON),
         ),
         platform::AppOptions {
             title: "FluxMail".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            app_id: "com.example.fluxmail".to_owned(),
+            app_id: "cn.fluxmail.app".to_owned(),
             // `nsh run` and `nsh package` take the icon from nsh.json; `cargo run` names it here.
             #[cfg(target_os = "macos")]
             icon: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon/macos.png").into()),

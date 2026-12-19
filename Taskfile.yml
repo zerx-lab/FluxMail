@@ -17,7 +17,7 @@ tasks:
             SIGN_ID="$(security find-identity -v -p codesigning | awk '/^[[:space:]]*[0-9]+\)/ { print $2; exit }')"
           fi
           if [ -n "$SIGN_ID" ]; then
-            codesign --force --sign "$SIGN_ID" --identifier com.example.fluxmail "$BIN"
+            codesign --force --sign "$SIGN_ID" --identifier cn.fluxmail.app "$BIN"
           else
             echo "warning: no macOS code signing identity found; skipping codesign" >&2
           fi

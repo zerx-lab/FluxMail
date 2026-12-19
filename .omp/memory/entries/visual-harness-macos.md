@@ -20,7 +20,7 @@ ttl_days: 120
 - 菜单内的步骤要紧跟在打开之后(不夹截图与长等待),失败就重跑;怀疑菜单自己关闭时,临时在 `ui::menu::anchored` 加 `.on_open_change(|e: &nsh_base::MenuEvent| ..)` 打印 `reason` 再下结论。
 - 种子数据:写一个一次性 `examples/seed_*.rs` 用 `SqliteStorage` 建库(账户需 `set_account_settings` 才算已配置),TSX 入口用 `fs/promises` 把它复制到 `${process.dataDir}/fluxmail.sqlite`,就绪后再渲染 `<App ephemeral />`(`fluxmail/native`)。
 - 偏好走 `storage: { "fluxmail.preferences": JSON.stringify({ themeMode, glass: { enabled, opacity, blur } }) }`。
-- 用真实界面复现时:用 Python `sqlite3` 备份本机库(`~/Library/Application Support/com.example.fluxmail/fluxmail.sqlite`,CLI 无 fts5),删到 8MB 内(`fs.writeFile` 上限 8388608 字节;删多余 `message_bodies` 并 `delete from message_search` 再 VACUUM)。TSX 读写须临时在 `nsh.json` 加 `fs.read` 源目录与 `fs.write: ["${dataDir}"]`,用完改回。`<App ephemeral />` 无凭据，不会联网同步。界面是中文时选择器用中文文字。
+- 用真实界面复现时:用 Python `sqlite3` 备份本机库(`~/Library/Application Support/cn.fluxmail.app/fluxmail.sqlite`,CLI 无 fts5),删到 8MB 内(`fs.writeFile` 上限 8388608 字节;删多余 `message_bodies` 并 `delete from message_search` 再 VACUUM)。TSX 读写须临时在 `nsh.json` 加 `fs.read` 源目录与 `fs.write: ["${dataDir}"]`,用完改回。`<App ephemeral />` 无凭据，不会联网同步。界面是中文时选择器用中文文字。
 - 这些文件是一次性的,检查完删除,不入库。
 
 ## 证据
