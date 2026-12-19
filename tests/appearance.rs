@@ -92,7 +92,8 @@ fn the_settings_open_from_the_welcome_and_back_closes_them() {
     assert!(app.screen().shows("Accent color"));
     assert!(app.screen().shows("Language"));
 
-    app.press("role:button[Back]").unwrap();
+    // The phone's bar goes back: a pushed page's own header is never placed there.
+    app.back().unwrap();
 
     app.wait_for_gone("Accent color", GONE).unwrap();
     app.wait_for(WELCOME).unwrap();

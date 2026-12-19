@@ -8,7 +8,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
+use nsh_base::{ButtonElement, ColumnVisibility, button, nav_page, nav_stack, theme};
 use nsh_core::{
     AccessibilityValue,
     element::{NavPage, os},
@@ -127,11 +127,15 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             titled,
             over,
         } = self;
+        let shown = use_context::<ShownColumn>();
         let back_button = |(name, on_back): Back| {
-            when(shows_back, move || {
-                let on_back = Rc::clone(&on_back);
-                icon_button(Icon::Back, name).on_press(move || on_back())
-            })
+            when(
+                move || shows_back() && shown.is_none_or(|shown| shown.shows(surface)),
+                move || {
+                    let on_back = Rc::clone(&on_back);
+                    icon_button(Icon::Back, name).on_press(move || on_back())
+                },
+            )
         };
         // Off the desktops the page's own header shows the title and the
         // way back: the column's band keeps only what that header lacks,
@@ -174,6 +178,28 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
                 _ => page,
             }
         })
+    }
+}
+
+/// The column a compact split view shows now (tracked), provided to the
+/// panes of its columns.
+///
+/// NSH 0.10 emits no-size frames for the header items of a screen whose
+/// column is hidden and, the items being clean layout roots, never emits
+/// them again once the column shows: a column's header items stay mounted
+/// only while it shows, so each showing lays them out anew.
+#[derive(Clone, Copy)]
+pub(crate) struct ShownColumn(pub(crate) Memo<ColumnVisibility>);
+
+impl ShownColumn {
+    /// Whether the column of a pane on `surface` shows.
+    fn shows(self, surface: PaneSurface) -> bool {
+        self.0.get()
+            == match surface {
+                PaneSurface::Sidebar => ColumnVisibility::All,
+                PaneSurface::Mailbox => ColumnVisibility::DoubleColumn,
+                PaneSurface::Reader => ColumnVisibility::DetailOnly,
+            }
     }
 }
 

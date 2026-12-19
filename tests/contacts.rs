@@ -208,7 +208,8 @@ fn android_opens_selected_contact_without_an_email_account() -> Result<(), Strin
         Duration::from_secs(5),
     )?;
     app.wait_for("Private note 1")?;
-    app.press("role:button[Back]")?;
+    // Android's bar goes back: a pushed page's own header is never placed there.
+    app.back()?;
     app.wait_for_gone("Private note 1", Duration::from_secs(5))?;
     app.wait_for("Friend 001")?;
     Ok(())
