@@ -1,0 +1,286 @@
+<div align="center">
+
+<img src="assets/icon/square.png" width="112" alt="FluxMail 图标">
+
+# FluxMail
+
+**全平台原生邮件客户端：一个 Rust 引擎，一套协议，外壳中没有 Web 视图。**
+
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+![NSH 0.10](https://img.shields.io/badge/NSH-0.10-3b5bdb?style=flat-square)
+[![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-native-1f2937?style=flat-square)](#平台)
+![Status](https://img.shields.io/badge/status-early%20development-f59f00?style=flat-square)
+
+[English](README.md) · 简体中文
+
+[功能](#功能) · [快速开始](#快速开始) · [架构](#架构) · [配置](#配置) · [扩展界面](#扩展界面) · [开发](#开发)
+
+<br>
+
+<img src="assets/providers/gmail.svg" height="26" alt="Gmail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/outlook.svg" height="26" alt="Outlook">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/icloud.svg" height="26" alt="iCloud">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/yahoo.svg" height="26" alt="Yahoo">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/fastmail.svg" height="26" alt="Fastmail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/proton.svg" height="26" alt="Proton">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/qq.svg" height="26" alt="QQ 邮箱">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/netease.svg" height="26" alt="网易邮箱">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/foxmail.svg" height="26" alt="Foxmail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/aliyun.svg" height="26" alt="阿里邮箱">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/sina.svg" height="26" alt="新浪邮箱">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/sohu.svg" height="26" alt="搜狐邮箱">
+
+<sub>内置服务商预设，其余邮箱通过 autoconfig、DNS SRV/MX 与 Autodiscover 自动发现。</sub>
+
+</div>
+
+<br>
+
+## 功能
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 支持所有邮件协议
+IMAP、POP3、JMAP、Gmail REST 与 Microsoft Graph,经 SMTP 或原生接口发信。服务器支持时实时推送，所有协议均增量同步。
+
+</td>
+<td width="50%" valign="top">
+
+### 一次登录
+输入地址即可自动发现服务器。Google、Microsoft、Yahoo 支持 OAuth,Microsoft 还支持设备码登录。凭据保存在系统钥匙串中。
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 默认保护隐私
+屏蔽脚本与跟踪像素，远程图片按需加载。校验 DKIM、SPF、DMARC、ARC 与 BIMI。一键退订仅在签名验证通过后提供。
+
+</td>
+<td valign="top">
+
+### 端到端加密
+OpenPGP(PGP/MIME、Autocrypt、WKS)与 S/MIME,支持 LDAP 证书查询，全部纯 Rust 实现。
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 发信可控
+撤销发送、定时发送(服务器支持时由服务器暂存)、模板、签名与多身份。通过 Sieve 或服务商 API 管理服务器端规则与自动回复。
+
+</td>
+<td valign="top">
+
+### 收件箱井然有序
+会话视图、全文搜索、保存的搜索、跨账户移动与复制、Gmail 分类，以及会向你学习的本地垃圾邮件过滤。
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 通讯录随处同步
+CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
+
+</td>
+<td valign="top">
+
+### 数据随身带走
+将文件夹或账户导出为 mbox 或 Maildir,也可导入 Maildir。备份包含设置、规则与联系人，绝不包含密码或令牌。
+
+</td>
+</tr>
+</table>
+
+发件人的 HTML 保持原样：不在邮件上套主题，宽版式自动缩放适配。支持浅色、深色与跟随系统主题及强调色调色板，macOS 与 Windows 11 原生窗口玻璃效果，英文与简体中文界面，所有操作均可通过键盘完成。
+
+## 平台
+
+| 平台 | 后端 | 状态 |
+|---|---|---|
+| macOS | AppKit | ✓ |
+| Windows | Win32 | ✓ |
+| Linux | GTK 4 | ✓ |
+| Android | 原生 Android UI | ✓ |
+| iOS | UIKit | ✓ |
+| Web | 经 WebSocket 连接远程引擎 | 计划中 |
+
+## 快速开始
+
+**环境要求:** Rust(edition 2024)、与 `nsh-*` crate 同版本(0.10.1)的 `nsh` CLI,以及 [`cargo-nextest`](https://nexte.st)。Linux 上需安装 GTK 4 开发库。
+
+```sh
+git clone https://github.com/zerx-lab/FluxMail.git
+cd FluxMail
+
+cargo run          # 直接从 Rust 根启动原生桌面窗口
+nsh run            # 经 NSH 运行同一应用;可加 --target ios | android | macos | linux | windows
+```
+
+打包发布版:
+
+```sh
+nsh package --target macos    # 或 ios、android、linux、windows
+```
+
+应用自始至终由 Rust 与原生代码构成:`cargo run`、`nsh run` 与 `nsh package` 挂载根组件时不启动 JavaScript VM。
+
+## 架构
+
+UI 从不直接与邮件服务器通信。它只说一套小巧、与传输无关的协议，由引擎应答。
+
+```mermaid
+flowchart LR
+    UI["UI 页面<br/>src/pages"] --> Store["Store<br/>src/store"]
+    Store -->|"Query / Command"| Backend{{"Backend"}}
+    Backend -->|"事件流"| Store
+    Backend --> Local["LocalBackend<br/>进程内引擎"]
+    Backend -.-> Remote["远程后端<br/>WebSocket(计划中)"]
+    Local --> Engine["fluxmail-engine"]
+    Engine --> Storage[("SQLite")]
+    Engine --> Keychain["系统钥匙串"]
+    Engine --> Drivers["IMAP · POP3 · JMAP<br/>Gmail · Graph · SMTP"]
+```
+
+- **`fluxmail-proto`** 定义所有 `Query`、`Command` 与 `Event`。它可编译到 `wasm32`,Web 或云端宿主可原样复用。
+- **`fluxmail-engine`** 为每个账户运行一个 worker,按序应用事件，只依赖 trait:存储、凭据、连接器与文件。
+- **事件是写入 UI 状态的唯一路径。** 命令从不乐观更新列表。
+
+<details>
+<summary><b>工作区 crate</b></summary>
+<br>
+
+| Crate | 职责 |
+|---|---|
+| `fluxmail-proto` | 所有客户端与宿主共享的 ID、值类型、查询、命令与事件 |
+| `fluxmail-engine` | 账户 worker、同步、发件箱、MIME、规则、垃圾邮件过滤、通讯录、导出与备份 |
+| `fluxmail-store-sqlite` | 基于 SeaORM 的本地数据库，迁移只增不改 |
+| `fluxmail-imap` · `fluxmail-pop3` | 自行实现的 IMAP 与 POP3 客户端 |
+| `fluxmail-jmap` · `fluxmail-gmail` · `fluxmail-graph` | HTTPS 邮件 API,含原生发信与通讯录 |
+| `fluxmail-smtp` · `fluxmail-sieve` | SMTP 发信与 ManageSieve 规则 |
+| `fluxmail-carddav` · `fluxmail-ldap` | CardDAV 通讯录与 LDAP 目录 |
+| `fluxmail-oauth` | PKCE 登录、回环重定向、设备码与令牌刷新 |
+| `fluxmail-crypto` | OpenPGP、S/MIME 与 Autocrypt |
+| `fluxmail-mailauth` | DKIM、SPF、DMARC、ARC 与 BIMI |
+| `fluxmail-autoconfig` | 服务商预设、autoconfig、ISPDB、JMAP 探测、DNS SRV/MX 与 Autodiscover |
+| `fluxmail-net` | 基于 TCP 与 rustls 的传输层，含超时与取消 |
+| `fluxmail-translate` | 邮件翻译服务 |
+
+</details>
+
+完整架构见 [`AGENTS.md`](AGENTS.md),设计系统见 [`DESIGN.md`](DESIGN.md)。
+
+## 配置
+
+密码账户无需配置。OAuth 登录需为每个服务商注册应用，注册信息不进入版本库。
+
+```sh
+export FLUXMAIL_OAUTH_CLIENTS='{
+  "google":    { "client_id": "…", "client_secret": "…" },
+  "microsoft": { "client_id": "…" },
+  "yahoo":     { "client_id": "…", "client_secret": "…" }
+}'
+```
+
+缺少某项只会禁用该服务商的登录。
+
+<details>
+<summary><b>注册信息来源</b></summary>
+<br>
+
+取找到的第一个来源，多个来源不会合并。
+
+1. 运行时的 `FLUXMAIL_OAUTH_CLIENTS`。
+2. 编译时的 `FLUXMAIL_OAUTH_CLIENTS`,嵌入发布构建。
+3. 仓库根目录的 `oauth.local.json`(仅 debug 构建，已被 git 忽略)。
+
+每项都需要 `client_id`。Google 与 Yahoo 还需要 `client_secret`;Microsoft 可选填 `tenant`。
+
+</details>
+
+<details>
+<summary><b>重定向</b></summary>
+<br>
+
+登录默认监听一个空闲的回环端口。每项也可改为设置以下**其一**:
+
+- `loopback_port`:固定端口，用于要求重定向地址精确匹配的服务商。
+- `redirect_uri`:私有 scheme 或 `https` 地址，由宿主应用接收后传给 `CompleteAuthorization`。
+
+</details>
+
+<details>
+<summary><b>服务商设置</b></summary>
+<br>
+
+- **Google**:在 OAuth 客户端所属的 Cloud 项目中启用 [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com),如需通讯录再启用 [People API](https://console.cloud.google.com/apis/library/people.googleapis.com)。使用邮箱的主地址登录。
+- **Microsoft**:授予委托权限 `Contacts.ReadWrite`,共享邮箱另需 `Contacts.ReadWrite.Shared`。
+- 在申请通讯录权限之前登录的账户，邮件不受影响;重新登录即可启用通讯录。
+
+</details>
+
+## 扩展界面
+
+Rust 根不带 JS VM。动态版本 `App.tsx` 从 TSX 挂载同样的原生模块，并在同一引擎之上加入可热替换的扩展。
+
+```tsx
+import { mount, Text } from "nsh";
+import { App, ExtensionSlot, WorkspacePlace } from "fluxmail/native";
+
+mount(() => (
+  <App>
+    <ExtensionSlot slot="titlebarEnd" id="acme.status" render={() => <Text>Synced</Text>} />
+    <WorkspacePlace id="acme.automations" label="Automations" render={() => <Text>Rules</Text>} />
+  </App>
+));
+```
+
+- **模块**:用 `MailListModule`、`MailReaderModule`、`ComposeModule` 等部件组合应用。
+- **插槽与表面**:用 `ExtensionSlot` 注入命名插槽，用 `SurfaceOverride` 整面替换。
+- **隔离**:每个扩展各自捕获错误，并在卸载或热重载时自行清理。
+
+运行 `nsh dev App.tsx` 获得约 120 ms 的热重载。`nsh check` 会重新生成 `.nsh/types/fluxmail/native.d.ts` 中的类型声明。
+
+<details>
+<summary><b>发布签名的 UI 更新</b></summary>
+<br>
+
+更新默认关闭。打包 `App.tsx` 之前，在 `nsh.json` 中设置 `updater.url`、`updater.publicKey` 与 `updater.packages.roots`,并用 `nsh certify` 为应用 `id` 认证发布密钥。根密钥须离线保存。
+
+```sh
+# 构建号必须大于已安装应用及此前所有包。
+nsh publish App.tsx --build 2 --key release.secret --cert release.cert -o ui-2.nshpkg
+nsh verify ui-2.nshpkg --root root.pub
+nsh update-manifest --entry App.tsx --package ui-2.nshpkg --key manifest.secret
+```
+
+包、清单与签名须一同发布。应用会暂存验证通过的包供下次启动使用，失败时回退到上一个正常的 UI。新的原生 API 仍需发布新的二进制。
+
+> [!WARNING]
+> 包可以调用原生邮件桥。只发布第一方版本：模块边界不是沙箱。
+
+</details>
+
+## 开发
+
+```sh
+cargo lint      # 对所有 crate 与 target 运行 clippy,警告视为错误
+cargo nt        # 经 cargo-nextest 运行全部测试
+nsh check       # cargo check,再对 TSX 做类型检查
+nsh test        # cargo test,再跑 headless *.test.tsx 测试
+cargo fmt
+```
+
+> [!TIP]
+> 推荐使用 NSH 开发所用的 Cargo 分支 [huacnlee/cargo](https://github.com/huacnlee/cargo) 构建。它在各项目与工作树间只构建一次依赖，并将缓存控制在大小上限内。
+>
+> ```sh
+> curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh
+> ```
+
+贡献者提交改动前，请先阅读 [`AGENTS.md`](AGENTS.md) 了解约定、lint 规则与测试布局。

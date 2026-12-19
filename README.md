@@ -1,203 +1,232 @@
+<div align="center">
+
+<img src="assets/icon/square.png" width="112" alt="FluxMail icon">
+
 # FluxMail
 
-A cross-platform mail client on NSH, written in Rust. The UI (`src/`) speaks a transport-neutral protocol
-(`crates/fluxmail-proto`) to a mail engine (`crates/fluxmail-engine`); native builds run the engine in-process over a
-SQLite database (`crates/fluxmail-store-sqlite`). The web build needs a remote engine and is not available yet.
-See `AGENTS.md` for the architecture and `DESIGN.md` for the design system.
+**A native mail client for every platform: one Rust engine, one protocol, no web view in the shell.**
+
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+![NSH 0.10](https://img.shields.io/badge/NSH-0.10-3b5bdb?style=flat-square)
+[![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-native-1f2937?style=flat-square)](#platforms)
+![Status](https://img.shields.io/badge/status-early%20development-f59f00?style=flat-square)
+
+English · [简体中文](README.zh-CN.md)
+
+[Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Configuration](#configuration) · [Extending](#extending-the-ui) · [Development](#development)
+
+<br>
+
+<img src="assets/providers/gmail.svg" height="26" alt="Gmail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/outlook.svg" height="26" alt="Outlook">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/icloud.svg" height="26" alt="iCloud">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/yahoo.svg" height="26" alt="Yahoo">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/fastmail.svg" height="26" alt="Fastmail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/proton.svg" height="26" alt="Proton">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/qq.svg" height="26" alt="QQ Mail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/netease.svg" height="26" alt="NetEase">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/foxmail.svg" height="26" alt="Foxmail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/aliyun.svg" height="26" alt="Aliyun Mail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/sina.svg" height="26" alt="Sina Mail">&nbsp;&nbsp;&nbsp;
+<img src="assets/providers/sohu.svg" height="26" alt="Sohu Mail">
+
+<sub>Built-in presets, plus autoconfig, DNS SRV/MX and Autodiscover for everything else.</sub>
+
+</div>
+
+<br>
+
+## Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### Every mail protocol
+IMAP, POP3, JMAP, Gmail REST and Microsoft Graph, with SMTP or native submission. Push where the server offers it, incremental sync everywhere.
+
+</td>
+<td width="50%" valign="top">
+
+### Sign in once
+Type an address; discovery finds the servers. OAuth for Google, Microsoft and Yahoo, device-code sign-in for Microsoft. Secrets live in the system keychain.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### Private by default
+Scripts and tracking pixels blocked, remote images on request. DKIM, SPF, DMARC, ARC and BIMI checks. One-click unsubscribe only after verifying the signature.
+
+</td>
+<td valign="top">
+
+### End-to-end encryption
+OpenPGP (PGP/MIME, Autocrypt, WKS) and S/MIME with LDAP certificate lookup, in pure Rust.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### Send with control
+Undo send, send later (held by the server when it can), templates, signatures and identities. Server-side rules and auto-reply through Sieve or the provider's API.
+
+</td>
+<td valign="top">
+
+### Organized inbox
+Conversations, full-text search, saved searches, cross-account move and copy, Gmail categories, and a local junk filter that learns from you.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### Contacts everywhere
+CardDAV, JMAP Contacts, Google People and Outlook contacts, kept in sync both ways.
+
+</td>
+<td valign="top">
+
+### Your data, portable
+Export folders or accounts to mbox or Maildir, import Maildir back. Backups carry settings, rules and contacts, never passwords or tokens.
+
+</td>
+</tr>
+</table>
+
+The sender's HTML stays intact: no theme painted over the message, wide layouts scale to fit. Light, dark and system themes with accent palettes, native window glass on macOS and Windows 11, English and 简体中文, and every action reachable from the keyboard.
+
+## Platforms
+
+| Platform | Backend | Status |
+|---|---|---|
+| macOS | AppKit | ✓ |
+| Windows | Win32 | ✓ |
+| Linux | GTK 4 | ✓ |
+| Android | Native Android UI | ✓ |
+| iOS | UIKit | ✓ |
+| Web | Remote engine over WebSocket | Planned |
+
+## Quick start
+
+**Requirements:** Rust (edition 2024), the `nsh` CLI at the same version as the `nsh-*` crates (0.10.1), and [`cargo-nextest`](https://nexte.st). On Linux, install the GTK 4 development libraries.
 
 ```sh
-cargo lint                   # clippy on every crate and target, warnings are errors
-cargo nt                     # all tests through cargo-nextest
-nsh run                      # this machine's backend; --target ios, android, macos, linux or windows
-nsh check                    # cargo check of the crate, then type checks App.test.tsx
-nsh test                     # cargo test, then App.test.tsx: the root tested from TypeScript, headless; --target to run it on a platform
-nsh test nsh.json --trace    # headless: what the root mounts, and the time of each commit
-nsh package --target android # or ios, macos, linux, windows
+git clone https://github.com/zerx-lab/FluxMail.git
+cd FluxMail
+
+cargo run          # native desktop window, straight from the Rust root
+nsh run            # same app through NSH; add --target ios | android | macos | linux | windows
 ```
 
-`nsh run` and `nsh package` mount the root without QuickJS: the app is Rust and native code from start to end. Rust
-edits rebuild and restart the app.
+Package a release:
 
 ```sh
-cargo run
+nsh package --target macos    # or ios, android, linux, windows
 ```
 
-This starts the root directly on the machine's native desktop backend: GTK 4 on Linux, AppKit on macOS, Win32 on
-Windows. Install the backend's development libraries before building.
+The app is Rust and native code from start to end: `cargo run`, `nsh run` and `nsh package` mount the root without a JavaScript VM.
 
-The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
-the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
+## Architecture
 
-## Mail protocols and sign-in
+The UI never talks to a mail server. It speaks a small, transport-neutral protocol, and the engine answers.
 
-The native engine provides IMAP, POP3, JMAP, Gmail REST and Microsoft Graph through `fluxmail-proto`.
-IMAP and POP3 accounts send through SMTP. JMAP, Gmail and Graph use their own submission APIs.
-The engine also exposes server filters through ManageSieve and supports OpenPGP and S/MIME.
-Filter rules and the automatic reply go through the same protocol on every account whose server runs them:
-a Sieve script that FluxMail writes (and never overwrites if somebody else wrote the active one), or the
-server's own rules API.
-Open a message to see its conversation or respond to a meeting invitation. For mailing lists,
-choose **More reading options → Unsubscribe** to review and confirm the request.
-The reader keeps the sender's HTML layout and typography without applying the
-app theme to the message. Wide messages scale down to fit the pane. For very wide tables, scroll
-sideways or use the left and right buttons above the message.
-Scripts and tracking pixels stay blocked. Remote images require permission.
-Plain text is used when HTML is unavailable. Switching back to a
-recent folder can show cached rows while the list refreshes. Use the selection controls to act on
-multiple messages, and the account menu to manage folders.
+```mermaid
+flowchart LR
+    UI["UI pages<br/>src/pages"] --> Store["Store<br/>src/store"]
+    Store -->|"Query / Command"| Backend{{"Backend"}}
+    Backend -->|"Event stream"| Store
+    Backend --> Local["LocalBackend<br/>in-process engine"]
+    Backend -.-> Remote["Remote backend<br/>WebSocket (planned)"]
+    Local --> Engine["fluxmail-engine"]
+    Engine --> Storage[("SQLite")]
+    Engine --> Keychain["System keychain"]
+    Engine --> Drivers["IMAP · POP3 · JMAP<br/>Gmail · Graph · SMTP"]
+```
 
-Manage sender identities and signatures in Accounts. Use the rules settings for server filters and
-automatic replies on supported accounts. The composer offers templates, signing, encryption and
-scheduled sending. Keep FluxMail running for sends held on this device. Check the outbox for
-cancellation availability.
+- **`fluxmail-proto`** defines every `Query`, `Command` and `Event`. It compiles to `wasm32`, so a web or cloud host can reuse it unchanged.
+- **`fluxmail-engine`** runs one worker per account, applies events in order and depends only on traits: storage, secrets, connectors and files.
+- **Events are the only write path** into UI state. Commands never update lists optimistically.
 
-OAuth uses an application registration for each provider. Set `FLUXMAIL_OAUTH_CLIENTS` to a JSON
-object containing the registrations available to your installation. A release build can carry the
-registration itself: set `FLUXMAIL_OAUTH_CLIENTS` when you compile it and the value is embedded in
-the binary. Debug builds also support an ignored `oauth.local.json` at the repository root. The
-environment variable at run time takes precedence over the embedded registration, which takes
-precedence over `oauth.local.json`; the sources are not merged.
-Provider keys are `google`, `microsoft` and `yahoo`. Each entry has a `client_id`. Google and Yahoo
-also require `client_secret`, and Microsoft accepts an optional `tenant`. A missing registration
-affects only sign-in through that provider. Keep the configuration outside source control.
+<details>
+<summary><b>Workspace crates</b></summary>
+<br>
 
-By default sign-in listens on the loopback interface (`127.0.0.1`, or `[::1]` when the machine has no
-IPv4 loopback) on a free port. An entry can instead declare how the provider redirects the browser:
-`loopback_port` fixes the listener's port, for a provider that matches the registered redirect
-address exactly, and `redirect_uri` names a private-use scheme or an `https` address the host app
-catches itself. The sign-in then starts no listener, and the caught address goes to
-`CompleteAuthorization`. An entry cannot declare both. Microsoft accounts can also sign in with a
-device code (`AuthorizeWithDeviceCode`): the engine answers with `DeviceCodeIssued`, and the person
-enters the code at the address it carries on any device. Google offers no device code sign-in for
-Gmail scopes, so other providers answer with an unsupported failure.
+| Crate | Role |
+|---|---|
+| `fluxmail-proto` | IDs, values, queries, commands and events shared by every client and host |
+| `fluxmail-engine` | Account workers, sync, outbox, MIME, rules, junk filter, contacts, export and backup |
+| `fluxmail-store-sqlite` | Local database on SeaORM, with append-only migrations |
+| `fluxmail-imap` · `fluxmail-pop3` | Hand-written IMAP and POP3 clients |
+| `fluxmail-jmap` · `fluxmail-gmail` · `fluxmail-graph` | HTTPS mail APIs with native submission and contacts |
+| `fluxmail-smtp` · `fluxmail-sieve` | SMTP submission and ManageSieve rules |
+| `fluxmail-carddav` · `fluxmail-ldap` | CardDAV address books and LDAP directories |
+| `fluxmail-oauth` | PKCE sign-in, loopback redirect, device code and token refresh |
+| `fluxmail-crypto` | OpenPGP, S/MIME and Autocrypt |
+| `fluxmail-mailauth` | DKIM, SPF, DMARC, ARC and BIMI |
+| `fluxmail-autoconfig` | Provider presets, autoconfig, ISPDB, JMAP probing, DNS SRV/MX and Autodiscover |
+| `fluxmail-net` | TCP and rustls transport with timeouts and cancellation |
+| `fluxmail-translate` | Message translation providers |
 
-For Gmail REST, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com)
-in the Google Cloud project that owns the OAuth client. Sign in with the mailbox's primary Google
-address. The client requests the [full mail scope](https://developers.google.com/workspace/gmail/api/auth/scopes)
-for permanent deletion. Gmail synchronizes with the mailbox history during the account's sync rounds.
-The first page requests message headers. Open a message to fetch its contents, or use
-**Download older messages** to extend the local history. Gmail charges each request inside
-a batch separately. A per-user quota error applies to this account in the OAuth client's
-Cloud project. Check the project's effective limits in the
-[Gmail API quota console](https://console.cloud.google.com/apis/api/gmail.googleapis.com/quotas).
+</details>
 
-For Gmail REST accounts, open **Archive** beside **All Mail**, or expand **Categories**
-for Important, Starred, Primary, Social, Promotions, Updates and Forums. These views use
-synced messages and do not create labels. Archive excludes messages found in the same
-account's Inbox, Sent, Drafts, Spam or Trash. Results can change while folders sync.
-To include older mail, open **All Mail** and choose **Download older messages**.
+See [`AGENTS.md`](AGENTS.md) for the full architecture and [`DESIGN.md`](DESIGN.md) for the design system.
 
-Contacts sync with the account's own server when it keeps them and no CardDAV server is configured:
-JMAP Contacts (RFC 9610), Google People for Gmail, and Outlook contacts for Microsoft Graph. Gmail
-needs the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com) enabled
-in the same Google Cloud project, and the sign-in requests the contacts scope; a Microsoft
-registration needs the delegated `Contacts.ReadWrite` permission (and `Contacts.ReadWrite.Shared`
-for shared mailboxes). An account signed in before FluxMail asked for contacts keeps its mail
-working; only its contacts fail until the person signs in again. Graph has no contact groups.
+## Configuration
 
-Discovery can send a domain to a DNS-over-HTTPS resolver and the full email address to Microsoft
-Autodiscover. Microsoft discovery runs after the domain-based lookups.
-Sync saves only a hint about the advertised unsubscribe method in the message summary, not the
-recipient's link. The reader checks the original message's DKIM signature over both unsubscribe
-headers only when you request one-click unsubscribe. A failed request never sends mail or opens a
-page automatically. Review and confirm each alternative separately, including all copied recipients.
-FluxMail blocks local destinations and does not offer a blocked link as a browser fallback.
+Password accounts need no setup. OAuth sign-in needs an application registration per provider, kept out of source control.
 
-On direct connections, if DNS returns proxy-style addresses in `198.18.0.0/15`, FluxMail asks
-the same DNS-over-HTTPS service used for DKIM for the destination hostname, not the link or token.
-It connects only to checked public addresses and still verifies TLS for the original host.
-With an explicit proxy, the proxy resolves hostnames instead.
+```sh
+export FLUXMAIL_OAUTH_CLIENTS='{
+  "google":    { "client_id": "…", "client_secret": "…" },
+  "microsoft": { "client_id": "…" },
+  "yahoo":     { "client_id": "…", "client_secret": "…" }
+}'
+```
 
-If submission loses its connection before the server's answer reaches the client, the outbox keeps
-the message for manual review. Retrying it can deliver another copy. After SMTP confirms acceptance,
-recovery resumes filing the sent copy.
+A missing entry only disables sign-in through that provider.
 
-Native engine clients can request an undo window of 1 to 86400 seconds with `SendWithUndo`.
-When the JMAP account supports the requested delay, its server holds the submission. Other accounts
-hold it in the local outbox and need FluxMail running to release it. The outbox keeps the deadline
-across restarts. For a server-held message, `CancelOutgoing` queues a request. Wait for
-`OutgoingCanceled` before reporting success. `MessageSent` means the submission became final.
+<details>
+<summary><b>Where the registration comes from</b></summary>
+<br>
 
-`SendLater` holds a send until a Unix time `at`, in the outbox, and `CancelOutgoing` takes it back
-before then, also after a restart. A JMAP server that allows a delay that long holds it, as for an
-undo window. With `server_hold`, an SMTP server that offers `FUTURERELEASE` (RFC 4865) within its
-advertised interval and latest date, or a Microsoft Graph account (deferred send time), holds it
-instead, so the mail leaves with FluxMail closed. Neither can give the message back: the outbox
-item's `scheduled.cancelable` is `false` once the server has it. Gmail, and any time past or beyond
-a server's limit, is held on this device.
+The first source found wins; sources are never merged.
 
-`MarkMailboxRead` marks a whole folder read at once and tells the server as one queued operation,
-so it also covers mail never downloaded here and works offline. Mail that reached the server
-afterwards stays unread.
+1. `FLUXMAIL_OAUTH_CLIENTS` at run time.
+2. `FLUXMAIL_OAUTH_CLIENTS` at compile time, embedded into a release build.
+3. `oauth.local.json` at the repository root (debug builds only, git-ignored).
 
-`MoveMessages` and `CopyMessages` also take a folder of another account. The copy is stored in
-the target account with its flags, and a move deletes the original only after the target's server
-holds the copy, so a refused upload leaves the original where it was. Messages whose body was
-never downloaded are fetched first.
+Each entry needs `client_id`. Google and Yahoo also need `client_secret`; Microsoft accepts an optional `tenant`.
 
-`FetchThread` completes a conversation with the members the server holds that this device has not
-synced: Gmail, JMAP and Graph list a conversation themselves, IMAP searches every stored folder for
-the conversation's `Message-ID`, `References` and `In-Reply-To`.
+</details>
 
-Each account has a local junk filter, off until `SetJunkFilter` switches it on. `MarkJunk` always
-teaches it, so it is useful at once. Once it has learned at least 20 messages of each kind, new
-unread inbox mail it scores as junk goes to the junk folder the way `MarkJunk` moves it. Mail the
-server already marked `$Junk` or `$NotJunk` is left alone.
+<details>
+<summary><b>Redirects</b></summary>
+<br>
 
-A folder or a whole account exports to mbox or Maildir, written in chunks, so a large mailbox does
-not have to fit in memory; Maildir folders and trees import back with their flags. `ExportBackup`
-writes the settings, rules, local contacts, saved searches and public keys as one file, without
-passwords or tokens (private keys only when a passphrase protects them). `RestoreBackup` only adds:
-an account already here keeps its server settings and credentials, and a restored account asks for
-its credentials again.
-Saved searches for a specific account or mailbox use its address and folder path during restore.
-If an older backup only has device-local IDs, or a folder has not synced yet, restore skips that
-search and includes a warning. Global and role-based searches remain portable.
+Sign-in listens on a free loopback port by default. An entry may instead set **one** of:
 
-## Title bar, theme, languages and window glass
+- `loopback_port`: a fixed port, for providers that match the redirect address exactly.
+- `redirect_uri`: a private-use scheme or `https` address the host app catches and passes to `CompleteAuthorization`.
 
-On the desktops the window hides the system's title bar and the app draws its own: each column of the mail window
-carries its title in it (`src/ui/pane.rs`), and the welcome draws one across (`src/ui/titlebar.rs`), both on
-`nsh_base`'s `title_bar()`. The system keeps drawing its window buttons over it (macOS's traffic lights, Windows 11's
-caption buttons, GTK's window controls), and the bar keeps its content clear of them and drags the window.
+</details>
 
-- **Theme**: `theme.json` (shadcn `cssVars`, named by `nsh.json` `"theme"`) is the base; each file in `themes/`
-  overrides a few tokens of it (an accent palette). The settings' appearance tab picks light / dark / system and the
-  palette.
-- **Languages**: every user-facing string is a key in `locales/en.json` and `locales/zh.json` (Simplified Chinese,
-  the fallback of every `zh-*` system language); both files hold the same keys. A new language is a new file there and
-  an entry in `LOCALES` in `src/i18n.rs` (`cargo run` and the Rust tests load translations from it; `nsh run` reads
-  `locales/` itself).
-- **Window glass** (macOS, Windows 11): in Appearance, adjust background opacity separately from blur.
-  Choose Custom to blend 0–100% of the native blur into the backdrop. macOS defaults to System and respects
-  Reduce Transparency. Windows also offers None, Soft (Mica) and Strong (Acrylic). The reader stays solid,
-  as do windows on Linux, mobile and the web.
+<details>
+<summary><b>Provider setup</b></summary>
+<br>
 
-The person's choices are saved on the device in NSH storage (`fluxmail.preferences`), not in the mail engine.
+- **Google**: in the OAuth client's Cloud project, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) and, for contacts, the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com). Sign in with the mailbox's primary address.
+- **Microsoft**: grant the delegated `Contacts.ReadWrite` permission, plus `Contacts.ReadWrite.Shared` for shared mailboxes.
+- Accounts signed in before contacts were requested keep their mail; sign in again to enable contacts.
 
-## Modular UI, dynamic extensions and `.nshpkg` hot updates
+</details>
 
-`cargo run`, `nsh run` and `nsh package` use the Rust root without a JS VM. For the dynamic edition use
-`nsh run App.tsx` or `nsh package App.tsx --target macos` (or another native target). Both use the same Rust mail
-engine. The dynamic edition adds a command to hide/show quick reply without discarding the current draft.
+## Extending the UI
 
-`App.tsx` mounts trusted modules inside the native shell. Each has an id, version, minimum host API, component
-and optional reactive enablement and minimum dependency versions. Changing version remounts that module;
-disabling it removes its registrations and dependent modules. Use unique ids for contributions across the bundle.
-Only named surfaces can be replaced directly. See `.nsh/types/fluxmail/native.d.ts` after `nsh check` for all keys.
-
-- **Standalone composable modules**: `AppProvider`, `WorkbenchModule`, `MailModule`, `MailSidebarModule`,
-  `MailListModule`, `MailReaderModule`, `ContactsModule`, `SettingsModule`, `AccountsSettingsModule`,
-  `AppearanceSettingsModule`, `WelcomeModule`, `ComposeModule`, `TaskBellModule`, `AddAccountDialogModule`.
-- **Declarative hot-swap & slot injection**: `ExtensionSlot` (`titlebarStart`, `titlebarEnd`, `activityRailTools`,
-  `sidebarTop`, `sidebarBottom`, `mailboxBanner`, `mailboxActions`, `readerHeader`, `readerActions`, `composeToolbar`,
-  `composeFooter`, `contactsHeader`, `settingsAccountsAfter`, `settingsAppearanceAfter`, `welcomeActions`,
-  `workbenchOverlay`), `SurfaceOverride` (including `workbench`, `mail`, `mailSidebar`, `mailList`, `mailReader`,
-  `readerEnvelope`, `readerQuickReply`, `contacts`, `compose`, `settings`, `settingsAccounts`, `welcome`),
-  `WorkspacePlace`, `SettingsSectionExt`, and `CommandExt`. Each contribution isolates panics/exceptions via
-  `catch_error` and cleans up automatically on unmount or HMR.
-- **Protocol host modules**: `FluxMailStore` (`query`, `command`, `accounts`, `mailboxes`, `syncStates`, `outbox`,
-  `onEvent`), `FluxMailNav`, `FluxMailPrefs`, and `ExtensionHost` (`apiVersion` = `2`).
+The Rust root ships without a JS VM. A dynamic edition, `App.tsx`, mounts the same native modules from TSX and adds hot-swappable extensions on top of the same engine.
 
 ```tsx
 import { mount, Text } from "nsh";
@@ -211,35 +240,47 @@ mount(() => (
 ));
 ```
 
-### Shipping signed UI updates
+- **Modules**: compose the app from parts such as `MailListModule`, `MailReaderModule` or `ComposeModule`.
+- **Slots and surfaces**: inject into named slots with `ExtensionSlot`, replace whole surfaces with `SurfaceOverride`.
+- **Isolation**: each contribution catches its own errors and cleans up on unmount or hot reload.
 
-Updates are off by default. Before packaging **App.tsx**, set `updater.url` in `nsh.json` to your HTTPS
-`latest.json`, `updater.publicKey` to the base64 manifest public key, and `updater.packages.roots` to an array
-of trusted base64 root public keys. Keep root secrets offline. Certify the release key for this application's
-exact `id` using `nsh certify`. Only trust first-party releases: the package can use the native mail bridge;
-module boundaries do not sandbox untrusted code.
+Run `nsh dev App.tsx` for ~120 ms hot reload. `nsh check` regenerates the typings in `.nsh/types/fluxmail/native.d.ts`.
+
+<details>
+<summary><b>Shipping signed UI updates</b></summary>
+<br>
+
+Updates are off by default. Before packaging `App.tsx`, set `updater.url`, `updater.publicKey` and `updater.packages.roots` in `nsh.json`, and certify the release key for the app's `id` with `nsh certify`. Keep root secrets offline.
 
 ```sh
-# Use a build higher than the installed app and all earlier packages.
+# The build number must exceed the installed app and every earlier package.
 nsh publish App.tsx --build 2 --key release.secret --cert release.cert -o ui-2.nshpkg
 nsh verify ui-2.nshpkg --root root.pub
 nsh update-manifest --entry App.tsx --package ui-2.nshpkg --key manifest.secret
 ```
 
-Publish the package, manifest and signature together. The installed dynamic edition checks in the background
-and stages a verified bundle for the next launch. NSH falls back to the previous healthy or bundled UI if the trial
-fails. One package replaces the TSX bundle, not individual installed plugins. New native APIs require a new binary.
+Publish the package, manifest and signature together. The app stages a verified bundle for the next launch and falls back to the last healthy UI if it fails. New native APIs still need a new binary.
 
-Run a TSX entry with `nsh dev App.tsx` (~120 ms TSX hot reload) or `nsh run App.tsx`; `nsh check` regenerates
-`.nsh/types/fluxmail/native.d.ts` and type-checks all TSX against the Rust signatures.
-NSH-generated files stay in `.nsh/`: runner sources in `.nsh/rust/` and default packages in `.nsh/out/`.
-Cargo keeps its normal `target/` directory and respects your existing `CARGO_TARGET_DIR`.
+> [!WARNING]
+> Packages can use the native mail bridge. Ship only first-party releases: module boundaries are not a sandbox.
 
-We recommend building with [huacnlee/cargo](https://github.com/huacnlee/cargo), the Cargo NSH is developed with: a
-drop-in fork that builds each dependency once for all your projects and Git worktrees and keeps its build directory
-under a size limit on its own, with nothing to configure. It builds under `~/.cargo/targets/` and still puts the
-binaries in `target/`; it replaces `~/.cargo/bin/cargo`, and its README says how to put rustup's back.
+</details>
+
+## Development
 
 ```sh
-curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh     # Windows: irm https://huacnlee.github.io/cargo/install.ps1 | iex
+cargo lint      # clippy on every crate and target, warnings are errors
+cargo nt        # every test through cargo-nextest
+nsh check       # cargo check, then type-check the TSX
+nsh test        # cargo test, then the headless *.test.tsx suites
+cargo fmt
 ```
+
+> [!TIP]
+> Build with [huacnlee/cargo](https://github.com/huacnlee/cargo), the Cargo fork NSH is developed with. It builds each dependency once across projects and worktrees and keeps its cache within a size limit.
+>
+> ```sh
+> curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh
+> ```
+
+Contributors: read [`AGENTS.md`](AGENTS.md) for conventions, lints and test layout before opening a change.
