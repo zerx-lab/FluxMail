@@ -869,6 +869,63 @@ fn list_merges_uidl_and_list_after_one_pipelined_write() {
 }
 
 #[test]
+fn list_matches_numbers_even_when_the_servers_answers_use_different_orders() {
+    let mut steps = ready(FULL);
+    let uidls: String = (1..=4096)
+        .rev()
+        .map(|number| format!("{number} uid-{number}\r\n"))
+        .collect();
+    let sizes: String = (1..=4096)
+        .map(|number| format!("{number} {}\r\n", number * 10))
+        .collect();
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send(format!("+OK\r\n{uidls}.\r\n+OK\r\n{sizes}.\r\n")),
+    ]);
+    let (server, mut session) = session_with(steps);
+    let expected: Vec<_> = (1..=4096)
+        .map(|number| entry(number, &format!("uid-{number}"), number * 10))
+        .collect();
+    assert_eq!(session.list().unwrap(), expected);
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn list_rejects_repeated_message_numbers_even_if_both_answers_agree() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n1 aaa\r\n1 bbb\r\n.\r\n+OK\r\n1 10\r\n1 20\r\n.\r\n"),
+    ]);
+    steps.extend(talk("QUIT", "+OK\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
+    session.quit().unwrap();
+    server.finish();
+}
+
+#[test]
+fn list_rejects_uidls_that_are_not_one_to_seventy_printable_ascii_octets() {
+    let long = "x".repeat(71);
+    for uid in ["é", long.as_str()] {
+        let mut steps = ready(FULL);
+        steps.extend([
+            expect("UIDL"),
+            expect("LIST"),
+            send(format!("+OK\r\n1 {uid}\r\n.\r\n+OK\r\n1 10\r\n.\r\n")),
+        ]);
+        steps.extend(talk("QUIT", "+OK\r\n"));
+        let (server, mut session) = session_with(steps);
+        assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
+        session.quit().unwrap();
+        server.finish();
+    }
+}
+
+#[test]
 fn list_without_pipelining_asks_one_command_at_a_time() {
     let mut steps = ready("UIDL\r\n");
     steps.extend(talk("UIDL", "+OK\r\n1 aaa\r\n.\r\n"));
@@ -922,6 +979,27 @@ fn a_refused_uidl_still_reads_the_pipelined_list_answer() {
     let (server, mut session) = session_with(steps);
     assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
     session.quit().unwrap();
+    server.finish();
+}
+
+#[test]
+fn losing_the_pipelined_list_answer_after_a_uidl_refusal_ends_the_session() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("-ERR mailbox busy\r\n"),
+    ]);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.list().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    assert_eq!(
+        session.quit().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    drop(session);
     server.finish();
 }
 
@@ -1075,6 +1153,27 @@ fn retrieve_returns_a_large_message_exactly() {
     // The next answer starts exactly where the last one ended.
     assert_eq!(session.retrieve(2).unwrap(), b"second\r\n");
     drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_message_too_large_to_retrieve_does_not_block_the_rest_of_the_maildrop() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK\r\n1 268435457\r\n2 4\r\n.\r\n"),
+    ]);
+    steps.extend(talk("RETR 2", "+OK\r\nhi\r\n.\r\n"));
+    steps.extend(talk("QUIT", "+OK\r\n"));
+    let (server, mut session) = session_with(steps);
+    session.list().unwrap();
+    assert_eq!(
+        session.retrieve(1).unwrap_err().kind,
+        RemoteErrorKind::Protocol
+    );
+    assert_eq!(session.retrieve(2).unwrap(), b"hi\r\n");
+    session.quit().unwrap();
     server.finish();
 }
 

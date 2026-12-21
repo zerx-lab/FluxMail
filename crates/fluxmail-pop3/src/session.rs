@@ -1,5 +1,6 @@
 //! The transaction state (RFC 1939): listing, downloading and deleting.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -23,6 +24,9 @@ pub(crate) struct Pop3Session {
     conn: Conn,
     link: Arc<Link>,
     features: PopFeatures,
+    /// LIST sizes beyond the retrieval limit. Refuse before issuing RETR
+    /// so a message that cannot fit does not end this session.
+    oversized: HashSet<u32>,
     /// The session has ended or can no longer be trusted: a call fails at
     /// once.
     closed: bool,
@@ -34,6 +38,7 @@ impl Pop3Session {
             conn,
             link,
             features,
+            oversized: HashSet::new(),
             closed: false,
         }
     }
@@ -65,7 +70,7 @@ impl PopSession for Pop3Session {
     }
 
     fn list(&mut self) -> Result<Vec<PopEntry>, RemoteError> {
-        self.guard(|conn, features| {
+        let entries = self.guard(|conn, features| {
             let (uidl, sizes) = if features.pipelining {
                 conn.write(b"UIDL\r\nLIST\r\n")?;
                 let uidl = listing(conn);
@@ -78,6 +83,11 @@ impl PopSession for Pop3Session {
                     return Err(error.clone());
                 }
                 let sizes = listing(conn);
+                if let Err(error) = &sizes
+                    && broken(conn, error)
+                {
+                    return Err(error.clone());
+                }
                 (uidl?, sizes?)
             } else {
                 conn.send("UIDL")?;
@@ -86,7 +96,13 @@ impl PopSession for Pop3Session {
                 (uidl, listing(conn)?)
             };
             merge(&uidl, &sizes)
-        })
+        })?;
+        self.oversized = entries
+            .iter()
+            .filter(|entry| usize::try_from(entry.size).map_or(true, |size| size > MAX_MESSAGE))
+            .map(|entry| entry.number)
+            .collect();
+        Ok(entries)
     }
 
     fn headers(&mut self, numbers: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, RemoteError> {
@@ -109,7 +125,13 @@ impl PopSession for Pop3Session {
     }
 
     fn retrieve(&mut self, number: u32) -> Result<Vec<u8>, RemoteError> {
+        let oversized = self.oversized.contains(&number);
         self.guard(|conn, _| {
+            if oversized {
+                return Err(protocol(format!(
+                    "message {number} is longer than {MAX_MESSAGE} octets"
+                )));
+            }
             conn.send(&format!("RETR {number}"))?;
             let text = conn.ok(false)?;
             // `+OK 1234 octets`: reserve the size the server announces.
@@ -213,32 +235,47 @@ fn batch<T>(
 
 /// Pairs the `UIDL` answer with the `LIST` answer by message number.
 fn merge(uidl: &[u8], sizes: &[u8]) -> Result<Vec<PopEntry>, RemoteError> {
-    let mut sizes = lines(sizes, "LIST");
-    let mut entries = Vec::new();
+    let mut sizes: Vec<(u32, u32)> = lines(sizes, "LIST")
+        .map(|line| {
+            let (number, size) = line?;
+            let size = size.parse().map_err(|_| {
+                protocol(format!(
+                    "LIST gives a bad size for message {number}: {size:?}"
+                ))
+            })?;
+            Ok((number, size))
+        })
+        .collect::<Result<_, RemoteError>>()?;
+    let mut entries = Vec::with_capacity(sizes.len());
     for line in lines(uidl, "UIDL") {
         let (number, uid) = line?;
-        let (other, size) = sizes
-            .next()
-            .ok_or_else(|| protocol("the server's UIDL and LIST answers do not match"))??;
-        if number != other {
-            return Err(protocol("the server's UIDL and LIST answers do not match"));
+        if uid.len() > 70 || !uid.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(protocol(format!(
+                "UIDL gives a bad unique-id for message {number}"
+            )));
         }
-        let size = size.parse().map_err(|_| {
-            protocol(format!(
-                "LIST gives a bad size for message {number}: {size:?}"
-            ))
-        })?;
         entries.push(PopEntry {
             number,
             uid: uid.to_owned(),
-            size,
+            size: 0,
         });
     }
-    if sizes.next().is_some() {
-        return Err(protocol("the server's UIDL and LIST answers do not match"));
-    }
-    // Servers list in order; sorting what is sorted costs one pass.
+    // The two listings need not use the same order. Sort each by message
+    // number; the common case of an already sorted listing is linear.
     entries.sort_unstable_by_key(|entry| entry.number);
+    sizes.sort_unstable_by_key(|(number, _)| *number);
+    let mismatch = || protocol("the server's UIDL and LIST answers do not match");
+    if entries.len() != sizes.len() {
+        return Err(mismatch());
+    }
+    let mut previous = 0;
+    for (entry, (number, size)) in entries.iter_mut().zip(sizes) {
+        if entry.number != number || number == previous {
+            return Err(mismatch());
+        }
+        entry.size = size;
+        previous = number;
+    }
     Ok(entries)
 }
 
