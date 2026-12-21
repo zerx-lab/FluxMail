@@ -416,6 +416,31 @@ mod sign_in_mechanisms {
     }
 
     #[test]
+    fn a_long_xoauth2_initial_response_waits_for_the_empty_challenge() {
+        let token = "token".repeat(250);
+        let reason = r#"{"status":"401"}"#;
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH XOAUTH2"])),
+            expect("AUTH XOAUTH2", "334 \r\n"),
+            expect(
+                &b64(sasl::xoauth2(USER, &token)),
+                &format!("334 {}\r\n", b64(reason)),
+            ),
+            expect("", "535 5.7.8 Token expired\r\n"),
+        ];
+        let (server, submitter, endpoint) = serve(steps);
+        let login = Login {
+            username: USER,
+            credential: Credential::Bearer(&token),
+        };
+        let error = submitter.connect(&endpoint, &login).err().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        assert!(error.message.contains("401"), "{error}");
+        assert!(!error.message.contains(&token), "{error}");
+        server.finish();
+    }
+
+    #[test]
     fn xoauth2_answers_the_error_challenge_to_get_the_final_refusal() {
         let reason = r#"{"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}"#;
         let steps = vec![

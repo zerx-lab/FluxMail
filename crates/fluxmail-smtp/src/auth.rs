@@ -12,6 +12,9 @@ use crate::wire::Wire;
 
 /// Where the answer to a refused sign-in is quoted at most.
 const DETAIL_LIMIT: usize = 300;
+/// Maximum length of an AUTH command, including CRLF (RFC 4954 section 4).
+/// The subsequent SASL response line has a different, mechanism-specific limit.
+const AUTH_COMMAND_LIMIT: usize = 512;
 
 /// A mechanism picked for a login, and the exchange that runs it.
 struct Method {
@@ -125,20 +128,36 @@ pub(crate) fn authenticate(
     };
     let mut method = Method::choose(login, server, offered, protection, binding, nonce)?;
 
-    // The client's first message goes on the `AUTH` line (RFC 4954 section
-    // 4); an empty one is written `=`.
+    // Send the initial response on the AUTH line only if it fits. Longer
+    // credentials (notably OAuth tokens) must wait for an empty challenge.
     let mut command = format!("AUTH {}", method.name);
+    let mut pending = None;
     if method.exchange.starts_with_client() {
         let initial = method.exchange.respond(&[])?;
-        command.push(' ');
-        if initial.is_empty() {
-            command.push('=');
+        let encoded = if initial.is_empty() {
+            "=".to_owned()
         } else {
-            command.push_str(&STANDARD.encode(initial));
+            STANDARD.encode(initial)
+        };
+        if command.len() + 1 + encoded.len() + 2 <= AUTH_COMMAND_LIMIT {
+            command.push(' ');
+            command.push_str(&encoded);
+        } else {
+            pending = Some(encoded);
         }
     }
     command.push_str("\r\n");
     let mut reply = wire.exchange(command.as_bytes())?;
+    if let Some(mut initial) = pending {
+        if reply.code != 334 {
+            return Err(refused(&reply, None));
+        }
+        if !reply.lines.iter().all(|line| line.trim().is_empty()) {
+            return Err(protocol("the server did not send an empty SASL challenge"));
+        }
+        initial.push_str("\r\n");
+        reply = wire.exchange(initial.as_bytes())?;
+    }
 
     let mut challenges = 0_u32;
     let mut failure = None;
