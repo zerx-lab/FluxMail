@@ -192,6 +192,32 @@ mod logging_in {
     }
 
     #[test]
+    fn an_untagged_capability_with_the_login_answer_stands_for_asking_again() {
+        // Gmail's login answer: the capabilities as an untagged answer.
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            vec![
+                capability("AUTH=PLAIN"),
+                expect("AUTHENTICATE PLAIN", "+ \r\n"),
+                expect(
+                    PLAIN_RESPONSE,
+                    "* CAPABILITY IMAP4rev1 UIDPLUS IDLE CONDSTORE\r\n\
+<TAG> OK alice@example.org authenticated (Success)\r\n",
+                ),
+            ],
+        );
+        let session = session_of(&server);
+        let features = session.features();
+        assert!(features.uidplus && features.idle && features.condstore);
+        drop(session);
+        assert_eq!(
+            server.finish(),
+            ["CAPABILITY", "AUTHENTICATE PLAIN", PLAIN_RESPONSE]
+        );
+    }
+
+    #[test]
     fn refuses_a_server_that_allows_neither_plain_nor_login() {
         let server = FakeServer::start(
             Transport::Plain,

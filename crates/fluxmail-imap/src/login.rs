@@ -468,10 +468,11 @@ fn authenticate(
     }
 
     // Capabilities may change with the login: the completion's own list
-    // is the current one; with none the session asks again.
+    // is the current one, else an untagged `CAPABILITY` sent with the
+    // answer (Gmail's way); with neither the session asks again.
     let announced = match &answer.completion.code {
         Some(Code::Capability(names)) => Some(Capabilities::new(names.clone())),
-        _ => None,
+        _ => Some(capabilities_in(&answer)).filter(|untagged| !untagged.names.is_empty()),
     };
     let mut session = ImapSession::new(client, link);
     session.introduce(announced)?;
