@@ -9,7 +9,7 @@ use super::Transaction;
 use super::download::message_text;
 use crate::parse::{self, Listing};
 use crate::shared::Ctx;
-use crate::{Error, MessageText, PopEntry};
+use crate::{Error, MessageText, PopEntry, PopExpire};
 
 const HEADER_BATCH: usize = 64;
 
@@ -42,6 +42,7 @@ impl Transaction<'_> {
             && criteria.flagged != Some(true)
             && criteria.keyword.is_none()
         {
+            self.prepare_history(ctx, inbox)?;
             let count = self.listing()?.len();
             let mut top = self.session.features().top && query.can_test_headers();
             for start in (0..count).step_by(HEADER_BATCH) {
@@ -112,9 +113,12 @@ impl Transaction<'_> {
         }
         let raw = self.session.retrieve(entry.number)?;
         let listing = parse::listing(&raw);
-        if query.headers_match(&listing) {
+        // EXPIRE 0 can remove every retrieved message on QUIT, including
+        // messages we retrieved only to test a search criterion.
+        let expires = self.session.features().expire == Some(PopExpire::Days(0));
+        if expires || query.headers_match(&listing) {
             let text = message_text(&raw);
-            if query.whole_matches(&listing, &text) {
+            if expires || query.whole_matches(&listing, &text) {
                 self.store(ctx, inbox, entry, raw, listing, text)?;
             }
         }

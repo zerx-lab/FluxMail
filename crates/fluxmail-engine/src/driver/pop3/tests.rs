@@ -37,6 +37,7 @@ struct FakeState {
     calls: Vec<Call>,
     top: bool,
     top_refused: bool,
+    retr_refused: HashSet<String>,
     quit_refused: bool,
     lost_quit_response: bool,
     delete_refused: bool,
@@ -185,8 +186,13 @@ impl PopSession for Session {
 
     fn retrieve(&mut self, number: u32) -> Result<Vec<u8>, RemoteError> {
         self.check()?;
-        self.fake.0.lock().unwrap().calls.push(Call::Retr(number));
-        Ok(self.message(number)?.1.clone())
+        let mut state = self.fake.0.lock().unwrap();
+        state.calls.push(Call::Retr(number));
+        let (uid, raw) = self.message(number)?;
+        if state.retr_refused.contains(uid) {
+            return Err(refusal("RETR refused"));
+        }
+        Ok(raw.clone())
     }
 
     fn delete(&mut self, numbers: &[u32]) -> Result<(), RemoteError> {
@@ -393,6 +399,138 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
 }
 
 #[test]
+fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    for uid in ["a", "b", "c", "d"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.fake.0.lock().unwrap().top = true;
+    rig.sync().unwrap();
+    let inbox = rig.inbox();
+    rig.serve(&Request::Search {
+        mailboxes: vec![inbox],
+        criteria: SearchCriteria {
+            subject: Some("a".to_owned()),
+            ..SearchCriteria::default()
+        },
+        limit: 10,
+    })
+    .unwrap();
+    drop(rig.fake.calls());
+    // A fresh driver must use the persisted paging state, not derive the
+    // boundary from the oldest downloaded search hit.
+    rig.driver = PopDriver {
+        settings: settings(Pop3Retention::Keep),
+        login_delay: None,
+    };
+    rig.sync().unwrap();
+    assert!(
+        !rig.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Retr(_)))
+    );
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .mailbox(inbox)
+            .unwrap()
+            .unwrap()
+            .has_older
+    );
+    rig.serve(&Request::Older {
+        mailbox: inbox,
+        count: 2,
+    })
+    .unwrap();
+    let calls = rig.fake.calls();
+    assert!(calls.contains(&Call::Retr(2)));
+    assert!(calls.contains(&Call::Retr(3)));
+    let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
+    assert_eq!(row.mailbox.total, 4);
+    assert!(!row.has_older);
+}
+
+#[test]
+fn a_refused_first_page_message_is_retried_without_announcing_old_mail() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 2);
+    let events = rig.shared.subscribe();
+    for uid in ["a", "b", "c", "d"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.fake
+        .0
+        .lock()
+        .unwrap()
+        .retr_refused
+        .insert("c".to_owned());
+    assert!(is_refusal(&rig.sync().unwrap_err()));
+    assert!(rig.fake.calls().contains(&Call::Retr(4)));
+    rig.fake.0.lock().unwrap().retr_refused.clear();
+    rig.sync().unwrap();
+    assert!(rig.fake.calls().contains(&Call::Retr(3)));
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::NewMail { .. }))
+    );
+    assert_eq!(rig.downloaded().len(), 2);
+}
+
+#[test]
+fn an_empty_first_sync_polls_all_later_arrivals_even_if_one_retr_is_refused() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    rig.sync().unwrap();
+    let events = rig.shared.subscribe();
+    for uid in ["a", "b", "c"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.fake
+        .0
+        .lock()
+        .unwrap()
+        .retr_refused
+        .insert("a".to_owned());
+    assert!(is_refusal(&rig.sync().unwrap_err()));
+    assert_eq!(rig.downloaded().len(), 1);
+    assert!(rig.fake.calls().contains(&Call::Retr(2)));
+    assert!(is_refusal(&rig.sync().unwrap_err()));
+    assert!(rig.fake.calls().contains(&Call::Retr(3)));
+    rig.fake.0.lock().unwrap().retr_refused.clear();
+    rig.sync().unwrap();
+    assert!(rig.fake.calls().contains(&Call::Retr(1)));
+    assert_eq!(rig.downloaded().len(), 3);
+    let announced: usize = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::NewMail { messages, .. } => Some(messages.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(announced, 3);
+}
+
+#[test]
+fn automatic_history_pages_after_server_deletion_are_not_new_mail() {
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 1);
+    let events = rig.shared.subscribe();
+    for uid in ["a", "b", "c"] {
+        rig.fake.deliver(uid, uid);
+    }
+    for _ in 0..3 {
+        rig.sync().unwrap();
+    }
+    assert!(rig.fake.remaining().is_empty());
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::NewMail { .. }))
+    );
+    let inbox = rig.inbox();
+    let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
+    assert_eq!(row.mailbox.total, 3);
+    assert!(!row.has_older);
+}
+
+#[test]
 fn failed_dele_and_quit_retain_the_ledger_and_retry_without_retrieving() {
     let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 10);
     rig.fake.deliver("a", "a");
@@ -543,6 +681,37 @@ fn reconfiguration_never_applies_a_different_maildrops_uidl() {
 }
 
 #[test]
+fn uidl_absence_is_durable_even_if_quit_fails_before_the_uidl_is_reused() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    rig.fake.deliver("same", "first");
+    rig.sync().unwrap();
+    {
+        let mut state = rig.fake.0.lock().unwrap();
+        state.mail.clear();
+        state.quit_refused = true;
+    }
+    assert!(is_refusal(&rig.sync().unwrap_err()));
+    assert!(rig.downloaded().is_empty());
+    rig.fake.0.lock().unwrap().quit_refused = false;
+    rig.fake.deliver("same", "second");
+    rig.sync().unwrap();
+    let inbox = rig.inbox();
+    let messages = rig
+        .shared
+        .lock()
+        .unwrap()
+        .messages(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["second", "first"]
+    );
+}
+
+#[test]
 fn uidl_reuse_after_removal_keeps_both_local_copies() {
     let mut rig = Rig::new(Pop3Retention::Keep, 10);
     rig.fake.deliver("reused", "first message");
@@ -612,6 +781,35 @@ fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
         assert_eq!(storage.mailbox(inbox).unwrap().unwrap().mailbox.total, 2);
         assert!(storage.message_body(hit.id).unwrap().is_some());
     }
+}
+
+#[test]
+fn search_keeps_even_nonmatching_messages_if_the_server_expires_retrieved_mail() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    rig.fake.deliver("a", "search target");
+    rig.fake.deliver("b", "nonmatching");
+    rig.fake.deliver("c", "new");
+    rig.sync().unwrap();
+    rig.fake.0.lock().unwrap().expire = Some(PopExpire::Days(0));
+    let inbox = rig.inbox();
+    let found = rig
+        .serve(&Request::Search {
+            mailboxes: vec![inbox],
+            criteria: SearchCriteria {
+                subject: Some("search".to_owned()),
+                ..SearchCriteria::default()
+            },
+            limit: 10,
+        })
+        .unwrap()
+        .hits()
+        .map(|(found, _)| found)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(rig.fake.remaining().is_empty());
+    let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
+    assert_eq!(row.mailbox.total, 3);
+    assert!(!row.has_older);
 }
 
 #[test]

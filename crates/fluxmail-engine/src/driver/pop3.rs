@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, Pop3Retention, Pop3Settings};
+use fluxmail_proto::{AccountId, MailboxId, Pop3Retention, Pop3Settings};
 
 use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve, stored_reply};
@@ -141,6 +141,7 @@ struct Transaction<'a> {
     retention: Pop3Retention,
     prefix: String,
     entries: Option<Vec<PopEntry>>,
+    history: Option<(MailboxId, download::History)>,
     /// The ledger: each UIDL this maildrop gave us, with the time it was
     /// first downloaded.
     downloaded: HashMap<String, i64>,
@@ -168,9 +169,12 @@ impl<'a> Transaction<'a> {
             .lock()?
             .downloaded_uidls(ctx.account)?
             .into_iter()
-            .filter_map(|(key, at)| {
-                key.strip_prefix(prefix.as_str())
-                    .map(|uid| (uid.to_owned(), at))
+            .filter_map(|(mut key, at)| {
+                if !key.starts_with(prefix.as_str()) {
+                    return None;
+                }
+                drop(key.drain(..prefix.len()));
+                Some((key, at))
             })
             .collect();
         let session = open(ctx.shared, ctx.account, settings, None)?;
@@ -182,6 +186,7 @@ impl<'a> Transaction<'a> {
             retention,
             prefix,
             entries: None,
+            history: None,
             downloaded,
         })
     }
@@ -199,14 +204,21 @@ impl<'a> Transaction<'a> {
         }
         let forget = if let Some(entries) = &self.entries {
             let present: HashSet<&str> = entries.iter().map(|entry| entry.uid.as_str()).collect();
+            if let Some((inbox, history)) = &mut self.history {
+                history.prune(ctx, *inbox, &present, &self.downloaded)?;
+            }
             // Messages the server no longer lists are done with, whatever
-            // the policy.
+            // the policy, and do not depend on the outcome of QUIT.
             let mut forget: Vec<String> = self
                 .downloaded
                 .keys()
                 .filter(|uid| !present.contains(uid.as_str()))
                 .map(|uid| self.key(uid))
                 .collect();
+            if !forget.is_empty() {
+                ctx.lock()?.forget_downloaded(ctx.account, &forget)?;
+                forget.clear();
+            }
             let due = self.due(ctx, entries)?;
             // Take the ledger snapshot before servicing any requests
             // between DELE and QUIT. New downloads were not marked.
@@ -231,7 +243,10 @@ impl<'a> Transaction<'a> {
 
     /// The listed messages this maildrop gave us that the policy has the
     /// server delete now.
-    fn due(&self, ctx: &Ctx<'_>, entries: &[PopEntry]) -> Result<Vec<PopEntry>, Error> {
+    fn due<'b>(&self, ctx: &Ctx<'_>, entries: &'b [PopEntry]) -> Result<Vec<&'b PopEntry>, Error> {
+        if self.retention == Pop3Retention::Keep {
+            return Ok(Vec::new());
+        }
         let mut ours = entries
             .iter()
             .filter(|entry| self.downloaded.contains_key(&entry.uid))
@@ -241,7 +256,7 @@ impl<'a> Transaction<'a> {
         }
         Ok(match self.retention {
             Pop3Retention::Keep => Vec::new(),
-            Pop3Retention::DeleteAfterDownload => ours.cloned().collect(),
+            Pop3Retention::DeleteAfterDownload => ours.collect(),
             Pop3Retention::DeleteAfterDays(days) => {
                 let cutoff = ctx
                     .shared
@@ -253,13 +268,11 @@ impl<'a> Transaction<'a> {
                         .get(&entry.uid)
                         .is_some_and(|at| *at <= cutoff)
                 })
-                .cloned()
                 .collect()
             }
             Pop3Retention::DeleteWhenDeletedLocally => {
                 let kept = self.kept_uids(ctx)?;
                 ours.filter(|entry| !kept.contains(entry.uid.as_str()))
-                    .cloned()
                     .collect()
             }
         })

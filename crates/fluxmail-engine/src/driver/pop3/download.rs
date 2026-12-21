@@ -1,5 +1,6 @@
 //! Mailbox setup and whole-message downloads. POP3 files stay usable offline.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageId};
@@ -14,13 +15,61 @@ use crate::parse::{self, Listing};
 use crate::shared::{Ctx, Locked};
 use crate::{
     BodyState, Error, MailboxRecord, MessageLocation, MessageText, NewMessage, PopEntry,
-    ThreadLinks,
+    StorageError, ThreadLinks,
 };
 
 const INBOX: &str = "INBOX";
-/// Kept as the inbox's sync state once its first download is done: mail that
-/// arrives after that is news.
-const SYNCED: &str = "synced";
+const HISTORY: &str = "pop3:";
+
+/// The initial snapshot's deferred history and outstanding first-page
+/// downloads. Neither is news. Keep this independent of the download
+/// ledger: a search can load isolated old messages, and retention can
+/// remove every downloaded UIDL from the next snapshot.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct History {
+    maildrop: String,
+    deferred: HashSet<String>,
+    initial: HashSet<String>,
+}
+
+impl History {
+    fn is_historical(&self, uid: &str) -> bool {
+        self.deferred.contains(uid) || self.initial.contains(uid)
+    }
+
+    fn save(&self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
+        let state = serde_json::to_string(self).map_err(StorageError::backend)?;
+        ctx.lock()?
+            .set_mailbox_sync_state(inbox, Some(&format!("{HISTORY}{state}")))?;
+        Ok(())
+    }
+
+    pub(super) fn prune(
+        &mut self,
+        ctx: &Ctx<'_>,
+        inbox: MailboxId,
+        present: &HashSet<&str>,
+        downloaded: &HashMap<String, i64>,
+    ) -> Result<(), Error> {
+        let before = self.deferred.len() + self.initial.len();
+        let outstanding =
+            |uid: &String| present.contains(uid.as_str()) && !downloaded.contains_key(uid);
+        self.deferred.retain(outstanding);
+        self.initial.retain(outstanding);
+        if self.deferred.len() + self.initial.len() != before {
+            self.save(ctx, inbox)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Arrivals,
+    History,
+    Missing(usize),
+}
+
 const LOCAL_ROLES: [(MailboxRole, &str); 5] = [
     (MailboxRole::Drafts, "Drafts"),
     (MailboxRole::Sent, "Sent"),
@@ -127,29 +176,13 @@ impl Transaction<'_> {
         inbox: MailboxId,
         between: &mut Between<'_>,
     ) -> Result<ControlFlow<(), Option<Error>>, Error> {
-        self.listing()?;
-        let announce = ctx
-            .lock()?
-            .mailbox(inbox)?
-            .is_some_and(|stored| stored.sync_state.is_some());
-        let mut refusal = None;
-        let entries = self.candidates(ctx.shared.options.sync_window.max(1), false);
-        for entry in entries {
-            if between(self).is_break() || self.signals.is_stopped() {
-                return Ok(ControlFlow::Break(()));
-            }
-            if let Err(error) = self.download_one(ctx, inbox, entry, announce) {
-                if !is_refusal(&error) {
-                    return Err(error);
-                }
-                refusal.get_or_insert(error);
-            }
-        }
-        self.update_older(ctx, inbox)?;
-        if !announce {
-            ctx.lock()?.set_mailbox_sync_state(inbox, Some(SYNCED))?;
-        }
-        Ok(ControlFlow::Continue(refusal))
+        self.fetch_page(
+            ctx,
+            inbox,
+            ctx.shared.options.sync_window.max(1),
+            false,
+            between,
+        )
     }
 
     pub(super) fn older(
@@ -158,49 +191,185 @@ impl Transaction<'_> {
         inbox: MailboxId,
         count: u32,
     ) -> Result<(), Error> {
-        self.listing()?;
-        let entries = self.candidates(count, true);
-        for entry in entries {
-            self.download_one(ctx, inbox, entry, false)?;
+        match self.fetch_page(ctx, inbox, count, true, &mut |_| ControlFlow::Continue(()))? {
+            ControlFlow::Continue(refusal) => refusal.map_or(Ok(()), Err),
+            ControlFlow::Break(()) => Err(Error::SyncStopped),
         }
-        self.update_older(ctx, inbox)
     }
 
-    fn candidates(&self, limit: u32, older: bool) -> Vec<PopEntry> {
-        let entries = self.entries.as_deref().unwrap_or_default();
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let oldest = entries
-            .iter()
-            .position(|entry| self.downloaded.contains_key(&entry.uid));
-        if !older && let Some(index) = oldest {
-            return entries
-                .iter()
-                .skip(index + 1)
-                .filter(|entry| !self.downloaded.contains_key(&entry.uid))
-                .take(limit)
-                .cloned()
-                .collect();
+    fn fetch_page(
+        &mut self,
+        ctx: &Ctx<'_>,
+        inbox: MailboxId,
+        count: u32,
+        older: bool,
+        between: &mut Between<'_>,
+    ) -> Result<ControlFlow<(), Option<Error>>, Error> {
+        self.prepare_history(ctx, inbox)?;
+        let page = self.page_kind(older);
+        let mut cursor = 0;
+        let mut remaining = usize::try_from(count).unwrap_or(usize::MAX);
+        let mut refusal = None;
+        while remaining > 0 {
+            let entries = self.candidates(remaining, page, &mut cursor);
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                if between(self).is_break() || self.signals.is_stopped() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                let announce = !older && !self.is_historical(&entry.uid);
+                match self.download_one(ctx, inbox, entry, announce) {
+                    Ok(()) => remaining -= 1,
+                    Err(error) if is_refusal(&error) => {
+                        refusal.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
-        // The first sync, or a listing after QUIT removed all the downloaded
-        // mail, and older pages all start at the newest unseen candidate.
-        let mut page: Vec<_> = entries
+        self.update_older(ctx, inbox)?;
+        Ok(ControlFlow::Continue(refusal))
+    }
+
+    pub(super) fn prepare_history(&mut self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
+        self.listing()?;
+        if self.history.is_some() {
+            return Ok(());
+        }
+        let state = ctx.lock()?.mailbox(inbox)?.and_then(|row| row.sync_state);
+        if let Some(encoded) = state
+            .as_deref()
+            .and_then(|state| state.strip_prefix(HISTORY))
+        {
+            let history: History = serde_json::from_str(encoded).map_err(StorageError::backend)?;
+            if history.maildrop == self.prefix {
+                self.history = Some((inbox, history));
+                return Ok(());
+            }
+        }
+
+        let entries = self.entries.as_deref().unwrap_or_default();
+        let mut history = History {
+            maildrop: self.prefix.clone(),
+            deferred: HashSet::new(),
+            initial: HashSet::new(),
+        };
+        // Migrate the former "synced" marker using the old paging boundary.
+        // With no surviving anchor, the next page is treated as history.
+        let boundary = if state.as_deref() == Some("synced") {
+            entries
+                .iter()
+                .position(|entry| self.downloaded.contains_key(&entry.uid))
+        } else {
+            None
+        };
+        let window = usize::try_from(ctx.shared.options.sync_window.max(1)).unwrap_or(usize::MAX);
+        let deferred = boundary.unwrap_or_else(|| entries.len().saturating_sub(window));
+        for (index, entry) in entries.iter().enumerate() {
+            if !self.downloaded.contains_key(&entry.uid) {
+                if index < deferred {
+                    history.deferred.insert(entry.uid.clone());
+                } else if boundary.is_none() {
+                    history.initial.insert(entry.uid.clone());
+                }
+            }
+        }
+        history
+            .deferred
+            .retain(|uid| !history.initial.contains(uid));
+        // Save before any RETR, so partial first downloads and searches do
+        // not change which messages subsequent syncs consider historical.
+        history.save(ctx, inbox)?;
+        self.history = Some((inbox, history));
+        Ok(())
+    }
+
+    fn is_historical(&self, uid: &str) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|(_, history)| history.is_historical(uid))
+    }
+
+    fn newest_downloaded(&self) -> usize {
+        self.entries
+            .as_deref()
+            .unwrap_or_default()
             .iter()
-            .take(oldest.unwrap_or(entries.len()))
-            .rev()
-            .take(limit)
-            .cloned()
-            .collect();
-        page.reverse();
+            .rposition(|entry| self.downloaded.contains_key(&entry.uid))
+            .unwrap_or(0)
+    }
+
+    fn is_deferred(&self, uid: &str) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|(_, history)| history.deferred.contains(uid))
+    }
+
+    fn page_kind(&self, older: bool) -> Page {
+        let entries = self.entries.as_deref().unwrap_or_default();
+        if older {
+            if entries.iter().any(|entry| {
+                self.is_deferred(&entry.uid) && !self.downloaded.contains_key(&entry.uid)
+            }) {
+                Page::History
+            } else {
+                Page::Missing(self.newest_downloaded())
+            }
+        } else if entries
+            .iter()
+            .any(|entry| self.downloaded.contains_key(&entry.uid) || !self.is_deferred(&entry.uid))
+        {
+            Page::Arrivals
+        } else {
+            // Retention or remote deletion removed every downloaded message.
+            // Continue through the original backlog, without announcing it.
+            Page::History
+        }
+    }
+
+    fn candidates(&self, limit: usize, kind: Page, cursor: &mut usize) -> Vec<PopEntry> {
+        let entries = self.entries.as_deref().unwrap_or_default();
+        let mut page = Vec::new();
+        while page.len() < limit && *cursor < entries.len() {
+            let index = if kind == Page::Arrivals {
+                *cursor
+            } else {
+                entries.len() - *cursor - 1
+            };
+            *cursor += 1;
+            let Some(entry) = entries.get(index) else {
+                break;
+            };
+            if !self.downloaded.contains_key(&entry.uid)
+                && match kind {
+                    Page::Arrivals => !self.is_deferred(&entry.uid),
+                    Page::History => self.is_deferred(&entry.uid),
+                    Page::Missing(newest) => index < newest || self.is_historical(&entry.uid),
+                }
+            {
+                page.push(entry.clone());
+            }
+        }
+        if kind != Page::Arrivals {
+            page.reverse();
+        }
         page
     }
 
     pub(super) fn update_older(&self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
+        let newest = self.newest_downloaded();
         let has_older = self
             .entries
             .as_deref()
             .unwrap_or_default()
-            .first()
-            .is_some_and(|entry| !self.downloaded.contains_key(&entry.uid));
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| {
+                !self.downloaded.contains_key(&entry.uid)
+                    && (index < newest || self.is_historical(&entry.uid))
+            });
         ctx.lock()?.set_mailbox_has_older(inbox, has_older)?;
         Ok(())
     }
