@@ -397,6 +397,118 @@ fn a_server_that_caps_query_limits_is_paged() {
 }
 
 #[test]
+fn a_query_page_with_a_deleted_tail_continues_after_its_last_survivor() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 6);
+    let mut session = connect(&fake);
+    fake.with(|model| model.config.remove_after_query = Some(ids[3].clone()));
+    let first = session.changes(&inbox(&fake), None, 3).unwrap();
+    assert_eq!(subjects(&first.upserted), ["m6", "m5", "m3"]);
+    let older = session.older(&inbox(&fake), &first.state, 3).unwrap();
+    assert_eq!(subjects(&older.items), ["m2", "m1"]);
+    assert_eq!(
+        session.checkpoint_has_older(older.state.as_deref()),
+        Some(false)
+    );
+}
+
+#[test]
+fn backfill_checkpoint_follows_received_order_across_incremental_changes() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 5);
+    fake.with(|model| {
+        model.edit(&ids[4], |email| email.sent = Some(1));
+    });
+    let mut session = connect(&fake);
+    let folder = inbox(&fake);
+    let first = session.changes(&folder, None, 2).unwrap();
+    assert_eq!(subjects(&first.upserted), ["m5", "m4"]);
+    assert_eq!(first.upserted[0].date, 1);
+    assert_eq!(session.checkpoint_has_older(Some(&first.state)), Some(true));
+    fake.clear_log();
+    let zero = session.older(&folder, &first.state, 0).unwrap();
+    assert!(zero.items.is_empty());
+    assert_eq!(zero.state.as_deref(), Some(first.state.as_str()));
+    assert!(fake.api_requests().is_empty());
+    fake.with(|model| {
+        model.add_email(&["Inbox"], Mail::new("m6"));
+    });
+    let delta = session.changes(&folder, Some(&first.state), 2).unwrap();
+    assert_eq!(subjects(&delta.upserted), ["m6"]);
+    let older = session.older(&folder, &delta.state, 2).unwrap();
+    assert_eq!(subjects(&older.items), ["m3", "m2"]);
+    assert_eq!(
+        session.checkpoint_has_older(older.state.as_deref()),
+        Some(true)
+    );
+    let older = session
+        .older(&folder, older.state.as_deref().unwrap(), 2)
+        .unwrap();
+    assert_eq!(subjects(&older.items), ["m1"]);
+    assert_eq!(
+        session.checkpoint_has_older(older.state.as_deref()),
+        Some(false)
+    );
+    fake.clear_log();
+    let end = session
+        .older(&folder, older.state.as_deref().unwrap(), 2)
+        .unwrap();
+    assert!(end.items.is_empty());
+    assert_eq!(end.state, older.state);
+    assert!(fake.api_requests().is_empty());
+}
+
+#[test]
+fn a_deleted_checkpoint_anchor_revisits_ties_without_skipping_mail() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 4);
+    fake.with(|model| {
+        for id in &ids {
+            model.edit(id, |email| email.received = 1_700_000_000);
+        }
+    });
+    let mut session = connect(&fake);
+    let folder = inbox(&fake);
+    let first = session.changes(&folder, None, 2).unwrap();
+    assert_eq!(subjects(&first.upserted), ["m4", "m3"]);
+    fake.with(|model| model.remove(&ids[2]));
+    let delta = session.changes(&folder, Some(&first.state), 2).unwrap();
+    assert!(delta.removed.contains(&ids[2]));
+    let older = session.older(&folder, &delta.state, 2).unwrap();
+    assert_eq!(subjects(&older.items), ["m4", "m2"]);
+    let older = session
+        .older(&folder, older.state.as_deref().unwrap(), 2)
+        .unwrap();
+    assert_eq!(subjects(&older.items), ["m1"]);
+    assert_eq!(
+        session.checkpoint_has_older(older.state.as_deref()),
+        Some(false)
+    );
+}
+
+#[test]
+fn small_requests_respect_the_advertised_call_limit() {
+    for max_calls in [1, 2, 3] {
+        let fake = Fake::start();
+        seed(&fake, 4);
+        fake.with(|model| model.config.max_calls = max_calls);
+        let folder = inbox(&fake);
+        let mut session = connect(&fake);
+        let first = session.changes(&folder, None, 2).unwrap();
+        assert_eq!(subjects(&first.upserted), ["m4", "m3"]);
+        fake.with(|model| {
+            model.add_email(&["Inbox"], Mail::new("m5"));
+        });
+        let delta = session.changes(&folder, Some(&first.state), 2).unwrap();
+        assert_eq!(subjects(&delta.upserted), ["m5"]);
+        assert!(!delta.reset);
+        for request in fake.api_requests() {
+            assert!(u64::try_from(request.calls().len()).unwrap() <= max_calls);
+        }
+    }
+}
+
+#[test]
 fn a_thread_is_every_email_of_it_in_whatever_mailbox_in_one_request() {
     let fake = Fake::start();
     let (first, filed, other) = fake.with(|model| {

@@ -101,9 +101,9 @@ fn wrong_credentials_and_forbidden_are_rejected() {
 }
 
 #[test]
-fn server_trouble_and_throttling_are_unreachable() {
+fn server_trouble_is_unreachable() {
     let fake = Fake::start();
-    for status in [500, 503, 429] {
+    for status in [500, 503] {
         fake.with(|model| model.script.push_back(status));
         let error = refused(&fake.session_url(), &login());
         assert_eq!(error.kind, RemoteErrorKind::Unreachable, "status {status}");
@@ -126,9 +126,12 @@ fn throttled(fake: &Fake, status: u16, headers: &[(&str, &str)]) -> fluxmail_eng
 #[test]
 fn a_throttled_answer_carries_the_wait_it_asked_for() {
     let fake = Fake::start();
-    for status in [429, 503] {
+    for (status, kind) in [
+        (429, RemoteErrorKind::RateLimited),
+        (503, RemoteErrorKind::Unreachable),
+    ] {
         let error = throttled(&fake, status, &[("Retry-After", "42")]);
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "status {status}");
+        assert_eq!(error.kind, kind, "status {status}");
         assert_eq!(error.retry_after, Some(Duration::from_secs(42)), "{status}");
     }
     assert_eq!(throttled(&fake, 429, &[]).retry_after, None);

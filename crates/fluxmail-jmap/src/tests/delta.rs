@@ -226,14 +226,55 @@ fn history_the_server_forgot_starts_the_folder_over() {
 }
 
 #[test]
-fn a_server_that_stopped_calculating_query_changes_also_starts_over() {
+fn a_server_that_stopped_calculating_query_changes_keeps_the_email_checkpoint() {
+    let fake = Fake::start();
+    let (mut session, ids, state) = started(&fake);
+    assert!(state.contains("\"q\""), "{state}");
+    move_to_archive(&fake, &ids[0]);
+    fake.with(|model| {
+        model.config.query_changes = false;
+        model.remove(&ids[1]);
+        model.add_email(&["Inbox"], Mail::new("m4"));
+    });
+    let (upserted, removed, state, calls) = drain(session.as_mut(), &inbox(&fake), state, 2);
+    assert_eq!(subjects(&upserted), ["m4"]);
+    assert_eq!(removed.len(), 2);
+    assert!(removed.contains(&ids[0]));
+    assert!(removed.contains(&ids[1]));
+    assert_eq!(calls, 2);
+    assert!(!state.contains("\"q\""), "{state}");
+}
+
+#[test]
+fn a_transient_query_changes_failure_does_not_discard_either_checkpoint() {
     let fake = Fake::start();
     let (mut session, _, state) = started(&fake);
-    assert!(state.contains("\"q\""), "{state}");
-    fake.with(|model| model.config.query_changes = false);
+    fake.with(|model| {
+        model.config.refuse_query_changes = Some("serverFail");
+        model.add_email(&["Inbox"], Mail::new("m4"));
+    });
+    assert!(session.changes(&inbox(&fake), Some(&state), 50).is_err());
+    fake.with(|model| model.config.refuse_query_changes = None);
     let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
-    assert!(delta.reset);
-    assert_eq!(delta.upserted.len(), 3);
+    assert!(!delta.reset);
+    assert_eq!(subjects(&delta.upserted), ["m4"]);
+}
+
+#[test]
+fn an_older_checkpoint_keeps_legacy_backfill_behavior_without_resetting() {
+    let fake = Fake::start();
+    let (mut session, _, state) = started(&fake);
+    let mut legacy = crate::state::DeltaState::decode(&state).unwrap();
+    legacy.backfill = None;
+    let legacy = legacy.encode();
+    assert_eq!(session.checkpoint_has_older(Some(&legacy)), None);
+    fake.with(|model| {
+        model.add_email(&["Inbox"], Mail::new("m4"));
+    });
+    let delta = session.changes(&inbox(&fake), Some(&legacy), 2).unwrap();
+    assert!(!delta.reset);
+    assert_eq!(subjects(&delta.upserted), ["m4"]);
+    assert_eq!(session.checkpoint_has_older(Some(&delta.state)), None);
 }
 
 #[test]
@@ -271,7 +312,7 @@ fn more_changes_are_fetched_page_by_page() {
 }
 
 #[test]
-fn too_many_ids_for_one_get_are_fetched_in_pieces() {
+fn a_query_delta_larger_than_the_get_limit_falls_back_to_bounded_email_pages() {
     let fake = Fake::start();
     fake.with(|model| model.config.max_get = 2);
     let (mut session, _, state) = started(&fake);
@@ -281,15 +322,26 @@ fn too_many_ids_for_one_get_are_fetched_in_pieces() {
         }
     });
     fake.clear_log();
-    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
-    // The back-referenced get refused five ids; the emails came in pieces.
-    let mut got = subjects(&delta.upserted);
-    got.sort_unstable();
-    assert_eq!(got, ["m4", "m5", "m6", "m7", "m8"]);
+    let first = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert!(!first.reset && first.more);
+    assert_eq!(subjects(&first.upserted), ["m4", "m5"]);
+    assert!(!first.state.contains("\"q\""), "{}", first.state);
+    let (rest, removed, _, calls) = drain(session.as_mut(), &inbox(&fake), first.state, 50);
+    assert!(removed.is_empty());
+    assert_eq!(subjects(&rest), ["m6", "m7", "m8"]);
+    assert_eq!(calls, 2);
+
     let requests = fake.api_requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[1].methods(),
-        ["Email/get", "Email/get", "Email/get"]
-    );
+    let calls = requests[0].calls();
+    assert_eq!(calls[1].1["maxChanges"], 2);
+    assert_eq!(requests.len(), 4);
+    for (_, args) in requests.iter().flat_map(|request| request.calls()) {
+        assert!(args["ids"].as_array().is_none_or(|ids| ids.len() <= 2));
+    }
+    assert!(requests[1..].iter().all(|request| {
+        !request
+            .methods()
+            .iter()
+            .any(|method| method == "Email/queryChanges")
+    }));
 }

@@ -15,6 +15,7 @@ use fluxmail_proto::{
 };
 
 use crate::client::JmapSession;
+use crate::state::{Backfill, DeltaState};
 
 impl StoreSession for JmapSession {
     fn features(&self) -> StoreFeatures {
@@ -46,16 +47,20 @@ impl StoreSession for JmapSession {
         self.changes(folder, state, limit)
     }
 
+    fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
+        state
+            .and_then(DeltaState::decode)
+            .and_then(|state| state.backfill)
+            .map(|boundary| !matches!(boundary, Backfill::End))
+    }
+
     fn older(
         &mut self,
         folder: &str,
         oldest: &str,
         count: u32,
     ) -> Result<BackfillPage, RemoteError> {
-        Ok(BackfillPage {
-            items: self.older(folder, oldest, count)?,
-            state: None,
-        })
+        self.older(folder, oldest, count)
     }
 
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {

@@ -5,7 +5,8 @@
 //! state, keyword and mailbox changes included, but not which folder they
 //! concern. `Email/queryChanges` (§5.6) lists what entered or left the
 //! query "emails in this folder", but knows nothing of keyword changes.
-//! Together they are exact and cheap, so the state holds both.
+//! The query is an optimization; email changes alone can track membership.
+//! The backfill boundary follows query order, not the displayed Date header.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +17,19 @@ pub(crate) struct DeltaState {
     #[serde(rename = "e")]
     pub(crate) email: String,
     /// The folder query's state for `Email/queryChanges`; `None` when the
-    /// server cannot calculate changes of the query (`canCalculateChanges`
-    /// is false), in which case `Email/changes` alone carries the delta.
+    /// server cannot calculate changes of the query, in which case
+    /// `Email/changes` alone carries the delta.
     #[serde(rename = "q", default, skip_serializing_if = "Option::is_none")]
     pub(crate) query: Option<String>,
+    /// Absent in checkpoints written before backfill tracked query order.
+    #[serde(rename = "b", default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backfill: Option<Backfill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Backfill {
+    End,
+    After { id: String, received: Option<i64> },
 }
 
 impl DeltaState {
@@ -43,14 +53,25 @@ mod tests {
             DeltaState {
                 email: "s1".into(),
                 query: Some("q\"1\\".into()),
+                backfill: Some(Backfill::After {
+                    id: "m1".into(),
+                    received: Some(123),
+                }),
             },
             DeltaState {
                 email: "s2".into(),
                 query: None,
+                backfill: Some(Backfill::End),
             },
         ] {
             assert_eq!(DeltaState::decode(&state.encode()), Some(state));
         }
+    }
+
+    #[test]
+    fn legacy_checkpoints_do_not_claim_a_backfill_boundary() {
+        let state = DeltaState::decode("{\"e\":\"s1\",\"q\":\"q1\"}").unwrap();
+        assert_eq!(state.backfill, None);
     }
 
     #[test]

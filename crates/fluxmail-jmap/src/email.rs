@@ -135,7 +135,7 @@ pub(crate) struct EmailDoc {
     #[serde(default)]
     cc: Option<Vec<AddressDoc>>,
     #[serde(default)]
-    received_at: Option<String>,
+    pub(crate) received_at: Option<String>,
     #[serde(default)]
     sent_at: Option<String>,
     #[serde(default)]

@@ -17,11 +17,10 @@
 //! - **Folders**: the first listing is a `Mailbox/get`; later ones ask
 //!   `Mailbox/changes` with the mailbox state and fetch only the created and
 //!   updated mailboxes. `cannotCalculateChanges` lists everything again.
-//! - **Deltas**: the opaque state holds an email state and a query state.
-//!   `Email/queryChanges` finds what entered or left the folder,
-//!   `Email/changes` finds keyword and mailbox changes, and a server that
-//!   cannot calculate query changes is served by `Email/changes` alone.
-//!   `cannotCalculateChanges` starts over with a `reset` delta.
+//! - **Deltas**: the checkpoint keeps the email state, an optional query
+//!   state and a separate cursor for older mail. `Email/queryChanges` finds
+//!   what entered or left the folder. When unavailable, `Email/changes`
+//!   carries the whole delta. Only loss of the email state requires a reset.
 //! - **Push**: a WebSocket (RFC 8887) when the session advertises
 //!   `urn:ietf:params:jmap:websocket` with `supportsPush`, else an
 //!   EventSource stream (RFC 8620 §7.3); one reader thread per session.

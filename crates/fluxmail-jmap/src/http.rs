@@ -393,7 +393,8 @@ pub(crate) fn status_error(
 ) -> RemoteError {
     let kind = match status {
         401 | 403 => RemoteErrorKind::Rejected,
-        408 | 429 | 500..=599 => RemoteErrorKind::Unreachable,
+        429 => RemoteErrorKind::RateLimited,
+        408 | 500..=599 => RemoteErrorKind::Unreachable,
         _ => RemoteErrorKind::Protocol,
     };
     let message = match detail {
@@ -402,7 +403,7 @@ pub(crate) fn status_error(
     };
     let error = RemoteError::new(kind, message);
     match retry_after {
-        Some(wait) if kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
+        Some(wait) if matches!(status, 408 | 429 | 500..=599) => error.with_retry_after(wait),
         _ => error,
     }
 }
@@ -500,7 +501,7 @@ mod tests {
         );
         assert_eq!(
             status_error(429, None, None).kind,
-            RemoteErrorKind::Unreachable
+            RemoteErrorKind::RateLimited
         );
         assert_eq!(
             status_error(503, None, None).kind,

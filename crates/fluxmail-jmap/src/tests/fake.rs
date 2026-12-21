@@ -418,6 +418,10 @@ pub(super) struct Config {
     pub(super) max_query_limit: Option<usize>,
     /// `canCalculateChanges` of every query.
     pub(super) query_changes: bool,
+    /// `Email/queryChanges` refuses with this error type.
+    pub(super) refuse_query_changes: Option<&'static str>,
+    /// Remove this email after returning the next query's ids.
+    pub(super) remove_after_query: Option<String>,
     pub(super) submission: bool,
     pub(super) max_delayed_send: u32,
     pub(super) omit_created_undo_status: bool,
@@ -571,6 +575,8 @@ impl Model {
                 max_upload: 1 << 20,
                 max_query_limit: None,
                 query_changes: true,
+                refuse_query_changes: None,
+                remove_after_query: None,
                 submission: true,
                 max_delayed_send: 0,
                 future_release: None,
@@ -957,7 +963,13 @@ impl Model {
             "Mailbox/set" => one(self.mailbox_set(args)?),
             "Email/get" => one(self.email_get(args)?),
             "Thread/get" => one(self.thread_get(args)?),
-            "Email/query" => one(self.email_query(args)?),
+            "Email/query" => {
+                let result = self.email_query(args)?;
+                if let Some(id) = self.config.remove_after_query.take() {
+                    self.remove(&id);
+                }
+                one(result)
+            }
             "Email/queryChanges" => one(self.email_query_changes(args)?),
             "Email/changes" => one(self.email_changes(args)?),
             "Email/set" => one(self.email_set(args)?),
@@ -1253,6 +1265,9 @@ impl Model {
     }
 
     fn email_query_changes(&self, args: &Value) -> Result<Value, Fault> {
+        if let Some(kind) = self.config.refuse_query_changes {
+            return Err(fault(kind, "query changes refused"));
+        }
         let since = args["sinceQueryState"]
             .as_str()
             .and_then(|s| state_number(s, 'q'));
@@ -1280,6 +1295,12 @@ impl Model {
             .filter(|(_, id)| !before.contains(id))
             .map(|(index, id)| json!({ "id": id, "index": index }))
             .collect();
+        if args["maxChanges"]
+            .as_u64()
+            .is_some_and(|max| u64::try_from(removed.len() + added.len()).unwrap_or(u64::MAX) > max)
+        {
+            return Err(fault("tooManyChanges", "too many query changes"));
+        }
         Ok(json!({
             "accountId": ACCOUNT, "oldQueryState": format!("q{since}"),
             "newQueryState": self.query_state(), "removed": removed, "added": added,
