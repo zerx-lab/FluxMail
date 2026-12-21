@@ -42,6 +42,11 @@ const MAX_IDLE: Duration = Duration::from_secs(29 * 60);
 /// Sockets refuse a read timeout of zero.
 const MIN_IDLE: Duration = Duration::from_millis(1);
 
+/// How many `STATUS` commands go out together before their answers are
+/// read: a usual folder tree in one round trip, and few enough that
+/// neither side's buffers fill while the other is still writing.
+pub(crate) const STATUS_BATCH: usize = 50;
+
 /// The annotation (METADATA, RFC 5464) that keeps a mailbox's color for
 /// FluxMail: the text color and the background, joined by a comma.
 pub(crate) const COLOR_ENTRY: &str = "/private/vendor/fluxmail/color";
@@ -821,6 +826,44 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
         }
     }
 
+    /// What LIST-STATUS would have carried, for a server without it: the
+    /// status of each selectable mailbox, one `STATUS` each, sent
+    /// [`STATUS_BATCH`] at a time before an answer is read, so that the
+    /// sync that lists the mailboxes and then needs every status pays a
+    /// round trip per batch rather than one per mailbox. Answers are
+    /// matched by the mailbox they name, not by their order. A mailbox the
+    /// server refuses or leaves out keeps no status, nor does the selected
+    /// one, which [`status`](MailSession::status) must leave or poll first:
+    /// the engine asks for those one by one.
+    fn add_statuses(&mut self, mailboxes: &mut [RemoteMailbox]) -> Result<(), RemoteError> {
+        let selected = self
+            .selected
+            .as_ref()
+            .map(|selected| mailbox::key(&selected.remote));
+        let items = mailbox::status_items(self.features);
+        let mut targets: Vec<&mut RemoteMailbox> = Vec::new();
+        let mut commands: Vec<Command<'_>> = Vec::new();
+        for listed in mailboxes.iter_mut() {
+            if !listed.selectable || selected == Some(mailbox::key(&listed.remote)) {
+                continue;
+            }
+            if let Ok(command) = Command::new("STATUS").mailbox(&listed.remote) {
+                commands.push(command.arg(&items));
+                targets.push(listed);
+            }
+        }
+        for (batch, targets) in commands
+            .chunks(STATUS_BATCH)
+            .zip(targets.chunks_mut(STATUS_BATCH))
+        {
+            let statuses = mailbox::statuses(&self.exec_each(batch)?);
+            for listed in targets {
+                listed.status = statuses.get(mailbox::key(&listed.remote)).copied();
+            }
+        }
+        Ok(())
+    }
+
     /// The colors the account kept as annotations of its mailboxes
     /// (METADATA): one `GETMETADATA` for each selectable mailbox, sent
     /// together. A mailbox the server will not tell keeps no color.
@@ -888,6 +931,9 @@ impl MailSession for ImapSession {
             let answers: Vec<&Answer> = answers.iter().collect();
             mailbox::parse_list(&answers, self.utf8_mailboxes())
         };
+        if !self.features.list_status {
+            self.add_statuses(&mut mailboxes)?;
+        }
         // What the list itself carried (LIST-METADATA, LIST-MYRIGHTS) is not
         // asked for again mailbox by mailbox.
         let utf8 = self.utf8_mailboxes();

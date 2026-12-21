@@ -553,6 +553,16 @@ fn crlf(lines: &[&str]) -> String {
     lines.iter().map(|line| format!("{line}\r\n")).collect()
 }
 
+/// The `STATUS` a session without LIST-STATUS asks of a listed mailbox
+/// (`quoted` as the command quotes it) right after the listing, refused:
+/// the mailbox keeps no status.
+fn refused_status(quoted: &str) -> Step {
+    expect(
+        &format!("STATUS {quoted} (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"),
+        "<TAG> NO Status not available\r\n",
+    )
+}
+
 fn status(
     uid_validity: u32,
     uid_next: Option<u32>,
@@ -728,6 +738,13 @@ mod mailboxes {
 <TAG> OK List completed\r\n",
                 ),
                 lsub(&["INBOX", "&XfJT0ZAB-", "All Mail"]),
+                // The selectable mailboxes, in listing order.
+                refused_status("\"INBOX\""),
+                refused_status("\"&XfJT0ZAB-\""),
+                refused_status("\"Work/&XfJT0ZAB-\""),
+                refused_status("\"Deleted Items\""),
+                refused_status("\"All Mail\""),
+                refused_status("\"Flat/Name\""),
             ],
             |session| {
                 assert_eq!(
@@ -761,7 +778,7 @@ mod mailboxes {
             },
         );
         // Both commands go out before the first answer is read.
-        assert_eq!(&seen[4..], ["LIST \"\" \"*\"", "LSUB \"\" \"*\""]);
+        assert_eq!(&seen[4..6], ["LIST \"\" \"*\"", "LSUB \"\" \"*\""]);
     }
 
     #[test]
@@ -776,7 +793,13 @@ mod mailboxes {
         let command = "LIST \"\" \"*\" RETURN (SUBSCRIBED SPECIAL-USE)";
         let seen = after_login_with(
             "LIST-EXTENDED SPECIAL-USE",
-            vec![expect(command, &reply)],
+            vec![
+                expect(command, &reply),
+                refused_status("\"INBOX\""),
+                refused_status("\"Sent\""),
+                refused_status("\"Archive\""),
+                refused_status("\"[Gmail]/All Mail\""),
+            ],
             |session| {
                 let mut sent = mailbox("Sent", &["Sent"], Some(MailboxRole::Sent), true);
                 sent.delimiter = Some('.');
@@ -797,7 +820,126 @@ mod mailboxes {
             },
         );
         // No LSUB: the subscriptions came with the list.
-        assert_eq!(&seen[4..], [command]);
+        assert_eq!(seen[4], command);
+        assert!(!seen.iter().any(|sent| sent.starts_with("LSUB")));
+    }
+
+    /// The `STATUS` of `name` and its answer, which can name another
+    /// mailbox than the command did.
+    fn status_answered(name: &str, answer: &str) -> Step {
+        expect(
+            &format!("STATUS \"{name}\" {STATUS_ITEMS}"),
+            &format!("{answer}<TAG> OK Status completed\r\n"),
+        )
+    }
+
+    #[test]
+    fn without_list_status_statuses_follow_the_list_matched_by_name() {
+        let listing = crlf(&[
+            r#"* LIST () "/" "INBOX""#,
+            r#"* LIST () "/" "Drafts""#,
+            r#"* LIST (\Noselect) "/" "Work""#,
+            r#"* LIST () "/" "Junk""#,
+            r#"* LIST () "/" "Quiet""#,
+            r#"* LIST () "/" "Partial""#,
+            r#"* LIST () "/" "Archive""#,
+            "<TAG> OK List completed",
+        ]);
+        let inbox =
+            "* STATUS \"INBOX\" (MESSAGES 4 UIDNEXT 105 UIDVALIDITY 3857529045 UNSEEN 2)\r\n";
+        let drafts = "* STATUS \"Drafts\" (MESSAGES 1 UIDNEXT 9 UIDVALIDITY 17 UNSEEN 0)\r\n";
+        let seen = after_login(
+            vec![
+                expect("SELECT \"Archive\"", &select_reply(3)),
+                expect("LIST \"\" \"*\"", &listing),
+                lsub(&[]),
+                // The answers come under each other's completions.
+                status_answered("INBOX", drafts),
+                status_answered("Drafts", inbox),
+                expect(
+                    &format!("STATUS \"Junk\" {STATUS_ITEMS}"),
+                    "<TAG> NO Mailbox is locked\r\n",
+                ),
+                status_answered("Quiet", ""),
+                status_answered(
+                    "Partial",
+                    "* STATUS \"Partial\" (MESSAGES 1 UIDNEXT 2 UIDVALIDITY 7)\r\n",
+                ),
+            ],
+            |session| {
+                session.select("Archive").unwrap();
+                let listed = session.list().unwrap();
+                let statuses: Vec<(&str, Option<MailboxStatus>)> = listed
+                    .iter()
+                    .map(|mailbox| (mailbox.remote.as_str(), mailbox.status))
+                    .collect();
+                assert_eq!(
+                    statuses,
+                    [
+                        ("INBOX", Some(status(3_857_529_045, Some(105), 4, 2, None))),
+                        ("Drafts", Some(status(17, Some(9), 1, 0, None))),
+                        ("Work", None),
+                        // Refused, left out, or without UNSEEN: the engine
+                        // asks again for these alone.
+                        ("Junk", None),
+                        ("Quiet", None),
+                        ("Partial", None),
+                        // Selected: `status` leaves it or polls it first.
+                        ("Archive", None),
+                    ]
+                );
+            },
+        );
+        assert_eq!(
+            &seen[7..],
+            [
+                "STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+                "STATUS \"Drafts\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+                "STATUS \"Junk\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+                "STATUS \"Quiet\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+                "STATUS \"Partial\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+            ]
+        );
+    }
+
+    #[test]
+    fn statuses_go_out_in_batches_that_wait_for_their_answers() {
+        let batch = crate::session::STATUS_BATCH;
+        let names: Vec<String> = (0..=batch).map(|at| format!("Box {at:03}")).collect();
+        let counters =
+            |at: usize| format!("MESSAGES {at} UIDNEXT 1 UIDVALIDITY {} UNSEEN 0", at + 1);
+        let mut listing: String = names
+            .iter()
+            .map(|name| format!("* LIST () \"/\" \"{name}\"\r\n"))
+            .collect();
+        listing.push_str("<TAG> OK List completed\r\n");
+        let mut steps = vec![expect("LIST \"\" \"*\"", &listing), lsub(&[])];
+        for (at, name) in names.iter().enumerate() {
+            let answer = format!("* STATUS \"{name}\" ({})\r\n", counters(at));
+            if at + 1 == batch {
+                // The last of the first batch: nothing more may have come
+                // before its answer.
+                steps.push(expect(&format!("STATUS \"{name}\" {STATUS_ITEMS}"), ""));
+                steps.push(Step::Drained);
+                steps.push(Step::Send(format!("{answer}<TAG> OK Status completed\r\n")));
+            } else {
+                steps.push(status_answered(name, &answer));
+            }
+        }
+        after_login(steps, |session| {
+            let listed = session.list().unwrap();
+            assert_eq!(listed.len(), batch + 1);
+            for (at, mailbox) in listed.iter().enumerate() {
+                let uid_validity = u32::try_from(at + 1).unwrap();
+                let exists = u32::try_from(at).unwrap();
+                assert_eq!(
+                    mailbox.status,
+                    Some(status(uid_validity, Some(1), exists, 0, None)),
+                    "{}",
+                    mailbox.remote
+                );
+            }
+        });
     }
 
     #[test]
@@ -889,6 +1031,8 @@ mod mailboxes {
                     &crlf(&[r#"* LIST () "\\" "Work\\2024""#, "<TAG> OK List completed"]),
                 ),
                 lsub(&[]),
+                // Escaped in the `STATUS` as in any quoted name.
+                refused_status(r#""Work\\2024""#),
             ],
             |session| {
                 let mut work = mailbox("Work\\2024", &["Work", "2024"], None, true);
@@ -2132,6 +2276,7 @@ mod connecting {
             "* LIST () \"/\" \"INBOX\"\r\n<TAG> OK List completed\r\n",
         ));
         steps.push(expect("LSUB \"\" \"*\"", "<TAG> OK Lsub completed\r\n"));
+        steps.push(refused_status("\"INBOX\""));
         steps.push(logout());
         let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, steps);
 

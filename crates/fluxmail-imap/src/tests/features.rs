@@ -2311,12 +2311,23 @@ mod shared_mailboxes {
     const NAMESPACES: &str = "* NAMESPACE ((\"\" \"/\")) ((\"Other Users/\" \"/\")) \
 ((\"Shared/\" \"/\"))\r\n<TAG> OK Namespace completed\r\n";
 
+    /// The `STATUS` of each selectable mailbox of [`LISTING`].
+    fn statuses() -> [Step; 3] {
+        [
+            refused_status("\"INBOX\""),
+            refused_status("\"Other Users/bob\""),
+            refused_status("\"Shared/Team\""),
+        ]
+    }
+
     fn listing() -> Vec<Step> {
-        vec![
+        let mut steps = vec![
             expect("LIST \"\" \"*\"", LISTING),
             expect("LSUB \"\" \"*\"", "<TAG> OK Lsub completed\r\n"),
-            expect("NAMESPACE", NAMESPACES),
-        ]
+        ];
+        steps.extend(statuses());
+        steps.push(expect("NAMESPACE", NAMESPACES));
+        steps
     }
 
     fn named<'a>(mailboxes: &'a [RemoteMailbox], remote: &str) -> &'a RemoteMailbox {
@@ -2337,16 +2348,15 @@ mod shared_mailboxes {
 * LIST (\\HasNoChildren) \"/\" \"Shared/Team\"\r\n\
 * MYRIGHTS \"Shared/Team\" lrswipkxtea\r\n\
 <TAG> OK List completed\r\n";
-        // One LIST, then NAMESPACE: no `MYRIGHTS` or `GETMETADATA` for each
-        // mailbox.
-        let steps = vec![
-            expect(
-                "LIST \"\" \"*\" RETURN (SUBSCRIBED METADATA (/private/vendor/fluxmail/color \
+        // One LIST, the statuses it lacks, then NAMESPACE: no `MYRIGHTS` or
+        // `GETMETADATA` for each mailbox.
+        let mut steps = vec![expect(
+            "LIST \"\" \"*\" RETURN (SUBSCRIBED METADATA (/private/vendor/fluxmail/color \
 /private/color) MYRIGHTS)",
-                listing,
-            ),
-            expect("NAMESPACE", NAMESPACES),
-        ];
+            listing,
+        )];
+        steps.extend(statuses());
+        steps.push(expect("NAMESPACE", NAMESPACES));
         after_login_with(
             "LIST-EXTENDED NAMESPACE ACL METADATA LIST-METADATA LIST-MYRIGHTS",
             steps,
@@ -2444,10 +2454,11 @@ mod shared_mailboxes {
 
     #[test]
     fn without_namespace_nothing_is_shared() {
-        let steps = vec![
+        let mut steps = vec![
             expect("LIST \"\" \"*\"", LISTING),
             expect("LSUB \"\" \"*\"", "<TAG> OK Lsub completed\r\n"),
         ];
+        steps.extend(statuses());
         after_login_with("ACL", steps, |session| {
             let mailboxes = session.list().unwrap();
             assert!(mailboxes.iter().all(|mailbox| !mailbox.shared));

@@ -33,6 +33,9 @@ pub(crate) enum Step {
     Notify(Sender<()>),
     /// Waits before the next step: news that arrives late.
     Pause(Duration),
+    /// Fails the script unless the client has sent nothing beyond the
+    /// commands read so far: it waits for answers before it sends more.
+    Drained,
     /// Sends `line` every `every` until the client sends something of its
     /// own, then goes on. Fails the script when `limit` lines went out
     /// without a word from the client.
@@ -321,6 +324,7 @@ UIDONLY is enabled\r\n"
                 .send(())
                 .map_err(|_| "the test stopped listening".to_owned())?,
             Step::Pause(duration) => pause(duration),
+            Step::Drained => drained(&reader)?,
             Step::Chatter { line, every, limit } => {
                 chatter(&mut reader, &line, every, limit)?;
             }
@@ -358,6 +362,25 @@ fn takes_numbers(command: &str) -> bool {
 )]
 fn pause(duration: Duration) {
     std::thread::sleep(duration);
+}
+
+/// Whether nothing the client sent waits to be read, in the buffer or on
+/// the socket.
+fn drained(reader: &BufReader<Wire>) -> Result<(), String> {
+    let ahead = || "the client sent more before it was answered".to_owned();
+    if !reader.buffer().is_empty() {
+        return Err(ahead());
+    }
+    let tcp = reader.get_ref().tcp();
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let peeked = tcp.peek(&mut [0; 1]);
+    tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
+    match peeked {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(ahead()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(format!("reading from the client failed: {error}")),
+    }
 }
 
 fn send(reader: &mut BufReader<Wire>, text: &str) -> Result<(), String> {

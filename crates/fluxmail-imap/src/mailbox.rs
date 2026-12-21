@@ -118,6 +118,22 @@ pub(crate) fn parse_status(answer: &Answer) -> Result<MailboxStatus, RemoteError
     Err(protocol("the server sent no STATUS answer"))
 }
 
+/// The statuses the answers to `STATUS` commands sent together carried, by
+/// the [`key`] of the mailbox each names: they may come in any order. A
+/// refused command brings none, and an answer that leaves out an item
+/// FluxMail needs counts as none.
+pub(crate) fn statuses(answers: &[Answer]) -> HashMap<String, MailboxStatus> {
+    let mut statuses = HashMap::new();
+    for line in answers.iter().flat_map(|answer| &answer.untagged) {
+        if let Some(Response::Status(data)) = response::parse(line)
+            && let Ok(status) = status_of(&data)
+        {
+            statuses.insert(key(&data.mailbox).to_owned(), status);
+        }
+    }
+    statuses
+}
+
 /// What a successful `SELECT` told: everything but the mailbox's flags.
 /// `UIDVALIDITY` and the rest arrive as `* OK [code]` lines; some servers
 /// repeat them in the tagged answer.
