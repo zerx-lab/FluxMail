@@ -67,6 +67,7 @@ pub(crate) struct HistoryPage {
     #[serde(default)]
     history: Vec<History>,
     pub(crate) history_id: String,
+    #[serde(default, deserialize_with = "page_token")]
     pub(crate) next_page_token: Option<String>,
 }
 
@@ -85,7 +86,13 @@ impl HistoryPage {
 struct MessagePage {
     #[serde(default)]
     messages: Vec<MessageRef>,
+    #[serde(default, deserialize_with = "page_token")]
     next_page_token: Option<String>,
+}
+
+// An empty nextPageToken, like an omitted one, marks the end (AIP-158).
+fn page_token<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?.filter(|token| !token.is_empty()))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -169,6 +176,9 @@ pub(crate) fn changes(
     else {
         return snapshot(http, cache, folder, limit, true);
     };
+    if page.next_page_token.is_some() && page.next_page_token == checkpoint.history_page {
+        return Err(protocol("Gmail history repeated its page token"));
+    }
     // The response's current history ID is safe to use only after the last
     // page. RetryPage retains any IDs we could not resolve on the way there.
     checkpoint.history_page.clone_from(&page.next_page_token);
@@ -557,22 +567,35 @@ impl<'a> Listing<'a> {
         })
     }
 
-    /// Every id the listing names, page after page; no message is fetched.
-    fn ids(mut self, http: &Http) -> Result<Vec<String>, RemoteError> {
-        self.path.push_str(&format!("&maxResults={PAGE_MAX}"));
-        let mut ids = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let path = match &token {
-                Some(token) => format!("{}&pageToken={}", self.path, segment(token)),
-                None => self.path.clone(),
-            };
-            let page: MessagePage = http.get(&path)?;
-            ids.extend(page.messages.into_iter().map(|entry| entry.id));
-            match page.next_page_token {
-                Some(next) => token = Some(next),
-                None => return Ok(ids),
+    fn following(
+        &self,
+        http: &Http,
+        token: &str,
+        visited: &mut HashSet<String>,
+    ) -> Result<MessagePage, RemoteError> {
+        let path = format!("{}&pageToken={}", self.path, segment(token));
+        let page: MessagePage = http.get(&path)?;
+        if let Some(next) = &page.next_page_token {
+            visited.insert(token.to_owned());
+            if visited.contains(next) {
+                return Err(protocol("Gmail message listing repeated a page token"));
             }
+        }
+        Ok(page)
+    }
+
+    /// Every id the listing names, page after page; no message is fetched.
+    fn ids(self, http: &Http) -> Result<Vec<String>, RemoteError> {
+        let listing = self.page_size(PAGE_MAX);
+        let mut page: MessagePage = http.get(&listing.path)?;
+        let mut visited = HashSet::new();
+        let mut ids = Vec::new();
+        loop {
+            ids.extend(page.messages.into_iter().map(|entry| entry.id));
+            let Some(token) = page.next_page_token else {
+                return Ok(ids);
+            };
+            page = listing.following(http, &token, &mut visited)?;
         }
     }
 
@@ -602,18 +625,14 @@ impl<'a> Listing<'a> {
             None => listing.start(http, page_size)?,
         };
         let mut seen = HashSet::new();
+        let mut visited = HashSet::new();
         let mut error = None;
         while items.len() < wanted {
             if cursor.pending.is_empty() {
                 let Some(token) = cursor.next_page_token.as_deref() else {
                     break;
                 };
-                let response = http.get::<MessagePage>(&format!(
-                    "{}&pageToken={}",
-                    listing.path,
-                    segment(token)
-                ));
-                match response {
+                match listing.following(http, token, &mut visited) {
                     Ok(page) => {
                         cursor.pending = page.messages.into();
                         cursor.next_page_token = page.next_page_token;
@@ -1368,6 +1387,119 @@ mod tests {
         let ids = unread_ids(&http, "INBOX", 1_700_000_000).unwrap();
         server.join().unwrap();
         assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn empty_page_tokens_end_both_listing_and_history() {
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                "/profile?fields=historyId",
+                200,
+                json!({"historyId":"10"}),
+            ),
+            (
+                "GET",
+                "/messages?includeSpamTrash=false&labelIds=INBOX&maxResults=2",
+                200,
+                json!({"nextPageToken":""}),
+            ),
+            (
+                "GET",
+                "/history?startHistoryId=10&maxResults=2",
+                200,
+                json!({"historyId":"11","nextPageToken":""}),
+            ),
+        ]);
+        let mut cache = SyncCache::default();
+        let first = changes(&http, &mut cache, "INBOX", None, 2).unwrap();
+        assert!(!checkpoint_has_older(&first.state));
+        let last = changes(&http, &mut cache, "INBOX", Some(&first.state), 2).unwrap();
+        assert!(!last.more);
+        assert_eq!(last.state, state_for("11"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_cyclic_listing_does_not_commit_or_refetch_the_repeated_page() {
+        let path = "/messages?includeSpamTrash=false&labelIds=INBOX&maxResults=2";
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                &format!("{path}&pageToken=a"),
+                200,
+                json!({"messages":[{"id":"one"}],"nextPageToken":"b"}),
+            ),
+            json_wire(
+                "GET",
+                &summary_path("one"),
+                200,
+                metadata("one", &["INBOX"]),
+            ),
+            json_wire(
+                "GET",
+                &format!("{path}&pageToken=b"),
+                200,
+                json!({"nextPageToken":"a"}),
+            ),
+            json_wire(
+                "GET",
+                &format!("{path}&pageToken=b"),
+                200,
+                json!({"messages":[{"id":"two"}]}),
+            ),
+            json_wire(
+                "GET",
+                &summary_path("two"),
+                200,
+                metadata("two", &["INBOX"]),
+            ),
+        ]);
+        let mut cache = SyncCache::default();
+        let state = Checkpoint {
+            history_id: "10".to_owned(),
+            history_page: None,
+            older: Some(ListCursor {
+                page_size: 2,
+                next_page_token: Some("a".to_owned()),
+                pending: VecDeque::new(),
+            }),
+            retry: None,
+        };
+        let first = older(&http, &mut cache, "INBOX", &state.encode().unwrap(), 2).unwrap();
+        assert_eq!(first.items.first().unwrap().id, "one");
+        assert_eq!(
+            cache.take_sync_error().unwrap().kind,
+            RemoteErrorKind::Protocol
+        );
+        let last = older(&http, &mut cache, "INBOX", &first.state.unwrap(), 2).unwrap();
+        assert_eq!(last.items.first().unwrap().id, "two");
+        assert!(!checkpoint_has_older(&last.state.unwrap()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn repeated_history_token_fails_before_fetching_metadata() {
+        let path = "/history?startHistoryId=10&maxResults=2";
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                path,
+                200,
+                json!({"historyId":"20","nextPageToken":"tail"}),
+            ),
+            (
+                "GET",
+                &format!("{path}&pageToken=tail"),
+                200,
+                json!({"historyId":"21","nextPageToken":"tail","history":[{"messages":[{"id":"m"}]}]}),
+            ),
+        ]);
+        let mut cache = SyncCache::default();
+        let first = changes(&http, &mut cache, "INBOX", Some(&state_for("10")), 2).unwrap();
+        let error = changes(&http, &mut cache, "INBOX", Some(&first.state), 2).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        server.join().unwrap();
     }
 
     #[test]
