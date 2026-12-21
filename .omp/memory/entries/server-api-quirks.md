@@ -1,12 +1,13 @@
 ---
 id: server-api-quirks
 kind: fact
-summary: Graph messageRule PATCH 整体替换 conditions/actions,无旗标动作，定时自动回复须起止俱全;Gmail 过滤器无 update、转发需已验证地址;JMAP 状态随计数变化、延迟发送靠 HOLDFOR 而非 holdUntil;SMTP FUTURERELEASE 不可撤回
-anchors: [crates/fluxmail-graph/src/rules.rs, crates/fluxmail-graph/src/vacation.rs, crates/fluxmail-gmail/src/rules.rs, crates/fluxmail-jmap/src/folders.rs, crates/fluxmail-jmap/src/write.rs, crates/fluxmail-smtp/src/plan.rs]
-verified: 2026-12-03
+summary: iCloud IMAP 常用本地部分，SMTP 必须用完整地址；Graph messageRule PATCH 整体替换 conditions/actions；Gmail 过滤器无 update；JMAP 状态随计数变化，延迟发送靠 HOLDFOR；SMTP FUTURERELEASE 不可撤回
+anchors: [crates/fluxmail-autoconfig/src/presets.rs, crates/fluxmail-engine/src/engine/outgoing/relay.rs, crates/fluxmail-graph/src/rules.rs, crates/fluxmail-graph/src/vacation.rs, crates/fluxmail-gmail/src/rules.rs, crates/fluxmail-jmap/src/folders.rs, crates/fluxmail-jmap/src/write.rs, crates/fluxmail-smtp/src/plan.rs]
+verified: 2026-12-21
 ---
 
 ## 结论
+- [Apple 邮件服务器设置](https://support.apple.com/102525)：iCloud IMAP 一般用地址的本地部分，SMTP 必须用完整地址。收发共用用户名设置时，仅对 Apple SMTP 将匹配账户的短用户名展开，不覆盖自定义登录名。
 - Graph `messageRule` 的 PATCH 把 `conditions`/`exceptions`/`actions` 当整体替换，改一条动作也要发完整对象。
 - Graph 没有"加旗标"规则动作(`markImportance` 不是旗标);`headerContains` 匹配整个头部块，不能限定头名。两者 FluxMail 以 Unsupported 拒绝。
 - Graph 自动回复只接受未来时间段，`scheduled` 必须同时给起止。引擎侧若只给一端需自行补"现在"。

@@ -215,6 +215,19 @@ fn narrow(route: &Route<'_, '_>, id: OutboxId, later: &[String]) -> Result<(), E
         .ok_or(Error::OutboxNotFound(id))
 }
 
+/// Apple's IMAP preset uses the local part; SMTP requires the full address
+/// (https://support.apple.com/102525). Preserve explicit login overrides.
+fn smtp_username<'a>(host: &str, address: &'a str, username: Option<&'a str>) -> &'a str {
+    let username = username.unwrap_or(address);
+    if host.eq_ignore_ascii_case("smtp.mail.me.com")
+        && let Some((local, "icloud.com" | "me.com" | "mac.com")) = address.split_once('@')
+        && username == local
+    {
+        return address;
+    }
+    username
+}
+
 fn connect(route: &Route<'_, '_>) -> Result<Box<dyn Submission>, Error> {
     let Route {
         ctx,
@@ -224,7 +237,11 @@ fn connect(route: &Route<'_, '_>) -> Result<Box<dyn Submission>, Error> {
     } = route;
     let secret = credentials::resolve(ctx.shared, account.id, &settings.auth(), None)?;
     let login = Login {
-        username: settings.username().unwrap_or(account.address.as_str()),
+        username: smtp_username(
+            &endpoint.host,
+            account.address.as_str(),
+            settings.username(),
+        ),
         credential: secret.credential(),
     };
     let session = ctx.shared.submitter.connect(endpoint, &login)?;
@@ -232,4 +249,27 @@ fn connect(route: &Route<'_, '_>) -> Result<Box<dyn Submission>, Error> {
         .submissions
         .smtp(account.id, session.features(), ctx.shared.clock.now());
     Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smtp_username;
+
+    #[test]
+    fn icloud_submission_expands_only_the_builtin_local_part_login() {
+        for address in ["Ann@icloud.com", "Ann@me.com", "Ann@mac.com"] {
+            assert_eq!(
+                smtp_username("SMTP.mail.me.com", address, Some("Ann")),
+                address
+            );
+            assert_eq!(
+                smtp_username("smtp.mail.me.com", address, Some("alias")),
+                "alias"
+            );
+            assert_eq!(
+                smtp_username("smtp.example.org", address, Some("Ann")),
+                "Ann"
+            );
+        }
+    }
 }
