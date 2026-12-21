@@ -139,6 +139,24 @@ pub(crate) fn summaries_in_order(
     db: &impl ConnectionTrait,
     ids: &[i64],
 ) -> Result<Vec<MessageSummary>, StorageError> {
+    // Insertions and bulk updates typically arrive in strictly increasing
+    // id order. Let SQLite return that order without hashing and deep-cloning
+    // every summary. Repeated or unordered ids still need the general path.
+    if ids.is_sorted_by(|a, b| a < b) {
+        let mut found = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let rows = summary_select()
+                .filter(message::Column::Id.is_in(chunk.iter().copied()))
+                .order_by_asc(message::Column::Id)
+                .into_model::<SummaryRow>()
+                .all(db)
+                .map_err(backend)?;
+            for row in rows {
+                found.push(row.into_summary()?);
+            }
+        }
+        return Ok(found);
+    }
     let found = summaries_of(db, ids)?;
     Ok(ids
         .iter()
@@ -941,7 +959,15 @@ pub(crate) fn set_flags(
         return Ok(Vec::new());
     }
     write(db, |txn| {
-        for (id, flags) in changes {
+        // Only coalesce consecutive runs: if an id occurs more than once
+        // with different flags, the last change must win.
+        for group in changes
+            .chunks(CHUNK)
+            .flat_map(|chunk| chunk.chunk_by(|a, b| a.1 == b.1))
+        {
+            let [(_, flags), ..] = group else {
+                continue;
+            };
             message::Entity::update_many()
                 .set(message::ActiveModel {
                     seen: Set(flags.seen),
@@ -952,7 +978,7 @@ pub(crate) fn set_flags(
                     dirty: Set(dirty),
                     ..Default::default()
                 })
-                .filter(Column::Id.eq(id.get()))
+                .filter(Column::Id.is_in(group.iter().map(|(id, _)| id.get())))
                 .filter(
                     Condition::any()
                         .add(Expr::col(Column::Seen).is_not(flags.seen))
