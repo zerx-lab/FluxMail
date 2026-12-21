@@ -47,7 +47,9 @@ impl<'a> Body<'a> {
             previous = byte;
         }
         canonical &= previous != b'\r';
-        let bytes = if canonical {
+        // A NUL requires BINARYMIME, for which CR and LF in binary parts
+        // are bytes, not necessarily line breaks. Do not transform them.
+        let bytes = if canonical || nul {
             Cow::Borrowed(message)
         } else {
             Cow::Owned(with_crlf(message))
@@ -67,6 +69,18 @@ impl<'a> Body<'a> {
     /// Whether any byte is outside ASCII.
     pub(crate) fn is_eight_bit(&self) -> bool {
         self.eight_bit
+    }
+
+    /// Whether a top-level header uses internationalized text rather than
+    /// RFC 2047 encoded words. The body alone can use 8BITMIME.
+    pub(crate) fn has_utf8_headers(&self) -> bool {
+        self.eight_bit
+            && self
+                .bytes
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .and_then(|end| self.bytes.get(..end))
+                .is_some_and(|headers| !headers.is_ascii())
     }
 
     /// Whether a NUL byte is in the message, which only BINARYMIME carries.

@@ -47,7 +47,14 @@ impl<'a> Plan<'a> {
         for &address in &distinct {
             targets.push(wire_address(address, server.smtp_utf8)?);
         }
-        let international = !sender.is_ascii() || targets.iter().any(|address| !address.is_ascii());
+        let utf8_headers = body.has_utf8_headers();
+        if utf8_headers && !server.smtp_utf8 {
+            return Err(unsupported(
+                "the message has UTF-8 headers and the server does not offer SMTPUTF8",
+            ));
+        }
+        let international =
+            utf8_headers || !sender.is_ascii() || targets.iter().any(|address| !address.is_ascii());
         if body.has_nul() && !server.binary() {
             return Err(unsupported(
                 "the message has binary content and the server does not offer BINARYMIME with CHUNKING",
@@ -445,6 +452,24 @@ mod tests {
         let error = refused(&to, message, &[], true);
         assert_eq!(error.kind, RemoteErrorKind::Unsupported);
         assert!(error.message.contains("8BITMIME"), "{error}");
+    }
+
+    #[test]
+    fn international_headers_need_smtputf8_even_with_ascii_envelope() {
+        let to = envelope("a@x.org", &["b@y.org"]);
+        let message = "Subject: caf\u{e9}\r\n\r\nplain\r\n".as_bytes();
+        let error = refused(&to, message, &["8BITMIME"], true);
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert!(error.message.contains("SMTPUTF8"), "{error}");
+        assert_eq!(
+            plan_lines(&to, message, &["8BITMIME", "SMTPUTF8"])[0],
+            "MAIL FROM:<a@x.org> BODY=8BITMIME SMTPUTF8\r\n"
+        );
+        let text = "Subject: plain\r\n\r\ncaf\u{e9}\r\n".as_bytes();
+        assert_eq!(
+            plan_lines(&to, text, &["8BITMIME", "SMTPUTF8"])[0],
+            "MAIL FROM:<a@x.org> BODY=8BITMIME\r\n"
+        );
     }
 
     #[test]

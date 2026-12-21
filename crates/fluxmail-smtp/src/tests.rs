@@ -2226,7 +2226,7 @@ mod connecting {
 mod binary_mime {
     use super::*;
 
-    const BINARY: &[u8] = b"Subject: x\r\n\r\na\0b\r\n";
+    const BINARY: &[u8] = b"Subject: x\r\n\r\na\0b\nc\rd\r\n";
 
     #[test]
     fn a_message_with_a_nul_goes_as_binarymime_in_chunks() {
@@ -2265,7 +2265,7 @@ mod binary_mime {
 
     #[test]
     fn eight_bit_text_keeps_to_8bitmime_unless_that_is_not_offered() {
-        let message = "Subject: caf\u{e9}\r\n\r\nna\u{ef}ve\r\n".as_bytes();
+        let message = "Subject: plain\r\n\r\nna\u{ef}ve\r\n".as_bytes();
         for (offered, parameter) in [
             (&["CHUNKING", "8BITMIME", "BINARYMIME"][..], "BODY=8BITMIME"),
             (&["CHUNKING", "BINARYMIME"][..], "BODY=BINARYMIME"),
