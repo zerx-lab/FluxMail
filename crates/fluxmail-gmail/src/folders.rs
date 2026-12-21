@@ -156,11 +156,47 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
     Ok(folders_and_labels(http)?.0)
 }
 
+/// `labels.list` omits counts. Fetch only mailbox labels, in the same
+/// bounded batches as metadata reads, before building the parent map.
+fn mailbox_labels(http: &Http) -> Result<Vec<Label>, RemoteError> {
+    let mut labels = folder_labels(http)?;
+    labels.retain(|label| label.role().is_some());
+    let mut missing = labels
+        .iter_mut()
+        .filter(|label| label.messages_total.is_none() || label.messages_unread.is_none());
+    let mut gone = HashSet::new();
+    loop {
+        let group: Vec<_> = missing.by_ref().take(http.batch_limit()).collect();
+        if group.is_empty() {
+            break;
+        }
+        let paths: Vec<_> = group.iter().map(|label| label_path(&label.id)).collect();
+        let parts = crate::batch::request(http, ureq::http::Method::GET, &paths)?;
+        for (label, part) in group.into_iter().zip(parts) {
+            // A label can disappear between the listing and the detail request.
+            let Some(details) = part.optional::<Label>()? else {
+                gone.insert(label.id.clone());
+                continue;
+            };
+            if details.id != label.id {
+                return Err(protocol("Gmail returned counts for a different label"));
+            }
+            label.messages_total = details.messages_total;
+            label.messages_unread = details.messages_unread;
+            label.color = label.color.take().or(details.color);
+        }
+    }
+    if !gone.is_empty() {
+        labels.retain(|label| !gone.contains(&label.id));
+    }
+    Ok(labels)
+}
+
 /// The folders and the names of the account's user labels, by label id.
 pub(crate) fn folders_and_labels(
     http: &Http,
 ) -> Result<(Vec<RemoteFolder>, HashMap<String, String>), RemoteError> {
-    let labels = folder_labels(http)?;
+    let labels = mailbox_labels(http)?;
     let names: HashMap<String, String> = labels
         .iter()
         .filter(|label| label.kind == "user")
@@ -183,17 +219,7 @@ pub(crate) fn folders_and_labels(
         } else {
             (None, label.name.as_str())
         };
-        // labels.list normally omits message counts. A label can disappear
-        // between the listing and the detail request.
-        let ((total, unread), color) =
-            if label.messages_total.is_some() && label.messages_unread.is_some() {
-                (label.counts(), label.color.clone())
-            } else {
-                let Some(details) = http.get_optional::<Label>(&label_path(&label.id))? else {
-                    continue;
-                };
-                (details.counts(), label.color.clone().or(details.color))
-            };
+        let (total, unread) = label.counts();
         folders.push(RemoteFolder {
             id: label.id.clone(),
             parent: parent.map(str::to_owned),
@@ -202,7 +228,7 @@ pub(crate) fn folders_and_labels(
             total,
             unread,
             subscribed: true,
-            color: color.map(Into::into),
+            color: label.color.clone().map(Into::into),
             shared: false,
             rights: None,
         });
@@ -333,7 +359,7 @@ pub(crate) fn delete_folder(http: &Http, id: &str) -> Result<(), RemoteError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{serve, serve_checked};
+    use crate::tests::{batch_wire, json_wire, serve_checked, serve_wire};
 
     #[test]
     fn patches_palette_colors_and_rejects_unknown_colors() {
@@ -364,46 +390,51 @@ mod tests {
 
     #[test]
     fn user_label_paths_and_system_roles_are_listed_as_mailboxes() {
-        let (http, server) = serve(vec![
-            (
+        let (http, server) = serve_wire(vec![
+            json_wire(
                 "GET",
                 "/labels",
                 200,
                 json!({"labels": [
                     {"id": "INBOX", "name": "INBOX", "type": "system"},
                     {"id": "UNREAD", "name": "UNREAD", "type": "system"},
+                    {"id": "SENT", "name": "SENT", "type": "system", "messagesTotal": 8, "messagesUnread": 0},
+                    {"id": "Label_gone", "name": "Deleted", "type": "user"},
                     {"id": "Label_1", "name": "Projects", "type": "user"},
                     {"id": "Label_2", "name": "Projects/Dec", "type": "user",
                      "color": {"textColor": format!("#{}", "ffffff"), "backgroundColor": format!("#{}", "16a766")}}
                 ]}),
             ),
-            (
+            batch_wire(
                 "GET",
-                "/labels/INBOX",
-                200,
-                json!({
-                    "id": "INBOX", "name": "INBOX", "type": "system", "messagesTotal": 7, "messagesUnread": 3
-                }),
+                &[
+                    (
+                        "/labels/INBOX",
+                        200,
+                        json!({
+                            "id": "INBOX", "name": "INBOX", "type": "system", "messagesTotal": 7, "messagesUnread": 3
+                        }),
+                    ),
+                    ("/labels/Label_gone", 404, json!({})),
+                    (
+                        "/labels/Label_1",
+                        200,
+                        json!({"id": "Label_1", "name": "Projects", "type": "user"}),
+                    ),
+                    (
+                        "/labels/Label_2",
+                        200,
+                        json!({"id": "Label_2", "name": "Projects/Dec", "type": "user"}),
+                    ),
+                ],
             ),
-            (
-                "GET",
-                "/labels/Label_1",
-                200,
-                json!({"id": "Label_1", "name": "Projects", "type": "user"}),
-            ),
-            (
-                "GET",
-                "/labels/Label_2",
-                200,
-                json!({"id": "Label_2", "name": "Projects/Dec", "type": "user"}),
-            ),
-            (
+            json_wire(
                 "GET",
                 "/messages?maxResults=1",
                 200,
                 json!({"resultSizeEstimate": 9}),
             ),
-            (
+            json_wire(
                 "GET",
                 "/messages?maxResults=1&labelIds=UNREAD",
                 200,
@@ -415,6 +446,8 @@ mod tests {
         let folder = |id| folders.iter().find(|folder| folder.id == id).unwrap();
         assert_eq!(folder("INBOX").role, Some(MailboxRole::Inbox));
         assert_eq!(folder("INBOX").unread, 3);
+        assert_eq!(folder("SENT").total, 8);
+        assert!(folders.iter().all(|folder| folder.id != "Label_gone"));
         assert_eq!(
             folder("Label_2").color.as_ref().unwrap().background,
             format!("#{}", "16a766")
@@ -423,6 +456,32 @@ mod tests {
         assert_eq!(folder("Label_2").name, "Dec");
         assert_eq!(folder(ALL).role, Some(MailboxRole::All));
         assert!(folders.iter().all(|folder| folder.id != "UNREAD"));
+    }
+
+    #[test]
+    fn label_batches_respect_the_read_limit_and_propagate_throttling() {
+        let labels: Vec<_> = (0..=crate::batch::READ_LIMIT)
+            .map(|i| json!({"id":format!("Label_{i}"),"name":i.to_string(),"type":"user"}))
+            .collect();
+        let paths: Vec<_> = (0..labels.len())
+            .map(|i| format!("/labels/Label_{i}"))
+            .collect();
+        let first: Vec<_> = paths
+            .iter()
+            .zip(&labels)
+            .take(crate::batch::READ_LIMIT)
+            .map(|(path, label)| (path.as_str(), 200, label.clone()))
+            .collect();
+        let (http, server) = serve_wire(vec![
+            json_wire("GET", "/labels", 200, json!({"labels":labels})),
+            batch_wire("GET", &first),
+            batch_wire("GET", &[(paths.last().unwrap(), 429, json!({}))]),
+        ]);
+        assert_eq!(
+            mailbox_labels(&http).err().unwrap().kind,
+            fluxmail_engine::RemoteErrorKind::RateLimited
+        );
+        server.join().unwrap();
     }
 
     #[test]
