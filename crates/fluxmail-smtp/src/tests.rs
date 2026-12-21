@@ -1221,7 +1221,7 @@ mod transactions {
     }
 
     #[test]
-    fn two_messages_share_a_session_and_the_second_starts_with_rset() {
+    fn two_messages_share_a_session_and_the_second_starts_with_mail() {
         let mut steps = sign_in(&["PIPELINING"]);
         steps.push(expect_all(
             &[&mail(), &rcpt(BOB), "DATA"],
@@ -1229,8 +1229,8 @@ mod transactions {
         ));
         steps.push(data(QUEUED));
         steps.push(expect_all(
-            &["RSET", &mail(), &rcpt(CAROL), "DATA"],
-            &format!("{OK}{OK}{OK}{GO_AHEAD}"),
+            &[&mail(), &rcpt(CAROL), "DATA"],
+            &format!("{OK}{OK}{GO_AHEAD}"),
         ));
         steps.push(data(QUEUED));
         steps.push(quit());
@@ -1243,10 +1243,9 @@ mod transactions {
     }
 
     #[test]
-    fn the_rset_of_a_second_message_goes_alone_without_pipelining() {
+    fn a_second_message_starts_with_mail_without_pipelining() {
         let mut steps = sign_in(&[]);
         steps.extend(data_transaction(&[BOB]));
-        steps.push(expect("RSET", OK));
         steps.extend(data_transaction(&[CAROL]));
         let (server, mut session) = session(steps);
         session.send(&envelope(&[BOB]), MESSAGE).unwrap();
@@ -1390,7 +1389,7 @@ mod transactions {
         steps.push(data(""));
         steps.push(Step::Pause(Duration::from_millis(700)));
         steps.push(Step::Send(QUEUED.to_owned()));
-        steps.push(expect("RSET", ""));
+        steps.push(expect(&mail(), ""));
         let (server, submitter, endpoint) = serve(steps);
         let submitter = submitter.with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
         let mut session = submitter.connect(&endpoint, &password_login()).unwrap();

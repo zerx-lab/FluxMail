@@ -109,7 +109,13 @@ impl Wire {
 
     /// Writes `bytes` and flushes them.
     pub(crate) fn send(&mut self, bytes: &[u8]) -> Result<(), RemoteError> {
-        self.write_with(|out| out.write_all(bytes))
+        if self.poisoned {
+            return Err(self.lost(no_connection("the connection is closed")));
+        }
+        let out = self.reader.get_mut();
+        out.write_all(bytes)
+            .and_then(|()| out.flush())
+            .map_err(|error| self.failed(&error))
     }
 
     /// Lets `fill` write to the connection through a buffer, then flushes
@@ -123,8 +129,8 @@ impl Wire {
         }
         let mut out = BufWriter::with_capacity(WRITE_BUFFER, self.reader.get_mut());
         let outcome = fill(&mut out).and_then(|()| out.flush());
-        // Dropping flushes once more; after a failure that is a no-op at best.
-        drop(out);
+        // Never let BufWriter retry pending bytes on drop after a failed write.
+        drop(out.into_parts());
         outcome.map_err(|error| self.failed(&error))
     }
 

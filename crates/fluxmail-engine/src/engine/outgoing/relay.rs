@@ -10,7 +10,7 @@ use fluxmail_proto::{Account, Endpoint, OutboxId, ServerSettings};
 use crate::driver::credentials;
 use crate::shared::Ctx;
 use crate::submit::smtp_retry_safe;
-use crate::{Envelope, Error, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures};
+use crate::{Envelope, Error, Login, RemoteError, Submission, SubmissionFeatures};
 
 /// How long a kept session may sit unused, in seconds, and still be trusted
 /// to be open: servers hang up on idle clients after a few minutes, and a
@@ -142,9 +142,11 @@ impl Relay {
                     }
                 }
                 Err(error) => {
-                    if !keeps_session(error.kind) {
-                        self.close();
-                    }
+                    // A definitive refusal can still leave the connection
+                    // unusable (e.g. pipelined DATA accepted despite a
+                    // refused recipient, or a failed RSET). The error kind
+                    // describes the delivery, not the connection's state.
+                    self.close();
                     return Err(Failed {
                         safe_to_retry: smtp_retry_safe(error.kind),
                         error: error.into(),
@@ -200,19 +202,6 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-/// Whether a session stays usable after a failed message of this `kind`
-/// (see [`Submission`]).
-fn keeps_session(kind: RemoteErrorKind) -> bool {
-    matches!(
-        kind,
-        RemoteErrorKind::Protocol
-            | RemoteErrorKind::Unsupported
-            | RemoteErrorKind::InvalidInput
-            | RemoteErrorKind::Denied
-            | RemoteErrorKind::OverQuota
-    )
 }
 
 /// Leaves the entry only the recipients in `later`, so that a new try does

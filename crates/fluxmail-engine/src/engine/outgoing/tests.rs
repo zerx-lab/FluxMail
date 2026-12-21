@@ -1954,19 +1954,19 @@ fn one_smtp_session_serves_every_entry_of_a_round_and_quits_once() {
 }
 
 #[test]
-fn a_session_goes_on_after_a_refused_message_and_is_replaced_after_a_lost_one() {
+fn a_send_failure_replaces_the_session_without_retrying_the_failed_message() {
     use RemoteErrorKind::{
         Deferred, Denied, InvalidInput, OverQuota, Protocol, Rejected, Unreachable, Unsupported,
     };
-    for (kind, sessions) in [
-        (Protocol, 1),
-        (Denied, 1),
-        (OverQuota, 1),
-        (InvalidInput, 1),
-        (Unsupported, 1),
-        (Deferred, 2),
-        (Unreachable, 2),
-        (Rejected, 2),
+    for kind in [
+        Protocol,
+        Denied,
+        OverQuota,
+        InvalidInput,
+        Unsupported,
+        Deferred,
+        Unreachable,
+        Rejected,
     ] {
         let (fixture, account, smtp) = setup();
         smtp.0.lock().unwrap().send_errors.push_back(kind);
@@ -1976,11 +1976,7 @@ fn a_session_goes_on_after_a_refused_message_and_is_replaced_after_a_lost_one() 
         let (engine, _) = start(&fixture, &smtp, Http::default());
         let state = smtp.0.lock().unwrap();
         assert_eq!(state.sends.len(), 2, "{kind:?}");
-        assert_eq!(
-            (state.connects, state.quits),
-            (sessions, sessions),
-            "{kind:?}"
-        );
+        assert_eq!((state.connects, state.quits), (2, 2), "{kind:?}");
         drop(state);
         let left = outbox(&engine);
         assert_eq!(left.len(), 1, "{kind:?}");

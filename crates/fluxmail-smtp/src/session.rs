@@ -40,10 +40,6 @@ pub(crate) struct SmtpSession {
     wire: Wire,
     link: Arc<Link>,
     capabilities: Capabilities,
-    /// Whether a message went through already: the next transaction then
-    /// starts with `RSET`, so that nothing the server kept from the last
-    /// one (or from a quiet spell) can leak into it.
-    used: bool,
     closed: bool,
 }
 
@@ -115,7 +111,6 @@ pub(crate) fn open(
         link: wire.link(),
         wire,
         capabilities,
-        used: false,
         closed: false,
     })
 }
@@ -230,7 +225,7 @@ impl SmtpSession {
     /// for the next message when the server only refused this one, or ends.
     fn settle(&mut self, outcome: Result<(), RemoteError>) -> Result<(), RemoteError> {
         match &outcome {
-            Ok(()) if !self.wire.is_poisoned() => self.used = true,
+            Ok(()) if !self.wire.is_poisoned() => {}
             // A refusal of this message leaves the session ready for the
             // next, unless the conversation fell out of step.
             Err(error) if keeps_session(error.kind) && !self.wire.is_poisoned() => {}
@@ -286,11 +281,7 @@ impl SmtpSession {
     /// Sends the sender, the recipients and, when `with_data`, `DATA` in
     /// one go, and reads all the replies (RFC 2920).
     fn open_pipelined(&mut self, plan: &Plan<'_>, with_data: bool) -> Result<Opening, RemoteError> {
-        let reset = self.used;
         self.wire.write_with(|out| {
-            if reset {
-                out.write_all(b"RSET\r\n")?;
-            }
             out.write_all(plan.mail.as_bytes())?;
             for (_, command) in &plan.recipients {
                 out.write_all(command.as_bytes())?;
@@ -300,10 +291,6 @@ impl SmtpSession {
             }
             Ok(())
         })?;
-        if reset {
-            let reply = self.wire.read_reply()?;
-            self.reset_reply(&reply)?;
-        }
         let mail = self.wire.read_reply()?;
         let mut recipients = Vec::with_capacity(plan.recipients.len());
         for _ in &plan.recipients {
@@ -325,10 +312,6 @@ impl SmtpSession {
     /// server that does not pipeline. A refused recipient does not stop the
     /// others being asked: the error names them all.
     fn open_in_turn(&mut self, plan: &Plan<'_>) -> Result<Opening, RemoteError> {
-        if self.used {
-            let reply = self.wire.exchange(b"RSET\r\n")?;
-            self.reset_reply(&reply)?;
-        }
         let mail = self.wire.exchange(plan.mail.as_bytes())?;
         let mut recipients = Vec::with_capacity(plan.recipients.len());
         if mail.is_positive() {
@@ -341,16 +324,6 @@ impl SmtpSession {
             recipients,
             data: None,
         })
-    }
-
-    /// The reply to the `RSET` that opens a later transaction. A server
-    /// that does not answer it well is not worth talking to further.
-    fn reset_reply(&mut self, reply: &Reply) -> Result<(), RemoteError> {
-        if reply.is_positive() {
-            return Ok(());
-        }
-        self.wire.poison();
-        Err(refusal("the server refused RSET", reply))
     }
 
     /// Turns a refused sender or recipient into the error, and puts the
