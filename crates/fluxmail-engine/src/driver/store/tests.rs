@@ -1175,6 +1175,165 @@ fn an_imported_message_is_stored_with_its_own_date() {
 }
 
 #[test]
+fn a_delta_publishes_only_final_rows_after_a_thread_merge_and_removal() {
+    let rig = Rig::new(Placement::Direct);
+    let named = |name: &str| RemoteItem {
+        message_id: Some(format!("{name}@example.com")),
+        has_attachments: None,
+        ..item(name, 1)
+    };
+    let mut changed = named("changed");
+    changed.flags.seen = true;
+    changed.keywords.push("work".into());
+    changed.has_attachments = Some(true);
+    let mut bridge = item("bridge", 2);
+    bridge.references = ["first", "changed", "gone"]
+        .map(|name| format!("{name}@example.com"))
+        .into();
+    let mut page = delta(vec![changed, bridge], "next", false, false);
+    page.removed.push("gone".into());
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 3)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![named("first"), named("changed"), named("gone")],
+                "old",
+                false,
+                false,
+            ),
+        ),
+        Action::Delta("in", Some("old"), page),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let events = rig.shared.subscribe();
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    let rows = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::MessagesUpserted(rows) => Some(rows),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    let expected = rig
+        .fixture
+        .storage
+        .summaries(&[rig.message(inbox, "changed"), rig.message(inbox, "bridge")])
+        .unwrap();
+    assert_eq!(rows, expected);
+    let changed = rows.first().unwrap();
+    assert!(changed.flags.seen);
+    assert_eq!(changed.keywords, ["work"]);
+    assert_eq!(changed.has_attachments, Some(true));
+    assert_eq!(changed.thread, rows.last().unwrap().thread);
+    script.assert_done();
+}
+
+#[test]
+fn reconnect_between_normal_first_listing_pages_does_not_announce_old_mail() {
+    let mut rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta("in", None, delta(vec![item("a", 2)], "next", true, false)),
+        Action::Delta(
+            "in",
+            Some("next"),
+            delta(vec![item("b", 1)], "listed", false, false),
+        ),
+        Action::Delta(
+            "in",
+            Some("listed"),
+            delta(vec![item("new", 3)], "updated", false, false),
+        ),
+    ]);
+    rig.driver(&script)
+        .sync(&rig.ctx(), &FULL, &mut |_| {
+            if rig
+                .fixture
+                .storage
+                .mailboxes(Some(rig.account))
+                .unwrap()
+                .iter()
+                .any(|m| m.sync_state.is_some())
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    rig.restart();
+    let events = rig.shared.subscribe();
+    let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    assert!(news(&drain()).is_empty());
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    assert_eq!(
+        news(&drain()),
+        [(rig.account, vec![rig.message(inbox, "new")])]
+    );
+    script.assert_done();
+}
+
+#[test]
+fn backfill_during_reset_preserves_the_cursor_and_rediscovered_rows() {
+    let mut rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 3)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("kept", 2), item("gone", 1)], "old", false, false),
+        ),
+        Action::Delta(
+            "in",
+            Some("old"),
+            delta(vec![item("a", 4)], "cursor-start", true, true),
+        ),
+        Action::PageFailure(RemoteError::new(RemoteErrorKind::RateLimited, "quota")),
+        Action::Backfill("in", "cursor-start", vec![item("kept", 2)], "cursor-next"),
+        Action::Delta(
+            "in",
+            Some("cursor-next"),
+            delta(vec![item("b", 3)], "cursor-done", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let kept = rig.message(inbox, "kept");
+    let gone = rig.message(inbox, "gone");
+    assert!(
+        matches!(rig.run(&script, &Scope::Only(vec![inbox])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::RateLimited)
+    );
+    rig.driver(&script)
+        .serve(
+            &rig.ctx(),
+            &Request::Older {
+                mailbox: inbox,
+                count: 1,
+            },
+        )
+        .unwrap();
+    rig.restart();
+    let events = rig.shared.subscribe();
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    assert_eq!(rig.message(inbox, "kept"), kept);
+    assert!(
+        rig.fixture
+            .storage
+            .message_location(gone)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!rig.mailbox("in").has_older);
+    assert!(news(&std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>()).is_empty());
+    script.assert_done();
+}
+
+#[test]
 fn first_page_and_backfill_keep_successful_items_when_a_later_read_fails() {
     let mut rig = Rig::new(Placement::Direct);
     let limited = || Action::PageFailure(RemoteError::new(RemoteErrorKind::RateLimited, "quota"));

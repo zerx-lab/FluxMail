@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
 use super::{
-    Protected, Reply, Request, announce_upserts, protocol, sync::store_items, unsupported, usable,
+    Protected, Reply, Request, announce_upserts, protocol,
+    sync::{Reset, store_items},
+    unsupported, usable,
 };
 use crate::driver::text_of;
 use crate::shared::Ctx;
@@ -305,25 +307,32 @@ fn older(
     if count == 0 {
         return Ok(());
     }
-    let (stored, boundary) = {
-        let storage = ctx.lock()?;
-        let mut stored = storage
-            .mailbox(mailbox)?
-            .ok_or(Error::MailboxNotFound(mailbox))?;
-        if !usable(&stored) || stored.mailbox.account != ctx.account {
-            return Err(Error::MailboxUnusable(mailbox));
+    let storage = ctx.lock()?;
+    let stored = storage
+        .mailbox(mailbox)?
+        .ok_or(Error::MailboxNotFound(mailbox))?;
+    if !usable(&stored) || stored.mailbox.account != ctx.account {
+        return Err(Error::MailboxUnusable(mailbox));
+    }
+    let mut reset = Reset::decode(stored.sync_state.as_deref())?;
+    let state = reset
+        .as_ref()
+        .map(|reset| reset.state.as_str())
+        .or(stored.sync_state.as_deref());
+    let oldest;
+    let boundary = match session.checkpoint_has_older(state) {
+        Some(true) => state,
+        Some(false) => return Ok(()),
+        None => {
+            oldest = storage.oldest_remote_id(mailbox)?;
+            oldest.as_deref()
         }
-        let boundary = match session.checkpoint_has_older(stored.sync_state.as_deref()) {
-            Some(true) => stored.sync_state.take(),
-            Some(false) => return Ok(()),
-            None => storage.oldest_remote_id(mailbox)?,
-        };
-        (stored, boundary)
     };
+    drop(storage);
     let Some(boundary) = boundary else {
         return Ok(());
     };
-    let page = session.older(&stored.remote, &boundary, count)?;
+    let page = session.older(&stored.remote, boundary, count)?;
     let page_error = session.take_sync_error();
     let has_older = session
         .checkpoint_has_older(page.state.as_deref())
@@ -336,7 +345,15 @@ fn older(
     let stored_items = store_items(&mut storage, &stored, &protected, page.items)?;
     announce_upserts(&storage, stored_items.changed);
     storage.set_mailbox_has_older(mailbox, has_older)?;
-    if let Some(state) = &page.state {
+    if let Some(rebuilding) = &mut reset {
+        // A foreground page may rediscover old rows while a reset is paused.
+        // Preserve both those rows and the unfinished background listing.
+        rebuilding.keep(stored_items.hits);
+        if let Some(state) = page.state {
+            rebuilding.state = state;
+        }
+        rebuilding.save(&mut storage, mailbox)?;
+    } else if let Some(state) = &page.state {
         storage.set_mailbox_sync_state(mailbox, Some(state))?;
     }
     page_error.map_or(Ok(()), |error| Err(error.into()))

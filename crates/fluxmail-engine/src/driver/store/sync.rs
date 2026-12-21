@@ -1,9 +1,9 @@
 //! Folder discovery and checkpointed object deltas.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
-use fluxmail_proto::{MailboxRole, MessageId, MessageSummary};
+use fluxmail_proto::{MailboxId, MailboxRole, MessageId, MessageSummary};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -21,10 +21,32 @@ use crate::{
 // Distinguish a locally wrapped reset checkpoint from an opaque server state.
 const RESET: &str = "\u{1}reset:";
 
-#[derive(Deserialize, Serialize)]
-struct Reset {
-    state: String,
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Reset {
+    pub(super) state: String,
     stale: BTreeSet<MessageId>,
+}
+
+impl Reset {
+    pub(super) fn decode(state: Option<&str>) -> Result<Option<Self>, StorageError> {
+        state
+            .and_then(|state| state.strip_prefix(RESET))
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(StorageError::backend)
+    }
+
+    pub(super) fn keep(&mut self, ids: impl IntoIterator<Item = MessageId>) {
+        for id in ids {
+            self.stale.remove(&id);
+        }
+    }
+
+    pub(super) fn save(&self, storage: &mut Locked<'_>, mailbox: MailboxId) -> Result<(), Error> {
+        let encoded = serde_json::to_string(self).map_err(StorageError::backend)?;
+        storage.set_mailbox_sync_state(mailbox, Some(&format!("{RESET}{encoded}")))?;
+        Ok(())
+    }
 }
 
 impl Round<'_, '_, '_> {
@@ -55,7 +77,9 @@ impl Round<'_, '_, '_> {
                 subscribed: folder.subscribed,
                 parent_remote: parent,
             };
-            if let Some(stored) = existing.iter().find(|stored| stored.remote == folder.id) {
+            if !queued.is_empty()
+                && let Some(stored) = existing.iter().find(|stored| stored.remote == folder.id)
+            {
                 for (_, op) in &queued {
                     match op {
                         Op::RenameMailbox { mailbox, .. } if *mailbox == stored.mailbox.id => {
@@ -123,6 +147,10 @@ impl Round<'_, '_, '_> {
             {
                 changed |= storage.set_mailbox_color(id, folder.color.clone())?;
             }
+            let unread = folder.unread.min(folder.total);
+            if (stored.mailbox.total, stored.mailbox.unread) == (folder.total, unread) {
+                continue;
+            }
             let optimistic = queued.iter().any(|(_, op)| match op {
                 Op::Move { items, to, .. } => {
                     *to == id || items.iter().any(|item| item.mailbox == id)
@@ -136,11 +164,7 @@ impl Round<'_, '_, '_> {
                 _ => false,
             });
             if !optimistic {
-                changed |= storage.set_mailbox_counts(
-                    id,
-                    folder.total,
-                    folder.unread.min(folder.total),
-                )?;
+                changed |= storage.set_mailbox_counts(id, folder.total, unread)?;
             }
         }
         if changed {
@@ -153,9 +177,6 @@ impl Round<'_, '_, '_> {
         let mailbox = stored.mailbox.id;
         let limit = self.ctx.shared.options.sync_window.max(1);
         self.ctx.signals.mailbox_started(mailbox);
-        // The first listing of a folder, and a rebuilt one, bring in mail
-        // that is not news.
-        let mut baseline = false;
         loop {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
@@ -165,13 +186,7 @@ impl Round<'_, '_, '_> {
             let Some(current) = self.ctx.lock()?.mailbox(mailbox)? else {
                 return Ok(ControlFlow::Continue(()));
             };
-            let reset = current
-                .sync_state
-                .as_deref()
-                .and_then(|state| state.strip_prefix(RESET))
-                .map(serde_json::from_str::<Reset>)
-                .transpose()
-                .map_err(StorageError::backend)?;
+            let reset = Reset::decode(current.sync_state.as_deref())?;
             let state = reset
                 .as_ref()
                 .map(|reset| reset.state.as_str())
@@ -191,22 +206,34 @@ impl Round<'_, '_, '_> {
                 });
                 return Ok(ControlFlow::Continue(()));
             }
-            let has_older = (fresh || delta.reset).then(|| {
-                self.driver
-                    .session
-                    .checkpoint_has_older(Some(&delta.state))
-                    .unwrap_or_else(|| {
+            let has_older = self
+                .driver
+                .session
+                .checkpoint_has_older(Some(&delta.state))
+                .or_else(|| {
+                    (fresh || delta.reset).then(|| {
                         stored.mailbox.total > limit
                             || (!delta.more
                                 && u32::try_from(delta.upserted.len()).unwrap_or(u32::MAX) >= limit)
                     })
-            });
-            baseline |= fresh || delta.reset || reset.is_some();
-            let mut storage = self.ctx.lock()?;
-            if storage.mailbox(mailbox)?.is_none() {
-                return Ok(ControlFlow::Continue(()));
+                })
+                .filter(|&older| older != current.has_older);
+            let baseline = fresh || delta.reset || reset.is_some();
+            // An unchanged poll needs neither a queue scan nor a write.
+            if !baseline
+                && !delta.more
+                && delta.upserted.is_empty()
+                && delta.removed.is_empty()
+                && state == Some(&delta.state)
+                && has_older.is_none()
+            {
+                return page_error.map_or(Ok(ControlFlow::Continue(())), |error| Err(error.into()));
             }
-            let protected = Protected::of(&*storage, &stored)?;
+            let mut storage = self.ctx.lock()?;
+            let Some(latest) = storage.mailbox(mailbox)? else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            let protected = Protected::of(&*storage, &latest)?;
             if protected.emptying {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -220,21 +247,17 @@ impl Round<'_, '_, '_> {
                         .map(|item| item.id)
                         .collect(),
                 })
+            } else if fresh && delta.more {
+                // A normal page can also be the last one before a disconnect.
+                // Resume the listing without announcing old mail as arrivals.
+                Some(Reset::default())
             } else {
                 reset
             };
-            // Keep treating an interrupted first listing as old mail after
-            // reconnect, without marking any existing rows stale.
-            let reset = reset.or_else(|| {
-                (baseline && delta.more && page_error.is_some()).then(|| Reset {
-                    state: String::new(),
-                    stale: BTreeSet::new(),
-                })
-            });
             let more = delta.more;
             apply_delta(
                 &mut storage,
-                &stored,
+                &latest,
                 &protected,
                 delta,
                 reset,
@@ -289,8 +312,8 @@ fn apply_delta(
     let mailbox = stored.mailbox.id;
     let Stored {
         hits,
-        changed: updated,
-        fresh,
+        changed: mut updated,
+        mut fresh,
     } = store_items(storage, stored, protected, delta.upserted)?;
     let gone = if delta.removed.is_empty() {
         Vec::new()
@@ -303,9 +326,7 @@ fn apply_delta(
         .map(|item| item.id)
         .collect();
     if let Some(rebuilding) = &mut reset {
-        for id in hits.into_iter().chain(removed.iter().copied()) {
-            rebuilding.stale.remove(&id);
-        }
+        rebuilding.keep(hits.into_iter().chain(removed.iter().copied()));
         if !delta.more && !rebuilding.stale.is_empty() {
             removed.extend(
                 storage
@@ -322,16 +343,24 @@ fn apply_delta(
     }
     if !removed.is_empty() {
         storage.delete_messages(&removed)?;
+        if !updated.is_empty() {
+            // A thread merge can touch a message this same page removes.
+            // Never publish it again after the removal.
+            removed.sort_unstable();
+            updated.retain(|row| removed.binary_search(&row.id).is_err());
+            fresh.retain(|id| removed.binary_search(id).is_err());
+        }
         announce_removals(storage, removed);
     }
     announce_upserts(storage, updated);
-    let announces = notify::announces(&**storage, &stored.mailbox)?;
-    let inbox = stored.mailbox.role == MailboxRole::Inbox;
-    if let Some((shared, signals)) = news.filter(|_| inbox || announces) {
-        let fresh = junk::screen(shared, storage, stored.mailbox.account, fresh);
-        signals.note_arrivals(&fresh);
-        if announces {
-            storage.publish_new_mail(stored.mailbox.account, fresh);
+    if let Some((shared, signals)) = news.filter(|_| !fresh.is_empty()) {
+        let announces = notify::announces(&**storage, &stored.mailbox)?;
+        if announces || stored.mailbox.role == MailboxRole::Inbox {
+            let fresh = junk::screen(shared, storage, stored.mailbox.account, fresh);
+            signals.note_arrivals(&fresh);
+            if announces {
+                storage.publish_new_mail(stored.mailbox.account, fresh);
+            }
         }
     }
     if let Some(has_older) = has_older {
@@ -339,9 +368,8 @@ fn apply_delta(
     }
     if let Some(mut rebuilding) = reset.filter(|_| delta.more) {
         rebuilding.state = delta.state;
-        let encoded = serde_json::to_string(&rebuilding).map_err(StorageError::backend)?;
-        storage.set_mailbox_sync_state(mailbox, Some(&format!("{RESET}{encoded}")))?;
-    } else {
+        rebuilding.save(storage, mailbox)?;
+    } else if stored.sync_state.as_deref() != Some(&delta.state) {
         storage.set_mailbox_sync_state(mailbox, Some(&delta.state))?;
     }
     Ok(())
@@ -375,7 +403,7 @@ pub(super) fn store_items(
     let known: HashMap<_, _> = storage
         .refs_by_remote(mailbox, &remote)?
         .into_iter()
-        .filter_map(|entry| Some((entry.remote_id.clone()?, entry)))
+        .filter_map(|mut entry| Some((entry.remote_id.take()?, entry)))
         .collect();
     let mut hits = Vec::with_capacity(items.len());
     let mut statuses = Vec::new();
@@ -413,28 +441,26 @@ pub(super) fn store_items(
             follow.push((entry.id, item.follow_up));
         }
     }
-    let mut changed = BTreeSet::new();
+    // Each write returns the full row as of that write. Keep the last
+    // version per id, including any later thread merge, without reloading it.
+    let mut updated = BTreeMap::new();
+    let mut record = |rows: Vec<MessageSummary>| {
+        updated.extend(rows.into_iter().map(|row| (row.id, row)));
+    };
     if !statuses.is_empty() {
-        changed.extend(
-            storage
-                .set_flags(&statuses, false)?
-                .into_iter()
-                .map(|item| item.id),
-        );
+        record(storage.set_flags(&statuses, false)?);
     }
     if !keywords.is_empty() {
-        changed.extend(
-            storage
-                .set_keywords(&keywords, false)?
-                .into_iter()
-                .map(|item| item.id),
-        );
+        record(storage.set_keywords(&keywords, false)?);
     }
     if !focus.is_empty() {
-        changed.extend(storage.set_focused(&focus)?.into_iter().map(|item| item.id));
+        record(storage.set_focused(&focus)?);
     }
     if !attachments.is_empty() {
-        changed.extend(storage.fill_attachment_flags(attachments)?);
+        let ids = storage.fill_attachment_flags(attachments)?;
+        if !ids.is_empty() {
+            record(storage.summaries(&ids)?);
+        }
     }
     if !follow.is_empty() {
         // A reply reminder keeps the follow-up date of its message.
@@ -443,34 +469,22 @@ pub(super) fn store_items(
         follow.retain(|(id, _)| !reminded.contains(id));
     }
     if !follow.is_empty() {
-        changed.extend(
-            storage
-                .set_follow_ups(&follow)?
-                .into_iter()
-                .map(|item| item.id),
-        );
+        record(storage.set_follow_ups(&follow)?);
     }
     let mut fresh = Vec::new();
+    let mut changed = Vec::new();
     if !missing.is_empty() {
         let inserted = storage.insert_messages(mailbox, missing)?;
         fresh = unread(&inserted.added);
         hits.extend(inserted.added.iter().map(|item| item.id));
-        changed.extend(
-            inserted
-                .added
-                .into_iter()
-                .chain(inserted.rethreaded)
-                .map(|item| item.id),
-        );
+        record(inserted.rethreaded);
+        changed = inserted.added;
     }
-    let changed: Vec<_> = changed.into_iter().collect();
+    changed.extend(updated.into_values());
+    changed.sort_unstable_by_key(|item| item.id);
     Ok(Stored {
         hits,
-        changed: if changed.is_empty() {
-            Vec::new()
-        } else {
-            storage.summaries(&changed)?
-        },
+        changed,
         fresh,
     })
 }
