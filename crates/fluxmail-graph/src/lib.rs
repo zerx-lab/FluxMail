@@ -19,11 +19,10 @@
 //!   their roles from Graph's well-known names, resolved once per session
 //!   (at connect) in one batch. Graph has no folder subscriptions, so every
 //!   folder reports as subscribed and subscribing is refused.
-//! - **Changes** use `messages/delta`. The first round asks for the newest
-//!   `limit` messages (see `sync.rs` for how a delta is limited to them); the
-//!   state the engine keeps is Graph's own next or delta link without its
-//!   origin. A link Graph no longer knows (HTTP 410, `syncStateNotFound`)
-//!   restarts the folder with `reset`.
+//! - **Changes** use `messages/delta`. The first round includes ties at the
+//!   receive-time cutoff. A checkpoint keeps Graph's next or delta link
+//!   alongside a separate cursor for older mail. A link Graph no longer
+//!   knows (HTTP 410, `syncStateNotFound`) restarts the folder with `reset`.
 //! - **Flags** are `isRead`, `flag.flagStatus` and `categories` (the
 //!   keywords). A message is answered or forwarded by its
 //!   `PidTagLastVerbExecuted` (0x1081: 102 and 103 answered, 104 forwarded),
@@ -54,9 +53,8 @@
 //!   `contacts/delta`; `contacts.rs` says how a contact maps to a card and
 //!   what Graph cannot hold. Outlook has no contact groups.
 //!
-//! Throttling (429, 503) and server failures (5xx) are
-//! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable),
-//! naming the wait Graph asked for; a refused token (401) is `Rejected`.
+//! Throttling (429) is `RateLimited`; server failures (5xx) are `Unreachable`.
+//! Both carry the wait Graph asked for. A refused token (401) is `Rejected`.
 //! Sessions block on the network; [`StoreSession::interrupter`](fluxmail_engine::StoreSession::interrupter)
 //! ends one from another thread. TLS is rustls on `ring`; the proxy, the
 //! trusted certificate authorities and the pins are those of the

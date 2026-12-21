@@ -186,13 +186,13 @@ pub(crate) fn failure(
                 Some(wait) => format!("retry after {} s", wait.as_secs()),
                 None => "retry later".to_owned(),
             };
-            let what = if status == 429 {
-                "is throttling this client"
+            let (kind, what) = if status == 429 {
+                (RemoteErrorKind::RateLimited, "is throttling this client")
             } else {
-                "is unavailable"
+                (RemoteErrorKind::Unreachable, "is unavailable")
             };
             RemoteError::new(
-                RemoteErrorKind::Unreachable,
+                kind,
                 format!("Graph {what} (HTTP {status}); {wait}{detail}"),
             )
         }
@@ -203,7 +203,7 @@ pub(crate) fn failure(
         _ => protocol(format!("Graph answered HTTP {status}{detail}")),
     };
     match retry_after {
-        Some(wait) if error.kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
+        Some(wait) if matches!(status, 429 | 500..=599) => error.with_retry_after(wait),
         _ => error,
     }
 }
@@ -590,7 +590,7 @@ mod tests {
 
         assert_eq!(failure(401, None, None).kind, RemoteErrorKind::Rejected);
         let throttled = failure(429, Some(Duration::from_secs(17)), None);
-        assert_eq!(throttled.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(throttled.kind, RemoteErrorKind::RateLimited);
         assert!(throttled.message.contains("retry after 17 s"));
         assert_eq!(throttled.retry_after, Some(Duration::from_secs(17)));
         assert!(failure(429, None, None).message.contains("retry later"));

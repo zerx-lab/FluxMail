@@ -13,6 +13,7 @@ use fluxmail_engine::{
 };
 use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, SearchCriteria};
 use mail_parser::MessageParser;
+use serde_json::json;
 
 use crate::GraphConnector;
 use crate::fake::{
@@ -525,6 +526,33 @@ fn later_rounds_report_changes_removals_and_arrivals_once() {
 }
 
 #[test]
+fn a_delta_page_keeps_only_the_last_entry_for_each_id() {
+    let fake = FakeGraph::start();
+    let removed = add(&fake, INBOX, "gone", T0);
+    let restored = add(&fake, INBOX, "restored", T0 + 60);
+    let changed = add(&fake, INBOX, "new", T0 + 120);
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 10).unwrap();
+
+    fake.state().delta_value = Some(vec![
+        json!({"id": removed, "subject": "gone"}),
+        json!({"id": restored, "@removed": {"reason": "deleted"}}),
+        json!({"id": changed, "subject": "old"}),
+        json!({"id": removed, "@removed": {"reason": "deleted"}}),
+        json!({"id": restored, "subject": "restored"}),
+        json!({"id": changed, "subject": "new"}),
+        json!({"id": removed, "@removed": {"reason": "deleted"}}),
+    ]);
+    let round = session.changes(INBOX, Some(&first.state), 10).unwrap();
+    assert_eq!(round.removed, [removed]);
+    assert_eq!(ids(&round.upserted), [restored.as_str(), changed.as_str()]);
+    assert_eq!(round.upserted[0].subject, "restored");
+    assert_eq!(round.upserted[1].subject, "new");
+    assert!(!round.more);
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_round_of_many_changes_arrives_in_pages() {
     let fake = FakeGraph::start();
     fake.state().page_cap = 2;
@@ -588,6 +616,30 @@ fn an_expired_delta_resets_to_the_newest_messages() {
 }
 
 #[test]
+fn an_expired_next_link_restarts_a_partial_delta() {
+    let fake = FakeGraph::start();
+    fake.state().page_cap = 1;
+    let old = add(&fake, INBOX, "old", T0);
+    let middle = add(&fake, INBOX, "middle", T0 + 60);
+    let newest = add(&fake, INBOX, "newest", T0 + 120);
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 2).unwrap();
+    assert!(first.more && !first.reset);
+    assert_eq!(ids(&first.upserted), [newest.as_str()]);
+
+    fake.state().expire_deltas();
+    fake.state().remove(&newest);
+    let restart = session.changes(INBOX, Some(&first.state), 2).unwrap();
+    assert!(restart.more && restart.reset);
+    assert_eq!(ids(&restart.upserted), [middle.as_str()]);
+    let last = session.changes(INBOX, Some(&restart.state), 2).unwrap();
+    assert!(!last.more && !last.reset);
+    assert_eq!(ids(&last.upserted), [old.as_str()]);
+    assert_eq!(session.checkpoint_has_older(Some(&last.state)), Some(false));
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_state_that_is_not_a_graph_path_is_refused_before_any_request() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
@@ -601,6 +653,12 @@ fn a_state_that_is_not_a_graph_path_is_refused_before_any_request() {
         assert_eq!(error.kind, RemoteErrorKind::Protocol, "{state:?}");
     }
     assert_eq!(fake.state().requests.len(), 1);
+    assert_eq!(
+        session.checkpoint_has_older(Some(
+            "/v1.0/me/mailFolders/x/messages/delta?$deltatoken=old"
+        )),
+        None
+    );
 }
 
 #[test]
@@ -643,6 +701,124 @@ fn older_messages_follow_the_pages() {
         ids(&older.items),
         [all[3].as_str(), all[2].as_str(), all[1].as_str()]
     );
+    assert_clean(&fake);
+}
+
+#[test]
+fn history_checkpoint_keeps_equal_receive_times_across_rounds_and_reopen() {
+    let fake = FakeGraph::start();
+    fake.state().page_cap = 2;
+    let oldest = add(&fake, INBOX, "oldest", T0);
+    let ties: Vec<String> = (0..5)
+        .map(|n| add(&fake, INBOX, &format!("tie {n}"), T0 + 60))
+        .collect();
+    let newest = add(&fake, INBOX, "newest", T0 + 120);
+    // Sent time differs from received time: choosing a local oldest ID
+    // would also make this boundary wrong.
+    fake.state().update(&newest, |m| m.sent = T0 - 1000);
+
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 1).unwrap();
+    assert_eq!(ids(&first.upserted), [newest.as_str()]);
+    assert_eq!(session.checkpoint_has_older(Some(&first.state)), Some(true));
+
+    let first_older = session.older(INBOX, &first.state, 2).unwrap();
+    assert_eq!(first_older.items.len(), 2);
+    let mut got: Vec<String> = first_older.items.into_iter().map(|item| item.id).collect();
+    let checkpoint = first_older.state.unwrap();
+    drop(session);
+
+    let mut session = open(&fake);
+    {
+        let mut state = fake.state();
+        state.update(&newest, |m| m.read = true);
+        // The old boundary message can disappear while history is paused.
+        state.remove(&got[0]);
+    }
+    let changed = session.changes(INBOX, Some(&checkpoint), 1).unwrap();
+    assert_eq!(ids(&changed.upserted), [newest.as_str()]);
+    assert_eq!(changed.removed, [got[0].clone()]);
+    assert!(changed.upserted[0].flags.seen);
+    assert_eq!(
+        session.checkpoint_has_older(Some(&changed.state)),
+        Some(true)
+    );
+
+    let second = session.older(INBOX, &changed.state, 2).unwrap();
+    assert_eq!(second.items.len(), 2);
+    got.extend(second.items.into_iter().map(|item| item.id));
+    let third = session.older(INBOX, &second.state.unwrap(), 2).unwrap();
+    got.extend(third.items.into_iter().map(|item| item.id));
+    let mut expected = ties;
+    expected.push(oldest);
+    got.sort();
+    expected.sort();
+    assert_eq!(got, expected);
+    assert_eq!(
+        session.checkpoint_has_older(third.state.as_deref()),
+        Some(false)
+    );
+    assert_clean(&fake);
+}
+
+#[test]
+fn the_initial_delta_keeps_all_messages_tied_at_the_cutoff() {
+    let fake = FakeGraph::start();
+    fake.state().page_cap = 2;
+    add(&fake, INBOX, "old", T0);
+    let ties: Vec<String> = (0..4)
+        .map(|n| add(&fake, INBOX, &format!("tie {n}"), T0 + 60))
+        .collect();
+    let latest = add(&fake, INBOX, "latest", T0 + 120);
+    let mut session = open(&fake);
+
+    let mut page = session.changes(INBOX, None, 2).unwrap();
+    let mut got = Vec::new();
+    loop {
+        got.extend(page.upserted.iter().map(|item| item.id.clone()));
+        if !page.more {
+            break;
+        }
+        page = session.changes(INBOX, Some(&page.state), 2).unwrap();
+    }
+    assert_eq!(got, [vec![latest], ties].concat());
+    let older = session.older(INBOX, &page.state, 2).unwrap();
+    assert_eq!(older.items.len(), 1);
+    assert_eq!(older.items[0].subject, "old");
+    assert_eq!(
+        session.checkpoint_has_older(older.state.as_deref()),
+        Some(false)
+    );
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_cutoff_tie_above_the_filtered_delta_cap_uses_an_unfiltered_delta() {
+    let fake = FakeGraph::start();
+    {
+        let mut state = fake.state();
+        state.message(INBOX, "old", T0);
+        for _ in 0..5_001 {
+            state.message(INBOX, "same receive time", T0 + 60);
+        }
+    }
+
+    let mut session = open(&fake);
+    let mark = mark(&fake);
+    let first = session.changes(INBOX, None, 5_000).unwrap();
+    assert!(first.more);
+    assert_eq!(first.upserted.len(), 100);
+    assert_eq!(
+        session.checkpoint_has_older(Some(&first.state)),
+        Some(false)
+    );
+    let state = fake.state();
+    let request = state.requests[mark..].last().unwrap();
+    assert!(request.target.contains("/messages/delta?"));
+    // The nested $filter inside $expand selects extended properties, not mail.
+    let (_, query) = request.target.split_once('?').unwrap();
+    assert!(!query.split('&').any(|pair| pair.starts_with("$filter=")));
+    drop(state);
     assert_clean(&fake);
 }
 
@@ -1340,12 +1516,12 @@ fn quota_and_push_are_refused_as_unsupported() {
 // ---- failures ---------------------------------------------------------
 
 #[test]
-fn throttling_is_unreachable_and_names_the_wait() {
+fn throttling_is_rate_limited_and_names_the_wait() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
     fake.state().throttle = Some((1, 7));
     let error = session.folders().unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
     assert!(error.message.contains("429"), "{}", error.message);
     assert!(
         error.message.contains("retry after 7 s"),
@@ -1364,7 +1540,7 @@ fn throttling_inside_a_batch_fails_the_call_with_the_wait() {
     let error = session
         .set_flags(&[(a, flags(true, false), vec![])])
         .unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
     assert!(
         error.message.contains("retry after 3 s"),
         "{}",
@@ -1374,11 +1550,11 @@ fn throttling_inside_a_batch_fails_the_call_with_the_wait() {
 }
 
 #[test]
-fn throttling_while_connecting_is_unreachable() {
+fn throttling_while_connecting_is_rate_limited() {
     let fake = FakeGraph::start();
     fake.state().throttle = Some((1, 11));
     let error = open_error(&fake, Credential::Bearer(TOKEN));
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
     assert!(
         error.message.contains("retry after 11 s"),
         "{}",
@@ -1504,7 +1680,7 @@ fn a_throttled_folder_round_names_the_wait_and_the_next_one_recovers() {
     session.folders().unwrap();
     fake.state().throttle = Some((1, 7));
     let error = session.folders().unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
     assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
     assert_eq!(session.folders().unwrap().len(), 5);
     assert_clean(&fake);
@@ -1803,7 +1979,7 @@ fn a_throttled_range_fails_the_send_with_the_wait_and_removes_the_draft() {
         .submit(&raw, &two_recipients(), Some(SENT))
         .unwrap_err();
 
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
     assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
     let calls = calls_since(&fake, mark);
     assert!(

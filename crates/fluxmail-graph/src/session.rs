@@ -70,16 +70,17 @@ impl StoreSession for GraphSession {
         GraphSession::changes(self, folder, state, limit)
     }
 
+    fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
+        state.and_then(crate::sync::checkpoint_has_older)
+    }
+
     fn older(
         &mut self,
         folder: &str,
         oldest: &str,
         count: u32,
     ) -> Result<BackfillPage, RemoteError> {
-        Ok(BackfillPage {
-            items: GraphSession::older(self, folder, oldest, count)?,
-            state: None,
-        })
+        GraphSession::older(self, folder, oldest, count)
     }
 
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {

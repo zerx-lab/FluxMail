@@ -215,6 +215,8 @@ pub(crate) struct State {
     pub(crate) hold: Option<Arc<Gate>>,
     /// The most items Graph puts on a page, whatever `$top` asks.
     pub(crate) page_cap: usize,
+    /// Replace the next message delta page's entries.
+    pub(crate) delta_value: Option<Vec<Value>>,
     /// The MIME messages `sendMail` received.
     pub(crate) sent_mail: Vec<Vec<u8>>,
     /// Folders that changed (a message came or went, or the folder itself),
@@ -261,6 +263,7 @@ impl State {
             hold: None,
             sent_mail: Vec::new(),
             page_cap: usize::MAX,
+            delta_value: None,
             folder_log: Vec::new(),
             shared: Vec::new(),
             uploads: Vec::new(),
@@ -1134,6 +1137,8 @@ fn passes(m: &Msg, filter: &str) -> bool {
             m.received >= stamp::parse(time).unwrap()
         } else if let Some(time) = clause.strip_prefix("receivedDateTime lt ") {
             m.received < stamp::parse(time).unwrap()
+        } else if let Some(time) = clause.strip_prefix("receivedDateTime le ") {
+            m.received <= stamp::parse(time).unwrap()
         } else if let Some(value) = clause.strip_prefix("isRead eq ") {
             m.read == (value == "true")
         } else if let Some(value) = clause.strip_prefix("hasAttachments eq ") {
@@ -1880,6 +1885,9 @@ fn delta(
             .filter(|m| m.folder == folder && m.received >= token.cutoff)
             .collect();
         present.sort_by_key(|m| std::cmp::Reverse(m.received));
+        if query.contains_key("$filter") || token.cutoff != 0 {
+            present.truncate(5_000);
+        }
         entries.extend(present.into_iter().map(|m| (m.id.clone(), true)));
     } else {
         let mut last: Vec<(String, Event)> = Vec::new();
@@ -1921,7 +1929,7 @@ fn delta(
             }
         })
         .collect();
-    let mut out = json!({ "value": value });
+    let mut out = json!({ "value": state.delta_value.take().unwrap_or(value) });
     let link = |token: &Token, key: &str| {
         format!(
             "{}/v1.0/users('u1')/mailFolders('{folder}')/messages/delta?{key}={}",

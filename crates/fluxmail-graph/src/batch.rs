@@ -594,7 +594,7 @@ mod tests {
 
         let error = http.batch(&[read(&http, &id)]).err().unwrap();
 
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::RateLimited);
         assert_eq!(error.retry_after, Some(Duration::from_secs(120)));
         assert_eq!(requests(&fake).len(), 1);
         assert_eq!(asked(&http), Vec::<Duration>::new());
