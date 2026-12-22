@@ -1,0 +1,402 @@
+//! The mail merge: one template sent to everyone in a table, a message each.
+//! It is a task of its own beside the draft being written, which it neither
+//! reads nor changes; only the sender is shared.
+
+mod plan;
+mod run;
+mod steps;
+
+use std::{path::Path, rc::Rc};
+
+use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Template};
+use nsh_core::{
+    element::{blocking, pick_paths},
+    file_dialog::OpenDialog,
+    prelude::*,
+};
+
+use crate::store::{ComposeSender, Store, reserve_compose_ids};
+
+use self::{
+    plan::{Mapping, Plan},
+    run::Run,
+};
+use super::{
+    csv::{self, Table, TableError},
+    templates::placeholders,
+};
+
+/// The most rows the engine takes in one merge.
+const MAX_ROWS: usize = 1000;
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Template,
+    Table,
+    Columns,
+    Preview,
+    Confirm,
+    Results,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Merge {
+    store: Store,
+    sender: Signal<ComposeSender>,
+    protection: Signal<Option<Protection>>,
+    open: Signal<bool>,
+    step: Signal<Step>,
+    templates: Signal<Option<Vec<Template>>>,
+    template: Signal<Option<Template>>,
+    pasted: Signal<String>,
+    /// The name of the file the table came from, when it came from one.
+    source: Signal<Option<String>>,
+    table: Signal<Option<Rc<Table>>>,
+    mapping: Signal<Mapping>,
+    plan: Signal<Rc<Plan>>,
+    shown: Signal<usize>,
+    run: Signal<Option<Run>>,
+    busy: Signal<bool>,
+    issue: Signal<Option<SharedString>>,
+}
+
+impl Merge {
+    /// The merge of one composer. Its state outlives the dialog, so closing
+    /// it by accident loses no table and results keep following the outbox.
+    pub(super) fn new(
+        store: Store,
+        sender: Signal<ComposeSender>,
+        protection: Signal<Option<Protection>>,
+    ) -> Self {
+        let merge = Self {
+            store,
+            sender,
+            protection,
+            open: signal(false),
+            step: signal(Step::Template),
+            templates: signal(None),
+            template: signal(None),
+            pasted: signal(String::new()),
+            source: signal(None),
+            table: signal(None),
+            mapping: signal(Mapping::default()),
+            plan: signal(Rc::new(Plan::default())),
+            shown: signal(0),
+            run: signal(None),
+            busy: signal(false),
+            issue: signal(None),
+        };
+        let subscription = store.subscribe_events(move |event| match event {
+            Event::OutboxChanged(items) => merge.follow(|run| run.observe(items)),
+            Event::MessageSent { id, .. } => merge.follow(|run| run.sent(*id)),
+            Event::OutgoingCanceled { id, .. } => merge.follow(|run| run.canceled(*id)),
+            Event::TemplatesChanged(templates) => merge.accept(templates.clone()),
+            _ => {}
+        });
+        cleanup(move || store.unsubscribe_event(subscription));
+        merge
+    }
+
+    pub(super) fn show(self) {
+        // Started over, the merge would write to those it already reached.
+        if self.step.get_untracked() == Step::Results
+            && !self.busy.get_untracked()
+            && !untracked(|| self.has_unqueued())
+        {
+            self.restart();
+        }
+        self.issue.set(None);
+        self.open.set(true);
+    }
+
+    /// Whether the merge stopped before some rows (tracked).
+    fn has_unqueued(self) -> bool {
+        self.run
+            .with(|run| run.as_ref().is_some_and(|run| !run.unqueued().is_empty()))
+    }
+
+    fn restart(self) {
+        batch(|| {
+            self.step.set(Step::Template);
+            self.run.set(None);
+            self.table.set(None);
+            self.source.set(None);
+            self.pasted.set(String::new());
+            self.issue.set(None);
+        });
+    }
+
+    fn load(self) {
+        spawn(async move {
+            match self.store.templates().await {
+                Ok(templates) => self.accept(templates),
+                Err(error) => self.issue.set(Some(error.text().into())),
+            }
+        });
+    }
+
+    /// Takes the templates as they are now. One that changed under the merge
+    /// has to be chosen again: its placeholders may be others.
+    fn accept(self, templates: Vec<Template>) {
+        let stale = self.template.with_untracked(|chosen| {
+            chosen
+                .as_ref()
+                .is_some_and(|chosen| !templates.contains(chosen))
+        });
+        batch(|| {
+            self.templates.set(Some(templates));
+            if stale && !self.busy.get_untracked() && self.step.get_untracked() != Step::Results {
+                self.template.set(None);
+                self.step.set(Step::Template);
+            }
+        });
+    }
+
+    /// Takes what an event told of the run, if there is one.
+    fn follow(self, told: impl FnOnce(&mut Run)) {
+        if self.run.with_untracked(Option::is_some) {
+            self.run.update(|run| {
+                if let Some(run) = run {
+                    told(run);
+                }
+            });
+        }
+    }
+
+    fn close(self) {
+        if !self.busy.get_untracked() {
+            self.open.set(false);
+        }
+    }
+
+    fn go(self, step: Step) {
+        batch(|| {
+            self.issue.set(None);
+            self.step.set(step);
+        });
+    }
+
+    fn read_table(self, parsed: Result<Table, TableError>, source: Option<String>) {
+        let table = match parsed {
+            Ok(table) if table.rows.len() > MAX_ROWS => {
+                self.issue.set(Some(
+                    nsh_core::t!(
+                        "compose.merge.table.too_many",
+                        count = table.rows.len(),
+                        limit = MAX_ROWS
+                    )
+                    .into(),
+                ));
+                return;
+            }
+            Ok(table) => table,
+            Err(error) => {
+                self.issue.set(Some(table_problem(error).into()));
+                return;
+            }
+        };
+        let names = self.template.with_untracked(|template| {
+            template
+                .as_ref()
+                .map(|template| placeholders(&template.draft))
+                .unwrap_or_default()
+        });
+        batch(|| {
+            self.mapping.set(Mapping::guess(&table, names));
+            self.table.set(Some(Rc::new(table)));
+            // The file takes the place of what was pasted.
+            if source.is_some() {
+                self.pasted.set(String::new());
+            }
+            self.source.set(source);
+            self.go(Step::Columns);
+        });
+    }
+
+    fn choose_file(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.issue.set(None);
+        let dialog =
+            OpenDialog::files().title(nsh_core::t!("compose.merge.table.choose").to_string());
+        spawn(async move {
+            let picked = pick_paths(dialog).await;
+            let path = match picked {
+                Ok(Some(paths)) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(path) = path else {
+                self.busy.set(false);
+                return;
+            };
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let read = blocking(move || read_file(&path)).await;
+            self.busy.set(false);
+            match read {
+                Ok(Ok(Some(bytes))) => {
+                    self.read_table(
+                        csv::decode(bytes).and_then(|text| csv::parse(&text)),
+                        Some(name),
+                    );
+                }
+                Ok(Ok(None)) => self.issue.set(Some(
+                    nsh_core::t!("compose.merge.table.too_large", name = name).into(),
+                )),
+                _ => self.issue.set(Some(
+                    nsh_core::t!("compose.attachment_read_failed", name = name).into(),
+                )),
+            }
+        });
+    }
+
+    fn prepare(self) {
+        let Some(table) = self.table.get_untracked() else {
+            return;
+        };
+        let plan = self
+            .mapping
+            .with_untracked(|mapping| Plan::new(&table, mapping));
+        if plan.rows.is_empty() {
+            self.issue.set(Some(
+                nsh_core::t!("compose.merge.columns.no_address").into(),
+            ));
+            return;
+        }
+        batch(|| {
+            self.plan.set(Rc::new(plan));
+            self.shown.set(0);
+            self.go(Step::Preview);
+        });
+    }
+
+    fn send(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let Some(template) = self
+            .template
+            .with_untracked(|template| template.as_ref().map(|template| template.id))
+        else {
+            return;
+        };
+        let sender = self.sender.get_untracked();
+        self.hand_over(Run::new(MergeRequest {
+            template,
+            account: sender.account,
+            identity: Some(sender.identity),
+            // Numbered as its rows are handed over.
+            compose: ComposeId(0),
+            rows: self.plan.get_untracked().rows.clone(),
+        }));
+    }
+
+    /// Hands over the rows the merge stopped before, and no others.
+    fn retry(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        if let Some(run) = self.run.get_untracked() {
+            self.hand_over(run);
+        }
+    }
+
+    fn hand_over(self, mut run: Run) {
+        let rows = run.unqueued();
+        let first = reserve_compose_ids(rows.len().try_into().unwrap_or(u64::MAX));
+        let request = run.hand_over(&rows, first);
+        batch(|| {
+            self.busy.set(true);
+            self.run.set(Some(run));
+            self.go(Step::Results);
+        });
+        // Runs on the store: closing the composer's tab does not stop it.
+        self.store.run_operation(async move {
+            // Read first: what is in the outbox by now is not of these rows.
+            let result = match self.store.current_outbox().await {
+                Ok(outbox) => {
+                    self.edit_run(|run| run.follow(&rows, first, &outbox));
+                    self.store.send_merge(request).await
+                }
+                Err(error) => Err(error),
+            };
+            let outbox = self.store.current_outbox().await;
+            batch(|| {
+                self.edit_run(|run| {
+                    if let Ok(items) = &outbox {
+                        run.fill(items);
+                    }
+                    run.settle(result.is_err());
+                });
+                if let Err(error) = result {
+                    self.issue.try_set(Some(error.text().into()));
+                }
+                self.busy.try_set(false);
+            });
+        });
+    }
+
+    /// Changes the run, unless the composer that started it is gone.
+    fn edit_run(self, change: impl FnOnce(&mut Run)) {
+        if let Some(Some(mut run)) = self.run.try_get() {
+            change(&mut run);
+            self.run.try_set(Some(run));
+        }
+    }
+
+    /// Takes back the messages at `rows` that have not gone out.
+    fn cancel(self, rows: Vec<usize>) {
+        let entries: Vec<(usize, OutboxId)> = self.run.with_untracked(|run| {
+            let Some(run) = run else { return Vec::new() };
+            rows.into_iter()
+                .filter_map(|at| Some((at, run.cancelable(at)?)))
+                .collect()
+        });
+        self.issue.set(None);
+        self.run.update(|run| {
+            if let Some(run) = run {
+                for (at, _) in &entries {
+                    run.cancel(*at);
+                }
+            }
+        });
+        // On the store too: closing the dialog must not leave some to go out.
+        self.store.run_operation(async move {
+            for (at, id) in entries {
+                // An event says whether it was taken back in time.
+                if let Err(error) = self.store.cancel_outgoing(id).await {
+                    self.edit_run(|run| run.cancel_refused(at));
+                    self.issue.try_set(Some(error.text().into()));
+                }
+            }
+        });
+    }
+}
+
+fn table_problem(error: TableError) -> String {
+    match error {
+        TableError::Encoding => nsh_core::t!("compose.merge.table.encoding"),
+        TableError::Empty => nsh_core::t!("compose.merge.table.empty"),
+        TableError::NoRows => nsh_core::t!("compose.merge.table.no_rows"),
+        TableError::OpenQuote(line) => {
+            nsh_core::t!("compose.merge.table.open_quote", line = line)
+        }
+        TableError::ExtraCells(line) => {
+            nsh_core::t!("compose.merge.table.extra_cells", line = line)
+        }
+    }
+}
+
+/// The bytes of the file, or `None` when it is larger than any table a merge
+/// takes.
+fn read_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if std::fs::metadata(path)?.len() > MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    std::fs::read(path).map(Some)
+}

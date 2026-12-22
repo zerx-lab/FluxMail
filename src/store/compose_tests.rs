@@ -1,0 +1,673 @@
+//! What the composer hands to the engine when a send overtakes the assessment
+//! of its recipients or the saving of its draft. The engine is scripted, so
+//! that each of them can take its time or fail; what it was told stands on the
+//! screen, in order.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    future::ready,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use fluxmail_proto::{
+    CryptoScheme, DiscoveredCertificate, Draft, EncryptionRecommendation, GmailSettings, KeyId,
+    KeyInfo, KeyOrigin, MessageSecurity, OutboxKind, ServerSettings,
+};
+use nsh_core::{
+    element::desktop::window as app_window,
+    platform::{Idiom, Os, TimeZone},
+};
+use nsh_engine::{Clock, EngineConfig, Root};
+use nsh_testing::Headless;
+
+use super::*;
+use crate::{
+    backend::Backend,
+    nav::{ComposeRequest, Nav},
+    pages, ui,
+};
+
+const ACCOUNT: AccountId = AccountId::new(1);
+const ORIGINAL: MessageId = MessageId::new(42);
+const ADA: &str = "ada@example.org";
+const GRACE: &str = "grace@example.org";
+const FINGERPRINT: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+/// How long the slow engine takes to list its keys.
+const SLOW: Duration = Duration::from_secs(2);
+const LONG: Duration = Duration::from_secs(5);
+
+const SEND: &str = "role:button[Send]";
+const SAVE: &str = "role:button[Save draft]";
+const ENCRYPT: &str = "role:button[Encrypt]";
+const STOP: &str = "role:button[Stop sending]";
+const NOTHING_TOLD: &str = "Told: nothing";
+const ENCRYPTED: &str = "Only the recipients can read the text and attachments";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Quick,
+    Slow,
+    Fails,
+}
+
+/// What becomes of a draft save.
+#[derive(Clone, Copy, PartialEq)]
+enum Saving {
+    Lands,
+    /// It is being sent to the server, and can no longer be taken back.
+    OnItsWay,
+    /// It has not started.
+    Queued,
+}
+
+/// An answer to Grace's message.
+#[derive(Clone, Copy)]
+struct Case {
+    /// Her message was encrypted.
+    encrypted: bool,
+    scheme: CryptoScheme,
+    /// There is a key of hers too, not only Ada's own.
+    reachable: bool,
+    lookup: Lookup,
+    saving: Saving,
+}
+
+const CASE: Case = Case {
+    encrypted: true,
+    scheme: CryptoScheme::OpenPgp,
+    reachable: true,
+    lookup: Lookup::Quick,
+    saving: Saving::Lands,
+};
+
+struct Scripted {
+    case: Case,
+    told: Signal<Vec<String>>,
+    outbox: RefCell<Vec<OutboxItem>>,
+    /// The drafts in the mailbox.
+    drafts: RefCell<BTreeSet<i64>>,
+    next_draft: Cell<i64>,
+    /// What the save on its way is to replace.
+    replaces: Cell<Option<MessageId>>,
+    sender: Sender<Event>,
+    events: Receiver<Event>,
+}
+
+impl Scripted {
+    fn new(case: Case, told: Signal<Vec<String>>) -> Rc<Self> {
+        let (sender, events) = async_channel::unbounded();
+        Rc::new(Self {
+            case,
+            told,
+            outbox: RefCell::default(),
+            drafts: RefCell::default(),
+            next_draft: Cell::new(7),
+            replaces: Cell::new(None),
+            sender,
+            events,
+        })
+    }
+
+    fn tell(&self, what: String) {
+        self.told.update(|told| told.push(what));
+    }
+
+    fn emit(&self, event: Event) {
+        self.sender.try_send(event).unwrap();
+    }
+
+    fn outbox_changed(&self) {
+        self.emit(Event::OutboxChanged(self.outbox.borrow().clone()));
+    }
+
+    /// The save reaches the mailbox. Returns what tells of it.
+    fn land(&self) -> Event {
+        let save = self.outbox.borrow_mut().remove(0);
+        let id = self.next_draft.replace(self.next_draft.get() + 1);
+        let mut drafts = self.drafts.borrow_mut();
+        if let Some(old) = self.replaces.take() {
+            drafts.remove(&old.get());
+        }
+        drafts.insert(id);
+        Event::DraftSaved {
+            id: save.id,
+            compose: save.compose,
+            message: MessageId::new(id),
+        }
+    }
+
+    fn queue_save(&self, draft: Draft, replaces: Option<MessageId>) {
+        self.replaces.set(replaces);
+        self.outbox.borrow_mut().push(OutboxItem {
+            id: OutboxId::new(1),
+            compose: draft.compose,
+            account: ACCOUNT,
+            kind: OutboxKind::SaveDraft,
+            subject: draft.subject,
+            to: draft.to,
+            queued_at: 0,
+            state: if self.case.saving == Saving::OnItsWay {
+                OutboxState::Working
+            } else {
+                OutboxState::Queued
+            },
+            undo: None,
+            scheduled: None,
+            accepted: false,
+            undelivered: Vec::new(),
+        });
+        self.outbox_changed();
+        if self.case.saving == Saving::Lands {
+            let saved = self.land();
+            self.emit(saved);
+            self.outbox_changed();
+        }
+    }
+
+    fn keys(&self) -> Vec<KeyInfo> {
+        let key = |id, address: &str, own: bool| KeyInfo {
+            id: KeyId::new(id),
+            scheme: self.case.scheme,
+            fingerprint: format!("{id:064X}"),
+            addresses: vec![address.to_owned()],
+            names: Vec::new(),
+            secret: own,
+            account: own.then_some(ACCOUNT),
+            created: 0,
+            expires: None,
+            origin: KeyOrigin::Imported,
+            protected: false,
+            pending: false,
+            verification: Default::default(),
+            revoked: false,
+        };
+        let mut keys = vec![key(1, ADA, true)];
+        if self.case.reachable {
+            keys.push(key(2, GRACE, false));
+        }
+        keys
+    }
+}
+
+fn unavailable<T>() -> Result<T, Failure> {
+    Err(Failure::new(FailureKind::Unavailable, "not today"))
+}
+
+fn draft_told(what: &str, draft: &Draft, replaces: Option<MessageId>) -> String {
+    let protection = match &draft.protection {
+        None => "plain",
+        Some(protection) => match protection.scheme {
+            CryptoScheme::OpenPgp => "openpgp",
+            CryptoScheme::Smime => "smime",
+        },
+    };
+    let replaces = replaces.map_or(String::new(), |id| format!(" replacing {id}"));
+    format!("{what} {protection}{replaces}")
+}
+
+impl Backend for Scripted {
+    fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        let answer = match query {
+            Query::Keys => {
+                let (lookup, keys) = (self.case.lookup, self.keys());
+                return Box::pin(async move {
+                    match lookup {
+                        Lookup::Quick => {}
+                        Lookup::Slow => timer(SLOW).await,
+                        Lookup::Fails => return unavailable(),
+                    }
+                    Ok(Response::Keys(keys))
+                });
+            }
+            Query::EncryptionRecommendation { reply_to, .. } => {
+                Response::EncryptionRecommendation(if !self.case.reachable {
+                    EncryptionRecommendation::Disable
+                } else if reply_to.is_some() && self.case.encrypted {
+                    EncryptionRecommendation::Encrypt
+                } else {
+                    EncryptionRecommendation::Available
+                })
+            }
+            Query::MessageBody { id } => {
+                let mut body: MessageBody = serde_json::from_value(serde_json::json!({
+                    "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": []
+                }))
+                .unwrap();
+                body.security = self.case.encrypted.then_some(MessageSecurity {
+                    scheme: self.case.scheme,
+                    encrypted: true,
+                    decrypted: true,
+                    signature: None,
+                });
+                Response::MessageBody(body)
+            }
+            Query::MessageSummary { id } if self.drafts.borrow().contains(&id.get()) => {
+                let mut summary = security_tests::setup_message();
+                summary.id = id;
+                summary.flags.draft = true;
+                Response::MessageSummary(summary)
+            }
+            Query::DiscoverCertificates { address } if address == GRACE => {
+                Response::DiscoveredCertificates(vec![DiscoveredCertificate {
+                    fingerprint: FINGERPRINT.to_owned(),
+                    subject: "Grace Hopper".to_owned(),
+                    addresses: vec![address],
+                    not_before: 0,
+                    not_after: None,
+                    encrypted: false,
+                }])
+            }
+            Query::QuotedDraft { request } => Response::QuotedDraft(
+                serde_json::from_value(serde_json::json!({
+                    "compose": request.compose, "account": ACCOUNT, "identity": 1,
+                    "to": [{"name": null, "address": GRACE}], "cc": [], "bcc": [],
+                    "subject": "Re: Orbit", "text": "The secret orbit.", "html": null,
+                    "attachments": [], "reply_of": request.message, "forward_of": null,
+                    "request_receipt": false, "protection": null
+                }))
+                .unwrap(),
+            ),
+            Query::Accounts => Response::Accounts(vec![Account {
+                id: ACCOUNT,
+                display_name: "Ada".to_owned(),
+                address: EmailAddress::parse(ADA).unwrap(),
+                settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+                sync_interval_secs: None,
+            }]),
+            Query::Identities => Response::Identities(
+                serde_json::from_value(serde_json::json!([{
+                    "id": 1, "account": ACCOUNT, "name": "", "address": ADA,
+                    "reply_to": null, "signature": "", "is_default": true
+                }]))
+                .unwrap(),
+            ),
+            Query::Outbox => Response::Outbox(self.outbox.borrow().clone()),
+            Query::Mailboxes => Response::Mailboxes(Vec::new()),
+            Query::SyncStates => Response::SyncStates(Vec::new()),
+            Query::SenderLogos => Response::SenderLogos(Vec::new()),
+            Query::SiteIcons => Response::SiteIcons(Vec::new()),
+            Query::Tags => Response::Tags(Vec::new()),
+            Query::SavedSearches => Response::SavedSearches(Vec::new()),
+            Query::ReplyReminders => Response::ReplyReminders(Vec::new()),
+            Query::PendingOperations => Response::PendingOperations(Vec::new()),
+            Query::SenderPolicies => Response::SenderPolicies(Default::default()),
+            Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
+            _ => return Box::pin(ready(unavailable())),
+        };
+        Box::pin(ready(Ok(answer)))
+    }
+
+    fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        let result = match command {
+            Command::SaveDraft { draft, replaces } => {
+                self.tell(draft_told("save", &draft, replaces));
+                self.queue_save(draft, replaces);
+                Ok(())
+            }
+            Command::SendMessage { draft, replaces } => {
+                self.tell(draft_told("send", &draft, replaces));
+                Ok(())
+            }
+            Command::SendLater {
+                draft, replaces, ..
+            } => {
+                self.tell(draft_told("schedule", &draft, replaces));
+                Ok(())
+            }
+            Command::CancelOutgoing { .. } if self.case.saving == Saving::Queued => {
+                self.tell("take back".to_owned());
+                self.outbox.borrow_mut().clear();
+                self.outbox_changed();
+                Ok(())
+            }
+            Command::CancelOutgoing { .. } => {
+                Err(Failure::new(FailureKind::Conflict, "it is on its way"))
+            }
+            Command::DeleteMessages {
+                messages,
+                permanently: true,
+            } => {
+                for id in messages {
+                    self.drafts.borrow_mut().remove(&id.get());
+                    self.tell(format!("delete {id}"));
+                }
+                Ok(())
+            }
+            Command::ImportDiscoveredCertificate {
+                address,
+                fingerprint,
+            } => {
+                self.tell(format!("keep {fingerprint} for {address}"));
+                Ok(())
+            }
+            _ => unavailable(),
+        };
+        Box::pin(ready(result))
+    }
+
+    fn subscribe(&self) -> Receiver<Event> {
+        self.events.clone()
+    }
+}
+
+thread_local! {
+    /// The store opens its backend through a plain function.
+    static ENGINE: RefCell<Option<Rc<Scripted>>> = const { RefCell::new(None) };
+}
+
+fn composer(case: Case) -> impl IntoElement {
+    let told = signal(Vec::new());
+    let engine = Scripted::new(case, told);
+    ENGINE.set(Some(Rc::clone(&engine)));
+    let store = Store::start(|| {
+        let engine = ENGINE.with_borrow(Clone::clone).unwrap();
+        Box::pin(ready(Ok(engine as SharedBackend)))
+    });
+    let prefs = Preferences::load();
+    provide_context(store);
+    provide_context(prefs);
+    provide_context(Nav::new());
+    provide_context(crate::extensions::Extensions::new());
+    ui::appearance::apply(prefs);
+
+    let landing = Rc::clone(&engine);
+    on_host_event("draft-lands", move |_| {
+        let saved = landing.land();
+        landing.emit(saved);
+        landing.outbox_changed();
+    });
+    // The outbox tells first, and the draft is named only later.
+    on_host_event("draft-lands-unnamed", move |_| {
+        let saved = engine.land();
+        engine.outbox_changed();
+        let engine = Rc::clone(&engine);
+        spawn(async move {
+            timer(Duration::from_secs(1)).await;
+            engine.emit(saved);
+        });
+    });
+
+    let open = signal(true);
+    app_window().id("main").content(move || {
+        view()
+            .flex_1()
+            .child(text(move || {
+                told.with(|told| match &told[..] {
+                    [] => NOTHING_TOLD.to_owned(),
+                    told => format!("Told: {}", told.join(", ")),
+                })
+            }))
+            .child(when(
+                move || open.get() && store.load() == Load::Ready,
+                move || {
+                    pages::compose_standalone(ComposeRequest::Reply(ORIGINAL, None), move || {
+                        open.set(false)
+                    })
+                },
+            ))
+            .child(ui::notification_layer(store.notifications(), None))
+    })
+}
+
+fn start(root: Root) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(900.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
+        ..EngineConfig::new(root.translations(crate::i18n::translations()))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(SEND).unwrap();
+    app
+}
+
+fn host_event(app: &mut Headless, name: &str) {
+    app.send_host_event(name, nsh_core::JsonValue::Null)
+        .unwrap();
+}
+
+#[component]
+fn SmimeReply() -> impl IntoElement {
+    composer(Case {
+        scheme: CryptoScheme::Smime,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_reply_only_smime_can_protect_is_encrypted_with_it() {
+    let mut app = start(Root::of::<SmimeReply>());
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("Told: send smime").unwrap();
+}
+
+#[component]
+fn SlowKeys() -> impl IntoElement {
+    composer(Case {
+        lookup: Lookup::Slow,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_reply_sent_at_once_waits_for_its_keys_and_goes_encrypted() {
+    let mut app = start(Root::of::<SlowKeys>());
+    app.press(SEND).unwrap();
+    app.wait_for(STOP).unwrap();
+    assert!(app.shows("Checking recipients’ keys…"));
+    assert!(app.shows(NOTHING_TOLD));
+    app.wait_for("Told: send openpgp").unwrap();
+    app.wait_for_gone(SEND, LONG).unwrap();
+}
+
+#[test]
+fn a_reply_scheduled_at_once_waits_for_its_keys_and_is_queued_encrypted() {
+    let mut app = start(Root::of::<SlowKeys>());
+    app.press("role:button[Send later…]").unwrap();
+    app.wait_for("label:Local date and time").unwrap();
+    app.clear("label:Local date and time").unwrap();
+    app.type_text("label:Local date and time", "2090-01-20 03:17")
+        .unwrap();
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for("text:/^Told: schedule/").unwrap();
+    assert!(app.shows("Told: schedule openpgp"));
+}
+
+#[test]
+fn a_send_stopped_while_it_waits_is_not_sent_until_asked_again() {
+    let mut app = start(Root::of::<SlowKeys>());
+    app.press(SEND).unwrap();
+    app.wait_for(STOP).unwrap();
+    app.press(STOP).unwrap();
+    app.wait_for_gone(STOP, LONG).unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press(SEND).unwrap();
+    app.wait_for("Told: send openpgp").unwrap();
+}
+
+#[component]
+fn FailingKeys() -> impl IntoElement {
+    composer(Case {
+        lookup: Lookup::Fails,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_reply_to_an_encrypted_message_that_cannot_be_assessed_asks_before_going_plain() {
+    let mut app = start(Root::of::<FailingKeys>());
+    app.wait_for("text:/^Couldn’t check recipients’ keys/")
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/^Not sent. The original message was encrypted/")
+        .unwrap();
+    app.press("role:button[Check again and send]").unwrap();
+    app.wait_for("role:button[Send without encryption]")
+        .unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press("role:button[Send without encryption]").unwrap();
+    app.wait_for("Told: send plain").unwrap();
+}
+
+#[component]
+fn FailingKeysOrdinary() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        lookup: Lookup::Fails,
+        ..CASE
+    })
+}
+
+#[test]
+fn ordinary_mail_goes_out_although_its_keys_cannot_be_checked() {
+    let mut app = start(Root::of::<FailingKeysOrdinary>());
+    app.wait_for("text:/^Couldn’t check recipients’ keys/")
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("Told: send plain").unwrap();
+}
+
+/// Saves the message unprotected, then turns encryption on.
+fn save_then_encrypt(app: &mut Headless) {
+    app.wait_for(ENCRYPT).unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("Told: save plain").unwrap();
+    app.wait_until("the save is accepted", LONG, |screen| {
+        screen.enabled(ENCRYPT).unwrap_or(false)
+    })
+    .unwrap();
+    app.press(ENCRYPT).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+}
+
+#[component]
+fn DraftLands() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_draft_saved_in_the_clear_is_replaced_by_each_later_save_and_the_send() {
+    let mut app = start(Root::of::<DraftLands>());
+    save_then_encrypt(&mut app);
+    app.press(SAVE).unwrap();
+    app.wait_for("Told: save plain, save openpgp replacing 7")
+        .unwrap();
+    app.wait_until("the save is accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("Told: save plain, save openpgp replacing 7, send openpgp replacing 8")
+        .unwrap();
+}
+
+#[component]
+fn DraftOnItsWay() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        saving: Saving::OnItsWay,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_send_waits_for_the_draft_on_its_way_and_replaces_it() {
+    let mut app = start(Root::of::<DraftOnItsWay>());
+    save_then_encrypt(&mut app);
+    app.press(SEND).unwrap();
+    app.wait_for("Waiting for the draft to be saved…").unwrap();
+    assert!(app.shows("Told: save plain"));
+    host_event(&mut app, "draft-lands");
+    app.wait_for("Told: save plain, send openpgp replacing 7")
+        .unwrap();
+}
+
+#[test]
+fn a_draft_named_only_after_the_send_is_deleted() {
+    let mut app = start(Root::of::<DraftOnItsWay>());
+    save_then_encrypt(&mut app);
+    app.press(SEND).unwrap();
+    app.wait_for("Waiting for the draft to be saved…").unwrap();
+    host_event(&mut app, "draft-lands-unnamed");
+    app.wait_for("Told: save plain, send openpgp").unwrap();
+    app.wait_for("Told: save plain, send openpgp, delete 7")
+        .unwrap();
+}
+
+#[component]
+fn DraftQueued() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        saving: Saving::Queued,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_draft_save_that_has_not_started_is_taken_back_by_the_send() {
+    let mut app = start(Root::of::<DraftQueued>());
+    save_then_encrypt(&mut app);
+    app.press(SEND).unwrap();
+    app.wait_for("Told: save plain, take back, send openpgp")
+        .unwrap();
+}
+
+#[component]
+fn NoCertificate() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        scheme: CryptoScheme::Smime,
+        reachable: false,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_certificate_found_for_a_recipient_is_kept_only_once_its_fingerprint_was_shown() {
+    let mut app = start(Root::of::<NoCertificate>());
+    app.wait_for("role:button[Find keys…]").unwrap();
+    app.press("role:button[Find keys…]").unwrap();
+    app.wait_for("text:/^01 23 45 67 89 AB CD EF/").unwrap();
+    assert!(app.shows("Grace Hopper"));
+    app.wait_for("text:/^The connection to the directory isn’t encrypted/")
+        .unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press("role:button[Use this certificate]").unwrap();
+    app.wait_for(&format!("Told: keep {FINGERPRINT} for {GRACE}"))
+        .unwrap();
+    app.wait_for("Certificate saved").unwrap();
+}
+
+/// The outbox keeps the ids of earlier launches: a message written now must
+/// not be taken for one of them.
+#[test]
+fn compose_ids_keep_clear_of_those_the_outbox_holds() {
+    let ahead = reserve_compose_ids(1).0 + 1_000_000_000_000;
+    let item = OutboxItem {
+        id: OutboxId::new(1),
+        compose: fluxmail_proto::ComposeId(ahead),
+        account: ACCOUNT,
+        kind: OutboxKind::Send,
+        subject: String::new(),
+        to: Vec::new(),
+        queued_at: 0,
+        state: OutboxState::Queued,
+        undo: None,
+        scheduled: None,
+        accepted: false,
+        undelivered: Vec::new(),
+    };
+    compose::pass_compose_ids(&[item]);
+    assert!(reserve_compose_ids(10).0 > ahead);
+    assert!(next_compose_id().0 > ahead + 10);
+}

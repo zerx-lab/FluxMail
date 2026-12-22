@@ -22,6 +22,8 @@ pub enum Error {
     GmailProtocolChange,
     #[error("the JMAP account has a submission awaiting a server outcome")]
     PendingSubmission,
+    #[error("{waiting} unsent messages or changes still wait for the mailbox the account opens")]
+    MailboxInUse { waiting: usize },
     #[error("the display name is longer than {max} characters", max = Engine::MAX_DISPLAY_NAME_CHARS)]
     DisplayNameTooLong,
     #[error("the display name contains control characters")]
@@ -84,6 +86,8 @@ pub enum Error {
         "the backup is of format version {found}, newer than the version {supported} this engine reads"
     )]
     BackupTooNew { found: u32, supported: u32 },
+    #[error("the passphrase does not open the secret keys of the backup")]
+    BackupPassphrase,
     #[error("the message is {size} bytes, more than the {limit} bytes the server accepts")]
     TooLarge { size: u64, limit: u64 },
     #[error(transparent)]
@@ -220,6 +224,10 @@ pub enum Error {
     /// A reply reminder that cannot be set as given.
     #[error("{0}")]
     InvalidReminder(String),
+    /// A decision about a sender that cannot be kept as given: no address,
+    /// or one of the person's own.
+    #[error("{0}")]
+    InvalidSender(String),
     #[error("mailbox {0} has no retention policy")]
     RetentionNotFound(MailboxId),
     /// A retention policy that cannot be kept as given.
@@ -255,6 +263,9 @@ fn describe(error: &RemoteError) -> String {
         RemoteErrorKind::Deferred => {
             format!("the mail server asked to try again later: {error}")
         }
+        RemoteErrorKind::MailboxUnavailable => {
+            format!("the mailbox is no longer available: {error}")
+        }
     }
 }
 
@@ -272,6 +283,9 @@ impl From<Error> for Failure {
             | Error::ContactChanged(_)
             | Error::ContactSyncConflict
             | Error::MailboxExists(_) => FailureKind::Conflict,
+            Error::MailboxInUse { waiting } => FailureKind::MailboxInUse {
+                waiting: u32::try_from(*waiting).unwrap_or(u32::MAX),
+            },
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)
             | Error::AuthorityNotFound(_)
@@ -328,6 +342,7 @@ impl From<Error> for Failure {
             | Error::InvalidKeyserver(_)
             | Error::InvalidTemplate(_)
             | Error::InvalidReminder(_)
+            | Error::InvalidSender(_)
             | Error::InvalidRetention(_)
             | Error::InvalidTranslation(_)
             | Error::InvalidDomain(_)
@@ -342,6 +357,8 @@ impl From<Error> for Failure {
                     FailureKind::Unavailable
                 }
                 AuthErrorKind::Unsupported => FailureKind::Unsupported,
+                AuthErrorKind::Expired => FailureKind::CodeExpired,
+                AuthErrorKind::WrongAddress => FailureKind::WrongAddress,
             },
             Error::Crypto(error) => match error {
                 CryptoError::PassphraseRequired
@@ -353,6 +370,7 @@ impl From<Error> for Failure {
                 CryptoError::Failed(_) => FailureKind::Internal,
             },
             Error::Remote(remote) => match remote.kind {
+                RemoteErrorKind::MailboxUnavailable => FailureKind::MailboxUnavailable,
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
                 RemoteErrorKind::Denied => FailureKind::PermissionDenied,
@@ -365,6 +383,7 @@ impl From<Error> for Failure {
                 | RemoteErrorKind::Deferred => FailureKind::Unavailable,
             },
             Error::Translation(remote) => match remote.kind {
+                RemoteErrorKind::MailboxUnavailable => FailureKind::MailboxUnavailable,
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
                 RemoteErrorKind::Denied => FailureKind::PermissionDenied,
@@ -396,6 +415,7 @@ impl From<Error> for Failure {
                 crate::FileErrorKind::Io => FailureKind::Unavailable,
             },
             Error::BackupTooNew { .. } => FailureKind::Unsupported,
+            Error::BackupPassphrase => FailureKind::WrongPassphrase,
         };
         let failure = Failure::new(kind, error.to_string());
         match &error {

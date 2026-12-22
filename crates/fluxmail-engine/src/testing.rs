@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     Account, AccountId, Auth, CertificateInfo, Correspondent, EmailAddress, Endpoint, ImapSettings,
-    MailboxRole, MessageFlags, NewAccount, Security, ServerProtocol, ServerSettings,
+    MailboxRole, MessageFlags, NewAccount, Security, ServerProtocol, ServerSettings, SystemProxy,
 };
 
 use crate as engine;
@@ -32,6 +32,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod addressbook;
 mod directory;
 mod files;
+mod mark_semantics;
 mod memory;
 mod pgp;
 mod unused;
@@ -42,6 +43,11 @@ pub(crate) use files::FakeFiles;
 pub(crate) use memory::MemoryStorage;
 pub(crate) use pgp::ScriptedPgp;
 use unused::UnusedService;
+
+/// The storage [`mark_semantics`] tests.
+fn empty_storage() -> impl Storage {
+    MemoryStorage::default()
+}
 
 // ---------------------------------------------------------------- secrets
 
@@ -172,6 +178,7 @@ pub(crate) fn authority(name: &str) -> Authority {
             not_before: 1,
             not_after: 2,
             names: Vec::new(),
+            public_key_sha256: None,
         },
     }
 }
@@ -239,6 +246,10 @@ impl Network for FakeNetwork {
             Some(rule) => Err(format!("{rule} is not a bypass rule")),
             None => Ok(()),
         }
+    }
+
+    fn system_proxy(&self) -> SystemProxy {
+        SystemProxy::default()
     }
 
     fn enter(&self, account: AccountId) -> Box<dyn Any> {
@@ -419,7 +430,7 @@ struct ServerData {
     mailboxes: Vec<FakeMailbox>,
     /// What the server offers.
     features: SessionFeatures,
-    quotas: Vec<fluxmail_proto::Quota>,
+    quotas: Vec<fluxmail_proto::QuotaRoot>,
     unreachable: bool,
     /// What a refused connection asks the client to wait, while unreachable.
     retry_after: Option<Duration>,
@@ -476,6 +487,8 @@ struct ServerData {
 
 struct FakeMailbox {
     remote: String,
+    /// See [`FakeServer::hold_once`].
+    holds_once: bool,
     /// The uids every `FETCH` of envelopes or flags leaves out, as when the
     /// client cannot read the server's answer for them.
     withheld: Vec<Uid>,
@@ -501,9 +514,25 @@ struct FakeMailbox {
     rights: Option<fluxmail_proto::MailboxRights>,
     /// The annotation (METADATA) that colors it.
     color: Option<fluxmail_proto::MailboxColor>,
-    /// The quotas of the roots this mailbox lies under, besides the ones
-    /// every mailbox reports ([`ServerData::quotas`]).
-    quotas: Vec<fluxmail_proto::Quota>,
+    /// The quota roots this mailbox lies under, besides the ones every
+    /// mailbox reports ([`ServerData::quotas`]).
+    quotas: Vec<fluxmail_proto::QuotaRoot>,
+}
+
+/// `quotas` under the roots they name, in order.
+fn by_root(quotas: Vec<fluxmail_proto::Quota>) -> Vec<fluxmail_proto::QuotaRoot> {
+    let mut roots: Vec<fluxmail_proto::QuotaRoot> = Vec::new();
+    for quota in quotas {
+        match roots.iter_mut().find(|root| root.root == quota.root) {
+            Some(root) => root.quotas.push(quota),
+            None => roots.push(fluxmail_proto::QuotaRoot {
+                root: quota.root.clone(),
+                quotas: vec![quota],
+                others: Vec::new(),
+            }),
+        }
+    }
+    roots
 }
 
 #[derive(Clone)]
@@ -581,6 +610,7 @@ impl FakeMailbox {
     fn new(remote: &str, role: Option<MailboxRole>) -> Self {
         Self {
             remote: remote.to_owned(),
+            holds_once: false,
             withheld: Vec::new(),
             role,
             selectable: true,
@@ -669,6 +699,11 @@ impl FakeMailbox {
 
     /// Stores a copy of `message` under the next uid and returns it.
     fn adopt(&mut self, message: &FakeMessage) -> Uid {
+        if self.holds_once
+            && let Some(held) = self.messages.iter().find(|held| held.raw == message.raw)
+        {
+            return held.uid;
+        }
         let uid = self.next_uid;
         self.next_uid += 1;
         self.mod_seq += 1;
@@ -841,7 +876,7 @@ impl FakeServer {
 
     /// The quotas the server reports for every mailbox.
     pub(crate) fn set_quotas(&self, quotas: Vec<fluxmail_proto::Quota>) {
-        self.update(|data| data.quotas = quotas);
+        self.update(|data| data.quotas = by_root(quotas));
     }
 
     /// The quotas of roots only `remote` lies under, besides the ones every
@@ -853,13 +888,20 @@ impl FakeServer {
                 .iter_mut()
                 .find(|mailbox| mailbox.remote == remote)
             {
-                mailbox.quotas = quotas;
+                mailbox.quotas = by_root(quotas);
             }
         });
     }
 
     pub(crate) fn add_mailbox(&self, remote: &str, role: Option<MailboxRole>) {
         self.update(|data| data.mailboxes.push(FakeMailbox::new(remote, role)));
+    }
+
+    /// Like Gmail's All Mail, the mailbox never holds a message twice: one
+    /// moved or copied into it that is there already stays under its uid,
+    /// which is the one COPYUID tells.
+    pub(crate) fn hold_once(&self, remote: &str) {
+        self.with_mailbox(remote, |mailbox, _| mailbox.holds_once = true);
     }
 
     /// A folder that only holds others (`\Noselect`).
@@ -2754,7 +2796,7 @@ impl MailSession for FakeSession {
         })
     }
 
-    fn quota(&mut self, remote: &str) -> Result<Vec<fluxmail_proto::Quota>, RemoteError> {
+    fn quota_roots(&mut self, remote: &str) -> Result<Vec<fluxmail_proto::QuotaRoot>, RemoteError> {
         self.run(Some(Call::Quota(remote.to_owned())), |data| {
             if !data.features.quota {
                 return Err(protocol("NO QUOTA is not supported".to_owned()));
@@ -2764,9 +2806,9 @@ impl MailSession for FakeSession {
             };
             let mut found = data.quotas.clone();
             if let Some(mailbox) = data.mailboxes.get(at) {
-                for quota in &mailbox.quotas {
-                    if !found.contains(quota) {
-                        found.push(quota.clone());
+                for root in &mailbox.quotas {
+                    if !found.iter().any(|known| known.root == root.root) {
+                        found.push(root.clone());
                     }
                 }
             }
@@ -2787,15 +2829,26 @@ impl MailSession for FakeSession {
             if !data.features.quota {
                 return Err(protocol("NO QUOTA is not supported".to_owned()));
             }
-            let quotas = data.quotas.iter_mut().chain(
+            let roots = data.quotas.iter_mut().chain(
                 data.mailboxes
                     .iter_mut()
                     .flat_map(|mailbox| &mut mailbox.quotas),
             );
-            for quota in quotas.filter(|quota| quota.root == root) {
-                if let Some(limit) = limits.iter().find(|limit| limit.resource == quota.resource) {
-                    quota.limit = Some(limit.limit);
-                }
+            // The command replaces the limits of the root as a set.
+            for held in roots.filter(|held| held.root == root) {
+                held.quotas = limits
+                    .iter()
+                    .map(|limit| fluxmail_proto::Quota {
+                        root: root.to_owned(),
+                        resource: limit.resource,
+                        used: held
+                            .quotas
+                            .iter()
+                            .find(|quota| quota.resource == limit.resource)
+                            .map_or(0, |quota| quota.used),
+                        limit: Some(limit.limit),
+                    })
+                    .collect();
             }
             Ok(())
         })
@@ -2984,6 +3037,8 @@ struct MailAuthData {
     logo_error: bool,
     receiving: Vec<Vec<String>>,
     logo_lookups: usize,
+    /// TXT records by name.
+    dns: std::collections::HashMap<String, String>,
     keys: u32,
     signed: Vec<Vec<u8>>,
 }
@@ -3002,6 +3057,7 @@ impl FakeMailAuth {
             logo_error: false,
             receiving: Vec::new(),
             logo_lookups: 0,
+            dns: std::collections::HashMap::new(),
             keys: 0,
             signed: Vec::new(),
         })))
@@ -3039,8 +3095,11 @@ impl FakeMailAuth {
                 spf_alignment: DmarcAlignment::Relaxed,
                 dkim_aligned: false,
                 spf_aligned: false,
+                unsigned_tail: false,
+                several_from: false,
             },
             spf: None,
+            arrived: true,
         }
     }
 
@@ -3063,6 +3122,13 @@ impl FakeMailAuth {
 
     pub(crate) fn logo_lookups(&self) -> usize {
         locked(&self.0).logo_lookups
+    }
+
+    /// Publishes `record` at `name`.
+    pub(crate) fn publish(&self, name: &str, record: &str) {
+        locked(&self.0)
+            .dns
+            .insert(name.to_owned(), record.to_owned());
     }
 
     /// The messages handed to `dkim_sign`, as they were.
@@ -3148,6 +3214,18 @@ impl crate::MailAuth for FakeMailAuth {
         .into_bytes();
         signed.extend_from_slice(raw);
         Ok(signed)
+    }
+
+    fn dkim_publication(
+        &self,
+        name: &str,
+        record: &str,
+    ) -> Result<fluxmail_proto::DkimPublication, RemoteError> {
+        Ok(match locked(&self.0).dns.get(name) {
+            None => fluxmail_proto::DkimPublication::Missing,
+            Some(found) if found == record => fluxmail_proto::DkimPublication::Published,
+            Some(_) => fluxmail_proto::DkimPublication::Different,
+        })
     }
 }
 
@@ -3911,7 +3989,7 @@ mod fake_server_tests {
         let server = server_with(&["INBOX"], |_| {});
         let mut session = open(&server);
         assert_eq!(
-            session.quota("INBOX").unwrap_err().kind,
+            session.quota_roots("INBOX").unwrap_err().kind,
             RemoteErrorKind::Protocol
         );
         let storage = Quota {
@@ -3922,9 +4000,9 @@ mod fake_server_tests {
         };
         server.offer(|features| features.quota = true);
         server.set_quotas(vec![storage.clone()]);
-        assert_eq!(session.quota("INBOX").unwrap(), [storage]);
+        assert_eq!(session.quota_roots("INBOX").unwrap()[0].quotas, [storage]);
         assert_eq!(
-            session.quota("Nowhere").unwrap_err().kind,
+            session.quota_roots("Nowhere").unwrap_err().kind,
             RemoteErrorKind::Protocol
         );
     }

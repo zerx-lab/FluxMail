@@ -6,32 +6,49 @@
 //! the lists itself; the engine's events are the single path that does, so
 //! every client of one engine converges on what the engine holds.
 
+mod account_tools;
+#[cfg(test)]
+mod account_tools_tests;
+mod alert_rules;
+#[cfg(test)]
+mod alert_tests;
 mod avatars;
 mod card_dav;
 mod columns;
 mod compose;
+#[cfg(test)]
+mod compose_tests;
 mod contact_tools;
 mod contacts;
 pub(crate) mod folders;
 mod gmail;
 pub(crate) mod identities;
+mod keys;
 mod mail;
 mod mail_alerts;
 mod message;
+mod network;
 #[cfg(test)]
 mod notification_tests;
 mod notifications;
 mod preferences;
 mod reader_actions;
+#[cfg(test)]
+mod reader_tests;
 mod reminders;
 mod residency;
 mod rules;
 mod saved_searches;
+pub(crate) mod security;
+#[cfg(test)]
+mod security_tests;
 mod server_settings;
 #[cfg(test)]
 mod sign_in_tests;
 mod tags;
 mod threads;
+mod transfer;
+pub(crate) mod triage;
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
@@ -40,31 +57,41 @@ use std::{
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
-    MessageBody, MessageId, OperationId, OutboxId, OutboxItem, OutboxState, PendingOperation,
-    Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
+    MessageBody, MessageId, NetworkSettings, OperationId, OutboxId, OutboxItem, OutboxState,
+    PendingOperation, Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
 };
 use nsh_core::prelude::*;
 
 use crate::backend::{BoxFuture, SharedBackend};
 
+pub(crate) use account_tools::{
+    AccessRefusal, LimitsRefusal, ServerData, SieveList, SieveRefusal, same_rights,
+    watch_receipt_policy,
+};
+pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
-pub(crate) use compose::{ComposeSender, next_compose_id};
+pub(crate) use compose::{ComposeSender, Submission, next_compose_id, reserve_compose_ids};
 pub(crate) use contact_tools::can_join_group;
 pub(crate) use contacts::ContactSuggestion;
-pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd};
+pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd, SignInMethod, SignInStep};
 pub(crate) use mail::text_search;
 pub(crate) use mail_alerts::{
-    IncomingMailAlert, IslandPhase, MailAlerts, macos_mail_alerts_supported, try_use_mail_alerts,
+    IncomingMailAlert, IslandPhase, MailAlerts, dynamic_island_supported, try_use_mail_alerts,
 };
 pub(crate) use message::{Message, failure as describe, outbox_failure};
+pub(crate) use network::{CertificateCheck, Server};
 pub(crate) use notifications::{
-    MoveKind, MoveReceipt, Moved, Notifications, provide_surface_shown,
+    MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown,
 };
 pub(crate) use preferences::{
-    Blur, CloseAction, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode,
-    TranslationTarget, use_preferences,
+    Blur, CloseAction, Glass, InboxLayout, Language, MailNotificationMode, Palette, Preferences,
+    SwipeAction, Swipes, ThemeMode, TranslationTarget, use_preferences,
 };
 pub(crate) use residency::{Residency, try_use_residency};
+pub(crate) use transfer::{
+    BackupFile, ExportFilter, ExportSource, ImportFailure, ImportSource, TransferJob,
+    TransferOutcome, TransferResult, write_private,
+};
 
 /// Final outcome of a completed background send/draft task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,17 +201,24 @@ pub(crate) struct Store {
     notifications: Notifications,
     sync_failures: Stored<HashMap<AccountId, Message>>,
     authorizing: Signal<Vec<AccountId>>,
-    /// Asks the task that waits for an account's browser sign-in to open a
-    /// new page.
-    browser_requests: Stored<HashMap<AccountId, Sender<()>>>,
+    /// The way into each sign-in under way, and where it stands.
+    sign_ins: Stored<HashMap<AccountId, gmail::SignInControl>>,
+    sign_in_steps: Signal<HashMap<AccountId, SignInStep>>,
     outbox_failures: Stored<HashMap<OutboxId, Message>>,
     pending_failures: Stored<HashMap<AccountId, HashMap<OperationId, SharedString>>>,
+    /// The changes no server has accepted yet, of every account.
+    pending_operations: Signal<Vec<PendingOperation>>,
+    /// The network settings, once a page asked for them.
+    network: Signal<Option<NetworkSettings>>,
+    /// The certificate a person is asked to judge, over whatever is open.
+    certificate_check: Signal<Option<CertificateCheck>>,
     load: Signal<Load>,
     accounts: Signal<Vec<Account>>,
     mailboxes: Signal<Vec<Mailbox>>,
     sync: Signal<Vec<AccountSync>>,
     outbox: Signal<Vec<OutboxItem>>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
+    session_drafts: Stored<compose::SessionDrafts>,
     recent_tasks: Signal<Vec<TaskRecord>>,
     next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
@@ -203,6 +237,8 @@ pub(crate) struct Store {
     tags: Signal<Vec<Tag>>,
     saved_searches: Signal<Vec<SavedSearch>>,
     reply_reminders: Signal<Vec<ReplyReminder>>,
+    triage: triage::Triage,
+    transfers: transfer::Transfers,
     pending_tag_messages: Signal<Vec<MessageId>>,
     new_tag_memberships: Signal<Vec<(String, Vec<MessageId>)>>,
     body_cache: Stored<BodyCache>,
@@ -249,15 +285,20 @@ impl Store {
             notifications: Notifications::new(),
             sync_failures: stored(HashMap::new()),
             authorizing: signal(Vec::new()),
-            browser_requests: stored(HashMap::new()),
+            sign_ins: stored(HashMap::new()),
+            sign_in_steps: signal(HashMap::new()),
             outbox_failures: stored(HashMap::new()),
             pending_failures: stored(HashMap::new()),
+            pending_operations: signal(Vec::new()),
+            network: signal(None),
+            certificate_check: signal(None),
             load: signal(Load::Loading),
             accounts: signal(Vec::new()),
             mailboxes: signal(Vec::new()),
             sync: signal(Vec::new()),
             outbox: signal(Vec::new()),
             known_outbox: stored(HashMap::new()),
+            session_drafts: stored(HashMap::new()),
             recent_tasks: signal(Vec::new()),
             next_task_id: stored(1),
             mail_revision: signal(0),
@@ -272,6 +313,8 @@ impl Store {
             tags: signal(Vec::new()),
             saved_searches: signal(Vec::new()),
             reply_reminders: signal(Vec::new()),
+            triage: triage::Triage::new(),
+            transfers: transfer::Transfers::new(),
             pending_tag_messages: signal(Vec::new()),
             new_tag_memberships: signal(Vec::new()),
             body_cache: stored(BodyCache::default()),
@@ -307,18 +350,22 @@ impl Store {
         self.recent_tasks.set(Vec::new());
     }
 
-    /// Number of currently queued/working/failed tasks in the outbox (tracked).
+    /// Number of queued/working/failed tasks in the outbox, and of changes a
+    /// server keeps refusing (tracked). A change on its way does not count:
+    /// every move would flash the badge.
     pub(crate) fn active_task_count(self) -> usize {
-        self.outbox.with(Vec::len)
+        self.outbox.with(Vec::len) + self.refused_operations()
     }
 
-    /// Whether any task in the outbox has failed (tracked).
+    /// Whether any task in the outbox or any queued change has failed
+    /// (tracked).
     pub(crate) fn has_failed_tasks(self) -> bool {
-        self.outbox.with(|items| {
-            items
-                .iter()
-                .any(|item| matches!(item.state, OutboxState::Failed(_)))
-        })
+        self.refused_operations() > 0
+            || self.outbox.with(|items| {
+                items
+                    .iter()
+                    .any(|item| matches!(item.state, OutboxState::Failed(_)))
+            })
     }
 
     /// Incremented whenever the engine's contacts change (tracked).
@@ -545,6 +592,18 @@ impl Store {
             Response::ReplyReminders(reminders) => reminders,
             _ => return unexpected_snapshot("reply reminders"),
         };
+        let policies = match backend.request(Query::SenderPolicies).await? {
+            Response::SenderPolicies(policies) => policies,
+            _ => return unexpected_snapshot("sender policies"),
+        };
+        let screened = match backend.request(Query::ScreenedSenders).await? {
+            Response::ScreenedSenders(senders) => senders,
+            _ => return unexpected_snapshot("screened senders"),
+        };
+        let pending_operations = match backend.request(Query::PendingOperations).await? {
+            Response::PendingOperations(operations) => operations,
+            _ => return unexpected_snapshot("pending operations"),
+        };
         let logos = match backend.request(Query::SenderLogos).await? {
             Response::SenderLogos(logos) => logos,
             _ => return unexpected_snapshot("sender logos"),
@@ -569,6 +628,9 @@ impl Store {
             self.tags.set(tags);
             self.saved_searches.set(saved_searches);
             self.reply_reminders.set(reply_reminders);
+            self.triage.reset(policies, screened);
+            self.pending_operations.set(pending_operations);
+            self.network.set(None);
         });
         self.backend.replace(Some(backend));
         self.push_site_icons();
@@ -634,6 +696,8 @@ impl Store {
                 self.sync_failures.with(|known| known.remove(&id));
                 self.notifications.clear_sync(id);
                 self.pending_failures.with(|known| known.remove(&id));
+                self.pending_operations
+                    .update(|known| known.retain(|operation| operation.account != id));
                 self.contacts_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
                 self.mail_changed();
@@ -647,6 +711,7 @@ impl Store {
             }),
             Event::MessagesUpserted(_) => self.mail_changed(),
             Event::MessagesRemoved { ids, .. } => {
+                self.drafts_removed(&ids);
                 self.body_cache.with(|cache| {
                     for id in ids {
                         cache.remove(id);
@@ -672,7 +737,12 @@ impl Store {
                 operations,
             } => {
                 self.report_pending_failures(account, &operations);
+                self.pending_operations.update(|known| {
+                    known.retain(|operation| operation.account != account);
+                    known.extend(operations);
+                });
             }
+            Event::NetworkSettingsChanged(settings) => self.network.set(Some(settings)),
             Event::ServerAlert { account, message } => self.notifications.push(
                 "notifications.server",
                 self.account_address(account),
@@ -684,7 +754,14 @@ impl Store {
                 Message::Label("notifications.incomplete.detail"),
             ),
             Event::MessageSent { id, .. } => self.record_task_outcome(id, TaskOutcome::Sent),
-            Event::DraftSaved { id, .. } => self.record_task_outcome(id, TaskOutcome::DraftSaved),
+            Event::DraftSaved {
+                id,
+                compose,
+                message,
+            } => {
+                self.record_task_outcome(id, TaskOutcome::DraftSaved);
+                self.draft_saved(compose, message);
+            }
             Event::OutgoingCanceled { id, .. } => {
                 self.record_task_outcome(id, TaskOutcome::Canceled);
             }
@@ -709,7 +786,6 @@ impl Store {
             | Event::SmimeTrustChanged(_)
             | Event::DirectoriesChanged(_)
             | Event::CardDavChanged { .. }
-            | Event::NetworkSettingsChanged(_)
             | Event::AuthorizationRequested { .. }
             | Event::AuthorizationFailed { .. }
             | Event::DeviceCodeIssued { .. }
@@ -741,10 +817,12 @@ impl Store {
                 self.remote_rules_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
             }
-            Event::TemplatesChanged(_)
-            | Event::RetentionChanged(_)
-            | Event::BackupRestored(_)
-            | Event::NewMailSettingsChanged(_) => {}
+            Event::RetentionChanged(policies) => self.retention_changed(policies),
+            Event::BackupRestored(report) => self.backup_restored(report),
+            Event::MailImported(report) => self.mail_imported(report),
+            Event::TemplatesChanged(_) | Event::NewMailSettingsChanged(_) => {}
+            Event::SenderPoliciesChanged(policies) => self.triage.set_policies(policies),
+            Event::ScreenedSendersChanged => self.refresh_screened(),
         }
     }
 
@@ -782,6 +860,7 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
+        compose::pass_compose_ids(&items);
         self.known_outbox.with(|known| {
             for item in &items {
                 let recipients: String = item
@@ -804,7 +883,7 @@ impl Store {
         });
         for item in &items {
             if let OutboxState::Failed(failure) = &item.state {
-                let message = describe(failure);
+                let message = self.with_servers(item.account, describe(failure));
                 if self
                     .outbox_failures
                     .with(|known| known.get(&item.id) != Some(&message))

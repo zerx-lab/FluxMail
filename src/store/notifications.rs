@@ -129,11 +129,24 @@ impl MoveReceipt {
     }
 }
 
+/// A command other than a move that can be taken back, for a moment.
+pub(crate) struct UndoOffer {
+    pub(crate) text: SharedString,
+    pub(crate) undo: Rc<dyn Fn()>,
+}
+
+impl PartialEq for UndoOffer {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.undo, &other.undo)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Notifications {
     queue: Signal<VecDeque<Rc<Notice>>>,
     sync_deferrals: Signal<usize>,
     movement: Signal<Option<Rc<MoveReceipt>>>,
+    offer: Signal<Option<(u64, Rc<UndoOffer>)>>,
     done: Signal<Option<(u64, SharedString)>>,
     next_id: Stored<u64>,
     dialogs: Signal<Vec<u64>>,
@@ -146,6 +159,7 @@ impl Notifications {
             queue: signal(VecDeque::new()),
             sync_deferrals: signal(0),
             movement: signal(None),
+            offer: signal(None),
             done: signal(None),
             next_id: stored(0),
             dialogs: signal(Vec::new()),
@@ -251,8 +265,48 @@ impl Notifications {
         self.dialogs.with(Vec::len)
     }
 
+    /// Undo takes back the latest command only: a move and an offer
+    /// replace each other.
     pub(crate) fn moved(self, receipt: MoveReceipt) {
-        self.movement.set(Some(Rc::new(receipt)));
+        batch(|| {
+            self.offer.set(None);
+            self.movement.set(Some(Rc::new(receipt)));
+        });
+    }
+
+    /// Says what a command did, with an Undo that runs `undo`.
+    pub(crate) fn offer_undo(self, text: impl Into<SharedString>, undo: impl Fn() + 'static) {
+        // A dialog that offers it as it goes can go with its window.
+        if self.offer.try_get().is_none() {
+            return;
+        }
+        let offer = Rc::new(UndoOffer {
+            text: text.into(),
+            undo: Rc::new(undo),
+        });
+        batch(|| {
+            self.movement.set(None);
+            self.offer.set(Some((self.next_id(), offer)));
+        });
+    }
+
+    /// The offer the main window shows (tracked).
+    pub(crate) fn undo_offer(self) -> Option<(u64, Rc<UndoOffer>)> {
+        self.dialogs
+            .with(Vec::is_empty)
+            .then(|| self.offer.get())
+            .flatten()
+    }
+
+    /// Ends the offer `id`; `false` when a newer command replaced it.
+    pub(crate) fn consume_offer(self, id: u64) -> bool {
+        let current = self
+            .offer
+            .with_untracked(|offer| offer.as_ref().is_some_and(|(known, _)| *known == id));
+        if current {
+            self.offer.set(None);
+        }
+        current
     }
 
     pub(crate) fn movement(self) -> Option<Rc<MoveReceipt>> {

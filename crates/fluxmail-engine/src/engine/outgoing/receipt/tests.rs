@@ -230,6 +230,96 @@ fn a_receipt_the_person_sent_is_not_sent_again_by_the_policy() {
     );
 }
 
+#[test]
+fn an_answered_request_stays_answered_where_the_server_keeps_no_keyword() {
+    for dismissed in [false, true] {
+        let fx = rig::server();
+        fx.server.set_refuse_keywords(true);
+        fx.server.deliver_raw("INBOX", &asking(""), unseen());
+        let (rig, sent) = Rig::sending(fx);
+        let inbox = rig.mailbox("INBOX").id;
+        let message = rig.id_of(inbox, "Hello");
+        if dismissed {
+            rig.engine
+                .execute(Command::SetFlags {
+                    messages: vec![message],
+                    change: FlagChange {
+                        add_keywords: vec![fluxmail_proto::KEYWORD_MDN_SENT.to_owned()],
+                        ..FlagChange::default()
+                    },
+                })
+                .unwrap();
+        } else {
+            rig.engine
+                .execute(Command::SendReceipt { message })
+                .unwrap();
+            rig.until(|event| matches!(event, Event::MessageSent { .. }));
+        }
+        let count = usize::from(!dismissed);
+        assert_eq!(sent_after_a_round(&rig, &sent).len(), count);
+
+        assert!(
+            rig.engine
+                .execute(Command::SendReceipt { message })
+                .is_err(),
+            "dismissed: {dismissed}"
+        );
+
+        // The server renumbers the folder: the message has another id.
+        rig.fx.server.renumber("INBOX", 99);
+        rig.fx.server.deliver_raw("INBOX", &asking(""), unseen());
+        rig.sync();
+        let again = rig.id_of(inbox, "Hello");
+        assert_ne!(again, message);
+        rig.engine
+            .execute(Command::SetReceiptPolicy {
+                account: rig.account,
+                policy: ReceiptPolicy::Always,
+            })
+            .unwrap();
+        mark(&rig, &[again], true);
+        assert_eq!(
+            sent_after_a_round(&rig, &sent).len(),
+            count,
+            "dismissed: {dismissed}"
+        );
+        assert!(
+            rig.engine
+                .execute(Command::SendReceipt { message: again })
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_receipt_that_reached_nobody_can_be_sent_again_once_it_is_given_up() {
+    let (rig, sent, ids) = start(None, &[asking("")], &[]);
+    let message = ids[0];
+    sent.refuse(Some("bob@example.org"));
+    rig.engine
+        .execute(Command::SendReceipt { message })
+        .unwrap();
+    rig.sync();
+    let Response::Outbox(outbox) = rig.engine.query(Query::Outbox).unwrap() else {
+        panic!("not the outbox");
+    };
+    assert!(
+        rig.engine
+            .execute(Command::SendReceipt { message })
+            .is_err()
+    );
+    rig.engine
+        .execute(Command::CancelOutgoing { id: outbox[0].id })
+        .unwrap();
+
+    sent.refuse(None);
+    rig.engine
+        .execute(Command::SendReceipt { message })
+        .unwrap();
+    rig.until(|event| matches!(event, Event::MessageSent { .. }));
+    assert_eq!(sent.all().len(), 1);
+}
+
 const RECEIVED: &str = "Message-ID: <receipt@example.org>\r\nSubject: Read: Hello\r\n\
 Content-Type: multipart/report; report-type=disposition-notification; boundary=\"b\"\r\n\
 \r\n--b\r\nContent-Type: text/plain\r\n\r\nThe message was displayed.\r\n\

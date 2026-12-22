@@ -30,7 +30,9 @@ pub(super) fn bind_command_keys(cx: Context, contacts_shown: impl Fn() -> bool +
         };
         // Typing is about the text, never about the message behind it.
         let options = KeyOptions {
-            when: if matches!(command, Command::Message(action) if action.changes_message()) {
+            when: if matches!(command, Command::Message(action) if action.changes_message())
+                || matches!(command, Command::Triage(_))
+            {
                 nsh_core::keymap::When::NotEditing
             } else {
                 nsh_core::keymap::When::Always

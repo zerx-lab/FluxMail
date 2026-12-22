@@ -1,13 +1,14 @@
 use fluxmail_proto::{
-    AccountId, Bytes, Command, ContactEmail, ContactFields, EmailAddress, Event, Failure,
-    FailureKind, IdentityFields, IdentityId, KeyInfo, KeywordHue, MailboxRole, MatchKind,
-    NewAccount, Query, Response, RestoreReport, RestoredAccountOutcome, Rule, RuleAction,
-    RuleCondition, Search, SearchCriteria, SearchScope, TextMatch,
+    AccountId, BackupIssue, BackupItem, BackupReason, Bytes, Command, ContactEmail, ContactFields,
+    EmailAddress, Event, Failure, FailureKind, IdentityFields, IdentityId, KeyInfo, KeywordHue,
+    MailboxRole, MatchKind, NewAccount, NewProxy, NewProxyRoute, Proxy, ProxyKind, ProxyLogin,
+    ProxyRoute, Query, Response, RestoreReport, RestoredAccountOutcome, Rule, RuleAction,
+    RuleCondition, Search, SearchCriteria, SearchScope, SenderDecision, TextMatch,
 };
 
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Fixture, PASSWORD, ScriptedPgp, manual_sync};
-use crate::{Engine, SecretSlot, Secrets, Storage};
+use crate::{Engine, SecretSlot, Secrets, SecretsError, Storage};
 
 fn address(text: &str) -> EmailAddress {
     EmailAddress::parse(text).unwrap()
@@ -23,6 +24,81 @@ fn export(engine: &Engine, passphrase: Option<&str>) -> Vec<u8> {
         panic!("not a backup");
     };
     export.data.0
+}
+
+#[test]
+fn a_socks4_proxy_returns_with_its_user_id_and_one_with_a_password_is_asked_for() {
+    for (kind, restored) in [(ProxyKind::Socks4, true), (ProxyKind::Socks5, false)] {
+        let proxy = |host: &str| NewProxy {
+            kind,
+            host: host.to_owned(),
+            port: 1080,
+            login: Some(ProxyLogin {
+                username: "ada".to_owned(),
+                password: if restored { "" } else { "secret" }.to_owned(),
+            }),
+        };
+        let rig = Rig::new(server());
+        rig.engine
+            .execute(Command::SetProxy {
+                proxy: Some(proxy("proxy.example.com")),
+            })
+            .unwrap();
+        rig.engine
+            .execute(Command::SetAccountProxy {
+                account: rig.account,
+                route: Some(NewProxyRoute::Proxy(proxy("own.example.com"))),
+            })
+            .unwrap();
+        let file = export(&rig.engine, None);
+
+        let fx = Fixture::new();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        engine
+            .execute(Command::RestoreBackup {
+                data: Bytes(file),
+                secret_key_passphrase: None,
+            })
+            .unwrap();
+        let report = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                Event::BackupRestored(report) => Some(report),
+                _ => None,
+            })
+            .unwrap();
+
+        let stored = |host: &str| Proxy {
+            kind,
+            host: host.to_owned(),
+            port: 1080,
+            username: Some("ada".to_owned()),
+        };
+        let network = fx.storage.network().unwrap();
+        let routes: Vec<ProxyRoute> = network
+            .account_proxies
+            .into_iter()
+            .map(|entry| entry.route)
+            .collect();
+        if restored {
+            assert_eq!(network.proxy, Some(stored("proxy.example.com")));
+            assert_eq!(routes, [ProxyRoute::Proxy(stored("own.example.com"))]);
+            assert!(report.issues.is_empty(), "{report:?}");
+        } else {
+            assert_eq!((network.proxy, routes), (None, Vec::new()));
+            assert_eq!(report.issues.len(), 2, "{report:?}");
+            for item in [BackupItem::Proxy, BackupItem::AccountProxy] {
+                assert!(
+                    report
+                        .issues
+                        .iter()
+                        .any(|issue| issue.item == item
+                            && issue.reason == BackupReason::PasswordNeeded),
+                    "{report:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -68,6 +144,20 @@ fn a_backup_restores_into_another_engine_without_any_password() {
             notify: Some(true),
         })
         .unwrap();
+    for (sender, decision) in [
+        ("grace@example.org", SenderDecision::Accept),
+        ("spam@example.org", SenderDecision::Block),
+    ] {
+        rig.engine
+            .execute(Command::DecideSenders {
+                senders: vec![sender.to_owned()],
+                decision,
+            })
+            .unwrap();
+    }
+    rig.engine
+        .execute(Command::SetSenderScreening { enabled: true })
+        .unwrap();
 
     let file = export(&rig.engine, None);
     let text = String::from_utf8(file.clone()).unwrap();
@@ -102,6 +192,12 @@ fn a_backup_restores_into_another_engine_without_any_password() {
         panic!("not settings");
     };
     assert_eq!(settings.vip, [address("boss@example.org")]);
+    let Response::SenderPolicies(policies) = engine.query(Query::SenderPolicies).unwrap() else {
+        panic!("not policies");
+    };
+    assert!(policies.screening);
+    assert_eq!(policies.accepted, ["grace@example.org"]);
+    assert_eq!(policies.blocked, ["spam@example.org"]);
 
     // A second restore adds nothing and keeps the account.
     engine
@@ -238,9 +334,13 @@ fn scoped_searches_resolve_by_address_and_path_or_are_skipped() {
             .iter()
             .any(|s| s.name == "folder" && s.search.scope == SearchScope::Mailbox(local))
     );
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-        event, Event::BackupRestored(report) if report.warnings.iter().any(|w| w.contains("unknown device"))
-    )));
+    let skipped =
+        BackupIssue::new(BackupItem::SavedSearch, BackupReason::Incomplete).named("unknown device");
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, Event::BackupRestored(report) if report.issues.contains(&skipped)
+        ))
+    );
 }
 
 #[test]
@@ -280,11 +380,12 @@ fn an_unresolved_secret_key_owner_never_becomes_a_global_grant() {
         })
         .unwrap();
     assert_eq!(report.keys, 2);
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("LOST@EXAMPLE.ORG"))
+    assert_eq!(
+        report.issues,
+        [
+            BackupIssue::new(BackupItem::Key, BackupReason::AccountMissing)
+                .named("LOST@EXAMPLE.ORG")
+        ]
     );
     let keys = fx.storage.keys().unwrap();
     assert_eq!(keys.len(), 2);
@@ -313,6 +414,99 @@ fn restore(engine: &Engine, file: &[u8], passphrase: Option<&str>) -> RestoreRep
             _ => None,
         })
         .unwrap()
+}
+
+/// A store of secrets that is locked.
+struct LockedSecrets;
+
+impl Secrets for LockedSecrets {
+    fn get(&self, _: SecretSlot) -> Result<Option<String>, SecretsError> {
+        Err(SecretsError::new("the keychain is locked"))
+    }
+
+    fn set(&self, _: SecretSlot, _: &str) -> Result<(), SecretsError> {
+        Err(SecretsError::new("the keychain is locked"))
+    }
+
+    fn delete(&self, _: SecretSlot) -> Result<(), SecretsError> {
+        Err(SecretsError::new("the keychain is locked"))
+    }
+}
+
+/// A backup of two accounts with server settings, then a contact.
+fn two_accounts_file() -> serde_json::Value {
+    let rig = Rig::new(server());
+    rig.engine
+        .execute(Command::AddContact {
+            fields: ContactFields {
+                name: "Grace".to_owned(),
+                ..ContactFields::default()
+            },
+            account: None,
+        })
+        .unwrap();
+    let mut file: serde_json::Value = serde_json::from_slice(&export(&rig.engine, None)).unwrap();
+    let accounts = file["accounts"].as_array_mut().unwrap();
+    let mut second = accounts[0].clone();
+    second["address"] = serde_json::json!("bob@example.com");
+    second["identities"] = serde_json::json!([]);
+    accounts.push(second);
+    file
+}
+
+#[test]
+fn a_locked_store_of_secrets_does_not_stop_a_restore() {
+    let file = serde_json::to_vec(&two_accounts_file()).unwrap();
+    let fx = Fixture::new();
+    let mut services = fx.services();
+    services.secrets = Box::new(LockedSecrets);
+    let engine = Engine::new(services, manual_sync(50));
+
+    let report = restore(&engine, &file, None);
+
+    assert_eq!(report.failure, None);
+    assert_eq!((report.accounts.len(), report.contacts), (2, 1));
+    for account in &report.accounts {
+        assert_eq!(account.outcome, RestoredAccountOutcome::Added);
+        assert!(account.needs_credentials, "{account:?}");
+        let unread = BackupIssue::new(BackupItem::Credentials, BackupReason::SecretsUnavailable)
+            .of(&account.address);
+        assert!(report.issues.contains(&unread), "{report:?}");
+    }
+}
+
+#[test]
+fn a_restore_that_stops_midway_reports_what_it_did_and_can_be_done_again() {
+    let mut file = two_accounts_file();
+    let name = file["accounts"][1]["display_name"].take();
+    file["accounts"][1]["display_name"] = serde_json::json!("two\nlines");
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+
+    let report = restore(&engine, &serde_json::to_vec(&file).unwrap(), None);
+
+    assert!(report.failure.is_some(), "{report:?}");
+    let [first] = report.accounts.as_slice() else {
+        panic!("one account expected: {report:?}");
+    };
+    assert_eq!(first.address, address("ada@example.com"));
+    assert_eq!(first.outcome, RestoredAccountOutcome::Added);
+    assert_eq!(report.contacts, 0);
+    assert_eq!(fx.storage.accounts().unwrap().len(), 1);
+
+    file["accounts"][1]["display_name"] = name;
+    let report = restore(&engine, &serde_json::to_vec(&file).unwrap(), None);
+    assert_eq!(report.failure, None);
+    let outcomes: Vec<_> = report
+        .accounts
+        .iter()
+        .map(|account| account.outcome)
+        .collect();
+    assert_eq!(
+        outcomes,
+        [RestoredAccountOutcome::Kept, RestoredAccountOutcome::Added]
+    );
+    assert_eq!(report.contacts, 1);
 }
 
 fn pgp_engine(fx: &Fixture) -> Engine {
@@ -397,12 +591,12 @@ fn a_public_key_that_is_here_gets_the_secret_part_of_the_backup() {
 
     let refused = restore(&engine, &with_secret, None);
     assert_eq!(refused.keys, 0);
-    assert!(
-        refused
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("ME@EXAMPLE.ORG")),
-        "{refused:?}"
+    assert_eq!(
+        refused.issues,
+        [
+            BackupIssue::new(BackupItem::Key, BackupReason::PassphraseNeeded)
+                .named("ME@EXAMPLE.ORG")
+        ]
     );
     assert!(!key_of(&fx, "me@example.org").secret);
 
@@ -418,6 +612,38 @@ fn a_public_key_that_is_here_gets_the_secret_part_of_the_backup() {
             .as_deref(),
         Some("secret-key:me@example.org")
     );
+}
+
+#[test]
+fn a_wrong_passphrase_is_refused_before_anything_is_restored() {
+    let rig = Rig::new(server());
+    let mut file: serde_json::Value = serde_json::from_slice(&export(&rig.engine, None)).unwrap();
+    file["forgotten"] = serde_json::json!(["gone@example.org"]);
+    file["keys"] = serde_json::json!([{
+        "fingerprint": "ME@EXAMPLE.ORG",
+        "secret": true,
+        "data": Bytes(b"sealed:right:secret-key:me@example.org".to_vec()),
+    }]);
+    let file = serde_json::to_vec(&file).unwrap();
+
+    let fx = Fixture::new();
+    let engine = pgp_engine(&fx);
+    let events = engine.subscribe();
+    let refused = engine
+        .execute(Command::RestoreBackup {
+            data: Bytes(file.clone()),
+            secret_key_passphrase: Some("wrong".to_owned()),
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(refused).kind, FailureKind::WrongPassphrase);
+    assert!(events.try_recv().is_err(), "nothing changed");
+    assert_eq!(fx.storage.accounts().unwrap(), []);
+    assert_eq!(fx.storage.keys().unwrap(), []);
+    assert!(fx.storage.forgotten_addresses().unwrap().is_empty());
+
+    let report = restore(&engine, &file, Some("right"));
+    assert_eq!((report.accounts.len(), report.keys), (1, 1));
+    assert!(key_of(&fx, "me@example.org").secret);
 }
 
 #[test]
@@ -456,19 +682,16 @@ fn rules_wait_for_their_folders_and_come_back_whole_and_in_order() {
         fx.storage.local_rules(account).unwrap().rules.is_empty(),
         "the second rule alone would delete the mail the first one keeps"
     );
-    assert!(
-        first.accounts[0]
-            .notes
-            .iter()
-            .any(|note| note.contains("\"boss\"") && note.contains("restore the backup again")),
-        "{first:?}"
-    );
+    let waiting = BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
+        .of(&first.accounts[0].address)
+        .named("boss");
+    assert!(first.issues.contains(&waiting), "{first:?}");
 
     let folder = fx
         .storage
         .seed_mailbox(account, "Archive", MailboxRole::Archive, 1);
     let second = restore(&engine, &file, None);
-    assert!(second.accounts[0].notes.is_empty(), "{second:?}");
+    assert_eq!(second.issues, [], "{second:?}");
     assert_eq!(
         fx.storage.local_rules(account).unwrap().rules,
         [

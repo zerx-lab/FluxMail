@@ -5,7 +5,14 @@
 
 use nsh_core::prelude::*;
 
+mod data;
+mod network;
 mod rules;
+mod security;
+mod triage;
+
+pub(super) use data::{folder_label, folder_transfer};
+pub(crate) use network::certificate_review;
 
 use super::{
     accounts::accounts_settings_surface, appearance::appearance_settings_surface,
@@ -33,6 +40,10 @@ fn section_entries(extensions: Extensions) -> Vec<(SettingsSection, Icon, UiLabe
                 SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
                 SettingsSection::Notifications => Icon::Bell,
                 SettingsSection::Translation => Icon::Languages,
+                SettingsSection::Triage => Icon::Filter,
+                SettingsSection::Security => Icon::ShieldCheck,
+                SettingsSection::Network => Icon::Globe,
+                SettingsSection::Data => Icon::Database,
             };
             let key = section.builtin_label().unwrap_or("settings.accounts");
             (section, glyph, UiLabel::Key(key))
@@ -478,6 +489,22 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 SettingsSection::Translation => (
                     SharedString::from(nsh_core::t!("settings.translation")),
                     translation_settings_surface().into_element(),
+                ),
+                SettingsSection::Triage => (
+                    SharedString::from(nsh_core::t!("settings.triage")),
+                    triage::triage_settings_surface().into_element(),
+                ),
+                SettingsSection::Security => (
+                    SharedString::from(nsh_core::t!("settings.security")),
+                    security::security_settings_surface().into_element(),
+                ),
+                SettingsSection::Network => (
+                    SharedString::from(nsh_core::t!("settings.network")),
+                    network::network_settings_surface().into_element(),
+                ),
+                SettingsSection::Data => (
+                    SharedString::from(nsh_core::t!("settings.data")),
+                    data::data_settings_surface().into_element(),
                 ),
                 SettingsSection::Extension(id) => {
                     let title = extensions

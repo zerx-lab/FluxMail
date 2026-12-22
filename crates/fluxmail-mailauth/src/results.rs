@@ -204,6 +204,7 @@ fn parse(value: &str) -> Option<ReportedAuthentication> {
         spf: None,
         dkim: Vec::new(),
         dmarc: None,
+        dmarc_domain: None,
     };
     for segment in segments {
         let mut tokens = split_outside_quotes(segment, char::is_whitespace)
@@ -256,7 +257,13 @@ fn parse(value: &str) -> Option<ReportedAuthentication> {
                     });
                 }
             }
-            "dmarc" if reported.dmarc.is_none() => reported.dmarc = verdict(&result),
+            "dmarc" if reported.dmarc.is_none() => {
+                reported.dmarc = verdict(&result);
+                reported.dmarc_domain = property("header.from")
+                    .map(|author| author.rsplit_once('@').map_or(author, |(_, host)| host))
+                    .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|domain| !domain.is_empty());
+            }
             _ => {}
         }
     }

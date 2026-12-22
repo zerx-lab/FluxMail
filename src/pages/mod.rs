@@ -48,11 +48,13 @@ pub(crate) use compose::{compose_standalone, ensure_compose_cache, mobile_compos
 pub(crate) use contacts::{contact_editor_overlay, contacts_surface, open_contacts, provide_book};
 pub(crate) use correspondence::standalone_mail_pages;
 pub(crate) use general::general_settings_surface;
-pub(crate) use mail::{mail_sidebar_surface, mail_surface};
+pub(crate) use mail::{block_sender_dialog, mail_sidebar_surface, mail_surface};
 pub(crate) use mail_list::mail_list_surface;
-pub(crate) use mail_reader::mail_reader_surface;
+pub(crate) use mail_reader::{clean_up_printed_pages, mail_reader_surface};
 pub(crate) use notifications::notifications_settings_surface;
-pub(crate) use settings::{over_pages, provide_over_pages, settings_tab_surface};
+pub(crate) use settings::{
+    certificate_review, over_pages, provide_over_pages, settings_tab_surface,
+};
 pub(crate) use tasks::task_bell;
 pub(crate) use translation::translation_settings_surface;
 pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};

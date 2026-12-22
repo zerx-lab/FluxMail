@@ -1,15 +1,19 @@
 //! Message actions shared by the reader toolbar, the list's context menu and
 //! a batch selection: tags, snooze and the "remind me if no reply" timer.
 
-use std::rc::Rc;
+use std::{future::Future, rc::Rc};
 
-use fluxmail_proto::{MessageId, MessageSummary};
+use fluxmail_proto::{MessageId, MessageSummary, sender_key};
 use nsh_core::prelude::*;
 
 use crate::{
+    commands::TriageAction,
     i18n::tr,
     pages::mail::labels::{LabelDialogs, TagRequest},
-    store::{Message, Store},
+    store::{
+        Message, Store,
+        triage::{senders_of, threads_of},
+    },
     ui::{self, Icon},
 };
 
@@ -17,6 +21,203 @@ use crate::{
 pub(crate) type Targets = Rc<dyn Fn() -> Vec<MessageSummary>>;
 
 type SnoozeOption = (&'static str, fn() -> Option<i64>);
+
+/// The locale key naming `action` as it applies to `messages`; `None` while
+/// it does not (tracked). Junk and the review of strangers are the list's.
+pub(crate) fn triage_label(
+    store: Store,
+    action: TriageAction,
+    messages: &[MessageSummary],
+) -> Option<&'static str> {
+    if messages.is_empty() {
+        return None;
+    }
+    match action {
+        TriageAction::Pin => Some(if messages.iter().all(|message| message.pinned) {
+            "triage.unpin"
+        } else {
+            "triage.pin"
+        }),
+        TriageAction::Aside => Some(if messages.iter().all(|message| message.set_aside) {
+            "triage.aside.back"
+        } else {
+            "triage.aside"
+        }),
+        TriageAction::Mute => Some(if messages.iter().all(|message| message.muted) {
+            "triage.unmute"
+        } else {
+            "triage.mute"
+        }),
+        TriageAction::Block => {
+            let policies = store.sender_policies();
+            let accounts = store.accounts();
+            senders_of(messages)
+                .iter()
+                .any(|sender| {
+                    policies.blocked.binary_search(sender).is_err()
+                        && !accounts
+                            .iter()
+                            .any(|account| sender_key(account.address.as_str()) == *sender)
+                })
+                .then_some("triage.block")
+        }
+        TriageAction::Junk | TriageAction::Review => None,
+    }
+}
+
+/// Runs `action` on `messages` as [`triage_label`] names it: pins, sets
+/// aside and mutes at once with an Undo, or asks about blocking.
+pub(crate) fn run_triage(store: Store, action: TriageAction, messages: &[MessageSummary]) {
+    // Only what changes is sent, so Undo leaves alone what was so before.
+    let ids = |has: fn(&MessageSummary) -> bool, on: bool| -> Vec<MessageId> {
+        messages
+            .iter()
+            .filter(|message| has(message) != on)
+            .map(|message| message.id)
+            .collect()
+    };
+    let counted = |one: &'static str, many: &'static str, count: usize| {
+        if count == 1 {
+            nsh_core::t!(one)
+        } else {
+            nsh_core::t!(many, count = count)
+        }
+    };
+    match action {
+        TriageAction::Pin => {
+            let on = !messages.iter().all(|message| message.pinned);
+            let ids = ids(|message| message.pinned, on);
+            let text = if on {
+                counted("triage.pin.done", "triage.pin.done_many", ids.len())
+            } else {
+                counted("triage.unpin.done", "triage.unpin.done_many", ids.len())
+            };
+            with_undo(store, text, on, move |on| store.set_pinned(ids.clone(), on));
+        }
+        TriageAction::Aside => {
+            let on = !messages.iter().all(|message| message.set_aside);
+            let ids = ids(|message| message.set_aside, on);
+            let text = if on {
+                counted("triage.aside.done", "triage.aside.done_many", ids.len())
+            } else {
+                counted(
+                    "triage.aside.back_done",
+                    "triage.aside.back_done_many",
+                    ids.len(),
+                )
+            };
+            with_undo(store, text, on, move |on| store.set_aside(ids.clone(), on));
+        }
+        TriageAction::Mute => {
+            let on = !messages.iter().all(|message| message.muted);
+            let changed: Vec<MessageSummary> = messages
+                .iter()
+                .filter(|message| message.muted != on)
+                .cloned()
+                .collect();
+            let threads = threads_of(&changed);
+            let text = if on {
+                counted("triage.mute.done", "triage.mute.done_many", threads.len())
+            } else {
+                counted(
+                    "triage.unmute.done",
+                    "triage.unmute.done_many",
+                    threads.len(),
+                )
+            };
+            with_undo(store, text, on, move |on| {
+                store.mute_threads(threads.clone(), on)
+            });
+        }
+        TriageAction::Block => store.ask_block(senders_of(messages)),
+        TriageAction::Junk | TriageAction::Review => {}
+    }
+}
+
+/// Sends what `change` makes of `on`, and offers the opposite as Undo.
+fn with_undo<F>(store: Store, text: String, on: bool, change: impl Fn(bool) -> F + 'static)
+where
+    F: Future<Output = Result<(), Message>> + 'static,
+{
+    let forward = change(on);
+    store.run_operation(async move {
+        match forward.await {
+            Ok(()) => store.notifications().offer_undo(text, move || {
+                let back = change(!on);
+                store.run_operation(async move {
+                    if let Err(error) = back.await {
+                        store.report("notifications.message_action", error);
+                    }
+                });
+            }),
+            Err(error) => store.report("notifications.message_action", error),
+        }
+    });
+}
+
+/// One triage action of a menu, named as it applies to `targets`.
+fn triage_item(
+    store: Store,
+    targets: &Targets,
+    glyph: Icon,
+    action: TriageAction,
+) -> impl IntoElement + use<> {
+    let named = Rc::clone(targets);
+    let able = Rc::clone(targets);
+    let acted = Rc::clone(targets);
+    ui::menu_item(
+        Some(glyph),
+        move || {
+            nsh_core::t!(triage_label(store, action, &named()).unwrap_or_else(|| action.label()))
+        },
+        move || run_triage(store, action, &untracked(|| acted())),
+    )
+    .disabled(move || triage_label(store, action, &able()).is_none())
+}
+
+/// Blocks the senders of `targets`, after asking.
+pub(crate) fn block_item(store: Store, targets: &Targets) -> impl IntoElement + use<> {
+    triage_item(store, targets, Icon::Ban, TriageAction::Block)
+}
+
+/// Moves messages between Outlook's Focused and Other; only while every
+/// target's account sorts its mail so.
+fn focused_item(store: Store, targets: &Targets) -> impl IntoElement {
+    let offered = Rc::clone(targets);
+    let targets = Rc::clone(targets);
+    when(
+        move || {
+            let messages = offered();
+            !messages.is_empty() && messages.iter().all(|message| message.focused.is_some())
+        },
+        move || {
+            let named = Rc::clone(&targets);
+            let acted = Rc::clone(&targets);
+            let focuses =
+                |messages: &[MessageSummary]| !messages.iter().all(|m| m.focused == Some(true));
+            ui::menu_item(
+                Some(Icon::Inbox),
+                move || {
+                    nsh_core::t!(if focuses(&named()) {
+                        "triage.focused"
+                    } else {
+                        "triage.other"
+                    })
+                },
+                move || {
+                    let messages = untracked(|| acted());
+                    let focused = focuses(&messages);
+                    let ids = messages.iter().map(|message| message.id).collect();
+                    store.run_operation(async move {
+                        if let Err(error) = store.set_focused(ids, focused).await {
+                            store.report("notifications.message_action", error);
+                        }
+                    });
+                },
+            )
+        },
+    )
+}
 
 /// The tags, snooze and reminder items for `targets` in a menu. The rows
 /// stay as the messages change (one is marked read, a sync ends), so an
@@ -34,6 +235,21 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
             || (!list.is_empty() && list.iter().all(|message| is_sent(store, message)))
     };
     view()
+        .child(triage_item(store, &targets, Icon::Pin, TriageAction::Pin))
+        .child(triage_item(
+            store,
+            &targets,
+            Icon::Layers,
+            TriageAction::Aside,
+        ))
+        .child(triage_item(
+            store,
+            &targets,
+            Icon::BellOff,
+            TriageAction::Mute,
+        ))
+        .child(focused_item(store, &targets))
+        .child(ui::menu_separator())
         .child(ui::submenu(
             Some(Icon::Tag),
             move || nsh_core::t!("mail.action.tags"),

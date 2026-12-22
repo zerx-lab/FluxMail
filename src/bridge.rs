@@ -303,7 +303,7 @@ pub fn AppearanceSettingsModule() -> impl IntoElement {
     pages::appearance_settings_surface()
 }
 
-/// Standalone macOS incoming mail notifications settings module.
+/// Standalone new mail alert settings module.
 #[component]
 pub fn NotificationsSettingsModule() -> impl IntoElement {
     pages::notifications_settings_surface()
@@ -904,6 +904,10 @@ impl FluxMailNav {
             Some("appearance") => SettingsSection::Appearance,
             Some("notifications") => SettingsSection::Notifications,
             Some("translation") => SettingsSection::Translation,
+            Some("triage") => SettingsSection::Triage,
+            Some("security") => SettingsSection::Security,
+            Some("network") => SettingsSection::Network,
+            Some("data") => SettingsSection::Data,
             Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
         };
         with_active_app(|app| app.nav.open_settings(target))

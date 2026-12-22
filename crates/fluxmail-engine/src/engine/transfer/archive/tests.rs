@@ -1,13 +1,345 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    ArchiveFormat, Command, ExportReport, MailboxRole, MessageFlags, MessageId, Query, Response,
+    ArchiveFormat, Auth, Command, Event, ExportReport, ImportReport, MailboxRole, MessageFlags,
+    MessageFormat, MessageId, Pop3Retention, Pop3Settings, Query, Response, ServerSettings,
 };
 
-use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread};
+use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread, import, pending_kinds};
 use crate::engine::rig::{Rig, server};
-use crate::testing::{Call, FakeFiles, Fixture, MemoryStorage, unseen};
-use crate::{Engine, FileEntry, FileError, FileWriter, Files, Storage};
+use crate::testing::{Call, FakeFiles, Fixture, MemoryStorage, imap_settings, unseen};
+use crate::{Engine, FileEntry, FileError, FileErrorKind, FileWriter, Files, Storage};
+
+/// A file system that reads `left` more files, then fails until it is set
+/// again.
+#[derive(Clone)]
+struct FailingReads {
+    files: FakeFiles,
+    left: Arc<Mutex<usize>>,
+}
+
+impl Files for FailingReads {
+    fn join(&self, dir: &str, name: &str) -> String {
+        self.files.join(dir, name)
+    }
+
+    fn create_dir_all(&self, path: &str) -> Result<(), FileError> {
+        self.files.create_dir_all(path)
+    }
+
+    fn create(&self, path: &str) -> Result<Box<dyn FileWriter>, FileError> {
+        self.files.create(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
+        self.files.rename(from, to)
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<FileEntry>, FileError> {
+        self.files.list(dir)
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>, FileError> {
+        let mut left = self.left.lock().unwrap();
+        *left = left
+            .checked_sub(1)
+            .ok_or_else(|| FileError::new(FileErrorKind::Io, "the disk is gone"))?;
+        self.files.read(path)
+    }
+}
+
+fn with_id(id: &str, subject: &str) -> String {
+    format!(
+        "From: ada@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nDate: Mon, 01 Dec 2025 00:00:00 +0000\r\n\r\nHello\r\n"
+    )
+}
+
+/// The reports of the imports `run` does.
+fn imports(engine: &Engine, run: impl FnOnce()) -> Vec<ImportReport> {
+    let events = engine.subscribe();
+    run();
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::MailImported(report) => Some(report),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_rest() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let imap = imap_settings();
+    fx.storage
+        .clone()
+        .set_account_settings(
+            account,
+            &ServerSettings::Pop3(Pop3Settings {
+                incoming: imap.incoming,
+                outgoing: imap.outgoing,
+                username: imap.username,
+                auth: Auth::Password,
+                retention: Pop3Retention::Keep,
+                sieve: None,
+            }),
+        )
+        .unwrap();
+    let mailbox = fx
+        .storage
+        .clone()
+        .create_local_mailbox(account, vec!["Kept".to_owned()], MailboxRole::Archive)
+        .unwrap()
+        .mailbox
+        .id;
+    for index in 0..50 {
+        fx.files.put(
+            &format!("box/cur/{index:02}.M:2,S"),
+            with_id(&format!("{index}@x"), &format!("Mail {index}")).as_bytes(),
+        );
+    }
+    let files = FailingReads {
+        files: fx.files.clone(),
+        left: Arc::new(Mutex::new(25)),
+    };
+    let mut services = fx.services();
+    services.files = Box::new(files.clone());
+    let engine = Engine::new(services, crate::testing::manual_sync(50));
+    let run = || {
+        engine.execute(Command::ImportMaildir {
+            mailbox,
+            path: "box".to_owned(),
+        })
+    };
+
+    let reports = imports(&engine, || run().unwrap());
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!((report.stored, report.skipped), (20, 0));
+    assert!(report.failure.is_some());
+    assert_eq!(fx.storage.listing(mailbox).len(), 20);
+
+    // Nothing was stored or skipped this time: the failure is the answer.
+    let reports = imports(&engine, || assert!(run().is_err()));
+    assert_eq!(reports, []);
+
+    *files.left.lock().unwrap() = usize::MAX;
+    let reports = imports(&engine, || run().unwrap());
+    assert_eq!(
+        reports,
+        [ImportReport {
+            account,
+            mailbox: Some(mailbox),
+            stored: 30,
+            skipped: 20,
+            unconfirmed: 0,
+            failure: None,
+        }]
+    );
+    let mut subjects: Vec<_> = fx
+        .storage
+        .listing(mailbox)
+        .into_iter()
+        .map(|message| message.subject)
+        .collect();
+    subjects.sort_unstable();
+    subjects.dedup();
+    assert_eq!(subjects.len(), 50);
+    assert_eq!(fx.storage.listing(mailbox).len(), 50);
+}
+
+#[test]
+fn a_message_is_a_duplicate_only_by_its_id_in_the_same_folder() {
+    let rig = Rig::new(server());
+    let inbox = rig.mailbox("INBOX").id;
+    let archive = rig.mailbox("Archive").id;
+    let before = (rig.messages(inbox).len(), rig.messages(archive).len());
+    let entry = |raw: &str| format!("From a@x Mon Dec  1 00:00:00 2025\r\n{raw}\r\n");
+    let bare = String::from_utf8(PLAIN.to_vec()).unwrap();
+    // One id three times in the file, once with another content, and two
+    // messages without one.
+    let file = [
+        entry(&with_id("one@x", "One")),
+        entry(&with_id("one@x", "One")),
+        entry(&with_id("one@x", "One again")),
+        entry(&bare),
+        entry(&bare),
+    ]
+    .concat();
+    let run = |mailbox| {
+        imports(&rig.engine, || {
+            import(&rig.engine, mailbox, MessageFormat::Mbox, file.as_bytes()).unwrap();
+        })
+        .into_iter()
+        .map(|report| (report.stored, report.skipped))
+        .collect::<Vec<_>>()
+    };
+
+    // No upload gets through, so the copies stay waiting for the server.
+    rig.fx.server.put_off(Some(|call| {
+        matches!(call, Call::Append { .. } | Call::AppendMany { .. })
+    }));
+    assert_eq!(run(inbox), [(4, 1)]);
+    // The copy still waiting for the server counts as there.
+    assert_eq!(pending_kinds(&rig.engine).len(), 1);
+    assert_eq!(run(inbox), [(2, 3)]);
+    assert_eq!(run(archive), [(4, 1)]);
+    assert_eq!(rig.messages(inbox).len(), before.0 + 6);
+    assert_eq!(rig.messages(archive).len(), before.1 + 4);
+
+    // All of it is there: nothing is stored, and that is no failure.
+    let only = entry(&with_id("one@x", "One"));
+    let reports = imports(&rig.engine, || {
+        import(&rig.engine, inbox, MessageFormat::Mbox, only.as_bytes()).unwrap();
+    });
+    assert_eq!((reports[0].stored, reports[0].skipped), (0, 1));
+    assert_eq!(reports[0].failure, None);
+}
+
+#[test]
+fn a_message_whose_text_is_on_the_server_is_held_when_its_content_agrees() {
+    let undated = |subject: &str| {
+        format!("From: ada@example.org\r\nSubject: {subject}\r\nMessage-ID: <two@x>\r\n\r\nHi\r\n")
+    };
+    let fx = server();
+    fx.server
+        .deliver_raw("INBOX", with_id("one@x", "One").as_bytes(), unseen());
+    fx.server
+        .deliver_raw("INBOX", undated("Two").as_bytes(), unseen());
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    for message in rig.messages(inbox) {
+        assert_eq!(rig.fx.storage.message_body(message.id).unwrap(), None);
+    }
+    let run = |raw: &str| {
+        let reports = imports(&rig.engine, || {
+            import(&rig.engine, inbox, MessageFormat::Eml, raw.as_bytes()).unwrap();
+        });
+        (reports[0].stored, reports[0].skipped)
+    };
+
+    assert_eq!(run(&with_id("one@x", "One")), (0, 1));
+    assert_eq!(run(&undated("Two")), (0, 1));
+    // The same id, but each differs in one thing.
+    let one = with_id("one@x", "One");
+    for other in [
+        with_id("one@x", "[list] One"),
+        one.replace("ada@", "list@"),
+        one.replace("01 Dec", "02 Dec"),
+        undated("Two").replace("Hi", "Hi, all"),
+    ] {
+        assert_eq!(run(&other), (1, 0), "{other}");
+        assert_eq!(run(&other), (0, 1), "{other}");
+    }
+}
+
+#[test]
+fn a_message_with_a_footer_more_than_the_one_on_the_server_comes_in() {
+    let fx = server();
+    let original = with_id("one@x", "One");
+    fx.server
+        .deliver_raw("INBOX", original.as_bytes(), unseen());
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let held = rig.id_of(inbox, "One");
+    assert_eq!(rig.fx.storage.message_body(held).unwrap(), None);
+
+    let copy = format!("{original}-- \r\nThe list\r\n");
+    let reports = imports(&rig.engine, || {
+        import(&rig.engine, inbox, MessageFormat::Eml, copy.as_bytes()).unwrap();
+    });
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!(
+        (report.stored, report.skipped, report.unconfirmed),
+        (1, 0, 0)
+    );
+}
+
+/// Imports five messages that the inbox holds, their content still on the
+/// server, while the server fails to give it as `fail` sets up. Returns what
+/// the import stored, skipped and could not compare, and how often the
+/// server was asked for a message.
+fn import_uncomparable(fail: impl FnOnce(&Fixture)) -> ((u32, u32, u32), usize) {
+    let fx = server();
+    let messages: Vec<String> = (0..5)
+        .map(|index| with_id(&format!("{index}@x"), &format!("Mail {index}")))
+        .collect();
+    for raw in &messages {
+        fx.server.deliver_raw("INBOX", raw.as_bytes(), unseen());
+    }
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    fail(&rig.fx);
+    rig.fx.server.clear_calls();
+    let file: String = messages
+        .iter()
+        .map(|raw| format!("From a@x Mon Dec  1 00:00:00 2025\r\n{raw}\r\n"))
+        .collect();
+    let reports = imports(&rig.engine, || {
+        import(&rig.engine, inbox, MessageFormat::Mbox, file.as_bytes()).unwrap();
+    });
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!(report.failure, None);
+    assert_eq!(rig.messages(inbox).len(), 10);
+    (
+        (report.stored, report.skipped, report.unconfirmed),
+        rig.fx.server.raw_fetches(),
+    )
+}
+
+#[test]
+fn messages_that_cannot_be_compared_come_in_and_are_counted() {
+    // Offline: no session gets as far as asking.
+    let (counts, _) = import_uncomparable(|fx| fx.server.set_unreachable(true));
+    assert_eq!(counts, (5, 0, 5));
+
+    // The server answers for each message, so each is asked for.
+    let (counts, asked) = import_uncomparable(|fx| {
+        fx.server.refuse(|call| matches!(call, Call::FetchRaw(_)));
+    });
+    assert_eq!((counts, asked), ((5, 0, 5), 5));
+}
+
+#[test]
+fn an_import_stops_asking_a_server_that_keeps_giving_no_answer() {
+    let (counts, asked) = import_uncomparable(|fx| {
+        fx.server
+            .put_off(Some(|call| matches!(call, Call::FetchRaw(_))));
+    });
+    assert_eq!((counts, asked), ((5, 0, 5), 2));
+}
+
+#[test]
+fn a_message_exported_from_a_folder_is_not_imported_into_it_again() {
+    let fx = server();
+    let raw = with_id("one@x", "One").replace("Hello", "From here on\r\n>From there");
+    fx.server
+        .deliver_raw("INBOX", raw.as_bytes(), everything_but_unread());
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let messages: Vec<_> = rig
+        .messages(inbox)
+        .into_iter()
+        .filter(|message| message.subject == "One")
+        .map(|message| message.id)
+        .collect();
+    let file = rig
+        .engine
+        .export_messages(&messages, MessageFormat::Mbox)
+        .unwrap();
+    // Reading the message for the export stored its text.
+    assert!(rig.fx.storage.message_body(messages[0]).unwrap().is_some());
+
+    let reports = imports(&rig.engine, || {
+        import(&rig.engine, inbox, MessageFormat::Mbox, &file.0).unwrap();
+    });
+    assert_eq!((reports[0].stored, reports[0].skipped), (0, 1));
+}
 
 /// A file system where the messages `doomed` are deleted from `storage` as
 /// the first message of an export is written.

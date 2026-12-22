@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use fluxmail_engine::{AddressBookSession, Login, RemoteError, StoreConnector, StoreSession};
 use fluxmail_net::Network;
+use fluxmail_proto::JmapAccount;
 
 use crate::api::protocol;
 use crate::client::JmapSession;
 use crate::contacts::ContactSession;
 use crate::gate::Registry;
 use crate::http::Http;
-use crate::session::{Session, session_url};
+use crate::session::{self, Session, session_url};
 
 /// Opens JMAP sessions (RFC 8620, 8621) over HTTPS.
 ///
@@ -72,6 +73,11 @@ impl StoreConnector for JmapConnector {
         Ok(Box::new(self.open(endpoint, login, account)?))
     }
 
+    fn accounts(&self, endpoint: &str, login: &Login<'_>) -> Result<Vec<JmapAccount>, RemoteError> {
+        let (http, url) = self.http(endpoint, login)?;
+        session::accounts(&http.get_json(&url)?)
+    }
+
     /// The account's contacts (RFC 9610), on the same server and sign-in.
     fn address_book(
         &self,
@@ -85,12 +91,8 @@ impl StoreConnector for JmapConnector {
 }
 
 impl JmapConnector {
-    fn open(
-        &self,
-        endpoint: &str,
-        login: &Login<'_>,
-        account: Option<&str>,
-    ) -> Result<JmapSession, RemoteError> {
+    /// The client that signs in with `login`, and the session resource.
+    fn http(&self, endpoint: &str, login: &Login<'_>) -> Result<(Http, String), RemoteError> {
         let url = session_url(endpoint);
         if self.https_only
             && !url
@@ -101,7 +103,16 @@ impl JmapConnector {
                 "a JMAP server is reached over HTTPS only, not {endpoint}"
             )));
         }
-        let http = Http::new(&self.network, login, self.https_only)?;
+        Ok((Http::new(&self.network, login, self.https_only)?, url))
+    }
+
+    fn open(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+        account: Option<&str>,
+    ) -> Result<JmapSession, RemoteError> {
+        let (http, url) = self.http(endpoint, login)?;
         let session = Session::fetch(&http, &url, account)?;
         // The server limits requests and uploads per user: the sessions of
         // one account share the limits.

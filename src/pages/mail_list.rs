@@ -8,26 +8,33 @@ use std::{
 
 mod batch;
 mod conversation;
+mod groups;
+mod pins;
 mod split;
+mod swipes;
 
 pub(super) use conversation::conversation;
+pub(super) use groups::LAYOUTS as INBOX_LAYOUTS;
 use split::ReaderSplit;
 pub(super) use split::{reader_handle, reader_in_front, split_options, split_reader_surface};
+pub(super) use swipes::action_label as swipe_label;
 
 use fluxmail_proto::{
     AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
     Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
-    SavedSearchId, SearchCursor, SyncState,
+    SavedSearchId, Screening, SearchCursor, SyncState,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
 
 use crate::{
-    commands::{ListTarget, MailTargets},
+    commands::{ListTarget, MailTargets, TriageAction},
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
-    store::{ColumnLayout, Load, Message, Store, text_search, use_preferences, use_store},
+    store::{
+        ColumnLayout, InboxLayout, Load, Message, Store, text_search, use_preferences, use_store,
+    },
     ui::{self, ButtonSize, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
 };
 
@@ -99,65 +106,64 @@ enum RowChange<'a> {
     Update(&'a MessageSummary),
 }
 
+/// What an event says about listed messages, for every place that shows
+/// some.
+enum Patch<'a> {
+    AccountRemoved(AccountId),
+    Folders(AccountId, &'a [Folder]),
+    Removed(HashSet<MessageId>),
+    Upserted(HashMap<MessageId, &'a MessageSummary>),
+}
+
+impl<'a> Patch<'a> {
+    fn of(event: &'a Event) -> Option<Self> {
+        Some(match event {
+            Event::AccountRemoved { id } => Self::AccountRemoved(*id),
+            Event::MailboxesChanged { account, mailboxes } => Self::Folders(*account, mailboxes),
+            Event::MessagesRemoved { ids } => Self::Removed(ids.iter().copied().collect()),
+            Event::MessagesUpserted(rows) => {
+                Self::Upserted(rows.iter().map(|row| (row.id, row)).collect())
+            }
+            _ => return None,
+        })
+    }
+
+    /// What becomes of `row`, which `source` lists.
+    fn change(&self, store: Store, source: &Source, row: &MessageSummary) -> RowChange<'a> {
+        let removed = match self {
+            Self::AccountRemoved(id) => row.account == *id,
+            Self::Folders(account, folders) => {
+                row.account == *account
+                    && !folders
+                        .iter()
+                        .any(|folder| folder.id == row.mailbox && source.includes_folder(folder))
+            }
+            Self::Removed(ids) => ids.contains(&row.id),
+            Self::Upserted(rows) => {
+                return match rows.get(&row.id) {
+                    Some(&new) if new == row => RowChange::Keep,
+                    Some(&new) if source.still_lists(store, row.mailbox, new) => {
+                        RowChange::Update(new)
+                    }
+                    Some(_) => RowChange::Remove,
+                    None => RowChange::Keep,
+                };
+            }
+        };
+        if removed {
+            RowChange::Remove
+        } else {
+            RowChange::Keep
+        }
+    }
+}
+
 impl Page {
     /// Reflect changes to the visible prefix immediately. A fresh query fills
     /// any holes and finds new matches, including changes to the search index.
     fn apply(&self, store: Store, event: &Event) -> Option<Self> {
-        let remove_if = |remove| {
-            if remove {
-                RowChange::Remove
-            } else {
-                RowChange::Keep
-            }
-        };
-        match event {
-            Event::AccountRemoved { id } => self.patch_rows(|row| remove_if(row.account == *id)),
-            Event::MailboxesChanged { account, mailboxes } => self.patch_rows(|row| {
-                remove_if(
-                    row.account == *account
-                        && !mailboxes.iter().any(|folder| {
-                            folder.id == row.mailbox && self.source.includes_folder(folder)
-                        }),
-                )
-            }),
-            Event::MessagesRemoved { ids } => {
-                let ids: HashSet<_> = ids.iter().copied().collect();
-                self.patch_rows(|row| remove_if(ids.contains(&row.id)))
-            }
-            Event::MessagesUpserted(upserts) => {
-                let upserts: HashMap<_, _> = upserts.iter().map(|row| (row.id, row)).collect();
-                let mut mailboxes = None;
-                self.patch_rows(|row| {
-                    let Some(&new) = upserts.get(&row.id) else {
-                        return RowChange::Keep;
-                    };
-                    if new == row {
-                        return RowChange::Keep;
-                    }
-                    let keeps_snoozed =
-                        matches!(self.source, Source::Search(..) | Source::SmartFolder(_))
-                            || matches!(
-                                self.source,
-                                Source::Mailbox(MessageScope::View(MailView::Snoozed))
-                            );
-                    if !keeps_snoozed && new.snoozed_until.is_some() {
-                        return RowChange::Remove;
-                    }
-                    if new.mailbox != row.mailbox
-                        && !mailboxes
-                            .get_or_insert_with(|| store.mailboxes())
-                            .iter()
-                            .any(|folder| {
-                                folder.id == new.mailbox && self.source.includes_folder(folder)
-                            })
-                    {
-                        return RowChange::Remove;
-                    }
-                    RowChange::Update(new)
-                })
-            }
-            _ => None,
-        }
+        let patch = Patch::of(event)?;
+        self.patch_rows(|row| patch.change(store, &self.source, row))
     }
 
     fn patch_rows<'a>(
@@ -204,11 +210,103 @@ impl Source {
             Self::Mailbox(MessageScope::Mailbox(id)) => folder.id == *id,
             Self::Mailbox(MessageScope::Role(role)) => folder.role == *role,
             Self::Mailbox(MessageScope::Gmail { all, .. }) => folder.id == *all,
+            Self::Mailbox(MessageScope::View(MailView::Category(_) | MailView::Screened)) => {
+                folder.role == MailboxRole::Inbox
+            }
             Self::Mailbox(MessageScope::View(_)) => folder.selectable,
             Self::Archives(sources) => sources.iter().any(|source| source.id() == folder.id),
             Self::Empty(_) => false,
             Self::Search(_, account) => account.is_none_or(|id| folder.account == id),
             Self::SmartFolder(_) => true,
+        }
+    }
+
+    /// Whether it lists whole folders, so any message of them belongs in it.
+    fn lists_folders(&self) -> bool {
+        matches!(
+            self,
+            Self::Mailbox(MessageScope::Mailbox(_) | MessageScope::Role(_)) | Self::Archives(_)
+        )
+    }
+
+    /// Whether a message filed in another folder leaves it.
+    fn drops_filed(&self) -> bool {
+        self.lists_folders()
+            || matches!(
+                self,
+                Self::Mailbox(MessageScope::View(MailView::Category(_)))
+            )
+    }
+
+    /// The scopes to ask for all it lists; none for a search.
+    fn scopes(&self) -> Vec<MessageScope> {
+        match self {
+            Self::Mailbox(scope) => vec![*scope],
+            Self::Archives(sources) => sources.iter().map(|source| source.scope()).collect(),
+            Self::Empty(_) | Self::Search(..) | Self::SmartFolder(_) => Vec::new(),
+        }
+    }
+
+    /// Whether `new`, listed here until now from the folder `was`, still is.
+    fn still_lists(&self, store: Store, was: MailboxId, new: &MessageSummary) -> bool {
+        let keeps_snoozed = matches!(
+            self,
+            Self::Search(..)
+                | Self::SmartFolder(_)
+                | Self::Mailbox(MessageScope::View(MailView::Snoozed))
+        );
+        (keeps_snoozed || new.snoozed_until.is_none())
+            && self.keeps(store, new)
+            && (new.mailbox == was
+                || store
+                    .managed_folder(new.mailbox)
+                    .is_some_and(|folder| self.includes_folder(&folder)))
+    }
+
+    /// Whether pinned messages get a section over its other rows.
+    fn has_pinned_section(&self) -> bool {
+        self.lists_folders()
+            || matches!(
+                self,
+                Self::Mailbox(
+                    MessageScope::Gmail { .. }
+                        | MessageScope::View(
+                            MailView::Everything
+                                | MailView::Starred
+                                | MailView::Important
+                                | MailView::Category(_)
+                                | MailView::Tag(_)
+                        )
+                )
+            )
+    }
+
+    /// Whether `row` still belongs here as far as it being pinned, set aside
+    /// or its sender go, by the engine's rules: All Mail, junk and trash
+    /// list what is set aside, and only an inbox keeps screened mail out.
+    fn keeps(&self, store: Store, row: &MessageSummary) -> bool {
+        let clear = row.screening == Screening::Clear;
+        match self {
+            Self::Search(..) | Self::SmartFolder(_) | Self::Empty(_) => true,
+            Self::Mailbox(MessageScope::View(view)) => match view {
+                MailView::Everything | MailView::Snoozed => true,
+                MailView::SetAside => row.set_aside,
+                MailView::Pinned => row.pinned && !row.set_aside && clear,
+                MailView::Screened => row.screening == Screening::Held && !row.set_aside,
+                _ => !row.set_aside && clear,
+            },
+            Self::Mailbox(_) | Self::Archives(_) => {
+                if !row.set_aside && clear {
+                    return true;
+                }
+                let role = store.managed_folder(row.mailbox).map(|folder| folder.role);
+                (!row.set_aside
+                    || matches!(
+                        role,
+                        Some(MailboxRole::All | MailboxRole::Junk | MailboxRole::Trash)
+                    ))
+                    && (clear || role != Some(MailboxRole::Inbox))
+            }
         }
     }
 }
@@ -217,6 +315,29 @@ impl Source {
 struct Snapshot {
     revision: u64,
     page: Rc<Page>,
+}
+
+/// The message being read and the rows around it, to know its neighbours
+/// once it is gone.
+struct Trail {
+    source: Source,
+    rows: Rc<[MessageId]>,
+    open: MessageId,
+}
+
+impl Trail {
+    /// The row to go on with once the open one left: the next that `stays`,
+    /// else the one before.
+    fn neighbour(&self, stays: impl Fn(MessageId) -> bool) -> Option<MessageId> {
+        let at = self.rows.iter().position(|id| *id == self.open)?;
+        let (earlier, rest) = self.rows.split_at(at);
+        let stays = |id: &&MessageId| stays(**id);
+        rest.iter()
+            .skip(1)
+            .find(stays)
+            .or_else(|| earlier.iter().rev().find(stays))
+            .copied()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -235,7 +356,15 @@ pub(super) struct MailList {
     scroll_target: Signal<Option<MessageId>>,
     page: Resource<(), Message>,
     displayed: Memo<Option<Rc<Page>>>,
+    /// The messages of the pinned section, folded away or not.
+    pinned: Memo<Vec<Rc<MessageSummary>>>,
     visible: Memo<Vec<Rc<MessageSummary>>>,
+    /// Whether it lists an inbox.
+    inbox: Memo<bool>,
+    /// What the inbox lists while it is laid out in groups, and how.
+    grouped: Memo<Option<(MessageScope, InboxLayout)>>,
+    /// The messages the groups show, in their order.
+    grouped_rows: Signal<Vec<Rc<MessageSummary>>>,
     batch: batch::Selection,
 }
 
@@ -394,24 +523,61 @@ impl MailList {
                 active_page.set(None);
             }
         });
+        let grouped_rows = signal(Vec::<Rc<MessageSummary>>::new());
+        // The message being read that just left the list, and what the last
+        // event took from it: neither is a neighbour to go on with.
+        let gone = stored(None::<MessageId>);
+        let taken = stored(HashSet::<MessageId>::new());
         let subscription = store.subscribe_events(move |event| {
+            selection_batch.archiving.follow(event);
+            let left: Option<HashSet<MessageId>> = match event {
+                Event::MessagesUpserted(rows) => Some(source.with_untracked(|source| {
+                    rows.iter()
+                        .filter(|row| {
+                            !source.still_lists(store, row.mailbox, row)
+                                || store
+                                    .managed_folder(row.mailbox)
+                                    .is_none_or(|folder| !source.includes_folder(&folder))
+                        })
+                        .map(|row| row.id)
+                        .collect()
+                })),
+                Event::MessagesRemoved { ids } => Some(ids.iter().copied().collect()),
+                _ => None,
+            };
+            if let Some(left) = left {
+                taken.replace(left);
+            }
             // History can point outside this folder or its loaded prefix. Keep
             // the reader current without changing the mailbox or its cursor.
             if let Some(open) = detached.get_untracked() {
+                let id = open.id;
+                let close = move || {
+                    gone.replace(Some(id));
+                    detached.set(None);
+                };
                 match event {
                     Event::MessagesUpserted(rows) => {
                         if let Some(row) = rows.iter().find(|row| row.id == open.id) {
-                            detached
-                                .set((row.mailbox == open.mailbox).then(|| Rc::new(row.clone())));
+                            // One opened from the groups goes as its row does.
+                            let grouped = grouped_rows
+                                .with_untracked(|rows| rows.iter().any(|row| row.id == open.id));
+                            if row.mailbox == open.mailbox
+                                && !(grouped && taken.with(|taken| taken.contains(&open.id)))
+                            {
+                                detached.set(Some(Rc::new(row.clone())));
+                            } else {
+                                close();
+                            }
                         }
                     }
-                    Event::MessagesRemoved { ids } if ids.contains(&open.id) => detached.set(None),
-                    Event::AccountRemoved { id } if *id == open.account => detached.set(None),
+                    Event::MessagesRemoved { ids } if ids.contains(&open.id) => close(),
+                    Event::AccountRemoved { id } if *id == open.account => close(),
                     Event::MailboxesChanged { account, mailboxes }
                         if *account == open.account
                             && !mailboxes.iter().any(|folder| folder.id == open.mailbox) =>
                     {
-                        detached.set(None);
+                        close();
                     }
                     _ => {}
                 }
@@ -561,9 +727,53 @@ impl MailList {
                 Ok(Rc::new(row))
             },
         );
+        let pins = pins::Pins::follow(store, source);
+        let pinned = computed(move || {
+            let current_filter = filter.get();
+            let selected_id = selection.get();
+            let mut rows =
+                displayed.with(|page| source.with(|source| pins.of(source, page.as_deref())));
+            rows.retain(|row| selected_id == Some(row.id) || current_filter.matches(row));
+            rows
+        });
+        let inbox = computed(move || {
+            source.with(|source| match source {
+                Source::Mailbox(
+                    MessageScope::Role(MailboxRole::Inbox)
+                    | MessageScope::View(MailView::Category(_)),
+                ) => true,
+                Source::Mailbox(MessageScope::Mailbox(_)) => folder.with(|folder| {
+                    folder
+                        .as_ref()
+                        .is_some_and(|folder| folder.role == MailboxRole::Inbox)
+                }),
+                _ => false,
+            })
+        });
+        let grouped = computed(move || {
+            let layout = prefs.inbox_layout();
+            let Source::Mailbox(scope) = source.get() else {
+                return None;
+            };
+            // The categories are every account's together, so one account's
+            // inbox stays a list, and a category itself needs no groups.
+            let fits = match layout {
+                InboxLayout::List => false,
+                InboxLayout::Categories => scope == MessageScope::Role(MailboxRole::Inbox),
+                InboxLayout::Senders | InboxLayout::Domains => inbox.get(),
+            };
+            (fits && filter.get() == Filter::All).then_some((scope, layout))
+        });
+        // Rows picked in the list must not take commands while another
+        // layout hides them, wherever the layout was changed.
+        effect(move || {
+            grouped.with(|_| ());
+            selection_batch.clear();
+        });
         let visible = computed(move || {
             let current_filter = filter.get();
             let selected_id = selection.get();
+            let folded = prefs.pinned_folded();
             displayed.with(|page| {
                 let rows = page.as_ref().map_or(&[][..], |page| page.rows.as_slice());
                 // In list-only mode a notification's exact destination must
@@ -574,18 +784,29 @@ impl MailList {
                     .is_some_and(ColumnLayout::mail_list_only)
                     .then(|| detached.get())
                     .flatten();
-                let pinned = destination.as_ref().map(|target| target.id);
-                destination
-                    .into_iter()
-                    .chain(
-                        rows.iter()
-                            .filter(|row| {
-                                pinned != Some(row.id)
-                                    && (selected_id == Some(row.id) || current_filter.matches(row))
-                            })
-                            .cloned(),
-                    )
-                    .collect()
+                let target = destination.as_ref().map(|target| target.id);
+                pinned.with(|pinned| {
+                    let section: HashSet<_> = pinned.iter().map(|row| row.id).collect();
+                    destination
+                        .into_iter()
+                        .chain(
+                            pinned
+                                .iter()
+                                .filter(|row| !folded && target != Some(row.id))
+                                .cloned(),
+                        )
+                        .chain(
+                            rows.iter()
+                                .filter(|row| {
+                                    target != Some(row.id)
+                                        && !section.contains(&row.id)
+                                        && (selected_id == Some(row.id)
+                                            || current_filter.matches(row))
+                                })
+                                .cloned(),
+                        )
+                        .collect()
+                })
             })
         });
         let list = Self {
@@ -603,7 +824,11 @@ impl MailList {
             scroll_target,
             page,
             displayed,
+            pinned,
             visible,
+            inbox,
+            grouped,
+            grouped_rows,
             batch: selection_batch,
         };
         // A row removed from the current page (moved, deleted, or gone with
@@ -612,34 +837,87 @@ impl MailList {
             let Some(selected) = selection.get() else {
                 return;
             };
-            let gone = displayed.with(|page| {
+            let left = displayed.with(|page| {
                 page.as_ref()
                     .is_some_and(|page| !page.rows.iter().any(|row| row.id == selected))
-            });
-            if gone {
+            }) && !pinned.with(|rows| rows.iter().any(|row| row.id == selected));
+            if left {
+                gone.replace(Some(selected));
                 list.set_selection(None);
             }
         });
-        // Auto-select the first loaded message on desktop so the reader pane
-        // shows content immediately without requiring an extra click. Mark it
-        // as auto-selected so unread mail is not silently marked read until
-        // the user explicitly selects it.
+        let order = computed(move || -> Rc<[MessageId]> {
+            let ids = |rows: &Vec<Rc<MessageSummary>>| rows.iter().map(|row| row.id).collect();
+            if grouped.with(Option::is_some) {
+                grouped_rows.with(ids)
+            } else {
+                visible.with(ids)
+            }
+        });
+        // Once the message being read is dealt with, the desktops go on with
+        // the one beside it, and a phone goes back to the list. With nothing
+        // open, the desktops show the first loaded message, so the reader
+        // pane has content without an extra click. Either way it is marked
+        // as auto-selected: unread mail is not silently marked read until
+        // the person selects it.
+        let trail = stored(None::<Trail>);
         effect(move || {
-            if !is_desktop()
-                || list.mail_list_only()
-                || nav.pending_message().is_some()
-                || selection.get().is_some()
-                || detached.with(Option::is_some)
-            {
+            let rows = order.get();
+            let here = source.get();
+            let open = detached
+                .with(|open| open.as_ref().map(|open| open.id))
+                .or_else(|| selection.get());
+            if let Some(open) = open {
+                trail.with(|trail| {
+                    // Its row can go before it is closed: its place is known
+                    // from the rows until then.
+                    if rows.contains(&open) || trail.as_ref().is_none_or(|trail| trail.open != open)
+                    {
+                        *trail = Some(Trail {
+                            source: here,
+                            rows,
+                            open,
+                        });
+                    }
+                });
                 return;
             }
-            let first = visible.with(|rows| rows.first().map(|row| row.id));
-            if let Some(id) = first {
-                batch(|| {
-                    auto_selected.set(true);
-                    selection.set(Some(id));
-                });
+            let dealt_with = gone.replace(None);
+            let trail = trail
+                .replace(None)
+                .filter(|trail| Some(trail.open) == dealt_with && trail.source == here);
+            if !is_desktop() {
+                if trail.is_some() && untracked(|| nav.columns()) == ColumnVisibility::DetailOnly {
+                    nav.show_message_list();
+                }
+                return;
             }
+            if list.mail_list_only() || nav.pending_message().is_some() {
+                return;
+            }
+            let next = trail.and_then(|trail| {
+                let shown: HashSet<_> = rows.iter().copied().collect();
+                trail.neighbour(|id| {
+                    id != trail.open
+                        && shown.contains(&id)
+                        && !taken.with(|taken| taken.contains(&id))
+                })
+            });
+            let next = next.or_else(|| visible.with(|rows| rows.first().map(|row| row.id)));
+            let Some(id) = next else {
+                return;
+            };
+            batch(|| {
+                auto_selected.set(true);
+                if visible.with_untracked(|rows| rows.iter().any(|row| row.id == id)) {
+                    selection.set(Some(id));
+                } else {
+                    detached.set(
+                        grouped_rows
+                            .with_untracked(|rows| rows.iter().find(|row| row.id == id).cloned()),
+                    );
+                }
+            });
         });
         effect(move || {
             let Some(target) = nav.pending_message() else {
@@ -810,10 +1088,30 @@ impl MailList {
             if let Some(message) = self.detached.get() {
                 return Some(message);
             }
-            let id = self.selection.get()?;
-            self.visible
-                .with(|rows| rows.iter().find(|row| row.id == id).cloned())
+            self.find(self.selection.get()?)
         })
+    }
+
+    /// The listed message `id`, in a folded section too (tracked).
+    fn find(self, id: MessageId) -> Option<Rc<MessageSummary>> {
+        let known = |rows: &Vec<Rc<MessageSummary>>| rows.iter().find(|row| row.id == id).cloned();
+        self.visible.with(known).or_else(|| self.pinned.with(known))
+    }
+
+    /// What a triage command acts on: the picked messages, else the one
+    /// being read (tracked).
+    fn triage_targets(self) -> Vec<Rc<MessageSummary>> {
+        if self.batch.active.get() {
+            self.batch.messages(self)
+        } else if let Some(open) = self.detached.get() {
+            vec![open]
+        } else {
+            self.selection
+                .get()
+                .and_then(|id| self.find(id))
+                .into_iter()
+                .collect()
+        }
     }
 }
 
@@ -1042,6 +1340,9 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         })
     };
     let compact = untracked(|| list.mail_list_only());
+    let prefs = use_preferences();
+    let reviewing = signal(false);
+    let pane = Owner::current();
     // Keep the same command spacing and wrap behavior as the reader.
     let actions = ui::reader::toolbar_group()
         .flex_wrap()
@@ -1049,6 +1350,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         .min_w(px(0.0))
         .flex_shrink(1.0)
         .child(batch::select_button(list))
+        .child(groups::layout_menu(list, prefs))
         .child(list.layout.map(|layout| {
             let (glyph, label) = if compact {
                 (Icon::PanelLeft, "mail.layout_split")
@@ -1109,6 +1411,32 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             search: Rc::new(move || search_handle.focus()),
             can_sync: Rc::new(move || !refreshing() && can_send()),
             sync: Rc::new(refresh),
+            triage_label: Rc::new(move |action| match action {
+                TriageAction::Review => {
+                    (!store.screened_senders().is_empty()).then_some("triage.screen.review")
+                }
+                TriageAction::Junk => batch::junk_label(store, prefs, list.triage_targets()),
+                action => super::message_actions::triage_label(
+                    store,
+                    action,
+                    &owned(&list.triage_targets()),
+                ),
+            }),
+            triage: Rc::new(move |action| {
+                let targets = untracked(|| list.triage_targets());
+                match action {
+                    TriageAction::Review => reviewing.set(true),
+                    TriageAction::Junk => {
+                        let junk = untracked(|| batch::junk_label(store, prefs, targets.clone()))
+                            == Some("mail.reader.mark_junk");
+                        list.batch.clear();
+                        batch::act(store, list, prefs, pane, targets, batch::Action::Junk(junk));
+                    }
+                    action => {
+                        super::message_actions::run_triage(store, action, &owned(&targets));
+                    }
+                }
+            }),
         });
     }
     let search = ui::search_with_ref(
@@ -1170,10 +1498,44 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                     account_id: list.account.get().map(AccountId::get),
                 }),
             )
+            .child(super::mail::screening::strip(
+                store,
+                move || list.inbox.get(),
+                reviewing,
+            ))
+            .child(super::mail::screening::review_dialog(store, nav, reviewing))
             .child(batch::controls(store, nav, list))
-            .child(results(store, nav, list, compact, pulling, on_pull))
+            .child(dynamic(move || {
+                let grouped = list.grouped.get();
+                Some(untracked(|| match grouped {
+                    Some((scope, layout)) => groups::groups(
+                        groups::Place {
+                            store,
+                            nav,
+                            list,
+                            prefs,
+                            pane,
+                            scope,
+                            layout,
+                            compact,
+                        },
+                        pulling,
+                        on_pull,
+                    )
+                    .into_element(),
+                    None => view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(pins::heading(list, prefs))
+                        .child(results(store, nav, list, compact, pulling, on_pull))
+                        .into_element(),
+                }))
+            }))
             .child(when(
-                move || list.with_page(|page| page.is_some_and(|page| page.more)),
+                move || {
+                    list.grouped.with(Option::is_none)
+                        && list.with_page(|page| page.is_some_and(|page| page.more))
+                },
                 move || {
                     ui::foot_bar(
                         ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
@@ -1386,12 +1748,41 @@ fn results(
 }
 
 fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
+    let prefs = use_preferences();
     dynamic(move || {
         if list.page.loading() {
             return ui::loading_state("mail.loading").into_element();
         }
         if list.page.with_error(|error| error.is_some()) {
             return ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element();
+        }
+        // The pinned section holds all there is to show, folded away.
+        let folded = if list.grouped.with(Option::is_none) && prefs.pinned_folded() {
+            list.pinned.with(Vec::len)
+        } else {
+            0
+        };
+        if folded > 0 {
+            let whole = list.filter.get() == Filter::All
+                && !list.with_page(|page| page.is_some_and(|page| page.more));
+            return view()
+                .flex_1()
+                .child(ui::pane_placeholder(
+                    Icon::Pin,
+                    tr(if whole {
+                        "triage.pinned.only"
+                    } else {
+                        "triage.pinned.only_shown"
+                    }),
+                    move || nsh_core::t!("triage.pinned.only_hint", count = folded),
+                ))
+                .child(
+                    ui::button(Variant::Outline, tr("triage.pinned.show"))
+                        .m_2()
+                        .self_center()
+                        .on_press(move || prefs.set_pinned_folded(false)),
+                )
+                .into_element();
         }
         // Rows are loaded and the filter hides them all.
         let hidden = list
@@ -1549,6 +1940,10 @@ fn row_data(
     build_message_row_data(store, message, address, show_account, preview)
 }
 
+fn owned(messages: &[Rc<MessageSummary>]) -> Vec<MessageSummary> {
+    messages.iter().map(|message| (**message).clone()).collect()
+}
+
 pub(super) fn message_subject(message: &MessageSummary) -> SharedString {
     if message.subject.trim().is_empty() {
         SharedString::from(nsh_core::t!("mail.no_subject"))
@@ -1631,19 +2026,20 @@ fn build_message_row_data(
             color: ui::hue_color(tag.color),
         })
         .collect();
-    let status = if needs_reply {
-        let label = nsh_core::t!("mail.needs_reply");
-        if status.is_empty() {
-            label
-        } else {
-            let mut status = status;
+    let mut status = status;
+    for label in [
+        needs_reply.then_some("mail.needs_reply"),
+        message.pinned.then_some("triage.pinned"),
+        message.muted.then_some("triage.muted"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !status.is_empty() {
             status.push_str(" · ");
-            status.push_str(&label);
-            status
         }
-    } else {
-        status
-    };
+        status.push_str(&nsh_core::t!(label));
+    }
     ui::MessageRowData {
         correspondent,
         picture,
@@ -1653,6 +2049,8 @@ fn build_message_row_data(
         account,
         unread,
         starred,
+        pinned: message.pinned,
+        muted: message.muted,
         attachment: message.has_attachments == Some(true),
         needs_reply,
         status: status.into(),
@@ -1715,6 +2113,12 @@ fn rows(
         })
     };
     let pane = Owner::current();
+    let prefs = use_preferences();
+    let swipe = ui::SwipeState::new();
+    effect(move || {
+        list.visible
+            .with(|rows| swipe.follow(|id| rows.iter().any(|row| row.id == id)));
+    });
     let rows = nsh_core::element::list(
         move || list.visible.with(Vec::len),
         move |at| {
@@ -1772,16 +2176,31 @@ fn rows(
             });
             let band = computed(move || {
                 let index = at.index();
+                let section = list.pinned.with(|rows| !rows.is_empty());
                 list.visible.with(|rows| {
-                    let date = rows.get(index)?.date;
-                    let bucket = ui::date_group(date)?;
+                    // The pinned section comes first and under one heading.
+                    let row = rows.get(index).filter(|row| !(section && row.pinned))?;
+                    let bucket = ui::date_group(row.date)?;
                     let previous = index
                         .checked_sub(1)
                         .and_then(|index| rows.get(index))
+                        .filter(|row| !(section && row.pinned))
                         .and_then(|row| ui::date_group(row.date));
                     (previous != Some(bucket)).then_some(bucket)
                 })
             });
+            let content =
+                ui::mail_row_selection(opened, data, multi, selected, list.batch.busy, move || {
+                    let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
+                    if let Some(id) = id {
+                        if let Some(pointer) = pointer {
+                            pointer.click(id, true);
+                        } else {
+                            list.batch.toggle(list, id);
+                        }
+                    }
+                });
+            let content = swipes::row(swipe, store, list, prefs, pane, row, content);
             let cell = view()
                 .child(when(
                     move || band.get().is_some(),
@@ -1789,30 +2208,19 @@ fn rows(
                         ui::date_band(tr(untracked(|| band.get()).unwrap_or("mail.date.this_week")))
                     },
                 ))
-                .child(ui::mail_row_selection(
-                    opened,
-                    data,
-                    multi,
-                    selected,
-                    list.batch.busy,
-                    move || {
-                        let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
-                        if let Some(id) = id {
-                            if let Some(pointer) = pointer {
-                                pointer.click(id, true);
-                            } else {
-                                list.batch.toggle(list, id);
-                            }
-                        }
-                    },
-                ));
+                .child(content);
             let targets: crate::pages::message_actions::Targets = Rc::new(move || {
                 row.with(|row| row.iter().map(|message| (**message).clone()).collect())
             });
             let row_id = move || row.with(|row| row.as_ref().map(|message| message.id));
             let cell = view().child(
                 ui::context_menu(cell)
-                    .child(crate::pages::message_actions::menu(store, targets))
+                    .child(crate::pages::message_actions::menu(
+                        store,
+                        Rc::clone(&targets),
+                    ))
+                    .child(batch::row_menu(store, list, prefs, pane, row))
+                    .child(crate::pages::message_actions::block_item(store, &targets))
                     .child(batch::delete_menu_item(store, list, pane, row_id)),
             );
             match pointer {

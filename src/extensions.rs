@@ -120,7 +120,7 @@ pub enum SlotId {
     SettingsGeneralAfter,
     /// Additional sections below the Appearance settings controls.
     SettingsAppearanceAfter,
-    /// Additional sections below the Notifications settings controls (macOS).
+    /// Additional sections below the Notifications settings controls.
     SettingsNotificationsAfter,
     /// Additional sections below the Translation settings controls.
     SettingsTranslationAfter,
@@ -196,10 +196,18 @@ pub enum SurfaceId {
     SettingsGeneral,
     /// Theme, palette, language, and window glass settings section.
     SettingsAppearance,
-    /// macOS incoming mail notification & Dynamic Island settings section.
+    /// New mail alert settings section.
     SettingsNotifications,
     /// Translation provider and default target language settings section.
     SettingsTranslation,
+    /// Sender screening, junk filter and swipe actions settings section.
+    SettingsTriage,
+    /// Encryption keys, certificates and remote content settings section.
+    SettingsSecurity,
+    /// Proxy, certificate trust and key server settings section.
+    SettingsNetwork,
+    /// Backup, import, export and retention settings section.
+    SettingsData,
     Tasks,
     /// Add-account wizard dialog surface.
     AddAccount,
@@ -221,6 +229,10 @@ impl SurfaceId {
     pub const SETTINGS_APPEARANCE: Self = Self::SettingsAppearance;
     pub const SETTINGS_NOTIFICATIONS: Self = Self::SettingsNotifications;
     pub const SETTINGS_TRANSLATION: Self = Self::SettingsTranslation;
+    pub const SETTINGS_TRIAGE: Self = Self::SettingsTriage;
+    pub const SETTINGS_SECURITY: Self = Self::SettingsSecurity;
+    pub const SETTINGS_NETWORK: Self = Self::SettingsNetwork;
+    pub const SETTINGS_DATA: Self = Self::SettingsData;
     pub const TASKS: Self = Self::Tasks;
     pub const ADD_ACCOUNT: Self = Self::AddAccount;
     /// Stable wire/key name for this surface.
@@ -243,6 +255,10 @@ impl SurfaceId {
             Self::SettingsAppearance => "settingsAppearance",
             Self::SettingsNotifications => "settingsNotifications",
             Self::SettingsTranslation => "settingsTranslation",
+            Self::SettingsTriage => "settingsTriage",
+            Self::SettingsSecurity => "settingsSecurity",
+            Self::SettingsNetwork => "settingsNetwork",
+            Self::SettingsData => "settingsData",
             Self::Tasks => "tasks",
             Self::AddAccount => "addAccount",
         }

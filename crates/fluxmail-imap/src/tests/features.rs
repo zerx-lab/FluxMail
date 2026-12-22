@@ -8,7 +8,7 @@ use fluxmail_engine::{
     BearerMechanism, BodyPart, CopyUid, Namespace, Namespaces, Notified, PartEncoding,
     QresyncSelect, QresyncState, sasl,
 };
-use fluxmail_proto::QuotaResource;
+use fluxmail_proto::{OtherQuota, QuotaResource};
 
 use super::*;
 
@@ -1309,7 +1309,7 @@ mod account {
 <TAG> OK Getquotaroot completed\r\n",
         )];
         after_login_with("QUOTA", steps, |session| {
-            let quotas = session.quota("INBOX").unwrap();
+            let quotas = session.quota_roots("INBOX").unwrap().remove(0).quotas;
             assert_eq!(quotas.len(), 2);
             assert_eq!(quotas[0].resource, QuotaResource::Storage);
             assert_eq!(
@@ -1324,7 +1324,7 @@ mod account {
     #[test]
     fn quota_is_refused_without_the_extension() {
         let seen = after_login(vec![], |session| {
-            let error = session.quota("INBOX").unwrap_err();
+            let error = session.quota_roots("INBOX").unwrap_err();
             assert_eq!(error.kind, RemoteErrorKind::Protocol);
         });
         assert_eq!(seen.len(), 4);
@@ -1943,10 +1943,19 @@ mod quotas {
             ),
         ];
         after_login_with("QUOTA", steps, |session| {
-            let quotas: Vec<_> = session
-                .quota("INBOX")
-                .unwrap()
+            let roots = session.quota_roots("INBOX").unwrap();
+            // A resource without a name here is told apart, not dropped.
+            assert_eq!(
+                roots[0].others,
+                [OtherQuota {
+                    resource: "X-OTHER".to_owned(),
+                    used: 1,
+                    limit: 2,
+                }]
+            );
+            let quotas: Vec<_> = roots
                 .into_iter()
+                .flat_map(|root| root.quotas)
                 .map(|quota| (quota.root, quota.resource, quota.used, quota.limit))
                 .collect();
             assert_eq!(
@@ -1985,12 +1994,13 @@ mod quotas {
             ),
         ];
         after_login_with("QUOTA", steps, |session| {
-            let quotas = session.quota("INBOX").unwrap();
-            assert_eq!(quotas.len(), 2);
-            assert_eq!(quotas[0].root, "user");
-            assert_eq!(quotas[1].root, "");
-            assert_eq!(quotas[1].resource, QuotaResource::Messages);
-            assert_eq!((quotas[1].used, quotas[1].limit), (5, Some(50)));
+            let roots = session.quota_roots("INBOX").unwrap();
+            assert_eq!(roots.len(), 2);
+            assert_eq!(roots[0].root, "user");
+            assert_eq!(roots[1].root, "");
+            let quota = &roots[1].quotas[0];
+            assert_eq!(quota.resource, QuotaResource::Messages);
+            assert_eq!((quota.used, quota.limit), (5, Some(50)));
         });
     }
 
@@ -2005,7 +2015,7 @@ mod quotas {
             expect("GETQUOTA \"user\"", "<TAG> NO Permission denied\r\n"),
         ];
         after_login_with("QUOTA", steps, |session| {
-            assert_eq!(session.quota("INBOX").unwrap().len(), 1);
+            assert_eq!(session.quota_roots("INBOX").unwrap().len(), 1);
         });
     }
 }
@@ -2573,16 +2583,78 @@ mod shared_mailboxes {
     }
 }
 
+mod access_lists {
+    use super::*;
+
+    #[test]
+    fn before_rfc_4314_c_creates_and_d_deletes() {
+        let steps = vec![
+            expect(
+                "GETACL \"INBOX\"",
+                "* ACL INBOX bob lrswipcda\r\n<TAG> OK Getacl completed\r\n",
+            ),
+            expect(
+                "LISTRIGHTS \"INBOX\" \"bob\"",
+                "* LISTRIGHTS INBOX bob \"\" l r s w i p c d a\r\n<TAG> OK Listrights completed\r\n",
+            ),
+            // Down to `lr`: what creates and deletes goes too.
+            expect(
+                "SETACL \"INBOX\" \"bob\" \"-swipcda\"",
+                "<TAG> OK Setacl completed\r\n",
+            ),
+            expect(
+                "SETACL \"INBOX\" \"bob\" \"+cd\"",
+                "<TAG> OK Setacl completed\r\n",
+            ),
+        ];
+        after_login_with("ACL", steps, |session| {
+            assert_eq!(session.acl("INBOX").unwrap()[0].rights, "lrswipkxtea");
+            let offered = session.list_rights("INBOX", "bob").unwrap();
+            assert_eq!(offered.required, "");
+            assert_eq!(
+                offered.optional,
+                ["l", "r", "s", "w", "i", "p", "kx", "te", "a"]
+            );
+            session.set_acl("INBOX", "bob", "-swipkxtea").unwrap();
+            session.set_acl("INBOX", "bob", "+kxte").unwrap();
+        });
+    }
+
+    #[test]
+    fn a_server_that_lists_its_rights_gets_and_gives_them_as_they_are() {
+        let steps = vec![
+            expect(
+                "GETACL \"INBOX\"",
+                "* ACL INBOX bob lrkxtecd\r\n<TAG> OK Getacl completed\r\n",
+            ),
+            expect(
+                "SETACL \"INBOX\" \"bob\" \"-kxte\"",
+                "<TAG> OK Setacl completed\r\n",
+            ),
+        ];
+        after_login_with("ACL RIGHTS=kxte", steps, |session| {
+            assert_eq!(session.acl("INBOX").unwrap()[0].rights, "lrkxtecd");
+            session.set_acl("INBOX", "bob", "-kxte").unwrap();
+        });
+    }
+}
+
 mod setting_quotas {
     use super::*;
     use fluxmail_proto::QuotaLimit;
 
     #[test]
     fn limits_go_in_the_units_the_server_counts() {
-        let steps = vec![expect(
-            "SETQUOTA \"user\" (STORAGE 3 MESSAGE 100)",
-            "* QUOTA \"user\" (STORAGE 0 3 MESSAGE 0 100)\r\n<TAG> OK Setquota completed\r\n",
-        )];
+        let steps = vec![
+            expect(
+                "GETQUOTA \"user\"",
+                "* QUOTA \"user\" (STORAGE 0 9)\r\n<TAG> OK Getquota completed\r\n",
+            ),
+            expect(
+                "SETQUOTA \"user\" (STORAGE 3 MESSAGE 100)",
+                "* QUOTA \"user\" (STORAGE 0 3 MESSAGE 0 100)\r\n<TAG> OK Setquota completed\r\n",
+            ),
+        ];
         after_login_with("QUOTA", steps, |session| {
             session
                 .set_quota(
@@ -2604,10 +2676,16 @@ mod setting_quotas {
 
     #[test]
     fn a_refusal_keeps_its_kind_and_a_server_without_quota_is_not_asked() {
-        let steps = vec![expect(
-            "SETQUOTA \"\" (MESSAGE 5)",
-            "<TAG> NO [NOPERM] Only an administrator may\r\n",
-        )];
+        let steps = vec![
+            expect(
+                "GETQUOTA \"\"",
+                "* QUOTA \"\" ()\r\n<TAG> OK Getquota completed\r\n",
+            ),
+            expect(
+                "SETQUOTA \"\" (MESSAGE 5)",
+                "<TAG> NO [NOPERM] Only an administrator may\r\n",
+            ),
+        ];
         let limits = [QuotaLimit {
             resource: QuotaResource::Messages,
             limit: 5,
@@ -2620,6 +2698,47 @@ mod setting_quotas {
             let error = session.set_quota("", &limits).unwrap_err();
             assert_eq!(error.kind, RemoteErrorKind::Protocol);
         });
+    }
+
+    #[test]
+    fn limits_without_a_name_here_are_sent_back_as_they_are() {
+        let steps = vec![
+            expect(
+                "GETQUOTA \"user\"",
+                "* QUOTA \"user\" (STORAGE 1 9 X-FILES 4 70 MESSAGE 2 8)\r\n\
+<TAG> OK Getquota completed\r\n",
+            ),
+            expect(
+                "SETQUOTA \"user\" (MESSAGE 5 X-FILES 70)",
+                "<TAG> OK Setquota completed\r\n",
+            ),
+        ];
+        after_login_with("QUOTA", steps, |session| {
+            session
+                .set_quota(
+                    "user",
+                    &[QuotaLimit {
+                        resource: QuotaResource::Messages,
+                        limit: 5,
+                    }],
+                )
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn nothing_is_set_when_the_other_limits_are_not_known_or_cannot_be_sent() {
+        for answer in [
+            "<TAG> NO Not yours to ask\r\n",
+            "<TAG> OK Getquota completed\r\n",
+            "* QUOTA \"user\" (\"X FILES\" 4 70)\r\n<TAG> OK Getquota completed\r\n",
+        ] {
+            let steps = vec![expect("GETQUOTA \"user\"", answer)];
+            after_login_with("QUOTA", steps, |session| {
+                let error = session.set_quota("user", &[]).unwrap_err();
+                assert_eq!(error.kind, RemoteErrorKind::Protocol, "{answer}");
+            });
+        }
     }
 }
 

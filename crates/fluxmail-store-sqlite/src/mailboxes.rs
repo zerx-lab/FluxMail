@@ -3,19 +3,20 @@
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_engine::{
-    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, StorageError,
-    StoredMailbox, Uid,
+    MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched, MailboxUpdate, MailboxesReplaced,
+    StorageError, StoredMailbox, Uid,
 };
-use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId};
+use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId, OutboxId, ServerSettings};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
 };
 
 use crate::convert::{Refused, decoded_mailbox, encode, mod_seq_to_db, role_text, stored_mailbox};
 use crate::db::{CHUNK, backend, duplicate_or_backend, write};
-use crate::entity::{account, mailbox, message};
+use crate::entity::{account, mailbox, message, outbox, queued_op};
+use crate::{accounts, parked};
 
 pub(crate) fn list(
     db: &impl ConnectionTrait,
@@ -96,74 +97,114 @@ pub(crate) fn replace(
     db: &DatabaseConnection,
     account: AccountId,
     listing: &[MailboxRecord],
-) -> Result<fluxmail_engine::MailboxesReplaced, StorageError> {
+) -> Result<MailboxesReplaced, StorageError> {
+    write(db, |txn| replace_in(txn, account, listing))
+}
+
+/// Stores settings that open another mailbox, and forgets the old one's
+/// server mailboxes, messages and queued operations, and the outbox entries
+/// `abandoned`. What only this device knows of the messages is parked.
+pub(crate) fn switch(
+    db: &DatabaseConnection,
+    id: AccountId,
+    settings: &ServerSettings,
+    abandoned: &[OutboxId],
+) -> Result<Option<MailboxSwitched>, StorageError> {
     write(db, |txn| {
-        let mut known: HashMap<String, mailbox::Model> = mailbox::Entity::find()
-            .filter(mailbox::Column::AccountId.eq(account.get()))
-            .filter(mailbox::Column::Local.eq(false))
-            .all(txn)
-            .map_err(backend)?
-            .into_iter()
-            .map(|row| (row.remote.clone(), row))
-            .collect();
-
-        let mut changed = false;
-        let mut listed = HashSet::with_capacity(listing.len());
-        let mut stored = Vec::with_capacity(listing.len());
-        for record in listing {
-            // A server that lists a name twice still has one mailbox of it.
-            if !listed.insert(record.remote.as_str()) {
-                continue;
-            }
-            let path = encode(&record.path)?;
-            let row = match known.remove(&record.remote) {
-                Some(row) if !differs(&row, record, &path) => row,
-                Some(mut row) => {
-                    mailbox::Entity::update_many()
-                        .set(mailbox::ActiveModel {
-                            path: Set(path.clone()),
-                            role: Set(role_text(record.role).to_owned()),
-                            subscribed: Set(record.subscribed),
-                            selectable: Set(record.selectable),
-                            parent_remote: Set(record.parent_remote.clone()),
-                            ..Default::default()
-                        })
-                        .filter(mailbox::Column::Id.eq(row.id))
-                        .exec(txn)
-                        .map_err(backend)?;
-                    row.path = path;
-                    row.role = role_text(record.role).to_owned();
-                    row.subscribed = record.subscribed;
-                    row.selectable = record.selectable;
-                    row.parent_remote.clone_from(&record.parent_remote);
-                    changed = true;
-                    row
-                }
-                None => {
-                    changed = true;
-                    new_row(account, record, &path)
-                        .insert(txn)
-                        .map_err(backend)?
-                }
-            };
-            stored.push(stored_mailbox(row, record.path.clone(), record.role)?);
-        }
-
-        let gone: Vec<i64> = known.values().map(|row| row.id).collect();
-        let removed = messages_of(txn, &gone, false)?;
-        for chunk in gone.chunks(CHUNK) {
-            mailbox::Entity::delete_many()
-                .filter(mailbox::Column::Id.is_in(chunk.iter().copied()))
+        let Some((account, identity)) = accounts::set_settings_in(txn, id, settings)? else {
+            return Ok(None);
+        };
+        queued_op::Entity::delete_many()
+            .filter(queued_op::Column::AccountId.eq(id.get()))
+            .exec(txn)
+            .map_err(backend)?;
+        if !abandoned.is_empty() {
+            outbox::Entity::delete_many()
+                .filter(outbox::Column::Id.is_in(abandoned.iter().map(|entry| entry.get())))
                 .exec(txn)
                 .map_err(backend)?;
-            changed = true;
         }
-
-        Ok(MailboxesReplaced {
-            stored,
+        parked::park(txn, id)?;
+        let removed = replace_in(txn, id, &[])?.removed;
+        Ok(Some(MailboxSwitched {
+            account,
+            identity,
             removed,
-            changed,
-        })
+        }))
+    })
+}
+
+/// [`replace`], as a part of the transaction `txn`.
+fn replace_in(
+    txn: &DatabaseTransaction,
+    account: AccountId,
+    listing: &[MailboxRecord],
+) -> Result<MailboxesReplaced, StorageError> {
+    let mut known: HashMap<String, mailbox::Model> = mailbox::Entity::find()
+        .filter(mailbox::Column::AccountId.eq(account.get()))
+        .filter(mailbox::Column::Local.eq(false))
+        .all(txn)
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| (row.remote.clone(), row))
+        .collect();
+
+    let mut changed = false;
+    let mut listed = HashSet::with_capacity(listing.len());
+    let mut stored = Vec::with_capacity(listing.len());
+    for record in listing {
+        // A server that lists a name twice still has one mailbox of it.
+        if !listed.insert(record.remote.as_str()) {
+            continue;
+        }
+        let path = encode(&record.path)?;
+        let row = match known.remove(&record.remote) {
+            Some(row) if !differs(&row, record, &path) => row,
+            Some(mut row) => {
+                mailbox::Entity::update_many()
+                    .set(mailbox::ActiveModel {
+                        path: Set(path.clone()),
+                        role: Set(role_text(record.role).to_owned()),
+                        subscribed: Set(record.subscribed),
+                        selectable: Set(record.selectable),
+                        parent_remote: Set(record.parent_remote.clone()),
+                        ..Default::default()
+                    })
+                    .filter(mailbox::Column::Id.eq(row.id))
+                    .exec(txn)
+                    .map_err(backend)?;
+                row.path = path;
+                row.role = role_text(record.role).to_owned();
+                row.subscribed = record.subscribed;
+                row.selectable = record.selectable;
+                row.parent_remote.clone_from(&record.parent_remote);
+                changed = true;
+                row
+            }
+            None => {
+                changed = true;
+                new_row(account, record, &path)
+                    .insert(txn)
+                    .map_err(backend)?
+            }
+        };
+        stored.push(stored_mailbox(row, record.path.clone(), record.role)?);
+    }
+
+    let gone: Vec<i64> = known.values().map(|row| row.id).collect();
+    let removed = messages_of(txn, &gone, false)?;
+    for chunk in gone.chunks(CHUNK) {
+        mailbox::Entity::delete_many()
+            .filter(mailbox::Column::Id.is_in(chunk.iter().copied()))
+            .exec(txn)
+            .map_err(backend)?;
+        changed = true;
+    }
+
+    Ok(MailboxesReplaced {
+        stored,
+        removed,
+        changed,
     })
 }
 

@@ -10,8 +10,8 @@ use fluxmail_engine::{
     StoreFeatures, StoreSession, SubmissionStatus,
 };
 use fluxmail_proto::{
-    AclEntry, AclRights, Identity, IdentityFields, JmapAccount, MailboxRole, MessageBody,
-    MessageFlags, MessageId, Quota, SearchCriteria, SharingPrincipal, Vacation,
+    AclEntry, AclRights, Identity, IdentityFields, MailboxRole, MessageBody, MessageFlags,
+    MessageId, Quota, SearchCriteria, SharingPrincipal, Vacation,
 };
 
 use crate::client::JmapSession;
@@ -32,6 +32,10 @@ impl StoreSession for JmapSession {
             part_ranges: true,
             sharing: self.session.principals_account.is_some(),
         }
+    }
+
+    fn opened_account(&self) -> Option<&str> {
+        Some(&self.session.account_id)
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
@@ -270,10 +274,6 @@ impl StoreSession for JmapSession {
 
     fn destroy_identity(&mut self, remote_id: &str) -> Result<(), RemoteError> {
         JmapSession::destroy_identity(self, remote_id)
-    }
-
-    fn session_accounts(&mut self) -> Result<Vec<JmapAccount>, RemoteError> {
-        Ok(self.session.mail_accounts.clone())
     }
 
     fn principals(&mut self) -> Result<Vec<SharingPrincipal>, RemoteError> {

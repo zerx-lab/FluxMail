@@ -147,6 +147,8 @@ fn choose(app: &mut Headless, label: &str) {
 }
 
 fn select_both(app: &mut Headless) {
+    // An earlier batch command may still be finishing, after its rows changed.
+    app.wait_for(SELECT).unwrap();
     app.press(SELECT).unwrap();
     app.press(SELECT_ALL).unwrap();
     app.wait_for("text:2 selected").unwrap();

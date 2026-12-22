@@ -42,8 +42,8 @@ use fluxmail_engine::{
     Clock, DkimSigner, ListVerifier, MailAuth, MailAuthError, NewDkimKey, RemoteError,
 };
 use fluxmail_proto::{
-    ArcResult, AuthVerdict, DkimKeySource, DmarcAlignment, DmarcPsd, DmarcResult, MarkCertificate,
-    MessageAuthentication, ReportedAuthentication, SenderLogo,
+    ArcResult, AuthVerdict, DkimKeySource, DkimPublication, DmarcAlignment, DmarcPsd, DmarcResult,
+    MarkCertificate, MessageAuthentication, ReportedAuthentication, SenderLogo,
 };
 
 pub use bimi::BimiRoots;
@@ -197,6 +197,7 @@ impl MailAuth for Authenticator {
             reported,
             dmarc,
             spf,
+            arrived: received::arrived(&message, receiving),
         }
     }
 
@@ -242,6 +243,11 @@ impl MailAuth for Authenticator {
 
     fn dkim_sign(&self, raw: &[u8], signer: &DkimSigner<'_>) -> Result<Vec<u8>, MailAuthError> {
         dkim::sign(raw, signer, self.now())
+    }
+
+    fn dkim_publication(&self, name: &str, record: &str) -> Result<DkimPublication, RemoteError> {
+        let records = self.dns.txt(&format!("{name}."))?;
+        Ok(dkim::publication(&records, record))
     }
 }
 
@@ -296,8 +302,11 @@ fn unreadable() -> MessageAuthentication {
             spf_alignment: DmarcAlignment::Relaxed,
             dkim_aligned: false,
             spf_aligned: false,
+            unsigned_tail: false,
+            several_from: false,
         },
         spf: None,
+        arrived: true,
     }
 }
 

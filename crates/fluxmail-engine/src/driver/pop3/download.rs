@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use super::super::{Between, Reply, Request, Scope};
 use super::{Transaction, check_maildrop, is_refusal, protocol, unsupported};
 use crate::driver::{text_of, unread};
-use crate::engine::{junk, notify};
+use crate::engine::senders::Admission;
+use crate::engine::{notify, senders};
 use crate::ops;
 use crate::parse::{self, Listing};
 use crate::pop::History;
@@ -158,6 +159,14 @@ pub(super) fn local_reply(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Rep
         Request::Quota => Err(unsupported("POP3 does not report account quotas")),
         _ => Ok(None),
     }
+}
+
+/// A message retrieved from the maildrop, with what was read from it.
+pub(super) struct Download {
+    pub(super) entry: PopEntry,
+    pub(super) raw: Vec<u8>,
+    pub(super) listing: Listing,
+    pub(super) text: MessageText,
 }
 
 impl Transaction<'_> {
@@ -375,10 +384,20 @@ impl Transaction<'_> {
         let raw = self.session.retrieve(entry.number)?;
         let listing = parse::listing(&raw);
         let text = message_text(&raw);
-        let news = self.store(ctx, inbox, entry, raw, listing, text)?;
+        let (news, admission) = self.store(
+            ctx,
+            inbox,
+            Download {
+                entry,
+                raw,
+                listing,
+                text,
+            },
+            announce,
+        )?;
         if announce {
             let mut storage = ctx.lock()?;
-            let news = junk::screen(ctx.shared, &mut storage, ctx.account, news);
+            let news = senders::settle(ctx.shared, &mut storage, ctx.account, admission, news);
             ctx.signals.note_arrivals(&news);
             if notify::announces_id(&*storage, inbox)? {
                 storage.publish_new_mail(ctx.account, news);
@@ -388,16 +407,21 @@ impl Transaction<'_> {
     }
 
     /// Stores a downloaded message in the inbox. Returns the ids of the
-    /// unread messages that were stored (none when it was stored before).
+    /// unread messages that were stored (none when it was stored before),
+    /// and, for one that `arrived` just now, what its sender made of it.
     pub(super) fn store(
         &mut self,
         ctx: &Ctx<'_>,
         inbox: MailboxId,
-        entry: PopEntry,
-        raw: Vec<u8>,
-        listing: Listing,
-        text: MessageText,
-    ) -> Result<Vec<MessageId>, Error> {
+        download: Download,
+        arrived: bool,
+    ) -> Result<(Vec<MessageId>, Admission), Error> {
+        let Download {
+            entry,
+            raw,
+            listing,
+            text,
+        } = download;
         let key = self.key(&entry.uid);
         // POP3 can reuse a UIDL once its old message leaves the maildrop.
         // Keep both local messages when that happens, even after moves.
@@ -430,12 +454,17 @@ impl Transaction<'_> {
             }],
         )?;
         let mut news = Vec::new();
+        let mut admission = Admission::default();
         if let Some(summary) = inserted.added.first_mut() {
             if let Some(updated) = storage.set_message_text(summary.id, &text)? {
                 *summary = updated;
             }
             ops::shift_counts(&mut *storage, inbox, 1, 1)?;
             news = unread(&inserted.added);
+            if arrived {
+                let added = inserted.added.iter().map(|added| added.id).collect();
+                admission = senders::admit(&mut storage, inbox, &added, &mut inserted.added);
+            }
             inserted.added.append(&mut inserted.rethreaded);
             storage.publish(Event::MessagesUpserted(inserted.added));
             announce_mailboxes(&storage, ctx)?;
@@ -443,7 +472,7 @@ impl Transaction<'_> {
         // The whole message is durable before this UIDL becomes eligible for DELE.
         storage.mark_downloaded(ctx.account, &[key], now)?;
         self.downloaded.entry(entry.uid).or_insert(now);
-        Ok(news)
+        Ok((news, admission))
     }
 
     pub(super) fn content(

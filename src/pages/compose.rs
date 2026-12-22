@@ -2,8 +2,13 @@
 //! Markdown with live split preview, file attachments, full-row sender picker,
 //! and recipient chips with contact suggestions and address-book selection.
 
+mod csv;
 mod delivery;
+mod key_lookup;
+mod merge;
+mod options;
 mod recipients;
+mod security;
 mod templates;
 
 use std::{
@@ -12,6 +17,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use fluxmail_proto::{
@@ -24,8 +30,13 @@ use nsh_core::{
     prelude::*,
 };
 
-use self::recipients::{
-    Field, RecipientLists, RecipientSession, Recipients, Row, parse_recipient_tokens,
+use self::{
+    merge::Merge,
+    options::{DeliveryChoice, Options},
+    recipients::{
+        Field, RecipientLists, RecipientSession, Recipients, Row, parse_recipient_tokens,
+    },
+    security::Security,
 };
 
 use crate::{
@@ -34,7 +45,7 @@ use crate::{
     mail_security::format_file_size,
     nav::{ComposeRequest, Nav, ensure_nav},
     recipient::recipient_address,
-    store::{ComposeSender, Message, Store, next_compose_id, use_store},
+    store::{ComposeSender, Message, Store, Submission, next_compose_id, use_store},
     ui::{
         self, BodyHeight, ButtonSize, FilterTab, Icon, ModalPlacement, RichDocSession, Variant,
         escape_plain_html, markdown_to_html_and_text,
@@ -116,6 +127,8 @@ struct ComposeSnapshot {
     priority: Option<Priority>,
     request_receipt: bool,
     protection: Option<Protection>,
+    protection_chosen: bool,
+    delivery: DeliveryChoice,
     dirty: Cell<bool>,
 }
 
@@ -133,6 +146,7 @@ struct ComposeState {
     dirty: Signal<bool>,
     importing: Signal<bool>,
     saved_notice: Signal<bool>,
+    waiting: Signal<Option<Waiting>>,
 }
 
 /// Persistent cache for open compose sessions: snapshots of their work,
@@ -231,6 +245,7 @@ impl ComposeTabCache {
             dirty: signal(initial_dirty),
             importing: signal(false),
             saved_notice: signal(false),
+            waiting: signal(None),
         });
         self.states.with(|map| *map.entry(id).or_insert(state))
     }
@@ -328,6 +343,7 @@ impl ComposeTabCache {
         if let Some(state) = self.state_of(id) {
             state.pending.set(None);
             state.busy.set(false);
+            state.waiting.set(None);
         }
         self.sync_nav_state(id);
     }
@@ -501,6 +517,7 @@ struct ComposeSession {
     issue: Signal<Option<Issue>>,
     importing: Signal<bool>,
     saved_notice: Signal<bool>,
+    waiting: Signal<Option<Waiting>>,
     editor_mode: Signal<EditorMode>,
     md_preview: Signal<bool>,
     selection_rev: Signal<u64>,
@@ -564,6 +581,7 @@ impl ComposeSession {
             issue: state.map_or_else(|| signal(None), |state| state.issue),
             importing: state.map_or_else(|| signal(false), |state| state.importing),
             saved_notice: state.map_or_else(|| signal(false), |state| state.saved_notice),
+            waiting: state.map_or_else(|| signal(None), |state| state.waiting),
             editor_mode: signal(editor_mode_init),
             md_preview: signal(md_preview_init),
             selection_rev: signal(0),
@@ -633,6 +651,8 @@ impl ComposeSession {
                 priority: fields.priority.try_get()?,
                 request_receipt: fields.request_receipt.try_get()?,
                 protection: fields.protection.try_get()?,
+                protection_chosen: fields.protection_chosen.try_get()?,
+                delivery: fields.delivery.try_get()?,
                 dirty: Cell::new(self.dirty.try_get().unwrap_or(false)),
             })
         })
@@ -896,18 +916,50 @@ fn quote_request(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Save,
     Send,
-    Schedule(i64),
+    Schedule {
+        at: i64,
+        /// The server may hold it even if it cannot give it back.
+        server_hold: bool,
+    },
 }
 
 impl Action {
     fn sends(self) -> bool {
         self != Self::Save
     }
+
+    fn submission(self) -> Submission {
+        match self {
+            Self::Save => Submission::SaveDraft,
+            Self::Send => Submission::Send,
+            Self::Schedule { at, server_hold } => Submission::Later { at, server_hold },
+        }
+    }
 }
+
+/// Why a submission is not queued yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The keys of the recipients are being looked at.
+    Keys,
+    /// The draft saved before is on its way to the server.
+    Draft,
+}
+
+/// A submission that can still be called off.
+#[derive(Clone, PartialEq)]
+struct Waiting {
+    wait: Wait,
+    /// Read by the submission each time it goes on.
+    called_off: Rc<Cell<bool>>,
+}
+
+/// How long a submission waits before the composer says what for.
+const PATIENCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Issue {
@@ -918,6 +970,12 @@ enum Issue {
     AttachmentBlocked,
     SchedulePast,
     Protection(SharedString),
+    /// It answers an encrypted message, and whether it can be encrypted
+    /// could not be told: `action` waits for the writer to decide.
+    Unchecked {
+        action: Action,
+        detail: SharedString,
+    },
 }
 
 impl Issue {
@@ -936,6 +994,9 @@ impl Issue {
             Self::AttachmentBlocked => nsh_core::t!("compose.attachment_send_blocked"),
             Self::SchedulePast => nsh_core::t!("compose.schedule.future"),
             Self::Protection(detail) => nsh_core::t!("compose.protection.failed", detail = detail),
+            Self::Unchecked { detail, .. } => {
+                nsh_core::t!("compose.security.unchecked", detail = detail)
+            }
         }
         .into()
     }
@@ -967,6 +1028,9 @@ struct ComposeFields {
     priority: Signal<Option<Priority>>,
     request_receipt: Signal<bool>,
     protection: Signal<Option<Protection>>,
+    /// The writer chose the protection, or that there is none.
+    protection_chosen: Signal<bool>,
+    delivery: Signal<DeliveryChoice>,
 }
 
 impl PartialEq for ComposeFields {
@@ -1042,6 +1106,8 @@ impl ComposeFields {
             priority: signal(None),
             request_receipt: signal(false),
             protection: signal(original.and_then(|draft| draft.protection)),
+            protection_chosen: signal(false),
+            delivery: signal(DeliveryChoice::default()),
             quote: signal(quote),
         }
     }
@@ -1066,6 +1132,8 @@ impl ComposeFields {
             priority: signal(snap.priority),
             request_receipt: signal(snap.request_receipt),
             protection: signal(snap.protection),
+            protection_chosen: signal(snap.protection_chosen),
+            delivery: signal(snap.delivery),
         }
     }
 
@@ -1110,6 +1178,7 @@ impl ComposeFields {
         draft.priority = self.priority.get_untracked();
         draft.request_receipt = self.request_receipt.get_untracked();
         draft.protection = self.protection.get_untracked();
+        self.delivery.get_untracked().apply(&mut draft);
         draft.attachments = self
             .attachments
             .with_untracked(|files| files.iter().map(|f| f.attachment.clone()).collect());
@@ -1289,6 +1358,26 @@ fn compose_editor_body(
         issue.set(None);
     };
 
+    let security = Security::start(security::Parts {
+        store,
+        sender: fields.sender,
+        recipients: fields.recipients(),
+        quote,
+        protection: fields.protection,
+        chosen: fields.protection_chosen,
+        busy: editing_busy,
+        edit: mark_dirty,
+    });
+    let waiting = session.waiting;
+    let end_submission = move || {
+        if let Some(cache) = cache {
+            cache.finish(compose.0);
+        }
+        pending.try_set(None);
+        busy.try_set(false);
+        waiting.try_set(None);
+    };
+
     let picker = signal(None);
     let schedule_open = signal(false);
     let templates_open = signal(false);
@@ -1302,7 +1391,7 @@ fn compose_editor_body(
             return;
         }
         let mode = editor_mode.get_untracked();
-        let draft = match quote.with_untracked(|quote| {
+        let mut draft = match quote.with_untracked(|quote| {
             fields_for_submit.build_draft(compose, quote.as_deref(), mode, action)
         }) {
             Ok(draft) => draft,
@@ -1322,42 +1411,84 @@ fn compose_editor_body(
             busy.set(true);
             pending.set(Some(action));
         });
-        let protected = draft.protection.is_some();
+        let check = if action.sends() {
+            security.check()
+        } else {
+            None
+        };
+        let protection = fields_for_submit.protection;
         store.run_operation(async move {
-            let blocked =
-                if action.sends() && check_outgoing_attachments_blocked(&draft, extensions).await {
-                    Some(Issue::AttachmentBlocked)
-                } else if matches!(action, Action::Schedule(at) if !delivery::is_future(at)) {
-                    Some(Issue::SchedulePast)
-                } else {
-                    None
-                };
-            if let Some(problem) = blocked {
+            let called_off = Rc::new(Cell::new(false));
+            let wait_for = |wait| {
+                waiting.try_set(Some(Waiting {
+                    wait,
+                    called_off: Rc::clone(&called_off),
+                }));
+            };
+            let blocked = if action.sends()
+                && check_outgoing_attachments_blocked(&draft, extensions).await
+            {
+                Some(Issue::AttachmentBlocked)
+            } else if matches!(action, Action::Schedule { at, .. } if !delivery::is_future(at)) {
+                Some(Issue::SchedulePast)
+            } else {
+                None
+            };
+            let stop = |problem: Issue| {
                 batch(|| {
+                    end_submission();
                     if let Some(cache) = cache {
-                        cache.finish(compose.0);
                         cache.store_issue(compose.0, problem.clone());
                     }
-                    pending.try_set(None);
-                    busy.try_set(false);
                     issue.try_set(Some(problem));
                 });
+            };
+            if let Some(problem) = blocked {
+                stop(problem);
                 return;
             }
 
-            let result = match action {
-                Action::Schedule(at) => store.schedule_send(draft, at).await,
-                Action::Send | Action::Save => store.queue_composition(draft, action.sends()).await,
-            };
-            batch(|| {
-                if let Some(cache) = cache {
-                    cache.finish(compose.0);
+            if let Some(check) = check {
+                wait_for(Wait::Keys);
+                let checked = check.run().await;
+                if called_off.get() {
+                    return;
                 }
-                pending.try_set(None);
-                busy.try_set(false);
+                match checked {
+                    Ok(Some(advised)) => {
+                        draft.protection = Some(advised);
+                        protection.try_set(Some(advised));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        stop(Issue::Unchecked {
+                            action,
+                            detail: error.text().into(),
+                        });
+                        return;
+                    }
+                }
+            }
+            // One still being saved would arrive after the message is gone.
+            wait_for(Wait::Draft);
+            if store.withdraw_draft_saves(compose).await {
+                if let Some(cache) = cache {
+                    cache.mark_dirty(compose.0);
+                }
+                dirty.try_set(true);
+            }
+            if called_off.get() {
+                return;
+            }
+            waiting.try_set(None);
+
+            let protected = draft.protection.is_some();
+            let result = store.queue_composition(draft, action.submission()).await;
+            batch(|| {
+                end_submission();
                 match result {
                     Ok(()) => match action {
-                        Action::Send | Action::Schedule(_) => {
+                        Action::Send | Action::Schedule { .. } => {
                             dirty.try_set(false);
                             on_sent();
                         }
@@ -1380,7 +1511,7 @@ fn compose_editor_body(
                         let title = match action {
                             Action::Save => "notifications.save_draft",
                             Action::Send => "notifications.send_message",
-                            Action::Schedule(_) => "compose.schedule.failed",
+                            Action::Schedule { .. } => "compose.schedule.failed",
                         };
                         store.report(title, error);
                     }
@@ -1390,7 +1521,8 @@ fn compose_editor_body(
     });
 
     let schedule_submit = Rc::clone(&submit);
-    let schedule_confirm = move |at| schedule_submit(Action::Schedule(at));
+    let schedule_confirm =
+        move |at, server_hold| schedule_submit(Action::Schedule { at, server_hold });
     let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
 
     let attachments_sig = fields.attachments;
@@ -1466,6 +1598,9 @@ fn compose_editor_body(
         editor_mode.set(next);
     };
 
+    let options = Options::start(store, fields.sender, fields.delivery, mark_dirty);
+    let merge = Merge::new(store, fields.sender, fields.protection);
+
     let priority_sig = fields.priority;
     let receipt_sig = fields.request_receipt;
     let priority_label = move || match priority_sig.get() {
@@ -1485,7 +1620,7 @@ fn compose_editor_body(
             )
             .into_element()
         };
-        vec![
+        let mut items = vec![
             choice("compose.priority.normal", None),
             choice("compose.priority.high", Some(Priority::High)),
             choice("compose.priority.low", Some(Priority::Low)),
@@ -1499,7 +1634,9 @@ fn compose_editor_body(
                 },
             )
             .into_element(),
-        ]
+        ];
+        items.extend(options.items());
+        items
     };
     let preview_label = move || {
         if md_preview.get() {
@@ -1511,6 +1648,7 @@ fn compose_editor_body(
     let toggle_preview = move || md_preview.update(|open| *open = !*open);
     let protection = fields.protection;
 
+    let issue_submit = Rc::clone(&submit);
     let send_submit = Rc::clone(&submit);
     let send_button = move || {
         let submit = Rc::clone(&send_submit);
@@ -1574,7 +1712,7 @@ fn compose_editor_body(
                             Icon::Clock,
                             tr("compose.schedule.open"),
                         )
-                        .busy(move || matches!(pending.get(), Some(Action::Schedule(_))))
+                        .busy(move || matches!(pending.get(), Some(Action::Schedule { .. })))
                         .disabled(unavailable)
                         .on_press(move || schedule_open.set(true)),
                     )
@@ -1599,11 +1737,6 @@ fn compose_editor_body(
                     .items_center()
                     .gap_2()
                     .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
-                    .child(delivery::protection_menu(
-                        protection,
-                        editing_busy,
-                        mark_dirty,
-                    ))
                     .child(
                         ui::sized_icon_label_button(
                             Variant::Ghost,
@@ -1613,6 +1746,16 @@ fn compose_editor_body(
                         )
                         .disabled(unavailable)
                         .on_press(move || templates_open.set(true)),
+                    )
+                    .child(
+                        ui::sized_icon_label_button(
+                            Variant::Ghost,
+                            ButtonSize::Sm,
+                            Icon::Users,
+                            tr("compose.merge.open"),
+                        )
+                        .disabled(unavailable)
+                        .on_press(move || merge.show()),
                     )
                     .child(ui::filter_bar(
                         vec![
@@ -1702,11 +1845,17 @@ fn compose_editor_body(
                     )
                     .disabled(unavailable),
                 )
+                .child(
+                    ui::menu_item(Some(Icon::Users), tr("compose.merge.open"), move || {
+                        merge.show();
+                    })
+                    .disabled(unavailable),
+                )
                 .child(ui::menu_separator())
                 .child(delivery::protection_submenu(
                     protection,
                     editing_busy,
-                    mark_dirty,
+                    move || security.chose(),
                 ))
                 .child(ui::submenu(
                     Some(Icon::Settings),
@@ -1971,6 +2120,7 @@ fn compose_editor_body(
         })
     };
 
+    let protection_chosen = fields.protection_chosen;
     let template_context = templates::Context {
         store,
         compose,
@@ -1980,7 +2130,19 @@ fn compose_editor_body(
         tab_title,
         mark_dirty,
     };
-    let schedule_dialog = delivery::schedule_dialog(schedule_open, schedule_confirm);
+    let schedule_dialog = delivery::schedule_dialog(
+        schedule_open,
+        move || options.hold_limit(),
+        schedule_confirm,
+    );
+    let attached_size = move || {
+        attachments_sig.with(|files| {
+            files
+                .iter()
+                .filter_map(|file| attachment_size(&file.attachment))
+                .sum::<u64>()
+        })
+    };
     let template_dialog = templates::dialog(templates_open, template_context);
 
     // Recipient problems sit under the address fields. Delivery problems
@@ -2004,6 +2166,105 @@ fn compose_editor_body(
         })
     };
 
+    // Said only once it takes a moment: most waits end before they are read.
+    let waits = computed(move || waiting.with(Option::is_some));
+    let waits_long = signal(false);
+    effect(move || {
+        waits_long.set(false);
+        if waits.get() {
+            // Dropped when the wait ends first.
+            spawn(async move {
+                timer(PATIENCE).await;
+                waits_long.set(true);
+            });
+        }
+    });
+    let waiting_band = move || {
+        when(waits_long, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_5()
+                .py_2()
+                .border_b(px(1.0))
+                .border_color(move || nsh_base::theme().border)
+                .bg(move || nsh_base::theme().sidebar.opacity(0.6))
+                .child(
+                    text(move || {
+                        match waiting.with(|waiting| waiting.as_ref().map(|waiting| waiting.wait)) {
+                            Some(Wait::Draft) => nsh_core::t!("compose.waiting.draft"),
+                            _ => nsh_core::t!("compose.security.checking"),
+                        }
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(move || nsh_base::theme().muted_foreground)
+                    .role(AccessibilityRole::Status),
+                )
+                .child(
+                    ui::sized_button(Variant::Outline, ButtonSize::Xs, tr("compose.waiting.stop"))
+                        .on_press(move || {
+                            batch(|| {
+                                if let Some(waiting) = waiting.get_untracked() {
+                                    waiting.called_off.set(true);
+                                    end_submission();
+                                }
+                            });
+                        }),
+                )
+        })
+    };
+
+    let unchecked = move || {
+        issue.with(|issue| match issue {
+            Some(Issue::Unchecked { action, .. }) => Some(*action),
+            _ => None,
+        })
+    };
+    let issue_choices = move || {
+        let submit = Rc::clone(&issue_submit);
+        when(
+            move || unchecked().is_some(),
+            move || {
+                let (again, plain) = (Rc::clone(&submit), Rc::clone(&submit));
+                ui::compose_header_row(
+                    SharedString::default(),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            ui::sized_button(
+                                Variant::Outline,
+                                ButtonSize::Sm,
+                                tr("compose.security.check_again"),
+                            )
+                            .on_press(move || {
+                                if let Some(action) = untracked(unchecked) {
+                                    again(action);
+                                }
+                            }),
+                        )
+                        .child(
+                            ui::sized_button(
+                                Variant::Outline,
+                                ButtonSize::Sm,
+                                tr("compose.security.send_plain"),
+                            )
+                            .on_press(move || {
+                                if let Some(action) = untracked(unchecked) {
+                                    protection_chosen.set(true);
+                                    plain(action);
+                                }
+                            }),
+                        ),
+                    None,
+                )
+            },
+        )
+    };
     let issue_row = move |recipients: bool| {
         when(
             move || {
@@ -2033,23 +2294,27 @@ fn compose_editor_body(
     };
     let footer = move || extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx);
 
-    // The rows are made again when the window turns between compact and
-    // regular width. What they edit lives in `fields` and stays.
-    let compact = computed(ui::is_compact);
+    // The rows are made again when the window turns between cramped and roomy.
+    // What they edit lives in `fields` and stays.
+    let compact = computed(ui::is_cramped);
     let layout = dynamic(move || {
         let compact = compact.get();
         untracked(|| {
             if !compact {
                 return vec![
                     wide_toolbar().into_element(),
+                    waiting_band().into_element(),
                     importing_band().into_element(),
                     sender_row().into_element(),
                     recipient_rows().into_element(),
                     issue_row(true).into_element(),
+                    security.row(false).into_element(),
                     subject_row().into_element(),
                     attachment_bar().into_element(),
                     attachment_security_bar().into_element(),
+                    options.notice(attached_size).into_element(),
                     issue_row(false).into_element(),
+                    issue_choices().into_element(),
                     editor_area(BodyHeight::Pane),
                     quote_row(BodyHeight::Pane).into_element(),
                     footer(),
@@ -2087,9 +2352,11 @@ fn compose_editor_body(
                             )
                             .child(sender_row())
                             .child(recipient_rows())
+                            .child(security.row(true))
                             .child(subject_row())
                             .child(attachment_bar())
                             .child(attachment_security_bar())
+                            .child(options.notice(attached_size))
                             .child(editor_area(height))
                             .child(quote_row(height))
                             .child(footer()),
@@ -2106,6 +2373,8 @@ fn compose_editor_body(
         .child(layout)
         .child(schedule_dialog)
         .child(template_dialog)
+        .child(merge.dialog())
+        .child(key_lookup::dialog(security))
 }
 
 /// Full-row clickable dropdown for choosing the sender account/identity.
@@ -2391,6 +2660,15 @@ mod tests {
                 Query::ReplyReminders => {
                     Box::pin(async { Ok(Response::ReplyReminders(Vec::new())) })
                 }
+                Query::SenderPolicies => {
+                    Box::pin(async { Ok(Response::SenderPolicies(Default::default())) })
+                }
+                Query::ScreenedSenders => {
+                    Box::pin(async { Ok(Response::ScreenedSenders(Vec::new())) })
+                }
+                Query::PendingOperations => {
+                    Box::pin(async { Ok(Response::PendingOperations(Vec::new())) })
+                }
                 Query::QuotedDraft { .. } => {
                     let gate = self.gate.clone();
                     Box::pin(async move {
@@ -2473,6 +2751,8 @@ mod tests {
             priority: None,
             request_receipt: false,
             protection: None,
+            protection_chosen: false,
+            delivery: DeliveryChoice::default(),
             dirty: Cell::new(true),
         }
     }

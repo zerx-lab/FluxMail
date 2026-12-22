@@ -317,6 +317,21 @@ pub struct MessageSummary {
     /// as well.
     #[serde(default)]
     pub tags: Vec<crate::TagId>,
+    /// [Pinned](crate::Command::SetPinned) on this device.
+    #[serde(default)]
+    pub pinned: bool,
+    /// [Set aside](crate::Command::SetAside) on this device: only
+    /// [`MailView::SetAside`], [`MailView::Everything`] and the All Mail,
+    /// Junk and Trash folders list it.
+    #[serde(default)]
+    pub set_aside: bool,
+    /// Its conversation is [muted](crate::Command::MuteThreads).
+    #[serde(default)]
+    pub muted: bool,
+    /// Whether its sender keeps it out of the inbox it lies in; always
+    /// [`Clear`](crate::Screening::Clear) in any other folder.
+    #[serde(default)]
+    pub screening: crate::Screening,
 }
 
 impl MessageSummary {
@@ -384,6 +399,19 @@ pub struct VerificationCode {
     /// Unix seconds, only when the message specifies an unambiguous deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+}
+
+/// Whether the subject and the preview of a message could give a one-time
+/// code away to whoever sees them, on a lock screen for example.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeExposure {
+    None,
+    /// They quote what may be a code. Which one it is, or whether it is one,
+    /// stays open, so [`MessageBody::verification_code`] offers none.
+    Possible,
+    /// The message has a [`VerificationCode`].
+    Recognized,
 }
 
 /// A message's content.
@@ -821,6 +849,12 @@ pub enum MessageScope {
 /// server files in several folders (a Gmail label, a JMAP mailbox) lists
 /// once: copies in one account that share a remote id or an object id
 /// (IMAP OBJECTID) count as one message.
+///
+/// Messages [set aside](crate::Command::SetAside) are only in
+/// [`SetAside`](Self::SetAside), [`Everything`](Self::Everything) and, while
+/// snoozed, `Snoozed`. Messages whose sender keeps them out of the inbox
+/// ([`Screening`](crate::Screening)) are only in `Everything`, `SetAside`,
+/// `Snoozed` and, while held, [`Screened`](Self::Screened).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum MailView {
@@ -844,6 +878,13 @@ pub enum MailView {
     /// name regardless of case (a keyword, an Outlook category, a Gmail
     /// label).
     Tag(crate::TagId),
+    /// Messages [pinned](crate::Command::SetPinned) here.
+    Pinned,
+    /// Messages [set aside](crate::Command::SetAside) for later.
+    SetAside,
+    /// Messages of strangers that wait for a decision about their sender
+    /// ([`Command::DecideSenders`](crate::Command::DecideSenders)).
+    Screened,
 }
 
 /// Which part of a split inbox a message belongs to.
@@ -1058,6 +1099,10 @@ mod tests {
             has_attachments: Some(false),
             preview: None,
             snoozed_until: None,
+            pinned: false,
+            set_aside: false,
+            muted: false,
+            screening: crate::Screening::Clear,
             focused: None,
             priority: None,
             sensitivity: None,

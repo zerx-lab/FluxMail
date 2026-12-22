@@ -89,6 +89,12 @@ pub(crate) enum Mailbox {
     Starred,
     Important,
     Snoozed,
+    Pinned,
+    /// Mail set aside for later.
+    Aside,
+    /// Mail of strangers that waits for a decision; opened from there, not
+    /// listed in the sidebar.
+    Screened,
     Reminders,
     AllMail,
     Category(MailCategory),
@@ -109,7 +115,9 @@ impl Mailbox {
     ];
 
     /// The unified places under the split inbox.
-    pub(crate) const PLACES: [Mailbox; 10] = [
+    pub(crate) const PLACES: [Mailbox; 12] = [
+        Mailbox::Pinned,
+        Mailbox::Aside,
         Mailbox::Starred,
         Mailbox::Important,
         Mailbox::Snoozed,
@@ -123,13 +131,15 @@ impl Mailbox {
     ];
 
     /// The sidebar's fixed order for command palette entries.
-    pub(crate) const ALL: [Mailbox; 16] = [
+    pub(crate) const ALL: [Mailbox; 18] = [
         Mailbox::Inbox,
         Mailbox::Category(MailCategory::Primary),
         Mailbox::Category(MailCategory::Updates),
         Mailbox::Category(MailCategory::Promotions),
         Mailbox::Category(MailCategory::Social),
         Mailbox::Category(MailCategory::Forums),
+        Mailbox::Pinned,
+        Mailbox::Aside,
         Mailbox::Starred,
         Mailbox::Important,
         Mailbox::Snoozed,
@@ -155,6 +165,9 @@ impl Mailbox {
             Mailbox::Starred => "mailbox.flagged",
             Mailbox::Important => "mailbox.important",
             Mailbox::Snoozed => "mailbox.snoozed",
+            Mailbox::Pinned => "mailbox.pinned",
+            Mailbox::Aside => "mailbox.aside",
+            Mailbox::Screened => "mailbox.screened",
             Mailbox::Reminders => "mailbox.reminders",
             Mailbox::AllMail => "mailbox.all",
             Mailbox::Category(category) => mail_category_label(category),
@@ -175,6 +188,9 @@ impl Mailbox {
             Mailbox::Starred => "mailbox.flagged.empty",
             Mailbox::Important => "mailbox.important.empty",
             Mailbox::Snoozed => "mailbox.snoozed.empty",
+            Mailbox::Pinned => "mailbox.pinned.empty",
+            Mailbox::Aside => "mailbox.aside.empty",
+            Mailbox::Screened => "mailbox.screened.empty",
             Mailbox::Reminders => "mailbox.reminders.empty",
             Mailbox::AllMail => "mailbox.all.empty",
             Mailbox::Category(category) => mail_category_empty_hint(category),
@@ -195,6 +211,9 @@ impl Mailbox {
             Self::Starred
             | Self::Important
             | Self::Snoozed
+            | Self::Pinned
+            | Self::Aside
+            | Self::Screened
             | Self::Reminders
             | Self::AllMail
             | Self::Category(_)
@@ -209,6 +228,9 @@ impl Mailbox {
             Self::Starred => Some(MailView::Starred),
             Self::Important => Some(MailView::Important),
             Self::Snoozed => Some(MailView::Snoozed),
+            Self::Pinned => Some(MailView::Pinned),
+            Self::Aside => Some(MailView::SetAside),
+            Self::Screened => Some(MailView::Screened),
             Self::Reminders => Some(MailView::Reminders),
             Self::AllMail => Some(MailView::Everything),
             Self::Category(category) => Some(MailView::Category(category)),
@@ -256,6 +278,9 @@ impl Mailbox {
             Self::Starred => "starred".to_owned(),
             Self::Important => "important".to_owned(),
             Self::Snoozed => "snoozed".to_owned(),
+            Self::Pinned => "pinned".to_owned(),
+            Self::Aside => "aside".to_owned(),
+            Self::Screened => "screened".to_owned(),
             Self::Reminders => "reminders".to_owned(),
             Self::AllMail => "all".to_owned(),
             Self::Category(category) => format!("category.{}", mail_category_key(category)),
@@ -277,6 +302,9 @@ impl Mailbox {
             "starred" | "flagged" => Some(Self::Starred),
             "important" => Some(Self::Important),
             "snoozed" => Some(Self::Snoozed),
+            "pinned" => Some(Self::Pinned),
+            "aside" | "set_aside" => Some(Self::Aside),
+            "screened" => Some(Self::Screened),
             "reminders" => Some(Self::Reminders),
             "all" | "all_mail" | "all-mail" | "all mail" => Some(Self::AllMail),
             "primary" | "category.primary" => Some(Self::Category(MailCategory::Primary)),
@@ -317,6 +345,9 @@ impl Mailbox {
             Self::Starred => Icon::Star,
             Self::Important => Icon::Bookmark,
             Self::Snoozed => Icon::Clock,
+            Self::Pinned => Icon::Pin,
+            Self::Aside => Icon::Layers,
+            Self::Screened => Icon::Contacts,
             Self::Reminders => Icon::Bell,
             Self::AllMail => Icon::Mail,
             Self::Category(category) => match category {
@@ -458,18 +489,30 @@ pub(crate) enum SettingsSection {
     Notifications,
     Translation,
     Rules,
+    /// How incoming mail is sorted and handled: screening, junk, swipes.
+    Triage,
+    /// Encryption keys, certificates and what remote content may load.
+    Security,
+    /// Proxies, trusted server certificates and key servers.
+    Network,
+    /// Backups, import, export and how long mail is kept.
+    Data,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
     Extension(ExtensionId),
 }
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 6] = [
+    pub(crate) const ALL: [SettingsSection; 10] = [
         SettingsSection::Accounts,
         SettingsSection::General,
+        SettingsSection::Triage,
         SettingsSection::Rules,
-        SettingsSection::Appearance,
         SettingsSection::Notifications,
+        SettingsSection::Appearance,
+        SettingsSection::Security,
+        SettingsSection::Network,
+        SettingsSection::Data,
         SettingsSection::Translation,
     ];
 
@@ -477,7 +520,6 @@ impl SettingsSection {
     pub(crate) fn is_available(self) -> bool {
         match self {
             SettingsSection::General => is_desktop(),
-            SettingsSection::Notifications => crate::store::macos_mail_alerts_supported(),
             _ => true,
         }
     }
@@ -491,6 +533,10 @@ impl SettingsSection {
             SettingsSection::Appearance => Some("settings.appearance"),
             SettingsSection::Notifications => Some("settings.notifications"),
             SettingsSection::Translation => Some("settings.translation"),
+            SettingsSection::Triage => Some("settings.triage"),
+            SettingsSection::Security => Some("settings.security"),
+            SettingsSection::Network => Some("settings.network"),
+            SettingsSection::Data => Some("settings.data"),
             SettingsSection::Extension(_) => None,
         }
     }
@@ -504,6 +550,10 @@ impl SettingsSection {
             SettingsSection::Appearance => UiLabel::Key("settings.appearance"),
             SettingsSection::Notifications => UiLabel::Key("settings.notifications"),
             SettingsSection::Translation => UiLabel::Key("settings.translation"),
+            SettingsSection::Triage => UiLabel::Key("settings.triage"),
+            SettingsSection::Security => UiLabel::Key("settings.security"),
+            SettingsSection::Network => UiLabel::Key("settings.network"),
+            SettingsSection::Data => UiLabel::Key("settings.data"),
             SettingsSection::Extension(id) => extensions
                 .settings_section(id)
                 .map_or_else(|| UiLabel::Text(id.as_str()), |sec| sec.label),

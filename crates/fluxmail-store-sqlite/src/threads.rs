@@ -235,21 +235,23 @@ pub(crate) fn join(
         }
         let mut values = vec![Value::from(target)];
         values.extend(id_values(chunk));
-        exec(
-            db,
-            &format!(
-                "UPDATE messages SET thread = ? WHERE thread IN ({})",
-                placeholders(chunk.len())
-            ),
-            values,
-        )?;
+        for table in ["messages", "kept_marks"] {
+            exec(
+                db,
+                &format!(
+                    "UPDATE {table} SET thread = ? WHERE thread IN ({})",
+                    placeholders(chunk.len())
+                ),
+                values.clone(),
+            )?;
+        }
     }
     Ok(())
 }
 
 /// How a scope reads in SQL for messages aliased `alias`: what it joins,
 /// the condition and its values.
-fn scope_sql(
+pub(crate) fn scope_sql(
     scope: MessageScope,
     alias: &str,
     tag: Option<&fluxmail_proto::Tag>,
@@ -257,23 +259,31 @@ fn scope_sql(
     match scope {
         MessageScope::Mailbox(mailbox) => (
             String::new(),
-            format!("{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL"),
+            format!(
+                "{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL AND {}",
+                views::listed_here_sql(alias)
+            ),
             vec![mailbox.get().into()],
         ),
         MessageScope::Role(role) => (
             format!("JOIN mailboxes AS {alias}b ON {alias}b.id = {alias}.mailbox_id"),
-            format!("{alias}b.role = ? AND {alias}.snoozed_until IS NULL"),
+            format!(
+                "{alias}b.role = ? AND {alias}.snoozed_until IS NULL AND {}",
+                views::listed_here_sql(alias)
+            ),
             vec![role_text(role).into()],
         ),
         MessageScope::Gmail { all, view } => {
             let folder = format!("{alias}b");
             let all_role = role_text(MailboxRole::All);
             let view_sql = gmail_view_sql(view, alias, &folder);
+            let shown = views::not_withheld_sql(alias);
             (
                 format!("JOIN mailboxes AS {folder} ON {folder}.id = {alias}.mailbox_id"),
                 format!(
                     "{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL \
-                     AND {folder}.role = '{all_role}' AND {folder}.local = 0 AND {view_sql}"
+                     AND {folder}.role = '{all_role}' AND {folder}.local = 0 AND {view_sql} \
+                     AND {shown}"
                 ),
                 vec![all.get().into()],
             )

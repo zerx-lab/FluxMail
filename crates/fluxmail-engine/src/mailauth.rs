@@ -7,7 +7,8 @@
 //! so the engine itself stays free of sockets.
 
 use fluxmail_proto::{
-    DkimAlgorithm, DkimKeySource, MessageAuthentication, ReportedAuthentication, SenderLogo,
+    DkimAlgorithm, DkimKeySource, DkimPublication, MessageAuthentication, ReportedAuthentication,
+    SenderLogo,
 };
 
 use crate::RemoteError;
@@ -76,6 +77,11 @@ pub trait MailAuth: Send + Sync {
     /// Returns `raw` with a `DKIM-Signature` header field added on top.
     /// `raw` is a complete message with CRLF line ends.
     fn dkim_sign(&self, raw: &[u8], signer: &DkimSigner<'_>) -> Result<Vec<u8>, MailAuthError>;
+
+    /// What DNS holds at `name` (without a trailing dot), compared with
+    /// `record`, the TXT record [`create_dkim_key`](Self::create_dkim_key)
+    /// made for it. An error is a lookup that got no answer.
+    fn dkim_publication(&self, name: &str, record: &str) -> Result<DkimPublication, RemoteError>;
 }
 
 /// Why a signing key could not be made or used.

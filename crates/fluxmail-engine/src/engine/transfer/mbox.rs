@@ -50,26 +50,7 @@ pub(super) fn write(
     out.extend_from_slice(asctime(date).as_bytes());
     out.push(b'\n');
     write_status(out, flags);
-    let text = raw.strip_suffix(b"\n").unwrap_or(raw);
-    let mut in_headers = true;
-    let mut replaced = false;
-    for line in text.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if in_headers {
-            if line.is_empty() {
-                in_headers = false;
-            } else if line.starts_with(b" ") || line.starts_with(b"\t") {
-                // The rest of a header: it goes where its first line went.
-                if replaced {
-                    continue;
-                }
-            } else {
-                replaced = is_status_header(line);
-                if replaced {
-                    continue;
-                }
-            }
-        }
+    for line in lines_without_status(raw.strip_suffix(b"\n").unwrap_or(raw)) {
         if after_quotes(line).starts_with(b"From ") {
             out.push(b'>');
         }
@@ -78,6 +59,34 @@ pub(super) fn write(
     }
     // The blank line that ends the message.
     out.push(b'\n');
+}
+
+/// Whether both are the same message, whatever a file made of its line
+/// ends, its last blank lines and its status headers.
+pub(super) fn same_message(one: &[u8], other: &[u8]) -> bool {
+    one == other
+        || lines_without_status(one.trim_ascii_end())
+            .eq(lines_without_status(other.trim_ascii_end()))
+}
+
+/// The lines of the message `text` without their ends, and without the
+/// headers [`write_status`] writes.
+fn lines_without_status(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut in_headers = true;
+    let mut dropped = false;
+    text.split(|byte| *byte == b'\n').filter_map(move |line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if in_headers {
+            if line.is_empty() {
+                in_headers = false;
+                dropped = false;
+            } else if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+                dropped = is_status_header(line);
+            }
+            // The rest of a header goes where its first line went.
+        }
+        (!dropped).then_some(line)
+    })
 }
 
 /// The headers that say what `flags` are, as mail programs write them:

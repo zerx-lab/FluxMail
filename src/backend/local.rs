@@ -6,7 +6,9 @@ use async_channel::Receiver;
 use fluxmail_autoconfig::Autoconfig;
 use fluxmail_carddav::CardDavConnector;
 use fluxmail_crypto::Cryptography;
-use fluxmail_engine::{Discovery, DiscoveryError, Engine, EngineOptions, Services, SystemClock};
+use fluxmail_engine::{
+    Crypto, Discovery, DiscoveryError, Engine, EngineOptions, Services, SystemClock,
+};
 use fluxmail_gmail::GmailConnector;
 use fluxmail_graph::GraphConnector;
 use fluxmail_imap::ImapConnector;
@@ -18,7 +20,8 @@ use fluxmail_mailauth::{
 use fluxmail_net::Network;
 use fluxmail_pop3::Pop3Connector;
 use fluxmail_proto::{
-    Command, EmailAddress, Event, Failure, FailureKind, Query, Response, ServerSettings,
+    CertificateInfo, Command, EmailAddress, Event, Failure, FailureKind, Query, Response,
+    ServerSettings,
 };
 use fluxmail_sieve::ManageSieveConnector;
 use fluxmail_smtp::SmtpSubmitter;
@@ -33,6 +36,17 @@ use super::{
 
 /// The database's file name inside the app's data directory.
 const DATABASE_FILE: &str = "fluxmail.sqlite";
+
+/// The S/MIME authorities `pem` holds, read as the engine reads them when they
+/// are added, so that a person can judge every one of them before that.
+pub(crate) fn read_smime_authorities(pem: &str) -> Result<Vec<CertificateInfo>, String> {
+    Ok(Cryptography::default()
+        .authorities(pem.as_bytes())
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|authority| authority.info)
+        .collect())
+}
 
 /// Opens the backend of the platform's data directory.
 ///

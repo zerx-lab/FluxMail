@@ -20,7 +20,9 @@ use fluxmail_proto::{
 };
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
-use crate::engine::{authentication, authorize, contacts, outgoing, reminders, rules, site_icons};
+use crate::engine::{
+    accounts, authentication, authorize, contacts, outgoing, reminders, rules, senders, site_icons,
+};
 use crate::idle::{self, IdleStop};
 use crate::shared::{Control, Ctx, Shared, Signals};
 use crate::{
@@ -76,6 +78,7 @@ pub(crate) fn run(
         quota_retry: None,
         next_outbox: None,
         resend: Resend::default(),
+        refiling: senders::Refiling::default(),
         listener: None,
         index_due: true,
     };
@@ -108,6 +111,8 @@ struct Worker<'a> {
     next_outbox: Option<Instant>,
     /// The next attempt at the queued operations the server put off.
     resend: Resend,
+    /// The blocked mail that is yet to reach the junk folder.
+    refiling: senders::Refiling,
     /// The listener started last; it may have ended by itself.
     listener: Option<Arc<IdleStop>>,
     /// Stored bodies may lack their search text: read it once a full round
@@ -411,7 +416,13 @@ impl Worker<'_> {
         let arrivals = self.signals.take_arrivals();
         let unruled = self.run_local_rules(arrivals.clone());
         self.collect_contacts(&arrivals);
+        if outcome.is_ok() {
+            self.restore_parked();
+        }
         self.end_answered_reminders();
+        if outcome.is_ok() {
+            self.refile_blocked();
+        }
         if full && !self.drain_outbox() {
             return;
         }
@@ -637,6 +648,18 @@ impl Worker<'_> {
         }
     }
 
+    /// Gives messages that are back what was parked of them. A failure is
+    /// logged: it stays parked for the next round.
+    fn restore_parked(&self) {
+        match accounts::restore_parked(&self.ctx) {
+            Ok(()) | Err(Error::SyncStopped) => {}
+            Err(error) => log::warn!(
+                "account {}: cannot restore its snoozes, reminders and tags: {error}",
+                self.ctx.account
+            ),
+        }
+    }
+
     /// Ends the reply reminders of the account that its mail now answers.
     fn end_answered_reminders(&self) {
         match reminders::cancel_answered(&self.ctx) {
@@ -645,6 +668,18 @@ impl Worker<'_> {
                 "account {}: cannot end its answered reminders: {error}",
                 self.ctx.account
             ),
+        }
+    }
+
+    /// Moves blocked mail that is still in the inbox to the junk folder. A
+    /// failure is logged and does not fail the round.
+    fn refile_blocked(&mut self) {
+        let account = self.ctx.account;
+        match senders::refile(self.shared, account, &mut self.refiling) {
+            Ok(()) | Err(Error::SyncStopped) => {}
+            Err(error) => {
+                log::warn!("account {account}: cannot file blocked mail as junk: {error}");
+            }
         }
     }
 

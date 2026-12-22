@@ -33,6 +33,11 @@ const DISMISS: &str = "role:button[Dismiss notification]";
 const DIALOG: &str = "Add an account";
 const REAUTHORIZE: &str = "role:button[Reauthorize]";
 const REOPEN: &str = "role:button[Open browser again]";
+const CANCEL_SIGN_IN: &str = "role:button[Cancel sign-in]";
+const USE_CODE: &str = "role:button[Sign in on another device]";
+const USE_BROWSER: &str = "role:button[Use the browser on this device]";
+const NEW_CODE: &str = "role:button[Get a new code]";
+const EXPIRED: &str = "The code expired before the sign-in was finished. Get a new code, or sign in with the browser on this device.";
 const GONE: Duration = Duration::from_secs(5);
 
 /// Behaves as the engine does: every change is announced to every
@@ -44,6 +49,8 @@ struct FakeEngine {
     next_id: Cell<i64>,
     pages: Cell<u32>,
     removals: Cell<u32>,
+    cancels: Cell<u32>,
+    codes: Cell<u32>,
     waiting: RefCell<HashSet<AccountId>>,
     secrets: RefCell<Vec<Option<String>>>,
 }
@@ -104,18 +111,17 @@ impl FakeEngine {
     }
 
     /// Ends every waiting sign-in as the browser would.
-    fn answer(&self, approved: bool) {
+    fn answer(&self, outcome: Result<(), FailureKind>) {
         for account in self.waiting.take() {
-            self.publish(&if approved {
-                Event::AuthorizationCompleted {
+            self.publish(&match outcome {
+                Ok(()) => Event::AuthorizationCompleted {
                     account,
                     provider: OAuthProvider::Microsoft,
-                }
-            } else {
-                Event::AuthorizationFailed {
+                },
+                Err(kind) => Event::AuthorizationFailed {
                     account,
-                    failure: Failure::new(FailureKind::Unauthenticated, "declined"),
-                }
+                    failure: Failure::new(kind, "ended"),
+                },
             });
         }
     }
@@ -145,6 +151,23 @@ impl FakeEngine {
                     provider,
                     url: format!("https://login.example.net/{}", self.pages.get()),
                 });
+            }
+            Command::AuthorizeWithDeviceCode {
+                account, provider, ..
+            } => {
+                self.codes.set(self.codes.get() + 1);
+                self.waiting.borrow_mut().insert(account);
+                self.publish(&Event::DeviceCodeIssued {
+                    account,
+                    provider,
+                    user_code: format!("CODE-{}", self.codes.get()),
+                    verification_uri: "https://login.example.net/device".to_owned(),
+                    expires_at: 32_503_680_000,
+                });
+            }
+            Command::CancelAuthorization { account } => {
+                self.cancels.set(self.cancels.get() + 1);
+                self.waiting.borrow_mut().remove(&account);
             }
             Command::ConfigureAccount {
                 id,
@@ -201,6 +224,9 @@ impl Backend for Connection {
             Query::Tags => Response::Tags(Vec::new()),
             Query::SavedSearches => Response::SavedSearches(Vec::new()),
             Query::ReplyReminders => Response::ReplyReminders(Vec::new()),
+            Query::SenderPolicies => Response::SenderPolicies(Default::default()),
+            Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
+            Query::PendingOperations => Response::PendingOperations(Vec::new()),
             Query::ServerSettings { address } => {
                 let password = imap(&address, Auth::Password);
                 Response::ServerSettings(if address.as_str().ends_with("@password.example") {
@@ -250,8 +276,14 @@ fn app(settings_page: bool) -> impl IntoElement {
     provide_context(nav);
     provide_context(crate::extensions::Extensions::new());
     ui::appearance::apply(prefs);
-    on_host_event("approve", |_| engine().answer(true));
-    on_host_event("decline", |_| engine().answer(false));
+    on_host_event("approve", |_| engine().answer(Ok(())));
+    on_host_event("decline", |_| {
+        engine().answer(Err(FailureKind::Unauthenticated));
+    });
+    on_host_event("expire", |_| engine().answer(Err(FailureKind::CodeExpired)));
+    on_host_event("other-address", |_| {
+        engine().answer(Err(FailureKind::WrongAddress));
+    });
     on_host_event("refuse-sync", move |_| {
         for account in store.accounts.get_untracked() {
             engine().publish(&Event::SyncStateChanged(AccountSync {
@@ -261,9 +293,11 @@ fn app(settings_page: bool) -> impl IntoElement {
             }));
         }
     });
+    let cancels = signal(0);
     let tally = signal(String::new());
     on_host_event("tally", move |_| {
         let engine = engine();
+        cancels.set(engine.cancels.get());
         tally.set(format!(
             "pages {} removals {} accounts {} secrets {:?}",
             engine.pages.get(),
@@ -275,6 +309,7 @@ fn app(settings_page: bool) -> impl IntoElement {
     view()
         .flex_1()
         .child(text(move || tally.get()))
+        .child(text(move || format!("cancels {}", cancels.get())))
         .child(text(move || {
             if store.has_accounts() {
                 "Mail shows"
@@ -325,6 +360,13 @@ fn send(app: &mut Headless, event: &str) -> Result<(), String> {
 fn tally(app: &mut Headless, expected: &str) -> Result<(), String> {
     send(app, "tally")?;
     app.wait_for(expected)
+}
+
+fn without_notice(app: &mut Headless) -> Result<(), String> {
+    match app.screen().count(DISMISS)? {
+        0 => Ok(()),
+        count => Err(format!("{count} notices show")),
+    }
 }
 
 /// Opens the dialog and goes on to the second step for `address`.
@@ -378,6 +420,100 @@ fn cancel_ends_the_sign_in_and_keeps_the_form() {
     app.wait_for(CANCEL).unwrap();
     send(&mut app, "approve").unwrap();
     app.wait_for("Mail shows").unwrap();
+}
+
+#[test]
+fn approving_after_the_sign_in_was_given_up_adds_and_changes_nothing() -> Result<(), String> {
+    for give_up in [CANCEL, CLOSE] {
+        let mut app = start(Root::of::<Adding>());
+        sign_in(&mut app, "ann@example.net", 1);
+        app.press(give_up)?;
+        app.wait_for_gone(CANCEL, GONE)?;
+        tally(&mut app, "pages 1 removals 1 accounts 0 secrets []")?;
+        app.wait_for("cancels 1")?;
+        send(&mut app, "approve")?;
+        tally(&mut app, "pages 1 removals 1 accounts 0 secrets []")?;
+        app.wait_for("Welcome shows")?;
+    }
+
+    let mut app = start(Root::of::<OAuthAccount>());
+    app.wait_for(REAUTHORIZE)?;
+    app.press(REAUTHORIZE)?;
+    app.wait_for(CANCEL_SIGN_IN)?;
+    app.press(CANCEL_SIGN_IN)?;
+    app.wait_for_gone(CANCEL_SIGN_IN, GONE)?;
+    send(&mut app, "approve")?;
+    tally(&mut app, "pages 1 removals 0 accounts 1 secrets []")?;
+    app.wait_for("cancels 1")?;
+    without_notice(&mut app)?;
+
+    // The next one is followed again.
+    app.press(REAUTHORIZE)?;
+    app.wait_for(CANCEL_SIGN_IN)?;
+    send(&mut app, "approve")?;
+    app.wait_for_gone(CANCEL_SIGN_IN, GONE)
+}
+
+#[test]
+fn an_expired_code_waits_for_a_new_one_that_finishes_the_sign_in() -> Result<(), String> {
+    let mut app = start(Root::of::<Adding>());
+    sign_in(&mut app, "ann@example.net", 1);
+    app.press(USE_CODE)?;
+    app.wait_for("CODE-1")?;
+    send(&mut app, "expire")?;
+    app.wait_for(EXPIRED)?;
+    // The account being added is still there, and so is the way out.
+    tally(&mut app, "pages 1 removals 0 accounts 1 secrets []")?;
+    app.wait_for(CANCEL)?;
+    app.press(NEW_CODE)?;
+    app.wait_for("CODE-2")?;
+    send(&mut app, "approve")?;
+    app.wait_for_gone(DIALOG, GONE)?;
+    app.wait_for("Mail shows")?;
+    tally(&mut app, "pages 1 removals 0 accounts 1 secrets [None]")
+}
+
+#[test]
+fn an_expired_code_gives_way_to_the_browser_or_is_cancelled() -> Result<(), String> {
+    let mut app = start(Root::of::<OAuthAccount>());
+    for cancels in [false, true] {
+        app.wait_for(REAUTHORIZE)?;
+        app.press(REAUTHORIZE)?;
+        app.wait_for(USE_CODE)?;
+        app.press(USE_CODE)?;
+        app.wait_for(USE_BROWSER)?;
+        send(&mut app, "expire")?;
+        app.wait_for(EXPIRED)?;
+        if cancels {
+            app.press(CANCEL_SIGN_IN)?;
+        } else {
+            app.press(USE_BROWSER)?;
+            app.wait_for(USE_CODE)?;
+            send(&mut app, "approve")?;
+        }
+        app.wait_for_gone("id:sign-in-step", GONE)?;
+        without_notice(&mut app)?;
+    }
+    tally(&mut app, "pages 3 removals 0 accounts 1 secrets []")?;
+    app.wait_for("cancels 1")
+}
+
+#[test]
+fn signing_in_with_another_address_is_not_called_cancelled() -> Result<(), String> {
+    const OTHER_ADDRESS: &str =
+        "You signed in with a different email address. Sign in again with this account’s address.";
+    let mut app = start(Root::of::<Adding>());
+    sign_in(&mut app, "ann@example.net", 1);
+    send(&mut app, "other-address")?;
+    app.wait_for(OTHER_ADDRESS)?;
+    app.wait_for(SIGN_IN)?;
+
+    let mut app = start(Root::of::<OAuthAccount>());
+    app.wait_for(REAUTHORIZE)?;
+    app.press(REAUTHORIZE)?;
+    app.wait_for("Waiting for browser…")?;
+    send(&mut app, "other-address")?;
+    app.wait_for(OTHER_ADDRESS)
 }
 
 #[test]

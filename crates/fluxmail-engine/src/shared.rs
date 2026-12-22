@@ -5,7 +5,7 @@
 //! workers, then states, then subscribers. Storage is never held across a
 //! network, secret-store or discovery call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
@@ -14,10 +14,11 @@ use std::thread;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    Account, AccountId, AccountSync, Event, Failure, FailureKind, KeyId, MailboxId, MessageId,
-    MessageScope, SyncState,
+    Account, AccountId, AccountSync, Event, Failure, FailureKind, KeyId, MailCategory, Mailbox,
+    MailboxId, MessageId, MessageScope, Screening, SyncState,
 };
 
+use crate::category::classify;
 use crate::driver::{Job, Reply, Request};
 use crate::engine::snooze::{self, Tick};
 use crate::idle::IdleStop;
@@ -87,6 +88,55 @@ pub(crate) struct Shared {
     /// When the retention policies last ran, seconds since the Unix epoch;
     /// `i64::MIN` before the first run.
     pub(crate) retention_ran: AtomicI64,
+    /// What subscribers know of the messages their lists leave out; a leaf
+    /// lock, taken while holding the storage.
+    withheld: Mutex<Withheld>,
+}
+
+/// See [`Locked::publish`].
+#[derive(Default)]
+struct Withheld {
+    /// How many messages each mailbox's list leaves out, and how many of
+    /// them unread, as subtracted from the counts last announced.
+    counts: Vec<(MailboxId, u32, u32)>,
+    /// The messages last announced as held.
+    held: HashSet<MessageId>,
+}
+
+impl Withheld {
+    fn of(storage: &dyn Storage) -> Result<Self, crate::StorageError> {
+        Ok(Self {
+            counts: storage.withheld_counts()?,
+            held: storage.held_messages()?.into_iter().collect(),
+        })
+    }
+
+    /// Takes in `event`; returns whether it changes who waits for a
+    /// decision.
+    fn note(&mut self, event: &Event) -> bool {
+        match event {
+            Event::MessagesUpserted(rows) => {
+                let mut changed = false;
+                for row in rows {
+                    if row.screening == Screening::Held {
+                        self.held.insert(row.id);
+                        changed = true;
+                    } else {
+                        changed |= self.held.remove(&row.id);
+                    }
+                }
+                changed
+            }
+            Event::MessagesRemoved { ids } => {
+                let before = self.held.len();
+                for id in ids {
+                    self.held.remove(id);
+                }
+                self.held.len() != before
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What the engine asks of an account's sync worker thread.
@@ -285,7 +335,12 @@ impl Worker {
 
 impl Shared {
     pub(crate) fn new(services: Services, options: EngineOptions) -> Self {
+        let withheld = Withheld::of(&*services.storage).unwrap_or_else(|error| {
+            log::error!("cannot read which messages are kept out of lists: {error}");
+            Withheld::default()
+        });
         Self {
+            withheld: Mutex::new(withheld),
             storage: Mutex::new(services.storage),
             subscribers: Mutex::new(Vec::new()),
             list_scope: Mutex::new(None),
@@ -450,6 +505,16 @@ impl Shared {
             state,
             retry_at,
         }));
+    }
+
+    /// Whether the last sync found that the mailbox the account opens is
+    /// not among those of its login any more.
+    pub(crate) fn mailbox_unavailable(&self, account: AccountId) -> bool {
+        matches!(
+            self.states().get(&account),
+            Some((SyncState::Failed(failure), _))
+                if failure.kind == FailureKind::MailboxUnavailable
+        )
     }
 
     /// The sync state of each of `accounts`, in order.
@@ -669,15 +734,140 @@ impl Locked<'_> {
         &*self.shared.mail_auth
     }
 
-    pub(crate) fn publish(&self, event: Event) {
+    /// Announces `event`, and what follows from it.
+    ///
+    /// The mailbox counts kept in storage are the server's. Subscribers get
+    /// them without the messages the mailbox's list leaves out (set aside,
+    /// or kept out of the inbox by their sender), so counts and lists agree.
+    /// Whatever changes such messages announces the messages alone: the new
+    /// counts and [`Event::ScreenedSendersChanged`] follow from here.
+    pub(crate) fn publish(&self, mut event: Event) {
+        if let Event::MailboxesChanged { mailboxes, .. } = &mut event
+            && let Err(error) = self.subtract_withheld(mailboxes)
+        {
+            log::error!("cannot count the messages kept out of lists: {error}");
+        }
+        let recount = matches!(
+            event,
+            Event::MessagesUpserted(_) | Event::MessagesRemoved { .. }
+        );
+        let mut screened = self.withheld().note(&event);
+        if matches!(event, Event::AccountRemoved { .. }) {
+            match Withheld::of(&**self.storage) {
+                Ok(now) => {
+                    let before = std::mem::replace(&mut *self.withheld(), now);
+                    screened = before.held != self.withheld().held;
+                }
+                Err(error) => log::error!("cannot read which messages are held: {error}"),
+            }
+        }
         self.shared.publish(event);
+        if screened {
+            self.shared.publish(Event::ScreenedSendersChanged);
+        }
+        if recount && let Err(error) = self.announce_withheld() {
+            log::error!("cannot count the messages kept out of lists: {error}");
+        }
+    }
+
+    /// The mailboxes of `account`, or of all, with the counts of what their
+    /// lists show.
+    pub(crate) fn shown_mailboxes(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<Vec<Mailbox>, Error> {
+        let mut mailboxes: Vec<Mailbox> = self
+            .storage
+            .mailboxes(account)?
+            .into_iter()
+            .map(|stored| stored.mailbox)
+            .collect();
+        subtract(&mut mailboxes, &self.storage.withheld_counts()?);
+        Ok(mailboxes)
+    }
+
+    fn subtract_withheld(&self, mailboxes: &mut [Mailbox]) -> Result<(), Error> {
+        let counts = self.storage.withheld_counts()?;
+        subtract(mailboxes, &counts);
+        let named: HashSet<MailboxId> = mailboxes.iter().map(|mailbox| mailbox.id).collect();
+        let mut withheld = self.withheld();
+        withheld.counts.retain(|(id, ..)| !named.contains(id));
+        withheld
+            .counts
+            .extend(counts.into_iter().filter(|(id, ..)| named.contains(id)));
+        withheld.counts.sort_unstable();
+        Ok(())
+    }
+
+    /// Announces the mailboxes of each account whose lists leave out more or
+    /// fewer messages than subscribers were told.
+    fn announce_withheld(&self) -> Result<(), Error> {
+        let counts = self.storage.withheld_counts()?;
+        let changed: HashSet<MailboxId> = {
+            let mut withheld = self.withheld();
+            if withheld.counts == counts {
+                return Ok(());
+            }
+            let before = std::mem::replace(&mut withheld.counts, counts.clone());
+            before
+                .iter()
+                .filter(|entry| !counts.contains(entry))
+                .chain(counts.iter().filter(|entry| !before.contains(entry)))
+                .map(|(id, ..)| *id)
+                .collect()
+        };
+        let accounts: BTreeSet<AccountId> = self
+            .storage
+            .mailboxes(None)?
+            .into_iter()
+            .filter(|stored| changed.contains(&stored.mailbox.id))
+            .map(|stored| stored.mailbox.account)
+            .collect();
+        for account in accounts {
+            self.shared.publish(Event::MailboxesChanged {
+                account,
+                mailboxes: self.shown_mailboxes(Some(account))?,
+            });
+        }
+        Ok(())
+    }
+
+    fn withheld(&self) -> MutexGuard<'_, Withheld> {
+        self.shared
+            .withheld
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Announces messages that newly arrived in a folder of `account` that
     /// announces its new mail ([`Event::NewMail`]), marking those from a VIP
-    /// sender. Call it right after announcing the messages themselves with
-    /// [`Event::MessagesUpserted`].
-    pub(crate) fn publish_new_mail(&self, account: AccountId, messages: Vec<MessageId>) {
+    /// sender and those a person wrote. Call it right after announcing the
+    /// messages themselves with
+    /// [`Event::MessagesUpserted`]. Mail in a muted conversation or from a
+    /// sender kept out of the inbox is not announced.
+    pub(crate) fn publish_new_mail(&self, account: AccountId, mut messages: Vec<MessageId>) {
+        let mut personal = Vec::new();
+        match self.storage.summaries(&messages) {
+            Ok(rows) => {
+                let quiet: HashSet<MessageId> = rows
+                    .iter()
+                    .filter(|row| row.muted || row.screening != Screening::Clear)
+                    .map(|row| row.id)
+                    .collect();
+                messages.retain(|id| !quiet.contains(id));
+                let primary: HashSet<MessageId> = rows
+                    .iter()
+                    .filter(|row| classify(row) == MailCategory::Primary)
+                    .map(|row| row.id)
+                    .collect();
+                personal.extend(messages.iter().filter(|id| primary.contains(id)));
+            }
+            Err(error) => {
+                log::warn!(
+                    "account {account}: cannot tell which new mail is muted or personal: {error}"
+                );
+            }
+        }
         if messages.is_empty() {
             return;
         }
@@ -689,6 +879,7 @@ impl Locked<'_> {
             account,
             messages,
             vip,
+            personal,
         });
     }
 
@@ -731,6 +922,16 @@ impl Deref for Locked<'_> {
 impl DerefMut for Locked<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut **self.storage
+    }
+}
+
+/// Takes the messages left out of each mailbox's list off its counts.
+fn subtract(mailboxes: &mut [Mailbox], withheld: &[(MailboxId, u32, u32)]) {
+    for mailbox in mailboxes {
+        if let Some((_, total, unread)) = withheld.iter().find(|(id, ..)| *id == mailbox.id) {
+            mailbox.total = mailbox.total.saturating_sub(*total);
+            mailbox.unread = mailbox.unread.saturating_sub(*unread);
+        }
     }
 }
 

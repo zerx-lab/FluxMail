@@ -5,7 +5,9 @@
 //! These go to the server at once and are never queued: a list is somebody
 //! else's access to the mail, so the person must see the server's answer.
 
-use fluxmail_proto::{AccountId, AclEntry, AclRights, JmapAccount, MailboxId, SharingPrincipal};
+use fluxmail_proto::{
+    AccountId, AclEntry, AclRights, JmapAccount, MailboxId, ServerSettings, SharingPrincipal,
+};
 
 use super::Engine;
 use crate::Error;
@@ -73,28 +75,19 @@ impl Engine {
         Ok(stored.remote)
     }
 
-    /// Refuses, without asking the server, what `account`'s protocol can
-    /// never do (see [`driver::lacks`]).
-    fn require(&self, account: AccountId, capability: Capability) -> Result<(), Error> {
-        let settings = self
-            .shared
+    fn settings_of(&self, account: AccountId) -> Result<ServerSettings, Error> {
+        self.shared
             .lock()?
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?
             .settings
-            .ok_or(Error::AccountNotConfigured(account))?;
-        match driver::lacks(&settings, capability) {
-            Some(refusal) => Err(refusal),
-            None => Ok(()),
-        }
+            .ok_or(Error::AccountNotConfigured(account))
     }
 
     /// The mail accounts of the JMAP server `account` is signed in to.
     pub(super) fn jmap_accounts(&self, account: AccountId) -> Result<Vec<JmapAccount>, Error> {
-        self.require(account, Capability::SessionAccounts)?;
-        self.shared
-            .ask(account, Request::SessionAccounts)?
-            .session_accounts()
+        let settings = self.settings_of(account)?;
+        driver::session_accounts(&self.shared, account, &settings)
     }
 
     /// The principals a mailbox of `account` can be shared with.
@@ -102,7 +95,9 @@ impl Engine {
         &self,
         account: AccountId,
     ) -> Result<Vec<SharingPrincipal>, Error> {
-        self.require(account, Capability::Acl)?;
+        if let Some(refusal) = driver::lacks(&self.settings_of(account)?, Capability::Acl) {
+            return Err(refusal);
+        }
         self.shared.ask(account, Request::Principals)?.principals()
     }
 

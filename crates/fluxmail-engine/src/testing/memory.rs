@@ -12,9 +12,10 @@ use fluxmail_proto::{
     IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver,
     KeywordHue, MailView, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
     MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Priority, Proxy,
-    ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, Search,
-    SearchCriteria, SearchScope, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
-    TrustedCertificate,
+    ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, ScreenedSender,
+    Screening, Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup, SenderGroupCursor,
+    SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
+    TrustedCertificate, sender_key,
 };
 
 use super::locked;
@@ -30,6 +31,7 @@ use crate::{
     Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork,
     StoredSmimeTrust, ThreadLinks, TokenCounts, Uid, accepted, contact_search_text, undelivered,
 };
+use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 
 #[derive(Clone, Default)]
@@ -89,6 +91,17 @@ struct StorageData {
     /// What the person decided about announcing each mailbox's new mail.
     notifications: HashMap<MailboxId, bool>,
     vip_senders: Vec<String>,
+    /// The decisions about senders; `true` blocks.
+    sender_decisions: std::collections::BTreeMap<String, bool>,
+    /// By account, Message-ID, sender and date.
+    answered_receipts: HashSet<(AccountId, String, String, i64)>,
+    /// Since when strangers are screened, and the last message stored then.
+    sender_screening: Option<(i64, i64)>,
+    /// The marks of dropped messages, as the SQLite implementation keeps them.
+    kept_marks: Vec<KeptMarks>,
+    /// The mailbox each account has open, as `set_opened_mailbox` named it.
+    opened: HashMap<AccountId, String>,
+    parked: Vec<Parked>,
     forgotten: std::collections::BTreeSet<String>,
     sender_logos: HashMap<String, SenderLogoRecord>,
     site_icons: HashMap<String, SiteIconRecord>,
@@ -102,8 +115,101 @@ struct StorageData {
     fail_settings_write: bool,
 }
 
+/// The marks of a message. The screening is the one stored, which only counts
+/// in an inbox.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Marks {
+    pinned: bool,
+    set_aside: bool,
+    muted: bool,
+    screening: Screening,
+}
+
+impl Marks {
+    /// Each mark as the one of the two that has more of it.
+    fn or(self, other: Self) -> Self {
+        Self {
+            pinned: self.pinned || other.pinned,
+            set_aside: self.set_aside || other.set_aside,
+            muted: self.muted || other.muted,
+            screening: if screening_rank(other.screening) > screening_rank(self.screening) {
+                other.screening
+            } else {
+                self.screening
+            },
+        }
+    }
+}
+
+fn screening_rank(screening: Screening) -> u8 {
+    match screening {
+        Screening::Clear => 0,
+        Screening::Held => 1,
+        Screening::Blocked => 2,
+    }
+}
+
+/// What names a message across its copies and the times it is stored: its
+/// account, Message-ID, sender and date.
+#[derive(Clone, PartialEq, Eq)]
+struct MessageName {
+    account: AccountId,
+    message_id: String,
+    sender: String,
+    date: i64,
+}
+
+struct KeptMarks {
+    name: MessageName,
+    /// The conversation it was in.
+    thread: ThreadId,
+    marks: Marks,
+}
+
+/// What is kept of a message of a mailbox its account switched away from.
+struct Parked {
+    account: AccountId,
+    /// The mailbox it was in, and its folder there.
+    opened: String,
+    folder: String,
+    remote_id: Option<String>,
+    message_id: Option<String>,
+    sender: String,
+    date: i64,
+    snoozed_until: Option<i64>,
+    tags: Vec<TagId>,
+    reminder: Option<ReplyReminder>,
+}
+
+impl Parked {
+    fn is_of(&self, message: &StoredMessage) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+        !message.pending
+            && message.summary.account == self.account
+            && message.summary.date == self.date
+            && sender_of(&message.summary) == self.sender
+            && (same(&message.remote_id, &self.remote_id)
+                || same(&message.links.message_id, &self.message_id))
+    }
+}
+
+impl StorageData {
+    /// What names a message across its copies and its ids.
+    fn receipt_key(&self, id: MessageId) -> Option<(AccountId, String, String, i64)> {
+        let (message, _) = self.location(id)?;
+        Some((
+            message.summary.account,
+            message.links.message_id.clone().unwrap_or_default(),
+            sender_of(&message.summary),
+            message.summary.date,
+        ))
+    }
+}
+
 struct StoredMessage {
     summary: MessageSummary,
+    /// The screening as stored; the summary only has it in an inbox.
+    screening: Screening,
     uid: Uid,
     remote_id: Option<String>,
     email_id: Option<String>,
@@ -121,6 +227,51 @@ struct StoredMessage {
     parts: Vec<CachedPart>,
     /// How the junk filter learned this message, if it did.
     trained: Option<JunkTraining>,
+}
+
+impl StoredMessage {
+    fn name(&self) -> Option<MessageName> {
+        Some(MessageName {
+            account: self.summary.account,
+            message_id: self.links.message_id.clone()?,
+            sender: sender_of(&self.summary),
+            date: self.summary.date,
+        })
+    }
+
+    fn marks(&self) -> Marks {
+        Marks {
+            pinned: self.summary.pinned,
+            set_aside: self.summary.set_aside,
+            muted: self.summary.muted,
+            screening: self.screening,
+        }
+    }
+}
+
+/// The sender's address as senders are compared.
+fn sender_of(summary: &MessageSummary) -> String {
+    summary
+        .from
+        .as_ref()
+        .map(|from| sender_key(&from.address))
+        .unwrap_or_default()
+}
+
+/// The newest `limit` of `messages` after the cursor.
+fn newest_page<'a>(
+    messages: impl Iterator<Item = &'a StoredMessage>,
+    after: Option<CorrespondenceCursor>,
+    limit: u32,
+) -> Vec<MessageSummary> {
+    let mut found: Vec<MessageSummary> = messages
+        .map(|message| &message.summary)
+        .filter(|row| after.is_none_or(|after| (row.date, row.id) < (after.date, after.id)))
+        .cloned()
+        .collect();
+    found.sort_by_key(|row| std::cmp::Reverse((row.date, row.id)));
+    found.truncate(usize::try_from(limit).unwrap());
+    found
 }
 
 /// Whether `a` and `b` are copies of one server message of an account: the
@@ -382,26 +533,140 @@ impl StorageData {
                 existing.mailbox.selectable = record.selectable;
                 existing.parent_remote = record.parent_remote.clone();
             }
-            return (existing.clone(), changed);
+            let stored = existing.clone();
+            self.show_screening();
+            return (stored, changed);
         }
         (self.new_mailbox(account, record), true)
     }
 
     /// Deletes the mailboxes with their messages; returns the message ids.
     fn delete_mailboxes(&mut self, gone: &[MailboxId]) -> Vec<MessageId> {
-        let removed = self
+        let removed: Vec<MessageId> = self
             .messages
             .iter()
             .filter(|message| gone.contains(&message.summary.mailbox))
             .map(|message| message.summary.id)
             .collect();
-        self.messages
-            .retain(|message| !gone.contains(&message.summary.mailbox));
+        self.drop_messages(&removed);
         self.mailboxes
             .retain(|mailbox| !gone.contains(&mailbox.mailbox.id));
         self.notifications
             .retain(|mailbox, _| !gone.contains(mailbox));
         removed
+    }
+
+    /// Deletes the messages one by one. The marks of one are kept unless
+    /// another copy of it carries them all.
+    fn drop_messages(&mut self, ids: &[MessageId]) {
+        for &id in ids {
+            let Some(at) = self
+                .messages
+                .iter()
+                .position(|message| message.summary.id == id)
+            else {
+                continue;
+            };
+            let old = self.messages.remove(at);
+            let marks = old.marks();
+            let Some(name) = old.name().filter(|_| marks != Marks::default()) else {
+                continue;
+            };
+            let carried = self.messages.iter().any(|copy| {
+                copy.name().as_ref() == Some(&name) && copy.marks().or(marks) == copy.marks()
+            });
+            if !carried {
+                self.kept_marks.push(KeptMarks {
+                    name,
+                    thread: old.summary.thread,
+                    marks,
+                });
+            }
+        }
+    }
+
+    /// Shows each message's screening where it counts, in an inbox.
+    fn show_screening(&mut self) {
+        let inboxes: HashSet<MailboxId> = self
+            .mailboxes
+            .iter()
+            .filter(|mailbox| mailbox.mailbox.role == MailboxRole::Inbox)
+            .map(|mailbox| mailbox.mailbox.id)
+            .collect();
+        for message in &mut self.messages {
+            message.summary.screening = if inboxes.contains(&message.summary.mailbox) {
+                message.screening
+            } else {
+                Screening::Clear
+            };
+        }
+    }
+
+    /// Adds `marks` to those of a message; whether that changed it.
+    fn add_marks(&mut self, id: MessageId, marks: Marks) -> bool {
+        let Some(message) = self.message_mut(id) else {
+            return false;
+        };
+        let before = message.marks();
+        let after = before.or(marks);
+        message.summary.pinned = after.pinned;
+        message.summary.set_aside = after.set_aside;
+        message.summary.muted = after.muted;
+        message.screening = after.screening;
+        self.show_screening();
+        after != before
+    }
+
+    /// Takes what is kept of the dropped message `name`.
+    fn take_kept(&mut self, name: &MessageName) -> Vec<KeptMarks> {
+        self.kept_marks
+            .extract_if(.., |kept| kept.name == *name)
+            .collect()
+    }
+
+    /// Mutes the whole of each conversation that `batch` is in and that
+    /// holds a muted message; adds those changed that are not in `batch`.
+    fn mute_joined(&mut self, batch: &[MessageId], changed: &mut BTreeSet<MessageId>) {
+        let joined: HashSet<ThreadId> = self
+            .messages
+            .iter()
+            .filter(|message| batch.contains(&message.summary.id))
+            .map(|message| message.summary.thread)
+            .collect();
+        let muted: HashSet<ThreadId> = self
+            .messages
+            .iter()
+            .filter(|message| message.summary.muted && joined.contains(&message.summary.thread))
+            .map(|message| message.summary.thread)
+            .collect();
+        for message in &mut self.messages {
+            if !message.summary.muted && muted.contains(&message.summary.thread) {
+                message.summary.muted = true;
+                if !batch.contains(&message.summary.id) {
+                    changed.insert(message.summary.id);
+                }
+            }
+        }
+    }
+
+    /// Deletes a message whose place `holder` has, and which gets its marks.
+    fn yield_to(&mut self, id: MessageId, holder: MessageId, marked: &mut BTreeSet<MessageId>) {
+        let marks = self.location(id).map(|(message, _)| message.marks());
+        if let Some(marks) = marks
+            && self.add_marks(holder, marks)
+        {
+            marked.insert(holder);
+            self.mute_joined(&[holder], marked);
+        }
+        self.drop_messages(&[id]);
+    }
+
+    /// The summaries of those of `ids` that are stored.
+    fn stored_summaries(&self, ids: impl IntoIterator<Item = MessageId>) -> Vec<MessageSummary> {
+        ids.into_iter()
+            .filter_map(|id| self.location(id))
+            .map(|(message, _)| message.summary.clone())
+            .collect()
     }
 
     fn refs(&self, mailbox: MailboxId) -> Vec<MessageRef> {
@@ -433,11 +698,23 @@ impl StorageData {
     }
 
     fn holds_remote(&self, mailbox: MailboxId, remote: &str, except: MessageId) -> bool {
-        self.messages.iter().any(|message| {
-            message.summary.mailbox == mailbox
-                && message.summary.id != except
-                && message.remote_id.as_deref() == Some(remote)
-        })
+        self.holder_of_remote(mailbox, remote, except).is_some()
+    }
+
+    fn holder_of_remote(
+        &self,
+        mailbox: MailboxId,
+        remote: &str,
+        except: MessageId,
+    ) -> Option<MessageId> {
+        self.messages
+            .iter()
+            .find(|message| {
+                message.summary.mailbox == mailbox
+                    && message.summary.id != except
+                    && message.remote_id.as_deref() == Some(remote)
+            })
+            .map(|message| message.summary.id)
     }
 
     /// The next uid storage numbers a message with: above every settled one.
@@ -558,6 +835,7 @@ impl StorageData {
             return self.in_view(view, message);
         }
         summary.snoozed_until.is_none()
+            && self.listed_here(message)
             && match scope {
                 MessageScope::Mailbox(id) => summary.mailbox == id,
                 MessageScope::Role(role) => self
@@ -568,10 +846,48 @@ impl StorageData {
                         && self.mailbox(all).is_some_and(|folder| {
                             folder.mailbox.role == MailboxRole::All && !folder.local
                         })
+                        && !self.withheld(message)
                         && self.in_gmail_view(view, message)
                 }
                 MessageScope::View(_) => false,
             }
+    }
+
+    fn picked(&self, scope: MessageScope, pick: &ScopePick, message: &StoredMessage) -> bool {
+        self.in_scope(scope, message)
+            && match pick {
+                ScopePick::All => true,
+                ScopePick::Pinned => message.summary.pinned,
+                ScopePick::Group { by, key } => by.key(&sender_of(&message.summary)) == *key,
+            }
+    }
+
+    fn role_of(&self, message: &StoredMessage) -> Option<MailboxRole> {
+        self.mailbox(message.summary.mailbox)
+            .map(|mailbox| mailbox.mailbox.role)
+    }
+
+    /// Whether the folder `message` is in lists it as far as it being set
+    /// aside or its sender go.
+    fn listed_here(&self, message: &StoredMessage) -> bool {
+        let role = self.role_of(message);
+        (!message.summary.set_aside
+            || matches!(
+                role,
+                Some(MailboxRole::All | MailboxRole::Junk | MailboxRole::Trash)
+            ))
+            && message.summary.screening == Screening::Clear
+    }
+
+    /// Whether views across folders leave `message` out: it is set aside, or
+    /// a copy of it is kept out of an inbox.
+    fn withheld(&self, message: &StoredMessage) -> bool {
+        message.summary.set_aside
+            || self.messages.iter().any(|copy| {
+                copy.summary.screening != Screening::Clear
+                    && copy.summary.flags.draft == message.summary.flags.draft
+                    && (copy.summary.id == message.summary.id || same_server_message(copy, message))
+            })
     }
 
     /// Whether `message` is in the sidebar view `view`: snoozed messages are
@@ -594,10 +910,23 @@ impl StorageData {
         {
             return false;
         }
+        if !matches!(
+            view,
+            MailView::Everything | MailView::Snoozed | MailView::SetAside | MailView::Screened
+        ) && self.withheld(message)
+        {
+            return false;
+        }
+        if view == MailView::Screened {
+            return summary.screening == Screening::Held && !summary.set_aside;
+        }
         if !self.listed_copy(message) {
             return false;
         }
         match view {
+            MailView::Pinned => summary.pinned,
+            MailView::SetAside => summary.set_aside,
+            MailView::Screened => false,
             MailView::Everything => true,
             MailView::Starred => summary.flags.flagged,
             MailView::Important => {
@@ -757,6 +1086,53 @@ impl StorageData {
 }
 
 impl MemoryStorage {
+    /// The messages `wanted` picks, by id.
+    fn ids_where(&self, wanted: impl Fn(&StorageData, &StoredMessage) -> bool) -> Vec<MessageId> {
+        let data = locked(&self.0);
+        let mut ids: Vec<MessageId> = data
+            .messages
+            .iter()
+            .filter(|message| wanted(&data, message))
+            .map(|message| message.summary.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Changes the marks of the messages and returns them as stored.
+    fn mark(
+        &self,
+        ids: &[MessageId],
+        change: impl Fn(&mut StoredMessage),
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        for &id in ids {
+            if let Some(message) = data.message_mut(id) {
+                change(message);
+            }
+        }
+        data.show_screening();
+        let found = data.stored_summaries(ids.iter().copied());
+        if !found.is_empty() {
+            data.writes += 1;
+        }
+        Ok(found)
+    }
+
+    /// Changes what is kept of dropped copies of the messages.
+    fn change_kept(&self, ids: &[MessageId], change: impl Fn(&mut Marks)) {
+        let mut data = locked(&self.0);
+        let names: Vec<MessageName> = ids
+            .iter()
+            .filter_map(|&id| data.location(id)?.0.name())
+            .collect();
+        for kept in &mut data.kept_marks {
+            if names.contains(&kept.name) {
+                change(&mut kept.marks);
+            }
+        }
+    }
+
     /// Adds a mailbox with its messages, bypassing sync.
     pub(crate) fn seed_mailbox(
         &self,
@@ -945,6 +1321,9 @@ impl Storage for MemoryStorage {
             .map(|mailbox| mailbox.mailbox.id)
             .collect();
         data.delete_mailboxes(&gone);
+        data.kept_marks.retain(|kept| kept.name.account != id);
+        data.opened.remove(&id);
+        data.parked.retain(|parked| parked.account != id);
         let signing: Vec<IdentityId> = data
             .identities
             .iter()
@@ -1291,8 +1670,7 @@ impl Storage for MemoryStorage {
             .filter(|message| message.summary.mailbox == id)
             .map(|message| message.summary.id)
             .collect();
-        data.messages
-            .retain(|message| message.summary.mailbox != id);
+        data.drop_messages(&removed);
         if let Some(mailbox) = data.mailbox_mut(id) {
             mailbox.uid_validity = Some(uid_validity);
             mailbox.status = None;
@@ -1312,8 +1690,7 @@ impl Storage for MemoryStorage {
             .filter(|message| message.summary.mailbox == id)
             .map(|message| message.summary.id)
             .collect();
-        data.messages
-            .retain(|message| message.summary.mailbox != id);
+        data.drop_messages(&removed);
         let mut changed = !removed.is_empty();
         if let Some(mailbox) = data.mailbox_mut(id) {
             changed |= mailbox.sync_state.take().is_some();
@@ -1539,10 +1916,11 @@ impl Storage for MemoryStorage {
             .and_then(|message| message.remote_id.clone()))
     }
 
-    fn insert_messages(
+    fn insert_arrivals(
         &mut self,
         mailbox: MailboxId,
         messages: Vec<NewMessage>,
+        copied: &HashSet<Uid>,
     ) -> Result<Inserted, StorageError> {
         let mut data = locked(&self.0);
         let Some((account, local)) = data
@@ -1552,6 +1930,7 @@ impl Storage for MemoryStorage {
             return Err(failure("no such mailbox"));
         };
         let mut batch: Vec<MessageId> = Vec::new();
+        let mut copies: HashSet<MessageId> = HashSet::new();
         let mut rethreaded: BTreeSet<MessageId> = BTreeSet::new();
         for new in messages {
             let numbered = local || new.remote_id.is_some();
@@ -1573,6 +1952,9 @@ impl Storage for MemoryStorage {
             };
             data.last_message += 1;
             let id = MessageId::new(data.last_message);
+            if copied.contains(&new.uid) {
+                copies.insert(id);
+            }
             let summary = MessageSummary {
                 id,
                 account,
@@ -1596,9 +1978,14 @@ impl Storage for MemoryStorage {
                 list_id: new.list_id,
                 unsubscribe_hint: new.unsubscribe_hint,
                 follow_up: new.follow_up,
+                pinned: false,
+                set_aside: false,
+                muted: false,
+                screening: Screening::Clear,
             };
             data.messages.push(StoredMessage {
                 summary,
+                screening: Screening::Clear,
                 uid,
                 remote_id: new.remote_id,
                 email_id: new.email_id,
@@ -1615,6 +2002,35 @@ impl Storage for MemoryStorage {
                 trained: None,
             });
             batch.push(id);
+        }
+        // The marks of a stored copy of the message and of a dropped one.
+        let mut back: Vec<(ThreadId, MessageId)> = Vec::new();
+        for &id in &batch {
+            let Some(name) = data.location(id).and_then(|(message, _)| message.name()) else {
+                continue;
+            };
+            let mut marks = data
+                .messages
+                .iter()
+                .filter(|copy| copy.summary.id != id && copy.name().as_ref() == Some(&name))
+                .fold(Marks::default(), |marks, copy| marks.or(copy.marks()));
+            if copies.contains(&id) {
+                marks = data
+                    .kept_marks
+                    .iter()
+                    .filter(|kept| kept.name == name)
+                    .fold(marks, |marks, kept| marks.or(kept.marks));
+                marks = Marks {
+                    muted: marks.muted,
+                    ..Marks::default()
+                };
+            } else {
+                for kept in data.take_kept(&name) {
+                    marks = marks.or(kept.marks);
+                    back.push((kept.thread, id));
+                }
+            }
+            data.add_marks(id, marks);
         }
         // Linked once the whole batch is stored, as SQLite does it: the
         // subject rule goes by the dates, not by the order in the batch.
@@ -1646,7 +2062,31 @@ impl Storage for MemoryStorage {
                     }
                 }
             }
+            for kept in &mut data.kept_marks {
+                if linked.contains(&kept.thread) {
+                    kept.thread = target;
+                }
+            }
         }
+        // What is kept of a conversation follows it to its new name.
+        for (thread, id) in back {
+            let named = data
+                .messages
+                .iter()
+                .any(|message| message.summary.thread == thread);
+            let now = data
+                .location(id)
+                .map(|(message, _)| message.summary.thread)
+                .filter(|_| !named);
+            if let Some(now) = now {
+                for kept in &mut data.kept_marks {
+                    if kept.thread == thread {
+                        kept.thread = now;
+                    }
+                }
+            }
+        }
+        data.mute_joined(&batch, &mut rethreaded);
         let added: Vec<MessageSummary> = batch
             .iter()
             .filter_map(|id| {
@@ -1851,6 +2291,386 @@ impl Storage for MemoryStorage {
         Ok(due.into_iter().map(|(_, id)| id).collect())
     }
 
+    fn set_pinned(
+        &mut self,
+        ids: &[MessageId],
+        pinned: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        if !pinned {
+            self.change_kept(ids, |marks| marks.pinned = false);
+        }
+        self.mark(ids, |message| message.summary.pinned = pinned)
+    }
+
+    fn set_aside(
+        &mut self,
+        ids: &[MessageId],
+        aside: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        if !aside {
+            self.change_kept(ids, |marks| marks.set_aside = false);
+        }
+        self.mark(ids, |message| message.summary.set_aside = aside)
+    }
+
+    fn set_muted(
+        &mut self,
+        threads: &[ThreadId],
+        muted: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = self.ids_where(|_, message| threads.contains(&message.summary.thread));
+        if !muted {
+            let mut data = locked(&self.0);
+            let named: HashSet<(AccountId, String)> = data
+                .messages
+                .iter()
+                .filter(|message| threads.contains(&message.summary.thread))
+                .flat_map(|message| {
+                    let links = &message.links;
+                    links
+                        .message_id
+                        .iter()
+                        .chain(&links.in_reply_to)
+                        .chain(&links.references)
+                        .map(|link| (message.summary.account, link.clone()))
+                })
+                .collect();
+            let unmuted: HashSet<ThreadId> = data
+                .kept_marks
+                .iter()
+                .filter(|kept| named.contains(&(kept.name.account, kept.name.message_id.clone())))
+                .map(|kept| kept.thread)
+                .chain(threads.iter().copied())
+                .collect();
+            for kept in &mut data.kept_marks {
+                if unmuted.contains(&kept.thread) {
+                    kept.marks.muted = false;
+                }
+            }
+        }
+        self.mark(&ids, |message| message.summary.muted = muted)
+    }
+
+    fn set_screening(
+        &mut self,
+        ids: &[MessageId],
+        screening: Screening,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        if screening == Screening::Clear {
+            self.change_kept(ids, |marks| marks.screening = Screening::Clear);
+        }
+        self.mark(ids, |message| message.screening = screening)
+    }
+
+    fn rescreen(
+        &mut self,
+        from: Screening,
+        to: Screening,
+        senders: Option<&[String]>,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        for kept in &mut locked(&self.0).kept_marks {
+            if kept.marks.screening == from
+                && senders.is_none_or(|senders| senders.contains(&kept.name.sender))
+            {
+                kept.marks.screening = to;
+            }
+        }
+        let ids = self.ids_where(|_, message| {
+            message.screening == from
+                && senders.is_none_or(|senders| senders.contains(&sender_of(&message.summary)))
+        });
+        self.mark(&ids, |message| message.screening = to)
+    }
+
+    fn held_messages(&self) -> Result<Vec<MessageId>, StorageError> {
+        Ok(self.ids_where(|_, message| message.summary.screening == Screening::Held))
+    }
+
+    fn blocked_messages(&self, account: AccountId) -> Result<Vec<MessageId>, StorageError> {
+        Ok(self.ids_where(|_, message| {
+            message.summary.account == account && message.summary.screening == Screening::Blocked
+        }))
+    }
+
+    fn reclaim_marks(
+        &mut self,
+        mailbox: MailboxId,
+        message_ids: &[String],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let here = self.ids_where(|_, message| {
+            message.summary.mailbox == mailbox
+                && !message.pending
+                && message
+                    .links
+                    .message_id
+                    .as_ref()
+                    .is_some_and(|id| message_ids.contains(id))
+        });
+        let mut data = locked(&self.0);
+        let mut changed = BTreeSet::new();
+        for id in here {
+            let Some(name) = data.location(id).and_then(|(message, _)| message.name()) else {
+                continue;
+            };
+            let marks = data
+                .take_kept(&name)
+                .into_iter()
+                .fold(Marks::default(), |marks, kept| marks.or(kept.marks));
+            if data.add_marks(id, marks) {
+                changed.insert(id);
+                data.mute_joined(&[id], &mut changed);
+            }
+        }
+        if !changed.is_empty() {
+            data.writes += 1;
+        }
+        Ok(data.stored_summaries(changed))
+    }
+
+    fn withheld_counts(&self) -> Result<Vec<(MailboxId, u32, u32)>, StorageError> {
+        let data = locked(&self.0);
+        let mut counts = std::collections::BTreeMap::new();
+        for message in data.messages.iter().filter(|row| !data.listed_here(row)) {
+            let (total, unread) = counts.entry(message.summary.mailbox).or_insert((0, 0));
+            *total += 1;
+            *unread += u32::from(!message.summary.flags.seen);
+        }
+        Ok(counts
+            .into_iter()
+            .map(|(id, (total, unread))| (id, total, unread))
+            .collect())
+    }
+
+    fn receipt_answered(&self, id: MessageId) -> Result<bool, StorageError> {
+        let data = locked(&self.0);
+        Ok(data
+            .receipt_key(id)
+            .is_some_and(|key| data.answered_receipts.contains(&key)))
+    }
+
+    fn set_receipt_answered(&mut self, id: MessageId, answered: bool) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if let Some(key) = data.receipt_key(id) {
+            if answered {
+                data.answered_receipts.insert(key);
+            } else {
+                data.answered_receipts.remove(&key);
+            }
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
+    fn sender_policies(&self) -> Result<SenderPolicies, StorageError> {
+        let data = locked(&self.0);
+        let decided = |blocks: bool| {
+            data.sender_decisions
+                .iter()
+                .filter(|(_, blocked)| **blocked == blocks)
+                .map(|(address, _)| address.clone())
+                .collect()
+        };
+        Ok(SenderPolicies {
+            screening: data.sender_screening.is_some(),
+            accepted: decided(false),
+            blocked: decided(true),
+        })
+    }
+
+    fn set_sender_screening(&mut self, since: Option<i64>) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let last = data.last_message;
+        data.sender_screening = since.map(|since| data.sender_screening.unwrap_or((since, last)));
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn decide_senders(
+        &mut self,
+        senders: &[String],
+        decision: Option<SenderDecision>,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        for sender in senders {
+            match decision {
+                Some(decision) => data
+                    .sender_decisions
+                    .insert(sender.clone(), decision == SenderDecision::Block),
+                None => data.sender_decisions.remove(sender),
+            };
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn known_senders(
+        &self,
+        senders: &[String],
+        arriving: &[MessageId],
+    ) -> Result<Vec<String>, StorageError> {
+        let data = locked(&self.0);
+        let (since, last) = data.sender_screening.unwrap_or((i64::MIN, 0));
+        let known = |sender: &String| {
+            data.messages.iter().any(|message| {
+                let summary = &message.summary;
+                let role = data.role_of(message);
+                if summary.flags.draft {
+                    return false;
+                }
+                if role == Some(MailboxRole::Sent)
+                    && summary
+                        .to
+                        .iter()
+                        .chain(&summary.cc)
+                        .any(|person| sender_key(&person.address) == *sender)
+                {
+                    return true;
+                }
+                sender_of(summary) == *sender
+                    && message.screening == Screening::Clear
+                    && !matches!(role, Some(MailboxRole::Junk | MailboxRole::Trash))
+                    && (role == Some(MailboxRole::Inbox)
+                        || summary.id.get() <= last
+                        || summary.date < since)
+                    && !data.messages.iter().any(|copy| {
+                        arriving.contains(&copy.summary.id)
+                            && (copy.summary.id == summary.id || same_server_message(copy, message))
+                    })
+            })
+        };
+        Ok(senders
+            .iter()
+            .filter(|sender| known(sender))
+            .cloned()
+            .collect())
+    }
+
+    fn screened_senders(&self) -> Result<Vec<ScreenedSender>, StorageError> {
+        let groups = self.sender_groups(
+            MessageScope::View(MailView::Screened),
+            SenderGrouping::Sender,
+            None,
+            u32::MAX,
+        )?;
+        Ok(groups
+            .into_iter()
+            .map(|group| ScreenedSender {
+                name: if group.name == group.key {
+                    String::new()
+                } else {
+                    group.name
+                },
+                address: group.key,
+                count: group.total,
+                latest: group.latest,
+            })
+            .collect())
+    }
+
+    fn sender_groups(
+        &self,
+        scope: MessageScope,
+        by: SenderGrouping,
+        before: Option<SenderGroupCursor>,
+        limit: u32,
+    ) -> Result<Vec<SenderGroup>, StorageError> {
+        let data = locked(&self.0);
+        let mut groups: HashMap<String, SenderGroup> = HashMap::new();
+        for message in &data.messages {
+            if !data.in_scope(scope, message) {
+                continue;
+            }
+            let summary = &message.summary;
+            let sender = sender_of(summary);
+            let (key, name) = match by {
+                SenderGrouping::Sender => {
+                    let name = summary.from.as_ref().and_then(|from| from.name.clone());
+                    (sender.clone(), name.filter(|name| !name.is_empty()))
+                }
+                SenderGrouping::Domain => {
+                    let domain = sender.rsplit('@').next().unwrap_or_default();
+                    let key = if domain.is_empty() { &sender } else { domain };
+                    (key.to_owned(), None)
+                }
+            };
+            let name = name.unwrap_or_else(|| key.clone());
+            let group = groups.entry(key.clone()).or_insert_with(|| SenderGroup {
+                key,
+                name: name.clone(),
+                total: 0,
+                unread: 0,
+                highest: summary.id,
+                latest: summary.clone(),
+            });
+            group.total += 1;
+            group.highest = group.highest.max(summary.id);
+            group.unread += u32::from(!summary.flags.seen);
+            if (summary.date, summary.id) > (group.latest.date, group.latest.id) {
+                group.latest = summary.clone();
+                group.name = name;
+            }
+        }
+        let mut groups: Vec<SenderGroup> = groups
+            .into_values()
+            .filter(|group| {
+                before.is_none_or(|before| {
+                    (group.latest.date, group.latest.id) < (before.date, before.message)
+                })
+            })
+            .collect();
+        groups.sort_by_key(|group| std::cmp::Reverse((group.latest.date, group.latest.id)));
+        groups.truncate(usize::try_from(limit).unwrap());
+        Ok(groups)
+    }
+
+    fn scope_page(
+        &self,
+        scope: MessageScope,
+        pick: &ScopePick,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let found = data
+            .messages
+            .iter()
+            .filter(|message| data.picked(scope, pick, message));
+        Ok(newest_page(found, after, limit))
+    }
+
+    fn scope_counts(
+        &self,
+        scope: MessageScope,
+        pick: &ScopePick,
+    ) -> Result<ScopeCounts, StorageError> {
+        let data = locked(&self.0);
+        let mut counts = ScopeCounts::default();
+        for message in &data.messages {
+            if data.picked(scope, pick, message) {
+                counts.total += 1;
+                counts.unread += u32::from(!message.summary.flags.seen);
+                counts.highest = counts.highest.max(Some(message.summary.id));
+            }
+        }
+        Ok(counts)
+    }
+
+    fn sender_copies(
+        &self,
+        senders: &[String],
+        role: MailboxRole,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let found = data.messages.iter().filter(|message| {
+            !message.summary.flags.draft
+                && data.role_of(message) == Some(role)
+                && senders.contains(&sender_of(&message.summary))
+        });
+        Ok(newest_page(found, after, limit))
+    }
+
     fn next_snooze(&self) -> Result<Option<i64>, StorageError> {
         Ok(locked(&self.0)
             .messages
@@ -1949,8 +2769,7 @@ impl Storage for MemoryStorage {
     fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError> {
         let mut data = locked(&self.0);
         let before = data.messages.len();
-        data.messages
-            .retain(|message| !ids.contains(&message.summary.id));
+        data.drop_messages(ids);
         if data.messages.len() != before {
             data.writes += 1;
         }
@@ -2018,6 +2837,26 @@ impl Storage for MemoryStorage {
             .map(|(message, _)| message.links.clone()))
     }
 
+    fn messages_by_message_id(
+        &self,
+        mailbox: MailboxId,
+        ids: &[&str],
+    ) -> Result<HashMap<String, Vec<MessageId>>, StorageError> {
+        let mut found: HashMap<String, Vec<MessageId>> = HashMap::new();
+        for message in &locked(&self.0).messages {
+            if message.summary.mailbox == mailbox
+                && let Some(id) = message.links.message_id.as_deref()
+                && ids.contains(&id)
+            {
+                found
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(message.summary.id);
+            }
+        }
+        Ok(found)
+    }
+
     fn move_messages(
         &mut self,
         ids: &[MessageId],
@@ -2026,9 +2865,11 @@ impl Storage for MemoryStorage {
     ) -> Result<Relocated, StorageError> {
         let mut data = locked(&self.0);
         let mut done = Relocated::default();
+        let mut marked = BTreeSet::new();
         if data.mailbox(to).is_none() {
             return Ok(done);
         }
+        let mut moved = Vec::new();
         for &id in ids {
             let Some((from, remote)) = data
                 .location(id)
@@ -2040,9 +2881,9 @@ impl Storage for MemoryStorage {
                 continue;
             }
             if let Some(remote) = &remote
-                && data.holds_remote(to, remote, id)
+                && let Some(holder) = data.holder_of_remote(to, remote, id)
             {
-                data.messages.retain(|message| message.summary.id != id);
+                data.yield_to(id, holder, &mut marked);
                 done.dropped.push(id);
                 continue;
             }
@@ -2055,9 +2896,12 @@ impl Storage for MemoryStorage {
                 message.summary.mailbox = to;
                 message.uid = uid;
                 message.pending = pending;
-                done.moved.push(message.summary.clone());
+                moved.push(id);
             }
         }
+        data.show_screening();
+        done.moved = data.stored_summaries(moved);
+        done.marked = data.stored_summaries(marked);
         if !done.moved.is_empty() || !done.dropped.is_empty() {
             data.writes += 1;
         }
@@ -2095,6 +2939,7 @@ impl Storage for MemoryStorage {
             };
             let mut copy = StoredMessage {
                 summary: source.summary.clone(),
+                screening: Screening::Clear,
                 uid,
                 remote_id,
                 email_id: source.email_id.clone(),
@@ -2112,6 +2957,9 @@ impl Storage for MemoryStorage {
             };
             data.last_message += 1;
             copy.summary.snoozed_until = None;
+            copy.summary.pinned = false;
+            copy.summary.set_aside = false;
+            copy.summary.screening = Screening::Clear;
             copy.summary.id = MessageId::new(data.last_message);
             copy.summary.mailbox = to;
             copies.push((id, copy.summary.clone()));
@@ -2126,6 +2974,8 @@ impl Storage for MemoryStorage {
     fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError> {
         let mut data = locked(&self.0);
         let mut done = Relocated::default();
+        let mut moved = Vec::new();
+        let mut marked = BTreeSet::new();
         let mut written = false;
         for relocation in moves {
             let id = relocation.id;
@@ -2141,19 +2991,27 @@ impl Storage for MemoryStorage {
             if !gone && !data.same_account(from, target) {
                 continue;
             }
-            let held = !gone
-                && (relocation.uid.is_some_and(|uid| {
-                    data.messages.iter().any(|message| {
-                        message.summary.mailbox == target
-                            && message.summary.id != id
-                            && message.uid == uid
-                    })
-                }) || relocation
-                    .remote_id
-                    .as_deref()
-                    .is_some_and(|remote| data.holds_remote(target, remote, id)));
-            if gone || held {
-                data.messages.retain(|message| message.summary.id != id);
+            let holder = relocation
+                .uid
+                .and_then(|uid| {
+                    data.messages
+                        .iter()
+                        .find(|message| {
+                            message.summary.mailbox == target
+                                && message.summary.id != id
+                                && message.uid == uid
+                        })
+                        .map(|message| message.summary.id)
+                })
+                .or_else(|| {
+                    let remote = relocation.remote_id.as_deref()?;
+                    data.holder_of_remote(target, remote, id)
+                });
+            if gone || holder.is_some() {
+                match holder {
+                    Some(holder) => data.yield_to(id, holder, &mut marked),
+                    None => data.drop_messages(&[id]),
+                }
                 done.dropped.push(id);
                 written = true;
                 continue;
@@ -2182,8 +3040,11 @@ impl Storage for MemoryStorage {
                 message.pending = false;
                 written = true;
             }
-            done.moved.push(message.summary.clone());
+            moved.push(id);
         }
+        data.show_screening();
+        done.moved = data.stored_summaries(moved);
+        done.marked = data.stored_summaries(marked);
         if written {
             data.writes += 1;
         }
@@ -3073,6 +3934,142 @@ impl Storage for MemoryStorage {
                     .then(|| message.remote_id.clone())
                     .flatten()
             })
+            .collect())
+    }
+
+    fn switch_mailbox(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+        abandoned: &[OutboxId],
+    ) -> Result<Option<crate::MailboxSwitched>, StorageError> {
+        let Some((account, identity)) = self.set_account_settings(id, settings)? else {
+            return Ok(None);
+        };
+        {
+            let mut data = locked(&self.0);
+            let data = &mut *data;
+            data.ops.retain(|op| op.account != id);
+            data.outbox
+                .retain(|row| !abandoned.contains(&row.entry.item.id));
+            if let Some(opened) = data.opened.remove(&id) {
+                for mailbox in &data.mailboxes {
+                    if mailbox.mailbox.account != id || mailbox.local {
+                        continue;
+                    }
+                    for message in &data.messages {
+                        let summary = &message.summary;
+                        if summary.mailbox != mailbox.mailbox.id {
+                            continue;
+                        }
+                        let reminder = data
+                            .reminders
+                            .iter()
+                            .find(|reminder| reminder.message == summary.id)
+                            .copied();
+                        if summary.snoozed_until.is_none()
+                            && summary.tags.is_empty()
+                            && reminder.is_none()
+                        {
+                            continue;
+                        }
+                        data.parked.push(Parked {
+                            account: id,
+                            opened: opened.clone(),
+                            folder: mailbox.remote.clone(),
+                            remote_id: message.remote_id.clone(),
+                            message_id: message.links.message_id.clone(),
+                            sender: sender_of(summary),
+                            date: summary.date,
+                            snoozed_until: summary.snoozed_until,
+                            tags: summary.tags.clone(),
+                            reminder,
+                        });
+                    }
+                }
+            }
+        }
+        let removed = self.replace_mailboxes(id, &[])?.removed;
+        Ok(Some(crate::MailboxSwitched {
+            account,
+            identity,
+            removed,
+        }))
+    }
+
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError> {
+        locked(&self.0).opened.insert(id, opened.to_owned());
+        Ok(())
+    }
+
+    fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let data = &mut *data;
+        let Some(opened) = data.opened.get(&account) else {
+            return Ok(Vec::new());
+        };
+        let folders: HashMap<MailboxId, String> = data
+            .mailboxes
+            .iter()
+            .filter(|mailbox| mailbox.mailbox.account == account && !mailbox.local)
+            .map(|mailbox| (mailbox.mailbox.id, mailbox.remote.clone()))
+            .collect();
+        let mut changed = BTreeSet::new();
+        let mut left = Vec::new();
+        for parked in std::mem::take(&mut data.parked) {
+            let found = (parked.account == account && parked.opened == *opened)
+                .then(|| {
+                    data.messages
+                        .iter_mut()
+                        .filter(|message| {
+                            folders.contains_key(&message.summary.mailbox) && parked.is_of(message)
+                        })
+                        .min_by_key(|message| {
+                            (
+                                folders.get(&message.summary.mailbox) != Some(&parked.folder),
+                                message.remote_id != parked.remote_id,
+                                message.summary.id,
+                            )
+                        })
+                })
+                .flatten();
+            let Some(message) = found else {
+                left.push(parked);
+                continue;
+            };
+            let summary = &mut message.summary;
+            changed.insert(summary.id);
+            summary.snoozed_until = summary.snoozed_until.or(parked.snoozed_until);
+            summary.tags.extend(
+                parked
+                    .tags
+                    .into_iter()
+                    .filter(|id| data.tags.iter().any(|tag| tag.id == *id)),
+            );
+            summary.tags.sort_unstable();
+            summary.tags.dedup();
+            if let Some(reminder) = parked.reminder
+                && !data.reminders.iter().any(|held| held.message == summary.id)
+            {
+                summary.follow_up = Some(fluxmail_proto::FollowUp {
+                    due: Some(reminder.due),
+                    completed: None,
+                });
+                data.reminders.push(ReplyReminder {
+                    message: summary.id,
+                    ..reminder
+                });
+            }
+        }
+        data.parked = left;
+        if !changed.is_empty() {
+            data.writes += 1;
+        }
+        Ok(data
+            .messages
+            .iter()
+            .filter(|message| changed.contains(&message.summary.id))
+            .map(|message| message.summary.clone())
             .collect())
     }
 

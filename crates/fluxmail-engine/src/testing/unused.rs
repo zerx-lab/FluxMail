@@ -5,7 +5,7 @@ use std::any::Any;
 
 use fluxmail_proto::{
     AccountId, CertificateInfo, CryptoScheme, Directory, DkimKeySource, EmailAddress, Endpoint,
-    MessageAuthentication, OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
+    MessageAuthentication, OAuthProvider, SenderLogo, ServerProtocol, ServerSettings, SystemProxy,
     TranslationRequest, TranslationResult,
 };
 
@@ -393,6 +393,14 @@ impl MailAuth for UnusedService {
     fn dkim_sign(&self, _raw: &[u8], _signer: &DkimSigner<'_>) -> Result<Vec<u8>, MailAuthError> {
         unexpected("MailAuth::dkim_sign")
     }
+
+    fn dkim_publication(
+        &self,
+        _name: &str,
+        _record: &str,
+    ) -> Result<fluxmail_proto::DkimPublication, RemoteError> {
+        unexpected("MailAuth::dkim_publication")
+    }
 }
 
 impl Network for UnusedService {
@@ -414,6 +422,10 @@ impl Network for UnusedService {
 
     fn check_bypass(&self, _rules: &[String]) -> Result<(), String> {
         unexpected("Network::check_bypass")
+    }
+
+    fn system_proxy(&self) -> SystemProxy {
+        unexpected("Network::system_proxy")
     }
 
     /// Every account's threads enter their scope; there is none to enter.

@@ -50,6 +50,11 @@ impl FakeDirectory {
             .push(record);
     }
 
+    /// Drops every entry of the directory at `host`.
+    pub(crate) fn clear(&self, host: &str) {
+        locked(&self.0).records.remove(host);
+    }
+
     /// Makes the directory at `host` unreachable.
     pub(crate) fn take_down(&self, host: &str) {
         locked(&self.0).down.insert(host.to_owned());

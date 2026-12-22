@@ -80,9 +80,13 @@ impl Crypto for ScriptedPgp {
     fn import(
         &self,
         data: &[u8],
-        _passphrase: Option<&str>,
+        passphrase: Option<&str>,
     ) -> Result<Vec<KeyMaterial>, CryptoError> {
-        let text = String::from_utf8_lossy(data);
+        let mut text = String::from_utf8_lossy(data).into_owned();
+        if text.starts_with("sealed:") {
+            let passphrase = passphrase.ok_or(CryptoError::PassphraseRequired)?;
+            text = self.unseal(CryptoScheme::OpenPgp, &text, passphrase)?;
+        }
         Ok(vec![match text.strip_prefix(SECRET) {
             Some(address) => key(address, true),
             None => key(&text, false),

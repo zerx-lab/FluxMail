@@ -5,13 +5,30 @@
 //! the engine's events arrive, never when a button is pressed.
 
 mod card_dav;
+mod dkim;
+mod guard;
 mod identities;
+mod limits;
+mod mailboxes;
+pub(super) mod organization;
+mod profile;
+mod receipts;
+mod sharing;
+mod shell;
+mod sieve;
+pub(super) mod sign_in;
+mod tools;
 
 use std::{cell::Cell, rc::Rc};
 
 use fluxmail_proto::{Account, AccountId, FailureKind, ServerSettings, SyncState};
 use nsh_core::prelude::*;
 
+use self::{
+    receipts::{receipt_picker, receipt_row},
+    sign_in::sign_in_panel,
+    tools::{Tool, has_tools, tool_host},
+};
 use super::{
     confirm_remove_account,
     server_settings::{credential_action, server_settings_dialog},
@@ -20,7 +37,7 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, Nav, ensure_nav},
-    store::{Load, Store, describe, use_store},
+    store::{Load, Store, describe, use_preferences, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -238,8 +255,35 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     )
 }
 
+/// The color the person marked the account with, beside its name.
+fn color_mark(id: AccountId) -> impl IntoElement {
+    let preferences = use_preferences();
+    dynamic(move || {
+        preferences
+            .account_color(id)
+            .map(|hue| ui::color_dot(ui::hue_color(hue)))
+    })
+}
+
+fn profile_label(account: ReadSignal<Account>) -> Option<SharedString> {
+    Some(SharedString::from(nsh_core::t!(
+        "accounts.profile.edit_label",
+        address = account.with(|account| account.address.to_string())
+    )))
+}
+
+/// What the repeated sign-in under way asks of the person, and its end.
+fn sign_in_again(store: Store, id: AccountId) -> impl IntoElement {
+    sign_in_panel(
+        store,
+        move || store.sign_in_step(id).map(|step| (id, step)),
+        Some(Rc::new(move || store.cancel_sign_in(id))),
+    )
+}
+
 fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
     let id = account.with_untracked(|a| a.id);
+    let tool = signal(None::<Tool>);
     let servers = signal(false);
     let card_dav = signal(false);
     let service = move || {
@@ -260,6 +304,15 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                 move || account.with(|a| a.label().to_owned()),
                 move || account.with(|a| a.address.to_string()),
                 move || account.with(|a| !a.display_name.is_empty()),
+                color_mark(id),
+                ui::sized_icon_label_button(
+                    Variant::Ghost,
+                    ui::ButtonSize::Sm,
+                    Icon::Pencil,
+                    tr("accounts.profile.edit"),
+                )
+                .accessibility_label(move || profile_label(account))
+                .on_press(move || tool.set(Some(Tool::Profile))),
             ))
             .child(ui::accounts::property(
                 "accounts.service",
@@ -282,11 +335,16 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                         let message = store.sync_message(id, &failure);
                         Some(ui::note(move || message.text()))
                     }))
-                    .child(recovery(store, id, move || servers.set(true))),
+                    .child(recovery(store, id, move || servers.set(true)))
+                    .child(sign_in_again(store, id)),
             ))
             .child(ui::accounts::property(
                 "accounts.interval",
                 sync_interval_picker(store, account),
+            ))
+            .child(ui::accounts::property(
+                "accounts.receipts.title",
+                receipt_picker(store, account),
             ))
             .child(ui::accounts::property(
                 "accounts.card_dav.title",
@@ -313,8 +371,20 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                             .on_press(move || servers.set(true))
                         },
                     ))
+                    .child(when(
+                        move || account.with(has_tools),
+                        move || {
+                            ui::icon_label_button(
+                                Variant::Ghost,
+                                Icon::More,
+                                tr("accounts.tools.title"),
+                            )
+                            .on_press(move || tool.set(Some(Tool::List)))
+                        },
+                    ))
                     .child(remove_button(store, account)),
             )
+            .child(tool_host(store, account, tool))
             .child(when(servers, move || {
                 server_settings_dialog(store, account, move || servers.set(false))
             }))
@@ -428,8 +498,8 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
 }
 
 /// One account's card: who it is and where its sync stands, then a row per
-/// thing to set, removing last. It keeps no state of its own: what it shows
-/// follows the account signal, and removing asks first.
+/// thing to set, removing last. Its only state is which tool is open: what it
+/// shows follows the account signal, and removing asks first.
 fn account_card(
     store: Store,
     selected: Signal<Option<(AccountId, AccountDialog)>>,
@@ -437,6 +507,7 @@ fn account_card(
 ) -> impl IntoElement {
     let id = account.with_untracked(|account| account.id);
     let open = move |dialog| selected.set(Some((id, dialog)));
+    let tool = signal(None::<Tool>);
     let interval = ui::menu_row(
         Icon::Clock,
         tr("accounts.interval"),
@@ -450,6 +521,14 @@ fn account_card(
             }))
             .child(ui::row_divider())
             .child(sync_interval_menu(store, account, interval))
+            .child(ui::row_divider())
+            .child(receipt_row(store, account))
+            .child(ui::row_divider())
+            .child(
+                ui::nav_row(Icon::Pencil, tr("accounts.profile.title"))
+                    .accessibility_label(move || profile_label(account))
+                    .on_press(move || tool.set(Some(Tool::Profile))),
+            )
             .child(when(
                 move || !store.uses_oauth(id),
                 move || {
@@ -480,6 +559,16 @@ fn account_card(
                     })
                     .on_press(move || open(AccountDialog::Identities)),
             )
+            .child(when(
+                move || account.with(has_tools),
+                move || {
+                    view().child(ui::row_divider()).child(
+                        ui::nav_row(Icon::More, tr("accounts.tools.title"))
+                            .on_press(move || tool.set(Some(Tool::List))),
+                    )
+                },
+            ))
+            .child(tool_host(store, account, tool))
             .child(ui::row_divider())
             .child(
                 ui::danger_row(Icon::Trash, tr("accounts.list.remove"))
@@ -496,6 +585,7 @@ fn account_header(
     account: ReadSignal<Account>,
     on_credentials: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let id = account.with_untracked(|account| account.id);
     view()
         .gap_3()
         .px_3()
@@ -506,12 +596,10 @@ fn account_header(
             move || account.with(|account| !account.display_name.is_empty()),
             move || SharedString::from(account.with(|account| sync_status(store, account))),
             move || account.with(|account| sync_failed(store, account)),
+            color_mark(id),
         ))
-        .child(recovery(
-            store,
-            account.with_untracked(|a| a.id),
-            on_credentials,
-        ))
+        .child(recovery(store, id, on_credentials))
+        .child(sign_in_again(store, id))
 }
 
 fn sync_status(store: Store, account: &Account) -> String {

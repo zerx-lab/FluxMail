@@ -38,7 +38,7 @@ use super::{
 };
 use crate::{
     i18n::tr,
-    store::{IncomingMailAlert, IslandPhase, MailAlerts, macos_mail_alerts_supported},
+    store::{IncomingMailAlert, IslandPhase, MailAlerts, dynamic_island_supported},
 };
 
 /// Width of the obsidian-black Dynamic Island body (points).
@@ -132,7 +132,7 @@ fn compute_island_geometry(all_displays: &[Display]) -> IslandGeometry {
 /// Mounts the macOS-only Dynamic Island floating overlay window. Renders
 /// nothing on non-macOS platforms.
 pub(crate) fn macos_dynamic_island_window(alerts: MailAlerts) -> impl IntoElement {
-    if !macos_mail_alerts_supported() {
+    if !dynamic_island_supported() {
         return view().into_element();
     }
 

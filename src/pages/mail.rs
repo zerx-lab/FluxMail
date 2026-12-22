@@ -6,6 +6,7 @@
 
 mod folders;
 pub(super) mod labels;
+pub(super) mod screening;
 
 use fluxmail_proto::{
     Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole, MessageScope,
@@ -36,6 +37,8 @@ use crate::{
         menu_trigger, tab_item,
     },
 };
+
+pub(crate) use screening::block_sender_dialog;
 
 /// Standalone hot-swappable mail workspace surface.
 pub(crate) fn mail_surface() -> impl IntoElement {
@@ -274,8 +277,13 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let unified = when(
         move || !scoped || selected.get().is_none(),
         move || {
+            let aside = resource(
+                move || Some(store.mail_revision()),
+                move |_, _| async move { store.aside_count().await },
+            );
             let badge = move |mailbox: Mailbox| match mailbox {
                 Mailbox::Reminders => store.fired_reminders(),
+                Mailbox::Aside => aside.get().unwrap_or(0),
                 _ => unread(store, prefs, mailbox),
             };
             // Where a place lists incoming mail, its context menu marks it

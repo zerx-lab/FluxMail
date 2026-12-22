@@ -102,11 +102,12 @@ pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage, DkimSetup, Filing,
     FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee, InvitationRecord, JunkModel,
-    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced,
-    MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey, NewMessage,
-    NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
-    Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredMailbox,
-    StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, undelivered,
+    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxSwitched, MailboxUpdate,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey,
+    NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp,
+    Relocated, Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage, StorageError,
+    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted,
+    undelivered,
 };
 pub use store_remote::{
     BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem, RemoteReceipt,

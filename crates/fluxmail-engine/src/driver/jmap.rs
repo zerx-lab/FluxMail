@@ -1,6 +1,6 @@
 //! JMAP accounts, including their account-wide EventSource stream.
 
-use fluxmail_proto::{AccountId, JmapSettings, ServerSettings};
+use fluxmail_proto::{AccountId, JmapAccount, JmapSettings, ServerSettings};
 
 use super::credentials;
 use super::store::StoreDriver;
@@ -12,11 +12,21 @@ use crate::{AddressBookSession, Error, IdleOutcome, Login, StoreSession};
 /// Opens the account's worker session.
 pub(super) fn connect(ctx: &Ctx<'_>, settings: &JmapSettings) -> Result<Box<dyn Driver>, Error> {
     let session = open(ctx.shared, ctx.account, settings, None)?;
+    if let Some(opened) = session.opened_account() {
+        ctx.lock()?
+            .set_opened_mailbox(ctx.account, &mailbox_name(settings, opened))?;
+    }
     Ok(Box::new(StoreDriver::new(
         session,
         Placement::Direct,
         Some(listen),
     )))
+}
+
+/// Names the mail account `opened` of a login across servers and logins,
+/// whose ids are only unique within one.
+pub(crate) fn mailbox_name(settings: &JmapSettings, opened: &str) -> String {
+    format!("{}\n{}\n{opened}", settings.session_url, settings.username)
 }
 
 /// Checks the session endpoint and credentials before sign-in.
@@ -69,6 +79,22 @@ pub(crate) fn open(
         &login,
         settings.account_id.as_deref(),
     )?)
+}
+
+/// The mail accounts the login may open (RFC 8620 §2).
+pub(super) fn accounts(
+    shared: &Shared,
+    account: AccountId,
+    settings: &JmapSettings,
+) -> Result<Vec<JmapAccount>, Error> {
+    let (accounts, _) = credentials::sign_in(shared, account, &settings.auth, |credential| {
+        let login = Login {
+            username: &settings.username,
+            credential,
+        };
+        shared.jmap.accounts(&settings.session_url, &login)
+    })?;
+    Ok(accounts)
 }
 
 /// Opens the account's address book on its JMAP server (RFC 9610) with the

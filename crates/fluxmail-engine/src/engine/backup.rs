@@ -24,15 +24,18 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_proto::{
-    Account, AccountId, Auth, BackupExport, Bytes, CertificatePin, ContactFields, EmailAddress,
-    Event, IdentityFields, KeyImport, KeywordHue, MailboxId, NewAccount, NewProxy, NewProxyRoute,
-    PinKind, Proxy, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
-    RevocationPolicy, Rule, RuleAction, Search, SearchScope, ServerSettings, TagId,
-    TrustedCertificate, Vacation,
+    Account, AccountId, Auth, BackupExport, BackupIssue, BackupItem, BackupReason, Bytes,
+    CertificatePin, ContactFields, EmailAddress, Event, Failure, IdentityFields, KeywordHue,
+    MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind, Proxy, ProxyKind, ProxyLogin,
+    ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    RevocationPolicy, Rule, RuleAction, Search, SearchScope, SenderDecision, SenderPolicies,
+    ServerSettings, TagId, TrustedCertificate, Vacation, sender_key,
 };
 use serde::{Deserialize, Serialize};
 
+use super::contacts::own_addresses;
 use super::{Engine, notify};
+use crate::crypto::{CryptoError, KeyMaterial};
 use crate::{AuthError, AuthErrorKind, Error, SecretSlot, Storage, StorageError, driver};
 
 /// The version of the file layout [`export_backup`](Engine::export_backup)
@@ -64,6 +67,9 @@ struct Backup {
     keys: Vec<KeyBackup>,
     #[serde(default)]
     new_mail: NewMailBackup,
+    /// The screening switch and the decisions about senders.
+    #[serde(default)]
+    senders: SenderPolicies,
 }
 
 /// Only the version, read first so that a file of a newer layout is refused
@@ -178,12 +184,15 @@ struct FolderNotifyBackup {
     notify: bool,
 }
 
+/// A key of a backup with what it decoded to, once that was tried.
+type OpenedKey = (KeyBackup, Option<Result<Vec<KeyMaterial>, Error>>);
+
 impl Engine {
     pub(super) fn export_backup(
         &self,
         secret_key_passphrase: Option<&str>,
     ) -> Result<BackupExport, Error> {
-        let mut warnings = Vec::new();
+        let mut issues = Vec::new();
         let accounts = self.shared.lock()?.accounts()?;
         let mut backup = Backup {
             format: FORMAT,
@@ -196,11 +205,12 @@ impl Engine {
             smime: SmimeBackup::default(),
             keys: Vec::new(),
             new_mail: NewMailBackup::default(),
+            senders: self.sender_policies()?,
         };
         for account in &accounts {
             backup
                 .accounts
-                .push(self.backup_account(account, &mut warnings)?);
+                .push(self.backup_account(account, &mut issues)?);
         }
         {
             let storage = self.shared.lock()?;
@@ -246,21 +256,21 @@ impl Engine {
                     .collect(),
                 certificates: trust.certificates,
             };
-            (backup.new_mail, backup.saved_searches) = folder_backup(&*storage, &mut warnings)?;
+            (backup.new_mail, backup.saved_searches) = folder_backup(&*storage, &mut issues)?;
         }
-        backup.keys = self.backup_keys(&accounts, secret_key_passphrase, &mut warnings)?;
+        backup.keys = self.backup_keys(&accounts, secret_key_passphrase, &mut issues)?;
         let data = serde_json::to_vec_pretty(&backup)
             .map_err(|error| Error::InvalidBackup(error.to_string()))?;
         Ok(BackupExport {
             data: Bytes(data),
-            warnings,
+            issues,
         })
     }
 
     fn backup_account(
         &self,
         account: &Account,
-        warnings: &mut Vec<String>,
+        issues: &mut Vec<BackupIssue>,
     ) -> Result<AccountBackup, Error> {
         let id = account.id;
         let on_server = account
@@ -313,23 +323,25 @@ impl Engine {
                                 rule.id = None;
                                 kept.push(rule);
                             }
-                            None => warnings.push(format!(
-                                "{}: the rule \"{name}\" files mail in a folder that is not known and is left out",
-                                account.address
-                            )),
+                            None => issues.push(
+                                BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
+                                    .of(&account.address)
+                                    .named(name),
+                            ),
                         }
                     }
                     rules = Some(kept);
                 }
                 Ok(set) if set.rules.is_empty() => {}
-                Ok(_) => warnings.push(format!(
-                    "{}: its rules are kept by the server in a form the engine cannot edit and are not in the backup",
-                    account.address
-                )),
-                Err(error) => warnings.push(format!(
-                    "{}: its rules could not be read: {error}",
-                    account.address
-                )),
+                Ok(_) => issues.push(
+                    BackupIssue::new(BackupItem::Rules, BackupReason::ServerManaged)
+                        .of(&account.address),
+                ),
+                Err(error) => leave_out(
+                    &error,
+                    issues,
+                    failed(BackupItem::Rules).of(&account.address),
+                ),
             }
             match self.vacation(id) {
                 Ok(reply) if reply != Vacation::default() => {
@@ -351,10 +363,11 @@ impl Engine {
                     });
                 }
                 Ok(_) => {}
-                Err(error) => warnings.push(format!(
-                    "{}: its automatic reply could not be read: {error}",
-                    account.address
-                )),
+                Err(error) => leave_out(
+                    &error,
+                    issues,
+                    failed(BackupItem::AutomaticReply).of(&account.address),
+                ),
             }
         }
         Ok(AccountBackup {
@@ -373,7 +386,7 @@ impl Engine {
         &self,
         accounts: &[Account],
         passphrase: Option<&str>,
-        warnings: &mut Vec<String>,
+        issues: &mut Vec<BackupIssue>,
     ) -> Result<Vec<KeyBackup>, Error> {
         let keys = self.shared.lock()?.keys()?;
         let mut out = Vec::with_capacity(keys.len());
@@ -387,19 +400,28 @@ impl Engine {
             let verified = key.verification.is_verified();
             let mut secret = None;
             if !backup_key_allowed(key.secret, key.account.is_some(), account.is_some()) {
-                warnings.push(format!(
-                    "only the public key {} is backed up because its account is missing",
-                    key.fingerprint
-                ));
+                issues.push(
+                    BackupIssue::new(BackupItem::Key, BackupReason::AccountMissing)
+                        .named(&key.fingerprint),
+                );
             } else if key.secret
                 && let Some(passphrase) = passphrase
             {
                 match self.export_secret_key(key.id, passphrase) {
                     Ok(export) => secret = Some(export.data),
-                    Err(error) => warnings.push(format!(
-                        "the secret key {} is not in the backup: {error}",
-                        key.fingerprint
-                    )),
+                    Err(error) => {
+                        let reason = match &error {
+                            Error::Crypto(CryptoError::PassphraseRequired) => {
+                                BackupReason::KeyLocked
+                            }
+                            _ => BackupReason::Failed,
+                        };
+                        leave_out(
+                            &error,
+                            issues,
+                            BackupIssue::new(BackupItem::Key, reason).named(&key.fingerprint),
+                        );
+                    }
                 }
             }
             let (data, is_secret) = match secret {
@@ -407,10 +429,11 @@ impl Engine {
                 None => match self.export_key(key.id) {
                     Ok(text) => (Bytes(text.into_bytes()), false),
                     Err(error) => {
-                        warnings.push(format!(
-                            "the key {} is not in the backup: {error}",
-                            key.fingerprint
-                        ));
+                        leave_out(
+                            &error,
+                            issues,
+                            failed(BackupItem::Key).named(&key.fingerprint),
+                        );
                         continue;
                     }
                 },
@@ -439,55 +462,101 @@ impl Engine {
                 supported: FORMAT,
             });
         }
-        let backup: Backup = serde_json::from_slice(data)
+        let mut backup: Backup = serde_json::from_slice(data)
             .map_err(|error| Error::InvalidBackup(error.to_string()))?;
+        // Before anything is written: a wrong passphrase restores nothing.
+        let keys = self.open_keys(std::mem::take(&mut backup.keys), secret_key_passphrase)?;
         let mut report = RestoreReport::default();
+        // From here on things are written, and the report has to say which.
+        if let Err(error) = self.restore_parts(backup, keys, &mut report) {
+            log::warn!("a restore stopped midway: {error}");
+            report.failure = Some(Failure::from(error));
+        }
+        self.shared.lock()?.publish(Event::BackupRestored(report));
+        Ok(())
+    }
+
+    /// Applies the backup part by part, each noted in `report` once it is
+    /// done.
+    fn restore_parts(
+        &self,
+        backup: Backup,
+        keys: Vec<OpenedKey>,
+        report: &mut RestoreReport,
+    ) -> Result<(), Error> {
         // Before the accounts, whose workers start collecting at once.
         self.restore_forgotten(&backup.forgotten)?;
         for entry in backup.accounts {
-            let restored = self.restore_account(entry, &mut report.warnings)?;
-            report.accounts.push(restored);
+            self.restore_account(entry, report)?;
         }
-        self.restore_contacts(backup.contacts, &mut report)?;
-        let restored_tags = self.restore_tags(backup.tags, &mut report.warnings)?;
+        self.restore_contacts(backup.contacts, report)?;
+        let restored_tags = self.restore_tags(backup.tags, &mut report.issues)?;
         for mut saved in backup.saved_searches {
             if let Some(tag) = saved.search.criteria.tag {
                 match restored_tags.get(&tag) {
                     Some(mapped) => saved.search.criteria.tag = Some(*mapped),
                     None => {
-                        report.warnings.push(format!(
-                            "saved search {:?} uses a tag missing from the backup and was skipped",
-                            saved.name
-                        ));
+                        report.issues.push(
+                            BackupIssue::new(BackupItem::SavedSearch, BackupReason::Incomplete)
+                                .named(saved.name),
+                        );
                         continue;
                     }
                 }
             }
             let scope = saved.search.scope;
             let local = matches!(scope, SearchScope::Account(_) | SearchScope::Mailbox(_));
-            let resolved = match saved.binding {
-                Some(binding) if local => self.resolve_search_binding(scope, binding)?,
-                _ => None,
+            let (resolved, reason) = match saved.binding {
+                Some(binding) if local => match self.resolve_search_binding(scope, binding)? {
+                    Ok(scope) => (Some(scope), BackupReason::Incomplete),
+                    Err(reason) => (None, reason),
+                },
+                _ => (None, BackupReason::Incomplete),
             };
             let Some(scope) = restored_scope(scope, local, resolved) else {
-                report.warnings.push(format!(
-                    "saved search {:?} needs its original account or folder and was skipped",
-                    saved.name
-                ));
+                report
+                    .issues
+                    .push(BackupIssue::new(BackupItem::SavedSearch, reason).named(saved.name));
                 continue;
             };
             saved.search.scope = scope;
-            // A name already taken is kept as it is.
-            if self.add_saved_search(&saved.name, saved.search).is_ok() {
-                report.saved_searches = report.saved_searches.saturating_add(1);
+            match self.add_saved_search(&saved.name, saved.search) {
+                Ok(()) => report.saved_searches = report.saved_searches.saturating_add(1),
+                // A name already taken is kept as it is.
+                Err(Error::SavedSearchExists(_)) => {}
+                Err(error) => leave_out(
+                    &error,
+                    &mut report.issues,
+                    failed(BackupItem::SavedSearch).named(saved.name),
+                ),
             }
         }
-        self.restore_network(backup.network, &mut report.warnings)?;
-        self.restore_smime(backup.smime, &mut report.warnings);
-        self.restore_keys(backup.keys, secret_key_passphrase, &mut report)?;
-        self.restore_new_mail(backup.new_mail, &mut report.warnings)?;
-        self.shared.lock()?.publish(Event::BackupRestored(report));
-        Ok(())
+        self.restore_network(backup.network, &mut report.issues)?;
+        self.restore_smime(backup.smime, &mut report.issues);
+        self.restore_keys(keys, report)?;
+        self.restore_new_mail(backup.new_mail, &mut report.issues)?;
+        self.restore_senders(backup.senders)
+    }
+
+    /// Decodes the backup's secret keys, when there is a passphrase to try.
+    fn open_keys(
+        &self,
+        keys: Vec<KeyBackup>,
+        passphrase: Option<&str>,
+    ) -> Result<Vec<OpenedKey>, Error> {
+        keys.into_iter()
+            .map(|key| {
+                let Some(passphrase) = passphrase.filter(|_| key.secret) else {
+                    return Ok((key, None));
+                };
+                match self.shared.crypto.import(&key.data.0, Some(passphrase)) {
+                    Err(CryptoError::WrongPassphrase | CryptoError::PassphraseRequired) => {
+                        Err(Error::BackupPassphrase)
+                    }
+                    decoded => Ok((key, Some(decoded.map_err(Error::from)))),
+                }
+            })
+            .collect()
     }
 
     /// Restores the tag registry, reusing a tag that already exists by name,
@@ -495,7 +564,7 @@ impl Engine {
     fn restore_tags(
         &self,
         tags: Vec<TagBackup>,
-        warnings: &mut Vec<String>,
+        issues: &mut Vec<BackupIssue>,
     ) -> Result<HashMap<TagId, TagId>, Error> {
         let mut storage = self.shared.lock()?;
         let mut map = HashMap::new();
@@ -512,10 +581,7 @@ impl Engine {
                         .into_iter()
                         .find(|held| held.name.eq_ignore_ascii_case(&tag.name))
                     else {
-                        warnings.push(format!(
-                            "tag {:?} could not be restored and was skipped",
-                            tag.name
-                        ));
+                        issues.push(failed(BackupItem::Tag).named(tag.name));
                         continue;
                     };
                     existing
@@ -531,33 +597,34 @@ impl Engine {
         Ok(map)
     }
 
+    /// The search's account or folder as it is here, or why there is none.
     fn resolve_search_binding(
         &self,
         scope: SearchScope,
         binding: SearchBinding,
-    ) -> Result<Option<SearchScope>, Error> {
+    ) -> Result<Result<SearchScope, BackupReason>, Error> {
         let Some(account) = self.account_with_address(&binding.account)? else {
-            return Ok(None);
+            return Ok(Err(BackupReason::AccountMissing));
         };
         Ok(match (scope, binding.path) {
-            (SearchScope::Account(_), None) => Some(SearchScope::Account(account.id)),
+            (SearchScope::Account(_), None) => Ok(SearchScope::Account(account.id)),
             (SearchScope::Mailbox(_), Some(path)) => self
                 .shared
                 .lock()?
                 .mailboxes(Some(account.id))?
                 .into_iter()
                 .find(|stored| stored.mailbox.path == path)
-                .map(|stored| SearchScope::Mailbox(stored.mailbox.id)),
-            _ => None,
+                .map(|stored| SearchScope::Mailbox(stored.mailbox.id))
+                .ok_or(BackupReason::FolderMissing),
+            _ => Err(BackupReason::Incomplete),
         })
     }
 
     fn restore_account(
         &self,
         entry: AccountBackup,
-        warnings: &mut Vec<String>,
-    ) -> Result<RestoredAccount, Error> {
-        let mut notes = Vec::new();
+        report: &mut RestoreReport,
+    ) -> Result<(), Error> {
         let (account, outcome) = match self.account_with_address(&entry.address)? {
             Some(account) => (account, RestoredAccountOutcome::Kept),
             None => {
@@ -571,13 +638,36 @@ impl Engine {
                 (account, RestoredAccountOutcome::Added)
             }
         };
+        // It is here now, even if one of its settings stops the restore.
+        report.accounts.push(RestoredAccount {
+            address: entry.address.clone(),
+            outcome,
+            needs_credentials: outcome == RestoredAccountOutcome::Added && entry.settings.is_some(),
+        });
+        let needs_credentials =
+            self.restore_account_settings(account, outcome, entry, &mut report.issues)?;
+        if let Some(restored) = report.accounts.last_mut() {
+            restored.needs_credentials = needs_credentials;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the account needs its password or sign-in again.
+    fn restore_account_settings(
+        &self,
+        account: Account,
+        outcome: RestoredAccountOutcome,
+        entry: AccountBackup,
+        issues: &mut Vec<BackupIssue>,
+    ) -> Result<bool, Error> {
+        let refused = |item| failed(item).of(&entry.address);
         let id = account.id;
         let mut settings = account.settings;
         if settings.is_none()
             && let Some(wanted) = entry.settings
         {
             let stored = check_settings(&wanted)
-                .and_then(|()| self.store_settings(id, &wanted))
+                .and_then(|()| self.store_settings(id, &wanted, &[]))
                 .and_then(|stored| {
                     if stored {
                         Ok(())
@@ -585,7 +675,7 @@ impl Engine {
                         Err(Error::AccountNotFound(id))
                     }
                 });
-            if note(stored, &mut notes, "server settings").is_some() {
+            if note(stored, issues, refused(BackupItem::ServerSettings)).is_some() {
                 settings = Some(wanted);
             }
         }
@@ -615,17 +705,17 @@ impl Engine {
                         },
                     ),
                 };
-                note(done, &mut notes, "an identity");
+                note(done, issues, refused(BackupItem::Identity));
             }
         }
         if settings.is_some() {
-            self.restore_rules(id, entry.rules, entry.vacation, &mut notes)?;
+            self.restore_rules(id, &entry.address, entry.rules, entry.vacation, issues)?;
         }
         if entry.junk_filter {
             note(
                 self.set_junk_filter(id, true),
-                &mut notes,
-                "the junk filter",
+                issues,
+                refused(BackupItem::JunkFilter),
             );
         }
         if let Some(route) = entry.proxy {
@@ -641,40 +731,36 @@ impl Engine {
                     Some(route) => {
                         note(
                             self.set_account_proxy(id, Some(route)),
-                            &mut notes,
-                            "the proxy route",
+                            issues,
+                            refused(BackupItem::AccountProxy),
                         );
                     }
-                    None => notes.push(
-                        "its proxy asks for a login; set the proxy again to give the password"
-                            .to_owned(),
+                    None => issues.push(
+                        BackupIssue::new(BackupItem::AccountProxy, BackupReason::PasswordNeeded)
+                            .of(&entry.address),
                     ),
                 }
             }
         }
-        let needs_credentials = match settings.as_ref().map(ServerSettings::auth) {
-            Some(Auth::Password | Auth::Token) => {
-                self.shared.secrets.get(SecretSlot::Password(id))?.is_none()
-            }
-            Some(Auth::OAuth2(_)) => self
-                .shared
-                .secrets
-                .get(SecretSlot::OAuthRefresh(id))?
-                .is_none(),
-            Some(Auth::ClientCertificate(_)) | None => false,
+        let slot = match settings.as_ref().map(ServerSettings::auth) {
+            Some(Auth::Password | Auth::Token) => Some(SecretSlot::Password(id)),
+            Some(Auth::OAuth2(_)) => Some(SecretSlot::OAuthRefresh(id)),
+            Some(Auth::ClientCertificate(_)) | None => None,
         };
+        let needs_credentials = slot.is_some_and(|slot| {
+            let kept = self.shared.secrets.get(slot).map_err(Error::from);
+            let unread =
+                BackupIssue::new(BackupItem::Credentials, BackupReason::SecretsUnavailable)
+                    .of(&entry.address);
+            note(kept, issues, unread).flatten().is_none()
+        });
         if settings.is_none() {
-            warnings.push(format!(
-                "{} has no server settings in the backup or here",
-                entry.address
-            ));
+            issues.push(
+                BackupIssue::new(BackupItem::ServerSettings, BackupReason::Incomplete)
+                    .of(&entry.address),
+            );
         }
-        Ok(RestoredAccount {
-            address: entry.address,
-            outcome,
-            needs_credentials,
-            notes,
-        })
+        Ok(needs_credentials)
     }
 
     /// The rules and the automatic reply of a backup, for an account that
@@ -686,10 +772,12 @@ impl Engine {
     fn restore_rules(
         &self,
         id: AccountId,
+        address: &EmailAddress,
         rules: Option<Vec<Rule<Vec<String>>>>,
         vacation: Option<VacationBackup>,
-        notes: &mut Vec<String>,
+        issues: &mut Vec<BackupIssue>,
     ) -> Result<(), Error> {
+        let refused = |item| failed(item).of(address);
         let (ids, addresses) = {
             let storage = self.shared.lock()?;
             let ids: HashMap<Vec<String>, MailboxId> = storage
@@ -706,7 +794,7 @@ impl Engine {
         };
         if let Some(rules) = rules
             && !rules.is_empty()
-            && let Some(current) = note(self.rules(id), notes, "the rules")
+            && let Some(current) = note(self.rules(id), issues, refused(BackupItem::Rules))
             && current.editable
             && current.rules.is_empty()
         {
@@ -716,20 +804,29 @@ impl Engine {
                 let name = rule.name.clone();
                 match map_rule(rule, &mut |path| ids.get(&path).copied()) {
                     Some(rule) => mapped.push(rule),
-                    None => unplaced.push(format!("\"{name}\"")),
+                    None => unplaced.push(
+                        BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
+                            .of(address)
+                            .named(name),
+                    ),
                 }
             }
             if unplaced.is_empty() {
-                note(self.set_rules(id, mapped), notes, "the rules");
+                note(
+                    self.set_rules(id, mapped),
+                    issues,
+                    refused(BackupItem::Rules),
+                );
             } else {
-                notes.push(format!(
-                    "the rules were not restored, because this device does not have the folders yet that these file mail in: {}; restore the backup again once the account has synced",
-                    unplaced.join(", ")
-                ));
+                issues.append(&mut unplaced);
             }
         }
         if let Some(backup) = vacation
-            && let Some(current) = note(self.vacation(id), notes, "the automatic reply")
+            && let Some(current) = note(
+                self.vacation(id),
+                issues,
+                refused(BackupItem::AutomaticReply),
+            )
             && current == Vacation::default()
         {
             let identity = backup.identity.and_then(|wanted| {
@@ -748,8 +845,8 @@ impl Engine {
                         ..backup.vacation
                     },
                 ),
-                notes,
-                "the automatic reply",
+                issues,
+                refused(BackupItem::AutomaticReply),
             );
         }
         Ok(())
@@ -807,9 +904,15 @@ impl Engine {
                     report.contacts = report.contacts.saturating_add(1);
                     known.push(fields);
                 }
-                Err(error) => report
-                    .warnings
-                    .push(format!("a contact was not restored: {error}")),
+                Err(error) => {
+                    let issue = failed(BackupItem::Contact);
+                    let issue = if fields.name.is_empty() {
+                        issue
+                    } else {
+                        issue.named(fields.name)
+                    };
+                    leave_out(&error, &mut report.issues, issue);
+                }
             }
         }
         Ok(())
@@ -818,39 +921,38 @@ impl Engine {
     fn restore_network(
         &self,
         network: NetworkBackup,
-        warnings: &mut Vec<String>,
+        issues: &mut Vec<BackupIssue>,
     ) -> Result<(), Error> {
         let current = self.shared.lock()?.network()?;
         if let Some(proxy) = network.proxy
             && current.proxy.is_none()
         {
-            if proxy.username.is_some() {
-                warnings.push(format!(
-                    "the proxy {}:{} asks for a login and is not restored; set it again to give the password",
-                    proxy.host, proxy.port
-                ));
+            let address = format!("{}:{}", proxy.host, proxy.port);
+            if let Some(proxy) = new_proxy(proxy) {
+                note(
+                    self.set_proxy(Some(proxy)),
+                    issues,
+                    failed(BackupItem::Proxy),
+                );
             } else {
-                let proxy = NewProxy {
-                    kind: proxy.kind,
-                    host: proxy.host,
-                    port: proxy.port,
-                    login: None,
-                };
-                note(self.set_proxy(Some(proxy)), warnings, "the proxy");
+                issues.push(
+                    BackupIssue::new(BackupItem::Proxy, BackupReason::PasswordNeeded)
+                        .named(address),
+                );
             }
         }
         if current.options.mode == ProxyMode::default() && network.mode != ProxyMode::default() {
             note(
                 self.set_proxy_mode(network.mode),
-                warnings,
-                "the proxy mode",
+                issues,
+                failed(BackupItem::ProxyMode),
             );
         }
         if current.options.bypass.is_empty() && !network.bypass.is_empty() {
             note(
                 self.set_proxy_bypass(network.bypass),
-                warnings,
-                "the proxy bypass list",
+                issues,
+                failed(BackupItem::ProxyBypass),
             );
         }
         if current.options.revocation == RevocationPolicy::default()
@@ -858,15 +960,15 @@ impl Engine {
         {
             note(
                 self.set_revocation_policy(network.revocation),
-                warnings,
-                "the revocation policy",
+                issues,
+                failed(BackupItem::RevocationPolicy),
             );
         }
         for pem in network.authorities {
             note(
                 self.add_trusted_certificate(&pem),
-                warnings,
-                "a trusted certificate authority",
+                issues,
+                failed(BackupItem::CertificateAuthority),
             );
         }
         for pin in network.pins {
@@ -874,35 +976,34 @@ impl Engine {
                 PinKind::Certificate => self.pin_certificate(&pin.host, pin.port, &pin.sha256),
                 PinKind::PublicKey => self.pin_public_key(&pin.host, pin.port, &pin.sha256),
             };
-            note(pinned, warnings, "a pinned certificate");
+            note(
+                pinned,
+                issues,
+                failed(BackupItem::PinnedCertificate).named(format!("{}:{}", pin.host, pin.port)),
+            );
         }
         Ok(())
     }
 
-    fn restore_smime(&self, smime: SmimeBackup, warnings: &mut Vec<String>) {
+    fn restore_smime(&self, smime: SmimeBackup, issues: &mut Vec<BackupIssue>) {
         for pem in smime.authorities {
             note(
                 self.add_smime_authority(&pem),
-                warnings,
-                "an S/MIME authority",
+                issues,
+                failed(BackupItem::SmimeAuthority),
             );
         }
         for trusted in smime.certificates {
             note(
                 self.trust_smime_certificate(&trusted.fingerprint, &trusted.address),
-                warnings,
-                "a trusted S/MIME certificate",
+                issues,
+                failed(BackupItem::SmimeCertificate).named(&trusted.fingerprint),
             );
         }
     }
 
-    fn restore_keys(
-        &self,
-        keys: Vec<KeyBackup>,
-        passphrase: Option<&str>,
-        report: &mut RestoreReport,
-    ) -> Result<(), Error> {
-        for key in keys {
+    fn restore_keys(&self, keys: Vec<OpenedKey>, report: &mut RestoreReport) -> Result<(), Error> {
+        for (key, decoded) in keys {
             // A public key that is here may still lack the secret part the
             // backup has.
             let complete = self.shared.lock()?.keys()?.iter().any(|have| {
@@ -910,11 +1011,11 @@ impl Engine {
                     && (have.secret || !key.secret)
             });
             if !complete {
-                if key.secret && passphrase.is_none() {
-                    report.warnings.push(format!(
-                        "the secret key {} needs the passphrase of the backup and is not restored",
-                        key.fingerprint
-                    ));
+                if key.secret && decoded.is_none() {
+                    report.issues.push(
+                        BackupIssue::new(BackupItem::Key, BackupReason::PassphraseNeeded)
+                            .named(key.fingerprint),
+                    );
                     continue;
                 }
                 let account = match &key.account {
@@ -924,22 +1025,17 @@ impl Engine {
                     None => None,
                 };
                 if !backup_key_allowed(key.secret, key.account.is_some(), account.is_some()) {
-                    report.warnings.push(format!(
-                        "the secret key {} is not restored because its account is missing",
-                        key.fingerprint
-                    ));
+                    report.issues.push(
+                        BackupIssue::new(BackupItem::Key, BackupReason::AccountMissing)
+                            .named(key.fingerprint),
+                    );
                     continue;
                 }
-                let restored = self.restore_key(KeyImport {
-                    account,
-                    data: key.data,
-                    passphrase: if key.secret {
-                        passphrase.map(str::to_owned)
-                    } else {
-                        None
-                    },
-                });
-                let Some(()) = note(restored, &mut report.warnings, "a key") else {
+                let restored = decoded
+                    .unwrap_or_else(|| Ok(self.shared.crypto.import(&key.data.0, None)?))
+                    .and_then(|keys| self.restore_key(keys, account));
+                let issue = failed(BackupItem::Key).named(&key.fingerprint);
+                let Some(()) = note(restored, &mut report.issues, issue) else {
                     continue;
                 };
                 report.keys = report.keys.saturating_add(1);
@@ -947,8 +1043,8 @@ impl Engine {
             if key.verified {
                 note(
                     self.set_key_verified(&key.fingerprint, true),
-                    &mut report.warnings,
-                    "a key's verification",
+                    &mut report.issues,
+                    failed(BackupItem::KeyVerification).named(&key.fingerprint),
                 );
             }
         }
@@ -958,12 +1054,18 @@ impl Engine {
     fn restore_new_mail(
         &self,
         settings: NewMailBackup,
-        warnings: &mut Vec<String>,
+        issues: &mut Vec<BackupIssue>,
     ) -> Result<(), Error> {
-        let mut missing = 0usize;
+        // Once per account: it may have the setting for many folders.
+        let mut missing = |address: &EmailAddress, reason| {
+            let issue = BackupIssue::new(BackupItem::FolderNotifications, reason).of(address);
+            if !issues.contains(&issue) {
+                issues.push(issue);
+            }
+        };
         for folder in settings.folders {
             let Some(account) = self.account_with_address(&folder.account)? else {
-                missing += 1;
+                missing(&folder.account, BackupReason::AccountMissing);
                 continue;
             };
             let (mailbox, decided) = {
@@ -987,13 +1089,8 @@ impl Engine {
                 Some(mailbox) => {
                     self.set_mailbox_notify(mailbox, Some(folder.notify))?;
                 }
-                None => missing += 1,
+                None => missing(&folder.account, BackupReason::FolderMissing),
             }
-        }
-        if missing > 0 {
-            warnings.push(format!(
-                "{missing} new mail setting(s) name a folder this device does not have yet and are not restored"
-            ));
         }
         let mut vip = self.shared.lock()?.vip_senders()?;
         let before = vip.len();
@@ -1009,6 +1106,37 @@ impl Engine {
                 .filter_map(|address| EmailAddress::parse(&address).ok())
                 .collect();
             self.set_vip_senders(addresses)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the decisions this device has not made itself, and switches the
+    /// screening on when it was on.
+    fn restore_senders(&self, backup: SenderPolicies) -> Result<(), Error> {
+        let (current, own) = {
+            let storage = self.shared.lock()?;
+            (storage.sender_policies()?, own_addresses(&*storage)?)
+        };
+        for (senders, decision) in [
+            (backup.accepted, SenderDecision::Accept),
+            (backup.blocked, SenderDecision::Block),
+        ] {
+            let new: Vec<String> = senders
+                .into_iter()
+                .map(|sender| sender_key(&sender))
+                .filter(|sender| {
+                    !sender.is_empty()
+                        && !own.contains(sender)
+                        && !current.accepted.contains(sender)
+                        && !current.blocked.contains(sender)
+                })
+                .collect();
+            if !new.is_empty() {
+                self.decide_senders(&new, decision)?;
+            }
+        }
+        if backup.screening && !current.screening {
+            self.set_sender_screening(true)?;
         }
         Ok(())
     }
@@ -1054,7 +1182,7 @@ fn restored_scope<T>(original: T, local: bool, resolved: Option<T>) -> Option<T>
 
 fn folder_backup(
     storage: &dyn Storage,
-    warnings: &mut Vec<String>,
+    issues: &mut Vec<BackupIssue>,
 ) -> Result<(NewMailBackup, Vec<SavedSearchBackup>), Error> {
     let settings = notify::settings(storage)?;
     let accounts: HashMap<AccountId, EmailAddress> = storage
@@ -1105,10 +1233,10 @@ fn folder_backup(
                 SearchScope::Account(_) | SearchScope::Mailbox(_)
             )
         {
-            warnings.push(format!(
-                "saved search {:?} has no account or folder and was skipped",
-                saved.name
-            ));
+            issues.push(
+                BackupIssue::new(BackupItem::SavedSearch, BackupReason::FolderMissing)
+                    .named(saved.name),
+            );
             continue;
         }
         searches.push(SavedSearchBackup {
@@ -1139,29 +1267,54 @@ fn check_settings(settings: &ServerSettings) -> Result<(), Error> {
     driver::validate(settings, stand_in).map(drop)
 }
 
+/// The proxy as a command gives it, when it needs no password. SOCKS4 has a
+/// user id and never a password.
+fn new_proxy(proxy: Proxy) -> Option<NewProxy> {
+    let login = match proxy.username {
+        None => None,
+        Some(username) if proxy.kind == ProxyKind::Socks4 => Some(ProxyLogin {
+            username,
+            password: String::new(),
+        }),
+        Some(_) => return None,
+    };
+    Some(NewProxy {
+        kind: proxy.kind,
+        host: proxy.host,
+        port: proxy.port,
+        login,
+    })
+}
+
 /// The route as a command gives it, when it needs no password.
 fn new_route(route: ProxyRoute) -> Option<NewProxyRoute> {
     match route {
         ProxyRoute::Direct => Some(NewProxyRoute::Direct),
         ProxyRoute::System => Some(NewProxyRoute::System),
-        ProxyRoute::Proxy(proxy) if proxy.username.is_none() => {
-            Some(NewProxyRoute::Proxy(NewProxy {
-                kind: proxy.kind,
-                host: proxy.host,
-                port: proxy.port,
-                login: None,
-            }))
-        }
-        ProxyRoute::Proxy(_) => None,
+        ProxyRoute::Proxy(proxy) => new_proxy(proxy).map(NewProxyRoute::Proxy),
     }
 }
 
-/// Keeps the success of `result`; a failure becomes a line of `notes`.
-fn note<T>(result: Result<T, Error>, notes: &mut Vec<String>, what: &str) -> Option<T> {
+fn failed(item: BackupItem) -> BackupIssue {
+    BackupIssue::new(item, BackupReason::Failed)
+}
+
+/// Adds `issue`, whose cause only the log has.
+fn leave_out(error: &Error, issues: &mut Vec<BackupIssue>, issue: BackupIssue) {
+    log::warn!("a backup leaves out {:?}: {error}", issue.item);
+    issues.push(issue);
+}
+
+/// Keeps the success of `result`; a failure becomes `issue`.
+fn note<T>(
+    result: Result<T, Error>,
+    issues: &mut Vec<BackupIssue>,
+    issue: BackupIssue,
+) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(error) => {
-            notes.push(format!("{what} was not restored: {error}"));
+            leave_out(&error, issues, issue);
             None
         }
     }

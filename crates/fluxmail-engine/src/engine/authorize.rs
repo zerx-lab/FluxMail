@@ -63,6 +63,10 @@ impl StoredClient {
 #[derive(Default)]
 pub(crate) struct OAuthState {
     pending: Mutex<HashMap<AccountId, Arc<Attempt>>>,
+    /// How often sign-ins of each account were cancelled: one that is still
+    /// beginning is not pending yet, and learns here that it must not become
+    /// so. Changed and compared under the lock of `pending`.
+    cancels: Mutex<HashMap<AccountId, u64>>,
     tokens: Mutex<HashMap<AccountId, Arc<Mutex<AccessTokens>>>>,
 }
 
@@ -168,6 +172,11 @@ impl OAuthState {
     fn tokens(&self, account: AccountId) -> Result<Arc<Mutex<AccessTokens>>, Error> {
         let mut tokens = self.tokens.lock().map_err(|_| Error::Poisoned)?;
         Ok(Arc::clone(tokens.entry(account).or_default()))
+    }
+
+    fn cancels(&self, account: AccountId) -> Result<u64, Error> {
+        let cancels = self.cancels.lock().map_err(|_| Error::Poisoned)?;
+        Ok(cancels.get(&account).copied().unwrap_or_default())
     }
 
     /// Stops pending browser callbacks when the engine closes.
@@ -333,7 +342,7 @@ impl Engine {
         }
         configured.client_id.clone_from(&registered.client_id);
         configured.client_auth = registered.client_auth;
-        self.store_settings(account, &settings)?;
+        self.store_settings(account, &settings, &[])?;
         Ok(())
     }
 
@@ -366,6 +375,19 @@ impl Engine {
         Ok((row.address.as_str().to_owned(), purpose))
     }
 
+    /// [`Command::CancelAuthorization`](fluxmail_proto::Command::CancelAuthorization).
+    /// Ending the attempt takes it off the pending ones, and only a pending
+    /// one may replace the account's grant (see [`finish`]).
+    pub(super) fn cancel_authorization(&self, account: AccountId) -> Result<(), Error> {
+        {
+            let state = &self.shared.oauth_state;
+            let _pending = state.pending.lock().map_err(|_| Error::Poisoned)?;
+            let mut cancels = state.cancels.lock().map_err(|_| Error::Poisoned)?;
+            *cancels.entry(account).or_default() += 1;
+        }
+        self.supersede(account)
+    }
+
     /// Ends the sign-in of `account` that is under way, if any.
     fn supersede(&self, account: AccountId) -> Result<(), Error> {
         let previous = self
@@ -391,6 +413,7 @@ impl Engine {
         purpose: TokenPurpose,
         begin: impl FnOnce(&OAuthProvider) -> Result<Flow, AuthError>,
     ) -> Result<(), Error> {
+        let cancels = self.shared.oauth_state.cancels(account)?;
         let (provider, begin) = match self.with_client(account, provider.clone()) {
             Ok(registered) => {
                 // The sign-in this one replaces may listen on the one port
@@ -412,6 +435,9 @@ impl Engine {
         let storage = self.shared.lock()?;
         if storage.account(account)?.is_none() {
             return Err(Error::AccountNotFound(account));
+        }
+        if self.shared.oauth_state.cancels(account)? != cancels {
+            return Err(cancelled().into());
         }
         let flow = match begin {
             Ok(flow) => flow,
@@ -560,10 +586,7 @@ fn await_device(mut device: Box<dyn PendingDevice>, stop: &DeviceStop) -> Result
     let mut pause = device.code().interval;
     loop {
         if stop.sleep(pause) {
-            return Err(AuthError::new(
-                AuthErrorKind::Denied,
-                "the sign-in was cancelled",
-            ));
+            return Err(cancelled());
         }
         match device.poll()? {
             DevicePoll::Approved(grant) => return Ok(grant),
@@ -861,21 +884,22 @@ fn require_account_identity(
 ) -> Result<(), AuthError> {
     let exact = email.map(|email| email.eq_ignore_ascii_case(account_address));
     let check = grant_identity_check(exact, matches!(provider, OAuthProvider::Google));
-    let message = match check {
+    Err(match check {
         GrantIdentityCheck::Verified => return Ok(()),
         GrantIdentityCheck::CheckGoogleMailAlias
             if email.is_some_and(|email| same_google_mail_alias(email, account_address)) =>
         {
             return Ok(());
         }
-        GrantIdentityCheck::CheckGoogleMailAlias | GrantIdentityCheck::Different => {
-            "the provider signed in a different email address"
-        }
-        GrantIdentityCheck::Unidentified => {
-            "the provider did not identify the authorized email address"
-        }
-    };
-    Err(AuthError::new(AuthErrorKind::Denied, message))
+        GrantIdentityCheck::CheckGoogleMailAlias | GrantIdentityCheck::Different => AuthError::new(
+            AuthErrorKind::WrongAddress,
+            "the provider signed in a different email address",
+        ),
+        GrantIdentityCheck::Unidentified => AuthError::new(
+            AuthErrorKind::Denied,
+            "the provider did not identify the authorized email address",
+        ),
+    })
 }
 
 fn same_google_mail_alias(left: &str, right: &str) -> bool {
@@ -890,6 +914,10 @@ fn same_google_mail_alias(left: &str, right: &str) -> bool {
     left_name.eq_ignore_ascii_case(right_name)
         && gmail_domain(left_domain)
         && gmail_domain(right_domain)
+}
+
+fn cancelled() -> AuthError {
+    AuthError::new(AuthErrorKind::Denied, "the sign-in was cancelled")
 }
 
 fn no_attempt(account: AccountId) -> Error {

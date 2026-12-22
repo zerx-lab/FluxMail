@@ -201,6 +201,11 @@ impl Capabilities {
             searchres: self.has("SEARCHRES"),
             sort: self.has("SORT"),
             acl: self.has("ACL"),
+            acl_rfc2086: self.has("ACL")
+                && !self.names.iter().any(|have| {
+                    have.split_once('=')
+                        .is_some_and(|(head, _)| head.eq_ignore_ascii_case("RIGHTS"))
+                }),
             thread: self.has("THREAD=REFERENCES"),
             esort: self.has("ESORT"),
             context_sort: self.has("CONTEXT=SORT"),

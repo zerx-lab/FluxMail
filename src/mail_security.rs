@@ -31,6 +31,8 @@ pub(crate) const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedHtml {
     pub document: String,
+    /// Where the sanitized message lies in `document`, without its frame.
+    message: std::ops::Range<usize>,
     /// Number of remote 0×0 / 1×1 tracking pixels stripped during preparation.
     pub trackers_blocked: u32,
     /// Number of CSS-hidden remote images (`display:none`, `visibility:hidden`,
@@ -39,6 +41,14 @@ pub(crate) struct PreparedHtml {
     pub hidden_images_blocked: u32,
     /// `part_id`s that were referenced by `cid:` in the HTML body.
     pub referenced_parts: HashSet<String>,
+}
+
+impl PreparedHtml {
+    /// The sanitized message alone, for a document with another frame (the
+    /// printed page), which must bring a content security policy of its own.
+    pub(crate) fn message(&self) -> &str {
+        self.document.get(self.message.clone()).unwrap_or_default()
+    }
 }
 
 /// Category of a remote resource discovered statically in raw HTML.
@@ -613,7 +623,7 @@ pub(crate) fn build_safe_html_document(
     // text or URLs again: joiners, soft hyphens and link targets are meaningful.
     let blocked = fluxmail_proto::BLOCKED_IMAGE_SRC;
 
-    let document = format!(
+    let mut document = format!(
         r#"<!doctype html>
 <html>
 <head>
@@ -628,13 +638,16 @@ img[src="{blocked}"]:not([height]) {{ display: none; }}
 </style>
 </head>
 <body>
-<div id="fluxmail-root">{processed_body}</div>
-</body>
-</html>"#
+<div id="fluxmail-root">"#
     );
+    let start = document.len();
+    document.push_str(&processed_body);
+    let message = start..document.len();
+    document.push_str("</div>\n</body>\n</html>");
 
     PreparedHtml {
         document,
+        message,
         trackers_blocked,
         hidden_images_blocked,
         referenced_parts,

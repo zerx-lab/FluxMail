@@ -261,10 +261,15 @@ fn a_loopback_grant_must_identify_the_account_before_the_engine_keeps_it() {
             assert_eq!(outcome, Event::AuthorizationCompleted { account, provider });
             assert!(saved.is_some());
         } else {
+            // Another address is said apart from an answer that names none.
+            let expected = if email.is_some() {
+                FailureKind::WrongAddress
+            } else {
+                FailureKind::Unauthenticated
+            };
             assert!(
-                matches!(outcome, Event::AuthorizationFailed {
-                    account: failed, failure: Failure { kind: FailureKind::Unauthenticated, .. },
-                } if failed == account),
+                matches!(&outcome, Event::AuthorizationFailed { account: failed, failure }
+                    if *failed == account && failure.kind == expected),
                 "{provider:?}, {email:?}: {outcome:?}"
             );
             assert_eq!(saved, None);
@@ -465,8 +470,13 @@ fn a_failed_poll_ends_the_device_sign_in_without_keeping_anything() {
     let fx = Fixture::new();
     let id = fx.account("ada@example.com").id;
     let denied = AuthError::new(AuthErrorKind::Denied, "access_denied");
+    let expired = AuthError::new(AuthErrorKind::Expired, "expired_token");
     let wrong_person = Ok(DevicePoll::Approved(grant("someone-else@example.com")));
-    for polls in [vec![pending(), Err(denied)], vec![wrong_person]] {
+    for (polls, kind) in [
+        (vec![pending(), Err(denied)], FailureKind::Unauthenticated),
+        (vec![pending(), Err(expired)], FailureKind::CodeExpired),
+        (vec![wrong_person], FailureKind::WrongAddress),
+    ] {
         let (engine, events, _dropped) = device_engine(&fx, polls);
         engine
             .execute(Command::AuthorizeWithDeviceCode {
@@ -481,12 +491,142 @@ fn a_failed_poll_ends_the_device_sign_in_without_keeping_anything() {
         ));
         assert!(matches!(
             events.recv_blocking().unwrap(),
-            Event::AuthorizationFailed {
-                account,
-                failure: Failure { kind: FailureKind::Unauthenticated, .. },
-            } if account == id
+            Event::AuthorizationFailed { account, failure }
+                if account == id && failure.kind == kind
         ));
         assert_eq!(fx.secrets.get(SecretSlot::OAuthRefresh(id)).unwrap(), None);
+    }
+}
+
+/// Says when the sign-in it interrupts is over: the last holder of its
+/// interrupter is the sign-in's thread.
+struct Ended(mpsc::Sender<()>);
+
+impl Interrupt for Ended {
+    // The browser page stays open: its answer can still come.
+    fn interrupt(&self) {}
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.send(()).ok();
+    }
+}
+
+struct OpenPage {
+    answer: mpsc::Receiver<Grant>,
+    ended: Arc<Ended>,
+}
+
+impl PendingGrant for OpenPage {
+    fn url(&self) -> &str {
+        "https://accounts.example.test/authorize"
+    }
+
+    fn wait(&mut self, _: Duration) -> Result<Grant, AuthError> {
+        self.answer
+            .recv()
+            .map_err(|_| AuthError::new(AuthErrorKind::Invalid, "the page was closed"))
+    }
+
+    fn complete(&mut self, _: &str) -> Result<Grant, AuthError> {
+        Err(AuthError::new(AuthErrorKind::Invalid, "invalid redirect"))
+    }
+
+    fn is_open(&self) -> bool {
+        true
+    }
+
+    fn interrupter(&self) -> Arc<dyn Interrupt> {
+        Arc::<Ended>::clone(&self.ended)
+    }
+}
+
+/// Begins its one sign-in when the test lets it.
+struct SlowStart {
+    begun: mpsc::Sender<()>,
+    proceed: Mutex<mpsc::Receiver<()>>,
+    page: Mutex<Option<OpenPage>>,
+}
+
+impl Authorizer for SlowStart {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        self.begun.send(()).unwrap();
+        self.proceed.lock().unwrap().recv().unwrap();
+        Ok(Box::new(self.page.lock().unwrap().take().unwrap()))
+    }
+
+    fn refresh(&self, _: &OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
+        Err(AuthError::new(AuthErrorKind::Invalid, "no refresh"))
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn approving_a_cancelled_sign_in_does_not_replace_the_grant() {
+    // Cancelled while the page is open, and before there is a page.
+    for page_is_open in [true, false] {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.com").id;
+        let slot = SecretSlot::OAuthRefresh(account);
+        fx.secrets.set(slot, "microsoft\nearlier").unwrap();
+        let (approve, answer) = mpsc::channel();
+        let (ended, over) = mpsc::channel();
+        let (begun, beginning) = mpsc::channel();
+        let (go, proceed) = mpsc::channel();
+        let mut services = fx.services();
+        services.authorizer = Box::new(SlowStart {
+            begun,
+            proceed: Mutex::new(proceed),
+            page: Mutex::new(Some(OpenPage {
+                answer,
+                ended: Arc::new(Ended(ended)),
+            })),
+        });
+        let engine = Engine::new(services, manual_sync(10));
+        let events = engine.subscribe();
+        let cancel = || {
+            engine
+                .execute(Command::CancelAuthorization { account })
+                .unwrap();
+        };
+        thread::scope(|scope| {
+            let authorizing = scope.spawn(|| {
+                engine.execute(Command::Authorize {
+                    account,
+                    provider: OAuthProvider::Microsoft,
+                    settings: None,
+                })
+            });
+            beginning.recv().unwrap();
+            if !page_is_open {
+                cancel();
+            }
+            go.send(()).unwrap();
+            assert_eq!(authorizing.join().unwrap().is_ok(), page_is_open);
+        });
+        if page_is_open {
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Event::AuthorizationRequested { .. }
+            ));
+            cancel();
+        }
+        approve.send(grant("ada@example.com")).ok();
+        over.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            fx.secrets.get(slot).unwrap().as_deref(),
+            Some("microsoft\nearlier")
+        );
     }
 }
 

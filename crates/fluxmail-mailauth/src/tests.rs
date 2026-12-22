@@ -596,6 +596,43 @@ fn an_imported_key_publishes_the_record_it_was_generated_with() {
 }
 
 #[test]
+fn a_dkim_record_counts_as_published_only_with_the_identitys_own_key() {
+    let w = world();
+    let record = |algorithm| {
+        w.auth
+            .create_dkim_key(&DkimKeySource::Generate(algorithm))
+            .unwrap()
+            .record
+    };
+    let own = record(DkimAlgorithm::Ed25519);
+    let name = "mail._domainkey.example.test";
+    let check = || w.auth.dkim_publication(name, &own);
+    assert_eq!(check(), Ok(DkimPublication::Missing));
+
+    // DNS hosts keep the text but not always its spacing.
+    let respaced = own.replace("; ", ";").replace("p=", "p= ");
+    w.zone.put(name, &respaced);
+    assert_eq!(check(), Ok(DkimPublication::Published));
+
+    // Receivers refuse a name with two records.
+    w.zone.put(name, &own);
+    assert_eq!(check(), Ok(DkimPublication::Different));
+
+    for other in [
+        record(DkimAlgorithm::Ed25519),
+        "v=DKIM1; k=ed25519; p=".to_owned(),
+        own.replace("; ", " "),
+    ] {
+        w.zone.remove(name);
+        w.zone.put(name, &other);
+        assert_eq!(check(), Ok(DkimPublication::Different), "{other}");
+    }
+
+    w.zone.break_name(name);
+    assert_eq!(check().unwrap_err().kind, RemoteErrorKind::Unreachable);
+}
+
+#[test]
 fn a_key_that_is_not_a_private_key_is_refused() {
     let w = world();
     let error = w
@@ -1168,6 +1205,230 @@ fn a_failing_signature_does_not_align() {
     assert_eq!(result.dmarc.result, AuthVerdict::Fail);
 }
 
+/// Signs `raw` for `example.test`, its `From` field and the first `length`
+/// octets of its body, and appends `tail`.
+fn sign_first(w: &World, raw: &[u8], length: usize, tail: &str) -> Vec<u8> {
+    let key = w
+        .auth
+        .create_dkim_key(&DkimKeySource::Generate(DkimAlgorithm::Ed25519))
+        .unwrap();
+    w.zone.put("part._domainkey.example.test.", &key.record);
+    let body = crate::canon::Message::parse(raw).unwrap().body;
+    let hash = crate::canon::body_hash(
+        body,
+        crate::canon::Canonicalization::Relaxed,
+        Some(length as u64),
+    )
+    .unwrap();
+    let field = format!(
+        "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.test; s=part; h=from; l={length}; bh={}; b=",
+        STANDARD.encode(hash)
+    );
+    let mut candidate = format!("{field}\r\n").into_bytes();
+    candidate.extend_from_slice(raw);
+    let candidate = crate::canon::Message::parse(&candidate).unwrap();
+    let end = candidate.headers[0].value.len();
+    let digest = crate::canon::header_hash(
+        &candidate.headers,
+        0,
+        &["from"],
+        crate::canon::Canonicalization::Relaxed,
+        end..end,
+    );
+    let (_, pkcs8) = der::pem::decode_vec(key.private_key.trim().as_bytes()).unwrap();
+    let signature = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8)
+        .unwrap()
+        .sign(&digest);
+    let mut signed = format!("{field}{}\r\n", STANDARD.encode(signature)).into_bytes();
+    signed.extend_from_slice(raw);
+    signed.extend_from_slice(tail.as_bytes());
+    signed
+}
+
+#[test]
+fn text_added_after_the_signed_length_is_told_apart_from_a_whole_signature() {
+    let raw = mail("", "ada@example.test", BODY);
+    // Blank lines at the end are not part of the canonical body. The bare
+    // line feed makes the added text impossible to canonicalize.
+    for (tail, unsigned) in [
+        ("", false),
+        ("\r\n\r\n", false),
+        ("Pay here instead.\r\n", true),
+        ("Pay here instead.\n", true),
+    ] {
+        let w = world();
+        w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+        let result = check(&w, &sign_first(&w, &raw, BODY.len(), tail));
+        assert_eq!(result.dkim[0].result, AuthVerdict::Pass, "{tail:?}");
+        assert!(result.dkim[0].body_length_limited);
+        assert_eq!(result.dkim[0].unsigned_tail, unsigned, "{tail:?}");
+        assert_eq!(result.dmarc.result, AuthVerdict::Pass);
+        assert_eq!(result.dmarc.unsigned_tail, unsigned, "{tail:?}");
+    }
+}
+
+#[test]
+fn a_second_proof_makes_up_for_an_unsigned_tail() {
+    // The domain also signed the whole message, below the partial signature.
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let long = mail("", "ada@example.test", "Hello\r\nAnd more.\r\n");
+    let whole = sign(&w, &long, "example.test", "mail", DkimAlgorithm::Ed25519);
+    let result = check(&w, &sign_first(&w, &whole, BODY.len(), ""));
+    assert!(result.dkim[0].unsigned_tail);
+    assert!(!result.dkim[1].unsigned_tail);
+    assert!(!result.dmarc.unsigned_tail);
+
+    // The server saw the message come from the domain itself.
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let raw = mail(&format!("{REPORT}{OWN_HOP}"), "ada@example.test", BODY);
+    let result = check(&w, &sign_first(&w, &raw, BODY.len(), "And more.\r\n"));
+    assert!(result.dkim[0].unsigned_tail);
+    assert!(result.dmarc.spf_aligned);
+    assert!(!result.dmarc.unsigned_tail);
+}
+
+#[test]
+fn an_unanswered_check_of_the_authors_domain_is_no_dmarc_failure() {
+    for (signer, expected) in [
+        ("example.test", AuthVerdict::TempError),
+        // Its answer could not have helped.
+        ("other.test", AuthVerdict::Fail),
+    ] {
+        let w = world();
+        w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+        let signed = sign(
+            &w,
+            &mail("", "ada@example.test", BODY),
+            signer,
+            "mail",
+            DkimAlgorithm::Ed25519,
+        );
+        w.zone.break_name(&format!("mail._domainkey.{signer}."));
+        let result = check(&w, &signed);
+        assert_eq!(result.dkim[0].result, AuthVerdict::TempError);
+        assert_eq!(result.dmarc.result, expected, "{signer}");
+    }
+}
+
+#[test]
+fn a_forger_whose_own_dns_fails_does_not_hide_a_dmarc_failure() {
+    let forged = |w: &World, top: &str| {
+        w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+        w.zone.break_name("_dmarc.attacker.test.");
+        mail(top, "ada@example.test", BODY)
+    };
+    for (key_answers, signature) in [(true, AuthVerdict::Pass), (false, AuthVerdict::TempError)] {
+        let w = world();
+        let raw = forged(&w, "");
+        let signed = sign(&w, &raw, "attacker.test", "mail", DkimAlgorithm::Ed25519);
+        if !key_answers {
+            w.zone.break_name("mail._domainkey.attacker.test.");
+        }
+        let result = check(&w, &signed);
+        assert_eq!(result.dkim[0].result, signature);
+        assert_eq!(result.dmarc.result, AuthVerdict::Fail, "{signature:?}");
+        assert_eq!(result.dmarc.effective_policy, Some(DmarcPolicy::Reject));
+    }
+
+    let w = world();
+    let report = "Authentication-Results: mx.recv.test; spf=pass smtp.mailfrom=attacker.test; dmarc=fail header.from=example.test\r\n";
+    let result = check(&w, &forged(&w, &format!("{report}{OWN_HOP}")));
+    assert_eq!(
+        result.reported[0].spf.as_ref().unwrap().result,
+        SpfVerdict::Pass
+    );
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn an_unanswered_lookup_below_the_authors_organization_stays_open() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.break_name("_dmarc.mail.example.test.");
+    let signed = sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "mail.example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    let result = check(&w, &signed);
+    assert_eq!(result.dmarc.result, AuthVerdict::TempError);
+    assert_eq!(result.dmarc.effective_policy, Some(DmarcPolicy::Reject));
+}
+
+#[test]
+fn piled_up_signatures_do_not_hide_a_dmarc_failure() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let mut raw = mail("", "ada@example.test", BODY);
+    for selector in 0..=crate::dkim::MAX_LOOKUPS {
+        let domain = if selector == 0 {
+            "example.test"
+        } else {
+            "other.test"
+        };
+        raw = sign(
+            &w,
+            &raw,
+            domain,
+            &format!("s{selector}"),
+            DkimAlgorithm::Ed25519,
+        );
+    }
+    w.zone.remove("s0._domainkey.example.test.");
+    let result = check(&w, &raw);
+    assert_eq!(
+        result.dkim.last().unwrap().result,
+        AuthVerdict::Neutral,
+        "the lookup limit is reached before the author's signature"
+    );
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn a_report_names_the_author_its_dmarc_verdict_is_about() {
+    let w = world();
+    for (named, expected) in [
+        (" header.from=Example.TEST.", Some("example.test")),
+        (" header.from=ada@example.test", Some("example.test")),
+        ("", None),
+    ] {
+        let report = REPORT.replace(" header.from=example.test", named);
+        let raw = mail(&format!("{report}{OWN_HOP}"), "ada@example.test", BODY);
+        let result = check(&w, &raw);
+        assert_eq!(result.reported[0].dmarc, Some(AuthVerdict::Pass));
+        assert_eq!(result.reported[0].dmarc_domain.as_deref(), expected);
+    }
+}
+
+#[test]
+fn only_a_message_no_server_received_never_arrived() {
+    let submitted = "Received: from [192.0.2.7] by smtp.gmail.com with ESMTPSA id 1; Tue, 01 Dec 2026 10:00:00 +0000\r\n";
+    let delivered = "Received: from mail.example.test (mail.example.test [198.51.100.9]) by mx.google.com with ESMTPS id 2; Tue, 01 Dec 2026 10:00:01 +0000\r\n";
+    let gmail = hosts(&["google.com", "gmail.com"]);
+    let own = receiving();
+    let w = world();
+    for (block, receiving, arrived) in [
+        (String::new(), &own, false),
+        (OWN_HOP.to_owned(), &own, true),
+        // Unknown hosts prove nothing about whose copy it is.
+        (UPSTREAM_HOP.to_owned(), &own, true),
+        (submitted.to_owned(), &own, true),
+        (submitted.to_owned(), &gmail, false),
+        (format!("{delivered}{submitted}"), &gmail, true),
+    ] {
+        let raw = mail(&block, "ada@recv.test", BODY);
+        assert_eq!(
+            w.auth.authenticate(&raw, receiving).arrived,
+            arrived,
+            "{block}"
+        );
+    }
+}
+
 #[test]
 fn a_subdomain_author_uses_the_organizational_record() {
     let w = world();
@@ -1249,6 +1510,12 @@ fn a_message_with_two_authors_has_no_dmarc_result() {
     let result = check(&w, &mail("", "ada@example.test, bob@example.org", BODY));
     assert_eq!(result.dmarc.result, AuthVerdict::None);
     assert_eq!(result.dmarc.from_domain, None);
+    assert!(!result.dmarc.several_from);
+
+    let two_fields = mail("From: bob@example.org\r\n", "ada@example.test", BODY);
+    let result = check(&w, &two_fields);
+    assert_eq!(result.dmarc.from_domain, None);
+    assert!(result.dmarc.several_from);
 }
 
 #[test]

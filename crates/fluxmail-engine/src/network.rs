@@ -7,7 +7,7 @@ use std::any::Any;
 
 use fluxmail_proto::{
     AccountId, CertificateInfo, CertificatePin, Endpoint, NewProxy, NewProxyRoute, ProxyMode,
-    RevocationPolicy, ServerProtocol,
+    RevocationPolicy, ServerProtocol, SystemProxy,
 };
 
 use crate::RemoteError;
@@ -64,6 +64,11 @@ pub trait Network: Send + Sync {
     /// (a host name, a `.domain`, an address or a network); the error says
     /// which rule is not.
     fn check_bypass(&self, rules: &[String]) -> Result<(), String>;
+
+    /// Reads the proxy [`ProxyMode::System`] follows from the system, and
+    /// makes connections opened from now on follow what it found. May wait
+    /// for the operating system.
+    fn system_proxy(&self) -> SystemProxy;
 
     /// Makes the connections the calling thread opens belong to `account`
     /// until the returned guard is dropped, so that its own proxy applies.

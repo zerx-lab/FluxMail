@@ -107,7 +107,7 @@ impl PendingDevice for Device {
     fn poll(&mut self) -> Result<DevicePoll, AuthError> {
         if self.clock.now() >= self.code.expires_at {
             return Err(AuthError::new(
-                AuthErrorKind::Denied,
+                AuthErrorKind::Expired,
                 format!(
                     "{}: the device code expired before the sign-in was approved",
                     self.name

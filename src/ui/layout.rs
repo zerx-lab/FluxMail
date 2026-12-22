@@ -12,6 +12,13 @@ pub(crate) fn is_compact() -> bool {
     !is_desktop() && horizontal_size_class() == SizeClass::Compact
 }
 
+/// Whether a page has too little room to keep anything fixed around its
+/// content: [`is_compact`], or a phone on its side, which is wide but short.
+/// Tracked like [`is_compact`].
+pub(crate) fn is_cramped() -> bool {
+    is_compact() || !is_desktop() && vertical_size_class() == SizeClass::Compact
+}
+
 /// Whether the app runs on a phone or tablet with room for more than one
 /// column. Tracked like [`is_compact`].
 pub(crate) fn is_regular_mobile() -> bool {

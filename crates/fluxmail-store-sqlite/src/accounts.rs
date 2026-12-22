@@ -11,7 +11,7 @@ use sea_orm::{
 
 use crate::convert::{self, Refused};
 use crate::db::{backend, column, duplicate_or_backend, query, write};
-use crate::entity::account;
+use crate::entity::{account, kept_mark};
 
 pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<Account>, StorageError> {
     account::Entity::find()
@@ -131,6 +131,11 @@ fn ensure_default_identity(
 
 pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, StorageError> {
     let deleted = account::Entity::delete_by_id(id.get())
+        .exec(db)
+        .map_err(backend)?;
+    // Its messages went with it, and what the trigger kept of them.
+    kept_mark::Entity::delete_many()
+        .filter(kept_mark::Column::AccountId.eq(id.get()))
         .exec(db)
         .map_err(backend)?;
     Ok(deleted.rows_affected > 0)

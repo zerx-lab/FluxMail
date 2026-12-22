@@ -28,6 +28,7 @@ const ICON_UNREAD: &str = include_str!("../../assets/tray/tray-unread.svg");
 /// [`try_use_residency`].
 #[derive(Clone, Copy)]
 pub(crate) struct Residency {
+    store: Store,
     prefs: Preferences,
     window: Stored<Option<WindowRef>>,
 }
@@ -58,6 +59,7 @@ impl Residency {
     /// desktops; elsewhere the app has no window to close.
     pub(crate) fn start(store: Store, prefs: Preferences, nav: Nav) -> Self {
         let residency = Self {
+            store,
             prefs,
             window: stored(None),
         };
@@ -89,12 +91,14 @@ impl Residency {
 
     /// What a request to close the main window does: the system ending the
     /// session, or the person's [`CloseAction::Quit`], quits; otherwise the
-    /// window hides and the app stays in the menu bar.
+    /// window hides and the app stays in the menu bar. Either way a sign-in
+    /// waiting for its page or code is over.
     pub(crate) fn close_main_window(self, reason: CloseReason) {
         if reason == CloseReason::System || self.prefs.close_action() == CloseAction::Quit {
             quit();
             return;
         }
+        self.store.cancel_sign_ins();
         if let Some(window) = self.window.with(|window| window.clone()) {
             window.hide();
             #[cfg(target_os = "macos")]

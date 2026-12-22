@@ -1,5 +1,6 @@
 //! A logged-in IMAP connection as the engine's [`MailSession`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use fluxmail_engine::{
     RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess,
 };
 use fluxmail_proto::{
-    AclEntry, AclRights, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota, QuotaLimit,
-    QuotaResource, SearchCriteria,
+    AclEntry, AclRights, MailboxColor, MailboxRights, MailboxRole, MessageFlags, OtherQuota, Quota,
+    QuotaLimit, QuotaResource, QuotaRoot, SearchCriteria,
 };
 
 use crate::client::{Answer, Client, IdleStart};
@@ -859,6 +860,33 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
             .collect()
     }
 
+    /// Rights the server listed, in the letters of RFC 4314. An RFC 2086
+    /// server knows only `c`, to create mailboxes and change them, and `d`,
+    /// to delete and expunge messages.
+    fn rights_from_server(&self, rights: String) -> String {
+        if !self.features.acl_rfc2086 {
+            return rights;
+        }
+        translate_rights(&rights, |right| match right {
+            'c' => "kx",
+            'd' => "te",
+            _ => "",
+        })
+    }
+
+    /// `rights`, with or without a leading `+` or `-`, in the letters the
+    /// server knows: the reverse of [`Self::rights_from_server`].
+    fn rights_for_server<'a>(&self, rights: &'a str) -> Cow<'a, str> {
+        if !self.features.acl_rfc2086 {
+            return Cow::Borrowed(rights);
+        }
+        Cow::Owned(translate_rights(rights, |right| match right {
+            'k' | 'x' => "c",
+            't' | 'e' => "d",
+            _ => "",
+        }))
+    }
+
     fn require_acl(&self) -> Result<(), RemoteError> {
         if self.features.acl {
             Ok(())
@@ -1478,13 +1506,18 @@ impl MailSession for ImapSession {
         if !self.features.quota {
             return Err(protocol("the server does not offer QUOTA"));
         }
-        let resources: Vec<String> = limits
+        let mut resources: Vec<String> = limits
             .iter()
             .map(|limit| {
                 let (name, unit) = quota_resource_name(limit.resource);
                 format!("{name} {}", limit.limit.div_ceil(unit))
             })
             .collect();
+        // `SETQUOTA` replaces every limit of the root: the ones the caller
+        // cannot name go along unchanged.
+        for other in self.other_limits(root)? {
+            resources.push(format!("{} {}", other.resource, other.limit));
+        }
         // The server's own words come back when it refuses (a missing
         // permission is `Denied`).
         let command = Command::new("SETQUOTA")
@@ -1807,7 +1840,7 @@ impl MailSession for ImapSession {
             .map(drop)
     }
 
-    fn quota(&mut self, remote: &str) -> Result<Vec<Quota>, RemoteError> {
+    fn quota_roots(&mut self, remote: &str) -> Result<Vec<QuotaRoot>, RemoteError> {
         if !self.features.quota {
             return Err(protocol("the server does not offer QUOTA"));
         }
@@ -1822,12 +1855,12 @@ impl MailSession for ImapSession {
         }
         // The account's own quota is the root with the empty name, which
         // the roots of a mailbox do not always include.
-        if !found.reported.iter().any(String::is_empty)
+        if !found.reported.iter().any(|root| root.root.is_empty())
             && let Some(answer) = self.quota_of_root("")?
         {
             found.add(&answer);
         }
-        Ok(found.quotas)
+        Ok(found.reported)
     }
 
     fn notify(&mut self, selected: Option<&str>, others: &[String]) -> Result<(), RemoteError> {
@@ -2061,7 +2094,11 @@ impl MailSession for ImapSession {
                 _ => None,
             })
             .flatten()
-            .map(|(identifier, rights)| AclEntry { identifier, rights })
+            .map(|(identifier, rights)| AclEntry {
+                identifier,
+                rights: self.rights_from_server(rights),
+                others: Vec::new(),
+            })
             .collect())
     }
 
@@ -2077,7 +2114,13 @@ impl MailSession for ImapSession {
             .find_map(|line| match response::parse(line) {
                 Some(Response::ListRights {
                     required, optional, ..
-                }) => Some(AclRights { required, optional }),
+                }) => Some(AclRights {
+                    required: self.rights_from_server(required),
+                    optional: optional
+                        .into_iter()
+                        .map(|group| self.rights_from_server(group))
+                        .collect(),
+                }),
                 _ => None,
             })
             .ok_or_else(|| protocol("the server sent no LISTRIGHTS answer"))
@@ -2088,7 +2131,7 @@ impl MailSession for ImapSession {
         let command = Command::new("SETACL")
             .mailbox(remote)?
             .string(identifier, self.utf8_mailboxes())?
-            .string(rights, false)?;
+            .string(self.rights_for_server(rights), false)?;
         self.exec(&command).map(drop)
     }
 
@@ -2257,6 +2300,33 @@ impl ImapSession {
     fn quota_of_root(&mut self, root: &str) -> Result<Option<Answer>, RemoteError> {
         let answer = self.exchange(&Command::new("GETQUOTA").mailbox(root)?)?;
         Ok((answer.completion.status == Status::Ok).then_some(answer))
+    }
+
+    /// The limits of quota root `root` on resources [`QuotaResource`] does
+    /// not name. Fails when the server does not tell them, or names one that
+    /// cannot be sent back.
+    fn other_limits(&mut self, root: &str) -> Result<Vec<OtherQuota>, RemoteError> {
+        let mut found = QuotaAnswers::default();
+        if let Some(answer) = self.quota_of_root(root)? {
+            found.add(&answer);
+        }
+        if found.reported.is_empty() {
+            return Err(protocol(
+                "the server does not tell which limits are set now, so none was changed",
+            ));
+        }
+        let others: Vec<OtherQuota> = found
+            .reported
+            .into_iter()
+            .flat_map(|root| root.others)
+            .collect();
+        match others.iter().find(|other| !is_atom(&other.resource)) {
+            Some(other) => Err(protocol(format!(
+                "the server limits {:?}, which cannot be kept, so no limit was changed",
+                other.resource
+            ))),
+            None => Ok(others),
+        }
     }
 
     /// Reads what the server pushes until something worth reporting came
@@ -2464,6 +2534,24 @@ impl ImapSession {
     }
 }
 
+/// `rights` with each letter replaced by those `letters` gives for it, or
+/// kept where it gives none; each letter once.
+fn translate_rights(rights: &str, letters: impl Fn(char) -> &'static str) -> String {
+    let mut all = String::with_capacity(rights.len());
+    let mut add = |right: char| {
+        if !all.contains(right) {
+            all.push(right);
+        }
+    };
+    for right in rights.chars() {
+        match letters(right) {
+            "" => add(right),
+            others => others.chars().for_each(&mut add),
+        }
+    }
+    all
+}
+
 /// Whether an untagged answer reports a change in the selected mailbox.
 fn is_change(answer: &Response<'_>) -> bool {
     matches!(
@@ -2596,9 +2684,8 @@ fn within(remote: &str, prefix: &str) -> bool {
 /// The quotas that the answers to `GETQUOTAROOT` and `GETQUOTA` carry.
 #[derive(Default)]
 struct QuotaAnswers {
-    quotas: Vec<Quota>,
-    /// The roots a `QUOTA` answer reported.
-    reported: Vec<String>,
+    /// The roots a `QUOTA` answer reported, each once.
+    reported: Vec<QuotaRoot>,
     /// The roots a `QUOTAROOT` answer named.
     named: Vec<String>,
 }
@@ -2615,20 +2702,32 @@ impl QuotaAnswers {
                     }
                 }
                 Some(Response::Quota { root, resources }) => {
+                    // A root reported again says the same.
+                    if self.reported.iter().any(|known| known.root == root) {
+                        continue;
+                    }
+                    let mut quotas = Vec::new();
+                    let mut others = Vec::new();
                     for (name, used, limit) in resources {
-                        let Some((resource, unit)) = quota_resource(&name) else {
-                            continue;
-                        };
-                        self.quotas.push(Quota {
-                            root: root.clone(),
-                            resource,
-                            used: used.saturating_mul(unit),
-                            limit: Some(limit.saturating_mul(unit)),
-                        });
+                        match quota_resource(&name) {
+                            Some((resource, unit)) => quotas.push(Quota {
+                                root: root.clone(),
+                                resource,
+                                used: used.saturating_mul(unit),
+                                limit: Some(limit.saturating_mul(unit)),
+                            }),
+                            None => others.push(OtherQuota {
+                                resource: name,
+                                used,
+                                limit,
+                            }),
+                        }
                     }
-                    if !self.reported.contains(&root) {
-                        self.reported.push(root);
-                    }
+                    self.reported.push(QuotaRoot {
+                        root,
+                        quotas,
+                        others,
+                    });
                 }
                 _ => {}
             }
@@ -2639,15 +2738,20 @@ impl QuotaAnswers {
     fn unreported(&self) -> Vec<String> {
         self.named
             .iter()
-            .filter(|root| !self.reported.contains(root))
+            .filter(|root| !self.reported.iter().any(|known| known.root == **root))
             .cloned()
             .collect()
     }
 }
 
-/// The resource a `QUOTA` answer names and the number of bytes or items its
-/// numbers count (RFC 9208 section 5: storage is counted in units of 1024
-/// octets).
+/// Whether `name` can stand in a command as it is (an IMAP `atom`).
+fn is_atom(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !b"(){%*\"\\]".contains(&byte))
+}
+
 /// Whether the keyword `name` is a Gmail label: not a flag (`\...`) and not
 /// one of the reserved `$...` control keywords. Other `$` names (such as
 /// `$Two Words`) are ordinary Gmail labels.
@@ -2685,6 +2789,9 @@ fn quota_resource_name(resource: QuotaResource) -> (&'static str, u64) {
     }
 }
 
+/// The resource a `QUOTA` answer names and the number of bytes or items its
+/// numbers count (RFC 9208 section 5: storage is counted in units of 1024
+/// octets).
 fn quota_resource(name: &str) -> Option<(QuotaResource, u64)> {
     match name {
         "STORAGE" => Some((QuotaResource::Storage, 1024)),

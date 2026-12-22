@@ -17,7 +17,7 @@ use std::time::Duration;
 use fluxmail_proto::{
     AccountId, AclEntry, AclRights, Event, Identity, IdentityFields, JmapAccount, KeywordColor,
     KeywordHue, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota, QuotaLimit,
-    SearchCriteria, SearchSnippet, ServerSettings, SharingPrincipal, Vacation,
+    QuotaRoot, SearchCriteria, SearchSnippet, ServerSettings, SharingPrincipal, Vacation,
 };
 
 use crate::idle::IdleStop;
@@ -110,6 +110,8 @@ pub(crate) enum Request {
     },
     /// The account's quotas.
     Quota,
+    /// The account's quota roots with every limit they hold.
+    QuotaRoots,
     /// The account's filter rules, as its server keeps them.
     Rules,
     /// Replaces the account's filter rules (see
@@ -152,8 +154,6 @@ pub(crate) enum Request {
     /// Deletes the sending identity the server knows as `remote_id`;
     /// answered with [`Reply::Done`].
     DestroyIdentity { remote_id: String },
-    /// The mail accounts of the server's session that the person may open.
-    SessionAccounts,
     /// The principals mailboxes can be shared with.
     Principals,
     /// Moves the messages (by their server ids) to the Focused tab or the
@@ -183,13 +183,13 @@ pub(crate) enum Reply {
         snippets: Vec<SearchSnippet>,
     },
     Quotas(Vec<Quota>),
+    QuotaRoots(Vec<QuotaRoot>),
     Rules(Vec<ServerRule>),
     Vacation(Vacation),
     Acl(Vec<AclEntry>),
     AclRights(AclRights),
     /// The id the server gave what a [`Request::CreateIdentity`] made.
     Created(String),
-    SessionAccounts(Vec<JmapAccount>),
     Principals(Vec<SharingPrincipal>),
     KeywordColors(Vec<KeywordColor>),
 }
@@ -255,6 +255,14 @@ impl Reply {
         }
     }
 
+    /// The roots this answers a [`Request::QuotaRoots`] with.
+    pub(crate) fn quota_roots(self) -> Result<Vec<QuotaRoot>, Error> {
+        match self {
+            Self::QuotaRoots(roots) => Ok(roots),
+            other => Err(other.mismatch()),
+        }
+    }
+
     /// The rules this answers a [`Request::Rules`] or [`Request::SetRules`]
     /// with.
     pub(crate) fn rules(self) -> Result<Vec<ServerRule>, Error> {
@@ -293,14 +301,6 @@ impl Reply {
     pub(crate) fn created(self) -> Result<String, Error> {
         match self {
             Self::Created(id) => Ok(id),
-            other => Err(other.mismatch()),
-        }
-    }
-
-    /// The accounts this answers a [`Request::SessionAccounts`] with.
-    pub(crate) fn session_accounts(self) -> Result<Vec<JmapAccount>, Error> {
-        match self {
-            Self::SessionAccounts(accounts) => Ok(accounts),
             other => Err(other.mismatch()),
         }
     }
@@ -437,6 +437,26 @@ pub(crate) fn keeps_contacts(settings: &ServerSettings) -> bool {
     )
 }
 
+/// The mail accounts the login of `settings` may open. Asked on a connection
+/// of its own: the account's worker has none while the one it opens is gone.
+pub(crate) fn session_accounts(
+    shared: &Shared,
+    account: AccountId,
+    settings: &ServerSettings,
+) -> Result<Vec<JmapAccount>, Error> {
+    let _scope = shared.network.enter(account);
+    match settings {
+        ServerSettings::Jmap(jmap) => jmap::accounts(shared, account, jmap),
+        ServerSettings::Imap(_)
+        | ServerSettings::Pop3(_)
+        | ServerSettings::Graph(_)
+        | ServerSettings::Gmail(_) => Err(Error::Remote(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "this account's server has no session with accounts to choose from",
+        ))),
+    }
+}
+
 /// Signs in to the address book `settings`' server keeps next to the mail.
 /// `None` for a protocol that keeps none.
 pub(crate) fn address_book(
@@ -553,8 +573,6 @@ pub(crate) enum Capability {
     Acl,
     /// Coloring a folder (IMAP METADATA, Gmail's label colors).
     MailboxColors,
-    /// Choosing among the accounts of a server's session (JMAP).
-    SessionAccounts,
     /// Making a folder with a role (Sent, Archive, …) on the server.
     FolderRoles,
     /// Sorting messages into Outlook's Focused and Other tabs.
@@ -586,13 +604,6 @@ pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option
             ServerSettings::Pop3(_) | ServerSettings::Jmap(_) | ServerSettings::Graph(_),
             Capability::MailboxColors,
         ) => "this account's server has no folder colors",
-        (
-            ServerSettings::Imap(_)
-            | ServerSettings::Pop3(_)
-            | ServerSettings::Graph(_)
-            | ServerSettings::Gmail(_),
-            Capability::SessionAccounts,
-        ) => "this account's server has no session with accounts to choose from",
         (
             ServerSettings::Imap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_),
             Capability::FolderRoles,
@@ -657,6 +668,7 @@ pub(crate) fn stored_reply(
         Request::Older { .. }
         | Request::Search { .. }
         | Request::Quota
+        | Request::QuotaRoots
         | Request::Rules
         | Request::SetRules(_)
         | Request::Vacation
@@ -670,7 +682,6 @@ pub(crate) fn stored_reply(
         | Request::UpdateIdentity(_)
         | Request::CreateIdentity(_)
         | Request::DestroyIdentity { .. }
-        | Request::SessionAccounts
         | Request::Principals
         | Request::SetFocused { .. }
         | Request::KeywordColors

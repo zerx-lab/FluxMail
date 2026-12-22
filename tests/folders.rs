@@ -175,6 +175,12 @@ fn folder(name: &str) -> String {
 fn actions(app: &mut Headless, name: &str) {
     app.press(&folder(name)).unwrap();
     app.press(FOLDER_ACTIONS).unwrap();
+    // Every item is disabled while the last operation runs. This one is
+    // disabled for no other reason in a folder that holds mail.
+    app.wait_until("the last folder operation ends", GONE, |screen| {
+        screen.enabled("text:Export or import…") == Ok(true)
+    })
+    .unwrap();
 }
 
 fn create(app: &mut Headless, name: &str) {

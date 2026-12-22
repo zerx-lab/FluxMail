@@ -1,0 +1,453 @@
+//! A merge that was handed to the engine, followed through the outbox.
+
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+use fluxmail_proto::{ComposeId, Failure, MergeRequest, OutboxId, OutboxItem, OutboxState};
+
+use crate::store::{describe, outbox_failure};
+
+/// Where one message of a merge that ran stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// Handed over, not seen in the outbox yet.
+    Pending,
+    Queued(OutboxId),
+    Sending(OutboxId),
+    Failed(OutboxId, &'static str, Failure),
+    Sent,
+    /// Sent, without the copy in the Sent folder.
+    SentUnfiled(Failure),
+    /// Given up after an attempt that may have reached the recipient.
+    Unsure,
+    Canceled,
+    /// The merge stopped before this row: it can be handed over again.
+    NotQueued,
+}
+
+impl Outcome {
+    fn of(item: &OutboxItem) -> Self {
+        // The server has taken it: only its copy is still to be filed.
+        if item.accepted {
+            return match &item.state {
+                OutboxState::Failed(error) => Self::SentUnfiled(error.clone()),
+                OutboxState::Queued | OutboxState::Working => Self::Sent,
+            };
+        }
+        match &item.state {
+            OutboxState::Queued => Self::Queued(item.id),
+            OutboxState::Working => Self::Sending(item.id),
+            OutboxState::Failed(error) => {
+                Self::Failed(item.id, outbox_failure(item), error.clone())
+            }
+        }
+    }
+
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Pending => nsh_core::t!("compose.merge.state.pending"),
+            Self::Queued(_) => nsh_core::t!("compose.merge.state.queued"),
+            Self::Sending(_) => nsh_core::t!("compose.merge.state.sending"),
+            Self::Failed(_, what, error) => {
+                format!("{} {}", nsh_core::t!(*what), describe(error).text())
+            }
+            Self::Sent => nsh_core::t!("compose.merge.state.sent"),
+            Self::SentUnfiled(error) => format!(
+                "{} {}",
+                nsh_core::t!("compose.merge.state.sent_unfiled"),
+                describe(error).text()
+            ),
+            Self::Unsure => nsh_core::t!("compose.merge.state.unsure"),
+            Self::Canceled => nsh_core::t!("compose.merge.state.canceled"),
+            Self::NotQueued => nsh_core::t!("compose.merge.state.not_queued"),
+        }
+    }
+}
+
+/// A merge that was handed to the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Run {
+    /// What was asked for, with every row.
+    request: Rc<MergeRequest>,
+    pub(super) outcomes: Vec<Outcome>,
+    /// The row each message handed over is of.
+    composes: HashMap<ComposeId, usize>,
+    /// What the outbox held of others before the rows were handed over.
+    others: HashSet<OutboxId>,
+    /// The row of each entry seen in the outbox.
+    entries: HashMap<OutboxId, usize>,
+    /// Rows being taken back, unless the engine refused: leaving the outbox
+    /// does not mean sent for them.
+    canceling: HashSet<usize>,
+}
+
+impl Run {
+    pub(super) fn new(request: MergeRequest) -> Self {
+        Self {
+            outcomes: vec![Outcome::NotQueued; request.rows.len()],
+            request: Rc::new(request),
+            composes: HashMap::new(),
+            others: HashSet::new(),
+            entries: HashMap::new(),
+            canceling: HashSet::new(),
+        }
+    }
+
+    pub(super) fn address(&self, at: usize) -> Option<&str> {
+        Some(&self.request.rows.get(at)?.to.address)
+    }
+
+    /// The rows the merge stopped before.
+    pub(super) fn unqueued(&self) -> Vec<usize> {
+        (0..)
+            .zip(&self.outcomes)
+            .filter(|(_, outcome)| **outcome == Outcome::NotQueued)
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// The request that hands over `rows` alone, numbered from `first`.
+    pub(super) fn hand_over(&mut self, rows: &[usize], first: ComposeId) -> MergeRequest {
+        for at in rows {
+            if let Some(outcome) = self.outcomes.get_mut(*at) {
+                *outcome = Outcome::Pending;
+            }
+        }
+        MergeRequest {
+            compose: first,
+            rows: rows
+                .iter()
+                .filter_map(|at| self.request.rows.get(*at).cloned())
+                .collect(),
+            ..MergeRequest::clone(&self.request)
+        }
+    }
+
+    /// Follows `rows` from now on, numbered from `first`. What `outbox` holds
+    /// that is not of this merge never is.
+    pub(super) fn follow(&mut self, rows: &[usize], first: ComposeId, outbox: &[OutboxItem]) {
+        self.others.extend(
+            outbox
+                .iter()
+                .filter(|item| !self.composes.contains_key(&item.compose))
+                .map(|item| item.id),
+        );
+        self.composes
+            .extend((first.0..).map(ComposeId).zip(rows.iter().copied()));
+    }
+
+    /// The entries of this merge among `items`, by row.
+    fn take_entries<'a>(&mut self, items: &'a [OutboxItem]) -> HashMap<usize, &'a OutboxItem> {
+        let found: HashMap<usize, &OutboxItem> = items
+            .iter()
+            .filter(|item| !self.others.contains(&item.id))
+            .filter_map(|item| Some((*self.composes.get(&item.compose)?, item)))
+            .collect();
+        self.entries
+            .extend(found.iter().map(|(at, item)| (item.id, *at)));
+        found
+    }
+
+    /// The engine said what became of an entry that left the outbox.
+    fn settle_entry(&mut self, id: OutboxId, outcome: Outcome) {
+        if let Some(at) = self.entries.get(&id)
+            && let Some(known) = self.outcomes.get_mut(*at)
+        {
+            *known = outcome;
+        }
+    }
+
+    pub(super) fn sent(&mut self, id: OutboxId) {
+        self.settle_entry(id, Outcome::Sent);
+    }
+
+    /// Nobody was sent the entry, and nobody will be.
+    pub(super) fn canceled(&mut self, id: OutboxId) {
+        self.settle_entry(id, Outcome::Canceled);
+    }
+
+    /// The entry of a row to take back, while it has not gone out and is not
+    /// being taken back already.
+    pub(super) fn cancelable(&self, at: usize) -> Option<OutboxId> {
+        match self.outcomes.get(at)? {
+            Outcome::Queued(id) | Outcome::Failed(id, ..) if !self.canceling.contains(&at) => {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn cancel(&mut self, at: usize) {
+        self.canceling.insert(at);
+    }
+
+    /// The engine would not take the row back. If it is gone nonetheless, it
+    /// went out first.
+    pub(super) fn cancel_refused(&mut self, at: usize) {
+        self.canceling.remove(&at);
+        if let Some(outcome) = self.outcomes.get_mut(at)
+            && *outcome == Outcome::Unsure
+        {
+            *outcome = Outcome::Sent;
+        }
+    }
+
+    /// Takes the outbox as it was when asked for. Events may have told of a
+    /// later one since, so it speaks only for rows no event has named.
+    pub(super) fn fill(&mut self, items: &[OutboxItem]) {
+        for (at, item) in self.take_entries(items) {
+            if let Some(outcome) = self.outcomes.get_mut(at)
+                && *outcome == Outcome::Pending
+            {
+                *outcome = Outcome::of(item);
+            }
+        }
+    }
+
+    /// Follows the outbox. An entry that was there and is gone was sent,
+    /// unless it had failed or is being taken back: then it is unknown
+    /// whether an attempt reached anyone until the engine says so.
+    pub(super) fn observe(&mut self, items: &[OutboxItem]) {
+        let mut entries = self.take_entries(items);
+        for (at, outcome) in self.outcomes.iter_mut().enumerate() {
+            *outcome = match (entries.remove(&at), &*outcome) {
+                (Some(item), _) => Outcome::of(item),
+                (None, Outcome::Failed(..)) => Outcome::Unsure,
+                (None, Outcome::Queued(_) | Outcome::Sending(_)) => {
+                    if self.canceling.contains(&at) {
+                        Outcome::Unsure
+                    } else {
+                        Outcome::Sent
+                    }
+                }
+                (None, Outcome::SentUnfiled(_)) => Outcome::Sent,
+                (None, _) => continue,
+            };
+        }
+    }
+
+    /// Settles the rows never seen in the outbox once the engine answered.
+    /// Rows are queued in order: when it `refused` one, those before the last
+    /// one seen went out in between, and those after it were never queued.
+    pub(super) fn settle(&mut self, refused: bool) {
+        let queued = if refused {
+            self.outcomes
+                .iter()
+                .rposition(|outcome| *outcome != Outcome::Pending)
+                .map_or(0, |last| last + 1)
+        } else {
+            self.outcomes.len()
+        };
+        for (at, outcome) in self.outcomes.iter_mut().enumerate() {
+            if *outcome == Outcome::Pending {
+                *outcome = if at < queued {
+                    Outcome::Sent
+                } else {
+                    Outcome::NotQueued
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use fluxmail_proto::{AccountId, Correspondent, FailureKind, MergeRow, OutboxKind, TemplateId};
+
+    use super::*;
+
+    fn item(compose: u64, state: OutboxState) -> OutboxItem {
+        OutboxItem {
+            id: OutboxId::new(compose.cast_signed()),
+            compose: ComposeId(compose),
+            account: AccountId::new(1),
+            kind: OutboxKind::Send,
+            subject: String::new(),
+            to: Vec::new(),
+            queued_at: 0,
+            state,
+            undo: None,
+            scheduled: None,
+            accepted: false,
+            undelivered: Vec::new(),
+        }
+    }
+
+    fn run(count: usize) -> Run {
+        let row = MergeRow {
+            to: Correspondent {
+                name: None,
+                address: "ada@example.org".to_owned(),
+            },
+            values: BTreeMap::new(),
+        };
+        let mut run = Run::new(MergeRequest {
+            template: TemplateId::new(1),
+            account: AccountId::new(1),
+            identity: None,
+            compose: ComposeId(0),
+            rows: vec![row; count],
+        });
+        let rows: Vec<usize> = (0..count).collect();
+        run.hand_over(&rows, ComposeId(10));
+        run.follow(&rows, ComposeId(10), &[]);
+        run
+    }
+
+    #[test]
+    fn an_entry_from_before_the_merge_is_never_taken_for_one_of_it() {
+        let mut run = run(0);
+        run.outcomes = vec![Outcome::Pending; 2];
+        let old = item(11, OutboxState::Queued);
+        run.follow(&[0, 1], ComposeId(10), std::slice::from_ref(&old));
+        run.observe(&[old]);
+        run.settle(false);
+        assert_eq!(run.outcomes, [Outcome::Sent, Outcome::Sent]);
+        assert_eq!(run.cancelable(1), None);
+    }
+
+    #[test]
+    fn only_the_rows_that_were_not_queued_are_handed_over_again() {
+        let mut run = run(3);
+        run.observe(&[item(10, OutboxState::Queued)]);
+        run.settle(true);
+        let rows = run.unqueued();
+        assert_eq!(rows, [1, 2]);
+        let again = run.hand_over(&rows, ComposeId(50));
+        assert_eq!((again.compose, again.rows.len()), (ComposeId(50), 2));
+        // The row queued before is still followed beside them.
+        run.follow(&rows, ComposeId(50), &[item(10, OutboxState::Queued)]);
+        run.observe(&[
+            item(10, OutboxState::Working),
+            item(50, OutboxState::Queued),
+            item(51, OutboxState::Queued),
+        ]);
+        assert_eq!(
+            run.outcomes,
+            [
+                Outcome::Sending(OutboxId::new(10)),
+                Outcome::Queued(OutboxId::new(50)),
+                Outcome::Queued(OutboxId::new(51)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_row_leaves_the_rows_after_it_unqueued() {
+        let mut run = run(4);
+        // Row 0 was sent before the outbox was read, row 1 still waits.
+        run.observe(&[item(11, OutboxState::Queued), item(99, OutboxState::Queued)]);
+        run.settle(true);
+        assert_eq!(
+            run.outcomes,
+            [
+                Outcome::Sent,
+                Outcome::Queued(OutboxId::new(11)),
+                Outcome::NotQueued,
+                Outcome::NotQueued,
+            ]
+        );
+    }
+
+    #[test]
+    fn leaving_the_outbox_means_sent_unless_it_failed_or_is_taken_back() {
+        let mut run = run(3);
+        let failed = OutboxState::Failed(Failure {
+            kind: FailureKind::Unavailable,
+            message: "offline".to_owned(),
+            status: None,
+        });
+        run.observe(&[
+            item(10, OutboxState::Working),
+            item(11, OutboxState::Queued),
+            item(12, failed),
+        ]);
+        run.cancel(1);
+        run.observe(&[]);
+        assert_eq!(
+            run.outcomes,
+            [Outcome::Sent, Outcome::Unsure, Outcome::Unsure]
+        );
+        // The engine refused after all: it had gone out.
+        run.cancel_refused(1);
+        assert_eq!(run.outcomes[1], Outcome::Sent);
+        // The failed one was sent again from the outbox.
+        run.sent(OutboxId::new(12));
+        assert_eq!(run.outcomes[2], Outcome::Sent);
+    }
+
+    #[test]
+    fn only_what_the_engine_took_back_reads_as_canceled() {
+        let mut run = run(2);
+        run.observe(&[item(10, OutboxState::Queued), item(11, OutboxState::Queued)]);
+        run.cancel(0);
+        run.cancel(1);
+        run.observe(&[]);
+        run.canceled(OutboxId::new(10));
+        // An entry of somebody else's is none of its rows.
+        run.canceled(OutboxId::new(99));
+        assert_eq!(run.outcomes, [Outcome::Canceled, Outcome::Unsure]);
+    }
+
+    #[test]
+    fn a_message_the_server_took_is_sent_and_cannot_be_canceled() {
+        let failure = Failure {
+            kind: FailureKind::Unavailable,
+            message: "offline".to_owned(),
+            status: None,
+        };
+        let taken = |compose, state| OutboxItem {
+            accepted: true,
+            ..item(compose, state)
+        };
+        let mut run = run(2);
+        run.observe(&[
+            taken(10, OutboxState::Failed(failure.clone())),
+            taken(11, OutboxState::Queued),
+        ]);
+        assert_eq!(run.outcomes, [Outcome::SentUnfiled(failure), Outcome::Sent]);
+        assert_eq!((run.cancelable(0), run.cancelable(1)), (None, None));
+        run.observe(&[]);
+        assert_eq!(run.outcomes, [Outcome::Sent, Outcome::Sent]);
+    }
+
+    #[test]
+    fn an_outbox_read_earlier_does_not_undo_what_events_told_since() {
+        let mut run = run(3);
+        run.observe(&[item(10, OutboxState::Queued), item(11, OutboxState::Queued)]);
+        run.cancel(0);
+        assert_eq!(run.cancelable(0), None);
+        run.observe(&[item(11, OutboxState::Queued)]);
+        run.canceled(OutboxId::new(10));
+        run.fill(&[
+            item(10, OutboxState::Queued),
+            item(11, OutboxState::Working),
+            item(12, OutboxState::Queued),
+        ]);
+        assert_eq!(
+            run.outcomes,
+            [
+                Outcome::Canceled,
+                Outcome::Queued(OutboxId::new(11)),
+                Outcome::Queued(OutboxId::new(12)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_from_before_a_cancel_never_makes_it_read_as_sent() {
+        let mut run = run(1);
+        run.observe(&[item(10, OutboxState::Queued)]);
+        run.cancel(0);
+        // Told before the entry was taken back, heard after.
+        run.observe(&[item(10, OutboxState::Working)]);
+        run.observe(&[]);
+        assert_eq!(run.outcomes, [Outcome::Unsure]);
+        run.canceled(OutboxId::new(10));
+        assert_eq!(run.outcomes, [Outcome::Canceled]);
+    }
+}

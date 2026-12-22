@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, EmailAddress, MailboxId};
+use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId};
 
 /// The way a folder or an account is laid out as files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,6 +40,30 @@ pub struct ExportReport {
     pub bytes: u64,
 }
 
+/// What an import of mail did
+/// ([`Event::MailImported`](crate::Event::MailImported)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub account: AccountId,
+    /// The folder the mail went into; `None` for a Maildir tree, which
+    /// fills several.
+    pub mailbox: Option<MailboxId>,
+    /// Messages stored. They stay when the import then failed.
+    pub stored: u32,
+    /// Messages left out because their folder holds them, or the import
+    /// brought them before: the same Message-ID and the same content. A
+    /// message without a Message-ID is never left out.
+    pub skipped: u32,
+    /// Messages among the [`stored`](Self::stored) that may be in the folder
+    /// twice now: it holds one with the same Message-ID, whose content could
+    /// not be fetched from the server to compare.
+    #[serde(default)]
+    pub unconfirmed: u32,
+    /// Why the rest did not come in, when the import failed midway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
 /// A folder's own say on whether its new mail is announced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailboxNotify {
@@ -58,14 +82,110 @@ pub struct NewMailSettings {
     pub vip: Vec<EmailAddress>,
 }
 
+/// A part of the settings a backup holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupItem {
+    ServerSettings,
+    /// The password or sign-in this device keeps for an account.
+    Credentials,
+    Identity,
+    Rules,
+    AutomaticReply,
+    JunkFilter,
+    /// The proxy one account uses.
+    AccountProxy,
+    Tag,
+    SavedSearch,
+    Contact,
+    /// The proxy of every account without one of its own.
+    Proxy,
+    ProxyMode,
+    ProxyBypass,
+    RevocationPolicy,
+    CertificateAuthority,
+    PinnedCertificate,
+    SmimeAuthority,
+    SmimeCertificate,
+    /// An OpenPGP key or S/MIME certificate of the person or a contact.
+    Key,
+    /// That a key was verified.
+    KeyVerification,
+    /// Which folders announce new mail.
+    FolderNotifications,
+}
+
+/// Why a [`BackupItem`] was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupReason {
+    /// The backup protects it with a passphrase, and none was given.
+    PassphraseNeeded,
+    /// It needs a password, which a backup never holds: it has to be set
+    /// again.
+    PasswordNeeded,
+    /// It belongs to an account that is not here.
+    AccountMissing,
+    /// It names a folder that is not here, or not yet.
+    FolderMissing,
+    /// The secret key is locked: unlock it, then back up again.
+    KeyLocked,
+    /// The server keeps it in a form the engine cannot edit.
+    ServerManaged,
+    /// The system's store of secrets could not be read.
+    SecretsUnavailable,
+    /// The backup lacks something it needs.
+    Incomplete,
+    /// The engine or a server refused it. The engine's log says why.
+    Failed,
+}
+
+/// Something a backup or a restore left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupIssue {
+    /// The account whose setting it is, for one of an account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<EmailAddress>,
+    pub item: BackupItem,
+    /// What tells it from others of its kind: a tag's or a rule's name, a
+    /// key's fingerprint, a proxy's host and port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub reason: BackupReason,
+}
+
+impl BackupIssue {
+    pub fn new(item: BackupItem, reason: BackupReason) -> Self {
+        Self {
+            account: None,
+            item,
+            name: None,
+            reason,
+        }
+    }
+
+    /// The same issue, of a setting of the account `address`.
+    #[must_use]
+    pub fn of(mut self, address: &EmailAddress) -> Self {
+        self.account = Some(address.clone());
+        self
+    }
+
+    /// The same issue, about the item called `name`.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
 /// A settings backup: the JSON file and what could not be put in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupExport {
     pub data: Bytes,
-    /// What the backup lacks and why: a rule list a server did not give, a
-    /// secret key that is locked.
+    /// What the backup lacks and why.
     #[serde(default)]
-    pub warnings: Vec<String>,
+    pub issues: Vec<BackupIssue>,
 }
 
 /// What a restore did with one account of the backup.
@@ -88,11 +208,9 @@ pub struct RestoredAccount {
     /// The account has server settings but no credentials here: the backup
     /// never holds a password or token, so the person enters it again (or
     /// signs in again) before the account syncs. Until then its sync state
-    /// is failed as unauthenticated.
+    /// is failed as unauthenticated. Also set when they could not be read
+    /// ([`BackupItem::Credentials`]).
     pub needs_credentials: bool,
-    /// What of the account's settings the restore could not apply, and why.
-    #[serde(default)]
-    pub notes: Vec<String>,
 }
 
 /// What [`Command::RestoreBackup`](crate::Command::RestoreBackup) did.
@@ -105,9 +223,13 @@ pub struct RestoreReport {
     pub saved_searches: u32,
     /// Keys and certificates added.
     pub keys: u32,
-    /// Everything else that was not applied, and why.
+    /// What was not applied, and why.
     #[serde(default)]
-    pub warnings: Vec<String>,
+    pub issues: Vec<BackupIssue>,
+    /// Why the restore stopped midway. What it did before stays; the rest of
+    /// the backup was not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
 }
 
 #[cfg(test)]
@@ -150,29 +272,42 @@ mod tests {
         });
         round_trip(&BackupExport {
             data: Bytes(b"{}".to_vec()),
-            warnings: vec!["the rules of one account were not read".to_owned()],
+            issues: vec![
+                BackupIssue::new(BackupItem::Rules, BackupReason::ServerManaged)
+                    .of(&EmailAddress::parse("ada@example.com").unwrap()),
+            ],
+        });
+        round_trip(&ImportReport {
+            account: AccountId::new(1),
+            mailbox: Some(MailboxId::new(4)),
+            stored: 20,
+            skipped: 3,
+            unconfirmed: 2,
+            failure: Some(Failure::new(crate::FailureKind::Unavailable, "disk")),
         });
         round_trip(&RestoreReport {
             accounts: vec![RestoredAccount {
                 address: EmailAddress::parse("ada@example.com").unwrap(),
                 outcome: RestoredAccountOutcome::Added,
                 needs_credentials: true,
-                notes: vec!["no folder Work".to_owned()],
             }],
             contacts: 2,
             saved_searches: 1,
             keys: 4,
-            warnings: Vec::new(),
+            issues: vec![
+                BackupIssue::new(BackupItem::Key, BackupReason::PassphraseNeeded).named("AB12"),
+            ],
+            failure: Some(Failure::new(crate::FailureKind::Unavailable, "disk")),
         });
     }
 
     #[test]
-    fn a_report_written_without_warnings_reads_back() {
+    fn a_report_written_without_issues_reads_back() {
         let report: RestoreReport = serde_json::from_str(
             r#"{"accounts":[{"address":"ada@example.com","outcome":"kept","needs_credentials":false}],"contacts":0,"saved_searches":0,"keys":0}"#,
         )
         .unwrap();
         assert_eq!(report.accounts[0].outcome, RestoredAccountOutcome::Kept);
-        assert!(report.warnings.is_empty());
+        assert!(report.issues.is_empty() && report.failure.is_none());
     }
 }

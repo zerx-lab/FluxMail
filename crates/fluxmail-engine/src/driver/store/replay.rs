@@ -91,12 +91,12 @@ impl Round<'_, '_, '_> {
                     // user while the rest of the queue moves on.
                     if entry.discarded
                         || refused.is_some()
-                        || !matches!(op, Op::Copy { items, .. } if !items.is_empty())
+                        || !matches!(&op, Op::Copy { items, .. } if !items.is_empty())
                     {
                         ops::finish(&mut self.ctx.lock()?, &entry)?;
                     }
                     if let Some(error) = refused {
-                        self.refusal.get_or_insert(error);
+                        self.report(op.is_quiet(), error);
                     }
                 }
                 Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
@@ -119,10 +119,24 @@ impl Round<'_, '_, '_> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Notes what the server refused for the person to hear of, unless the
+    /// operation was a quiet one.
+    fn report(&mut self, quiet: bool, refusal: RemoteError) {
+        if quiet {
+            log::warn!(
+                "account {}: the server refused a move of blocked mail: {refusal}",
+                self.ctx.account
+            );
+        } else {
+            self.refusal.get_or_insert(refusal);
+        }
+    }
+
     fn carry_out(&mut self, entry: &QueuedOp, op: &mut Op) -> Step {
         if matches!(op, Op::Copy { .. }) {
             return self.replay_copies(entry, op);
         }
+        let quiet = op.is_quiet();
         // Checkpoint each placement before attempting the next one.
         loop {
             let completed = match op {
@@ -143,7 +157,7 @@ impl Round<'_, '_, '_> {
                                 *to,
                                 !add_keywords.is_empty() || !remove_keywords.is_empty(),
                             )?;
-                            self.refusal.get_or_insert(error);
+                            self.report(quiet, error);
                         }
                         Err(error) => return Err(error),
                     }
@@ -646,6 +660,7 @@ impl Round<'_, '_, '_> {
             },
         }])?;
         announce_upserts(&storage, relocated.moved);
+        announce_upserts(&storage, relocated.marked);
         announce_removals(&storage, relocated.dropped);
         Ok(true)
     }
@@ -812,6 +827,7 @@ impl Round<'_, '_, '_> {
             remote_id: Some(remote),
         }])?;
         announce_upserts(&storage, relocated.moved);
+        announce_upserts(&storage, relocated.marked);
         announce_removals(&storage, relocated.dropped);
         Ok(())
     }
@@ -1160,6 +1176,7 @@ impl Round<'_, '_, '_> {
             }
         }
         announce_upserts(&storage, restored);
+        announce_upserts(&storage, original.marked);
         announce_removals(&storage, original.dropped);
         announce_mailboxes(&storage, self.ctx.account)?;
         drop(storage);

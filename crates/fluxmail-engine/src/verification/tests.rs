@@ -72,6 +72,33 @@ fn independent_structure_and_visible_html_only() {
 }
 
 #[test]
+fn a_name_with_digits_in_the_line_above_is_not_the_code() {
+    for (subject, label) in [
+        ("Verify your identity", "Your Auth0 verification code is:"),
+        ("Your verification code", "Your Auth0 verification code is:"),
+        (
+            "Your Auth0 verification code",
+            "Your Auth0 verification code is",
+        ),
+        ("登录提醒", "12306登录验证码："),
+        ("12306登录验证码", "12306登录验证码："),
+    ] {
+        let text = plain(subject, &format!("{label}\n\n482913\n")).map(|found| found.code);
+        assert_eq!(text.as_deref(), Some("482913"), "{subject} / {label}");
+        let html = rich(subject, &format!("<p>{label}</p><p>482913</p>"));
+        assert_eq!(html.as_deref(), Some("482913"), "{subject} / {label}");
+    }
+    // A code before a colon stays one when no other code follows.
+    for next in ["https://example.org/verify", "482913"] {
+        let found = plain(
+            "Your verification code",
+            &format!("Enter 482913 as your verification code here:\n{next}\n"),
+        );
+        assert_eq!(found.map(|found| found.code).as_deref(), Some("482913"));
+    }
+}
+
+#[test]
 fn rejects_ambiguous_history_and_unrelated_numbers() {
     for (subject, text) in [
         ("验证码 010196", "请点击链接"),
@@ -95,6 +122,70 @@ fn rejects_ambiguous_history_and_unrelated_numbers() {
     ] {
         assert_eq!(plain(subject, text), None, "{subject} {text}");
     }
+}
+
+fn exposed(subject: &str, preview: &str, text: &str) -> CodeExposure {
+    let mut body = parse::empty_body(MessageId::new(1));
+    body.text = Some(text.into());
+    body.verification_code = recognize(&body, || Ok(subject.into())).map(Box::new);
+    exposure(&body, subject, Some(preview))
+}
+
+#[test]
+fn what_may_be_a_code_is_withheld_where_none_is_offered() {
+    for (subject, text) in [
+        ("验证码 010196", "请点击链接"),
+        ("", "验证码 123456 或 654321"),
+        ("", "Verification code: 123456 654321"),
+        ("OTP 123456", "OTP 654321"),
+        ("G-482913 is your Google verification code", "Welcome"),
+        ("Your code is 482913", "Welcome"),
+        ("Your code: K7Q-9PL2", "Welcome"),
+        ("认证：４８２９１３", "您的验证码在主题中"),
+        // Only the text says what the number is.
+        (
+            "482913",
+            "Use it to sign in.\nIt is your one-time password.",
+        ),
+    ] {
+        assert_eq!(plain(subject, text), None, "{subject} {text}");
+        assert_eq!(
+            exposed(subject, text, text),
+            CodeExposure::Possible,
+            "{subject} {text}"
+        );
+    }
+    assert_eq!(
+        exposed("Sign in", "", "Your verification code is 482913"),
+        CodeExposure::Recognized
+    );
+}
+
+#[test]
+fn numbers_without_a_word_of_codes_stay_visible() {
+    for (subject, text) in [
+        ("Report 2026", "The figures for 2026 are in."),
+        ("Order 123456 shipped", "It arrives on 2026-12-24."),
+        ("Promo code SAVE2026", "Ends on Friday."),
+        ("Verification code", "Open the app to see it, 24/7."),
+    ] {
+        assert_eq!(
+            exposed(subject, text, text),
+            CodeExposure::None,
+            "{subject} {text}"
+        );
+    }
+}
+
+#[test]
+fn a_text_too_long_to_read_withholds_what_may_be_a_code() {
+    let mut body = parse::empty_body(MessageId::new(1));
+    body.html = Some("a".repeat(MAX_BYTES + 1));
+    assert_eq!(exposure(&body, "482913", None), CodeExposure::Possible);
+    assert_eq!(exposure(&body, "Hello", None), CodeExposure::None);
+    // HTML is read as it shows, not as it is written.
+    body.html = Some("<p>Your one-<b>time</b> code</p>".into());
+    assert_eq!(exposure(&body, "482913", None), CodeExposure::Possible);
 }
 
 #[test]

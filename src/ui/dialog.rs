@@ -231,11 +231,45 @@ pub(crate) async fn confirm_destructive(
     consequence: &'static str,
     action: &'static str,
 ) -> Result<bool, Message> {
-    let result = alert_dialog()
+    confirm_destructive_text(title, nsh_core::t!(consequence), action).await
+}
+
+/// [`confirm_destructive`] whose consequence is translated already, for one
+/// that names amounts.
+pub(crate) async fn confirm_destructive_text(
+    title: String,
+    consequence: String,
+    action: &'static str,
+) -> Result<bool, Message> {
+    ask(title, consequence, action, true).await
+}
+
+/// [`confirm_destructive_text`] for an action that destroys nothing.
+pub(crate) async fn confirm_text(
+    title: String,
+    consequence: String,
+    action: &'static str,
+) -> Result<bool, Message> {
+    ask(title, consequence, action, false).await
+}
+
+async fn ask(
+    title: String,
+    consequence: String,
+    action: &'static str,
+    destructive: bool,
+) -> Result<bool, Message> {
+    let alert = alert_dialog()
         .title(title)
-        .description(nsh_core::t!(consequence))
-        .cancel("cancel", nsh_core::t!("common.cancel"))
-        .destructive("confirm", nsh_core::t!(action))
+        .description(consequence)
+        .cancel("cancel", nsh_core::t!("common.cancel"));
+    let action = nsh_core::t!(action);
+    let alert = if destructive {
+        alert.destructive("confirm", action)
+    } else {
+        alert.action("confirm", action)
+    };
+    let result = alert
         .show()
         .await
         .map_err(|error| Message::Internal(error.to_string()))?;

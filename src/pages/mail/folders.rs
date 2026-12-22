@@ -12,6 +12,7 @@ use super::folder_glyph;
 use crate::{
     i18n::tr,
     nav::{folder_display_name, folder_sort_rank},
+    pages::settings::folder_transfer,
     store::{
         Message, Store,
         folders::{FolderSupport, archive_candidate},
@@ -32,6 +33,7 @@ enum Mode {
     Name(NameEdit),
     Color(MailboxId),
     Quota,
+    Transfer(MailboxId),
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +83,7 @@ impl Panel {
             Mode::Name(edit) => nsh_core::t!(edit.title()),
             Mode::Color(_) => nsh_core::t!("mailbox.manage.color_title"),
             Mode::Quota => nsh_core::t!("mailbox.manage.quota_title"),
+            Mode::Transfer(_) => nsh_core::t!("data.mail.title"),
         };
         let content = view()
             .when(compact, |body| body.flex_1())
@@ -100,6 +103,7 @@ impl Panel {
                     Mode::Name(edit) => Some(self.name_editor(edit).into_element()),
                     Mode::Color(id) => Some(colors::editor(self, id).into_element()),
                     Mode::Quota => Some(quota::view(self).into_element()),
+                    Mode::Transfer(id) => Some(self.transfer(id).into_element()),
                 })
             }));
         let back = move || match self.mode.get_untracked() {
@@ -124,7 +128,7 @@ impl Panel {
                         Mode::Browse => {}
                         Mode::Name(NameEdit::Create(None)) => create.focus(),
                         Mode::Quota => quota.focus(),
-                        Mode::Color(_) | Mode::Name(_) => actions.focus(),
+                        Mode::Color(_) | Mode::Name(_) | Mode::Transfer(_) => actions.focus(),
                     }
                 }
             });
@@ -419,6 +423,17 @@ impl Panel {
                 .disabled(move || disabled() || !actions.with(|actions| actions.color)),
             )
         })
+        .child(
+            ui::menu_item(Some(Icon::FileArchive), tr("data.mail.menu"), move || {
+                if let Some(id) = id() {
+                    self.mode.set(Mode::Transfer(id));
+                }
+            })
+            .disabled(move || {
+                self.busy.get()
+                    || folder.with(|folder| folder.as_ref().is_none_or(|entry| !entry.selectable))
+            }),
+        )
         .child(ui::menu_separator())
         .child(if trash {
             ui::danger_menu_item(
@@ -447,6 +462,32 @@ impl Panel {
             )
             .disabled(move || disabled() || !can_delete())
         })
+    }
+
+    fn transfer(self, id: MailboxId) -> impl IntoElement {
+        let back = element_ref();
+        let focus_back = stored(is_desktop());
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                scroll().flex_1().min_h(px(0.0)).child(
+                    ui::dialog_body()
+                        .gap_4()
+                        .child(ui::note(move || self.folder_name(id)))
+                        .child(folder_transfer(self.store, id)),
+                ),
+            )
+            .child(ui::dialog_footer(
+                ui::button(Variant::Ghost, tr("mailbox.manage.back"))
+                    .element_ref(&back)
+                    .on_layout(move |_: &Bounds<Points>| {
+                        if focus_back.replace(false) {
+                            back.focus();
+                        }
+                    })
+                    .on_press(move || self.mode.set(Mode::Browse)),
+            ))
     }
 
     fn operate(self, action: impl Future<Output = Result<(), Message>> + 'static) {

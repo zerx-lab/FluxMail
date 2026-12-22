@@ -242,7 +242,11 @@ fn remember_logo(
     let previous = storage.sender_logo(domain)?.and_then(|record| record.logo);
     let logo = match found {
         Some(logo) => Some(logo),
-        None if authentication.dmarc.result == AuthVerdict::Pass => None,
+        None if authentication.dmarc.result == AuthVerdict::Pass
+            && !authentication.dmarc.unsigned_tail =>
+        {
+            None
+        }
         None => previous.clone(),
     };
     storage.put_sender_logo(&SenderLogoRecord {

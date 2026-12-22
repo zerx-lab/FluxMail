@@ -7,6 +7,13 @@
 //! before its chunk is queued, so what is left to do survives a restart and
 //! no operation holds a whole file in memory. A POP3 account keeps its
 //! folders on this device only: nothing is queued.
+//!
+//! An import that fails midway keeps the chunks it stored. A message the
+//! folder holds already is left out, so doing the import again brings the
+//! rest and nothing twice. The Message-ID finds such a message, and its
+//! content decides: a mailing list's copy has the id of the original. The
+//! content is fetched when it is still on the server; a message that cannot
+//! be compared comes in, and the report counts it.
 
 #[cfg(test)]
 mod acceptance;
@@ -18,9 +25,12 @@ mod mbox;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use fluxmail_proto::{AccountId, Bytes, Event, MailboxId, MessageFlags, MessageFormat, MessageId};
+use fluxmail_proto::{
+    AccountId, Bytes, Event, Failure, ImportReport, MailboxId, MessageFlags, MessageFormat,
+    MessageId,
+};
 
 use super::Engine;
 use super::moves::delete_sources;
@@ -41,12 +51,35 @@ const CHUNK_MESSAGES: usize = 20;
 /// chunk is full (the message that fills it is in it).
 const CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
+/// After how many requests in a row that got no answer an import stops
+/// asking the server for the messages to compare with: each may have waited
+/// for the whole fetch timeout.
+const MAX_UNANSWERED: u32 = 2;
+
 /// A message to store and its text, as search keeps it. A copy of a message
 /// moved from another account names that original.
 struct Prepared {
     message: NewMessage,
+    /// Whether the mailbox has a message with its Message-ID whose content
+    /// could not be fetched to compare.
+    unconfirmed: bool,
     text: MessageText,
     source: Option<MessageId>,
+}
+
+/// What an import did so far.
+#[derive(Default)]
+struct Tally {
+    stored: u32,
+    skipped: u32,
+    unconfirmed: u32,
+    /// Requests for a message to compare with that got no answer, since the
+    /// last one that got one.
+    unanswered: u32,
+}
+
+fn add(total: &mut u32, more: usize) {
+    *total = total.saturating_add(u32::try_from(more).unwrap_or(u32::MAX));
 }
 
 impl Engine {
@@ -108,7 +141,46 @@ impl Engine {
                 });
             }
         }
-        self.import_stream(account, mailbox, placement, files.into_iter().map(Ok))
+        let mut tally = Tally::default();
+        let done = self.import_stream(
+            account,
+            mailbox,
+            placement,
+            files.into_iter().map(Ok),
+            &mut tally,
+        );
+        self.conclude_import(account, Some(mailbox), tally, done)
+    }
+
+    /// Answers an import as [`Event::MailImported`] says: a failure is the
+    /// answer only when no message was stored or skipped before it.
+    fn conclude_import(
+        &self,
+        account: AccountId,
+        mailbox: Option<MailboxId>,
+        Tally {
+            stored,
+            skipped,
+            unconfirmed,
+            ..
+        }: Tally,
+        done: Result<(), Error>,
+    ) -> Result<(), Error> {
+        let failure = match done {
+            Err(error) if stored == 0 && skipped == 0 => return Err(error),
+            done => done.err().map(Failure::from),
+        };
+        self.shared
+            .lock()?
+            .publish(Event::MailImported(ImportReport {
+                account,
+                mailbox,
+                stored,
+                skipped,
+                unconfirmed,
+                failure,
+            }));
+        Ok(())
     }
 
     /// Stores the messages `files` gives in `mailbox`, and announces what
@@ -119,9 +191,10 @@ impl Engine {
         mailbox: MailboxId,
         placement: Placement,
         files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+        tally: &mut Tally,
     ) -> Result<(), Error> {
         let pending = placement != Placement::Local;
-        let stored = self.store_files(account, mailbox, pending, files);
+        let stored = self.store_files(account, mailbox, pending, files, tally);
         let mut storage = self.shared.lock()?;
         let announced = announce_mailboxes(&mut storage, account);
         if pending {
@@ -132,13 +205,15 @@ impl Engine {
 
     /// Stores the messages in chunks, each under its own hold of the storage
     /// lock, so that what else the engine does is not kept waiting for a
-    /// whole file.
+    /// whole file. Those the mailbox holds already are left out; what has to
+    /// be fetched to tell is fetched between two holds of the lock.
     fn store_files(
         &self,
         account: AccountId,
         mailbox: MailboxId,
         pending: bool,
         files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+        tally: &mut Tally,
     ) -> Result<(), Error> {
         let now = self.shared.clock.now();
         let mut rest = files;
@@ -156,16 +231,109 @@ impl Engine {
             if chunk.is_empty() {
                 return Ok(());
             }
-            let mut storage = self.shared.lock()?;
-            self.store_chunk(&mut storage, account, mailbox, pending, chunk)?;
+            let read = chunk.len();
+            let mut asked = HashSet::new();
+            // The mailbox may change while the lock is released, so it is
+            // looked at again until nothing is left to fetch.
+            let mut storage = loop {
+                let storage = self.shared.lock()?;
+                let remote = drop_held(&*storage, mailbox, &mut chunk, &asked)?;
+                if remote.is_empty() {
+                    break storage;
+                }
+                drop(storage);
+                self.drop_held_remotely(remote, &mut chunk, &mut asked, tally)?;
+            };
+            add(&mut tally.skipped, read - chunk.len());
+            if !chunk.is_empty() {
+                let unconfirmed = chunk.iter().filter(|prepared| prepared.unconfirmed).count();
+                let before = tally.stored;
+                let stored = self.store_chunk(
+                    &mut storage,
+                    account,
+                    mailbox,
+                    pending,
+                    chunk,
+                    &mut tally.stored,
+                );
+                if tally.stored > before {
+                    add(&mut tally.unconfirmed, unconfirmed);
+                }
+                stored?;
+            }
         }
+    }
+
+    /// Leaves out of `chunk` the messages that are one of `candidates`,
+    /// which have the Message-ID named with them and whose content is still
+    /// on the server. Each is fetched, compared and let go before the next.
+    /// Marks those that a candidate could not be compared with, and adds the
+    /// candidates to `asked`. Call it without holding the storage lock.
+    fn drop_held_remotely(
+        &self,
+        candidates: Vec<(String, MessageId)>,
+        chunk: &mut Vec<Prepared>,
+        asked: &mut HashSet<MessageId>,
+        tally: &mut Tally,
+    ) -> Result<(), Error> {
+        for (id, candidate) in candidates {
+            let wanted = chunk
+                .iter()
+                .any(|prepared| own_id(prepared) == Some(id.as_str()));
+            if !asked.insert(candidate) || !wanted {
+                continue;
+            }
+            if let Some(raw) = self.content_to_compare(candidate, &mut tally.unanswered)? {
+                chunk.retain(|prepared| {
+                    own_id(prepared) != Some(id.as_str()) || !has_content(prepared, &raw)
+                });
+            } else {
+                for prepared in chunk.iter_mut() {
+                    if own_id(prepared) == Some(id.as_str()) {
+                        prepared.unconfirmed = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes of message `id`; `None` when they cannot be had. Once
+    /// [`MAX_UNANSWERED`] requests in a row got no answer, no other is made.
+    fn content_to_compare(
+        &self,
+        id: MessageId,
+        unanswered: &mut u32,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if *unanswered >= MAX_UNANSWERED {
+            return Ok(None);
+        }
+        let error = match self.message_source(id) {
+            Ok(source) => {
+                *unanswered = 0;
+                return Ok(Some(source.raw.0));
+            }
+            Err(error) => error,
+        };
+        match &error {
+            Error::Storage(_) | Error::Poisoned => return Err(error),
+            // Known here: the server was not asked.
+            Error::MessageNotFound(_) | Error::MessageBusy(_) | Error::MessageMoved(_) => {}
+            Error::MessageGone(_) => *unanswered = 0,
+            Error::Remote(remote) if remote.is_refusal() => *unanswered = 0,
+            _ => *unanswered = unanswered.saturating_add(1),
+        }
+        log::warn!("cannot compare an imported message with message {id}: {error}");
+        Ok(None)
     }
 
     /// Stores `chunk` in `mailbox` and, when a server is to hear of it,
     /// queues it. Returns the originals of the copies that no server has to
     /// hear of: those are final here, so their originals go at once. (The
     /// originals of the others go when their server holds the copy, see
-    /// [`Op::Append`].)
+    /// [`Op::Append`].) Adds the messages to `stored` once they are there to
+    /// stay: a chunk that fails before that leaves none behind, which no
+    /// server would hear of and a second import would take for done.
     fn store_chunk(
         &self,
         storage: &mut Locked<'_>,
@@ -173,6 +341,7 @@ impl Engine {
         mailbox: MailboxId,
         pending: bool,
         chunk: Vec<Prepared>,
+        stored: &mut u32,
     ) -> Result<Vec<MessageId>, Error> {
         let mut messages = Vec::with_capacity(chunk.len());
         let mut texts = Vec::with_capacity(chunk.len());
@@ -183,12 +352,17 @@ impl Engine {
             originals.push(prepared.source);
         }
         let mut inserted = storage.insert_messages(mailbox, messages)?;
+        let ids: Vec<MessageId> = inserted.added.iter().map(|summary| summary.id).collect();
         for (summary, text) in inserted.added.iter_mut().zip(&texts) {
-            if let Some(updated) = storage.set_message_text(summary.id, text)? {
-                *summary = updated;
+            match storage.set_message_text(summary.id, text) {
+                Ok(Some(updated)) => *summary = updated,
+                Ok(None) => {}
+                Err(error) => {
+                    take_back(storage, &ids);
+                    return Err(error.into());
+                }
             }
         }
-        let ids: Vec<MessageId> = inserted.added.iter().map(|summary| summary.id).collect();
         let sourced: Vec<Sourced> = inserted
             .added
             .iter()
@@ -219,12 +393,11 @@ impl Engine {
             .enqueue(storage, account, now);
             if let Err(error) = enqueued {
                 // The server never hears of these: forget them.
-                if let Err(undo) = storage.delete_messages(&ids) {
-                    log::warn!("cannot take back the messages of a refused import: {undo}");
-                }
+                take_back(storage, &ids);
                 return Err(error);
             }
         }
+        add(stored, ids.len());
         let unread = inserted
             .added
             .iter()
@@ -283,6 +456,7 @@ impl Engine {
         removing: bool,
     ) -> Result<(), Error> {
         let mut rest = messages.into_iter();
+        let mut stored = 0;
         loop {
             let mut chunk = Vec::new();
             let mut bytes = 0_usize;
@@ -299,7 +473,8 @@ impl Engine {
                 return Ok(());
             }
             let mut storage = self.shared.lock()?;
-            let settled = self.store_chunk(&mut storage, account, to, pending, chunk)?;
+            let settled =
+                self.store_chunk(&mut storage, account, to, pending, chunk, &mut stored)?;
             if !settled.is_empty() {
                 for source in delete_sources(&self.shared, &mut storage, &settled)? {
                     self.shared.push_flags(source);
@@ -333,12 +508,85 @@ impl Engine {
     }
 }
 
+/// Leaves out of `chunk` the messages that `mailbox` holds, as far as their
+/// content is stored here, or that repeat an earlier one of the chunk. One
+/// without a Message-ID always stays. Returns the messages of the mailbox,
+/// with their Message-ID, that those left have to be compared with and whose
+/// content is not stored, except the ones `asked` for already.
+fn drop_held(
+    storage: &dyn Storage,
+    mailbox: MailboxId,
+    chunk: &mut Vec<Prepared>,
+    asked: &HashSet<MessageId>,
+) -> Result<Vec<(String, MessageId)>, Error> {
+    let ids: Vec<&str> = chunk.iter().filter_map(own_id).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let held = storage.messages_by_message_id(mailbox, &ids)?;
+    let mut remote = Vec::new();
+    let mut kept: Vec<Prepared> = Vec::with_capacity(chunk.len());
+    'chunk: for prepared in std::mem::take(chunk) {
+        if let Some(id) = own_id(&prepared) {
+            if kept
+                .iter()
+                .any(|earlier| own_id(earlier) == Some(id) && same_raw(earlier, &prepared))
+            {
+                continue;
+            }
+            let mut absent = Vec::new();
+            for &candidate in held.get(id).map_or(&[][..], Vec::as_slice) {
+                match storage.message_body(candidate)? {
+                    Some(stored) if has_content(&prepared, &stored) => continue 'chunk,
+                    Some(_) => {}
+                    None if asked.contains(&candidate) => {}
+                    None => absent.push((id.to_owned(), candidate)),
+                }
+            }
+            remote.append(&mut absent);
+        }
+        kept.push(prepared);
+    }
+    *chunk = kept;
+    Ok(remote)
+}
+
+fn same_raw(one: &Prepared, other: &Prepared) -> bool {
+    one.message
+        .raw
+        .as_deref()
+        .is_some_and(|raw| has_content(other, raw))
+}
+
+/// Whether `prepared` is the message `raw`.
+fn has_content(prepared: &Prepared, raw: &[u8]) -> bool {
+    prepared
+        .message
+        .raw
+        .as_deref()
+        .is_some_and(|own| mbox::same_message(own, raw))
+}
+
+/// The Message-ID that tells the message from others, when it has one.
+fn own_id(prepared: &Prepared) -> Option<&str> {
+    let id = prepared.message.links.message_id.as_deref()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Removes messages that were stored but cannot be finished.
+fn take_back(storage: &mut Locked<'_>, ids: &[MessageId]) {
+    if let Err(undo) = storage.delete_messages(ids) {
+        log::warn!("cannot take back the messages of a refused import: {undo}");
+    }
+}
+
 /// What storage keeps of the message `raw`.
 fn prepare(raw: Vec<u8>, flags: MessageFlags, now: i64, pending: bool) -> Prepared {
     let listing = parse::listing(&raw);
     let body = parse::body(MessageId::new(0), &raw);
     let text = driver::text_of(&body);
     Prepared {
+        unconfirmed: false,
         message: NewMessage {
             subject: listing.subject,
             unsubscribe_hint: listing.unsubscribe.as_ref().map(|list| list.hint()),

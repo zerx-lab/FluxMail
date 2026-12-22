@@ -9,6 +9,7 @@
 
 mod accounts;
 mod bodies;
+mod categories;
 mod contacts;
 mod convert;
 mod db;
@@ -21,13 +22,16 @@ mod key_publications;
 mod keys;
 mod local_rules;
 mod mailboxes;
+mod marks;
 mod messages;
 mod migrate;
 mod network;
 mod notifications;
 mod outbox;
+mod parked;
 mod pop;
 mod queue;
+mod receipts;
 mod relocate;
 mod reminders;
 mod remote_content;
@@ -44,7 +48,7 @@ mod uids;
 mod views;
 mod worker;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -52,20 +56,24 @@ use std::path::{Path, PathBuf};
 use fluxmail_engine::{
     Authority, AutocryptPeer, BodyState, ContactCandidate, CopyState, DirectoryFields,
     DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining,
-    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
-    MaildropRename, MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey,
-    NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
-    Relocation, SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredAddressBook,
-    StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
+    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched, MailboxUpdate,
+    MailboxesReplaced, MaildropRename, MessageLocation, MessageRef, MessageText, NetworkOptions,
+    NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase,
+    QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord, Storage, StorageError,
+    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
+    Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
     DirectoryId, Failure, FailureKind, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
     KeyPublication, Keyserver, KeywordHue, MailboxId, MailboxRole, MessageFlags, MessageId,
     MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute,
-    ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, Search, SearchCriteria,
-    SearchScope, ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate,
+    ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, ScreenedSender, Screening,
+    Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup, SenderGroupCursor,
+    SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
+    TrustedCertificate,
 };
+use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use rusqlite::Connection;
 
 pub use migrate::SchemaMode;
@@ -243,6 +251,28 @@ impl Storage for SqliteStorage {
         let settings = settings.clone();
         self.worker
             .run(move |db| accounts::set_settings(db, id, &settings))
+    }
+
+    fn switch_mailbox(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+        abandoned: &[OutboxId],
+    ) -> Result<Option<MailboxSwitched>, StorageError> {
+        let settings = settings.clone();
+        let abandoned = abandoned.to_vec();
+        self.worker
+            .run(move |db| mailboxes::switch(db, id, &settings, &abandoned))
+    }
+
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError> {
+        let opened = opened.to_owned();
+        self.worker
+            .run(move |db| parked::set_opened(db, id, &opened))
+    }
+
+    fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker.run(move |db| parked::restore(db, account))
     }
 
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
@@ -491,13 +521,15 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::oldest_remote_id(db, mailbox))
     }
 
-    fn insert_messages(
+    fn insert_arrivals(
         &mut self,
         mailbox: MailboxId,
         messages: Vec<NewMessage>,
+        copied: &HashSet<Uid>,
     ) -> Result<Inserted, StorageError> {
+        let copied = copied.clone();
         self.worker
-            .run(move |db| messages::insert(db, mailbox, messages))
+            .run(move |db| messages::insert(db, mailbox, messages, &copied))
     }
 
     fn set_flags(
@@ -569,6 +601,166 @@ impl Storage for SqliteStorage {
         self.worker.run(messages::next_snooze)
     }
 
+    fn set_pinned(
+        &mut self,
+        ids: &[MessageId],
+        pinned: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| marks::set_pinned(db, &ids, pinned))
+    }
+
+    fn set_aside(
+        &mut self,
+        ids: &[MessageId],
+        aside: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker.run(move |db| marks::set_aside(db, &ids, aside))
+    }
+
+    fn set_muted(
+        &mut self,
+        threads: &[ThreadId],
+        muted: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let threads = threads.to_vec();
+        self.worker
+            .run(move |db| marks::set_muted(db, &threads, muted))
+    }
+
+    fn set_screening(
+        &mut self,
+        ids: &[MessageId],
+        screening: Screening,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| marks::set_screening(db, &ids, screening))
+    }
+
+    fn rescreen(
+        &mut self,
+        from: Screening,
+        to: Screening,
+        senders: Option<&[String]>,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let senders = senders.map(<[String]>::to_vec);
+        self.worker
+            .run(move |db| marks::rescreen(db, from, to, senders.as_deref()))
+    }
+
+    fn held_messages(&self) -> Result<Vec<MessageId>, StorageError> {
+        self.worker.run(marks::held_messages)
+    }
+
+    fn blocked_messages(&self, account: AccountId) -> Result<Vec<MessageId>, StorageError> {
+        self.worker
+            .run(move |db| marks::blocked_messages(db, account))
+    }
+
+    fn reclaim_marks(
+        &mut self,
+        mailbox: MailboxId,
+        message_ids: &[String],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let message_ids = message_ids.to_vec();
+        self.worker
+            .run(move |db| marks::reclaim(db, mailbox, &message_ids))
+    }
+
+    fn withheld_counts(&self) -> Result<Vec<(MailboxId, u32, u32)>, StorageError> {
+        self.worker.run(marks::withheld_counts)
+    }
+
+    fn receipt_answered(&self, id: MessageId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| receipts::answered(db, id))
+    }
+
+    fn set_receipt_answered(&mut self, id: MessageId, answered: bool) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| receipts::set_answered(db, id, answered))
+    }
+
+    fn sender_policies(&self) -> Result<SenderPolicies, StorageError> {
+        self.worker.run(marks::policies)
+    }
+
+    fn set_sender_screening(&mut self, since: Option<i64>) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| marks::set_sender_screening(db, since))
+    }
+
+    fn decide_senders(
+        &mut self,
+        senders: &[String],
+        decision: Option<SenderDecision>,
+    ) -> Result<(), StorageError> {
+        let senders = senders.to_vec();
+        self.worker
+            .run(move |db| marks::decide(db, &senders, decision))
+    }
+
+    fn known_senders(
+        &self,
+        senders: &[String],
+        arriving: &[MessageId],
+    ) -> Result<Vec<String>, StorageError> {
+        let (senders, arriving) = (senders.to_vec(), arriving.to_vec());
+        self.worker
+            .run(move |db| marks::known_senders(db, &senders, &arriving))
+    }
+
+    fn screened_senders(&self) -> Result<Vec<ScreenedSender>, StorageError> {
+        self.worker.run(marks::screened_senders)
+    }
+
+    fn sender_groups(
+        &self,
+        scope: MessageScope,
+        by: SenderGrouping,
+        before: Option<SenderGroupCursor>,
+        limit: u32,
+    ) -> Result<Vec<SenderGroup>, StorageError> {
+        self.worker
+            .run(move |db| marks::sender_groups(db, scope, by, before, limit))
+    }
+
+    fn scope_page(
+        &self,
+        scope: MessageScope,
+        pick: &ScopePick,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let pick = pick.clone();
+        self.worker
+            .run(move |db| marks::listed::page(db, scope, &pick, after, limit))
+    }
+
+    fn scope_counts(
+        &self,
+        scope: MessageScope,
+        pick: &ScopePick,
+    ) -> Result<ScopeCounts, StorageError> {
+        let pick = pick.clone();
+        self.worker
+            .run(move |db| marks::listed::counts(db, scope, &pick))
+    }
+
+    fn sender_copies(
+        &self,
+        senders: &[String],
+        role: MailboxRole,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let senders = senders.to_vec();
+        self.worker
+            .run(move |db| marks::listed::sender_copies(db, &senders, role, after, limit))
+    }
+
     fn set_focused(
         &mut self,
         changes: &[(MessageId, Option<bool>)],
@@ -615,6 +807,16 @@ impl Storage for SqliteStorage {
 
     fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError> {
         self.worker.run(move |db| messages::links(db, id))
+    }
+
+    fn messages_by_message_id(
+        &self,
+        mailbox: MailboxId,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Vec<MessageId>>, StorageError> {
+        let ids: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
+        self.worker
+            .run(move |db| messages::by_message_id(db, mailbox, &ids))
     }
 
     fn summaries(&self, ids: &[MessageId]) -> Result<Vec<MessageSummary>, StorageError> {

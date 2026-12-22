@@ -3,12 +3,15 @@
 use std::borrow::Cow;
 
 use fluxmail_proto::{
-    AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, ServerSettings,
+    AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, OutboxId, ServerSettings,
 };
 
-use super::{Engine, authorize, keys, outgoing};
+use super::{Engine, authorize, keys, outgoing, reminders};
 use crate::pop::maildrop_rename;
-use crate::{AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver};
+use crate::shared::{Ctx, Locked};
+use crate::{
+    AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver, ops,
+};
 
 impl Engine {
     pub(super) fn add_account(&self, account: NewAccount) -> Result<(), Error> {
@@ -100,11 +103,14 @@ impl Engine {
         Ok(())
     }
 
+    /// Signs in with `settings` and keeps them. `abandon` is what
+    /// [`switch_mailbox`](Self::switch_mailbox) may drop.
     pub(super) fn configure_account(
         &self,
         id: AccountId,
         settings: &ServerSettings,
         secret: Option<&str>,
+        abandon: &[OutboxId],
     ) -> Result<(), Error> {
         if settings.auth() == Auth::Token && !matches!(settings, ServerSettings::Jmap(_)) {
             return Err(AuthError::new(
@@ -134,7 +140,7 @@ impl Engine {
         // free while the server answers.
         driver::verify(&self.shared, id, settings, secret)?;
         let Some(password) = kept else {
-            return self.keep_settings(id, settings);
+            return self.keep_settings(id, settings, abandon);
         };
         if self.shared.lock()?.account(id)?.is_none() {
             return Err(Error::AccountNotFound(id));
@@ -142,7 +148,7 @@ impl Engine {
         let slot = SecretSlot::Password(id);
         let previous = self.shared.secrets.get(slot)?;
         self.shared.secrets.set(slot, password)?;
-        match self.store_settings(id, settings) {
+        match self.store_settings(id, settings, abandon) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 // The account was removed while the server was answering.
@@ -167,8 +173,13 @@ impl Engine {
 
     /// Keeps settings whose credentials live elsewhere (an OAuth 2.0 grant's
     /// do): there is no password to keep.
-    fn keep_settings(&self, id: AccountId, settings: &ServerSettings) -> Result<(), Error> {
-        if self.store_settings(id, settings)? {
+    fn keep_settings(
+        &self,
+        id: AccountId,
+        settings: &ServerSettings,
+        abandon: &[OutboxId],
+    ) -> Result<(), Error> {
+        if self.store_settings(id, settings, abandon)? {
             Ok(())
         } else {
             Err(Error::AccountNotFound(id))
@@ -181,6 +192,7 @@ impl Engine {
         &self,
         id: AccountId,
         settings: &ServerSettings,
+        abandon: &[OutboxId],
     ) -> Result<bool, Error> {
         // A custom OAuth client's secret belongs to its grant in the secret
         // store, never to the settings the app and the database hold.
@@ -188,6 +200,11 @@ impl Engine {
         let settings = settings.as_ref();
         let mut storage = self.shared.lock()?;
         let previous = storage.account(id)?.and_then(|account| account.settings);
+        if let Some(previous) = &previous
+            && opens_other_mailbox(previous, settings)
+        {
+            return self.switch_mailbox(storage, id, previous, settings, abandon);
+        }
         // Submission ids belong to the server and account that accepted the message.
         if let Some(previous) = &previous
             && !same_submission_server(previous, settings)
@@ -224,6 +241,85 @@ impl Engine {
         self.shared.submissions.forget(id);
         self.shared.sieve_sessions.forget(id);
         self.shared.reconnect(id);
+        Ok(true)
+    }
+
+    /// [`store_settings`](Self::store_settings) for settings that open
+    /// another mailbox of the same login. What waits to reach the old one
+    /// would reach the new one instead, so it has to be done first; the
+    /// changes made for a mailbox that is gone can reach nothing and go
+    /// with it, as do the messages its server holds that `abandon` names.
+    /// The copy kept here of the old mailbox goes too: the new one may use
+    /// the same ids for other folders and messages.
+    fn switch_mailbox(
+        &self,
+        mut storage: Locked<'_>,
+        id: AccountId,
+        previous: &ServerSettings,
+        settings: &ServerSettings,
+        abandon: &[OutboxId],
+    ) -> Result<bool, Error> {
+        let unavailable = self.shared.mailbox_unavailable(id);
+        let outbox = storage.outbox(Some(id))?;
+        let mut waiting = outbox.len();
+        let mut abandoned = Vec::new();
+        if unavailable {
+            abandoned.extend(
+                outbox
+                    .iter()
+                    .filter(|entry| outgoing::is_server_pending(entry))
+                    .map(|entry| entry.item.id)
+                    .filter(|entry| abandon.contains(entry)),
+            );
+            waiting -= abandoned.len();
+        } else {
+            waiting += ops::waiting(&*storage, id)?;
+            waiting += storage.dirty_messages(id)?.len();
+        }
+        if waiting > 0 {
+            return Err(Error::MailboxInUse { waiting });
+        }
+        // The worker names the mailbox when it connects, which it may never
+        // have done with one that is gone.
+        if let ServerSettings::Jmap(previous) = previous
+            && let Some(opened) = &previous.account_id
+        {
+            let name = driver::jmap::mailbox_name(previous, opened);
+            storage.set_opened_mailbox(id, &name)?;
+        }
+        let Some(switched) = storage.switch_mailbox(id, settings, &abandoned)? else {
+            return Ok(false);
+        };
+        // The worker may be in the middle of a round over the old mailbox:
+        // stopped, it stores nothing more of it.
+        self.shared.stop_worker(id);
+        if let Some(identity) = switched.identity {
+            storage.publish(Event::IdentitiesChanged {
+                account: id,
+                identities: vec![identity],
+            });
+        }
+        storage.publish(Event::AccountUpdated(switched.account));
+        if !switched.removed.is_empty() {
+            storage.publish(Event::MessagesRemoved {
+                ids: switched.removed,
+            });
+        }
+        let mailboxes = storage
+            .mailboxes(Some(id))?
+            .into_iter()
+            .map(|stored| stored.mailbox)
+            .collect();
+        storage.publish(Event::MailboxesChanged {
+            account: id,
+            mailboxes,
+        });
+        ops::announce(&storage, id);
+        if !abandoned.is_empty() {
+            outgoing::announce_outbox(&storage)?;
+        }
+        reminders::announce(&storage)?;
+        self.shared.start_worker(id);
         Ok(true)
     }
 
@@ -339,6 +435,24 @@ impl Engine {
     }
 }
 
+/// Gives the messages a complete round brought back what was parked of them
+/// when the account last switched away from the mailbox it has open. Only
+/// after a complete round: a reminder that is due by now must see the
+/// answers that came with it.
+pub(crate) fn restore_parked(ctx: &Ctx<'_>) -> Result<(), Error> {
+    {
+        let mut storage = ctx.lock()?;
+        let restored = storage.restore_parked(ctx.account)?;
+        if restored.is_empty() {
+            return Ok(());
+        }
+        storage.publish(Event::MessagesUpserted(restored));
+        reminders::announce(&storage)?;
+    }
+    ctx.shared.wake_snooze_timer();
+    Ok(())
+}
+
 /// `settings` without the client secret of a custom OAuth provider.
 fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
     fn holds_secret(auth: &Auth) -> bool {
@@ -367,6 +481,17 @@ fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
         }
         _ => Cow::Borrowed(settings),
     }
+}
+
+/// Whether `next` opens another mailbox of the JMAP login than `previous`.
+/// One named and the server's preferred one count as two: which one the
+/// server prefers can change, and only it knows.
+fn opens_other_mailbox(previous: &ServerSettings, next: &ServerSettings) -> bool {
+    matches!(
+        (previous, next),
+        (ServerSettings::Jmap(previous), ServerSettings::Jmap(next))
+            if next.account_id != previous.account_id
+    )
 }
 
 /// Whether `next` leaves the submissions that `previous` accepted where they

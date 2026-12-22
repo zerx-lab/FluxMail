@@ -71,6 +71,7 @@ fn error_kind(kind: &str) -> RemoteErrorKind {
         "overQuota" => RemoteErrorKind::OverQuota,
         "forbidden" | "accountReadOnly" => RemoteErrorKind::Denied,
         "tooLarge" => RemoteErrorKind::InvalidInput,
+        "accountNotFound" => RemoteErrorKind::MailboxUnavailable,
         _ => RemoteErrorKind::Protocol,
     }
 }

@@ -18,7 +18,7 @@ use crate::bypass::Bypass;
 use crate::proxy::{self, Proxy, ProxyKind};
 use crate::revocation::{CrlStore, HttpFetch, Revocation};
 use crate::scope::{self, Scope};
-use crate::system::{self, Environment};
+use crate::system::{System, SystemProxy};
 use crate::tls::{ClientIdentity, Inspector, PinSet, TlsConfig, Verifier};
 use crate::{Allow, ConnectError, Timeouts, dial, dns, relay, tls};
 
@@ -43,9 +43,12 @@ pub enum ProxyChoice {
     /// Through this proxy.
     Proxy(Proxy),
     /// Through the proxy the environment names (`ALL_PROXY`, `HTTPS_PROXY`,
-    /// `HTTP_PROXY`, minus the hosts of `NO_PROXY`), read at each
-    /// connection. Without one the connection is direct; a variable that
-    /// names an unusable proxy fails the connection.
+    /// `HTTP_PROXY`, minus the hosts of `NO_PROXY`), else the one of the
+    /// operating system's settings, minus its exceptions. Without one the
+    /// connection is direct, as it is to this machine; a variable that
+    /// names an unusable proxy fails the connection. A change reaches the
+    /// connections opened a few seconds later. See
+    /// [`Network::system_proxy`] for what was found.
     System,
 }
 
@@ -130,7 +133,7 @@ struct State {
 pub struct Network {
     state: Arc<RwLock<State>>,
     provider: Arc<CryptoProvider>,
-    environment: Environment,
+    system: Arc<System>,
     crls: Arc<CrlStore>,
     /// Off for the connections that fetch revocation lists.
     checks_revocation: bool,
@@ -141,7 +144,7 @@ pub struct Network {
 pub(crate) struct WeakNetwork {
     state: Weak<RwLock<State>>,
     provider: Arc<CryptoProvider>,
-    environment: Environment,
+    system: Arc<System>,
     crls: Arc<CrlStore>,
 }
 
@@ -156,7 +159,7 @@ impl WeakNetwork {
         Some(Network {
             state: self.state.upgrade()?,
             provider: Arc::clone(&self.provider),
-            environment: Arc::clone(&self.environment),
+            system: Arc::clone(&self.system),
             crls: Arc::clone(&self.crls),
             checks_revocation: true,
         })
@@ -205,17 +208,16 @@ impl Network {
             })),
             // Name the provider even if another dependency enables a second one.
             provider: Arc::new(rustls::crypto::ring::default_provider()),
-            environment: system::process(),
+            system: Arc::new(System::new()),
             crls: Arc::new(CrlStore::default()),
             checks_revocation: true,
         }
     }
 
-    /// Reads the proxy environment variables from `environment` instead of
-    /// the process's.
+    /// Follows `system` instead of the one this process runs in.
     #[cfg(test)]
-    pub(crate) fn with_environment(mut self, environment: Environment) -> Self {
-        self.environment = environment;
+    pub(crate) fn with_system(mut self, system: System) -> Self {
+        self.system = Arc::new(system);
         self
     }
 
@@ -223,7 +225,7 @@ impl Network {
         WeakNetwork {
             state: Arc::downgrade(&self.state),
             provider: Arc::clone(&self.provider),
-            environment: Arc::clone(&self.environment),
+            system: Arc::clone(&self.system),
             crls: Arc::clone(&self.crls),
         }
     }
@@ -288,37 +290,40 @@ impl Network {
         self.read().proxy.clone()
     }
 
+    /// What [`ProxyChoice::System`] follows, read now: it may wait a moment
+    /// for the operating system. Connections opened from now on use it.
+    pub fn system_proxy(&self) -> SystemProxy {
+        self.system.describe()
+    }
+
     /// The proxy a connection to `host` goes through right now, if any:
     /// the current scope's choice, else the global one, unless a bypass rule
-    /// (or `NO_PROXY` for [`ProxyChoice::System`]) names the host.
+    /// (or, for [`ProxyChoice::System`], one of the system's exceptions)
+    /// names the host.
     pub fn route(&self, host: &str) -> Result<Option<Proxy>, ConnectError> {
-        let state = self.read();
-        let scope = scope::current();
-        let choice = scope
-            .as_deref()
-            .and_then(|key| state.scoped.get(key))
-            .unwrap_or(&state.proxy);
-        let (proxy, exceptions) = match choice {
-            ProxyChoice::Direct => return Ok(None),
-            ProxyChoice::Proxy(proxy) => (proxy.clone(), Vec::new()),
-            ProxyChoice::System => {
-                let found =
-                    system::read(&self.environment).map_err(|reason| ConnectError::Proxy {
-                        proxy: "the environment".to_owned(),
-                        reason,
-                    })?;
-                match found.proxy {
-                    Some(proxy) => (proxy, found.no_proxy),
-                    None => return Ok(None),
-                }
+        {
+            let state = self.read();
+            if state.bypass.iter().any(|rule| rule.matches(host)) {
+                return Ok(None);
             }
-        };
-        let skips = state
-            .bypass
-            .iter()
-            .chain(&exceptions)
-            .any(|rule| rule.matches(host));
-        Ok((!skips).then_some(proxy))
+            let scope = scope::current();
+            let choice = scope
+                .as_deref()
+                .and_then(|key| state.scoped.get(key))
+                .unwrap_or(&state.proxy);
+            match choice {
+                ProxyChoice::Direct => return Ok(None),
+                ProxyChoice::Proxy(proxy) => return Ok(Some(proxy.clone())),
+                ProxyChoice::System => {}
+            }
+        }
+        // The settings stay free while the operating system answers.
+        self.system
+            .route(host)
+            .map_err(|reason| ConnectError::Proxy {
+                proxy: "the environment".to_owned(),
+                reason,
+            })
     }
 
     /// Opens a connection to `host:port`, through the proxy when one

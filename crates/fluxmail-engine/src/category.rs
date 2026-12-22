@@ -2,10 +2,13 @@
 //! ([`MailCategory`]).
 //!
 //! The rules are data ([`SOCIAL_DOMAINS`], [`AUTOMATED_LOCAL_PARTS`], the
-//! Gmail `CATEGORY_*` keywords) so that every storage implementation sorts
-//! the same way: SQLite builds its SQL from these constants.
+//! Gmail `CATEGORY_*` keywords). A storage may keep the category it gets from
+//! [`Traits::category`] with the message; a change of the rules then has to
+//! sort what is stored again.
 
 use fluxmail_proto::{MailCategory, MessageSummary};
+
+use crate::NewMessage;
 
 /// Domains of social networks. A sender whose address domain is one of
 /// these (or a subdomain of one) is [`MailCategory::Social`].
@@ -90,52 +93,91 @@ pub const GMAIL_CATEGORY_KEYWORDS: &[(&str, MailCategory)] = &[
     ("CATEGORY_FORUMS", MailCategory::Forums),
 ];
 
-/// The part of a split inbox `message` belongs to.
-///
-/// A Gmail `CATEGORY_*` keyword wins over everything; a message Outlook's
-/// Focused Inbox files under Focused (`focused == Some(true)`) is
-/// [`MailCategory::Primary`]. Then a social network sender is
-/// [`MailCategory::Social`], an automated sender is
-/// [`MailCategory::Updates`], an unsubscribe hint is
-/// [`MailCategory::Promotions`], a mailing list id is
-/// [`MailCategory::Forums`], and the rest is [`MailCategory::Primary`], with
-/// Outlook's Other tab (`focused == Some(false)`) turning `Primary` into
-/// [`MailCategory::Updates`].
+/// What of a message decides its category.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Traits<'a> {
+    pub keywords: &'a [String],
+    /// The sender's address.
+    pub address: Option<&'a str>,
+    pub focused: Option<bool>,
+    /// Whether the message says how to unsubscribe.
+    pub unsubscribes: bool,
+    pub list_id: Option<&'a str>,
+}
+
+impl<'a> From<&'a MessageSummary> for Traits<'a> {
+    fn from(message: &'a MessageSummary) -> Self {
+        Self {
+            keywords: &message.keywords,
+            address: message.from.as_ref().map(|from| from.address.as_str()),
+            focused: message.focused,
+            unsubscribes: message.unsubscribe_hint.is_some(),
+            list_id: message.list_id.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a NewMessage> for Traits<'a> {
+    fn from(message: &'a NewMessage) -> Self {
+        Self {
+            keywords: &message.keywords,
+            address: message.from.as_ref().map(|from| from.address.as_str()),
+            focused: message.focused,
+            unsubscribes: message.unsubscribe_hint.is_some(),
+            list_id: message.list_id.as_deref(),
+        }
+    }
+}
+
+/// The part of a split inbox `message` belongs to, see [`Traits::category`].
 pub fn classify(message: &MessageSummary) -> MailCategory {
-    for &(keyword, category) in GMAIL_CATEGORY_KEYWORDS {
-        if message
-            .keywords
-            .iter()
-            .any(|held| held.eq_ignore_ascii_case(keyword))
-        {
-            return category;
+    Traits::from(message).category()
+}
+
+impl Traits<'_> {
+    /// The part of a split inbox a message with these traits belongs to.
+    ///
+    /// A Gmail `CATEGORY_*` keyword wins over everything; a message Outlook's
+    /// Focused Inbox files under Focused (`focused == Some(true)`) is
+    /// [`MailCategory::Primary`]. Then a social network sender is
+    /// [`MailCategory::Social`], an automated sender is
+    /// [`MailCategory::Updates`], an unsubscribe hint is
+    /// [`MailCategory::Promotions`], a mailing list id is
+    /// [`MailCategory::Forums`], and the rest is [`MailCategory::Primary`], with
+    /// Outlook's Other tab (`focused == Some(false)`) turning `Primary` into
+    /// [`MailCategory::Updates`].
+    pub fn category(&self) -> MailCategory {
+        for &(keyword, category) in GMAIL_CATEGORY_KEYWORDS {
+            if self
+                .keywords
+                .iter()
+                .any(|held| held.eq_ignore_ascii_case(keyword))
+            {
+                return category;
+            }
         }
-    }
-    if message.focused == Some(true) {
-        return MailCategory::Primary;
-    }
-    if let Some(address) = message.from.as_ref().map(|from| from.address.as_str()) {
-        if is_social_address(address) {
-            return MailCategory::Social;
+        if self.focused == Some(true) {
+            return MailCategory::Primary;
         }
-        if is_automated_address(address) {
-            return MailCategory::Updates;
+        if let Some(address) = self.address {
+            if is_social_address(address) {
+                return MailCategory::Social;
+            }
+            if is_automated_address(address) {
+                return MailCategory::Updates;
+            }
         }
-    }
-    if message.unsubscribe_hint.is_some() {
-        return MailCategory::Promotions;
-    }
-    if message
-        .list_id
-        .as_deref()
-        .is_some_and(|list| !list.trim().is_empty())
-    {
-        return MailCategory::Forums;
-    }
-    if message.focused == Some(false) {
-        MailCategory::Updates
-    } else {
-        MailCategory::Primary
+        if self.unsubscribes {
+            return MailCategory::Promotions;
+        }
+        if self.list_id.is_some_and(|list| !list.trim().is_empty()) {
+            return MailCategory::Forums;
+        }
+        if self.focused == Some(false) {
+            MailCategory::Updates
+        } else {
+            MailCategory::Primary
+        }
     }
 }
 
@@ -207,6 +249,10 @@ mod tests {
             has_attachments: None,
             preview: None,
             snoozed_until: None,
+            pinned: false,
+            set_aside: false,
+            muted: false,
+            screening: fluxmail_proto::Screening::Clear,
             focused: None,
             priority: None,
             sensitivity: None,

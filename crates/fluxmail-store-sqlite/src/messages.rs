@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
+use fluxmail_engine::category::Traits;
 use fluxmail_engine::threading::subject_key;
 use fluxmail_engine::{
     DirtyMessage, FlagEdits, Inserted, MessageLocation, MessageRef, NewMessage, ObjectRef,
@@ -21,6 +22,7 @@ use sea_orm::{
     JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select, Set,
 };
 
+use crate::categories::{category_text, refile};
 use crate::convert::{
     NoSuchMailbox, SummaryRow, decode, encode, flags, follow_up_of, keywords_text, people_text,
     priority_code, role_text, sensitivity_code,
@@ -71,6 +73,42 @@ pub(crate) fn links(
     Ok(Some(links))
 }
 
+/// Asks which messages of a mailbox have one of `n` Message-IDs: bound to
+/// the mailbox, the ids, then the mailbox again. `message_links_by_link`
+/// finds the few messages with such an id; the folder's others are not read.
+fn by_message_id_sql(n: usize) -> String {
+    format!(
+        "SELECT l.link AS link, m.id AS id
+         FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
+         WHERE l.account_id = (SELECT account_id FROM mailboxes WHERE id = ?)
+           AND l.link IN ({}) AND l.kind = {} AND m.mailbox_id = ?",
+        placeholders(n),
+        message_link::OWN
+    )
+}
+
+/// The messages in the mailbox that have one of `ids` as their Message-ID.
+pub(crate) fn by_message_id(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<MessageId>>, StorageError> {
+    let mut found = std::collections::HashMap::<String, Vec<MessageId>>::new();
+    for chunk in ids.chunks(CHUNK) {
+        let mut values: Vec<sea_orm::Value> = Vec::with_capacity(chunk.len() + 2);
+        values.push(mailbox.get().into());
+        values.extend(chunk.iter().map(|id| id.as_str().into()));
+        values.push(mailbox.get().into());
+        for row in &query(db, &by_message_id_sql(chunk.len()), values)? {
+            found
+                .entry(column(row, "link")?)
+                .or_default()
+                .push(MessageId::new(column(row, "id")?));
+        }
+    }
+    Ok(found)
+}
+
 /// The columns of a list row: the message's and its mailbox's account.
 pub(crate) fn summary_select() -> Select<message::Entity> {
     use message::Column;
@@ -104,7 +142,14 @@ pub(crate) fn summary_select() -> Select<message::Entity> {
             Column::UnsubscribeHint,
             Column::FollowUpDue,
             Column::FollowUpDone,
+            Column::Pinned,
+            Column::SetAside,
+            Column::Muted,
         ])
+        .column_as(
+            Expr::cust("CASE WHEN mailboxes.role = 'inbox' THEN messages.screening ELSE 0 END"),
+            "screening",
+        )
         .column(mailbox::Column::AccountId)
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
 }
@@ -226,16 +271,19 @@ fn scope_query(scope: MessageScope, tag: Option<&fluxmail_proto::Tag>) -> Select
     match scope {
         MessageScope::Mailbox(mailbox) => summary_select()
             .filter(Column::MailboxId.eq(mailbox.get()))
-            .filter(Column::SnoozedUntil.is_null()),
+            .filter(Column::SnoozedUntil.is_null())
+            .filter(Expr::cust(views::listed_here_sql("messages"))),
         MessageScope::Role(role) => summary_select()
             .filter(mailbox::Column::Role.eq(role_text(role)))
-            .filter(Column::SnoozedUntil.is_null()),
+            .filter(Column::SnoozedUntil.is_null())
+            .filter(Expr::cust(views::listed_here_sql("messages"))),
         MessageScope::Gmail { all, view } => summary_select()
             .filter(Column::MailboxId.eq(all.get()))
             .filter(mailbox::Column::Role.eq(role_text(MailboxRole::All)))
             .filter(mailbox::Column::Local.eq(false))
             .filter(Column::SnoozedUntil.is_null())
-            .filter(Expr::cust(gmail_view_sql(view, "messages", "mailboxes"))),
+            .filter(Expr::cust(gmail_view_sql(view, "messages", "mailboxes")))
+            .filter(Expr::cust(views::not_withheld_sql("messages"))),
         MessageScope::View(view) => {
             summary_select().filter(Expr::cust(views::view_sql(view, "messages", tag)))
         }
@@ -648,6 +696,7 @@ pub(crate) fn insert(
     db: &DatabaseConnection,
     mailbox: MailboxId,
     messages: Vec<NewMessage>,
+    copied: &HashSet<Uid>,
 ) -> Result<Inserted, StorageError> {
     use message::Column;
 
@@ -745,6 +794,7 @@ pub(crate) fn insert(
                         follow_up_done: Set(new
                             .follow_up
                             .and_then(|follow_up| follow_up.completed)),
+                        category: Set(category_text(Traits::from(new).category()).to_owned()),
                         thread: Set(0),
                         pending: Set(new.pending),
                         dirty: Set(false),
@@ -795,6 +845,7 @@ pub(crate) fn insert(
         index_text(txn, &stored)?;
         store_bodies(txn, &mut stored)?;
         store_links(txn, account, &stored)?;
+        let back = crate::marks::inherit(txn, account, &stored, copied)?;
         let batch: HashSet<i64> = stored.iter().map(|(id, _)| *id).collect();
         let mut rethreaded = BTreeSet::new();
         for (id, new) in &stored {
@@ -809,6 +860,8 @@ pub(crate) fn insert(
                 &mut rethreaded,
             )?;
         }
+        crate::marks::rename_kept(txn, &back)?;
+        crate::marks::mute_joined(txn, &batch, &mut rethreaded)?;
 
         let ids: Vec<i64> = stored.iter().map(|(id, _)| *id).collect();
         let added = summaries_in_order(txn, &ids)?;
@@ -1046,11 +1099,16 @@ fn rewrite_marks(
     }
     let mut after = before.clone();
     change(&mut after);
+    let mut relabeled = Vec::new();
     // Messages that end up alike share an update.
     let mut alike: BTreeMap<_, Vec<i64>> = BTreeMap::new();
     for (id, marks) in after {
-        if before.get(&id) == Some(&marks) {
+        let held = before.get(&id);
+        if held == Some(&marks) {
             continue;
+        }
+        if held.is_none_or(|held| held.keywords != marks.keywords) {
+            relabeled.push(id);
         }
         let Marks {
             flags,
@@ -1095,7 +1153,7 @@ fn rewrite_marks(
                 .map_err(backend)?;
         }
     }
-    Ok(())
+    refile(txn, &relabeled)
 }
 
 /// Sets each message's flags, see
@@ -1356,6 +1414,7 @@ pub(crate) fn set_focused(
                 .map_err(backend)?;
         }
         let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        refile(txn, &ids)?;
         summaries_in_order(txn, &ids)
     })
 }

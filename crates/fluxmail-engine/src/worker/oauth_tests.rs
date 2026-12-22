@@ -152,6 +152,7 @@ fn ask_quota(
         quota_retry: None,
         next_outbox: None,
         resend: Resend::default(),
+        refiling: crate::engine::senders::Refiling::default(),
         listener: None,
         index_due: false,
     };

@@ -278,6 +278,12 @@ impl Fields {
         format!("{incoming} · {outgoing}")
     }
 
+    /// [`summary`](Self::summary) once both hosts are filled in (tracked).
+    pub(super) fn hosts(self) -> Option<String> {
+        let filled = |fields: EndpointFields| fields.host.with(|host| !host.trim().is_empty());
+        (filled(self.incoming) && filled(self.outgoing)).then(|| self.summary())
+    }
+
     fn prefill(self, servers: PasswordServers<'_>) {
         self.protocol.set(servers.protocol);
         self.incoming.prefill(servers.incoming);
@@ -289,6 +295,19 @@ impl Fields {
         self,
         original: Option<&ServerSettings>,
     ) -> Result<(ServerSettings, String), Feedback> {
+        let settings = self.read_servers(original)?;
+        let password = self.password.get_untracked();
+        if password.is_empty() {
+            return Err(Feedback::Invalid("accounts.server.password_error"));
+        }
+        Ok((settings, password))
+    }
+
+    /// The servers alone, for a sign-in that takes no password.
+    pub(super) fn read_servers(
+        self,
+        original: Option<&ServerSettings>,
+    ) -> Result<ServerSettings, Feedback> {
         let incoming = self.incoming.read(
             "accounts.server.incoming_host_error",
             "accounts.server.incoming_port_error",
@@ -301,18 +320,13 @@ impl Fields {
             .username
             .with_untracked(|username| valid_username(username).then(|| username.clone()));
         let username = username.ok_or(Feedback::Invalid("accounts.server.username_error"))?;
-        let password = self.password.get_untracked();
-        if password.is_empty() {
-            return Err(Feedback::Invalid("accounts.server.password_error"));
-        }
-        let settings = mail_settings(
+        Ok(mail_settings(
             self.protocol.get_untracked(),
             incoming,
             outgoing,
             username,
             original,
-        );
-        Ok((settings, password))
+        ))
     }
 }
 
@@ -695,6 +709,7 @@ pub(super) fn server_sections(
                 .gap_3()
                 .child(
                     ui::text_field("accounts.server.username", fields.username)
+                        .code()
                         .disabled(busy)
                         .on_edit(edited),
                 )
@@ -731,9 +746,11 @@ fn endpoint_fields(
         .gap_3()
         .child(ui::field_row(
             ui::text_field(host, fields.host)
+                .code()
                 .disabled(busy)
                 .on_edit(edited),
             ui::text_field(port, fields.port)
+                .code()
                 .disabled(busy)
                 .on_edit(edited),
         ))

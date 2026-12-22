@@ -77,6 +77,9 @@ impl Backend for ScriptedBackend {
             Query::Tags => Response::Tags(Vec::new()),
             Query::SavedSearches => Response::SavedSearches(Vec::new()),
             Query::ReplyReminders => Response::ReplyReminders(Vec::new()),
+            Query::SenderPolicies => Response::SenderPolicies(Default::default()),
+            Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
+            Query::PendingOperations => Response::PendingOperations(Vec::new()),
             Query::Identities => Response::Identities(
                 serde_json::from_value(serde_json::json!([{
                     "id": 1, "account": ACCOUNT, "name": "", "address": "reader@example.org",
@@ -93,13 +96,26 @@ impl Backend for ScriptedBackend {
                 }))
                 .unwrap(),
             ),
+            // Nothing is pinned.
+            Query::ScopePage(_) => Response::ScopePage(fluxmail_proto::ScopePage {
+                messages: Vec::new(),
+                next: None,
+                counts: None,
+            }),
             Query::Messages { .. } => Response::Messages(
                 self.inbox
                     .as_ref()
                     .map(|rows| rows.borrow().clone())
                     .unwrap_or_default(),
             ),
-            _ => panic!("unexpected query {query:?}"),
+            // As a backend that cannot tell answers. NSH would catch a panic
+            // here, and tests in the same process that watch for one count it.
+            _ => {
+                return Box::pin(ready(Err(Failure::new(
+                    FailureKind::Unavailable,
+                    "not scripted",
+                ))));
+            }
         })))
     }
 
@@ -151,6 +167,11 @@ impl Backend for ScriptedBackend {
                 ))
             });
         }
+        // A declined sign-in is ended in the engine as well.
+        if let Command::CancelAuthorization { account } = command {
+            assert_eq!(account, ACCOUNT);
+            return Box::pin(ready(Ok(())));
+        }
         assert!(matches!(command, Command::Sync { .. }));
         if let Some(inbox) = &self.inbox {
             assert!(matches!(command, Command::Sync { account: None }));
@@ -173,6 +194,10 @@ impl Backend for ScriptedBackend {
                 has_attachments: None,
                 preview: None,
                 snoozed_until: None,
+                pinned: false,
+                set_aside: false,
+                muted: false,
+                screening: fluxmail_proto::Screening::Clear,
                 focused: None,
                 priority: None,
                 sensitivity: None,

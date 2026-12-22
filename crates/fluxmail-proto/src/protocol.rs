@@ -2,19 +2,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AbuseKind, Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
-    CardDavSettings, CertificateInfo, Contact, ContactFields, ContactGroup, ContactId, ContactPage,
-    ContactPageRequest, CustomOAuth, Directory, DirectoryEntry, DirectoryId, DiscoveredKey,
-    DkimKeyConfig, DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint, Failure,
-    FlagChange, Identity, IdentityFields, IdentityId, InvitationResponse, JmapAccount, JunkFilter,
-    KeyGeneration, KeyId, KeyImport, KeyInfo, KeyPublication, KeyPublishTarget,
-    KeyRevocationReason, Keyserver, Mailbox, MailboxId, MailboxRole, MessageAuthentication,
-    MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
-    NetworkSettings, NewAccount, NewDirectory, NewProxy, NewProxyRoute, OAuthProvider, OperationId,
-    OutboxId, OutboxItem, PartId, PendingOperation, ProxyMode, Quota, QuotaLimit, QuoteRequest,
-    ReceiptPolicy, RemoteContentRule, Report, RevocationPolicy, Rule, RuleSet, SavedSearch,
-    SavedSearchId, Search, SearchResult, SecretKeyExport, SenderLogo, ServerProtocol,
-    ServerSettings, SharingPrincipal, SieveScript, SmimeTrust, SubmissionCapabilities, SyncState,
-    ThreadId, ThreadNode, ThreadSummary, UnsubscribeMethod, Vacation,
+    CardDavSettings, CertificateInfo, CodeExposure, Contact, ContactFields, ContactGroup,
+    ContactId, ContactPage, ContactPageRequest, CustomOAuth, Directory, DirectoryEntry,
+    DirectoryId, DiscoveredCertificate, DiscoveredKey, DkimKeyConfig, DkimKeySource, Draft,
+    EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange, Identity,
+    IdentityFields, IdentityId, InvitationResponse, JmapAccount, JunkFilter, KeyGeneration, KeyId,
+    KeyImport, KeyInfo, KeyPublication, KeyPublishTarget, KeyRevocationReason, Keyserver, Mailbox,
+    MailboxId, MailboxRole, MessageAuthentication, MessageBody, MessageFormat, MessageId,
+    MessageScope, MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory,
+    NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
+    PendingOperation, ProxyMode, Quota, QuotaLimit, QuoteRequest, ReceiptPolicy, RemoteContentRule,
+    Report, RevocationPolicy, Rule, RuleSet, SavedSearch, SavedSearchId, Search, SearchResult,
+    SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SharingPrincipal, SieveScript,
+    SmimeTrust, SubmissionCapabilities, SyncState, ThreadId, ThreadNode, ThreadSummary,
+    UnsubscribeMethod, Vacation,
 };
 
 use crate::{
@@ -63,6 +64,31 @@ pub enum Query {
         before: Option<ThreadId>,
         limit: u32,
     },
+    /// Up to `limit` senders (or sender domains) of the messages `scope`
+    /// lists, the one with the newest message first, after `before` when
+    /// given (the [cursor](crate::SenderGroup::cursor) of the previous
+    /// page's last group).
+    SenderGroups {
+        scope: MessageScope,
+        by: crate::SenderGrouping,
+        before: Option<crate::SenderGroupCursor>,
+        limit: u32,
+    },
+    /// A page of the messages a scope lists, or of the pinned ones or one
+    /// sender group's among them, newest first. Unlike
+    /// [`Messages`](Self::Messages), its cursor outlives the message it was
+    /// taken from.
+    ScopePage(crate::ScopePageRequest),
+    /// A page of what some senders have in the folders of one role, newest
+    /// first: each copy that lies there, whatever other folders or labels
+    /// hold the message too, and also those the folder's list leaves out
+    /// (set aside, snoozed, kept out of the inbox). Drafts are left out.
+    SenderCopies(crate::SenderCopies),
+    /// Whether strangers are screened, and the senders decided about.
+    SenderPolicies,
+    /// The strangers whose mail waits for a decision, the one with the
+    /// newest message first.
+    ScreenedSenders,
     /// Every stored message of a conversation as a tree of replies, across
     /// the account's folders: depth first, the first message of each branch
     /// at depth 0, the replies to a message right after it, siblings oldest
@@ -190,6 +216,15 @@ pub enum Query {
     /// the stored message for every account; a JMAP server's own `MDN/parse`
     /// (RFC 9007) only adds what the text does not show.
     ReceiptReport { message: MessageId },
+    /// Whether the message's request for a read receipt is still open: not
+    /// answered, declined, ignored or queued. It needs no message text, and
+    /// does not say whether the message asks for a receipt at all; that is
+    /// [`MessageBody::receipt_to`](crate::MessageBody::receipt_to).
+    ReceiptPending { message: MessageId },
+    /// Whether a notification that quotes the message's subject and preview
+    /// could show a one-time code. Reads the text, from the server when it
+    /// is not stored.
+    CodeExposure { id: MessageId },
     /// What sending through the account accepts: DSN, REQUIRETLS, delayed
     /// release, priority, its size and recipient limits. SMTP accounts
     /// answer from what the server announced the last time the engine
@@ -224,6 +259,10 @@ pub enum Query {
     /// People whose name or address contains `query`, from every directory
     /// that answers. Empty when none is configured or none finds anyone.
     DirectorySearch { query: String },
+    /// S/MIME certificates the directories hold for `address` that mail to
+    /// it can be encrypted with. Reads the network; nothing is imported.
+    /// Empty when no directory that answers has one.
+    DiscoverCertificates { address: String },
     /// OpenPGP keys published for an address: Web Key Directory (the
     /// advanced, then the direct method), then each keyserver of
     /// [`Query::Keyservers`] in order. Reads the network; nothing is
@@ -319,6 +358,11 @@ pub enum Query {
     /// names. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
     /// for an account that is not a JMAP one.
     JmapAccounts { account: AccountId },
+    /// The messages the server holds for later of an `account` whose mailbox
+    /// is no longer available: nothing can cancel them or learn what becomes
+    /// of them. Empty while the mailbox is available. Answered with
+    /// [`Response::Outbox`]; see [`Command::OpenMailbox`].
+    StrandedOutgoing { account: AccountId },
     /// The principals (RFC 9670) a mailbox of the JMAP account can be shared
     /// with, whose ids are the identifiers of
     /// [`Query::MailboxAcl`] entries. Refused with
@@ -393,6 +437,21 @@ pub enum Query {
     NewMailSettings,
     /// Translates text segments with the requested translation provider.
     Translate(TranslationRequest),
+    /// The proxy [`ProxyMode::System`] follows, read from the system now.
+    /// Connections opened afterwards use what was found.
+    SystemProxy,
+    /// Looks up whether the DNS record of the identity's DKIM key
+    /// ([`DkimKeyConfig::record_name`]) can be found and publishes that key.
+    /// Fails for an identity without a key, and with
+    /// [`FailureKind::Unavailable`](crate::FailureKind) when the lookup gets
+    /// no answer.
+    DkimPublication { identity: IdentityId },
+    /// The quota roots of an IMAP account with every limit they hold, for
+    /// changing them with [`Command::SetQuota`]: unlike [`Query::Quota`], it
+    /// names the roots without a limit and the limits FluxMail has no name
+    /// for. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
+    /// for an account whose limits cannot be set.
+    QuotaRoots { account: AccountId },
 }
 
 /// The answer to a [`Query`].
@@ -439,6 +498,8 @@ pub enum Response {
     Vacation(Vacation),
     Quota(Vec<Quota>),
     ReceiptReport(Option<Report>),
+    ReceiptPending(bool),
+    CodeExposure(CodeExposure),
     SubmissionCapabilities(SubmissionCapabilities),
     ReceiptPolicy(ReceiptPolicy),
     MailboxAcl(Vec<AclEntry>),
@@ -446,6 +507,7 @@ pub enum Response {
     SmimeTrust(SmimeTrust),
     Directories(Vec<Directory>),
     DirectorySearch(Vec<DirectoryEntry>),
+    DiscoveredCertificates(Vec<DiscoveredCertificate>),
     DiscoveredKeys(Vec<DiscoveredKey>),
     AutocryptPreference(AutocryptPreference),
     EncryptionRecommendation(EncryptionRecommendation),
@@ -480,7 +542,15 @@ pub enum Response {
     ExportAccount(crate::ExportReport),
     ExportBackup(crate::BackupExport),
     NewMailSettings(crate::NewMailSettings),
+    SenderGroups(Vec<crate::SenderGroup>),
+    ScopePage(crate::ScopePage),
+    SenderCopies(crate::CorrespondencePage),
+    SenderPolicies(crate::SenderPolicies),
+    ScreenedSenders(Vec<crate::ScreenedSender>),
     Translate(TranslationResult),
+    SystemProxy(crate::SystemProxy),
+    DkimPublication(crate::DkimPublication),
+    QuotaRoots(Vec<crate::QuotaRoot>),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -498,6 +568,18 @@ pub enum Command {
         id: AccountId,
         settings: ServerSettings,
         secret: Option<String>,
+    },
+    /// As [`Command::ConfigureAccount`], for settings that open another
+    /// mailbox of the same login. `abandon` names the messages of
+    /// [`Query::StrandedOutgoing`] the person agreed to lose sight of: they
+    /// leave the outbox with the switch, and the server may still send them.
+    /// Refused with [`FailureKind::MailboxInUse`](crate::FailureKind) while
+    /// anything else waits for the old mailbox.
+    OpenMailbox {
+        id: AccountId,
+        settings: ServerSettings,
+        secret: Option<String>,
+        abandon: Vec<OutboxId>,
     },
     RemoveAccount {
         id: AccountId,
@@ -683,6 +765,54 @@ pub enum Command {
     Snooze {
         messages: Vec<MessageId>,
         until: Option<i64>,
+    },
+    /// Pins messages, or unpins them. Kept on this device only: it survives
+    /// restarts and follows a message to another folder. Announced with
+    /// [`Event::MessagesUpserted`].
+    SetPinned {
+        messages: Vec<MessageId>,
+        pinned: bool,
+    },
+    /// Sets messages aside: they leave their folder and every view but
+    /// [`MailView::SetAside`](crate::MailView::SetAside) and
+    /// [`MailView::Everything`](crate::MailView::Everything) until taken
+    /// back. Kept like a pin. Announced with [`Event::MessagesUpserted`]
+    /// and, when an unread count moved, [`Event::MailboxesChanged`].
+    SetAside {
+        messages: Vec<MessageId>,
+        aside: bool,
+    },
+    /// Mutes conversations, or ends that: mail that arrives in a muted one
+    /// is not announced with [`Event::NewMail`]. Its read state is left
+    /// alone. A conversation that merges with a muted one is muted.
+    MuteThreads {
+        threads: Vec<ThreadId>,
+        muted: bool,
+    },
+    /// Switches the screening of strangers. While on, mail that arrives in
+    /// an inbox from a sender who is in no address book, whom the person
+    /// never wrote to, who had not written before the switch and who was
+    /// not accepted is held ([`Screening::Held`](crate::Screening)) and not
+    /// announced as new. Mail that is there already stays. Switching it off
+    /// releases every held message. Answered with
+    /// [`Event::SenderPoliciesChanged`].
+    SetSenderScreening {
+        enabled: bool,
+    },
+    /// Decides about senders. Accepting one releases its held mail.
+    /// Blocking one moves its held mail and what arrives from now on to the
+    /// account's junk folder, without teaching the junk filter, or only out
+    /// of the inbox when the account has none. An address of the person's
+    /// own cannot be blocked: that refuses the whole command. Answered with
+    /// [`Event::SenderPoliciesChanged`].
+    DecideSenders {
+        senders: Vec<String>,
+        decision: crate::SenderDecision,
+    },
+    /// Takes back what was decided about senders. Answered with
+    /// [`Event::SenderPoliciesChanged`].
+    ForgetSenders {
+        senders: Vec<String>,
     },
     /// Appends the messages of `data` to the folder, with the read, answered,
     /// flagged, draft and forwarded state their `Status`, `X-Status` and
@@ -873,7 +1003,8 @@ pub enum Command {
         id: KeyId,
     },
     /// Stores a Sieve script on the account's ManageSieve server; makes it
-    /// the active one when `script.active`.
+    /// the active one when `script.active`, and otherwise leaves which one
+    /// is active as it was.
     PutSieveScript {
         account: AccountId,
         script: SieveScript,
@@ -1021,10 +1152,14 @@ pub enum Command {
     RemoveDirectory {
         id: DirectoryId,
     },
-    /// Looks `address` up in the directories for S/MIME certificates and
-    /// keeps the ones it finds as keys, so mail to it can be encrypted.
-    DiscoverCertificate {
+    /// Imports the certificate the directories hold for `address`
+    /// ([`Query::DiscoverCertificates`] lists them): looks the address up
+    /// again and keeps only the one with `fingerprint`, so mail to it can be
+    /// encrypted. Answered with [`Event::KeysChanged`]. Refused when the
+    /// directories no longer return it.
+    ImportDiscoveredCertificate {
         address: String,
+        fingerprint: String,
     },
     /// Imports the key a lookup found for `address` ([`Query::DiscoverKeys`]
     /// lists them): looks the address up again and keeps the key with
@@ -1152,11 +1287,14 @@ pub enum Command {
     },
     /// Sets the limits of a quota root of an IMAP account (`SETQUOTA`,
     /// RFC 9208): each resource in `limits` gets its limit, and a resource
-    /// the list leaves out loses the one it had. A root is named in the
-    /// [`Quota`]s of [`Query::Quota`]. Needs a server with QUOTA and the
-    /// right to administer it; a refusal comes back as the failure. The
-    /// server changes it at once; nothing is queued, so the account must be
-    /// reachable. Ask [`Query::Quota`] again for the new figures.
+    /// the list leaves out loses the one it had. A limit on a resource
+    /// [`QuotaResource`](crate::QuotaResource) has no name for stays as it
+    /// is; when the server does not tell which there are, nothing changes
+    /// and the command fails. The roots are those of [`Query::QuotaRoots`].
+    /// Needs a server with QUOTA and the right to administer it; a refusal
+    /// comes back as the failure. The server changes it at once; nothing is
+    /// queued, so the account must be reachable. Ask [`Query::QuotaRoots`]
+    /// again for the new figures.
     SetQuota {
         account: AccountId,
         root: String,
@@ -1462,8 +1600,12 @@ pub enum Command {
     /// searches (by name), keys, trust, proxy and new mail settings are
     /// added the same way, never removed. A backup of a higher format version
     /// is refused with [`FailureKind::Unsupported`](crate::FailureKind).
-    /// `secret_key_passphrase` opens the backup's secret keys. Answered with
-    /// [`Event::BackupRestored`] besides the events of each change.
+    /// `secret_key_passphrase` opens the backup's secret keys; one that does
+    /// not is refused with
+    /// [`FailureKind::WrongPassphrase`](crate::FailureKind) before anything
+    /// is restored. Answered with [`Event::BackupRestored`] besides the
+    /// events of each change, also when it stops midway: the command is then
+    /// answered `Ok`, and the report says what was done and why it stopped.
     RestoreBackup {
         data: Bytes,
         #[serde(default)]
@@ -1501,6 +1643,13 @@ pub enum Command {
     SetSiteIcons {
         enabled: bool,
     },
+    /// Ends the sign-in of the account that [`Command::Authorize`] or
+    /// [`Command::AuthorizeWithDeviceCode`] began, wherever it has got to:
+    /// whatever the person approves after this returns, the account keeps the
+    /// grant it had. Announces nothing, and does nothing without a sign-in.
+    CancelAuthorization {
+        account: AccountId,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -1533,7 +1682,9 @@ pub enum Event {
     /// client moved, saved or imported itself, or for messages the server
     /// already flags as read. Each message is also announced by
     /// [`Event::MessagesUpserted`], which comes first. A snooze that ends
-    /// announces its messages whatever folder they are in.
+    /// announces its messages whatever folder they are in. Nor is it sent
+    /// for mail in a [muted](Command::MuteThreads) conversation or from a
+    /// sender who is screened or blocked.
     NewMail {
         account: AccountId,
         messages: Vec<MessageId>,
@@ -1541,6 +1692,12 @@ pub enum Event {
         /// are among `messages` too.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         vip: Vec<MessageId>,
+        /// The messages a person seems to have written: those of
+        /// [`MailCategory::Primary`](crate::MailCategory::Primary), whatever
+        /// folder they are in. They are among `messages` too, and do not
+        /// depend on `vip`: a message can be in both lists.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        personal: Vec<MessageId>,
     },
     /// An account's junk filter after its switch moved or it learned from
     /// marked messages, replacing what was known of it.
@@ -1694,11 +1851,25 @@ pub enum Event {
     /// The retention policies after a change made here, replacing what was
     /// known.
     RetentionChanged(Vec<RetentionPolicy>),
+    /// What an import did, after the events of its messages: published
+    /// exactly once by each [`Command::ImportMessages`],
+    /// [`Command::ImportMaildir`] and [`Command::ImportMaildirTree`] that
+    /// is answered `Ok`, before the answer. An import that fails after it
+    /// stored or skipped a message is answered `Ok` too, with
+    /// [`ImportReport::failure`](crate::ImportReport) set, because its
+    /// messages stay. One that is refused or fails before that changed no
+    /// folder's mail: it is answered with the failure and publishes none.
+    MailImported(crate::ImportReport),
     /// What a restored backup did, after the events of its changes.
     BackupRestored(crate::RestoreReport),
     /// The new mail settings after a change made here, replacing what was
     /// known.
     NewMailSettingsChanged(crate::NewMailSettings),
+    /// The screening switch and the decisions about senders after a change,
+    /// replacing what was known.
+    SenderPoliciesChanged(crate::SenderPolicies),
+    /// The answer to [`Query::ScreenedSenders`] changed: ask again.
+    ScreenedSendersChanged,
     /// What the sender domain shows as its brand logo now (see
     /// [`Query::SenderLogos`]); `None`: none any more.
     SenderLogoChanged {
@@ -1971,6 +2142,10 @@ mod tests {
                 completed: None,
             }),
             tags: vec![TagId::new(4)],
+            pinned: true,
+            set_aside: true,
+            muted: true,
+            screening: crate::Screening::Held,
         }
     }
 
@@ -2172,7 +2347,8 @@ mod tests {
                 result: AuthVerdict::Fail,
                 reason: Some("body hash did not verify".to_owned()),
                 signed_headers: vec!["from".to_owned(), "subject".to_owned()],
-                body_length_limited: false,
+                body_length_limited: true,
+                unsigned_tail: true,
             }],
             arc: ArcResult {
                 result: AuthVerdict::Pass,
@@ -2193,6 +2369,7 @@ mod tests {
                     selector: Some("s1".to_owned()),
                 }],
                 dmarc: Some(AuthVerdict::Fail),
+                dmarc_domain: Some("example.org".to_owned()),
             }],
             dmarc: DmarcResult {
                 result: AuthVerdict::Pass,
@@ -2211,6 +2388,8 @@ mod tests {
                 spf_alignment: DmarcAlignment::Strict,
                 dkim_aligned: true,
                 spf_aligned: false,
+                unsigned_tail: true,
+                several_from: true,
             },
             spf: Some(SpfCheck {
                 result: SpfVerdict::Pass,
@@ -2220,6 +2399,7 @@ mod tests {
                 helo: Some("mail.example.org".to_owned()),
                 explanation: None,
             }),
+            arrived: false,
         }
     }
 
@@ -2325,6 +2505,9 @@ mod tests {
         round_trip(&Query::DkimKey {
             identity: IdentityId::new(2),
         });
+        round_trip(&Query::DkimPublication {
+            identity: IdentityId::new(2),
+        });
         round_trip(&Query::Attachment {
             message: id,
             part: PartId("1.2".to_owned()),
@@ -2394,7 +2577,18 @@ mod tests {
         round_trip(&Query::Rules { account });
         round_trip(&Query::Vacation { account });
         round_trip(&Query::Quota { account });
+        round_trip(&Query::QuotaRoots { account });
+        round_trip(&Response::QuotaRoots(vec![crate::QuotaRoot {
+            root: "user".to_owned(),
+            quotas: Vec::new(),
+            others: vec![crate::OtherQuota {
+                resource: "X-FILES".to_owned(),
+                used: 1,
+                limit: 2,
+            }],
+        }]));
         round_trip(&Query::JmapAccounts { account });
+        round_trip(&Query::StrandedOutgoing { account });
         round_trip(&Query::SharingPrincipals { account });
         round_trip(&Response::JmapAccounts(vec![crate::JmapAccount {
             id: "A2".to_owned(),
@@ -2422,6 +2616,7 @@ mod tests {
         round_trip(&Response::MailboxAcl(vec![AclEntry {
             identifier: "bob".to_owned(),
             rights: "lrs".to_owned(),
+            others: vec!["mayRename".to_owned()],
         }]));
         round_trip(&Response::MailboxAclRights(AclRights {
             required: "lr".to_owned(),
@@ -2454,6 +2649,8 @@ mod tests {
         });
         round_trip(&Command::ReportPhishing { messages: vec![id] });
         round_trip(&Query::ReceiptReport { message: id });
+        round_trip(&Query::ReceiptPending { message: id });
+        round_trip(&Query::CodeExposure { id });
         round_trip(&Query::SubmissionCapabilities { account });
         round_trip(&Query::ReceiptPolicy { account });
         round_trip(&Query::DiscoverOAuth {
@@ -2833,6 +3030,8 @@ mod tests {
             original_envelope_id: Some("msg-11".to_owned()),
         })));
         round_trip(&Response::ReceiptReport(None));
+        round_trip(&Response::ReceiptPending(true));
+        round_trip(&Response::CodeExposure(CodeExposure::Possible));
         round_trip(&Response::DiscoverOAuth(custom_oauth()));
         round_trip(&Response::Rules(rule_set()));
         round_trip(&Response::Vacation(vacation()));
@@ -2874,6 +3073,12 @@ mod tests {
                 id: account,
                 settings: ServerSettings::Gmail(GmailSettings::default()),
                 secret: None,
+            },
+            Command::OpenMailbox {
+                id: account,
+                settings: settings(),
+                secret: None,
+                abandon: vec![OutboxId::new(5)],
             },
             Command::RemoveAccount { id: account },
             Command::UpdateAccount {
@@ -3171,6 +3376,7 @@ mod tests {
                 account,
                 messages: vec![id],
                 vip: vec![id],
+                personal: vec![id],
             },
             Event::JunkFilterChanged(JunkFilter {
                 account,
@@ -3443,6 +3649,7 @@ mod tests {
             not_before: 1_700_000_000,
             not_after: 1_800_000_000,
             names: vec!["mail.example.com".to_owned()],
+            public_key_sha256: Some("CD".repeat(32)),
         }
     }
 
@@ -3481,6 +3688,22 @@ mod tests {
         round_trip(&Response::NetworkSettings(network_settings()));
         round_trip(&Response::NetworkSettings(NetworkSettings::default()));
         round_trip(&Response::ServerCertificate(vec![certificate()]));
+        round_trip(&Query::SystemProxy);
+        round_trip(&Response::SystemProxy(crate::SystemProxy {
+            source: crate::SystemProxySource::Environment,
+            proxies: vec![crate::SystemProxyEntry {
+                traffic: crate::ProxyTraffic::All,
+                kind: crate::ProxyKind::Socks5,
+                host: "127.0.0.1".to_owned(),
+                port: 7890,
+            }],
+            exceptions: vec!["*.local".to_owned()],
+            script_ignored: true,
+            detection_ignored: false,
+            problem: Some(crate::SystemProxyProblem::UnusableVariable(
+                "ALL_PROXY".to_owned(),
+            )),
+        }));
         for command in [
             Command::SetProxy { proxy: None },
             Command::SetProxy {
@@ -3613,6 +3836,19 @@ mod tests {
             name: "Ada Lovelace".to_owned(),
             address: "ada@example.com".to_owned(),
         }]));
+        round_trip(&Query::DiscoverCertificates {
+            address: "ada@example.com".to_owned(),
+        });
+        round_trip(&Response::DiscoveredCertificates(vec![
+            DiscoveredCertificate {
+                fingerprint: "AB".repeat(32),
+                subject: "Ada Lovelace".to_owned(),
+                addresses: vec!["ada@example.com".to_owned()],
+                not_before: 1,
+                not_after: Some(2),
+                encrypted: true,
+            },
+        ]));
         let commands = [
             Command::AddSmimeAuthority {
                 pem: "-----BEGIN CERTIFICATE-----".to_owned(),
@@ -3644,8 +3880,9 @@ mod tests {
             Command::RemoveDirectory {
                 id: DirectoryId::new(3),
             },
-            Command::DiscoverCertificate {
+            Command::ImportDiscoveredCertificate {
                 address: "ada@example.com".to_owned(),
+                fingerprint: "AB".repeat(32),
             },
         ];
         for command in &commands {
@@ -4072,6 +4309,9 @@ mod tests {
             MailView::Category(MailCategory::Primary),
             MailView::Category(MailCategory::Forums),
             MailView::Tag(TagId::new(3)),
+            MailView::Pinned,
+            MailView::SetAside,
+            MailView::Screened,
         ] {
             round_trip(&Query::Messages {
                 scope: MessageScope::View(view),
@@ -4308,7 +4548,7 @@ mod tests {
         }));
         round_trip(&Response::ExportBackup(BackupExport {
             data: Bytes(b"{}".to_vec()),
-            warnings: Vec::new(),
+            issues: Vec::new(),
         }));
         round_trip(&Response::NewMailSettings(NewMailSettings::default()));
         round_trip(&Command::ImportMaildir {
@@ -4357,6 +4597,14 @@ mod tests {
             logo: None,
         });
         round_trip(&Event::BackupRestored(RestoreReport::default()));
+        round_trip(&Event::MailImported(crate::ImportReport {
+            account,
+            mailbox: Some(mailbox),
+            stored: 2,
+            skipped: 1,
+            unconfirmed: 1,
+            failure: None,
+        }));
         round_trip(&Event::NewMailSettingsChanged(NewMailSettings {
             folders: vec![MailboxNotify {
                 mailbox,
@@ -4367,16 +4615,134 @@ mod tests {
     }
 
     #[test]
-    fn new_mail_without_vip_senders_omits_the_list_and_reads_without_it() {
+    fn screening_marks_and_sender_groups_round_trip() {
+        use crate::{
+            ScreenedSender, SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping,
+            SenderPolicies,
+        };
+        let policies = SenderPolicies {
+            screening: true,
+            accepted: vec!["ada@example.com".to_owned()],
+            blocked: vec!["spam@example.org".to_owned()],
+        };
+        round_trip(&Query::SenderGroups {
+            scope: MessageScope::Role(MailboxRole::Inbox),
+            by: SenderGrouping::Domain,
+            before: Some(SenderGroupCursor {
+                date: 5,
+                message: MessageId::new(9),
+            }),
+            limit: 20,
+        });
+        round_trip(&Query::SenderPolicies);
+        round_trip(&Query::ScreenedSenders);
+        let after = Some(crate::CorrespondenceCursor {
+            date: 5,
+            id: MessageId::new(9),
+        });
+        for pick in [
+            crate::ScopePick::All,
+            crate::ScopePick::Pinned,
+            crate::ScopePick::Group {
+                by: SenderGrouping::Sender,
+                key: "ada@example.com".to_owned(),
+            },
+        ] {
+            round_trip(&Query::ScopePage(crate::ScopePageRequest {
+                scope: MessageScope::Role(MailboxRole::Inbox),
+                pick,
+                after,
+                limit: 20,
+                counted: true,
+            }));
+        }
+        round_trip(&Query::SenderCopies(crate::SenderCopies {
+            senders: vec!["ada@example.com".to_owned()],
+            role: MailboxRole::Inbox,
+            after,
+            limit: 20,
+        }));
+        round_trip(&Response::ScopePage(crate::ScopePage {
+            messages: vec![summary()],
+            next: after,
+            counts: Some(crate::ScopeCounts {
+                total: 3,
+                unread: 1,
+                highest: Some(MessageId::new(9)),
+            }),
+        }));
+        round_trip(&Response::SenderCopies(crate::CorrespondencePage {
+            messages: vec![summary()],
+            next: None,
+        }));
+        round_trip(&Response::SenderGroups(vec![SenderGroup {
+            key: "example.org".to_owned(),
+            name: "example.org".to_owned(),
+            total: 3,
+            unread: 1,
+            highest: MessageId::new(9),
+            latest: summary(),
+        }]));
+        round_trip(&Response::SenderPolicies(policies.clone()));
+        round_trip(&Response::ScreenedSenders(vec![ScreenedSender {
+            address: "bob@example.org".to_owned(),
+            name: "Bob".to_owned(),
+            count: 2,
+            latest: summary(),
+        }]));
+        let messages = vec![MessageId::new(9)];
+        round_trip(&Command::SetPinned {
+            messages: messages.clone(),
+            pinned: true,
+        });
+        round_trip(&Command::SetAside {
+            messages,
+            aside: true,
+        });
+        round_trip(&Command::MuteThreads {
+            threads: vec![ThreadId::new(4)],
+            muted: true,
+        });
+        round_trip(&Command::SetSenderScreening { enabled: true });
+        for decision in [SenderDecision::Accept, SenderDecision::Block] {
+            round_trip(&Command::DecideSenders {
+                senders: vec!["bob@example.org".to_owned()],
+                decision,
+            });
+        }
+        round_trip(&Command::ForgetSenders {
+            senders: vec!["bob@example.org".to_owned()],
+        });
+        round_trip(&Event::SenderPoliciesChanged(policies));
+        round_trip(&Event::ScreenedSendersChanged);
+    }
+
+    #[test]
+    fn a_summary_without_the_local_marks_reads_as_unmarked() {
+        let mut json = serde_json::to_value(summary()).unwrap();
+        for name in ["pinned", "set_aside", "muted", "screening"] {
+            assert!(json.as_object_mut().unwrap().remove(name).is_some());
+        }
+        let read: MessageSummary = serde_json::from_value(json).unwrap();
+        assert!(!read.pinned && !read.set_aside && !read.muted);
+        assert_eq!(read.screening, crate::Screening::Clear);
+    }
+
+    #[test]
+    fn new_mail_with_nothing_marked_omits_the_lists_and_reads_without_them() {
         let event = Event::NewMail {
             account: AccountId::new(1),
             messages: vec![MessageId::new(2)],
             vip: Vec::new(),
+            personal: Vec::new(),
         };
         let json = serde_json::to_string(&event).unwrap();
-        assert!(!json.contains("vip"), "{json}");
+        assert!(
+            !json.contains("vip") && !json.contains("personal"),
+            "{json}"
+        );
         assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), event);
-        // A client from before the list existed sent none.
+        // An engine from before the lists existed sent none.
         let old = r#"{"type":"new_mail","data":{"account":1,"messages":[2]}}"#;
         assert_eq!(serde_json::from_str::<Event>(old).unwrap(), event);
     }

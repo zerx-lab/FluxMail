@@ -10,7 +10,13 @@ use std::rc::Rc;
 use fluxmail_proto::{Auth, EmailAddress, ServerSettings};
 use nsh_core::prelude::*;
 
-use super::server_settings::{Feedback, Fields, server_sections};
+use super::{
+    accounts::{
+        organization::{Organization, organization_fields, signed_in_at},
+        sign_in::sign_in_panel,
+    },
+    server_settings::{Feedback, Fields, server_sections},
+};
 use crate::{
     i18n::tr,
     store::{AccountSetup, AddMethod, Attempt, Message, SetupEnd, Store},
@@ -80,6 +86,8 @@ pub(super) struct Draft {
     /// What the last lookup for `checked` found.
     discovered: Stored<Vec<ServerSettings>>,
     servers: Fields,
+    /// The organization's sign-in, in place of a password.
+    organization: Organization,
     /// The second step, or `None` on the first.
     setup: Signal<Option<Setup>>,
     /// Whether the password servers show under their summary.
@@ -107,6 +115,7 @@ impl Draft {
             checked: signal(None),
             discovered: stored(Vec::new()),
             servers: Fields::blank(),
+            organization: Organization::new(),
             setup: signal(None),
             servers_open: signal(false),
             error: signal(None),
@@ -163,11 +172,16 @@ impl Draft {
                     "accounts.add.discard",
                 )
                 .await;
+                if answer == Ok(true) {
+                    // `asking` stays set: nothing may start any more while
+                    // the dialog leaves.
+                    self.cancel();
+                    dismiss();
+                    return;
+                }
                 self.asking.replace(false);
-                match answer {
-                    Ok(true) => dismiss(),
-                    Ok(false) => {}
-                    Err(message) => self.error.set(Some(message)),
+                if let Err(message) = answer {
+                    self.error.set(Some(message));
                 }
             });
         });
@@ -281,6 +295,50 @@ impl Draft {
         });
     }
 
+    /// Reads the organization's sign-in server, then signs in there.
+    fn sign_in_at_organization(self, address: EmailAddress, on_added: Rc<dyn Fn()>) {
+        let settings = match self.servers.read_servers(None) {
+            Ok(settings) => settings,
+            Err(feedback) => {
+                batch(|| {
+                    self.servers_open.set(true);
+                    self.error.set(Some(field_message(feedback)));
+                });
+                return;
+            }
+        };
+        let issuer = match self.organization.issuer() {
+            Ok(issuer) => issuer,
+            Err(message) => {
+                self.error.set(Some(message));
+                return;
+            }
+        };
+        batch(|| {
+            self.error.set(None);
+            self.work.set(Work::Finding);
+        });
+        let store = self.store;
+        store.run_operation(async move {
+            let found = store.discover_oauth(issuer).await;
+            if !self.owner.is_live() {
+                return;
+            }
+            self.work.set(Work::Idle);
+            match found.and_then(|server| self.organization.register(server)) {
+                Ok(server) => self.sign_in(
+                    address,
+                    AccountSetup::Servers {
+                        settings: signed_in_at(settings, server),
+                        secret: None,
+                    },
+                    on_added,
+                ),
+                Err(message) => self.error.set(Some(message)),
+            }
+        });
+    }
+
     /// The second step's commit: adds the account with its servers.
     fn add(self, on_added: Rc<dyn Fn()>) {
         if self.work.get_untracked() != Work::Idle {
@@ -291,6 +349,10 @@ impl Draft {
         else {
             return;
         };
+        if matches!(setup, Setup::Servers { .. }) && self.organization.chosen.get_untracked() {
+            self.sign_in_at_organization(address, on_added);
+            return;
+        }
         let draft = match setup {
             Setup::Servers { .. } => self
                 .servers
@@ -332,7 +394,27 @@ impl Draft {
         );
     }
 
+    /// Changes between a password and the organization's sign-in. The secret
+    /// of the way left behind goes.
+    fn switch_way(self) {
+        batch(|| {
+            self.edited();
+            if self.organization.chosen.get_untracked() {
+                self.organization.forget_secret();
+            } else {
+                self.servers.password.set(String::new());
+            }
+            self.organization.chosen.update(|chosen| *chosen = !*chosen);
+        });
+    }
+
     fn sign_in(self, address: EmailAddress, setup: AccountSetup, on_added: Rc<dyn Fn()>) {
+        // A lookup ended while the person is asked about discarding the
+        // draft: nothing starts behind the question. The form stays ready
+        // for them to go on.
+        if self.asking.get() {
+            return;
+        }
         let attempt = Attempt::new(address);
         self.attempt.replace(Some(attempt.clone()));
         batch(|| {
@@ -406,6 +488,21 @@ fn on_press(action: &Rc<dyn Fn()>) -> impl Fn() + 'static {
     move || action()
 }
 
+/// What the sign-in under way asks of the person; the form's own Cancel
+/// ends it.
+fn sign_in_step(draft: Draft) -> impl IntoElement {
+    sign_in_panel(
+        draft.store,
+        move || {
+            if draft.work.get() != Work::SigningIn {
+                return None;
+            }
+            draft.store.attempt_step(&draft.attempt.get()?)
+        },
+        None,
+    )
+}
+
 /// The step's way out: back, or ending the sign-in while one runs.
 fn leave_button(draft: Draft, on_back: impl Fn() + Copy + 'static) -> impl IntoElement {
     when(
@@ -452,6 +549,7 @@ fn address_step(
                 .on_edit(edited)
                 .on_submit(on_press(&proceed)),
         )
+        .child(sign_in_step(draft))
         .child(when(
             move || draft.error.with(Option::is_some),
             move || ui::inline_error(shown(draft.error)),
@@ -544,13 +642,56 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
             } else {
                 sections().into_element()
             };
+            let chosen = draft.organization.chosen;
+            let submit = Rc::clone(&add);
+            let password = move || {
+                view()
+                    .gap_2()
+                    .child(
+                        ui::text_field("accounts.server.password", draft.servers.password)
+                            .masked()
+                            .auto_focus()
+                            .disabled(busy)
+                            .on_edit(edited)
+                            .on_submit(on_press(&submit)),
+                    )
+                    .child(ui::note(tr("accounts.add.app_password")))
+            };
+            let submit = Rc::clone(&add);
             let body = view()
                 .gap_4()
                 .child(
-                    view()
-                        .gap_2()
-                        .child(password("accounts.server.password"))
-                        .child(ui::note(tr("accounts.add.app_password"))),
+                    when(
+                        move || chosen.get(),
+                        move || {
+                            let submit = Rc::clone(&submit);
+                            organization_fields(
+                                draft.organization,
+                                move || draft.servers.hosts(),
+                                busy,
+                                edited,
+                                move || submit(),
+                            )
+                        },
+                    )
+                    .otherwise(password),
+                )
+                .child(
+                    ui::sized_icon_label_button(
+                        Variant::Ghost,
+                        ui::ButtonSize::Sm,
+                        Icon::SignIn,
+                        move || {
+                            if chosen.get() {
+                                nsh_core::t!("accounts.organization.use_password")
+                            } else {
+                                nsh_core::t!("accounts.organization.use")
+                            }
+                        },
+                    )
+                    .self_start()
+                    .disabled(busy)
+                    .on_press(move || draft.switch_way()),
                 )
                 .child(servers);
             (note, body.into_element(), "accounts.form.add")
@@ -597,6 +738,7 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
         .gap_4()
         .child(identity(draft))
         .child(ui::note(tr(note)))
+        .child(sign_in_step(draft))
         .child(body);
     view()
         .max_h(move || px((window().height.0 - 112.0).clamp(0.0, 620.0)))
@@ -615,6 +757,9 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
                     move || draft.error.with(Option::is_some),
                     move || ui::inline_error(shown(draft.error)),
                 ))
+                .child(dynamic(move || {
+                    ui::certificate_button(draft.store, &draft.error.get()?)
+                }))
                 .child(
                     view()
                         .flex_row()

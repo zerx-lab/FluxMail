@@ -6,7 +6,7 @@ use std::{cell::OnceCell, collections::HashMap};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fluxmail_engine::{DkimSigner, MailAuthError, RemoteError};
-use fluxmail_proto::{AuthVerdict, DkimAlgorithm, DkimSignatureResult};
+use fluxmail_proto::{AuthVerdict, DkimAlgorithm, DkimPublication, DkimSignatureResult};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use rsa::{
     Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey,
@@ -120,10 +120,8 @@ impl<'a> Keys<'a> {
         }
         if !self.answers.contains_key(&name) {
             if self.answers.len() >= self.budget {
-                return Err(Refusal::new(
-                    AuthVerdict::TempError,
-                    "too many key lookups for one message",
-                ));
+                // No lookup failed, so asking again changes nothing.
+                return Err(Refusal::neutral("too many key lookups for one message"));
             }
             let answer = self.dns.txt(&name);
             self.answers.insert(name.clone(), answer);
@@ -304,16 +302,10 @@ impl<'a> Signature<'a> {
     }
 }
 
-/// Checks a key record (RFC 6376 §3.6.1) and `signature` over `digest`
-/// with it. `subdomain_identity` is whether the signature names an identity
-/// below its domain, which a `t=s` key forbids.
-pub(crate) fn check_key(
-    record: &str,
-    algorithm: Algorithm,
-    signature: &[u8],
-    digest: [u8; 32],
-    subdomain_identity: bool,
-) -> Result<(), Refusal> {
+/// The key type and the public key of a key record (RFC 6376 §3.6.1) that
+/// may check mail signatures. `subdomain_identity` is whether the signature
+/// names an identity below its domain, which a `t=s` key forbids.
+fn public_key(record: &str, subdomain_identity: bool) -> Result<(&str, Vec<u8>), Refusal> {
     let key = tags(record.as_bytes()).ok_or_else(|| Refusal::perm("malformed key record"))?;
     if key.get("v").is_some_and(|version| {
         version.value != "DKIM1" || key.values().any(|tag| tag.start < version.start)
@@ -338,7 +330,33 @@ pub(crate) fn check_key(
         Some(value) => decode(value).ok_or_else(|| Refusal::perm("malformed public key"))?,
         None => return Err(Refusal::perm("the key record has no public key")),
     };
-    let verified = match (algorithm, get(&key, "k").unwrap_or("rsa")) {
+    Ok((get(&key, "k").unwrap_or("rsa"), public))
+}
+
+/// Whether `records`, what DNS holds at the key's name, publish the key of
+/// `own`, the record made for it. Receivers accept one record per name only.
+pub(crate) fn publication(records: &[String], own: &str) -> DkimPublication {
+    match records {
+        [] => DkimPublication::Missing,
+        [record] => match (public_key(record, false), public_key(own, false)) {
+            (Ok(found), Ok(own)) if found == own => DkimPublication::Published,
+            _ => DkimPublication::Different,
+        },
+        _ => DkimPublication::Different,
+    }
+}
+
+/// Checks a key record and `signature` over `digest` with it; see
+/// [`public_key`].
+pub(crate) fn check_key(
+    record: &str,
+    algorithm: Algorithm,
+    signature: &[u8],
+    digest: [u8; 32],
+    subdomain_identity: bool,
+) -> Result<(), Refusal> {
+    let (kind, public) = public_key(record, subdomain_identity)?;
+    let verified = match (algorithm, kind) {
         (Algorithm::Ed25519, "ed25519") => UnparsedPublicKey::new(&ED25519, public)
             .verify(&digest, signature)
             .is_ok(),
@@ -384,6 +402,17 @@ impl Bodies {
         };
         *cache.get_or_init(|| canon::body_hash(body, signature.body_canon, None))
     }
+
+    /// Whether the signed octets are the whole canonical body.
+    fn covered(&self, body: &[u8], signature: &Signature<'_>) -> bool {
+        let whole = match signature.body_canon {
+            Canonicalization::Simple => &self.simple,
+            Canonicalization::Relaxed => &self.relaxed,
+        };
+        signature.length.is_none()
+            || *whole.get_or_init(|| canon::body_hash(body, signature.body_canon, None))
+                == Some(signature.body_hash)
+    }
 }
 
 /// Checks the `DKIM-Signature` fields of `message` that `wanted` selects,
@@ -401,15 +430,20 @@ pub(crate) fn verify(
         if !field.is("DKIM-Signature") {
             continue;
         }
+        let mut covered = false;
         let outcome = match Signature::parse(field, Kind::Dkim) {
             Err(refusal) => Err(refusal),
             Ok(signature) if !wanted(&signature) => continue,
             Ok(_) if checked.len() == MAX_SIGNATURES => {
                 Err(Refusal::neutral("too many signatures on the message"))
             }
-            Ok(signature) => check(message, index, &signature, now, keys, &bodies),
+            Ok(signature) => {
+                covered = bodies.covered(message.body, &signature);
+                check(message, index, &signature, now, keys, &bodies)
+            }
         };
         let mut result = describe(field);
+        result.unsigned_tail &= !covered;
         let error = match outcome {
             Ok(()) => {
                 result.result = AuthVerdict::Pass;
@@ -468,6 +502,7 @@ fn describe(field: &Header<'_>) -> DkimSignatureResult {
         reason: None,
         signed_headers,
         body_length_limited: tags.contains_key("l"),
+        unsigned_tail: tags.contains_key("l"),
     }
 }
 

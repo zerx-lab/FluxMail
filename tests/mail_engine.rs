@@ -198,6 +198,8 @@ fn sender_card_saves_the_exact_address_and_reopens_correspondence() -> Result<()
     let mut app = desktop(dir.path());
     app.wait_for("Observation planned.")?;
     app.press("role:button[Observatory <observatory@example.org>]")?;
+    // Offered once the contacts have been looked through.
+    app.wait_for("role:button[Save contact…]")?;
     app.press("role:button[Save contact…]")?;
     app.press("role:button[Save contact]")?;
     app.wait_for_gone("role:button[Save contact]", GONE)?;
@@ -757,6 +759,10 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
         "This message is marked as phishing. Avoid clicking links or opening attachments.",
     )
     .unwrap();
+    // The warning folds what matters less, once the body has been read.
+    app.wait_for("id:reader-more-notices").unwrap();
+    assert!(!app.shows("Blocked 2 remote items"));
+    app.press("id:reader-more-notices").unwrap();
     app.wait_for("Blocked 2 remote items").unwrap();
     app.wait_for("id:reader-html").unwrap();
     assert!(
@@ -1016,8 +1022,12 @@ fn view_from_list_layout_reopens_the_moved_message_in_its_own_tab() -> Result<()
     app.wait_for("Meet tomorrow.")?;
     app.wait_for("role:button[Not spam]")?;
     app.press("role:button[Close Meeting]")?;
-    app.wait_for("Meeting")?;
-    app.wait_for("Spam 56")
+    app.wait_for_gone("role:tab[Meeting]", GONE)?;
+    // The message sorts just past the first page. It stays on top until the
+    // next page loads, or the list centers its row there. Either way the
+    // message and this neighbor show.
+    app.wait_for("id:pane-mailbox >> text:Meeting")?;
+    app.wait_for("Spam 49")
 }
 
 #[test]
@@ -1458,6 +1468,8 @@ fn loading_remote_images_once_updates_the_translation_but_not_the_next_view() ->
     app.press("role:button[More reading options]")?;
     app.press("Translate this message")?;
     app.wait_for("id:pane-reader >> role:header[[en] Weekly chart]")?;
+    app.wait_for("id:reader-more-notices")?;
+    app.press("id:reader-more-notices")?;
     app.press("role:button[Load once]")?;
     // A translated copy of the blocked document would still contain only
     // placeholders. The authorized document must strip the real tracking pixel.

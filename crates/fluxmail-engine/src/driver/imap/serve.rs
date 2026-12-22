@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::SearchCriteria;
-use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota};
+use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, QuotaRoot};
 
 use super::{structure, sync};
 use crate::driver::{Reply, Request, text_of};
@@ -48,18 +48,19 @@ pub(super) fn answer(
             criteria,
             limit,
         } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
-        Request::Quota => quota(session, ctx).map(Reply::Quotas),
+        Request::Quota => quota_roots(session, ctx)
+            .map(|roots| Reply::Quotas(roots.into_iter().flat_map(|root| root.quotas).collect())),
+        Request::QuotaRoots => quota_roots(session, ctx).map(Reply::QuotaRoots),
         // The engine refuses these before they reach IMAP: rules are hosted
         // by Sieve scripts off this connection, or by the engine itself.
         Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
             Err(unsupported("IMAP does not serve this request"))
         }
         // An IMAP account has no server identities to write to, and no
-        // session of accounts or principals to read.
+        // principals to read.
         Request::UpdateIdentity(_)
         | Request::CreateIdentity(_)
         | Request::DestroyIdentity { .. }
-        | Request::SessionAccounts
         | Request::Principals => Err(unsupported("IMAP does not serve this request")),
         // The engine refuses these before they reach IMAP (`driver::lacks`).
         Request::SetFocused { .. } | Request::KeywordColors | Request::SetKeywordColor { .. } => {
@@ -607,14 +608,14 @@ fn store_hits(
     Ok(())
 }
 
-/// The account's quotas under every quota root a mailbox names: the
-/// inbox's first (its refusal is the answer), then each other stored
-/// mailbox's. A root several mailboxes share is reported once.
-fn quota(session: &mut dyn MailSession, ctx: &Ctx<'_>) -> Result<Vec<Quota>, Error> {
+/// Every quota root a mailbox names: the inbox's first (its refusal is the
+/// answer), then each other stored mailbox's. A root several mailboxes
+/// share is reported once.
+fn quota_roots(session: &mut dyn MailSession, ctx: &Ctx<'_>) -> Result<Vec<QuotaRoot>, Error> {
     if !session.features().quota {
         return Err(unsupported("the server does not offer QUOTA"));
     }
-    let mut quotas = session.quota("INBOX")?;
+    let mut roots = session.quota_roots("INBOX")?;
     let others: Vec<String> = ctx
         .lock()?
         .mailboxes(Some(ctx.account))?
@@ -628,14 +629,11 @@ fn quota(session: &mut dyn MailSession, ctx: &Ctx<'_>) -> Result<Vec<Quota>, Err
         .map(|stored| stored.remote)
         .collect();
     for remote in others {
-        match session.quota(&remote) {
+        match session.quota_roots(&remote) {
             Ok(found) => {
-                for quota in found {
-                    if !quotas
-                        .iter()
-                        .any(|known| known.root == quota.root && known.resource == quota.resource)
-                    {
-                        quotas.push(quota);
+                for root in found {
+                    if !roots.iter().any(|known| known.root == root.root) {
+                        roots.push(root);
                     }
                 }
             }
@@ -650,7 +648,7 @@ fn quota(session: &mut dyn MailSession, ctx: &Ctx<'_>) -> Result<Vec<Quota>, Err
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(quotas)
+    Ok(roots)
 }
 
 /// Finds the members of the conversation of the stored messages with these

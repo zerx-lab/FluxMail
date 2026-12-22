@@ -1,0 +1,354 @@
+//! The disk side of transfers. Everything here blocks: the store runs it off
+//! the engine thread.
+
+use std::{
+    ffi::OsStr,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use fluxmail_proto::{Bytes, EmailAddress, MessageFormat};
+use serde::{Deserialize, de::IgnoredAny};
+
+use super::Message;
+
+/// The newest backup layout this app reads, as the engine's own.
+const BACKUP_FORMAT: u32 = 1;
+
+/// A settings backup is small; a larger file is not one.
+const MAX_BACKUP: u64 = 256 * 1024 * 1024;
+
+/// A mail file is read whole before the engine takes it.
+const MAX_MAIL_FILE: u64 = 1024 * 1024 * 1024;
+
+/// A backup file the person chose, with what it holds.
+#[derive(Clone, PartialEq)]
+pub(crate) struct BackupFile {
+    pub(super) data: Bytes,
+    pub(crate) name: String,
+    pub(crate) accounts: Vec<EmailAddress>,
+    pub(crate) contacts: usize,
+    pub(crate) saved_searches: usize,
+    pub(crate) rules: usize,
+    pub(crate) keys: usize,
+    /// Whether some key needs the backup's passphrase.
+    pub(crate) secret_keys: bool,
+}
+
+/// One file of mail, read and checked.
+pub(super) struct MailFile {
+    pub(super) format: MessageFormat,
+    pub(super) data: Bytes,
+    pub(super) messages: u32,
+}
+
+pub(super) fn failed(error: io::Error) -> Message {
+    Message::Unavailable(error.to_string())
+}
+
+/// The hidden file beside `target` that is filled before it takes the
+/// target's place, so a failure leaves an existing file as it was.
+pub(super) fn stage(target: &Path) -> Result<PathBuf, Message> {
+    let name = target
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or(Message::Label("data.path_unsupported"))?;
+    let staged = target.with_file_name(format!(".{name}.partial"));
+    match fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(error)),
+        _ => Ok(staged),
+    }
+}
+
+/// Puts a filled `staged` file at `target`.
+pub(super) fn commit(staged: &Path, target: &Path) -> Result<(), Message> {
+    fs::rename(staged, target).map_err(|error| {
+        discard(staged);
+        failed(error)
+    })
+}
+
+/// Removes what an unfinished export left.
+pub(super) fn discard(path: &Path) {
+    let removed = if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    if let Err(error) = removed
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("cannot remove an unfinished export: {error}");
+    }
+}
+
+/// Writes `data` to `target`, readable by its owner only: a backup or an
+/// exported key may hold secrets.
+pub(crate) fn write_private(target: &Path, data: &[u8]) -> Result<(), Message> {
+    let staged = stage(target)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&staged).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        discard(&staged);
+        return Err(failed(error));
+    }
+    commit(&staged, target)
+}
+
+/// Makes a folder of its own for an export below `parent`: `name`, or the
+/// first free `name 2`, `name 3`.
+pub(super) fn new_folder(parent: &Path, name: &str) -> Result<PathBuf, Message> {
+    let mut path = parent.join(name);
+    for index in 2_u32.. {
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                path = parent.join(format!("{name} {index}"));
+            }
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    Err(failed(io::ErrorKind::AlreadyExists.into()))
+}
+
+/// The bytes `path` takes, everything below a folder included.
+pub(super) fn size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| size(&entry.path()))
+        .fold(0, u64::saturating_add)
+}
+
+/// Reads a regular file of at most `limit` bytes. `temporary` files are the
+/// app's own copies from a phone's picker and go once read.
+fn read(
+    path: &Path,
+    limit: u64,
+    too_large: &'static str,
+    temporary: bool,
+) -> Result<Vec<u8>, Message> {
+    let read = fs::metadata(path).map_err(failed).and_then(|meta| {
+        // Opening a pipe would wait for a writer.
+        if !meta.is_file() {
+            Err(Message::Label("data.not_a_file"))
+        } else if meta.len() > limit {
+            Err(Message::Label(too_large))
+        } else {
+            fs::read(path).map_err(failed)
+        }
+    });
+    if temporary && let Err(error) = fs::remove_file(path) {
+        log::warn!("cannot remove the picker's copy of a file: {error}");
+    }
+    read
+}
+
+pub(super) fn read_mail(path: &Path, temporary: bool) -> Result<MailFile, Message> {
+    let data = read(path, MAX_MAIL_FILE, "data.import.too_large", temporary)?;
+    let extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mbox = match extension.as_str() {
+        "eml" => false,
+        "mbox" | "mbx" => true,
+        _ => data.starts_with(b"From "),
+    };
+    if data.trim_ascii().is_empty() {
+        return Err(Message::Label("data.import.empty"));
+    }
+    let messages = if mbox { count_mbox(&data)? } else { 1 };
+    Ok(MailFile {
+        format: if mbox {
+            MessageFormat::Mbox
+        } else {
+            MessageFormat::Eml
+        },
+        data: Bytes(data),
+        messages,
+    })
+}
+
+/// How many messages the engine finds in an mbox file: each starts, after a
+/// blank line, with `From `, a sender and a date.
+fn count_mbox(data: &[u8]) -> Result<u32, Message> {
+    let mut messages = 0_u32;
+    let mut after_blank = true;
+    for line in data.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if after_blank && is_separator(line) {
+            messages = messages.saturating_add(1);
+        } else if messages == 0 && !line.is_empty() {
+            return Err(Message::Label("data.import.not_mbox"));
+        }
+        after_blank = line.is_empty();
+    }
+    Ok(messages)
+}
+
+fn is_separator(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"From ") else {
+        return false;
+    };
+    let mut parts = rest.splitn(2, |byte| *byte == b' ');
+    parts.next().is_some_and(|sender| !sender.is_empty())
+        && parts.next().is_some_and(|date| date.contains(&b':'))
+}
+
+/// How many messages the Maildir at `path` holds; `None` when it has
+/// neither `cur` nor `new`.
+fn maildir_messages(path: &Path) -> Result<Option<u32>, Message> {
+    let mut messages = None;
+    for part in ["cur", "new"] {
+        let entries = match fs::read_dir(path.join(part)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(failed(error)),
+        };
+        let mut count = messages.unwrap_or(0_u32);
+        for entry in entries {
+            let entry = entry.map_err(failed)?;
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if !hidden && !entry.file_type().map_err(failed)?.is_dir() {
+                count = count.saturating_add(1);
+            }
+        }
+        messages = Some(count);
+    }
+    Ok(messages)
+}
+
+/// The messages an import of one Maildir brings; a folder that is none, or
+/// an empty one, is refused.
+pub(super) fn count_maildir(path: &Path) -> Result<u32, Message> {
+    match maildir_messages(path)? {
+        None => Err(Message::Label("data.import.not_maildir")),
+        Some(0) => Err(Message::Label("data.import.empty")),
+        Some(messages) => Ok(messages),
+    }
+}
+
+/// As [`count_maildir`] for a whole account: the root and each `.Folder`
+/// below it.
+pub(super) fn count_maildir_tree(path: &Path) -> Result<u32, Message> {
+    let mut total = maildir_messages(path)?;
+    for entry in fs::read_dir(path).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        if entry.file_name().to_string_lossy().starts_with('.')
+            && entry.file_type().map_err(failed)?.is_dir()
+            && let Some(messages) = maildir_messages(&entry.path())?
+        {
+            total = Some(total.unwrap_or(0).saturating_add(messages));
+        }
+    }
+    match total {
+        None => Err(Message::Label("data.import.not_maildir")),
+        Some(0) => Err(Message::Label("data.import.empty")),
+        Some(messages) => Ok(messages),
+    }
+}
+
+/// Only the version, read first: a newer layout is told apart from a file
+/// that is no backup.
+#[derive(Deserialize)]
+struct Version {
+    format: u32,
+}
+
+#[derive(Deserialize)]
+struct Contents {
+    #[serde(default)]
+    accounts: Vec<AccountEntry>,
+    #[serde(default)]
+    contacts: Vec<IgnoredAny>,
+    #[serde(default)]
+    saved_searches: Vec<IgnoredAny>,
+    #[serde(default)]
+    keys: Vec<KeyEntry>,
+}
+
+#[derive(Deserialize)]
+struct AccountEntry {
+    address: EmailAddress,
+    #[serde(default)]
+    rules: Option<Vec<IgnoredAny>>,
+}
+
+#[derive(Deserialize)]
+struct KeyEntry {
+    #[serde(default)]
+    secret: bool,
+}
+
+pub(super) fn read_backup(path: &Path, temporary: bool) -> Result<BackupFile, Message> {
+    let data = read(path, MAX_BACKUP, "data.restore.not_backup", temporary)?;
+    let not_backup = |_| Message::Label("data.restore.not_backup");
+    let version: Version = serde_json::from_slice(&data).map_err(not_backup)?;
+    if version.format > BACKUP_FORMAT {
+        return Err(Message::Label("data.restore.too_new"));
+    }
+    let contents: Contents = serde_json::from_slice(&data).map_err(not_backup)?;
+    Ok(BackupFile {
+        data: Bytes(data),
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        contacts: contents.contacts.len(),
+        saved_searches: contents.saved_searches.len(),
+        rules: contents
+            .accounts
+            .iter()
+            .filter_map(|account| account.rules.as_ref())
+            .map(Vec::len)
+            .sum(),
+        keys: contents.keys.len(),
+        secret_keys: contents.keys.iter().any(|key| key.secret),
+        accounts: contents
+            .accounts
+            .into_iter()
+            .map(|account| account.address)
+            .collect(),
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_private_file_replaces_a_shared_one_and_is_the_owners_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret-key.asc");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private(&target, b"new").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

@@ -2090,6 +2090,7 @@ fn mail_that_stays_after_all_shows_in_a_folder_listed_again_but_not_yet_synced()
             add_keywords: Vec::new(),
             remove_keywords: Vec::new(),
             can_cancel: false,
+            quiet: false,
         }
         .enqueue(&mut rig.shared.lock().unwrap(), rig.account, 0)
         .unwrap();
@@ -2159,6 +2160,7 @@ fn a_change_queued_before_a_renumbering_does_not_alter_the_new_counts() {
                     add_keywords: Vec::new(),
                     remove_keywords: Vec::new(),
                     can_cancel: false,
+                    quiet: false,
                 },
             ),
             (

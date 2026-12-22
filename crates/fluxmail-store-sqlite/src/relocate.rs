@@ -6,12 +6,15 @@
 //! since its place on the server is not known. [`relocate`] puts it where
 //! the server says, or back where it was.
 
+use std::collections::BTreeSet;
+
 use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
 use crate::db::{backend, column, exec, query, write};
 use crate::entity::message;
+use crate::marks;
 use crate::messages::summaries_in_order;
 use crate::uids;
 
@@ -56,36 +59,56 @@ fn account_of(db: &impl ConnectionTrait, mailbox: MailboxId) -> Result<Option<i6
         .transpose()
 }
 
-/// Whether a message other than `except` has this `remote_id` in the
+/// The message other than `except` that has this `remote_id` in the
 /// mailbox.
-fn holds_remote(
+fn holder_of_remote(
     db: &impl ConnectionTrait,
     mailbox: MailboxId,
     remote_id: &str,
     except: Option<i64>,
-) -> Result<bool, StorageError> {
+) -> Result<Option<i64>, StorageError> {
     let rows = query(
         db,
-        "SELECT 1 AS held FROM messages
+        "SELECT id FROM messages
          WHERE mailbox_id = ? AND remote_id = ? AND id IS NOT ? LIMIT 1",
         vec![mailbox.get().into(), remote_id.into(), except.into()],
     )?;
-    Ok(!rows.is_empty())
+    rows.first().map(|row| column(row, "id")).transpose()
 }
 
-/// Whether a message other than `except` has this uid in the mailbox.
-fn holds_uid(
+/// The message other than `except` that has this uid in the mailbox.
+fn holder_of_uid(
     db: &impl ConnectionTrait,
     mailbox: MailboxId,
     uid: Uid,
     except: i64,
-) -> Result<bool, StorageError> {
+) -> Result<Option<i64>, StorageError> {
     let rows = query(
         db,
-        "SELECT 1 AS held FROM messages WHERE mailbox_id = ? AND uid = ? AND id <> ? LIMIT 1",
+        "SELECT id FROM messages WHERE mailbox_id = ? AND uid = ? AND id <> ? LIMIT 1",
         vec![mailbox.get().into(), uid.into(), except.into()],
     )?;
-    Ok(!rows.is_empty())
+    rows.first().map(|row| column(row, "id")).transpose()
+}
+
+/// Deletes a message whose place `holder` has, and which gets its marks.
+fn yield_to(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    holder: i64,
+    marked: &mut BTreeSet<i64>,
+) -> Result<(), StorageError> {
+    marks::hand_over(db, id.get(), holder, marked)?;
+    delete(db, id)
+}
+
+/// The summaries of `marked`, by id, those deleted since left out.
+fn marked_summaries(
+    db: &impl ConnectionTrait,
+    marked: BTreeSet<i64>,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    let marked: Vec<i64> = marked.into_iter().collect();
+    summaries_in_order(db, &marked)
 }
 
 fn delete(db: &impl ConnectionTrait, id: MessageId) -> Result<(), StorageError> {
@@ -117,6 +140,7 @@ pub(crate) fn move_messages(
         let (mut top, mut bottom) = (None, None);
         let mut moved = Vec::with_capacity(ids.len());
         let mut dropped = Vec::new();
+        let mut marked = BTreeSet::new();
         for &id in ids {
             let Some(from) = source(txn, id)? else {
                 continue;
@@ -126,9 +150,9 @@ pub(crate) fn move_messages(
             }
             // The target has the message already: that copy stays.
             if let Some(remote) = &from.remote_id
-                && holds_remote(txn, to, remote, Some(id.get()))?
+                && let Some(holder) = holder_of_remote(txn, to, remote, Some(id.get()))?
             {
-                delete(txn, id)?;
+                yield_to(txn, id, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
             }
@@ -147,6 +171,7 @@ pub(crate) fn move_messages(
         Ok(Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
+            marked: marked_summaries(txn, marked)?,
         })
     })
 }
@@ -175,7 +200,7 @@ pub(crate) fn copy_messages(
             }
             let remote_id = if pending { None } else { from.remote_id };
             if let Some(remote) = &remote_id
-                && holds_remote(txn, to, remote, None)?
+                && holder_of_remote(txn, to, remote, None)?.is_some()
             {
                 continue;
             }
@@ -189,12 +214,12 @@ pub(crate) fn copy_messages(
                 "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
-                     priority, sensitivity, list_id, unsubscribe_hint, saved_at,
+                     priority, sensitivity, list_id, unsubscribe_hint, category, saved_at, muted,
                      remote_id, email_id, pending, dirty)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
-                     priority, sensitivity, list_id, unsubscribe_hint, saved_at, ?,
+                     priority, sensitivity, list_id, unsubscribe_hint, category, saved_at, muted, ?,
                      email_id, ?, 0
                  FROM messages WHERE id = ?
                  RETURNING id",
@@ -259,6 +284,7 @@ pub(crate) fn relocate(
     write(db, |txn| {
         let mut moved = Vec::with_capacity(moves.len());
         let mut dropped = Vec::new();
+        let mut marked = BTreeSet::new();
         for relocation in moves {
             let id = relocation.id;
             let Some(from) = source(txn, id)? else {
@@ -274,22 +300,22 @@ pub(crate) fn relocate(
             }
             // A target that is gone, or that holds the new place already, has
             // the message: it is not kept twice.
-            let held = match target_account {
-                None => true,
-                Some(_) => {
-                    let by_uid = match relocation.uid {
-                        Some(uid) => holds_uid(txn, target, uid, id.get())?,
-                        None => false,
-                    };
-                    by_uid
-                        || match &relocation.remote_id {
-                            Some(remote) => holds_remote(txn, target, remote, Some(id.get()))?,
-                            None => false,
-                        }
-                }
-            };
-            if held {
+            if target_account.is_none() {
                 delete(txn, id)?;
+                dropped.push(id);
+                continue;
+            }
+            let mut holder = match relocation.uid {
+                Some(uid) => holder_of_uid(txn, target, uid, id.get())?,
+                None => None,
+            };
+            if holder.is_none()
+                && let Some(remote) = &relocation.remote_id
+            {
+                holder = holder_of_remote(txn, target, remote, Some(id.get()))?;
+            }
+            if let Some(holder) = holder {
+                yield_to(txn, id, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
             }
@@ -321,6 +347,7 @@ pub(crate) fn relocate(
         Ok(Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
+            marked: marked_summaries(txn, marked)?,
         })
     })
 }

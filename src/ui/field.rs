@@ -36,6 +36,7 @@ pub(crate) struct TextField {
     multiline: bool,
     auto_focus: bool,
     masked: bool,
+    code: bool,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
@@ -53,6 +54,7 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         multiline: false,
         auto_focus: false,
         masked: false,
+        code: false,
         disabled: None,
         on_edit: None,
         on_submit: None,
@@ -111,6 +113,13 @@ impl TextField {
         self
     }
 
+    /// Holds text a machine reads (a host, a client ID, a key): no
+    /// capitalizing or correcting.
+    pub(crate) fn code(mut self) -> Self {
+        self.code = true;
+        self
+    }
+
     /// Locks editing and exposes the disabled state while busy.
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Some(Rc::new(disabled));
@@ -142,6 +151,7 @@ impl IntoElement for TextField {
             multiline,
             auto_focus,
             masked,
+            code,
             disabled,
             on_edit,
             on_submit,
@@ -182,7 +192,7 @@ impl IntoElement for TextField {
             })
             .masked(masked)
             .when(
-                keyboard_type != KeyboardType::Default || masked,
+                keyboard_type != KeyboardType::Default || masked || code,
                 |control| {
                     control
                         .auto_capitalize(AutoCapitalize::None)

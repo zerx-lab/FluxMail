@@ -45,6 +45,10 @@ pub struct DkimSignatureResult {
     pub signed_headers: Vec<String>,
     /// The signature covers only the first `l=` octets of the body.
     pub body_length_limited: bool,
+    /// The body goes on after the signed octets, or may do so: anyone can
+    /// have written that part.
+    #[serde(default)]
+    pub unsigned_tail: bool,
 }
 
 /// What validating the message's ARC chain (RFC 8617) found.
@@ -133,6 +137,9 @@ pub struct ReportedAuthentication {
     pub dkim: Vec<ReportedDkim>,
     /// The server's own DMARC verdict.
     pub dmarc: Option<AuthVerdict>,
+    /// The author domain that verdict is about (`header.from`).
+    #[serde(default)]
+    pub dmarc_domain: Option<String>,
 }
 
 /// What a DMARC record (RFC 7489) asks receivers to do with mail that does
@@ -176,7 +183,8 @@ pub enum DmarcAlignment {
 pub struct DmarcResult {
     /// `None`: the `From` domain publishes no policy (or the message has no
     /// single `From` domain); `Pass`: a DKIM signature or the receiving
-    /// server's SPF result aligns with it.
+    /// server's SPF result aligns with it; `TempError`: nothing aligns, but
+    /// a check of an aligned domain got no answer.
     pub result: AuthVerdict,
     pub reason: Option<String>,
     /// The `From` domain (the author domain).
@@ -218,6 +226,15 @@ pub struct DmarcResult {
     /// A passing SPF result for an aligned domain exists: the receiving
     /// server's own report, or else the check made here.
     pub spf_aligned: bool,
+    /// The pass rests only on signatures that leave the end of the body
+    /// unsigned.
+    #[serde(default)]
+    pub unsigned_tail: bool,
+    /// The message has more than one `From` header field, which RFC 5322
+    /// forbids: programs disagree on which one to show. Several addresses in
+    /// one field are allowed and do not count.
+    #[serde(default)]
+    pub several_from: bool,
 }
 
 /// Everything the engine can tell about who sent a message.
@@ -233,6 +250,14 @@ pub struct MessageAuthentication {
     /// result and the `Received` chain names the connecting address.
     #[serde(default)]
     pub spf: Option<SpfCheck>,
+    /// A mail server received the message. False only for a copy that never
+    /// travelled, such as the one kept of a sent message.
+    #[serde(default = "arrived")]
+    pub arrived: bool,
+}
+
+fn arrived() -> bool {
+    true
 }
 
 /// The facts of a validated BIMI mark certificate.
@@ -333,6 +358,18 @@ pub struct DkimKeyConfig {
     pub record_name: String,
     /// The record's text, verbatim.
     pub record_value: String,
+}
+
+/// What DNS holds at the name of an identity's DKIM record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DkimPublication {
+    /// The key the identity signs with: receivers can check the signatures.
+    Published,
+    /// No record. A new one can take hours to be seen everywhere.
+    Missing,
+    /// A record that does not publish the identity's key.
+    Different,
 }
 
 #[cfg(test)]

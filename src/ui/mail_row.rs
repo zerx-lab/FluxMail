@@ -36,6 +36,10 @@ pub(crate) struct MessageRowData {
     pub(crate) account: Option<SharedString>,
     pub(crate) unread: bool,
     pub(crate) starred: bool,
+    /// Kept at the top of its lists.
+    pub(crate) pinned: bool,
+    /// New mail in its conversation is not announced.
+    pub(crate) muted: bool,
     pub(crate) attachment: bool,
     /// The message awaits an answer.
     pub(crate) needs_reply: bool,
@@ -162,6 +166,7 @@ pub(crate) fn message_row(
                 .child(subject(data).flex_1())
                 .child(tag_chips(data))
                 .child(needs_reply_icon(data))
+                .child(marks(data))
                 .child(attachment(data))
                 .child(star(data)),
         );
@@ -303,6 +308,26 @@ fn account_label(data: Memo<MessageRowData>) -> Text {
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || theme().muted_foreground)
+}
+
+/// The quiet marks of a pinned message and of a muted conversation. The
+/// row's status says both to screen readers.
+fn marks(data: Memo<MessageRowData>) -> impl IntoElement {
+    let mark = |glyph| icon(glyph, IconSize::Sm).text_color(move || theme().muted_foreground);
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink(0.0)
+        .accessibility_elements_hidden(true)
+        .child(when(
+            move || data.with(|data| data.muted),
+            move || mark(Icon::BellOff),
+        ))
+        .child(when(
+            move || data.with(|data| data.pinned),
+            move || mark(Icon::Pin),
+        ))
 }
 
 fn attachment(data: Memo<MessageRowData>) -> impl IntoElement {
@@ -532,6 +557,7 @@ fn column_message_row(
                 .flex_shrink(1.0),
         )
         .child(tag_chips(data))
+        .child(marks(data))
         .child((!with_preview).then(|| {
             when(
                 move || data.with(|data| data.account.is_some()),

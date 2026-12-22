@@ -11,6 +11,8 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::SharedString;
 
+use super::CertificateCheck;
+
 /// Why a request failed, in what the screen needs to word it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Message {
@@ -22,15 +24,22 @@ pub(crate) enum Message {
     NotFound,
     MailOperation,
     Unsubscribe(UnsubscribeError),
+    /// The passphrase does not open the backup's secret keys.
+    WrongPassphrase,
     Label(&'static str),
     Server(SharedString),
     RateLimited,
+    /// Another mailbox cannot be opened while this many unsent messages and
+    /// queued changes are for the one open now.
+    MailboxInUse(u32),
     /// The account's password is refused by its mail server or missing.
     Unauthenticated,
     /// The server says the account may not do this.
     Denied(String),
     /// The server's storage or sending limit is reached.
     OverQuota(String),
+    /// The server's certificate is not trusted: what to look at to decide.
+    Certificate(Box<CertificateCheck>),
     GoogleBrowser,
     GoogleSignIn(String),
     /// The engine's own sentence. The engine words its messages in English
@@ -64,12 +73,16 @@ impl Message {
                 UnsubscribeError::Verification => "mail.reader.unsubscribe.verification",
                 UnsubscribeError::Changed => "mail.reader.unsubscribe.changed",
             },
+            Self::WrongPassphrase => "errors.failure.wrong_passphrase",
             Self::Label(key) => key,
             Self::Server(_) => "errors.failure.invalid",
             Self::RateLimited => "errors.failure.rate_limited",
+            Self::MailboxInUse(1) => "accounts.mailboxes.in_use_one",
+            Self::MailboxInUse(_) => "accounts.mailboxes.in_use_many",
             Self::Unauthenticated => "errors.failure.unauthenticated",
             Self::Denied(_) => "errors.failure.denied",
             Self::OverQuota(_) => "errors.failure.over_quota",
+            Self::Certificate(_) => "network.certificate_refused",
             Self::GoogleBrowser => "accounts.form.google_browser",
             Self::GoogleSignIn(_) => "accounts.form.google_failed",
             Self::Invalid(_) => "errors.failure.invalid",
@@ -106,6 +119,9 @@ impl Message {
     /// The text in the language shown. Reading it inside a closure follows a
     /// change of language.
     pub(crate) fn text(&self) -> String {
+        if let Self::MailboxInUse(waiting) = self {
+            return nsh_core::t!(self.key(), count = *waiting);
+        }
         match self.detail() {
             Some(detail) => nsh_core::t!(self.key(), detail = detail),
             None => nsh_core::t!(self.key()),
@@ -143,11 +159,19 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::QuotaExceeded => Message::OverQuota(failure.message.clone()),
         FailureKind::RateLimited => Message::RateLimited,
         FailureKind::InvalidInput => Message::Invalid(sentence(&failure.message)),
-        FailureKind::Unavailable | FailureKind::Unsupported | FailureKind::UntrustedCertificate => {
+        FailureKind::Unavailable | FailureKind::Unsupported => {
             Message::Unavailable(failure.message.clone())
         }
+        FailureKind::UntrustedCertificate => {
+            Message::Certificate(Box::new(CertificateCheck::refused(&failure.message)))
+        }
         FailureKind::Unsubscribe(reason) => Message::Unsubscribe(reason),
+        FailureKind::WrongPassphrase => Message::WrongPassphrase,
         FailureKind::Internal => Message::Internal(failure.message.clone()),
+        FailureKind::CodeExpired => Message::Label("accounts.device.expired"),
+        FailureKind::WrongAddress => Message::Label("accounts.auth.wrong_address"),
+        FailureKind::MailboxUnavailable => Message::Label("accounts.mailboxes.unavailable"),
+        FailureKind::MailboxInUse { waiting } => Message::MailboxInUse(waiting),
     }
 }
 
@@ -231,7 +255,14 @@ mod tests {
             Message::GoogleSignIn(String::new()),
             Message::NotFound,
             Message::MailOperation,
+            Message::WrongPassphrase,
             Message::RateLimited,
+            Message::MailboxInUse(1),
+            Message::MailboxInUse(2),
+            Message::Label("accounts.device.expired"),
+            Message::Label("accounts.auth.wrong_address"),
+            Message::Label("accounts.mailboxes.unavailable"),
+            Message::Certificate(Box::default()),
             Message::Server("text from the server".into()),
             Message::Label("accounts.server.changed"),
             Message::Unauthenticated.refused(&Auth::Password),

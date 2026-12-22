@@ -25,6 +25,30 @@ pub struct Quota {
     pub limit: Option<u64>,
 }
 
+/// A quota root of an IMAP server with every limit it holds, as whoever
+/// changes them needs to see it: the limits of a root are replaced together.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct QuotaRoot {
+    /// The root's name; empty for the account-wide one.
+    pub root: String,
+    /// The resources of the root that are limited; empty when none is.
+    pub quotas: Vec<Quota>,
+    /// The limits on resources [`QuotaResource`] has no name for.
+    /// [`Command::SetQuota`](crate::Command::SetQuota) keeps them.
+    pub others: Vec<OtherQuota>,
+}
+
+/// A limit on a resource FluxMail does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OtherQuota {
+    /// The server's name for the resource, in capitals.
+    pub resource: String,
+    /// How much is used, in the server's own unit.
+    pub used: u64,
+    /// The limit, in the server's own unit.
+    pub limit: u64,
+}
+
 /// A limit to set on one resource of a quota root
 /// ([`Command::SetQuota`](crate::Command::SetQuota)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -238,6 +238,8 @@ fn app_shell(
     provide_context(prefs);
     ui::appearance::apply(prefs);
     store.follow_site_icons(prefs);
+    pages::clean_up_printed_pages(store);
+    store.forget_colors_of_removed_accounts(prefs);
     let nav = Nav::new();
     provide_context(nav);
     pages::ensure_compose_cache(nav);
@@ -287,6 +289,10 @@ fn app_shell(
             .child(pages::standalone_mail_pages())
             .child((!is_desktop()).then(pages::mobile_compose_dialog))
             .child(pages::contact_editor_overlay())
+            .child(pages::block_sender_dialog())
+            // Over any dialog: a refused certificate is judged where the
+            // error shows, without losing what that dialog holds.
+            .child(pages::certificate_review())
             // What the workbench holds on the desktops (its overlay slot,
             // the commands' keys and palette), over the mail or the welcome
             // elsewhere.

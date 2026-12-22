@@ -29,12 +29,12 @@ use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::{Event, MailboxId, MessageId, MessageSummary};
 
-use super::Round;
+use super::{Placed, Round};
 use crate::engine::moves::release_sources;
 use crate::ops::{self, Copied, Fingerprint, Op, Origin, Sourced};
 use crate::shared::Locked;
 use crate::{
-    AppendMessage, CopyUid, Error, FlagUpdate, MailboxUpdate, NewMessage, OpId, QueuedOp,
+    AppendMessage, CopyUid, Error, FlagUpdate, MailboxUpdate, NewMessage, OpId, OpKind, QueuedOp,
     Relocation, RemoteError, RemoteErrorKind, StorageError, StoredMailbox, Uid, parse,
 };
 
@@ -213,7 +213,9 @@ impl Round<'_> {
                         );
                         self.give_up(entry, op, remaining, &mut taken_back)
                             .map(|()| {
-                                self.progress.refusal.get_or_insert(refusal);
+                                if !op.is_quiet() {
+                                    self.progress.refusal.get_or_insert(refusal);
+                                }
                             })
                     }
                     outcome => outcome,
@@ -1072,17 +1074,18 @@ impl Round<'_> {
             uids.extend(mapping.pairs);
         }
         let placed = placed.map(|(id, uid)| (id, uids.get(&uid).copied()));
-        self.settle(&mut storage, to, placed)?;
+        self.settle(&mut storage, to, entry.kind == OpKind::Copy, placed)?;
         ops::finish(&mut storage, entry)
     }
 
     /// Gives messages the server took into `to` their uids there. Those
     /// without one come back through sync, which is told that they are not
-    /// news.
+    /// news, and whether they are copies (`copied`).
     fn settle(
         &mut self,
         storage: &mut Locked<'_>,
         to: MailboxId,
+        copied: bool,
         placed: impl Iterator<Item = (MessageId, Option<Uid>)>,
     ) -> Result<(), Error> {
         let mut moves = Vec::new();
@@ -1102,7 +1105,7 @@ impl Round<'_> {
         if !lost.is_empty() {
             let placed = self.progress.placed.entry(to).or_default();
             for &id in &lost {
-                placed.extend(Fingerprint::of(&**storage, id)?);
+                placed.extend(Fingerprint::of(&**storage, id)?.map(|own| Placed { own, copied }));
             }
             self.transfer_refetch.insert(to);
         }
@@ -1113,8 +1116,10 @@ impl Round<'_> {
         if !moves.is_empty() {
             let relocated = storage.relocate_messages(&moves)?;
             removed.extend(relocated.dropped);
-            if !relocated.moved.is_empty() {
-                storage.publish(Event::MessagesUpserted(relocated.moved));
+            for upserted in [relocated.moved, relocated.marked] {
+                if !upserted.is_empty() {
+                    storage.publish(Event::MessagesUpserted(upserted));
+                }
             }
         }
         if !removed.is_empty() {
@@ -1285,8 +1290,10 @@ impl Round<'_> {
                 replace(&mut upserted, restored);
             }
         }
-        if !upserted.is_empty() {
-            storage.publish(Event::MessagesUpserted(upserted));
+        for upserted in [upserted, relocated.marked] {
+            if !upserted.is_empty() {
+                storage.publish(Event::MessagesUpserted(upserted));
+            }
         }
         if !relocated.dropped.is_empty() {
             storage.publish(Event::MessagesRemoved {
@@ -1473,7 +1480,7 @@ impl Round<'_> {
             };
             placed.push((id, uid));
         }
-        self.settle(&mut storage, mailbox, placed.into_iter())?;
+        self.settle(&mut storage, mailbox, false, placed.into_iter())?;
         Ok(next)
     }
 

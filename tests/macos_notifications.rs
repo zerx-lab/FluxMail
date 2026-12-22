@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-//! macOS-only incoming mail notifications & Dynamic Island integration tests:
+//! Incoming mail notifications & the macOS-only Dynamic Island integration tests:
 //! settings visibility per OS, persistence across restarts, Chinese/English
 //! localization, overlay window attributes, and quick-reply + undo + sent flow.
 
@@ -91,17 +91,16 @@ fn macos_settings_offers_notification_modes_and_persists_across_restart() {
 }
 
 #[test]
-fn non_macos_hides_notifications_settings_section() {
-    for (os, idiom) in [
-        (Os::Windows, Idiom::Desktop),
-        (Os::Linux, Idiom::Desktop),
-        (Os::Android, Idiom::Phone),
-    ] {
+fn other_desktops_offer_notifications_without_the_dynamic_island() {
+    for os in [Os::Windows, Os::Linux] {
         let dir = tempdir().unwrap();
-        let app = open_settings_on(os, idiom, dir.path());
+        let mut app = open_settings_on(os, Idiom::Desktop, dir.path());
+        app.press(NOTIFICATIONS_TAB).unwrap();
+        app.wait_for("System notification permission").unwrap();
+        assert!(!app.screen().matches(PREVIEW_BUTTON).unwrap(), "{os:?}");
         assert!(
-            !app.screen().matches(NOTIFICATIONS_TAB).unwrap(),
-            "macOS notifications settings must not appear on {os:?}"
+            !app.screen().matches("role:radio[Dynamic Island]").unwrap(),
+            "{os:?}"
         );
     }
 }

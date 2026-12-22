@@ -170,22 +170,16 @@ impl Engine {
         self.keep_keys(keys, import.account, KeyOrigin::Imported)
     }
 
-    /// Keeps the key of a backup. Unlike one the person hands over
+    /// Keeps the decoded key of a backup. Unlike one the person hands over
     /// ([`import_key`](Self::import_key)) it does not count as verified for
     /// coming in: the backup says whether it was. The verdict on a key that
     /// is here already stays.
-    pub(super) fn restore_key(&self, import: KeyImport) -> Result<(), Error> {
-        let keys = self
-            .shared
-            .crypto
-            .import(&import.data.0, import.passphrase.as_deref())?;
-        keep_each(
-            &self.shared,
-            keys,
-            import.account,
-            KeyOrigin::Imported,
-            false,
-        )
+    pub(super) fn restore_key(
+        &self,
+        keys: Vec<KeyMaterial>,
+        account: Option<AccountId>,
+    ) -> Result<(), Error> {
+        keep_each(&self.shared, keys, account, KeyOrigin::Imported, false)
     }
 
     pub(super) fn generate_key(

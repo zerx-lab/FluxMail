@@ -1419,6 +1419,7 @@ fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_onl
                 account: rig.account,
                 messages: vec![arrived],
                 vip: Vec::new(),
+                personal: vec![arrived],
             }
     });
     assert!(upserted.is_some() && upserted < announced, "{round:?}");
@@ -1435,6 +1436,45 @@ fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_onl
             .any(|event| matches!(event, Event::MessagesUpserted(_)))
     );
     assert!(!older.iter().any(is_news), "older mail is no news");
+}
+
+#[test]
+fn mail_of_a_blocked_sender_that_arrives_is_kept_out_of_the_inbox() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 5);
+    rig.fake.deliver("a", "a");
+    rig.sync().unwrap();
+    rig.shared
+        .lock()
+        .unwrap()
+        .decide_senders(
+            &["sender@example.test".to_owned()],
+            Some(fluxmail_proto::SenderDecision::Block),
+        )
+        .unwrap();
+    let events = rig.shared.subscribe();
+
+    rig.fake.deliver("b", "b");
+    rig.sync().unwrap();
+
+    let events: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::NewMail { .. })),
+        "{events:?}"
+    );
+    let inbox = rig.inbox();
+    let storage = rig.shared.lock().unwrap();
+    let listed: Vec<String> = storage
+        .messages(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.subject)
+        .collect();
+    assert_eq!(listed, ["a"]);
+    let shown = storage.shown_mailboxes(Some(rig.account)).unwrap();
+    let shown = shown.iter().find(|mailbox| mailbox.id == inbox).unwrap();
+    assert_eq!((shown.total, shown.unread), (1, 1));
 }
 
 /// A day in seconds, for the clock.

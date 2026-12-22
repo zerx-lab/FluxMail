@@ -40,11 +40,13 @@ impl Store {
         settings: ServerSettings,
         password: String,
     ) -> Result<(), Message> {
+        let servers = settings.clone();
         self.send(Command::ConfigureAccount {
             id,
             settings,
             secret: Some(password),
         })
         .await
+        .map_err(|message| message.at(&servers, None))
     }
 }

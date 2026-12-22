@@ -1173,7 +1173,9 @@ impl Model {
                     let Some(principal) = key.strip_prefix("shareWith/") else {
                         continue;
                     };
-                    if value.is_null() {
+                    if let Some((principal, right)) = principal.split_once('/') {
+                        mailbox.share_with.get_mut(principal).unwrap()[right] = value.clone();
+                    } else if value.is_null() {
                         mailbox.share_with.remove(principal);
                     } else {
                         mailbox

@@ -1497,7 +1497,7 @@ fn excluded_mailbox(role: MailboxRole) -> bool {
     )
 }
 
-fn own_addresses(storage: &dyn Storage) -> Result<HashSet<String>, Error> {
+pub(super) fn own_addresses(storage: &dyn Storage) -> Result<HashSet<String>, Error> {
     let mut own: HashSet<String> = storage
         .accounts()?
         .into_iter()

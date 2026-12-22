@@ -280,11 +280,13 @@ fn rail_account(
 ) -> impl IntoElement {
     let id = account.with_untracked(|account| account.id);
     let address = move || account.with(|account| account.address.to_string());
+    let preferences = use_preferences();
     ui::context_menu(
         ui::rail_account(
             address,
             move || scope.get() == Some(Some(id)),
             move || store.inbox_unread(id),
+            move || preferences.account_color(id).map(ui::hue_color),
         )
         .on_press(move || nav.select_mail_account(id)),
     )

@@ -1,6 +1,6 @@
 //! The local schedule form and the per-message protection choice.
 
-use fluxmail_proto::{CryptoScheme, Protection};
+use fluxmail_proto::{CryptoScheme, HoldLimit, Protection};
 use jiff::{
     SignedDuration, Timestamp, civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone,
 };
@@ -13,7 +13,7 @@ use crate::{
 
 const LOCAL_FORMAT: &str = "%Y-%m-%d %H:%M";
 
-fn now() -> Option<Timestamp> {
+pub(super) fn now() -> Option<Timestamp> {
     let age = SignedDuration::try_from_secs_f64(nsh_core::time::unix_ms() / 1000.0).ok()?;
     Timestamp::from_duration(age).ok()
 }
@@ -39,11 +39,23 @@ fn parse_local(input: &str, zone: &TimeZone) -> Result<i64, &'static str> {
     Ok(at)
 }
 
+/// Whether a server with `limit` holds a message until `at`.
+fn within_limit(limit: HoldLimit, at: i64) -> bool {
+    at <= limit.max_until
+        && now()
+            .is_some_and(|now| at.saturating_sub(now.as_second()) <= i64::from(limit.max_interval))
+}
+
+/// `hold_limit` is how long the account's server holds mail it cannot give
+/// back, `None` when there is no such choice to offer. `on_schedule` takes the
+/// time and whether the server may hold the message.
 pub(super) fn schedule_dialog(
     open: Signal<bool>,
-    on_schedule: impl Fn(i64) + Clone + 'static,
+    hold_limit: impl Fn() -> Option<HoldLimit> + Copy + 'static,
+    on_schedule: impl Fn(i64, bool) + Clone + 'static,
 ) -> impl IntoElement {
     when(open, move || {
+        let server_hold = signal(false);
         let zone_name = locale_settings().time_zone.to_string();
         let parser = DateTimeParser::new();
         let zone = parser
@@ -82,8 +94,13 @@ pub(super) fn schedule_dialog(
             });
             match result {
                 Ok(at) => {
+                    let limit = untracked(hold_limit).filter(|_| server_hold.get_untracked());
+                    if limit.is_some_and(|limit| !within_limit(limit, at)) {
+                        error.set(Some("compose.schedule.beyond_server"));
+                        return;
+                    }
                     close();
-                    on_schedule(at);
+                    on_schedule(at, limit.is_some());
                 }
                 Err(key) => error.set(Some(key)),
             }
@@ -122,6 +139,20 @@ pub(super) fn schedule_dialog(
                         .child(ui::note(move || {
                             SharedString::from(nsh_core::t!("compose.schedule.outbox_hint"))
                         }))
+                        .child(when(
+                            move || hold_limit().is_some(),
+                            move || {
+                                ui::switch_row(
+                                    "compose.schedule.server_hold",
+                                    Some("compose.schedule.server_hold_hint"),
+                                    move || server_hold.get(),
+                                    move |on| {
+                                        server_hold.set(on);
+                                        error.set(None);
+                                    },
+                                )
+                            },
+                        ))
                         .child(when(
                             move || error.get().is_some(),
                             move || {

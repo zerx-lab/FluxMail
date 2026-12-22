@@ -80,6 +80,22 @@ fn embedded(before: &str, after: &str) -> bool {
             .is_some_and(|c| c.is_ascii_digit())
 }
 
+/// Whether `line` has anything of a code's length with a digit in it, alone
+/// or with its groups joined. Unlike [`scan`] it takes parts of longer
+/// tokens, dates and numbers beside signs too, as in `G-123456`.
+pub(super) fn possible(line: &str) -> bool {
+    let fits = |token: &str| {
+        let length = token.bytes().filter(u8::is_ascii_alphanumeric).count();
+        (4..=8).contains(&length) && token.bytes().any(|byte| byte.is_ascii_digit())
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    line.split(|c| !word(c))
+        .any(|word| fits(word) || word.split('-').any(fits))
+        || TOKEN
+            .as_ref()
+            .is_some_and(|re| re.find_iter(line).any(|token| fits(token.as_str())))
+}
+
 pub(super) fn scan(line: &str, mut visit: impl FnMut(&str, &str, &str)) {
     let Some(re) = TOKEN.as_ref() else { return };
     for token in re.find_iter(line) {

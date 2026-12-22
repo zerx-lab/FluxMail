@@ -1,6 +1,14 @@
 //! The selected message, its body request and the actions that act on it.
 
+mod abuse;
 mod actions;
+mod notices;
+mod outcome;
+mod print;
+mod protection;
+mod receipt;
+mod stack;
+mod trust;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -10,9 +18,10 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, Attachment, AttachmentAction, AttachmentLocation, AttachmentSecurityReport,
-    Correspondent, FlagChange, JunkState, Mailbox, MailboxId, MailboxRole, MessageBody, MessageId,
-    MessageSummary, PartId, RemoteContentRule, TranslationProvider, TranslationRequest,
+    AbuseKind, AccountId, Attachment, AttachmentAction, AttachmentLocation,
+    AttachmentSecurityReport, Correspondent, FlagChange, JunkState, Mailbox, MailboxId,
+    MailboxRole, MessageBody, MessageId, MessageSummary, PartId, TranslationProvider,
+    TranslationRequest,
 };
 use nsh_core::{
     cache_dir,
@@ -47,14 +56,13 @@ use crate::{
     mail_html_translate::{HtmlTranslationPlan, needs_translation},
     mail_security::{
         BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, attachment_kind,
-        build_safe_html_document, clean_invisible_text, count_raw_tracking_pixels,
-        decode_cid_request_part, format_file_size, inspect_blocked_content, inspect_link,
-        is_dangerous_attachment, parse_bridge_message, sanitize_filename, truncate_source_preview,
-        visible_attachments,
+        build_safe_html_document, clean_invisible_text, decode_cid_request_part, format_file_size,
+        inspect_blocked_content, inspect_link, is_dangerous_attachment, parse_bridge_message,
+        sanitize_filename, truncate_source_preview, visible_attachments,
     },
     nav::{ComposeRequest, Nav, ensure_nav},
     store::{
-        Message, MoveKind, MoveReceipt, Moved, Store, TranslationTarget,
+        Message, MoveKind, MoveReceipt, Moved, Store,
         folders::{ArchiveTarget, archive_target},
         use_preferences, use_store,
     },
@@ -63,6 +71,8 @@ use crate::{
         reader::{self as styled, AttachmentCardData, PreviewSnapshot, PreviewStage},
     },
 };
+
+pub(crate) use print::clean_up_printed_pages;
 
 /// Standalone hot-swappable message reader column surface.
 pub(crate) fn mail_reader_surface() -> AnyElement {
@@ -416,6 +426,31 @@ fn selected_message(
                 )
             })
     });
+    let role = move || folders.with(|folders| folders.source_role);
+    let received = move || !matches!(role(), Some(MailboxRole::Sent | MailboxRole::Drafts));
+    let reporting = signal(false);
+    let trust = trust::Trust::new(
+        store,
+        id,
+        body,
+        sender_address,
+        move || location.get().map(|(account, _)| account),
+        received,
+        reporting,
+    );
+    let printing = print::Printing {
+        store,
+        id,
+        body,
+        envelope,
+        prepared_html,
+        shows_html,
+        once_remote_html,
+        translated,
+        show_translated,
+        part_cache,
+        working: signal(false),
+    };
     let moving = signal(false);
     let choosing_archive = signal(None);
     let creating_archive = signal(false);
@@ -504,8 +539,8 @@ fn selected_message(
         translation_seq.set(seq);
         translating.set(true);
         let dynamic_provider = untracked(|| extensions.translator(&provider_id));
-        // Spawn on the store's root owner so re-rendering `message_notices`
-        // (which disposes the banner's dropdown menu owner when `translating`
+        // Spawn on the store's root owner so re-rendering the translation
+        // notice (which disposes its dropdown menu's owner when `translating`
         // flips to `true`) does not cancel the in-flight translation task.
         store.run_operation(async move {
             let outcome = if let Some(ext) = dynamic_provider {
@@ -584,6 +619,9 @@ fn selected_message(
     // Opening an unread message explicitly reads it, as Mail does; auto-selected
     // first messages stay unread until the user actively selects them.
     let marked_read = stored(false);
+    // Marking it read is what makes the engine answer a receipt request by
+    // itself: the request shows only once that is done.
+    let opened = signal(seen.get_untracked());
     effect(move || {
         if auto_selected.get()
             || marked_read.with(|done| *done)
@@ -602,6 +640,7 @@ fn selected_message(
             if let Err(error) = store.set_flags(id, read).await {
                 store.report("notifications.message_action", error);
             }
+            opened.try_set(true);
         });
     });
     let archive = move || folders.with(|f| f.archive);
@@ -660,6 +699,7 @@ fn selected_message(
                 MessageAction::Reply => Some("mail.reader.reply"),
                 MessageAction::ReplyAll => Some("mail.reader.reply_all"),
                 MessageAction::Forward => Some("mail.reader.forward"),
+                MessageAction::Print => printing.ready().then_some("mail.reader.print.action"),
                 MessageAction::Archive => {
                     (!busy() && can_archive()).then_some("mail.reader.archive")
                 }
@@ -684,6 +724,7 @@ fn selected_message(
                 MessageAction::Reply => answer(false),
                 MessageAction::ReplyAll => answer(true),
                 MessageAction::Forward => forward(),
+                MessageAction::Print => printing.start(),
                 MessageAction::Archive => file_away(),
                 MessageAction::Move => moving.set(true),
                 MessageAction::Delete => delete(),
@@ -753,13 +794,78 @@ fn selected_message(
         );
     let translate_now = move || trigger_translate(prefs.translation().target.resolved_code());
     let has_translation = move || translated.with(Option::is_some);
-    let (unsubscribe, notices) = actions::notices(store, id, body);
+    let focus = stack::Focus::new();
+    let (unsubscribe, unsubscribing, unsubscribe_dialog) =
+        actions::unsubscribing(store, id, body, focus);
+    let (protection, unlock_dialog) = protection::protection(store, nav, id, body, selected, focus);
+    let verification = move || {
+        if is_phishing.get() {
+            return None;
+        }
+        body.with(|body| {
+            body.filter(|body| body.id == id)
+                .and_then(|body| body.verification_code.as_deref().cloned())
+        })
+    };
+    let notices = stack::stack(
+        focus,
+        vec![
+            notices::phishing(is_phishing),
+            protection,
+            unsubscribing,
+            actions::invitation(store, id, body, focus),
+            receipt::receipt_bar(store, id, body, selected, role, opened, focus),
+            outcome::outcomes(store, id, body, selected, move || {
+                role() == Some(MailboxRole::Sent)
+            }),
+            notices::translation(
+                focus,
+                translated,
+                show_translated,
+                translating,
+                move || prefs.translation().target.resolved_code(),
+                trigger_translate,
+                dismiss_translation,
+            ),
+            notices::RemoteContent {
+                store,
+                owner: message_owner,
+                id,
+                body,
+                prepared_html,
+                sender_address,
+                web_unavailable,
+                once_remote_html,
+                loading: loading_remote,
+                inspecting: inspecting_blocked,
+            }
+            .notice(focus, verification),
+        ],
+        verification,
+    );
     let action_targets: message_actions::Targets = Rc::new(move || {
         selected.with(|message| message.iter().map(|message| (**message).clone()).collect())
     });
+    let block = message_actions::block_item(store, &action_targets);
     let reading_options = split_options(ui::trailing_menu(styled::reading_options_trigger()), id)
         .child(message_actions::menu(store, action_targets))
         .child(ui::menu_separator())
+        .child(print::can_print().then(|| {
+            ui::menu_item(
+                Some(Icon::Printer),
+                tr("mail.reader.print.action"),
+                move || printing.start(),
+            )
+            .disabled(move || !printing.ready())
+        }))
+        .child(when(received, move || {
+            ui::menu_item(
+                Some(Icon::ShieldAlert),
+                tr("mail.reader.abuse.action"),
+                move || reporting.set(true),
+            )
+        }))
+        .child(block)
         .child(unsubscribe)
         .child(
             ui::menu_item(
@@ -884,73 +990,56 @@ fn selected_message(
             extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
                 dynamic(move || {
                     envelope.with(|envelope| {
-                        envelope
-                            .as_ref()
-                            .map_or_else(|| view().into_element(), |envelope| envelope.view(store))
+                        envelope.as_ref().map_or_else(
+                            || view().into_element(),
+                            |envelope| envelope.view(store, trust),
+                        )
                     })
                 })
             }),
             view()
                 .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
-                .child(notices)
-                .child(dynamic(move || {
-                    message_notices(
-                        store,
-                        message_owner,
-                        id,
-                        body,
-                        prepared_html,
-                        is_phishing,
-                        sender_address,
-                        web_unavailable,
-                        once_remote_html,
-                        loading_remote,
-                        inspecting_blocked,
-                        translated,
-                        show_translated,
-                        translating,
-                        prefs.translation().target.resolved_code(),
-                        trigger_translate,
-                        dismiss_translation,
-                    )
-                })),
-            styled::body_slot(
+                .child(notices),
+            focus.body(
                 move || show_loading.get(),
-                view()
-                    .gap_4()
-                    .child(dynamic(move || {
-                        message_content(ReaderContentCtx {
+                styled::body_slot(
+                    move || show_loading.get(),
+                    view()
+                        .gap_4()
+                        .child(dynamic(move || {
+                            message_content(ReaderContentCtx {
+                                store,
+                                id,
+                                body,
+                                prepared_html,
+                                shows_html,
+                                translated,
+                                show_translated,
+                                web_unavailable,
+                                downloading,
+                                saving_all,
+                                preview,
+                                part_cache,
+                                message_owner,
+                            })
+                        }))
+                        // Outside the region above: the pane's next message
+                        // reconciles onto this web view and only loads its HTML.
+                        .child(message_web(MessageWeb {
                             store,
+                            nav,
                             id,
-                            body,
                             prepared_html,
                             shows_html,
-                            translated,
-                            show_translated,
+                            is_phishing,
                             web_unavailable,
-                            downloading,
-                            saving_all,
-                            preview,
-                            part_cache,
-                            message_owner,
-                        })
-                    }))
-                    // Outside the region above: the pane's next message
-                    // reconciles onto this web view and only loads its HTML.
-                    .child(message_web(MessageWeb {
-                        store,
-                        nav,
-                        id,
-                        prepared_html,
-                        shows_html,
-                        is_phishing,
-                        web_unavailable,
-                        web_height,
-                        web_ready,
-                        hovered_link,
-                        pending_link,
-                        cid_route,
-                    })),
+                            web_height,
+                            web_ready,
+                            hovered_link,
+                            pending_link,
+                            cid_route,
+                        })),
+                ),
             ),
             // Fetch history in parallel, but don't let it flash in the empty
             // body slot and jump down when the first HTML height arrives.
@@ -975,6 +1064,19 @@ fn selected_message(
         .child(when(viewing_source, move || {
             message_source_dialog(store, id, move || viewing_source.set(false))
         }))
+        .child(when(reporting, move || {
+            let fraud = untracked(|| is_phishing.get() || trust.suspicious());
+            let kind = if fraud {
+                AbuseKind::Fraud
+            } else {
+                AbuseKind::Abuse
+            };
+            abuse::abuse_dialog(store, id, kind, move || {
+                reporting.try_set(false);
+            })
+        }))
+        .child(unlock_dialog)
+        .child(unsubscribe_dialog)
         .child(super::archive::picker(
             store,
             choosing_archive,
@@ -1384,188 +1486,6 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
             move |_: &str| web_unavailable.set(true),
             move |request| cid_route.send(request),
         ))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "header notices combine body/security memos with privacy banner interaction signals"
-)]
-fn message_notices(
-    store: Store,
-    message_owner: Owner,
-    id: MessageId,
-    body: BodyHandle,
-    prepared_html: Memo<Option<Rc<PreparedHtml>>>,
-    is_phishing: Memo<bool>,
-    sender_address: Memo<Option<String>>,
-    web_unavailable: Signal<bool>,
-    once_remote_html: Signal<Option<String>>,
-    loading_remote: Signal<bool>,
-    inspecting_blocked: Signal<bool>,
-    translated: Signal<Option<Rc<TranslatedMessage>>>,
-    show_translated: Signal<bool>,
-    translating: Signal<bool>,
-    default_target_code: String,
-    on_retranslate: impl Fn(String) + Copy + 'static,
-    on_dismiss_translation: impl Fn() + Copy + 'static,
-) -> Option<AnyElement> {
-    let mut notices = Vec::<AnyElement>::new();
-
-    if is_phishing.get() {
-        notices.push(styled::phishing_banner().into_element());
-    }
-    let verification = body.with(|body| {
-        body.filter(|data| data.id == id && !is_phishing.get())
-            .and_then(|data| data.verification_code.as_deref().cloned())
-    });
-    let mut privacy = None;
-
-    let body_meta = body.with(|b| {
-        b.map(|data| {
-            (
-                data.safe_html.is_some(),
-                data.html.is_some() || data.safe_html.is_some(),
-                data.remote_allowed,
-                data.blocked_remote,
-                data.html
-                    .as_deref()
-                    .map(count_raw_tracking_pixels)
-                    .unwrap_or(0),
-            )
-        })
-    });
-    if let Some((has_safe_html, can_inspect, remote_allowed, blocked_remote, raw_trackers)) =
-        body_meta
-    {
-        let show_plain = web_unavailable.get() || !has_safe_html;
-        let allow_remote_https = remote_allowed || once_remote_html.with(Option::is_some);
-        let (stripped_trackers, hidden_images) = prepared_html.with(|p| {
-            p.as_ref()
-                .map_or((0, 0), |p| (p.trackers_blocked, p.hidden_images_blocked))
-        });
-        let (effective_blocked, trackers_shown, hidden_shown) = if allow_remote_https {
-            (0, stripped_trackers, hidden_images)
-        } else {
-            (blocked_remote, raw_trackers, 0)
-        };
-
-        if !show_plain && (effective_blocked > 0 || trackers_shown > 0 || hidden_shown > 0) {
-            let sender = sender_address.get();
-            let can_allow = sender.is_some();
-            let sender_for_allow = sender;
-            privacy = Some(
-                styled::remote_content_banner(
-                    effective_blocked,
-                    trackers_shown,
-                    hidden_shown,
-                    move || loading_remote.get(),
-                    can_allow,
-                    can_inspect,
-                    move || inspecting_blocked.set(true),
-                    move || {
-                        if loading_remote.get_untracked() {
-                            return;
-                        }
-                        loading_remote.set(true);
-                        // Rebuilding the translation banner must not cancel
-                        // this request. Leaving the message still cancels it.
-                        message_owner.run(|| {
-                            spawn(async move {
-                                match store.remote_html(id).await {
-                                    Ok(Some(html)) => once_remote_html.set(Some(html)),
-                                    Ok(None) => store.report(
-                                        "notifications.message_action",
-                                        Message::MailOperation,
-                                    ),
-                                    Err(error) => {
-                                        store.report("notifications.message_action", error)
-                                    }
-                                }
-                                loading_remote.set(false);
-                            });
-                        });
-                    },
-                    move || {
-                        let Some(address) = sender_for_allow.clone() else {
-                            return;
-                        };
-                        if loading_remote.get_untracked() {
-                            return;
-                        }
-                        loading_remote.set(true);
-                        store.run_operation(async move {
-                            if let Err(error) = store
-                                .allow_remote_content(RemoteContentRule::Sender(address))
-                                .await
-                            {
-                                store.report("notifications.message_action", error);
-                            }
-                            loading_remote.try_set(false);
-                        });
-                    },
-                )
-                .into_element(),
-            );
-        }
-    }
-
-    if privacy.is_some() || verification.is_some() {
-        notices.push(styled::notice_row(privacy, verification).into_element());
-    }
-
-    let is_translating = translating.get();
-    let current_translation = translated.get();
-    if is_translating || current_translation.is_some() {
-        let showing = show_translated.get();
-        let target_code = current_translation
-            .as_ref()
-            .map_or(default_target_code, |t| t.target_code.clone());
-        let summary = if is_translating {
-            SharedString::from(nsh_core::t!("mail.reader.translating"))
-        } else if let Some(item) = &current_translation {
-            let target_name = TranslationTarget::display_name(&item.target_code);
-            if showing {
-                let provider_name = item.provider_label.as_ref();
-                match item.detected_source.as_deref() {
-                    Some(src) => SharedString::from(nsh_core::t!(
-                        "mail.reader.translated_from_to",
-                        source = TranslationTarget::display_name(src),
-                        target = target_name,
-                        provider = provider_name
-                    )),
-                    None => SharedString::from(nsh_core::t!(
-                        "mail.reader.translated_to",
-                        target = target_name,
-                        provider = provider_name
-                    )),
-                }
-            } else {
-                SharedString::from(nsh_core::t!(
-                    "mail.reader.original_shown",
-                    target = target_name
-                ))
-            }
-        } else {
-            SharedString::default()
-        };
-        notices.push(
-            styled::translation_banner(
-                is_translating,
-                showing,
-                summary,
-                target_code,
-                move || show_translated.update(|s| *s = !*s),
-                move |target| on_retranslate(target.resolved_code()),
-                on_dismiss_translation,
-            )
-            .into_element(),
-        );
-    }
-
-    if notices.is_empty() {
-        return None;
-    }
-    Some(view().gap_2p5().children(notices).into_element())
 }
 
 /// Everything of the body but its HTML ([`message_web`]): nothing while it
@@ -2704,7 +2624,7 @@ impl Envelope {
         }
     }
 
-    fn view(&self, store: Store) -> AnyElement {
+    fn view(&self, store: Store, trust: trust::Trust) -> AnyElement {
         let fields = styled::envelope_fields(
             [
                 ("mail.reader.to", recipient_cards(&self.to)),
@@ -2742,6 +2662,14 @@ impl Envelope {
                     person_card_with_trigger(from.clone(), trigger).into_element()
                 },
             );
+        let content = view()
+            .min_w(px(0.0))
+            .max_w(percentage(1.0))
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(content)
+            .child(trust.mark());
         let picture = {
             let address = self.sender.as_ref().map(|from| from.address.clone());
             let (mailbox, logo) = (self.mailbox, self.logo);

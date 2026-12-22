@@ -1,7 +1,8 @@
 use async_channel::Receiver;
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, DkimAlgorithm, DkimKeySource, EmailAddress, Event,
-    FailureKind, Identity, IdentityFields, IdentityId, MailboxRole, Query, Response, SyncState,
+    AccountId, AccountSync, Command, DkimAlgorithm, DkimKeySource, DkimPublication, EmailAddress,
+    Event, FailureKind, Identity, IdentityFields, IdentityId, MailboxRole, Query, Response,
+    SyncState,
 };
 
 use super::super::Engine;
@@ -121,6 +122,27 @@ fn a_new_key_goes_to_the_secret_store_and_its_record_is_published_by_name() {
         fixture.secrets.get(SecretSlot::DkimKey(identity)).unwrap(),
         Some("private-1".to_owned())
     );
+}
+
+#[test]
+fn the_record_is_looked_up_at_the_name_and_with_the_text_the_setup_shows() {
+    let fixture = Fixture::new();
+    let (engine, _, identity) = start(&fixture);
+    let check = || engine.query(Query::DkimPublication { identity });
+    assert!(matches!(check(), Err(crate::Error::DkimKeyMissing(missing)) if missing == identity));
+
+    set(&engine, identity, "example.com", "mail", generate()).unwrap();
+    let answer = |publication| Response::DkimPublication(publication);
+    assert_eq!(check().unwrap(), answer(DkimPublication::Missing));
+    let shown = config(&engine, identity).unwrap();
+    fixture
+        .mail_auth
+        .publish(&shown.record_name, &shown.record_value);
+    assert_eq!(check().unwrap(), answer(DkimPublication::Published));
+
+    // The record in DNS is the replaced key's.
+    set(&engine, identity, "example.com", "mail", generate()).unwrap();
+    assert_eq!(check().unwrap(), answer(DkimPublication::Different));
 }
 
 #[test]

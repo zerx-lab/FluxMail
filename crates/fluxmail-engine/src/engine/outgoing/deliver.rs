@@ -2570,8 +2570,11 @@ fn mark_originals(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), E
 }
 
 fn mark_receipt(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    if let Some(id) = entry.receipt_for
-        && let Some(location) = storage.message_location(id)?
+    let Some(id) = entry.receipt_for else {
+        return Ok(());
+    };
+    storage.set_receipt_answered(id, true)?;
+    if let Some(location) = storage.message_location(id)?
         && !location
             .keywords
             .iter()

@@ -1,12 +1,13 @@
 //! The session's accounts, the principals a mailbox can be shared with
 //! (RFC 9670), and a mailbox's access list as `shareWith`.
 
-use fluxmail_engine::RemoteErrorKind;
+use fluxmail_engine::{RemoteErrorKind, StoreConnector as _};
 use fluxmail_proto::{AclEntry, MailboxRole, PrincipalKind};
 use serde_json::{Value, json};
 
-use super::connect;
 use super::fake::{ACCOUNT, Fake};
+use super::{connect, login};
+use crate::JmapConnector;
 
 /// A server that shares mailboxes, with a person and a group to share
 /// with.
@@ -27,6 +28,7 @@ fn entry(identifier: &str, rights: &str) -> AclEntry {
     AclEntry {
         identifier: identifier.to_owned(),
         rights: rights.to_owned(),
+        others: Vec::new(),
     }
 }
 
@@ -41,10 +43,10 @@ fn shared_with(fake: &Fake, mailbox: &str, principal: &str) -> Option<Value> {
 fn the_sessions_mail_accounts_are_listed_with_their_names() {
     let fake = Fake::start();
     fake.with(|model| model.config.shared_account = Some("A2"));
-    let mut session = connect(&fake);
 
-    let mut accounts = session.session_accounts().unwrap();
-    accounts.sort_by(|a, b| a.id.cmp(&b.id));
+    let accounts = JmapConnector::plain_http()
+        .accounts(&fake.session_url(), &login())
+        .unwrap();
 
     assert_eq!(accounts.len(), 2);
     assert_eq!(accounts[0].id, ACCOUNT);
@@ -128,6 +130,56 @@ fn sharing_a_mailbox_writes_share_with_and_reads_it_back_as_letters() {
     assert_eq!(session.folder_acl(&inbox).unwrap(), []);
     assert_eq!(shared_with(&fake, "Inbox", "p2"), None);
     assert_eq!(shared_with(&fake, "Inbox", "p3"), None);
+}
+
+#[test]
+fn rights_without_a_letter_are_listed_and_outlast_a_change() {
+    let fake = sharing_server();
+    let mut session = connect(&fake);
+    let inbox = fake.with(|model| {
+        let id = model.mailbox("Inbox");
+        let mailbox = model.mailboxes.get_mut(&id).unwrap();
+        mailbox.share_with.insert(
+            "p2".to_owned(),
+            json!({"mayReadItems": true, "mayRename": true, "mayDelete": false, "x:pin": true}),
+        );
+        mailbox
+            .share_with
+            .insert("p3".to_owned(), json!({"x:pin": true}));
+        id
+    });
+    let others = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+
+    // Whoever has only such rights is on the list too.
+    let listed = session.folder_acl(&inbox).unwrap();
+    assert_eq!(
+        listed,
+        [
+            AclEntry {
+                others: others(&["mayRename", "x:pin"]),
+                ..entry("p2", "lr")
+            },
+            AclEntry {
+                others: others(&["x:pin"]),
+                ..entry("p3", "")
+            },
+        ]
+    );
+
+    session.set_folder_acl(&inbox, "p2", "+s").unwrap();
+    session.set_folder_acl(&inbox, "p2", "-lr").unwrap();
+    session.set_folder_acl(&inbox, "p2", "-s").unwrap();
+
+    assert_eq!(
+        shared_with(&fake, "Inbox", "p2").unwrap(),
+        json!({
+            "mayReadItems": false,
+            "maySetSeen": false,
+            "mayRename": true,
+            "mayDelete": false,
+            "x:pin": true,
+        })
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Desktop mailbox inspector and account-scoped recovery controls.
 
-use fluxmail_proto::AccountId;
+use fluxmail_proto::{AccountId, SyncState};
 use nsh_base::{text_view, theme};
 use nsh_core::prelude::*;
 
@@ -52,10 +52,14 @@ pub(crate) fn inspector(
         .child(view().flex_1().min_w(px(0.0)).child(detail))
 }
 
+/// An account's head on its pane: its mark, its name with the color `mark`
+/// beside it, its address where the name is another, and `action` at the end.
 pub(crate) fn identity(
     name: impl IntoReactive<SharedString>,
     address: impl Fn() -> String + Copy + 'static,
     has_name: impl Fn() -> bool + 'static,
+    mark: impl IntoElement,
+    action: impl IntoElement,
 ) -> impl IntoElement {
     view()
         .flex_row()
@@ -74,11 +78,19 @@ pub(crate) fn identity(
                 .justify_center()
                 .gap_1()
                 .child(
-                    text(name)
-                        .role(AccessibilityRole::Header)
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(name)
+                                .flex_shrink(1.0)
+                                .role(AccessibilityRole::Header)
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(mark),
                 )
                 .child(when(has_name, move || {
                     text(address)
@@ -86,16 +98,19 @@ pub(crate) fn identity(
                         .text_color(move || theme().muted_foreground)
                 })),
         )
+        .child(action)
 }
 
-/// An account's head on its card where fingers press: its mark, its name,
-/// its address where the name is another, and where its sync stands.
+/// An account's head on its card where fingers press: its mark, its name
+/// with the color `mark` beside it, its address where the name is another,
+/// and where its sync stands.
 pub(crate) fn summary(
     name: impl IntoReactive<SharedString>,
     address: impl Fn() -> String + Copy + 'static,
     has_name: impl Fn() -> bool + 'static,
     sync: impl IntoReactive<SharedString>,
     failed: impl Fn() -> bool + 'static,
+    mark: impl IntoElement,
 ) -> impl IntoElement {
     view()
         .flex_row()
@@ -108,12 +123,20 @@ pub(crate) fn summary(
                 .min_w(px(0.0))
                 .gap_0p5()
                 .child(
-                    text(name)
-                        .truncate()
-                        .role(AccessibilityRole::Header)
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(name)
+                                .truncate()
+                                .flex_shrink(1.0)
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(mark),
                 )
                 .child(when(has_name, move || {
                     text(address)
@@ -225,6 +248,12 @@ pub(crate) fn recovery_actions(store: Store, id: AccountId, retry: bool) -> impl
                 .on_press(move || store.reauthorize(id))
             },
         ))
+        .child(dynamic(move || {
+            let SyncState::Failed(failure) = store.account_sync(id)?.state else {
+                return None;
+            };
+            super::certificate_button(store, &store.sync_message(id, &failure))
+        }))
         .child(when(waiting, || {
             super::caption(tr("accounts.auth.waiting"))
         }))

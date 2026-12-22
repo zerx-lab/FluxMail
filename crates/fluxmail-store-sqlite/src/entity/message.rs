@@ -113,6 +113,22 @@ pub struct Model {
     /// get, sorted.
     #[sea_orm(column_type = "Text", default_value = "[]")]
     pub added_keywords: String,
+    /// Pinned on this device.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub pinned: bool,
+    /// Set aside on this device.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub set_aside: bool,
+    /// Its conversation is muted: the same on every message of a `thread`.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub muted: bool,
+    /// Whether its sender keeps it out of the inbox while it lies there:
+    /// `0` no, `1` held, `2` blocked.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub screening: i64,
+    /// The part of a split inbox it belongs to (see `categories`).
+    #[sea_orm(column_type = "Text", default_value = "primary")]
+    pub category: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

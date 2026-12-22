@@ -43,12 +43,14 @@ impl From<String> for UiLabel {
     }
 }
 
+mod account_tools;
 pub(crate) mod accounts;
 pub(crate) mod appearance;
 pub(crate) mod attachment_viewer;
 mod avatar;
 mod band;
 mod button;
+mod certificate;
 mod choice;
 mod columns;
 pub(crate) mod composer;
@@ -60,6 +62,7 @@ mod dynamic_island;
 mod field;
 mod icon;
 mod kbd;
+mod keys;
 mod layout;
 mod list;
 mod mail_row;
@@ -77,6 +80,7 @@ mod slider;
 mod splash;
 mod split;
 mod state;
+mod swipe;
 mod switch;
 mod tabs;
 mod tag_color;
@@ -87,11 +91,16 @@ mod tooltip;
 mod verification;
 mod workbench;
 
+pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field, record_status};
 pub(crate) use band::{BandRows, PointerSelection, row_selection};
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button, disclosure_button,
     header_button, icon_label_button, option_button, search_button, sized_button,
     sized_icon_label_button,
+};
+pub(crate) use certificate::{
+    caution, certificate_button, certificate_facts, common_name, discovered_certificate,
+    fingerprint,
 };
 pub(crate) use choice::{choice, option, option_label};
 pub(crate) use columns::{
@@ -104,13 +113,13 @@ pub(crate) use composer::{
     recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{
-    date_group, full_date, list_date, message_date, relative_day, reminder_due, snooze_later_today,
-    snooze_next_week, snooze_tomorrow_morning,
+    clock_time, date_group, full_date, list_date, message_date, minute_of_day, now_seconds,
+    relative_day, reminder_due, snooze_later_today, snooze_next_week, snooze_tomorrow_morning,
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
-    ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header,
-    dialog_header_with_disabled_close, dialog_notice, modal,
+    ModalPlacement, confirm_destructive, confirm_destructive_text, confirm_text, dialog_body,
+    dialog_footer, dialog_header, dialog_header_with_disabled_close, dialog_notice, modal,
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
@@ -118,7 +127,8 @@ pub(crate) use field::{
 };
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
-pub(crate) use layout::{is_compact, is_regular_mobile};
+pub(crate) use keys::{KeyTone, code_block, entry_row, fact_row, key_row};
+pub(crate) use layout::{is_compact, is_cramped, is_regular_mobile};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
     MessageRowData, RowDrag, compact_message_row, date_band, mail_page, mail_row_selection,
@@ -146,6 +156,7 @@ pub(crate) use split::{drag_card, drop_overlay, focus_marker};
 pub(crate) use state::{
     empty_state, error_state, loading_banner, loading_state, note, pane_placeholder, retry_state,
 };
+pub(crate) use swipe::{SwipeLook, SwipePlace, SwipeState, SwipeTone};
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, tag_glyph};

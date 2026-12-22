@@ -16,7 +16,7 @@ use super::{
 use crate::{
     i18n::tr,
     nav::ensure_nav,
-    store::{MoveReceipt, Notifications, use_store},
+    store::{MoveReceipt, Notifications, UndoOffer, use_store},
 };
 
 const MAX_WIDTH: Points = px(400.0);
@@ -36,6 +36,10 @@ pub(crate) fn notification_layer(
             && let Some(receipt) = notifications.movement()
         {
             move_feedback(notifications, receipt).into_element()
+        } else if dialog.is_none()
+            && let Some((id, offer)) = notifications.undo_offer()
+        {
+            offer_feedback(notifications, id, offer).into_element()
         } else {
             let notice = visible.get()?;
             let id = notice.id;
@@ -95,7 +99,16 @@ pub(crate) fn notification_layer(
                                     (!paused).then(move || {
                                         super::accounts::recovery_actions(store, account, !auth)
                                     })
-                                })),
+                                }))
+                                .child(
+                                    notice
+                                        .sync_account
+                                        .is_none()
+                                        .then(|| {
+                                            super::certificate_button(use_store(), &notice.message)
+                                        })
+                                        .flatten(),
+                                ),
                         ),
                 )
                 .child(
@@ -177,6 +190,80 @@ fn done_feedback(notifications: Notifications, id: u64, done: SharedString) -> i
         )
 }
 
+/// What a command did, with its Undo, for as long as a move's notice shows.
+fn offer_feedback(notifications: Notifications, id: u64, offer: Rc<UndoOffer>) -> impl IntoElement {
+    let dismiss = move || {
+        notifications.consume_offer(id);
+    };
+    let run = Rc::clone(&offer.undo);
+    let current = stored(run);
+    let undo = move || {
+        if notifications.consume_offer(id) {
+            let run = current.get();
+            run();
+        }
+    };
+    on_key_with(
+        "mod+z",
+        KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            ..Default::default()
+        },
+        move |_| undo(),
+    );
+    let hovered = signal(false);
+    dismiss_after(hovered, dismiss);
+    let spoken = offer.text.clone();
+    view()
+        .p_3()
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(
+            toast()
+                .accessibility_label(move || Some(spoken.clone()))
+                .on_dismiss_request(dismiss)
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(text(offer.text.clone()).text_sm().flex_1().min_w(px(0.0)))
+                .child(
+                    sized_button(Variant::Outline, ButtonSize::Sm, tr("mail.move.undo"))
+                        .when(is_desktop(), |button| {
+                            button.tooltip(tip(|| key_label("mod+z"), Placement::Top))
+                        })
+                        .on_press(undo),
+                )
+                .child(
+                    sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
+                        .on_press(dismiss),
+                ),
+        )
+}
+
+/// Runs `dismiss` once a notice was shown for eight seconds, not counting
+/// the time the pointer rests on it.
+fn dismiss_after(hovered: Signal<bool>, dismiss: impl Fn() + Copy + 'static) {
+    let remaining = stored(Duration::from_secs(8));
+    // Each effect run owns its timer. Entering cancels that run, deducting
+    // only time actually displayed, rather than restarting eight seconds.
+    effect(move || {
+        if hovered.get() {
+            return;
+        }
+        let started = nsh_core::time::now();
+        let delay = remaining.get();
+        cleanup(move || {
+            remaining.try_with(|left| {
+                *left = delay.saturating_sub(nsh_core::time::now().duration_since(started));
+            });
+        });
+        spawn(async move {
+            timer(delay).await;
+            dismiss();
+        });
+    });
+}
+
 fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
@@ -211,25 +298,7 @@ fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl
     );
 
     let hovered = signal(false);
-    let remaining = stored(Duration::from_secs(8));
-    // Each effect run owns its timer. Entering cancels that run, deducting
-    // only time actually displayed, rather than restarting eight seconds.
-    effect(move || {
-        if hovered.get() {
-            return;
-        }
-        let started = nsh_core::time::now();
-        let delay = remaining.get();
-        cleanup(move || {
-            remaining.try_with(|left| {
-                *left = delay.saturating_sub(nsh_core::time::now().duration_since(started));
-            });
-        });
-        spawn(async move {
-            timer(delay).await;
-            dismiss();
-        });
-    });
+    dismiss_after(hovered, dismiss);
 
     view()
         .p_3()

@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fluxmail_proto::{
-    AccountId, AttachmentLocation, Bytes, Correspondence, CorrespondenceCursor, CorrespondencePage,
-    CorrespondenceStats, Event, MailboxId, MailboxRole, MessageBody, MessageId, MessageScope,
-    MessageSource, MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind,
-    Search, SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
-    ThreadId, ThreadNode, ThreadSummary,
+    AccountId, AttachmentLocation, Bytes, CodeExposure, Correspondence, CorrespondenceCursor,
+    CorrespondencePage, CorrespondenceStats, Event, MailboxId, MailboxRole, MessageBody, MessageId,
+    MessageScope, MessageSource, MessageSummary, PartId, Quota, QuotaLimit, QuotaRoot,
+    RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor, SearchResult,
+    SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
 };
 
 use super::authentication::receiving_hosts;
@@ -176,6 +176,23 @@ impl Engine {
         self.load_body(id, local_only, false)
     }
 
+    pub(super) fn receipt_pending(&self, id: MessageId) -> Result<bool, Error> {
+        outgoing::receipt_pending(&*self.shared.lock()?, id)
+    }
+
+    pub(super) fn code_exposure(&self, id: MessageId) -> Result<CodeExposure, Error> {
+        let body = self
+            .reader_body(id, false)?
+            .ok_or(Error::MessageNotFound(id))?;
+        // After the body, whose download may have made the preview.
+        let summary = self.message_summary(id)?;
+        Ok(crate::verification::exposure(
+            &body,
+            &summary.subject,
+            summary.preview.as_deref(),
+        ))
+    }
+
     fn load_body(
         &self,
         id: MessageId,
@@ -239,7 +256,7 @@ impl Engine {
                 .is_some_and(|url| !self.shared.unsubscribe_http.allows_url(url));
             options.one_click &= verify_list && !options.blocked;
         }
-        if body.receipt_to.is_some() && !outgoing::receipt_pending(&*self.shared.lock()?, id)? {
+        if body.receipt_to.is_some() && !self.receipt_pending(id)? {
             body.receipt_to = None;
         }
         self.track_invitation(account, &mut body)?;
@@ -589,6 +606,13 @@ impl Engine {
     pub(super) fn quota(&self, account: AccountId) -> Result<Vec<Quota>, Error> {
         self.ensure_quota(account)?;
         self.shared.ask(account, Request::Quota)?.quotas()
+    }
+
+    /// The account's quota roots with every limit they hold. A protocol
+    /// that has none refuses without connecting.
+    pub(super) fn quota_roots(&self, account: AccountId) -> Result<Vec<QuotaRoot>, Error> {
+        self.ensure_quota(account)?;
+        self.shared.ask(account, Request::QuotaRoots)?.quota_roots()
     }
 
     /// Sets the limits of the quota root `root` of an IMAP account, at once

@@ -114,3 +114,24 @@ pub struct DirectoryEntry {
     /// several is several entries.
     pub address: String,
 }
+
+/// An S/MIME certificate the directories hold for an address and the engine
+/// may import ([`Query::DiscoverCertificates`](crate::Query::DiscoverCertificates),
+/// [`Command::ImportDiscoveredCertificate`](crate::Command::ImportDiscoveredCertificate)).
+/// Only certificates for that address, valid now and not known to be revoked
+/// are told of.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DiscoveredCertificate {
+    /// SHA-256 of the DER encoding; uppercase hex.
+    pub fingerprint: String,
+    /// The subject's common name, or the whole subject without one.
+    pub subject: String,
+    /// The addresses it is for, lowercase.
+    pub addresses: Vec<String>,
+    /// Seconds since the Unix epoch.
+    pub not_before: i64,
+    pub not_after: Option<i64>,
+    /// Whether a directory reached over TLS returned it. Without that,
+    /// anyone on the way to the directory could have put it in the answer.
+    pub encrypted: bool,
+}

@@ -369,7 +369,6 @@ impl Transaction<'_> {
             | Request::UpdateIdentity(_)
             | Request::CreateIdentity(_)
             | Request::DestroyIdentity { .. }
-            | Request::SessionAccounts
             | Request::Principals
             | Request::Acl { .. }
             | Request::AclRights { .. }
@@ -378,6 +377,7 @@ impl Transaction<'_> {
             | Request::SetFocused { .. }
             | Request::KeywordColors
             | Request::SetKeywordColor { .. }
+            | Request::QuotaRoots
             | Request::SetQuota { .. } => Err(unsupported("POP3 does not serve this request")),
             // A POP3 account keeps every message of its maildrop: a
             // conversation is as complete here as it can be.

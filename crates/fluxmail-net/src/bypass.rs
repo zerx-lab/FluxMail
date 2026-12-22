@@ -1,5 +1,6 @@
 //! Destinations that skip the proxy: one host, the subdomains of a domain,
-//! a network of addresses, or everything.
+//! a network of addresses, or everything. An operating system's own list
+//! also has wildcards and "every local name".
 
 use std::net::IpAddr;
 
@@ -31,6 +32,44 @@ pub enum Bypass {
         /// How many leading bits the network fixes.
         prefix: u8,
     },
+    /// A name or address with `*` for any text (`192.168.*`), lowercase.
+    /// Only an operating system's list has these; [`parse`](Self::parse)
+    /// does not make them.
+    Pattern(String),
+    /// Every name without a dot: Windows' `<local>`, macOS' "exclude simple
+    /// host names". Not made by [`parse`](Self::parse) either.
+    Local,
+}
+
+/// Whether `host` (a name, or an address, bracketed or not) is this machine.
+pub(crate) fn is_loopback(host: &str) -> bool {
+    let host = host_text(host);
+    match host.parse::<IpAddr>() {
+        Ok(address) => address.to_canonical().is_loopback(),
+        Err(_) => host
+            .trim_end_matches('.')
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.eq_ignore_ascii_case("localhost")),
+    }
+}
+
+/// Whether `text` is `pattern` with each `*` standing for any text.
+fn fits(pattern: &str, text: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let Some(mut left) = text.strip_prefix(first) else {
+        return false;
+    };
+    let (middle, last) = rest.rsplit_once('*').unwrap_or(("", rest));
+    for part in middle.split('*') {
+        match left.split_once(part) {
+            Some((_, after)) => left = after,
+            None => return false,
+        }
+    }
+    left.ends_with(last)
 }
 
 impl Bypass {
@@ -102,6 +141,11 @@ impl Bypass {
             Self::Cidr { network, prefix } => address.is_some_and(|address| {
                 address.is_ipv4() == network.is_ipv4() && mask(address, *prefix) == *network
             }),
+            Self::Pattern(pattern) => match address {
+                Some(address) => fits(pattern, &address.to_string()),
+                None => fits(pattern, &host.trim_end_matches('.').to_lowercase()),
+            },
+            Self::Local => address.is_none() && !host.trim_end_matches('.').contains('.'),
         }
     }
 }
@@ -192,6 +236,47 @@ mod tests {
         assert!(rule("0:0:0:0:0:0:0:1").matches("[::1]"));
         assert!(rule("127.0.0.1").matches("127.0.0.1"));
         assert!(!rule("127.0.0.1").matches("127.0.0.2"));
+    }
+
+    #[test]
+    fn a_pattern_covers_names_and_addresses_whole() {
+        let network = Bypass::Pattern("192.168.*".to_owned());
+        assert!(network.matches("192.168.4.4"));
+        assert!(!network.matches("10.192.168.4"));
+        assert!(!network.matches("193.168.4.4"));
+        let name = Bypass::Pattern("mail*.corp.*.test".to_owned());
+        assert!(name.matches("Mail2.corp.eu.test."));
+        assert!(name.matches("mail.corp.a.b.test"));
+        assert!(!name.matches("mail.corp.test"));
+        assert!(!name.matches("mail2.corp.eu.test.evil"));
+        // The text around one star does not overlap.
+        assert!(!Bypass::Pattern("ab*ba".to_owned()).matches("aba"));
+    }
+
+    #[test]
+    fn local_names_have_no_dot() {
+        assert!(Bypass::Local.matches("intranet"));
+        assert!(Bypass::Local.matches("intranet."));
+        assert!(!Bypass::Local.matches("intranet.example"));
+        assert!(!Bypass::Local.matches("::1"));
+    }
+
+    #[test]
+    fn this_machine_has_many_names() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "imap.localhost",
+            "127.0.0.1",
+            "127.8.9.10",
+            "[::1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in ["localhost.example", "128.0.0.1", "::2", "198.18.0.1", ""] {
+            assert!(!is_loopback(host), "{host}");
+        }
     }
 
     #[test]

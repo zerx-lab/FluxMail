@@ -271,6 +271,7 @@ mod tests {
                 },
             ],
             dmarc: Some(AuthVerdict::Fail),
+            dmarc_domain: None,
         };
         assert_eq!(
             signals_of("Subject: x\r\n\r\n", &[reported]),

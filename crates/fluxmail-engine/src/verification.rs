@@ -1,7 +1,7 @@
 //! Local, read-time one-time code detection. Scan the representation the reader
 //! uses, never both HTML and its text alternative. No I/O during parsing.
 
-use fluxmail_proto::{MessageBody, MessageId, VerificationCode};
+use fluxmail_proto::{CodeExposure, MessageBody, MessageId, VerificationCode};
 use regex::Regex;
 
 use crate::Error;
@@ -68,6 +68,11 @@ impl Candidate {
 struct Scan {
     candidates: Vec<Candidate>,
     previous: Context,
+    /// What looked like a code in the line before, when that line announces
+    /// one: `Your Auth0 code is:`.
+    announced_by: Vec<String>,
+    /// Those of them a code on its own line followed: names, never codes.
+    names: Vec<String>,
     history: bool,
     overflow: bool,
     expiry: bool,
@@ -94,10 +99,21 @@ impl Scan {
                 self.deadline = Some(time);
             }
         }
+        let announces = context.auth
+            && !context.other
+            && (line.ends_with([':', '：']) || line.ends_with(" is"));
+        let mut announced_by = std::mem::take(&mut self.announced_by);
         let mut found = false;
         candidate::scan(&line, |code, before, after| {
             found = true;
             let alone = before.trim().is_empty() && after.trim().is_empty();
+            if alone {
+                announced_by.retain(|name| name != code);
+                self.names.append(&mut announced_by);
+            }
+            if announces {
+                self.announced_by.push(code.to_owned());
+            }
             let local = if alone {
                 self.previous
             } else {
@@ -129,14 +145,23 @@ impl Scan {
         });
         // A label on its own line applies to the following block, not to all
         // later numbers in a receipt or a footer.
-        self.previous = if found { Context::default() } else { context };
+        self.previous = if found && !announces {
+            Context::default()
+        } else {
+            context
+        };
     }
 
     fn select(mut self, id: MessageId, subject: &str) -> Option<VerificationCode> {
         let subject = candidate::normalize(subject);
         let context = Context::read(&subject);
         let mut subject_code = false;
+        let names = std::mem::take(&mut self.names);
+        self.candidates.retain(|item| !names.contains(&item.code));
         candidate::scan(&subject, |code, before, after| {
+            if names.iter().any(|name| name == code) {
+                return;
+            }
             let local = Context::local(before, after);
             subject_code |= local.auth && !local.other;
             if let Some(item) = self.candidates.iter_mut().find(|v| v.code == code) {
@@ -198,6 +223,64 @@ impl Scan {
             expires_at,
         })
     }
+}
+
+/// Whether `subject` and `preview`, quoted where anyone can read them, could
+/// give a code away. [`recognize`] offers a code only when it is sure of it;
+/// here every doubt counts, so anything shaped like a code does as soon as
+/// the message speaks of codes.
+pub(crate) fn exposure(body: &MessageBody, subject: &str, preview: Option<&str>) -> CodeExposure {
+    let id = body.id;
+    if body.verification_code.is_some() {
+        log::debug!("message={id:?} exposure=recognized");
+        return CodeExposure::Recognized;
+    }
+    let (mut candidate, mut context) = (false, false);
+    for line in [Some(subject), preview].into_iter().flatten() {
+        let line = candidate::normalize(line);
+        candidate |= candidate::possible(&line);
+        context |= semantics::suggests_code(&line);
+    }
+    let exposed = candidate && (context || mentions_codes(body));
+    log::debug!(
+        "message={id:?} exposure={} candidate={candidate} quoted_context={context}",
+        if exposed { "possible" } else { "none" }
+    );
+    if exposed {
+        CodeExposure::Possible
+    } else {
+        CodeExposure::None
+    }
+}
+
+/// Whether the message's text speaks of one-time codes, or is too long to
+/// tell.
+fn mentions_codes(body: &MessageBody) -> bool {
+    let inner = body
+        .protected_headers
+        .as_ref()
+        .and_then(|headers| headers.subject.as_deref());
+    let mut found = inner.is_some_and(|line| semantics::auth(&candidate::normalize(line)));
+    let html = body.html.as_deref().map(|html| (html, true));
+    let text = body.text.as_deref().map(|text| (text, false));
+    for (content, is_html) in [html, text].into_iter().flatten() {
+        if found {
+            break;
+        }
+        if content.len() > MAX_BYTES {
+            log::debug!("message={:?} exposure reason=body_limit", body.id);
+            return true;
+        }
+        let mut read = |line: &str| {
+            found = found || semantics::auth(&candidate::normalize(line));
+        };
+        if is_html {
+            html::blocks(content, |line, _| read(line));
+        } else {
+            content.lines().for_each(read);
+        }
+    }
+    found
 }
 
 pub(crate) fn recognize(

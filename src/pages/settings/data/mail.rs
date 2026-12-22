@@ -1,0 +1,371 @@
+//! Export and import of a folder's or a whole account's mail.
+
+use std::path::PathBuf;
+
+use fluxmail_proto::{AccountId, ArchiveFormat, MailboxId};
+use nsh_core::{
+    element::{pick_paths, pick_save_path},
+    file_dialog::{OpenDialog, SaveDialog},
+    prelude::*,
+};
+
+use super::{Picker, folder_label, status};
+use crate::{
+    i18n::tr,
+    mail_security::sanitize_filename,
+    nav::folder_sort_rank,
+    store::{ExportFilter, ExportSource, ImportSource, Message, Store},
+    ui::{self, Variant, reader::can_save_files},
+};
+
+/// What an export reads and an import fills.
+#[derive(Clone, PartialEq)]
+enum Target {
+    Folder { id: MailboxId, name: SharedString },
+    Account { id: AccountId, name: SharedString },
+}
+
+pub(super) fn section(store: Store) -> impl IntoElement {
+    let picked_account = signal(None::<AccountId>);
+    let picked_folder = signal(None::<MailboxId>);
+    let accounts = computed(move || {
+        store
+            .accounts()
+            .into_iter()
+            .map(|account| (account.id, SharedString::from(account.address.to_string())))
+            .collect::<Vec<_>>()
+    });
+    let account = computed(move || {
+        accounts.with(|accounts| {
+            picked_account
+                .get()
+                .and_then(|id| accounts.iter().find(|(known, _)| *known == id))
+                .or_else(|| accounts.first())
+                .cloned()
+        })
+    });
+    let folders = computed(move || {
+        let Some((id, _)) = account.get() else {
+            return Vec::new();
+        };
+        let mut folders = store.account_folders(id);
+        folders.retain(|folder| folder.selectable);
+        folders.sort_unstable_by(|a, b| {
+            folder_sort_rank(a)
+                .cmp(&folder_sort_rank(b))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        folders
+            .iter()
+            .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
+            .collect::<Vec<_>>()
+    });
+    let target = computed(move || {
+        let (id, name) = account.get()?;
+        let folder = picked_folder.get().and_then(|picked| {
+            folders.with(|folders| folders.iter().find(|(known, _)| *known == picked).cloned())
+        });
+        Some(match folder {
+            Some((id, name)) => Target::Folder { id, name },
+            None => Target::Account { id, name },
+        })
+    });
+    ui::section(
+        tr("data.mail.title"),
+        when(
+            move || accounts.with(Vec::is_empty),
+            || ui::note(tr("data.mail.no_accounts")),
+        )
+        .otherwise(move || {
+            view()
+                .gap_5()
+                .child(
+                    view()
+                        .gap_1()
+                        .child(ui::caption(tr("data.mail.account")))
+                        .child(dynamic(move || {
+                            let trigger = ui::dropdown_field_trigger(
+                                move || account.get().map(|(_, name)| name).unwrap_or_default(),
+                                tr("data.mail.account"),
+                                || true,
+                            );
+                            ui::menu(trigger, false).children(
+                                accounts
+                                    .get()
+                                    .into_iter()
+                                    .map(|(id, name)| {
+                                        ui::check_menu_item(
+                                            move || name.to_string(),
+                                            move || {
+                                                account.with(|now| {
+                                                    now.as_ref().is_some_and(|(now, _)| *now == id)
+                                                })
+                                            },
+                                            move || {
+                                                batch(|| {
+                                                    picked_account.set(Some(id));
+                                                    picked_folder.set(None);
+                                                });
+                                            },
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        })),
+                )
+                .child(
+                    view()
+                        .gap_1()
+                        .child(ui::caption(tr("data.mail.folder")))
+                        .child(dynamic(move || {
+                            let whole =
+                                move || target.with(|t| matches!(t, Some(Target::Account { .. })));
+                            let trigger = ui::dropdown_field_trigger(
+                                move || {
+                                    target.with(|target| match target {
+                                        Some(Target::Folder { name, .. }) => name.clone(),
+                                        _ => nsh_core::t!("data.mail.all_folders").into(),
+                                    })
+                                },
+                                tr("data.mail.folder"),
+                                || true,
+                            );
+                            ui::menu(trigger, false)
+                                .child(ui::check_menu_item(
+                                    tr("data.mail.all_folders"),
+                                    whole,
+                                    move || picked_folder.set(None),
+                                ))
+                                .children(
+                                    folders
+                                        .get()
+                                        .into_iter()
+                                        .map(|(id, name)| {
+                                            ui::check_menu_item(
+                                                move || name.to_string(),
+                                                move || picked_folder.get() == Some(id),
+                                                move || picked_folder.set(Some(id)),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                        })),
+                )
+                .child(forms(store, target))
+        }),
+    )
+}
+
+/// The export and import of one folder, for the mail's folder dialog.
+pub(in crate::pages) fn folder_transfer(store: Store, mailbox: MailboxId) -> impl IntoElement {
+    let target = computed(move || {
+        store.managed_folder(mailbox).map(|folder| Target::Folder {
+            id: mailbox,
+            name: folder_label(&folder).into(),
+        })
+    });
+    view()
+        .gap_5()
+        .child(status::view(store, status::Place::Dialog))
+        .child(forms(store, target))
+}
+
+fn forms(store: Store, target: Memo<Option<Target>>) -> impl IntoElement {
+    let picker = Picker::new(store);
+    view()
+        .gap_5()
+        .child(if can_save_files() {
+            export_form(store, picker, target).into_element()
+        } else {
+            ui::note(tr("data.export.phone")).into_element()
+        })
+        .child(import_form(store, picker, target))
+        .child(picker.feedback())
+}
+
+fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> impl IntoElement {
+    let format = signal(ArchiveFormat::Mbox);
+    let filter = signal(ExportFilter::All);
+    let whole = move || target.with(|target| matches!(target, Some(Target::Account { .. })));
+    let export = move || {
+        let Some(target) = target.get_untracked() else {
+            return;
+        };
+        let (format, filter) = (format.get_untracked(), filter.get_untracked());
+        picker.run(async move {
+            let (source, name) = match target {
+                Target::Folder { id, name } if format == ArchiveFormat::Mbox => {
+                    let file = sanitize_filename(Some(name.as_ref()), "mail").name;
+                    let picked = pick_save_path(
+                        SaveDialog::new()
+                            .title(nsh_core::t!("data.export.title"))
+                            .button_label(nsh_core::t!("data.export.submit"))
+                            .file_name(format!("{file}.mbox")),
+                    )
+                    .await
+                    .map_err(Message::Unavailable)?;
+                    if let Some(path) = picked {
+                        let source = ExportSource::FolderFile {
+                            mailbox: id,
+                            filter,
+                        };
+                        store.export_mail(source, name, path);
+                    }
+                    return Ok(());
+                }
+                Target::Folder { id, name } => (ExportSource::FolderMaildir(id), name),
+                Target::Account { id, name } => (
+                    ExportSource::Account {
+                        account: id,
+                        format,
+                    },
+                    name,
+                ),
+            };
+            if let Some(parent) = pick_folder("data.export.title", "data.export.submit").await? {
+                store.export_mail(source, name, parent);
+            }
+            Ok(())
+        });
+    };
+    view()
+        .gap_3()
+        .child(ui::group_heading(tr("data.export.title")))
+        .child(
+            view()
+                .gap_1()
+                .child(ui::caption(tr("data.export.format")))
+                .child(
+                    ui::choice(
+                        "data.export.format",
+                        vec![
+                            ui::option(ArchiveFormat::Mbox, "data.export.mbox"),
+                            ui::option(ArchiveFormat::Maildir, "data.export.maildir"),
+                        ],
+                        move || format.get(),
+                        move |next| format.set(next),
+                    )
+                    .stacked(),
+                )
+                .child(ui::note(move || {
+                    nsh_core::t!(match format.get() {
+                        ArchiveFormat::Maildir => "data.export.maildir_hint",
+                        ArchiveFormat::Mbox if whole() => "data.export.mbox_account_hint",
+                        ArchiveFormat::Mbox => "data.export.mbox_hint",
+                    })
+                })),
+        )
+        .child(when(
+            move || format.get() == ArchiveFormat::Mbox && !whole(),
+            move || {
+                view()
+                    .gap_1()
+                    .child(ui::caption(tr("data.export.messages")))
+                    .child(
+                        ui::choice(
+                            "data.export.messages",
+                            vec![
+                                ui::option(ExportFilter::All, "data.export.all"),
+                                ui::option(ExportFilter::Unread, "data.export.unread"),
+                                ui::option(ExportFilter::Starred, "data.export.starred"),
+                            ],
+                            move || filter.get(),
+                            move |next| filter.set(next),
+                        )
+                        .stacked(),
+                    )
+            },
+        ))
+        .child(
+            ui::button(Variant::Outline, tr("data.export.open"))
+                .self_start()
+                .disabled(move || picker.blocked() || target.with(Option::is_none))
+                .on_press(export),
+        )
+}
+
+fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> impl IntoElement {
+    let folder = move || target.with(|target| matches!(target, Some(Target::Folder { .. })));
+    let import_files = move || {
+        let Some(Target::Folder { id, name }) = target.get_untracked() else {
+            return;
+        };
+        picker.run(async move {
+            // Mail apps name mbox files as they like: any file may be chosen
+            // and its content decides.
+            let picked = pick_paths(
+                OpenDialog::files()
+                    .multiple(true)
+                    .title(nsh_core::t!("data.import.title"))
+                    .button_label(nsh_core::t!("data.import.submit")),
+            )
+            .await
+            .map_err(Message::Unavailable)?;
+            if let Some(paths) = picked.filter(|paths| !paths.is_empty()) {
+                store.import_mail(ImportSource::Files { paths, mailbox: id }, name);
+            }
+            Ok(())
+        });
+    };
+    let import_maildir = move || {
+        let Some(target) = target.get_untracked() else {
+            return;
+        };
+        picker.run(async move {
+            if let Some(path) = pick_folder("data.import.title", "data.import.submit").await? {
+                match target {
+                    Target::Folder { id, name } => {
+                        store.import_mail(ImportSource::Maildir { path, mailbox: id }, name);
+                    }
+                    Target::Account { id, name } => {
+                        store.import_mail(ImportSource::MaildirTree { path, account: id }, name);
+                    }
+                }
+            }
+            Ok(())
+        });
+    };
+    view()
+        .gap_3()
+        .child(ui::group_heading(tr("data.import.title")))
+        .child(ui::note(move || {
+            nsh_core::t!(match (folder(), can_save_files()) {
+                (true, true) => "data.import.folder_hint",
+                (true, false) => "data.import.phone_hint",
+                (false, true) => "data.import.account_hint",
+                (false, false) => "data.import.phone_account_hint",
+            })
+        }))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(when(folder, move || {
+                    ui::button(Variant::Outline, tr("data.import.files"))
+                        .disabled(move || picker.blocked())
+                        .on_press(import_files)
+                }))
+                // A phone hands over a copy of the whole folder, which can
+                // fill its storage.
+                .child(can_save_files().then(|| {
+                    ui::button(Variant::Outline, tr("data.import.maildir"))
+                        .disabled(move || picker.blocked() || target.with(Option::is_none))
+                        .on_press(import_maildir)
+                })),
+        )
+}
+
+async fn pick_folder(
+    title: &'static str,
+    button: &'static str,
+) -> Result<Option<PathBuf>, Message> {
+    let picked = pick_paths(
+        OpenDialog::folders()
+            .title(nsh_core::t!(title))
+            .button_label(nsh_core::t!(button)),
+    )
+    .await
+    .map_err(Message::Unavailable)?;
+    Ok(picked.and_then(|paths| paths.into_iter().next()))
+}

@@ -3,7 +3,7 @@
 
 use fluxmail_proto::{
     AccountId, CertificateInfo, CertificatePin, Endpoint, Event, NetworkSettings, NewProxy,
-    NewProxyRoute, PinKind, Proxy, ProxyLogin, ProxyMode, ProxyRoute, RevocationPolicy,
+    NewProxyRoute, PinKind, Proxy, ProxyKind, ProxyLogin, ProxyMode, ProxyRoute, RevocationPolicy,
     ServerProtocol,
 };
 
@@ -37,7 +37,7 @@ impl Engine {
         keep_with_password(
             shared,
             SecretSlot::ProxyPassword,
-            proxy.as_ref().and_then(|proxy| proxy.login.as_ref()),
+            proxy.as_ref().and_then(secret_login),
             || {
                 shared
                     .lock()
@@ -77,7 +77,7 @@ impl Engine {
             Some(NewProxyRoute::Proxy(proxy)) => Some(ProxyRoute::Proxy(stored_proxy(proxy)?)),
         };
         let login = match &route {
-            Some(NewProxyRoute::Proxy(proxy)) => proxy.login.as_ref(),
+            Some(NewProxyRoute::Proxy(proxy)) => secret_login(proxy),
             _ => None,
         };
         let _serial = shared.network_changes.lock().map_err(|_| Error::Poisoned)?;
@@ -280,6 +280,7 @@ fn with_password(
     password: impl FnOnce() -> Result<Option<String>, crate::SecretsError>,
 ) -> Result<NewProxy, Error> {
     let password = match &proxy.username {
+        Some(_) if proxy.kind == ProxyKind::Socks4 => Some(String::new()),
         Some(_) => password()?,
         None => None,
     };
@@ -321,13 +322,22 @@ fn settings(stored: StoredNetwork) -> NetworkSettings {
     }
 }
 
+/// The login whose password goes to the secret store. SOCKS4 has a user id
+/// and no password, so there is nothing of it to keep.
+fn secret_login(proxy: &NewProxy) -> Option<&ProxyLogin> {
+    proxy
+        .login
+        .as_ref()
+        .filter(|_| proxy.kind != ProxyKind::Socks4)
+}
+
 /// The proxy as stored (its password lives in the secret store), after the
 /// checks that settings need before a connection is tried.
 fn stored_proxy(proxy: &NewProxy) -> Result<Proxy, Error> {
     check_server(&proxy.host, proxy.port)?;
     if let Some(login) = &proxy.login {
         check_username(&login.username)?;
-        if login.password.is_empty() {
+        if login.password.is_empty() && proxy.kind != ProxyKind::Socks4 {
             return Err(Error::EmptyPassword);
         }
     }

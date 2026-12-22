@@ -25,16 +25,25 @@ pub(super) fn body(book: Book, draft: Signal<Option<EditContact>>) -> impl IntoE
         },
         move |(id, _), _| async move { store.contact(id).await.map(Rc::new) },
     );
+    // Every change in the address book reads the card again. Compared by
+    // value, one that stayed the same keeps its view, its focus and a press
+    // in progress.
+    let failed = computed(move || detail.error().is_some());
+    let card = computed(move || {
+        let id = book.selected.get()?;
+        detail.get().filter(|card| card.id == id)
+    });
+    let selected = computed(move || book.selected.get().is_some());
     dynamic(move || {
-        let Some(id) = book.selected.get() else {
+        if !selected.get() {
             return ui::pane_placeholder(Icon::Contacts, tr("book.select"), tr("book.select_hint"))
                 .into_element();
         };
-        if detail.error().is_some() {
+        if failed.get() {
             return ui::retry_state("contacts.load_failed", move || detail.refetch())
                 .into_element();
         }
-        let Some(card) = detail.get().filter(|c| c.id == id) else {
+        let Some(card) = card.get() else {
             return ui::loading_state("contacts.loading").into_element();
         };
         untracked(|| ui::reading_column(content(store, book, draft, card)).into_element())

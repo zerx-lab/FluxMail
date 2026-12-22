@@ -43,6 +43,32 @@ use crate::results::{By, Infrastructure, organizational_domain, received_by, str
 /// it accepts.
 pub(crate) const GOOGLE_MX: &str = "mx.google.com";
 
+/// The servers that take mail from Gmail's own users. They write their
+/// `Received` field on the copy kept of a sent message; a message Gmail
+/// delivers carries further ones.
+const GOOGLE_SUBMISSION: [&str; 2] = ["smtp.gmail.com", "gmailapi.google.com"];
+
+/// Whether a mail server received the message. A copy that never travelled
+/// has no `Received` field. One of any other host counts as an arrival: a
+/// forgery must not pass for the person's own copy.
+pub(crate) fn arrived(message: &Message<'_>, receiving: &[String]) -> bool {
+    let gmail = Infrastructure::new(receiving).owns("gmail.com");
+    message
+        .headers
+        .iter()
+        .filter(|field| field.is("Received"))
+        .any(|field| {
+            let By::Host(host) = received_by(field.value) else {
+                return true;
+            };
+            let host = host.trim_end_matches('.');
+            !(gmail
+                && GOOGLE_SUBMISSION
+                    .iter()
+                    .any(|submission| host.eq_ignore_ascii_case(submission)))
+        })
+}
+
 /// The envelope sender a delivery recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReturnPath {

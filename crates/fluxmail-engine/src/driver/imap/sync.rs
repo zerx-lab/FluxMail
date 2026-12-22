@@ -28,7 +28,7 @@ use fluxmail_proto::{
 };
 
 use crate::driver::{Scope, text_of, unread};
-use crate::engine::{junk, notify};
+use crate::engine::{notify, senders};
 use crate::ops::{self, Fingerprint, Op};
 use crate::shared::{Ctx, Locked};
 use crate::{
@@ -59,7 +59,22 @@ pub(crate) struct Progress {
     unanswered: HashMap<MailboxId, HashMap<Uid, u32>>,
     /// By mailbox, the messages this account put there itself and that are
     /// not stored until a sync reads them: no news then.
-    placed: HashMap<MailboxId, Vec<Fingerprint>>,
+    placed: HashMap<MailboxId, Vec<Placed>>,
+}
+
+/// A message the server took into a mailbox without saying where it is.
+struct Placed {
+    own: Fingerprint,
+    /// It is a copy of another message.
+    copied: bool,
+}
+
+/// The uids of arrived messages that this account put in the mailbox.
+#[derive(Default)]
+struct Own {
+    placed: HashSet<Uid>,
+    /// Those of `placed` that are copies of other messages.
+    copied: HashSet<Uid>,
 }
 
 /// What a sync of a mailbox treats as news.
@@ -326,17 +341,49 @@ impl Round<'_> {
             Scope::Full {
                 flag_check,
                 force_fetch,
-            } => self.sync_all(*flag_check, *force_fetch),
+            } => {
+                self.sync_all(*flag_check, *force_fetch)?;
+                let refetched = std::mem::take(&mut self.transfer_refetch);
+                self.reclaim_marks(refetched)
+            }
             Scope::Only(mailboxes) => {
                 self.sync_some(mailboxes)?;
-                for id in std::mem::take(&mut self.transfer_refetch) {
-                    if !mailboxes.contains(&id) {
-                        self.sync_some(&[id])?;
+                let refetched = std::mem::take(&mut self.transfer_refetch);
+                for id in &refetched {
+                    if !mailboxes.contains(id) {
+                        self.sync_some(&[*id])?;
                     }
                 }
-                Ok(())
+                self.reclaim_marks(refetched)
             }
         }
+    }
+
+    /// Gives the messages moved into `mailboxes` their marks back where the
+    /// sync after the move found nothing new: the mailbox held the message
+    /// already (Gmail's All Mail does), so none was stored that would have
+    /// taken them over.
+    fn reclaim_marks(&mut self, mailboxes: HashSet<MailboxId>) -> Result<(), Error> {
+        for mailbox in mailboxes {
+            let moved: Vec<String> = self
+                .progress
+                .placed
+                .get(&mailbox)
+                .into_iter()
+                .flatten()
+                .filter(|placed| !placed.copied)
+                .filter_map(|placed| placed.own.message_id().map(str::to_owned))
+                .collect();
+            if moved.is_empty() {
+                continue;
+            }
+            let mut storage = self.ctx.lock()?;
+            let marked = storage.reclaim_marks(mailbox, &moved)?;
+            if !marked.is_empty() {
+                storage.publish(Event::MessagesUpserted(marked));
+            }
+        }
+        Ok(())
     }
 
     /// Lets the caller use the session; `true` when the round has to end.
@@ -1271,24 +1318,31 @@ impl Round<'_> {
         }
         if !arrived.is_empty() {
             let own = self.placed_here(&storage, mailbox, &arrived)?;
-            let inserted = storage.insert_messages(mailbox, arrived)?;
-            let news = match new_from {
+            let mut inserted = storage.insert_arrivals(mailbox, arrived, &own.copied)?;
+            let landed: HashSet<MessageId> = match new_from {
                 Some(from) if !inserted.added.is_empty() => {
-                    let landed: HashSet<MessageId> = storage
+                    let landed = storage
                         .refs_in(mailbox, from..=Uid::MAX)?
                         .into_iter()
-                        .filter(|stored| !own.contains(&stored.uid))
+                        .filter(|stored| !own.placed.contains(&stored.uid))
                         .map(|stored| stored.id)
-                        .collect();
-                    unread(
-                        inserted
-                            .added
-                            .iter()
-                            .filter(|added| landed.contains(&added.id)),
-                    )
+                        .collect::<HashSet<_>>();
+                    inserted
+                        .added
+                        .iter()
+                        .map(|added| added.id)
+                        .filter(|id| landed.contains(id))
+                        .collect()
                 }
-                _ => Vec::new(),
+                _ => HashSet::new(),
             };
+            let news = unread(
+                inserted
+                    .added
+                    .iter()
+                    .filter(|added| landed.contains(&added.id)),
+            );
+            let admission = senders::admit(&mut storage, mailbox, &landed, &mut inserted.added);
             let stored: Vec<_> = inserted
                 .added
                 .into_iter()
@@ -1297,7 +1351,13 @@ impl Round<'_> {
             if !stored.is_empty() {
                 storage.publish(Event::MessagesUpserted(stored));
             }
-            let news = junk::screen(self.ctx.shared, &mut storage, self.ctx.account, news);
+            let news = senders::settle(
+                self.ctx.shared,
+                &mut storage,
+                self.ctx.account,
+                admission,
+                news,
+            );
             self.ctx.signals.note_arrivals(&news);
             if announces {
                 storage.publish_new_mail(self.ctx.account, news);
@@ -1353,22 +1413,28 @@ impl Round<'_> {
         storage: &Locked<'_>,
         mailbox: MailboxId,
         arrived: &[NewMessage],
-    ) -> Result<HashSet<Uid>, Error> {
-        let mut own = HashSet::new();
-        for id in ops::arriving(&**storage, self.ctx.account, mailbox)? {
+    ) -> Result<Own, Error> {
+        let mut own = Own::default();
+        for (id, copied) in ops::arrivals(&**storage, self.ctx.account, mailbox)? {
             if let Some(placed) = Fingerprint::of(&**storage, id)? {
                 let found = arrived
                     .iter()
-                    .find(|message| !own.contains(&message.uid) && placed.matches(message))
+                    .find(|message| !own.placed.contains(&message.uid) && placed.matches(message))
                     .map(|message| message.uid);
-                own.extend(found);
+                own.placed.extend(found);
+                if copied {
+                    own.copied.extend(found);
+                }
             }
         }
         if let Some(placed) = self.progress.placed.get_mut(&mailbox) {
             for message in arrived {
-                if let Some(at) = placed.iter().position(|placed| placed.matches(message)) {
-                    placed.swap_remove(at);
-                    own.insert(message.uid);
+                if let Some(at) = placed.iter().position(|placed| placed.own.matches(message)) {
+                    let found = placed.swap_remove(at);
+                    own.placed.insert(message.uid);
+                    if found.copied {
+                        own.copied.insert(message.uid);
+                    }
                 }
             }
         }

@@ -22,7 +22,7 @@ use fluxmail_proto::{
 };
 
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
-use super::{MAX_IMPORT_MESSAGE, import_target, mbox};
+use super::{MAX_IMPORT_MESSAGE, Tally, import_target, mbox};
 use crate::engine::Engine;
 use crate::engine::place::role_mailbox;
 use crate::{Error, FileError, FileErrorKind, Storage, StoredMailbox};
@@ -240,6 +240,18 @@ impl Engine {
         mailbox: MailboxId,
         path: &str,
     ) -> Result<(), Error> {
+        let account = import_target(&*self.shared.lock()?, mailbox)?.0;
+        let mut tally = Tally::default();
+        let done = self.store_maildir(mailbox, path, &mut tally);
+        self.conclude_import(account, Some(mailbox), tally, done)
+    }
+
+    fn store_maildir(
+        &self,
+        mailbox: MailboxId,
+        path: &str,
+        tally: &mut Tally,
+    ) -> Result<(), Error> {
         let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
         let found = self.maildir_files(path)?.ok_or_else(|| {
             Error::InvalidTransfer(
@@ -259,7 +271,7 @@ impl Engine {
                 flags: maildir::flags_of(&found.name, found.directory),
             })
         });
-        self.import_stream(account, mailbox, placement, messages)
+        self.import_stream(account, mailbox, placement, messages, tally)
     }
 
     /// Stores a Maildir++ tree: the root in the account's inbox, each
@@ -269,6 +281,17 @@ impl Engine {
         &self,
         account: AccountId,
         path: &str,
+    ) -> Result<(), Error> {
+        let mut tally = Tally::default();
+        let done = self.store_maildir_tree(account, path, &mut tally);
+        self.conclude_import(account, None, tally, done)
+    }
+
+    fn store_maildir_tree(
+        &self,
+        account: AccountId,
+        path: &str,
+        tally: &mut Tally,
     ) -> Result<(), Error> {
         let files = &*self.shared.files;
         let mut folders: Vec<(Vec<String>, String)> = files
@@ -285,7 +308,7 @@ impl Engine {
             .is_some_and(|found| !found.is_empty());
         if root_has_mail {
             let inbox = role_mailbox(&*self.shared.lock()?, account, MailboxRole::Inbox)?;
-            self.import_maildir(inbox, path)?;
+            self.store_maildir(inbox, path, tally)?;
         }
         for (folder, name) in folders {
             let dir = files.join(path, &name);
@@ -296,7 +319,7 @@ impl Engine {
                 continue;
             }
             let mailbox = self.ensure_folder(account, &folder)?;
-            self.import_maildir(mailbox, &dir)?;
+            self.store_maildir(mailbox, &dir, tally)?;
         }
         Ok(())
     }

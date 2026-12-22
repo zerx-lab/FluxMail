@@ -547,11 +547,12 @@ pub(crate) fn rail_all_accounts(
 
 /// One account of the rail: its provider's mark, named by its `address`,
 /// selected while its mail shows, with its inbox's unread count on the
-/// corner.
+/// corner and the `color` the person marked it with on the one across.
 pub(crate) fn rail_account(
     address: impl Fn() -> String + Copy + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
     unread: impl Fn() -> u32 + Copy + 'static,
+    color: impl Fn() -> Option<AdaptiveColor> + 'static,
 ) -> ButtonElement {
     rail_scope(
         address,
@@ -559,6 +560,15 @@ pub(crate) fn rail_account(
         unread,
         provider_badge(address, RAIL_MARK),
     )
+    .child(dynamic(move || {
+        color().map(|color| {
+            view()
+                .absolute()
+                .bottom(px(1.0))
+                .left(px(1.0))
+                .child(super::color_dot(color))
+        })
+    }))
 }
 
 /// The tile an account's mark sits on in the rail.

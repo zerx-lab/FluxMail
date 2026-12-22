@@ -78,6 +78,8 @@ fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
     app.type_text("label:Display name", "Ada Lovelace")?;
     app.type_text("label:Email address", "ada@example.org")?;
     app.press("role:button[Save contact]")?;
+    // The address is already on screen in the form, so wait for the saved card.
+    app.wait_for("role:button[Add to favorites]")?;
     app.wait_for("ada@example.org")?;
     app.press("role:button[Add to favorites]")?;
     app.press("role:button[Favorites]")?;

@@ -28,10 +28,11 @@ pub(crate) enum MessageAction {
     Delete,
     ToggleRead,
     ToggleStar,
+    Print,
 }
 
 impl MessageAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Reply,
         Self::ReplyAll,
         Self::Forward,
@@ -40,6 +41,7 @@ impl MessageAction {
         Self::Delete,
         Self::ToggleRead,
         Self::ToggleStar,
+        Self::Print,
     ];
 
     /// Its locale key while no message says which way it goes.
@@ -53,6 +55,7 @@ impl MessageAction {
             Self::Delete => "mail.reader.trash",
             Self::ToggleRead => "mail.reader.mark_read",
             Self::ToggleStar => "mail.reader.star",
+            Self::Print => "mail.reader.print.action",
         }
     }
 
@@ -67,13 +70,17 @@ impl MessageAction {
             Self::Delete => Some("backspace"),
             Self::ToggleRead => Some("mod+shift+u"),
             Self::ToggleStar => Some("mod+shift+l"),
+            Self::Print => Some("mod+p"),
         }
     }
 
     /// Whether it changes the message, which its keys never do while the
     /// person types.
     pub(crate) fn changes_message(self) -> bool {
-        !matches!(self, Self::Reply | Self::ReplyAll | Self::Forward)
+        !matches!(
+            self,
+            Self::Reply | Self::ReplyAll | Self::Forward | Self::Print
+        )
     }
 
     /// Other chords people know it by.
@@ -85,6 +92,54 @@ impl MessageAction {
     }
 }
 
+/// What a command does to the messages picked in the list, or to the one
+/// being read while none are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TriageAction {
+    Pin,
+    Aside,
+    Mute,
+    Junk,
+    /// Blocks the senders.
+    Block,
+    /// Opens the strangers who wait for a decision.
+    Review,
+}
+
+impl TriageAction {
+    const ALL: [Self; 6] = [
+        Self::Pin,
+        Self::Aside,
+        Self::Mute,
+        Self::Junk,
+        Self::Block,
+        Self::Review,
+    ];
+
+    /// Its locale key while no message says which way it goes.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Pin => "triage.pin",
+            Self::Aside => "triage.aside",
+            Self::Mute => "triage.mute",
+            Self::Junk => "mail.reader.mark_junk",
+            Self::Block => "triage.block",
+            Self::Review => "triage.screen.review",
+        }
+    }
+
+    pub(crate) fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Pin => Some("mod+shift+p"),
+            Self::Aside => Some("mod+shift+s"),
+            Self::Mute => Some("mod+shift+m"),
+            Self::Junk => Some("mod+shift+j"),
+            Self::Block => Some("mod+shift+b"),
+            Self::Review => None,
+        }
+    }
+}
+
 /// A command of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Command {
@@ -92,6 +147,8 @@ pub(crate) enum Command {
     Compose,
     /// Acts on the message being read.
     Message(MessageAction),
+    /// Acts on the messages picked in the list, else the one open.
+    Triage(TriageAction),
     /// Puts the focus in the mail list's search field.
     SearchMail,
     /// Asks the servers of the mail shown for new messages.
@@ -192,6 +249,10 @@ pub(crate) struct ListTarget {
     /// Whether a sync can start now (tracked).
     pub(crate) can_sync: Rc<dyn Fn() -> bool>,
     pub(crate) sync: Rc<dyn Fn()>,
+    /// The locale key naming a triage action as it applies now; `None`
+    /// while it does not (tracked).
+    pub(crate) triage_label: Rc<dyn Fn(TriageAction) -> Option<&'static str>>,
+    pub(crate) triage: Rc<dyn Fn(TriageAction)>,
 }
 
 /// The mail the commands act on. The list and every reader name themselves
@@ -248,6 +309,10 @@ impl MailTargets {
 
     fn label(self, action: MessageAction) -> Option<&'static str> {
         (self.reader()?.label)(action)
+    }
+
+    fn triage_label(self, action: TriageAction) -> Option<&'static str> {
+        (self.list()?.triage_label)(action)
     }
 }
 
@@ -308,6 +373,7 @@ impl Command {
     fn mail() -> Vec<Command> {
         let mut mail = vec![Command::Compose, Command::SearchMail, Command::SyncMail];
         mail.extend(MessageAction::ALL.map(Command::Message));
+        mail.extend(TriageAction::ALL.map(Command::Triage));
         mail
     }
 
@@ -359,6 +425,7 @@ impl Command {
         match self {
             Command::Compose => Some("mail.compose_new"),
             Command::Message(action) => Some(action.label()),
+            Command::Triage(action) => Some(action.label()),
             Command::SearchMail => Some("mail.search_label"),
             Command::SyncMail => Some("mail.refresh"),
             Command::GoTo(mailbox) => Some(mailbox.label()),
@@ -386,6 +453,11 @@ impl Command {
             Command::Message(action) => {
                 UiLabel::Key(cx.mail.label(action).unwrap_or_else(|| action.label()))
             }
+            Command::Triage(action) => UiLabel::Key(
+                cx.mail
+                    .triage_label(action)
+                    .unwrap_or_else(|| action.label()),
+            ),
             Command::SearchMail => UiLabel::Key("mail.search_label"),
             Command::SyncMail => UiLabel::Key("mail.refresh"),
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
@@ -411,9 +483,11 @@ impl Command {
 
     pub(crate) fn group(self, extensions: Extensions) -> Group {
         match self {
-            Command::Compose | Command::Message(_) | Command::SearchMail | Command::SyncMail => {
-                Group::Mail
-            }
+            Command::Compose
+            | Command::Message(_)
+            | Command::Triage(_)
+            | Command::SearchMail
+            | Command::SyncMail => Group::Mail,
             Command::GoTo(_)
             | Command::Contacts
             | Command::NewContact
@@ -435,6 +509,7 @@ impl Command {
         match self {
             Command::Compose => Some("mod+n"),
             Command::Message(action) => action.shortcut(),
+            Command::Triage(action) => action.shortcut(),
             Command::SearchMail => Some("mod+f"),
             Command::SyncMail => Some("mod+shift+n"),
             Command::Settings(SettingsSection::Accounts) => Some("mod+,"),
@@ -463,7 +538,7 @@ impl Command {
     pub(crate) fn acts_on_page(self) -> bool {
         matches!(
             self,
-            Command::Message(_) | Command::SearchMail | Command::SyncMail
+            Command::Message(_) | Command::Triage(_) | Command::SearchMail | Command::SyncMail
         )
     }
 
@@ -505,6 +580,7 @@ impl Command {
                     .any(|account| account.settings.is_some())
             }),
             Command::Message(action) => cx.mail.label(action).is_some(),
+            Command::Triage(action) => cx.mail.triage_label(action).is_some(),
             Command::SearchMail => cx.mail.list().is_some(),
             Command::SyncMail => cx.mail.list().is_some_and(|list| (list.can_sync)()),
             Command::Settings(section) => section.is_available(),
@@ -559,6 +635,11 @@ impl Command {
             Command::Message(action) => {
                 if let Some(reader) = mail.reader() {
                     (reader.run)(action);
+                }
+            }
+            Command::Triage(action) => {
+                if let Some(list) = mail.list() {
+                    (list.triage)(action);
                 }
             }
             Command::SearchMail => {
@@ -639,6 +720,7 @@ mod tests {
             .map(|cmd| match cmd {
                 Command::Compose
                 | Command::Message(_)
+                | Command::Triage(_)
                 | Command::SearchMail
                 | Command::SyncMail => Group::Mail,
                 Command::GoTo(_)

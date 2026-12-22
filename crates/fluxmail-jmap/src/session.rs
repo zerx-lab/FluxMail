@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use fluxmail_engine::{FutureRelease, RemoteError};
+use fluxmail_engine::{FutureRelease, RemoteError, RemoteErrorKind};
 use fluxmail_proto::JmapAccount;
 use serde::Deserialize;
 use serde_json::Value;
@@ -147,9 +147,6 @@ pub(crate) struct Session {
     /// The account's Sieve scripts (`urn:ietf:params:jmap:sieve`,
     /// RFC 9661); `None` when it has none.
     pub(crate) sieve: Option<SieveCapability>,
-    /// Every mail account the session gives access to (RFC 8620 §2), by
-    /// id, the one in use among them.
-    pub(crate) mail_accounts: Vec<JmapAccount>,
     /// The account `Principal/get` is asked of: the primary one for
     /// `urn:ietf:params:jmap:principals` (RFC 9670 §2); `None` when the
     /// server does not share mailboxes.
@@ -220,8 +217,7 @@ impl Session {
     /// The session in `bytes`, for the mail account `wanted` when named,
     /// else for the primary one.
     pub(crate) fn parse(bytes: &[u8], wanted: Option<&str>) -> Result<Self, RemoteError> {
-        let doc: Doc = serde_json::from_slice(bytes)
-            .map_err(|error| protocol(format!("malformed JMAP session: {error}")))?;
+        let doc = read(bytes)?;
         let core: CoreCapability = doc
             .capabilities
             .get(CORE)
@@ -254,18 +250,6 @@ impl Session {
                 .then(|| account_id.clone())
         });
         Ok(Self {
-            mail_accounts: mail_accounts(&doc)
-                .into_iter()
-                .filter_map(|id| {
-                    let account = doc.accounts.get(id)?;
-                    Some(JmapAccount {
-                        id: id.to_owned(),
-                        name: account.name.clone(),
-                        is_personal: account.is_personal != Some(false),
-                        is_read_only: account.is_read_only,
-                    })
-                })
-                .collect(),
             principals_account,
             contacts_account,
             personal: account.is_personal != Some(false),
@@ -376,6 +360,29 @@ fn limit(value: Option<u64>, default: usize) -> usize {
     })
 }
 
+fn read(bytes: &[u8]) -> Result<Doc, RemoteError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| protocol(format!("malformed JMAP session: {error}")))
+}
+
+/// Every mail account the session resource in `bytes` gives access to (RFC
+/// 8620 §2), by id. None of them has to be open, or even be the primary one.
+pub(crate) fn accounts(bytes: &[u8]) -> Result<Vec<JmapAccount>, RemoteError> {
+    let doc = read(bytes)?;
+    Ok(mail_accounts(&doc)
+        .into_iter()
+        .filter_map(|id| {
+            let account = doc.accounts.get(id)?;
+            Some(JmapAccount {
+                id: id.to_owned(),
+                name: account.name.clone(),
+                is_personal: account.is_personal != Some(false),
+                is_read_only: account.is_read_only,
+            })
+        })
+        .collect())
+}
+
 /// The ids of the accounts with mail, in order.
 fn mail_accounts(doc: &Doc) -> Vec<&str> {
     let mut ids: Vec<&str> = doc
@@ -396,10 +403,13 @@ fn choose_account(doc: &Doc, wanted: Option<&str>) -> Result<String, RemoteError
         return if accounts.contains(&wanted) {
             Ok(wanted.to_owned())
         } else {
-            Err(unsupported(format!(
-                "the server has no JMAP mail account {wanted} (mail accounts: {})",
-                accounts.join(", ")
-            )))
+            Err(RemoteError::new(
+                RemoteErrorKind::MailboxUnavailable,
+                format!(
+                    "the server has no JMAP mail account {wanted} (mail accounts: {})",
+                    accounts.join(", ")
+                ),
+            ))
         };
     }
     if let Some(id) = doc.primary_accounts.get(MAIL) {
@@ -553,7 +563,9 @@ mod tests {
         assert_eq!(shared.account_id, "S1");
         assert!(!shared.personal);
         for missing in ["N1", "nobody"] {
-            let message = Session::parse(&bytes, Some(missing)).unwrap_err().message;
+            let error = Session::parse(&bytes, Some(missing)).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::MailboxUnavailable);
+            let message = error.message;
             assert!(message.contains(missing), "{message}");
             assert!(message.contains("A1, S1"), "{message}");
         }

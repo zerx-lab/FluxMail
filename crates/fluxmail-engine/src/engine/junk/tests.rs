@@ -445,6 +445,7 @@ You are a winner\r\n",
         spf: None,
         dkim: Vec::new(),
         dmarc: Some(AuthVerdict::Fail),
+        dmarc_domain: None,
     }];
     fx.mail_auth.set_authentication(authentication);
     let rig = Rig::new(fx);

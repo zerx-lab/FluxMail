@@ -32,6 +32,7 @@ pub(crate) fn read(db: &impl ConnectionTrait) -> Result<StoredSmimeTrust, Storag
                     not_before: row.not_before,
                     not_after: row.not_after,
                     names: decode(&row.names)?,
+                    public_key_sha256: None,
                 },
             })
         })

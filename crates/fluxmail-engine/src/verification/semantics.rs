@@ -16,6 +16,13 @@ static AUTH: LazyLock<Option<Regex>> = LazyLock::new(|| {
         r"код (?:подтверждения|проверки|для входа|безопасности)|رمز (?:التحقق|التأكيد|الدخول)|doğrulama kodu|kode verifikasi|mã xác minh"
     ))
 });
+/// Words that name a code without saying what it is for.
+static LOOSE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)验证|驗證|口令|一次性密码|临时密码|コード|코드|رمز|",
+        r"\b(?:codes?|pin|código|codice|код|kode|kodu|mã)\b"
+    ))
+});
 static OTHER: LazyLock<Option<Regex>> = LazyLock::new(|| {
     pattern(concat!(
         r"(?i)订单|訂單|单号|物流|快递|编号|设备号|设备编号|金额|电话|手机尾号|邮编|优惠|折扣|兑换码|原验证码|旧验证码|已失效|已过期|",
@@ -45,6 +52,17 @@ pub(super) fn history(line: &str) -> bool {
     line == "--" || HISTORY.as_ref().is_some_and(|re| re.is_match(line))
 }
 
+pub(super) fn auth(line: &str) -> bool {
+    AUTH.as_ref().is_some_and(|re| re.is_match(line))
+}
+
+/// Whether a line shown on its own may be about a one-time code. A promo or
+/// postal code is not, unless the line speaks of signing in as well.
+pub(super) fn suggests_code(line: &str) -> bool {
+    let has = |words: &Option<Regex>| words.as_ref().is_some_and(|re| re.is_match(line));
+    auth(line) || (has(&LOOSE) && !has(&OTHER))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Context {
     pub auth: bool,
@@ -55,7 +73,7 @@ pub(super) struct Context {
 impl Context {
     pub fn read(text: &str) -> Self {
         Self {
-            auth: AUTH.as_ref().is_some_and(|re| re.is_match(text)),
+            auth: auth(text),
             other: OTHER.as_ref().is_some_and(|re| re.is_match(text)),
             expiry: EXPIRY.as_ref().is_some_and(|re| re.is_match(text)),
         }

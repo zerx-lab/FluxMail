@@ -153,7 +153,7 @@ fn an_account_the_server_does_not_have_is_refused_with_the_ones_it_has() {
         .connect_account(&fake.session_url(), &login(), Some("nobody"))
         .err()
         .expect("the account does not exist");
-    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    assert_eq!(error.kind, RemoteErrorKind::MailboxUnavailable);
     assert!(error.message.contains("nobody"), "{}", error.message);
     assert!(error.message.contains("A1, S1"), "{}", error.message);
 }

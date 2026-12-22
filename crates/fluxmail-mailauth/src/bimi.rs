@@ -209,7 +209,8 @@ pub(crate) fn request(
 ) -> Result<Request, Refused> {
     let dmarc = &authentication.dmarc;
     let author = dmarc.from_domain.clone().ok_or(Refused::NoAuthorDomain)?;
-    if dmarc.result != AuthVerdict::Pass {
+    // A logo vouches for all that is shown beneath it.
+    if dmarc.result != AuthVerdict::Pass || dmarc.unsigned_tail {
         return Err(Refused::DmarcNotPassed);
     }
     // The policy the record asks for this author: `sp` or `np` when the

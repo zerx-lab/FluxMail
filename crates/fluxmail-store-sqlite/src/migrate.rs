@@ -21,7 +21,7 @@ use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr};
 
-use crate::OpenError;
+use crate::{OpenError, categories};
 
 /// How long a statement waits for another connection's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -610,7 +610,115 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         state TEXT NOT NULL,
         raw BLOB NOT NULL
     ) STRICT;",
+    INBOX_MARKS_STEP,
+    ANSWERED_RECEIPTS_STEP,
+    PARKED_MESSAGES_STEP,
+    CATEGORY_STEP,
 ];
+
+/// Schema step of switching mailboxes: `accounts.opened_mailbox` names the
+/// mailbox an account has open, and `parked_messages` keeps the snoozes,
+/// tags and reply reminders of the messages of one it switched away from.
+const PARKED_MESSAGES_STEP: &str = "ALTER TABLE accounts ADD COLUMN opened_mailbox TEXT;
+    CREATE TABLE parked_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        opened TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        remote_id TEXT,
+        link TEXT,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        snoozed_until INTEGER,
+        tags TEXT NOT NULL,
+        reminder_due INTEGER,
+        reminder_fired INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX parked_messages_by_mailbox ON parked_messages (account_id, opened);";
+
+/// Schema step of the stored categories: `messages.category`, which
+/// [`categories::backfill`] fills in, and the index that counts and pages one:
+/// it carries `mailbox_id`, so the role test needs no message row.
+const CATEGORY_STEP: &str =
+    "ALTER TABLE messages ADD COLUMN category TEXT NOT NULL DEFAULT 'primary';
+    CREATE INDEX messages_by_category ON messages (category, date DESC, id DESC, mailbox_id);";
+
+/// Schema step of the answered read receipts. What the `$MDNSent` keyword of
+/// a stored message says is taken over: a server that does not keep the
+/// keyword would clear it.
+const ANSWERED_RECEIPTS_STEP: &str = "CREATE TABLE answered_receipts (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        link TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        PRIMARY KEY (account_id, link, sender, date)
+    ) STRICT, WITHOUT ROWID;
+    INSERT OR IGNORE INTO answered_receipts (account_id, link, sender, date)
+    SELECT b.account_id,
+        coalesce((SELECT min(l.link) FROM message_links AS l
+                  WHERE l.message_id = m.id AND l.kind = 0), ''),
+        lower(trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13))),
+        m.date
+    FROM messages AS m JOIN mailboxes AS b ON b.id = m.mailbox_id
+    WHERE m.keywords LIKE '%\"$MDNSent\"%';";
+
+/// Schema step of the inbox marks: `messages.pinned`, `set_aside`, `muted`
+/// and `screening` (`0` clear, `1` held, `2` blocked), the decisions about
+/// senders, the screening switch, and `kept_marks`, where the trigger puts
+/// the marks of a message that is dropped unless another copy of it carries
+/// them all: a copy without them does not speak for the one that had them.
+/// The rows of a deleted account are deleted with it in code: a foreign key
+/// would refuse those the trigger writes during the deletion.
+const INBOX_MARKS_STEP: &str = "ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN set_aside INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN screening INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX messages_marked ON messages (mailbox_id)
+        WHERE pinned = 1 OR set_aside = 1 OR muted = 1 OR screening <> 0;
+    CREATE INDEX messages_withheld ON messages (mailbox_id)
+        WHERE set_aside = 1 OR screening <> 0;
+    CREATE TABLE sender_policies (
+        address TEXT PRIMARY KEY,
+        blocked INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE sender_screening (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        since INTEGER NOT NULL,
+        last_message INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE kept_marks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL,
+        link TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        thread INTEGER NOT NULL,
+        pinned INTEGER NOT NULL,
+        set_aside INTEGER NOT NULL,
+        muted INTEGER NOT NULL,
+        screening INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX kept_marks_by_link ON kept_marks (account_id, link);
+    CREATE INDEX kept_marks_by_thread ON kept_marks (thread);
+    CREATE TRIGGER messages_keep_marks BEFORE DELETE ON messages
+    WHEN old.pinned = 1 OR old.set_aside = 1 OR old.muted = 1 OR old.screening <> 0
+    BEGIN
+        INSERT INTO kept_marks
+            (account_id, link, sender, date, thread, pinned, set_aside, muted, screening)
+        SELECT l.account_id, l.link,
+            lower(trim(coalesce(old.sender_address, ''), ' ' || char(9, 10, 13))),
+            old.date, old.thread, old.pinned, old.set_aside, old.muted, old.screening
+        FROM message_links AS l
+        WHERE l.message_id = old.id AND l.kind = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM message_links AS s JOIN messages AS m ON m.id = s.message_id
+              WHERE s.account_id = l.account_id AND s.kind = 0 AND s.link = l.link
+                AND m.id <> old.id AND m.date = old.date
+                AND m.sender_address IS old.sender_address
+                AND m.pinned >= old.pinned AND m.set_aside >= old.set_aside
+                AND m.muted >= old.muted AND m.screening >= old.screening);
+        DELETE FROM kept_marks WHERE id <= (SELECT max(id) FROM kept_marks) - 10000;
+    END;";
 
 /// Schema step of flag edits: `messages.edited_flags` and
 /// `messages.added_keywords`, with `removed_keywords`, say what of a dirty
@@ -935,14 +1043,14 @@ enum MigrationStep {
 )]
 fn after_step<E>(
     step: MigrationStep,
-    contacts: bool,
+    backfills: bool,
     result: Result<(), E>,
 ) -> Result<MigrationStep, E> {
     if let Err(error) = result {
         return Err(error);
     }
     Ok(match step {
-        MigrationStep::Schema if contacts => MigrationStep::Backfill,
+        MigrationStep::Schema if backfills => MigrationStep::Backfill,
         MigrationStep::Schema | MigrationStep::Backfill => MigrationStep::Version,
         MigrationStep::Version | MigrationStep::Commit => MigrationStep::Commit,
     })
@@ -951,15 +1059,20 @@ fn after_step<E>(
 /// One step and its version bump, or neither.
 fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let backfill: Option<fn(&Connection) -> rusqlite::Result<()>> = match step {
+        CONTACT_FIELDS_STEP => Some(backfill_contact_vcards),
+        CATEGORY_STEP => Some(categories::backfill),
+        _ => None,
+    };
     let mut action = MigrationStep::Schema;
     loop {
         let result = match action {
             MigrationStep::Schema => transaction.execute_batch(step),
-            MigrationStep::Backfill => backfill_contact_vcards(&transaction),
+            MigrationStep::Backfill => backfill.map_or(Ok(()), |backfill| backfill(&transaction)),
             MigrationStep::Version => transaction.pragma_update(None, "user_version", version),
             MigrationStep::Commit => return transaction.commit(),
         };
-        action = after_step(action, step == CONTACT_FIELDS_STEP, result)?;
+        action = after_step(action, backfill.is_some(), result)?;
     }
 }
 

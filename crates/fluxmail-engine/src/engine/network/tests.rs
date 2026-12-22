@@ -105,6 +105,29 @@ fn a_proxy_without_a_login_forgets_an_earlier_password() {
     assert_eq!(fx.network.applied().unwrap().proxy, Some(proxy(None)));
 }
 
+/// SOCKS4 knows a user id and no password: none is asked for or kept, and
+/// the user id still reaches the network layer.
+#[test]
+fn a_socks4_user_id_needs_no_password() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let socks4 = NewProxy {
+        kind: ProxyKind::Socks4,
+        ..proxy(Some(("ada", "")))
+    };
+    engine
+        .execute(Command::SetProxy {
+            proxy: Some(socks4.clone()),
+        })
+        .unwrap();
+    assert_eq!(
+        settings(&engine).proxy.unwrap().username.as_deref(),
+        Some("ada")
+    );
+    assert_eq!(fx.secrets.get(SecretSlot::ProxyPassword).unwrap(), None);
+    assert_eq!(fx.network.applied().unwrap().proxy, Some(socks4));
+}
+
 #[test]
 fn a_proxy_that_cannot_work_is_refused_before_anything_is_kept() {
     let fx = Fixture::new();
@@ -389,6 +412,7 @@ fn a_servers_certificates_are_read_through_the_protocol_that_upgrades_to_tls() {
         not_before: 1,
         not_after: 2,
         names: vec!["mail.example.com".to_owned()],
+        public_key_sha256: Some("CD".repeat(32)),
     }];
     fx.network.present("mail.example.com", chain.clone());
     let endpoint = Endpoint {

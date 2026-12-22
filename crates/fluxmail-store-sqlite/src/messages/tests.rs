@@ -33,6 +33,33 @@ fn storage() -> SqliteStorage {
 }
 
 #[test]
+fn messages_are_found_by_their_message_id_not_by_reading_the_folder() {
+    let storage = storage();
+    let explain = Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        format!("EXPLAIN QUERY PLAN {}", by_message_id_sql(2)),
+        vec![1_i64.into(), "a@x".into(), "b@x".into(), 1_i64.into()],
+    );
+    let plan = storage
+        .worker
+        .run(move |db| {
+            db.query_all_raw(explain)
+                .map_err(backend)?
+                .iter()
+                .map(|row| row.try_get::<String>("", "detail").map_err(backend))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+        .join("\n");
+
+    assert!(
+        plan.contains("message_links_by_link (account_id=? AND link=?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN"), "{plan}");
+}
+
+#[test]
 fn a_folders_page_walks_its_index_without_sorting() {
     let storage = storage();
     for cursor in [None, Some((1_700_000_000, 42))] {

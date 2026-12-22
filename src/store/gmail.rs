@@ -11,7 +11,7 @@ use fluxmail_proto::{
     AccountId, Auth, Command, EmailAddress, Event, Failure, FailureKind, GmailSettings, NewAccount,
     OAuthProvider, ServerSettings,
 };
-use nsh_core::prelude::open_url;
+use nsh_core::prelude::{SharedString, open_url};
 
 use super::{Message, Store, describe};
 use crate::backend::Backend;
@@ -31,6 +31,57 @@ impl AddMethod {
                 .as_str()
                 .rsplit_once('@')
                 .is_some_and(|(_, domain)| matches!(domain, "gmail.com" | "googlemail.com"))
+    }
+}
+
+/// How the person signs in at an OAuth 2.0 provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignInMethod {
+    /// In this computer's browser, which returns to the app by itself.
+    Browser,
+    /// With a code entered on any device (RFC 8628).
+    DeviceCode,
+}
+
+/// What a sign-in under way waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SignInStep {
+    /// The page is open in the browser; `offers_code` when the provider
+    /// takes a device code as well.
+    Browser { offers_code: bool },
+    /// `code` is to be entered at `uri` before `expires_at` (Unix seconds).
+    DeviceCode {
+        code: SharedString,
+        uri: SharedString,
+        expires_at: i64,
+    },
+    /// The code ran out before anyone approved it. Nothing more comes of it:
+    /// the person asks for a new code or for the browser, or cancels.
+    CodeExpired,
+}
+
+/// The way into a sign-in under way.
+pub(super) struct SignInControl {
+    /// Starts it again, in the browser or with a code.
+    method: Sender<SignInMethod>,
+    /// Closed to end it.
+    cancel: Sender<()>,
+}
+
+/// How a sign-in starts, what changes its course, and who is told where it
+/// stands.
+#[derive(Clone, Copy)]
+struct Steering<'a> {
+    first: SignInMethod,
+    methods: &'a Receiver<SignInMethod>,
+    show: &'a dyn Fn(SignInStep),
+}
+
+fn takes_device_code(provider: &OAuthProvider) -> bool {
+    match provider {
+        OAuthProvider::Microsoft => true,
+        OAuthProvider::Custom(custom) => custom.device_authorization_endpoint.is_some(),
+        _ => false,
     }
 }
 
@@ -65,6 +116,8 @@ enum Stage {
 #[derive(Clone)]
 pub(crate) struct Attempt {
     address: EmailAddress,
+    /// The account the engine added for it.
+    account: Rc<Cell<Option<AccountId>>>,
     stage: Rc<Cell<Stage>>,
     /// Closed once the attempt is cancelled; nothing is ever sent.
     cancel: Sender<()>,
@@ -76,6 +129,7 @@ impl Attempt {
         let (cancel, closed) = async_channel::bounded(1);
         Self {
             address,
+            account: Rc::default(),
             stage: Rc::new(Cell::new(Stage::Queued)),
             cancel,
             closed,
@@ -100,13 +154,13 @@ pub(super) struct Request {
     reply: Sender<Result<SetupEnd, Message>>,
 }
 
-enum Either<A, B> {
+pub(super) enum Either<A, B> {
     First(A),
     Second(B),
 }
 
 /// The future that ends first; `first` when both have. The other is dropped.
-async fn race<A, B>(
+pub(super) async fn race<A, B>(
     first: impl Future<Output = A>,
     second: impl Future<Output = B>,
 ) -> Either<A, B> {
@@ -140,7 +194,7 @@ impl Store {
         if failure.kind == FailureKind::Unauthenticated && self.uses_oauth(id) {
             Message::Label("accounts.auth.required")
         } else {
-            describe(failure)
+            self.with_servers(id, describe(failure))
         }
     }
 
@@ -148,47 +202,153 @@ impl Store {
         self.authorizing.with(|pending| pending.contains(&id))
     }
 
-    /// Signs the account in again in the browser. While that waits, asking
-    /// again opens a new page in place of the earlier one, still followed by
-    /// the one task.
+    /// Where the account's sign-in stands while one is under way (tracked).
+    pub(crate) fn sign_in_step(self, id: AccountId) -> Option<SignInStep> {
+        self.sign_in_steps.with(|steps| steps.get(&id).cloned())
+    }
+
+    /// The account `attempt` is adding and where its sign-in stands, while
+    /// one is under way (tracked).
+    pub(crate) fn attempt_step(self, attempt: &Attempt) -> Option<(AccountId, SignInStep)> {
+        self.sign_in_steps.with(|steps| {
+            let id = attempt.account.get()?;
+            Some((id, steps.get(&id)?.clone()))
+        })
+    }
+
+    /// Starts the sign-in under way again with `method`; `false` when the
+    /// account has none.
+    pub(crate) fn switch_sign_in(self, id: AccountId, method: SignInMethod) -> bool {
+        self.sign_ins.with(|controls| {
+            controls.get(&id).is_some_and(|control| {
+                // Full: a new start is already asked for.
+                control.method.try_send(method).ok();
+                true
+            })
+        })
+    }
+
+    /// Ends the repeated sign-in of an account that is set up, in the engine
+    /// too: the account keeps what it had, even when the page is approved
+    /// afterwards. A new account's sign-in ends with [`Self::cancel_setup`].
+    pub(crate) fn cancel_sign_in(self, id: AccountId) {
+        self.sign_ins.with(|controls| {
+            if let Some(control) = controls.get(&id) {
+                control.cancel.close();
+            }
+        });
+    }
+
+    /// Ends every sign-in under way, of new accounts and of those set up:
+    /// nobody is left to see where they lead.
+    pub(super) fn cancel_sign_ins(self) {
+        self.sign_ins.with(|controls| {
+            for control in controls.values() {
+                control.cancel.close();
+            }
+        });
+    }
+
+    /// Hands over the address the browser ended on, for a sign-in whose
+    /// browser could not return to the app. A wrong address is refused and
+    /// the sign-in keeps waiting.
+    pub(crate) async fn complete_sign_in(
+        self,
+        id: AccountId,
+        redirect_url: String,
+    ) -> Result<(), Message> {
+        self.send(Command::CompleteAuthorization {
+            account: id,
+            redirect_url,
+        })
+        .await
+    }
+
+    fn end_sign_in(self, id: AccountId) {
+        self.sign_ins.with(|controls| controls.remove(&id));
+        self.hide_sign_in(id);
+    }
+
+    fn hide_sign_in(self, id: AccountId) {
+        self.sign_in_steps.update(|steps| {
+            steps.remove(&id);
+        });
+    }
+
+    fn show_sign_in(self, id: AccountId, step: SignInStep) {
+        self.sign_in_steps.update(|steps| {
+            steps.insert(id, step);
+        });
+    }
+
+    /// Signs the account in again in the browser.
+    pub(crate) fn reauthorize(self, id: AccountId) {
+        self.sign_in_again(id, SignInMethod::Browser);
+    }
+
+    /// Signs the account in again with `method`. While that waits, asking
+    /// again replaces the page or code with a new one, still followed by the
+    /// one task.
     ///
     /// The engine checks the returned address and reconnects the configured
     /// worker. Reconfiguring here would overwrite protocol-specific settings.
-    pub(crate) fn reauthorize(self, id: AccountId) {
-        let waiting = self.browser_requests.with(|requests| {
-            requests.get(&id).is_some_and(|again| {
-                // Full: a new page is already asked for.
-                again.try_send(()).ok();
-                true
-            })
-        });
-        if waiting {
+    pub(crate) fn sign_in_again(self, id: AccountId, method: SignInMethod) {
+        if self.switch_sign_in(id, method) {
             return;
         }
         let Some(provider) = self.oauth_provider(id) else {
             return;
         };
-        let (request, again) = async_channel::bounded(1);
-        self.browser_requests
-            .with(|requests| requests.insert(id, request));
+        let (request, methods) = async_channel::bounded(1);
+        let (cancel, cancelled) = async_channel::bounded::<()>(1);
+        self.sign_ins.with(|controls| {
+            controls.insert(
+                id,
+                SignInControl {
+                    method: request,
+                    cancel,
+                },
+            )
+        });
         self.authorizing.update(|pending| pending.push(id));
         self.run_operation(async move {
+            let mut cancelled_here = false;
             let result = if let Some(backend) = self.backend.get() {
                 let events = backend.subscribe();
-                authorize(
+                let show = |step| self.show_sign_in(id, step);
+                let signing_in = authorize(
                     &*backend,
                     &events,
                     id,
                     provider,
                     None,
                     open_url,
-                    Some(&again),
-                )
-                .await
+                    Some(Steering {
+                        first: method,
+                        methods: &methods,
+                        show: &show,
+                    }),
+                );
+                let outcome = race(signing_in, cancelled.recv()).await;
+                let result = match outcome {
+                    Either::First(result) => result,
+                    Either::Second(_) => {
+                        cancelled_here = true;
+                        // Gone from the screen at once. A method asked for
+                        // from here on is about another sign-in.
+                        self.hide_sign_in(id);
+                        while methods.try_recv().is_ok() {}
+                        Ok(())
+                    }
+                };
+                if cancelled_here || result.is_err() {
+                    end_authorization(&*backend, id).await;
+                }
+                result
             } else {
                 Err(Message::NotReady)
             };
-            self.browser_requests.with(|requests| requests.remove(&id));
+            self.end_sign_in(id);
             self.authorizing
                 .update(|pending| pending.retain(|entry| *entry != id));
             if let Err(message) = result
@@ -201,6 +361,10 @@ impl Store {
                     self.account_address(id),
                     message,
                 );
+            }
+            // Asked for while the engine was still ending the cancelled one.
+            if cancelled_here && let Ok(method) = methods.try_recv() {
+                self.sign_in_again(id, method);
             }
         });
     }
@@ -325,11 +489,19 @@ impl Store {
             }
         };
 
+        attempt.account.set(Some(id));
+        let (method, methods) = async_channel::bounded(1);
+        let show = |step| self.show_sign_in(id, step);
+        let steering = Some(Steering {
+            first: SignInMethod::Browser,
+            methods: &methods,
+            show: &show,
+        });
         let signing_in = async {
             match setup {
-                AccountSetup::Gmail => sign_in(&*backend, &events, id, open_url).await,
+                AccountSetup::Gmail => sign_in(&*backend, &events, id, open_url, steering).await,
                 AccountSetup::Servers { settings, secret } => {
-                    configure(&*backend, &events, id, settings, secret, open_url).await
+                    configure(&*backend, &events, id, settings, secret, open_url, steering).await
                 }
             }
         };
@@ -337,12 +509,25 @@ impl Store {
         let failure = if attempt.is_cancelled() {
             None
         } else {
-            match race(signing_in, attempt.cancelled()).await {
+            self.sign_ins.with(|controls| {
+                controls.insert(
+                    id,
+                    SignInControl {
+                        method,
+                        cancel: attempt.cancel.clone(),
+                    },
+                )
+            });
+            let outcome = race(signing_in, attempt.cancelled()).await;
+            self.end_sign_in(id);
+            let failure = match outcome {
                 Either::First(Ok(())) => return Ok(SetupEnd::Added),
                 Either::First(Err(message)) => Some(message),
                 Either::Second(()) if finished(&events, id) => return Ok(SetupEnd::Added),
                 Either::Second(()) => None,
-            }
+            };
+            end_authorization(&*backend, id).await;
+            failure
         };
         match self.withdraw(&*backend, &events, id).await {
             Ok(Withdrawal::Removed) => {}
@@ -413,11 +598,20 @@ fn finished(events: &Receiver<Event>, id: AccountId) -> bool {
     false
 }
 
+/// Has the engine drop the account's sign-in, so that a page or code still
+/// open somewhere can no longer be approved into the account.
+async fn end_authorization(backend: &dyn Backend, account: AccountId) {
+    if let Err(failure) = backend.send(Command::CancelAuthorization { account }).await {
+        log::warn!("cannot end the sign-in of account {account}: {failure:?}");
+    }
+}
+
 async fn sign_in<F: Future<Output = bool>>(
     backend: &dyn Backend,
     events: &Receiver<Event>,
     account: AccountId,
     open_browser: impl Fn(String) -> F,
+    steering: Option<Steering<'_>>,
 ) -> Result<(), Message> {
     authorize(
         backend,
@@ -426,7 +620,7 @@ async fn sign_in<F: Future<Output = bool>>(
         OAuthProvider::Google,
         None,
         open_browser,
-        None,
+        steering,
     )
     .await?;
     backend
@@ -436,7 +630,7 @@ async fn sign_in<F: Future<Output = bool>>(
             secret: None,
         })
         .await
-        .map_err(google_failure)
+        .map_err(|failure| google_failure(&failure))
 }
 
 async fn configure<F: Future<Output = bool>>(
@@ -446,6 +640,7 @@ async fn configure<F: Future<Output = bool>>(
     settings: ServerSettings,
     secret: Option<String>,
     open_browser: impl Fn(String) -> F,
+    steering: Option<Steering<'_>>,
 ) -> Result<(), Message> {
     let auth = settings.auth();
     if let Auth::OAuth2(provider) = &auth {
@@ -456,10 +651,11 @@ async fn configure<F: Future<Output = bool>>(
             provider.clone(),
             Some(&settings),
             open_browser,
-            None,
+            steering,
         )
         .await?;
     }
+    let servers = settings.clone();
     backend
         .send(Command::ConfigureAccount {
             id: account,
@@ -467,12 +663,16 @@ async fn configure<F: Future<Output = bool>>(
             secret,
         })
         .await
-        .map_err(|failure| describe(&failure).refused(&auth))
+        .map_err(|failure| {
+            // The account is taken back, so there is none to sync again.
+            describe(&failure).refused(&auth).at(&servers, None)
+        })
 }
 
-/// Signs the account in in the browser, for the `settings` it is about to get
-/// or else those it has. Each `again` replaces the page with a new one; the
-/// engine drops the earlier sign-in without a word.
+/// Signs the account in, for the `settings` it is about to get or else those
+/// it has: in the browser unless `steering` says otherwise. Each method it
+/// asks for replaces the page or code with a new one; the engine drops the
+/// earlier sign-in without a word.
 async fn authorize<F: Future<Output = bool>>(
     backend: &dyn Backend,
     events: &Receiver<Event>,
@@ -480,40 +680,57 @@ async fn authorize<F: Future<Output = bool>>(
     provider: OAuthProvider,
     settings: Option<&ServerSettings>,
     open_browser: impl Fn(String) -> F,
-    again: Option<&Receiver<()>>,
+    steering: Option<Steering<'_>>,
 ) -> Result<(), Message> {
     let failure_message = |failure: Failure| {
         if provider == OAuthProvider::Google {
-            google_failure(failure)
+            google_failure(&failure)
         } else if failure.kind == FailureKind::Unauthenticated {
             Message::Label("accounts.auth.denied")
         } else {
             describe(&failure)
         }
     };
-    let request = || {
-        backend.send(Command::Authorize {
-            account,
-            provider: provider.clone(),
-            settings: settings.cloned(),
+    let request = |method| {
+        let provider = provider.clone();
+        let settings = settings.cloned();
+        backend.send(match method {
+            SignInMethod::Browser => Command::Authorize {
+                account,
+                provider,
+                settings,
+            },
+            SignInMethod::DeviceCode => Command::AuthorizeWithDeviceCode {
+                account,
+                provider,
+                settings,
+            },
         })
     };
-    let asked_again = || async move {
-        match again {
-            Some(again) if again.recv().await.is_ok() => {}
-            _ => pending().await,
+    let show = |step| {
+        if let Some(steering) = steering {
+            (steering.show)(step);
         }
     };
-    request().await.map_err(failure_message)?;
-    // Whether the current sign-in's page was asked for. A failure before it
+    let asked_again = || async move {
+        if let Some(steering) = steering
+            && let Ok(method) = steering.methods.recv().await
+        {
+            return method;
+        }
+        pending().await
+    };
+    let first = steering.map_or(SignInMethod::Browser, |steering| steering.first);
+    request(first).await.map_err(failure_message)?;
+    // Whether the current sign-in's page or code arrived. A failure before it
     // is about the sign-in it replaced.
     let mut opened = false;
     loop {
         let event = match race(events.recv(), asked_again()).await {
             Either::First(Ok(event)) => event,
             Either::First(Err(_)) => return Err(Message::NotReady),
-            Either::Second(()) => {
-                request().await.map_err(failure_message)?;
+            Either::Second(method) => {
+                request(method).await.map_err(failure_message)?;
                 opened = false;
                 continue;
             }
@@ -525,10 +742,20 @@ async fn authorize<F: Future<Output = bool>>(
                 url,
             } if id == account && same_provider(&provider, &source) => {
                 opened = true;
+                show(SignInStep::Browser {
+                    offers_code: takes_device_code(&provider),
+                });
                 let shown = open_browser(url).await;
-                // Asked for before this page opened: it is the new page.
-                if let Some(again) = again {
-                    again.try_recv().ok();
+                // A page asked for before this one opened is this one; a code
+                // still has to be fetched.
+                if let Some(steering) = steering
+                    && steering.methods.try_recv() == Ok(SignInMethod::DeviceCode)
+                {
+                    request(SignInMethod::DeviceCode)
+                        .await
+                        .map_err(failure_message)?;
+                    opened = false;
+                    continue;
                 }
                 if !shown {
                     return Err(if provider == OAuthProvider::Google {
@@ -538,6 +765,20 @@ async fn authorize<F: Future<Output = bool>>(
                     });
                 }
             }
+            Event::DeviceCodeIssued {
+                account: id,
+                provider: source,
+                user_code,
+                verification_uri,
+                expires_at,
+            } if id == account && same_provider(&provider, &source) => {
+                opened = true;
+                show(SignInStep::DeviceCode {
+                    code: user_code.into(),
+                    uri: verification_uri.into(),
+                    expires_at,
+                });
+            }
             Event::AuthorizationCompleted {
                 account: id,
                 provider: source,
@@ -546,7 +787,11 @@ async fn authorize<F: Future<Output = bool>>(
                 account: id,
                 failure,
             } if id == account && opened => {
-                return Err(failure_message(failure));
+                if steering.is_none() || failure.kind != FailureKind::CodeExpired {
+                    return Err(failure_message(failure));
+                }
+                opened = false;
+                show(SignInStep::CodeExpired);
             }
             Event::AccountRemoved { id } if id == account => return Err(Message::NotFound),
             _ => {}
@@ -566,11 +811,10 @@ fn same_provider(expected: &OAuthProvider, actual: &OAuthProvider) -> bool {
     }
 }
 
-fn google_failure(failure: Failure) -> Message {
-    if failure.kind == FailureKind::RateLimited {
-        Message::RateLimited
-    } else {
-        Message::GoogleSignIn(failure.message)
+fn google_failure(failure: &Failure) -> Message {
+    match failure.kind {
+        FailureKind::RateLimited | FailureKind::WrongAddress => describe(failure),
+        _ => Message::GoogleSignIn(failure.message.clone()),
     }
 }
 
@@ -694,7 +938,7 @@ mod tests {
                 OAuthProvider::Google,
                 None,
                 open,
-                None
+                None,
             ));
             let expected = match outcome {
                 "browser" => Err(Message::GoogleBrowser),
@@ -734,7 +978,13 @@ mod tests {
                 .unwrap();
             ready(true)
         };
-        let mut setup = pin!(sign_in(&backend, &backend.incoming, backend.account, open));
+        let mut setup = pin!(sign_in(
+            &backend,
+            &backend.incoming,
+            backend.account,
+            open,
+            None,
+        ));
         assert_eq!(
             setup.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(()))
@@ -783,7 +1033,8 @@ mod tests {
             backend.account,
             settings.clone(),
             None,
-            open
+            open,
+            None,
         ));
         assert_eq!(
             setup.as_mut().poll(&mut Context::from_waker(Waker::noop())),

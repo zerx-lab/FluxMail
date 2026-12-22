@@ -61,6 +61,18 @@ pub trait StoreConnector: Send + Sync {
         }
     }
 
+    /// The mail accounts [`connect_account`](Self::connect_account) can open
+    /// for the signed-in person. None is opened: the list also answers when
+    /// the one in use is gone
+    /// ([`RemoteErrorKind::MailboxUnavailable`](crate::RemoteErrorKind)).
+    fn accounts(
+        &self,
+        _endpoint: &str,
+        _login: &Login<'_>,
+    ) -> Result<Vec<JmapAccount>, RemoteError> {
+        Err(unsupported("the server has no accounts to choose from"))
+    }
+
     /// Opens the account's server-side address book, for a server that
     /// keeps contacts next to the mail (JMAP Contacts, Google People,
     /// Graph). `endpoint` and `login` are as for [`connect`](Self::connect).
@@ -296,6 +308,12 @@ pub struct RemoteReceipt<'a> {
 pub trait StoreSession: Send {
     /// What the server offers.
     fn features(&self) -> StoreFeatures;
+
+    /// The server's id of the mail account this session has open, where a
+    /// login can open several.
+    fn opened_account(&self) -> Option<&str> {
+        None
+    }
 
     /// Takes the texts the server said must be shown to the person since
     /// the last call, in order.
@@ -713,14 +731,6 @@ pub trait StoreSession: Send {
             "the server does not support mailbox colors",
         )
         .into())
-    }
-
-    /// The mail accounts the server's session lists for the signed-in
-    /// person, the account of this session included. A server with one
-    /// account and no sharing refuses with
-    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
-    fn session_accounts(&mut self) -> Result<Vec<JmapAccount>, RemoteError> {
-        Err(unsupported("the server has no accounts to choose from"))
     }
 
     /// The principals mailboxes can be shared with; refused unless

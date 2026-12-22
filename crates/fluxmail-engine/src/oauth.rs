@@ -326,8 +326,8 @@ pub trait PendingDevice: Send {
     fn code(&self) -> &DeviceCode;
 
     /// Asks the provider once whether the person approved. A failure ends the
-    /// sign-in: [`AuthErrorKind::Denied`] when the person said no or the
-    /// code expired.
+    /// sign-in: [`AuthErrorKind::Denied`] when the person said no,
+    /// [`AuthErrorKind::Expired`] when the code expired.
     fn poll(&mut self) -> Result<DevicePoll, AuthError>;
 }
 
@@ -370,4 +370,9 @@ pub enum AuthErrorKind {
     NotConfigured,
     /// The provider does not offer the flow asked for.
     Unsupported,
+    /// The code of a device sign-in expired before the person approved it.
+    /// Another code helps.
+    Expired,
+    /// The person signed in with another address than the account's.
+    WrongAddress,
 }

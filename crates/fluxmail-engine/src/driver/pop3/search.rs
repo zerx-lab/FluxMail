@@ -5,7 +5,7 @@ use fluxmail_proto::{
     Correspondent, MailboxId, MailboxRole, MessageSummary, SearchCriteria, SearchScope,
 };
 
-use super::download::{date_of, message_text};
+use super::download::{Download, date_of, message_text};
 use super::{Transaction, is_refusal};
 use crate::parse::{self, Listing};
 use crate::shared::Ctx;
@@ -131,7 +131,17 @@ impl Transaction<'_> {
         if expires || query.headers_match(&listing, date) {
             let text = message_text(&raw);
             if expires || query.whole_matches(&listing, &text) {
-                self.store(ctx, inbox, entry, raw, listing, text)?;
+                self.store(
+                    ctx,
+                    inbox,
+                    Download {
+                        entry,
+                        raw,
+                        listing,
+                        text,
+                    },
+                    false,
+                )?;
             }
         }
         Ok(())

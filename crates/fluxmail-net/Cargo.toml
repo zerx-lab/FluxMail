@@ -17,6 +17,9 @@ webpki-roots.workspace = true
 x509-cert.workspace = true
 x509-ocsp.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry.workspace = true
+
 [dev-dependencies]
 rcgen = { workspace = true, features = ["pem"] }
 

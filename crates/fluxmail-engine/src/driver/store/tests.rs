@@ -1103,6 +1103,72 @@ impl Authorizer for NativeGrant {
 }
 
 #[test]
+fn a_gmail_message_dated_by_its_arrival_is_not_transferred_into_its_folder_twice() {
+    const DATED: &[u8] = b"From: bob@example.org\r\nSubject: Report\r\nMessage-ID: <report@x>\r\nDate: Mon, 01 Dec 2025 00:00:00 +0000\r\n\r\nHello\r\n";
+    let fx = Fixture::new();
+    let account = fx.account("ada@googlemail.com").id;
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    // It arrived 90 seconds after the time its `Date` header gives.
+    let listed = RemoteItem {
+        subject: "Report".to_owned(),
+        from: Some(crate::testing::person(None, "bob@example.org")),
+        message_id: Some("report@x".to_owned()),
+        ..item("gmail-message", 1_764_547_290)
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("INBOX", "Inbox", None, 1)]),
+        Action::Delta("INBOX", None, delta(vec![listed], "100", false, false)),
+        Action::Raw("gmail-message", DATED.to_vec()),
+    ]);
+    let mut services = fx.services();
+    services.gmail = Box::new(script.clone());
+    services.authorizer = Box::new(NativeGrant(OAuthProvider::Google, TokenPurpose::Mail));
+    let engine = Engine::new(services, manual_sync(3));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::ConfigureAccount {
+            id: account,
+            settings: ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            secret: None,
+        })
+        .unwrap();
+    loop {
+        match events.recv_blocking().unwrap() {
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            }) => break,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Failed(error),
+                ..
+            }) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    let inbox = fx.storage.mailboxes(Some(account)).unwrap()[0].mailbox.id;
+
+    engine
+        .execute(Command::ImportMessages {
+            mailbox: inbox,
+            format: fluxmail_proto::MessageFormat::Eml,
+            data: fluxmail_proto::Bytes(DATED.to_vec()),
+        })
+        .unwrap();
+    let report = loop {
+        if let Event::MailImported(report) = events.recv_blocking().unwrap() {
+            break report;
+        }
+    };
+    assert_eq!(
+        (report.stored, report.skipped, report.unconfirmed),
+        (0, 1, 0)
+    );
+    script.assert_done();
+}
+
+#[test]
 fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
     let fx = Fixture::new();
     let account = fx.account("ada@googlemail.com").id;
@@ -2088,6 +2154,7 @@ fn graph_settles_copy_and_a_refused_move_restores_original() {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: true,
+        quiet: false,
     });
     assert!(
         matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol)
@@ -2170,6 +2237,7 @@ fn graph_copy_with_lost_response_is_never_replayed_after_restart() {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: true,
+        quiet: false,
     });
     assert!(
         matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable)
@@ -2489,6 +2557,7 @@ fn a_refused_move_that_merged_here_brings_the_message_back() {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: false,
+        quiet: false,
     });
     assert!(
         matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.is_refusal())
@@ -2529,6 +2598,7 @@ fn move_here(rig: &Rig, id: MessageId, to: MailboxId) {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: false,
+        quiet: false,
     });
 }
 
@@ -3361,6 +3431,7 @@ fn a_move_to_a_label_the_message_has_already_is_counted_once() {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: false,
+        quiet: false,
     });
 
     let script = Script::new([
@@ -3437,6 +3508,7 @@ fn a_message_that_keeps_its_id_when_moved_is_taken_off_the_unread_count_once() {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: false,
+        quiet: false,
     });
 
     // Another unread message there shows a count that is one too low.
@@ -4089,6 +4161,7 @@ fn queue_merged_move(rig: &Rig) -> (MailboxId, MailboxId) {
         add_keywords: vec![],
         remove_keywords: vec![],
         can_cancel: false,
+        quiet: false,
     });
     (from, to)
 }
@@ -5024,6 +5097,161 @@ fn news(events: &[Event]) -> Vec<(AccountId, Vec<MessageId>)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_strangers_mail_is_stored_as_held_and_is_no_news() {
+    let rig = Rig::new(Placement::Pending);
+    let from = |mut item: RemoteItem, address: &str| {
+        item.from = Some(fluxmail_proto::Correspondent {
+            name: None,
+            address: address.to_owned(),
+        });
+        item
+    };
+    let mut read = from(item("read", 21), "eve@stranger.example");
+    read.flags.seen = true;
+    let unread = from(item("unread", 20), "eve@stranger.example");
+    let known = from(item("known", 22), "grace@example.org");
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![from(item("first", 10), "grace@example.org")],
+                "i1",
+                false,
+                false,
+            ),
+        ),
+        Action::Delta(
+            "in",
+            Some("i1"),
+            delta(vec![unread, read, known], "i2", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    rig.shared
+        .lock()
+        .unwrap()
+        .set_sender_screening(Some(15))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let events = rig.shared.subscribe();
+
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    let events: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let known = rig.message(inbox, "known");
+    assert_eq!(news(&events), [(rig.account, vec![known])]);
+    let storage = rig.shared.lock().unwrap();
+    let mut held = vec![
+        rig_id(&storage, inbox, "unread"),
+        rig_id(&storage, inbox, "read"),
+    ];
+    held.sort_unstable();
+    assert_eq!(storage.held_messages().unwrap(), held);
+    for event in &events {
+        if let Event::MessagesUpserted(rows) = event {
+            assert!(
+                rows.iter().all(|row| held.contains(&row.id)
+                    == (row.screening == fluxmail_proto::Screening::Held)),
+                "{rows:?}"
+            );
+        }
+    }
+    script.assert_done();
+}
+
+#[test]
+fn new_mail_marks_what_a_person_wrote_as_the_primary_view_lists_it() {
+    let rig = Rig::new(Placement::Pending);
+    let from = |id: &str, date: i64, address: &str| {
+        let mut item = item(id, date);
+        item.from = Some(fluxmail_proto::Correspondent {
+            name: None,
+            address: address.to_owned(),
+        });
+        item
+    };
+    let person = from("person", 20, "grace@example.org");
+    let mut offer = from("offer", 21, "shop@example.org");
+    offer.unsubscribe_hint = Some(fluxmail_proto::UnsubscribeHint::OneClick);
+    let notice = from("notice", 22, "noreply@example.org");
+    // Gmail's own label decides over the sender, either way.
+    let mut labelled = from("labelled", 23, "notifications@example.org");
+    labelled.keywords = vec!["CATEGORY_PERSONAL".to_owned()];
+    let mut promoted = from("promoted", 24, "grace@example.org");
+    promoted.keywords = vec!["CATEGORY_PROMOTIONS".to_owned()];
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![], "i1", false, false)),
+        Action::Delta(
+            "in",
+            Some("i1"),
+            delta(
+                vec![person, offer, notice, labelled, promoted],
+                "i2",
+                false,
+                false,
+            ),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    // A VIP's mail need not be personal, nor a person be a VIP.
+    rig.shared
+        .lock()
+        .unwrap()
+        .set_vip_senders(&["noreply@example.org".to_owned()])
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let events = rig.shared.subscribe();
+
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    let (all, vips, mut people) = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::NewMail {
+                messages,
+                vip,
+                personal,
+                ..
+            } => Some((messages, vip, personal)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(vips, [rig.message(inbox, "notice")]);
+    let mut expected = vec![rig.message(inbox, "person"), rig.message(inbox, "labelled")];
+    expected.sort_unstable();
+    people.sort_unstable();
+    assert_eq!(people, expected);
+    let mut listed: Vec<MessageId> = rig
+        .shared
+        .lock()
+        .unwrap()
+        .messages(
+            MessageScope::View(fluxmail_proto::MailView::Category(
+                fluxmail_proto::MailCategory::Primary,
+            )),
+            None,
+            10,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(people, listed);
+    script.assert_done();
+}
+
+fn rig_id(storage: &Locked<'_>, mailbox: MailboxId, remote: &str) -> MessageId {
+    storage
+        .refs_by_remote(mailbox, &[remote.to_owned()])
+        .unwrap()[0]
+        .id
 }
 
 #[test]

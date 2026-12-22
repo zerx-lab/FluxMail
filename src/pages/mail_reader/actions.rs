@@ -5,7 +5,10 @@ use fluxmail_proto::{
 use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::{element::open_url, prelude::*};
 
-use super::BodyHandle;
+use super::{
+    BodyHandle,
+    stack::{Focus, Kind, Notice, Weight},
+};
 use crate::{
     i18n::tr,
     mail_security::{LinkDecision, LinkWarning, clean_invisible_text, inspect_link},
@@ -19,11 +22,14 @@ struct UnsubscribeChoice {
     warnings: Vec<LinkWarning>,
 }
 
-pub(super) fn notices(
+/// The menu item that unsubscribes, the notice that says how it goes, and
+/// the dialog that asks first.
+pub(super) fn unsubscribing(
     store: Store,
     id: MessageId,
     body: BodyHandle,
-) -> (impl IntoElement, impl IntoElement) {
+    focus: Focus,
+) -> (impl IntoElement, Notice, impl IntoElement) {
     use UnsubscribeHint::{Mail, OneClick, Web};
 
     let owner = Owner::current();
@@ -136,6 +142,8 @@ pub(super) fn notices(
                 match outcome {
                     Ok(key) => {
                         done.try_set(Some(key));
+                        // The result stays to be read; the focus goes on.
+                        focus.settled(Kind::Unsubscribe, Weight::Fact);
                     }
                     Err(error) => fail(route, error),
                 }
@@ -152,13 +160,14 @@ pub(super) fn notices(
             .disabled(disabled)
         })
     });
-    let feedback = when(
+    let feedback = Notice::new(
+        Kind::Unsubscribe,
         move || {
-            blocked()
-                || busy()
-                || pending.with(Option::is_some)
-                || done.with(Option::is_some)
-                || failure.with(Option::is_some)
+            if blocked() && done.with(Option::is_none) {
+                return Some(Weight::Warning);
+            }
+            (busy() || done.with(Option::is_some) || failure.with(Option::is_some))
+                .then_some(Weight::Active)
         },
         move || {
             view()
@@ -208,22 +217,16 @@ pub(super) fn notices(
                             })),
                     )
                 }))
-                .child(dynamic(move || {
-                    pending.with(|choice| {
-                        choice.as_ref().map(|choice| {
-                            untracked(|| {
-                                unsubscribe_dialog(choice, move || pending.set(None), confirm)
-                            })
-                        })
-                    })
-                }))
         },
     );
-    let notices = view()
-        .gap_2()
-        .child(invitation_notice(store, id, body))
-        .child(feedback);
-    (unsubscribe, notices)
+    let dialog = dynamic(move || {
+        pending.with(|choice| {
+            choice.as_ref().map(|choice| {
+                untracked(|| unsubscribe_dialog(choice, move || pending.set(None), confirm))
+            })
+        })
+    });
+    (unsubscribe, feedback, dialog)
 }
 
 fn unsubscribe_choice(method: UnsubscribeMethod) -> Result<UnsubscribeChoice, Message> {
@@ -327,7 +330,7 @@ fn unsubscribe_dialog(
     .into_element()
 }
 
-fn invitation_notice(store: Store, id: MessageId, body: BodyHandle) -> impl IntoElement {
+pub(super) fn invitation(store: Store, id: MessageId, body: BodyHandle, focus: Focus) -> Notice {
     let owner = Owner::current();
     let sending = signal(false);
     let failure = signal(None::<Message>);
@@ -342,6 +345,9 @@ fn invitation_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Into
                 batch(|| {
                     owner.run(move || body.refetch());
                     sending.set(false);
+                    if outcome.is_ok() {
+                        focus.settled(Kind::Invitation, Weight::Request);
+                    }
                     failure.set(outcome.err());
                 });
             } else if let Err(error) = outcome {
@@ -349,19 +355,40 @@ fn invitation_notice(store: Store, id: MessageId, body: BodyHandle) -> impl Into
             }
         });
     };
-    dynamic(move || {
+    let weight = move || {
         body.with(|data| {
-            data.and_then(|b| b.invitation.as_deref()).map(|invite| {
-                invitation_card(
-                    invite,
-                    move || sending.get() || body.loading(),
-                    failure,
-                    respond,
-                )
-                .into_element()
+            let invite = data?.invitation.as_deref()?;
+            Some(if answerable(invite) && invite.state.response.is_none() {
+                Weight::Request
+            } else {
+                Weight::Offer
+            })
+        })
+    };
+    Notice::new(Kind::Invitation, weight, move || {
+        dynamic(move || {
+            body.with(|data| {
+                data.and_then(|b| b.invitation.as_deref()).map(|invite| {
+                    invitation_card(
+                        invite,
+                        move || sending.get() || body.loading(),
+                        failure,
+                        respond,
+                    )
+                    .into_element()
+                })
             })
         })
     })
+}
+
+/// Whether the organizer waits for, or would take, an answer.
+fn answerable(invite: &Invitation) -> bool {
+    invite.method == InvitationMethod::Request
+        && !invite.state.cancelled
+        && !invite.state.superseded
+        && invite.status != Some(EventStatus::Cancelled)
+        && invite.organizer.is_some()
 }
 
 fn invitation_card(
@@ -372,11 +399,7 @@ fn invitation_card(
 ) -> impl IntoElement {
     let status = invitation_status(invite);
     let response = invite.state.response;
-    let can_respond = invite.method == InvitationMethod::Request
-        && !invite.state.cancelled
-        && !invite.state.superseded
-        && invite.status != Some(EventStatus::Cancelled)
-        && invite.organizer.is_some();
+    let can_respond = answerable(invite);
     let title: Option<SharedString> = invite
         .summary
         .as_deref()

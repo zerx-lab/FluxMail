@@ -7,7 +7,7 @@ use fluxmail_proto::{Command, Event, Query, Response};
 use crate::shared::Shared;
 use crate::{EngineOptions, Error, Services};
 
-mod accounts;
+pub(crate) mod accounts;
 mod acl;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
@@ -20,6 +20,8 @@ mod flags;
 mod folders;
 pub(crate) mod junk;
 pub(crate) mod keys;
+mod listing;
+mod marks;
 pub(crate) mod moves;
 mod network;
 pub(crate) mod notify;
@@ -34,6 +36,7 @@ mod remote_content;
 pub(crate) mod retention;
 pub(crate) mod rules;
 mod saved_searches;
+pub(crate) mod senders;
 pub(crate) mod sieve;
 pub(crate) mod site_icons;
 pub(crate) mod snooze;
@@ -101,14 +104,13 @@ impl Engine {
                 .discovered_settings(&address)
                 .map(Response::ServerSettings),
             Query::NetworkSettings => self.network_settings().map(Response::NetworkSettings),
+            Query::SystemProxy => Ok(Response::SystemProxy(self.shared.network.system_proxy())),
             Query::ServerCertificate { protocol, endpoint } => self
                 .server_certificate(protocol, &endpoint)
                 .map(Response::ServerCertificate),
             Query::Mailboxes => {
-                let stored = self.shared.lock()?.mailboxes(None)?;
-                Ok(Response::Mailboxes(
-                    stored.into_iter().map(|stored| stored.mailbox).collect(),
-                ))
+                let storage = self.shared.lock()?;
+                Ok(Response::Mailboxes(storage.shown_mailboxes(None)?))
             }
             Query::Messages {
                 scope,
@@ -151,6 +153,9 @@ impl Engine {
             Query::SenderLogos => self.sender_logos().map(Response::SenderLogos),
             Query::SiteIcons => self.site_icons().map(Response::SiteIcons),
             Query::DkimKey { identity } => self.dkim_key(identity).map(Response::DkimKey),
+            Query::DkimPublication { identity } => self
+                .dkim_publication(identity)
+                .map(Response::DkimPublication),
             Query::Attachment {
                 message,
                 part,
@@ -204,6 +209,9 @@ impl Engine {
             Query::DirectorySearch { query } => {
                 self.directory_search(&query).map(Response::DirectorySearch)
             }
+            Query::DiscoverCertificates { address } => self
+                .discover_certificates(&address)
+                .map(Response::DiscoveredCertificates),
             Query::Outbox => self.outbox().map(Response::Outbox),
             Query::Keys => self.keys().map(Response::Keys),
             Query::ExportKey { id } => self.export_key(id).map(Response::ExportKey),
@@ -220,12 +228,17 @@ impl Engine {
                 self.sieve_scripts(account).map(Response::SieveScripts)
             }
             Query::Quota { account } => self.quota(account).map(Response::Quota),
+            Query::QuotaRoots { account } => self.quota_roots(account).map(Response::QuotaRoots),
             Query::DiscoverOAuth { issuer } => {
                 self.discover_oauth(&issuer).map(Response::DiscoverOAuth)
             }
             Query::ReceiptReport { message } => {
                 self.receipt_report(message).map(Response::ReceiptReport)
             }
+            Query::ReceiptPending { message } => {
+                self.receipt_pending(message).map(Response::ReceiptPending)
+            }
+            Query::CodeExposure { id } => self.code_exposure(id).map(Response::CodeExposure),
             Query::MailboxAcl { account, mailbox } => {
                 self.mailbox_acl(account, mailbox).map(Response::MailboxAcl)
             }
@@ -268,6 +281,9 @@ impl Engine {
             Query::RemoteContentRules => self
                 .remote_content_rules()
                 .map(Response::RemoteContentRules),
+            Query::StrandedOutgoing { account } => {
+                self.stranded_outgoing(account).map(Response::Outbox)
+            }
             Query::JmapAccounts { account } => {
                 self.jmap_accounts(account).map(Response::JmapAccounts)
             }
@@ -305,6 +321,24 @@ impl Engine {
                 .export_backup(secret_key_passphrase.as_deref())
                 .map(Response::ExportBackup),
             Query::NewMailSettings => self.new_mail_settings().map(Response::NewMailSettings),
+            Query::SenderGroups {
+                scope,
+                by,
+                before,
+                limit,
+            } => Ok(Response::SenderGroups(
+                self.shared
+                    .lock()?
+                    .sender_groups(scope, by, before, limit)?,
+            )),
+            Query::ScopePage(request) => self.scope_page(&request).map(Response::ScopePage),
+            Query::SenderCopies(request) => {
+                self.sender_copies(&request).map(Response::SenderCopies)
+            }
+            Query::SenderPolicies => self.sender_policies().map(Response::SenderPolicies),
+            Query::ScreenedSenders => Ok(Response::ScreenedSenders(
+                self.shared.lock()?.screened_senders()?,
+            )),
             Query::Translate(request) => self.translate(request).map(Response::Translate),
         }
     }
@@ -321,7 +355,13 @@ impl Engine {
                 id,
                 settings,
                 secret,
-            } => self.configure_account(id, &settings, secret.as_deref()),
+            } => self.configure_account(id, &settings, secret.as_deref(), &[]),
+            Command::OpenMailbox {
+                id,
+                settings,
+                secret,
+                abandon,
+            } => self.configure_account(id, &settings, secret.as_deref(), &abandon),
             Command::RemoveAccount { id } => self.remove_account(id),
             Command::UpdateAccount { id, display_name } => self.update_account(id, &display_name),
             Command::SetAccountSyncInterval { id, interval_secs } => {
@@ -342,6 +382,7 @@ impl Engine {
                 provider,
                 settings,
             } => self.authorize_with_device_code(account, provider, settings.as_ref()),
+            Command::CancelAuthorization { account } => self.cancel_authorization(account),
             Command::Sync { account } => self.sync(account),
             Command::AddSmimeAuthority { pem } => self.add_smime_authority(&pem),
             Command::RemoveSmimeAuthority { sha256 } => self.remove_smime_authority(&sha256),
@@ -389,7 +430,10 @@ impl Engine {
             } => self.set_card_dav(account, settings, password),
             Command::SyncContacts { account } => self.sync_contacts(account),
             Command::RemoveDirectory { id } => self.remove_directory(id),
-            Command::DiscoverCertificate { address } => self.discover_certificate(&address),
+            Command::ImportDiscoveredCertificate {
+                address,
+                fingerprint,
+            } => self.import_discovered_certificate(&address, &fingerprint),
             Command::SetProxy { proxy } => self.set_proxy(proxy),
             Command::AddTrustedCertificate { pem } => self.add_trusted_certificate(&pem),
             Command::RemoveTrustedCertificate { sha256 } => {
@@ -431,6 +475,12 @@ impl Engine {
             } => self.set_quota(account, root, limits),
             Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
+            Command::SetPinned { messages, pinned } => self.set_pinned(messages, pinned),
+            Command::SetAside { messages, aside } => self.set_aside(messages, aside),
+            Command::MuteThreads { threads, muted } => self.mute_threads(threads, muted),
+            Command::SetSenderScreening { enabled } => self.set_sender_screening(enabled),
+            Command::DecideSenders { senders, decision } => self.decide_senders(&senders, decision),
+            Command::ForgetSenders { senders } => self.forget_senders(&senders),
             Command::ImportMessages {
                 mailbox,
                 format,

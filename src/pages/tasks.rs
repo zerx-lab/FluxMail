@@ -1,7 +1,10 @@
 //! Task & outbox center: title-bar bell popover on desktop and modal dialog on
 //! compact screens, showing live outgoing queue items plus recent completed tasks.
 
-use fluxmail_proto::{BlindCopy, BlindCopyState, OutboxId, OutboxItem, OutboxKind, OutboxState};
+use fluxmail_proto::{
+    BlindCopy, BlindCopyState, OperationId, OperationKind, OutboxId, OutboxItem, OutboxKind,
+    OutboxState, PendingOperation,
+};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -57,6 +60,8 @@ pub(crate) fn outbox_dialog(open: Signal<bool>) -> impl IntoElement {
 fn task_panel(store: Store) -> impl IntoElement {
     let items = computed(move || store.outbox());
     let recent = computed(move || store.recent_tasks());
+    let changes = computed(move || store.pending_operations());
+    let discarding = signal(None::<OperationId>);
     let pending = signal(None::<OutboxRequest>);
 
     effect(move || {
@@ -103,7 +108,11 @@ fn task_panel(store: Store) -> impl IntoElement {
             scroll().max_h(px(380.0)).child(
                 view().p_2().gap_2().child(
                     when(
-                        move || items.with(Vec::is_empty) && recent.with(Vec::is_empty),
+                        move || {
+                            items.with(Vec::is_empty)
+                                && recent.with(Vec::is_empty)
+                                && changes.with(Vec::is_empty)
+                        },
                         || {
                             view()
                                 .py_6()
@@ -133,6 +142,28 @@ fn task_panel(store: Store) -> impl IntoElement {
                                             move || items.get(),
                                             |item: &OutboxItem| item.id,
                                             move |item, _| active_task_row(item, pending),
+                                        ))
+                                },
+                            ))
+                            .child(when(
+                                move || changes.with(|list| !list.is_empty()),
+                                move || {
+                                    view()
+                                        .gap_1()
+                                        .child(
+                                            text(tr("tasks.changes"))
+                                                .px_2()
+                                                .pt_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    nsh_base::theme().muted_foreground
+                                                }),
+                                        )
+                                        .child(each(
+                                            move || changes.get(),
+                                            |change: &PendingOperation| change.id,
+                                            move |change, _| change_row(store, change, discarding),
                                         ))
                                 },
                             ))
@@ -345,6 +376,150 @@ fn active_task_row(
                     ))
             },
         ))
+}
+
+/// A change made here that its server has not taken yet: what it is, what
+/// it waits for, and giving it up.
+fn change_row(
+    store: Store,
+    change: ReadSignal<PendingOperation>,
+    discarding: Signal<Option<OperationId>>,
+) -> impl IntoElement {
+    let title = move || nsh_core::t!(change.with(|change| change_key(change.kind)));
+    let failed = move || change.with(|change| change.attempts > 0);
+    let about = move || {
+        let count = change.with(|change| change.messages.len());
+        let folder = change
+            .with(|change| store.operation_folder(change))
+            .map(|folder| crate::nav::folder_display_name(&folder));
+        let account = change.with(|change| change.account);
+        let address = store
+            .accounts()
+            .into_iter()
+            .find(|known| known.id == account)
+            .map(|known| known.address.as_str().to_owned());
+        (count > 0)
+            .then(|| nsh_core::t!("tasks.change.messages", count = count))
+            .into_iter()
+            .chain(folder)
+            .chain(address)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let waits = move || {
+        change.with(|change| match (&change.failure, change.attempts) {
+            (_, 0) => nsh_core::t!("tasks.change.waiting"),
+            (Some(reason), attempts) => nsh_core::t!(
+                "tasks.change.failed_because",
+                count = attempts,
+                reason = reason.as_str()
+            ),
+            (None, attempts) => nsh_core::t!("tasks.change.failed", count = attempts),
+        })
+    };
+    let discard = move || {
+        if discarding.get_untracked().is_some() {
+            return;
+        }
+        let (id, kind) = change.with_untracked(|change| (change.id, change.kind));
+        let name = untracked(title);
+        discarding.set(Some(id));
+        store.run_operation(async move {
+            let result = async {
+                if ui::confirm_destructive(
+                    nsh_core::t!("tasks.change.discard_title", change = name.as_str()),
+                    discard_consequence(kind),
+                    "tasks.change.discard",
+                )
+                .await?
+                {
+                    store.discard_operation(id).await?;
+                }
+                Ok::<_, Message>(())
+            }
+            .await;
+            if let Err(error) = result {
+                store.report_for("notifications.outbox_action", name.into(), error);
+            }
+            discarding.try_set(None);
+        });
+    };
+    view()
+        .gap_1()
+        .p_2p5()
+        .rounded(px(8.0))
+        .bg(move || nsh_base::theme().secondary.opacity(0.55))
+        .child(
+            text(title)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || nsh_base::theme().foreground),
+        )
+        .child(
+            text(about)
+                .truncate()
+                .text_xs()
+                .text_color(move || nsh_base::theme().muted_foreground),
+        )
+        .child(text(waits).text_xs().text_color(move || {
+            if failed() {
+                nsh_base::theme().destructive
+            } else {
+                nsh_base::theme().muted_foreground
+            }
+        }))
+        .child(when(
+            move || change.with(can_discard),
+            move || {
+                view().flex_row().pt_1().child(
+                    ui::sized_button(Variant::Danger, ButtonSize::Xs, tr("tasks.change.discard"))
+                        .accessibility_label(move || {
+                            Some(
+                                nsh_core::t!("tasks.change.discard_named", change = title()).into(),
+                            )
+                        })
+                        .disabled(move || discarding.with(Option::is_some))
+                        .on_press(discard),
+                )
+            },
+        ))
+}
+
+/// The engine gives up only what failed, and a move between accounts, which
+/// is queued like an import, at any time.
+fn can_discard(change: &PendingOperation) -> bool {
+    change.attempts > 0 || change.kind == OperationKind::ImportMessages
+}
+
+fn change_key(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::MoveMessages => "tasks.change.move",
+        OperationKind::CopyMessages => "tasks.change.copy",
+        OperationKind::DeleteMessages => "tasks.change.delete",
+        OperationKind::EmptyMailbox => "tasks.change.empty",
+        OperationKind::CreateMailbox => "tasks.change.create_folder",
+        OperationKind::RenameMailbox => "tasks.change.rename_folder",
+        OperationKind::DeleteMailbox => "tasks.change.delete_folder",
+        OperationKind::ImportMessages => "tasks.change.import",
+        OperationKind::SetSubscribed => "tasks.change.subscribe",
+        OperationKind::MarkMailboxRead => "tasks.change.mark_read",
+        OperationKind::SetMailboxColor => "tasks.change.color",
+    }
+}
+
+fn discard_consequence(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::MoveMessages => "tasks.change.undo_move",
+        OperationKind::CopyMessages => "tasks.change.undo_copy",
+        OperationKind::DeleteMessages | OperationKind::EmptyMailbox => "tasks.change.undo_delete",
+        OperationKind::ImportMessages => "tasks.change.undo_import",
+        OperationKind::CreateMailbox
+        | OperationKind::RenameMailbox
+        | OperationKind::DeleteMailbox
+        | OperationKind::SetSubscribed
+        | OperationKind::MarkMailboxRead
+        | OperationKind::SetMailboxColor => "tasks.change.undo_folder",
+    }
 }
 
 /// A `Bcc` recipient whose own copy has not arrived, and why. One text, so

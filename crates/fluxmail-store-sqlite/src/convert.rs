@@ -3,8 +3,8 @@
 use fluxmail_engine::{MailboxStatus, OpKind, StorageError, StoredMailbox};
 use fluxmail_proto::{
     Account, AccountId, Correspondent, EmailAddress, FollowUp, KeywordHue, Mailbox, MailboxId,
-    MailboxRole, MessageFlags, MessageId, MessageSummary, Priority, Sensitivity, TagId, ThreadId,
-    UnsubscribeHint,
+    MailboxRole, MessageFlags, MessageId, MessageSummary, Priority, Screening, Sensitivity, TagId,
+    ThreadId, UnsubscribeHint,
 };
 use sea_orm::FromQueryResult;
 use serde::Serialize;
@@ -304,6 +304,11 @@ pub(crate) struct SummaryRow {
     unsubscribe_hint: Option<i64>,
     follow_up_due: Option<i64>,
     follow_up_done: Option<i64>,
+    pinned: bool,
+    set_aside: bool,
+    muted: bool,
+    /// [`Screening`] as it takes effect where the message lies.
+    screening: i64,
 }
 
 impl SummaryRow {
@@ -342,6 +347,10 @@ impl SummaryRow {
                 _ => None,
             },
             follow_up: follow_up_of(self.follow_up_due, self.follow_up_done),
+            pinned: self.pinned,
+            set_aside: self.set_aside,
+            muted: self.muted,
+            screening: screening_of(self.screening),
         })
     }
 }
@@ -353,6 +362,24 @@ pub(crate) fn follow_up_of(due: Option<i64>, done: Option<i64>) -> Option<Follow
         due,
         completed: done,
     })
+}
+
+/// How `messages.screening` stores whether a message is kept out of the
+/// inbox.
+pub(crate) fn screening_code(screening: Screening) -> i64 {
+    match screening {
+        Screening::Clear => 0,
+        Screening::Held => 1,
+        Screening::Blocked => 2,
+    }
+}
+
+fn screening_of(code: i64) -> Screening {
+    match code {
+        1 => Screening::Held,
+        2 => Screening::Blocked,
+        _ => Screening::Clear,
+    }
 }
 
 pub(crate) fn unsubscribe_code(hint: UnsubscribeHint) -> i64 {

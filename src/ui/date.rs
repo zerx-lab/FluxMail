@@ -19,14 +19,32 @@ fn zoned(seconds: i64, zone: TimeZone) -> Option<ZonedDateTime> {
         .map(|at| at.to_zoned_datetime(zone))
 }
 
-/// The time of day in the system's hour cycle.
-fn time_of_day(at: &ZonedDateTime) -> String {
-    let pattern = if locale_settings().hour_cycle.twelve_hour() {
+/// How a time of day is written in the system's hour cycle.
+fn time_pattern() -> &'static str {
+    if locale_settings().hour_cycle.twelve_hour() {
         "%-I:%M %p"
     } else {
         "%H:%M"
-    };
-    at.strftime(pattern).to_string()
+    }
+}
+
+/// The time of day in the system's hour cycle.
+fn time_of_day(at: &ZonedDateTime) -> String {
+    at.strftime(time_pattern()).to_string()
+}
+
+/// `minute` of a day (its first is 0) as a time in the system's hour cycle.
+pub(crate) fn clock_time(minute: u16) -> String {
+    let part = |value: u16| i8::try_from(value).unwrap_or_default();
+    jiff::civil::Time::new(part(minute / 60 % 24), part(minute % 60), 0, 0)
+        .map(|at| at.strftime(time_pattern()).to_string())
+        .unwrap_or_default()
+}
+
+/// The present minute of the local day, by the app's clock.
+pub(crate) fn minute_of_day() -> Option<u16> {
+    let at = now(local_zone())?;
+    u16::try_from(i32::from(at.hour()) * 60 + i32::from(at.minute())).ok()
 }
 
 /// The present, by the app's clock (manual in tests).

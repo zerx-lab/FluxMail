@@ -201,6 +201,10 @@ impl Fingerprint {
         )
     }
 
+    pub(crate) fn message_id(&self) -> Option<&str> {
+        self.message_id.as_deref()
+    }
+
     /// Whether `candidate`, on the server, can be the message.
     pub(crate) fn matches(&self, candidate: &NewMessage) -> bool {
         self.identity() == identity_of(candidate)
@@ -294,6 +298,11 @@ pub(crate) enum Op {
         /// sent.
         #[serde(default)]
         can_cancel: bool,
+        /// Nobody asked for the move: the engine files mail of blocked
+        /// senders with it, and tries again by itself. That the server
+        /// refused it is logged and not told to the person.
+        #[serde(default)]
+        quiet: bool,
     },
     /// Copy messages to a mailbox of their account. Kind [`OpKind::Copy`].
     Copy { items: Vec<Copied>, to: MailboxId },
@@ -456,6 +465,11 @@ impl Op {
             Self::MarkRead { .. } | Self::StoreMarkRead { .. } => OpKind::MarkRead,
             Self::SetColor { .. } => OpKind::SetMailboxColor,
         }
+    }
+
+    /// Whether the person is not told that the server refused it.
+    pub(crate) fn is_quiet(&self) -> bool {
+        matches!(self, Self::Move { quiet: true, .. })
     }
 
     /// Appends the operation to the account's queue and tells subscribers.
@@ -1020,18 +1034,30 @@ pub(crate) fn arriving(
     account: AccountId,
     mailbox: MailboxId,
 ) -> Result<Vec<MessageId>, Error> {
+    Ok(arrivals(storage, account, mailbox)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// [`arriving`], each with whether it is a copy of a message of the account.
+pub(crate) fn arrivals(
+    storage: &dyn Storage,
+    account: AccountId,
+    mailbox: MailboxId,
+) -> Result<Vec<(MessageId, bool)>, Error> {
     let mut arriving = Vec::new();
     for op in storage.queued_ops(account)?.iter().filter_map(Op::decode) {
         match op {
             Op::Move { items, to, .. } if to == mailbox => {
-                arriving.extend(items.iter().map(|origin| origin.id));
+                arriving.extend(items.iter().map(|origin| (origin.id, false)));
             }
             Op::Copy { items, to } if to == mailbox => {
-                arriving.extend(items.iter().map(|copied| copied.copy));
+                arriving.extend(items.iter().map(|copied| (copied.copy, true)));
             }
             Op::Append {
                 mailbox: to, items, ..
-            } if to == mailbox => arriving.extend(items),
+            } if to == mailbox => arriving.extend(items.into_iter().map(|id| (id, false))),
             _ => {}
         }
     }
@@ -1200,6 +1226,46 @@ pub(crate) fn pending(
         pending.push(op.describe(&queued, storage)?);
     }
     Ok(pending)
+}
+
+/// How many queued operations need the mailbox `account` opens: those of
+/// its own queue, and the moves of its messages to other accounts, which
+/// remove the originals from it once the copies have arrived.
+pub(crate) fn waiting(storage: &dyn Storage, account: AccountId) -> Result<usize, Error> {
+    let mut waiting = 0;
+    for other in storage.accounts()? {
+        for queued in storage.queued_ops(other.id)? {
+            if queued.discarded {
+                continue;
+            }
+            let needed = if other.id == account {
+                true
+            } else if let Some(Op::Append { sources, .. }) = Op::decode(&queued) {
+                holds_any(storage, account, &sources)?
+            } else {
+                false
+            };
+            waiting += usize::from(needed);
+        }
+    }
+    Ok(waiting)
+}
+
+/// Whether one of the originals of `sources` is a message of `account`.
+fn holds_any(
+    storage: &dyn Storage,
+    account: AccountId,
+    sources: &[Sourced],
+) -> Result<bool, Error> {
+    for sourced in sources {
+        if let Some(at) = storage.message_location(sourced.source)?
+            && let Some(stored) = storage.mailbox(at.mailbox)?
+            && stored.mailbox.account == account
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Leaves `op` of a queued operation, in its place in the queue.
@@ -1547,6 +1613,7 @@ mod tests {
                 add_keywords: vec!["$Junk".to_owned()],
                 remove_keywords: Vec::new(),
                 can_cancel: true,
+                quiet: true,
             },
             Op::Copy {
                 items: vec![Copied::new(origin(1), MessageId::new(9))],

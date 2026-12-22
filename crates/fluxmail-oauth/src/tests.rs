@@ -1615,13 +1615,17 @@ fn the_interval_defaults_to_five_seconds_and_is_never_zero() {
 }
 
 #[test]
-fn an_expired_or_declined_device_code_ends_the_sign_in_as_denied() {
+fn a_device_code_that_expired_is_told_from_one_that_was_declined() {
     let (server, clock, auth) = device_harness();
-    for code in ["expired_token", "access_denied", "authorization_declined"] {
+    for (code, kind) in [
+        ("expired_token", AuthErrorKind::Expired),
+        ("access_denied", AuthErrorKind::Denied),
+        ("authorization_declined", AuthErrorKind::Denied),
+    ] {
         let mut device = begin_device(&server, &auth);
         server.reply(400, &format!(r#"{{"error":"{code}"}}"#));
         let error = device.poll().err().unwrap();
-        assert_eq!(error.kind, AuthErrorKind::Denied, "{code}: {error}");
+        assert_eq!(error.kind, kind, "{code}: {error}");
         assert!(error.message.starts_with("Microsoft: "), "{error}");
     }
 
@@ -1630,7 +1634,7 @@ fn an_expired_or_declined_device_code_ends_the_sign_in_as_denied() {
     let before = server.requests().len();
     clock.0.store(NOW + 900, Ordering::SeqCst);
     let error = device.poll().err().unwrap();
-    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert_eq!(error.kind, AuthErrorKind::Expired, "{error}");
     assert!(error.message.contains("expired"), "{error}");
     assert_eq!(server.requests().len(), before);
 }

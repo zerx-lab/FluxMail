@@ -130,6 +130,7 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         quota_retry: None,
         next_outbox: None,
         resend: Resend::default(),
+        refiling: crate::engine::senders::Refiling::default(),
         listener: None,
         index_due: false,
     };
@@ -192,6 +193,7 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             quota_retry: None,
             next_outbox: None,
             resend: Resend::default(),
+            refiling: crate::engine::senders::Refiling::default(),
             listener: None,
             index_due: false,
         };
@@ -274,6 +276,7 @@ fn brief_server_rate_limits_retry_silently_before_surfacing() {
         quota_retry: None,
         next_outbox: None,
         resend: Resend::default(),
+        refiling: crate::engine::senders::Refiling::default(),
         listener: None,
         index_due: false,
     };

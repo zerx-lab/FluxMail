@@ -15,12 +15,13 @@ use std::collections::{BTreeSet, HashSet};
 
 use fluxmail_proto::{
     AccountId, Event, FlagChange, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, MailboxId,
-    MailboxRole, MessageId,
+    MailboxRole, MessageId, Screening,
 };
 
 use super::Engine;
 use super::flags::{KeywordRules, change_flags};
 use super::junk;
+use super::marks::{announce, copies};
 use super::place::{
     Needs, Placed, announce_mailboxes, by_account, by_mailbox, ensure_rights, place, placement_of,
     role_mailbox, upsert,
@@ -432,6 +433,7 @@ fn cancel_inverse(
             add_keywords,
             remove_keywords,
             can_cancel: true,
+            ..
         } = &mut op
         else {
             continue;
@@ -503,6 +505,7 @@ fn cancel_move(
         ops::shift_counts(&mut **storage, from, 1, unread)?;
         storage.publish(Event::MessagesUpserted(moved));
     }
+    announce(storage, relocated.marked);
     if !relocated.dropped.is_empty() {
         storage.publish(Event::MessagesRemoved {
             ids: relocated.dropped,
@@ -528,6 +531,26 @@ pub(super) fn move_with(
     retag: &FlagChange,
 ) -> Result<(), Error> {
     relocate(shared, push, storage, placed, to, retag, MoveMode::Settled)
+}
+
+/// [`move_with`] for a move the engine makes by itself and tries again when
+/// the server refuses it: the person is not told of that.
+pub(super) fn move_quietly(
+    shared: &Shared,
+    push: &dyn Fn(AccountId),
+    storage: &mut Locked<'_>,
+    placed: Vec<Placed>,
+    to: MailboxId,
+) -> Result<(), Error> {
+    relocate(
+        shared,
+        push,
+        storage,
+        placed,
+        to,
+        &FlagChange::default(),
+        MoveMode::Quiet,
+    )
 }
 
 /// [`move_with`] for messages that were copied just now (and checked with
@@ -561,6 +584,8 @@ enum MoveMode {
     AfterCopies,
     /// Preserve newer flag changes as dirty when applying the inverse retag.
     Undo,
+    /// See [`move_quietly`].
+    Quiet,
 }
 
 fn relocate(
@@ -584,6 +609,15 @@ fn relocate(
     // A move reads the messages, deletes them from where they were and
     // adds them to `to`.
     vet_rights(&**storage, moving.iter(), to, true)?;
+    // Mail put into the inbox by hand is wanted there, whoever sent it.
+    if mode != MoveMode::Undo
+        && storage
+            .mailbox(to)?
+            .is_some_and(|stored| stored.mailbox.role == MailboxRole::Inbox)
+    {
+        let ids = copies(&**storage, moving.iter().map(|message| message.id))?;
+        storage.set_screening(&ids, Screening::Clear)?;
+    }
     if can_cancel_inverse
         && let [message] = moving.as_slice()
         && cancel_inverse(storage, message, to, retag, false)?
@@ -608,6 +642,7 @@ fn relocate(
         for (_, items) in by_mailbox(origins.clone()) {
             Op::Move {
                 can_cancel: true,
+                quiet: mode == MoveMode::Quiet,
                 items,
                 to,
                 add_keywords: retag.add_keywords.clone(),
@@ -646,6 +681,7 @@ fn relocate(
     if !upserted.is_empty() {
         storage.publish(Event::MessagesUpserted(upserted));
     }
+    announce(storage, relocated.marked);
     if !relocated.dropped.is_empty() {
         storage.publish(Event::MessagesRemoved {
             ids: relocated.dropped,

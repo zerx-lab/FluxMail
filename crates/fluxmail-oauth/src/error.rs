@@ -6,12 +6,12 @@ use fluxmail_engine::{AuthError, AuthErrorKind};
 /// codes the providers add) means for the account.
 pub(crate) fn kind_of(code: &str) -> AuthErrorKind {
     match code {
-        // The person said no, or the provider wants them to sign in again;
-        // for a device code, it was declined (Microsoft's code for it) or
-        // expired: both are final.
+        // Only a device code expires before its sign-in (RFC 8628 section 3.5).
+        "expired_token" => AuthErrorKind::Expired,
+        // The person said no (`authorization_declined` is Microsoft's word
+        // for it), or the provider wants them to sign in again.
         "access_denied"
         | "authorization_declined"
-        | "expired_token"
         | "invalid_grant"
         | "interaction_required"
         | "consent_required"

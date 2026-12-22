@@ -1,0 +1,685 @@
+#![cfg(test)]
+
+//! What the composer promises about encryption, the delivery options of an
+//! account and the mail merge, seen from the outside: the screen and what the
+//! outbox holds.
+
+use std::{
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use fluxmail_crypto::Cryptography;
+use fluxmail_engine::{
+    AutocryptPeer, Crypto, Envelope, Generate, NewKey, NewOutbox, OutboxPhase, Storage,
+};
+use fluxmail_proto::{
+    AccountId, Auth, ComposeId, CryptoScheme, EmailAddress, Failure, FailureKind, GmailSettings,
+    IdentityFields, JmapSettings, KeyId, KeyOrigin, NewAccount, OpenPgpVersion, OutboxId,
+    OutboxKind, OutboxState, ServerSettings, SignaturePosition, TemplateDraft,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_app_fluxmail::test_root;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os, TimeZone},
+    prelude::px,
+};
+use nsh_engine::{Clock, EngineConfig};
+use nsh_testing::Headless;
+use tempfile::{TempDir, tempdir};
+
+const GONE: Duration = Duration::from_secs(5);
+const NOW: u64 = 1_893_456_000;
+const ADA: &str = "ada@example.org";
+const GRACE: &str = "grace@example.org";
+const LINUS: &str = "linus@example.org";
+const TO: &str = "label:To";
+const SUBJECT: &str = "label:Subject";
+const BODY: &str = "label:Message";
+const SEND: &str = "role:button[Send]";
+const SEND_LATER: &str = "role:button[Send later…]";
+const MORE: &str = "role:button[More message actions]";
+const PROTECTION: &str = "label:Message protection";
+const ENCRYPT: &str = "role:button[Encrypt]";
+const TURN_OFF: &str = "role:button[Turn off encryption]";
+const ENCRYPTED: &str = "Only the recipients can read the text and attachments";
+const NO_KEY_FOR_LINUS: &str = "Can’t send: no key for linus@example.org. Find a key, remove the recipient or turn off encryption.";
+const MERGE: &str = "role:button[Mail merge…]";
+const NEXT: &str = "role:button[Next]";
+const PASTE: &str = "label:Or paste a table";
+const TEMPLATE: &str = "label:Shift notice, Shift for {{name}}";
+
+fn storage(path: &Path) -> SqliteStorage {
+    SqliteStorage::open(&path.join("fluxmail.sqlite")).unwrap()
+}
+
+/// Ada's account, ready to write from.
+fn seeded() -> (TempDir, AccountId) {
+    let dir = tempdir().unwrap();
+    let account = add_account(
+        dir.path(),
+        ADA,
+        &ServerSettings::Gmail(GmailSettings::default()),
+    );
+    (dir, account)
+}
+
+fn add_account(path: &Path, address: &str, settings: &ServerSettings) -> AccountId {
+    let mut db = storage(path);
+    let address = EmailAddress::parse(address).unwrap();
+    let (account, identity) = db
+        .insert_account_with_identity(&NewAccount {
+            address: address.clone(),
+            display_name: "Ada".to_owned(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, settings).unwrap();
+    db.update_identity(
+        identity.id,
+        &IdentityFields {
+            name: "Ada".to_owned(),
+            address,
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: true,
+            signature_position: SignaturePosition::Below,
+        },
+    )
+    .unwrap();
+    account.id
+}
+
+/// Holds an OpenPGP key for `address`: `own` makes it the account's.
+fn add_key(path: &Path, address: &str, own: Option<AccountId>, origin: KeyOrigin) -> KeyId {
+    let key = Cryptography::default()
+        .generate(&Generate {
+            scheme: CryptoScheme::OpenPgp,
+            name: "",
+            address,
+            algorithm: None,
+            expires_in_days: None,
+            version: OpenPgpVersion::V4,
+        })
+        .unwrap();
+    storage(path)
+        .put_key(NewKey {
+            scheme: key.scheme,
+            fingerprint: key.fingerprint,
+            addresses: key.addresses,
+            names: key.names,
+            secret: own.is_some(),
+            account: own,
+            created: key.created,
+            expires: key.expires,
+            origin,
+            protected: false,
+            pending: false,
+            revoked: false,
+            public: key.public,
+        })
+        .unwrap()
+        .info
+        .id
+}
+
+fn add_template(path: &Path) {
+    storage(path)
+        .insert_template(
+            "Shift notice",
+            &TemplateDraft {
+                identity: None,
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Shift for {{name}}".to_owned(),
+                text: Some("You are on the {{shift}} shift.".to_owned()),
+                html: None,
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+}
+
+fn config(path: &Path) -> EngineConfig {
+    let mut cfg = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: Clock::manual(UNIX_EPOCH + Duration::from_secs(NOW)),
+        ..EngineConfig::new(test_root())
+    };
+    cfg.data_dir = Some(path.to_owned());
+    cfg.environment.os = Os::MacOs;
+    cfg.environment.idiom = Idiom::Desktop;
+    cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
+    cfg
+}
+
+fn start(path: &Path) -> Headless {
+    let mut app = Headless::start(config(path)).unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app
+}
+
+fn start_phone(path: &Path) -> Headless {
+    let mut cfg = config(path);
+    cfg.viewport = Size::new(px(390.0), px(844.0));
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press_key("Control+n").unwrap();
+    app.wait_for(SUBJECT).unwrap();
+    app
+}
+
+fn queued(path: &Path) -> usize {
+    storage(path).outbox(None).unwrap().len()
+}
+
+/// The text of everything the outbox would send.
+fn queued_text(path: &Path) -> Vec<String> {
+    let db = storage(path);
+    db.outbox(None)
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_recipient_without_a_key_stops_an_encrypted_message_until_removed() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_key(dir.path(), GRACE, None, KeyOrigin::Imported);
+    let mut app = start(dir.path());
+    app.type_text(SUBJECT, "Orbit").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "The secret orbit.").unwrap();
+    app.type_text(TO, GRACE).unwrap();
+    app.wait_for("This message can be encrypted").unwrap();
+    app.press(PROTECTION).unwrap();
+    app.press("Encrypt with OpenPGP").unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+
+    // The status names who is in the way, and sending both ways is refused.
+    app.type_text(TO, ", linus@example.org").unwrap();
+    app.wait_for(NO_KEY_FOR_LINUS).unwrap();
+    assert!(app.screen().matches(TURN_OFF).unwrap());
+    app.press(SEND).unwrap();
+    app.wait_for("text:/Protected message wasn’t queued/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    app.press(SEND_LATER).unwrap();
+    app.wait_for("label:Local date and time").unwrap();
+    app.clear("label:Local date and time").unwrap();
+    app.type_text("label:Local date and time", "2090-01-20 03:17")
+        .unwrap();
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for("text:/Protected message wasn’t queued/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    assert!(app.screen().matches(TURN_OFF).unwrap());
+
+    // Without them it goes, and what goes is ciphertext.
+    app.clear(TO).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let sent = queued_text(dir.path());
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("BEGIN PGP MESSAGE"));
+    assert!(!sent[0].contains("The secret orbit."));
+}
+
+#[test]
+fn sending_before_the_keys_are_checked_again_never_sends_plaintext() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_key(dir.path(), GRACE, None, KeyOrigin::Imported);
+    let mut app = start(dir.path());
+    app.type_text(TO, GRACE).unwrap();
+    app.wait_for(ENCRYPT).unwrap();
+    app.press(ENCRYPT).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.type_text(TO, ", linus@example.org").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/Protected message wasn’t queued/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    assert!(app.screen().matches(TURN_OFF).unwrap());
+}
+
+/// The layout is made anew as the device turns; the protection must not be.
+#[test]
+fn turning_the_device_keeps_encryption_and_leaves_room_to_write() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_key(dir.path(), GRACE, None, KeyOrigin::Imported);
+    let mut app = start_phone(dir.path());
+    // Unfolded: wide and tall, with the status always in its row.
+    app.set_viewport(Size::new(px(1000.0), px(800.0))).unwrap();
+    app.wait_for(PROTECTION).unwrap();
+    app.type_text(TO, GRACE).unwrap();
+    app.wait_for(ENCRYPT).unwrap();
+    app.press(ENCRYPT).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.set_viewport(Size::new(px(390.0), px(844.0))).unwrap();
+    app.wait_for_gone(PROTECTION, GONE).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+
+    // On its side the phone is short: the status must not crowd out the text.
+    app.type_text(TO, ", linus@example.org").unwrap();
+    app.wait_for(NO_KEY_FOR_LINUS).unwrap();
+    app.set_viewport(Size::new(px(844.0), px(390.0))).unwrap();
+    app.run_for(Duration::from_secs(1)).unwrap();
+    app.type_text(SUBJECT, "Turned").unwrap();
+    app.type_text(BODY, "Still written").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/Protected message wasn’t queued/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn changing_to_a_sender_without_a_key_keeps_encryption_on_and_says_why() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_key(dir.path(), GRACE, None, KeyOrigin::Imported);
+    add_account(
+        dir.path(),
+        "alias@example.org",
+        &ServerSettings::Gmail(GmailSettings::default()),
+    );
+    let mut app = start(dir.path());
+    app.type_text(TO, GRACE).unwrap();
+    app.wait_for(ENCRYPT).unwrap();
+    app.press(ENCRYPT).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press("label:Choose sending account").unwrap();
+    app.press("role:menuitemradio[alias@example.org]").unwrap();
+    app.wait_for("Can’t send: alias@example.org has no usable OpenPGP key")
+        .unwrap();
+    assert!(app.screen().matches(TURN_OFF).unwrap());
+    assert_eq!(queued(dir.path()), 0);
+    app.press(SEND).unwrap();
+    app.wait_for("text:/Protected message wasn’t queued/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn mutual_encryption_turns_itself_on_and_stays_off_once_turned_off() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    for address in [GRACE, LINUS] {
+        let key = add_key(dir.path(), address, None, KeyOrigin::Autocrypt);
+        storage(dir.path())
+            .put_autocrypt_peer(&AutocryptPeer {
+                account,
+                address: address.to_owned(),
+                key: Some(key),
+                last_seen: 1_893_000_000,
+                autocrypt_timestamp: 1_893_000_000,
+                prefer_encrypt: true,
+                gossip_key: None,
+                gossip_timestamp: 0,
+            })
+            .unwrap();
+    }
+    assert!(
+        storage(dir.path())
+            .set_autocrypt_prefer_encrypt(account, true)
+            .unwrap()
+    );
+    let mut app = start(dir.path());
+    app.type_text(TO, GRACE).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press(TURN_OFF).unwrap();
+    app.wait_for(ENCRYPT).unwrap();
+    app.type_text(TO, ", linus@example.org ,").unwrap();
+    app.wait_for("label:Remove linus@example.org").unwrap();
+    app.wait_for("This message can be encrypted").unwrap();
+    assert!(!app.screen().matches(TURN_OFF).unwrap());
+}
+
+#[test]
+fn a_missing_key_can_be_looked_up_and_the_lookup_closed() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    let mut app = start(dir.path());
+    app.type_text(TO, LINUS).unwrap();
+    app.wait_for("Can’t encrypt: no key for linus@example.org")
+        .unwrap();
+    app.press("role:button[Find keys…]").unwrap();
+    app.wait_for("role:header[Find OpenPGP keys]").unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.wait_for_gone("role:header[Find OpenPGP keys]", GONE)
+        .unwrap();
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some(LINUS));
+}
+
+#[test]
+fn delivery_options_follow_what_the_account_offers() {
+    let (dir, _) = seeded();
+    add_account(
+        dir.path(),
+        "jmap@example.org",
+        &ServerSettings::Jmap(JmapSettings {
+            session_url: "https://127.0.0.1:1/jmap/session".to_owned(),
+            username: "ada".to_owned(),
+            auth: Auth::Password,
+            account_id: None,
+        }),
+    );
+    let report = "role:menuitemradio[Request delivery report]";
+    let options = "label:Priority & options";
+    let mut app = start(dir.path());
+    app.press(options).unwrap();
+    app.wait_for("role:menuitemradio[Request read receipt]")
+        .unwrap();
+    assert!(!app.screen().matches(report).unwrap());
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitemradio[Request read receipt]", GONE)
+        .unwrap();
+
+    app.press("label:Choose sending account").unwrap();
+    app.press("role:menuitemradio[jmap@example.org]").unwrap();
+    app.press(options).unwrap();
+    app.wait_for(report).unwrap();
+    app.press(report).unwrap();
+    app.wait_for_gone(report, GONE).unwrap();
+
+    // The first account cannot carry it: that is said, not dropped.
+    app.press("label:Choose sending account").unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    let unsupported = "This account’s server doesn’t support some of the chosen delivery options.";
+    app.wait_for(unsupported).unwrap();
+    app.press("role:button[Remove unsupported options]")
+        .unwrap();
+    app.wait_for_gone(unsupported, GONE).unwrap();
+}
+
+/// Opens the merge and goes to its table.
+fn open_merge_table(app: &mut Headless) {
+    app.press(MERGE).unwrap();
+    app.wait_for(TEMPLATE).unwrap();
+    app.press(TEMPLATE).unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for(PASTE).unwrap();
+}
+
+#[test]
+fn a_mail_merge_goes_from_template_to_queue_and_one_can_be_canceled() {
+    let (dir, _) = seeded();
+    add_template(dir.path());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+
+    // A file with a byte order mark, a quoted line break, a blank line and a
+    // row that is no recipient.
+    let file = dir.path().join("crew.csv");
+    std::fs::write(
+        &file,
+        "\u{feff}Email,Name,Shift\r\nada.b@example.org,Ada,\"night,\nlate\"\r\n\r\nnobody,Nobody,day\r\ngrace@example.org,Grace,day\r\n",
+    )
+    .unwrap();
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[Choose CSV file…]").unwrap();
+    app.wait_for("“crew.csv”, rows: 3. Choose the column for each item.")
+        .unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+    app.wait_for("Shift for Ada").unwrap();
+    app.wait_for("Rows without a valid address, not sent: 1. Lines: 5")
+        .unwrap();
+    app.press("label:Next message").unwrap();
+    app.wait_for("Shift for Grace").unwrap();
+    app.wait_for("You are on the day shift.").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("Messages to send: 2").unwrap();
+    assert_eq!(queued(dir.path()), 0);
+
+    app.press("role:button[Send 2]").unwrap();
+    let cancel = "label:Cancel message to grace@example.org";
+    // One being sent cannot be canceled: let both come to rest first.
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 2. Canceled: 0.")
+        .unwrap();
+    let db = storage(dir.path());
+    let recipients: Vec<String> = db
+        .outbox(None)
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry.item.to.iter().map(|to| to.address.clone()))
+        .collect();
+    assert_eq!(recipients.len(), 2);
+    assert!(recipients.contains(&"ada.b@example.org".to_owned()));
+    drop(db);
+
+    app.press(cancel).unwrap();
+    app.wait_for("Canceled").unwrap();
+    app.wait_for_gone(cancel, GONE).unwrap();
+    let left = queued_text(dir.path());
+    assert_eq!(left.len(), 1);
+    assert!(left[0].contains("Shift for Ada"));
+}
+
+/// Leaves a message in the outbox that an earlier launch wrote as `compose`.
+fn add_old_message(path: &Path, account: AccountId, compose: u64) -> OutboxId {
+    let mut db = storage(path);
+    let id = db
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(compose),
+            account,
+            kind: OutboxKind::Send,
+            raw: b"Subject: From before\r\n\r\nbody".to_vec(),
+            envelope: Envelope::new(ADA, vec![LINUS.to_owned()]),
+            subject: "From before".to_owned(),
+            to: Vec::new(),
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 1_800_000_000,
+            phase: OutboxPhase::Ready,
+            schedule: None,
+        })
+        .unwrap()
+        .item
+        .id;
+    db.set_outbox_state(
+        id,
+        &OutboxState::Failed(Failure::new(FailureKind::Unavailable, "no route")),
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn canceling_a_mail_merge_leaves_the_messages_of_earlier_launches_alone() {
+    let (dir, account) = seeded();
+    add_template(dir.path());
+    // The ids a launch that counts from one would give out again.
+    let old: Vec<OutboxId> = (1..=20)
+        .map(|compose| add_old_message(dir.path(), account, compose))
+        .collect();
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "email,name,shift\nada.b@example.org,Ada,night\ngrace@example.org,Grace,day",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Send 2]").unwrap();
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 2. Canceled: 0.")
+        .unwrap();
+    app.press("role:button[Cancel unsent messages]").unwrap();
+    // A row that then showed an old message would count as failed.
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 0. Canceled: 2.")
+        .unwrap();
+    let left: Vec<OutboxId> = storage(dir.path())
+        .outbox(None)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.item.id)
+        .collect();
+    assert_eq!(left, old);
+}
+
+#[test]
+fn a_file_chosen_after_pasting_takes_the_place_of_the_pasted_table() {
+    let (dir, _) = seeded();
+    add_template(dir.path());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "email,name,shift\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("role:button[Preview]").unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(PASTE).unwrap();
+
+    let file = dir.path().join("crew.csv");
+    std::fs::write(
+        &file,
+        "email,name,shift\nada.b@example.org,Ada,night\nlinus@example.org,Linus,late",
+    )
+    .unwrap();
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[Choose CSV file…]").unwrap();
+    app.wait_for("“crew.csv”, rows: 2. Choose the column for each item.")
+        .unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for("role:button[Preview]").unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(PASTE).unwrap();
+    assert_eq!(app.screen().input_text(PASTE).unwrap(), Some(""));
+
+    // Going on again still means the file, and the last step says so.
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Shift for Ada").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("Recipients come from “crew.csv”, rows: 2.")
+        .unwrap();
+    assert!(app.screen().matches("role:button[Send 2]").unwrap());
+}
+
+#[test]
+fn a_mail_merge_stops_at_a_broken_table_and_an_unmatched_placeholder() {
+    let (dir, _) = seeded();
+    add_template(dir.path());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "email,name\ngrace@example.org,\"Grace")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("The quote on line 2 is never closed.")
+        .unwrap();
+    app.clear(PASTE).unwrap();
+    app.type_text(PASTE, "email,name,when\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+
+    // {{shift}} has no column of its name: nothing goes on without a choice.
+    app.wait_for("Choose a column").unwrap();
+    let blocked = app.press("role:button[Preview]").unwrap_err();
+    assert!(blocked.contains("is disabled"), "{blocked}");
+    app.press("label:{{shift}}").unwrap();
+    app.press("role:menuitemradio[when (day)]").unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("You are on the day shift.").unwrap();
+
+    // Closing sends nothing and keeps the work for the next time.
+    app.press("label:Close").unwrap();
+    app.wait_for_gone("Message 1 of 1", GONE).unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    app.press(MERGE).unwrap();
+    app.wait_for("Message 1 of 1").unwrap();
+}
+
+#[test]
+fn a_mail_merge_beside_an_encrypted_draft_says_it_is_not_encrypted() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_template(dir.path());
+    let mut app = start(dir.path());
+    app.press(PROTECTION).unwrap();
+    app.press("Encrypt with OpenPGP").unwrap();
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "email,name,shift\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Message 1 of 1").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("Your draft is set to be encrypted, but a mail merge isn’t. These messages will be sent unencrypted.")
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Send 1 unencrypted]")
+            .unwrap()
+    );
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn a_phone_shows_the_status_and_runs_a_merge_within_its_width() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_key(dir.path(), GRACE, None, KeyOrigin::Imported);
+    add_template(dir.path());
+    let mut app = start_phone(dir.path());
+    let within = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped, "{selector} is cut off");
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(390.0));
+    };
+    assert!(!app.screen().shows("Not encrypted"));
+    app.type_text(TO, GRACE).unwrap();
+    app.wait_for(ENCRYPT).unwrap();
+    within(&app, ENCRYPT);
+    app.press(ENCRYPT).unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.type_text(TO, ", linus@example.org").unwrap();
+    app.wait_for(NO_KEY_FOR_LINUS).unwrap();
+    within(&app, "role:button[Find keys…]");
+    within(&app, TURN_OFF);
+
+    app.press(MORE).unwrap();
+    app.press("role:menuitem[Mail merge…]").unwrap();
+    app.wait_for(TEMPLATE).unwrap();
+    // The seeded account cannot sign in: its notice lies over the footer.
+    let notice = "role:button[Dismiss notification]";
+    app.wait_for(notice).unwrap();
+    app.press(notice).unwrap();
+    app.wait_for_gone(notice, GONE).unwrap();
+    app.press(TEMPLATE).unwrap();
+    within(&app, NEXT);
+    app.press(NEXT).unwrap();
+    app.type_text(PASTE, "email,name,shift\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    within(&app, "role:button[Preview]");
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("You are on the day shift.").unwrap();
+    app.press(NEXT).unwrap();
+    let send = "role:button[Send 1 unencrypted]";
+    app.wait_for(send).unwrap();
+    within(&app, send);
+    app.press(send).unwrap();
+    app.wait_for("label:Cancel message to grace@example.org")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 1);
+}

@@ -14,6 +14,10 @@ pub struct AclEntry {
     /// lookup, read, keep seen, write, insert, post, create, delete
     /// mailbox, delete messages, expunge, administer).
     pub rights: String,
+    /// The rights no letter stands for, as the server names them: a JMAP
+    /// server's own, and those of a group it grants only in part. No change
+    /// of `rights` touches them.
+    pub others: Vec<String>,
 }
 
 /// What a server lets an identifier have in a mailbox (`LISTRIGHTS`).

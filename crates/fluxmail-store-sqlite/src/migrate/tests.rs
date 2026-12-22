@@ -216,6 +216,56 @@ fn the_entity_registry_holds_every_table() {
     }
 }
 
+#[test]
+fn the_receipt_step_takes_over_what_the_keywords_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("CREATE TABLE answered_receipts"))
+        .unwrap();
+    {
+        let connection = Connection::open(&path).unwrap();
+        for earlier in &MIGRATIONS[..step] {
+            connection.execute_batch(earlier).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com');
+                 INSERT INTO mailboxes (account_id, remote, path, role, total, unread, uid_validity)
+                 VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox', 2, 1, 7);
+                 INSERT INTO messages (mailbox_id, uid, subject, recipients, date, seen, flagged,
+                     answered, draft, size, dirty, sender, keywords)
+                 VALUES
+                    (1, 5, 'Answered', '[]', 1000, 1, 0, 0, 0, 1, 0,
+                        '{\"name\":null,\"address\":\" Bob@Example.org\"}', '[\"$MDNSent\"]'),
+                    (1, 6, 'Open', '[]', 2000, 0, 0, 0, 0, 1, 0,
+                        '{\"name\":null,\"address\":\"bob@example.org\"}', '[]');",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let account = storage.accounts().unwrap()[0].id;
+    let inbox = storage.mailboxes(Some(account)).unwrap()[0].mailbox.id;
+    let answered: Vec<(String, bool)> = storage
+        .messages(fluxmail_proto::MessageScope::Mailbox(inbox), None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| {
+            let answered = storage.receipt_answered(message.id).unwrap();
+            (message.subject, answered)
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        [("Open".to_owned(), false), ("Answered".to_owned(), true)]
+    );
+}
+
 /// The step that adds `messages.snoozed_until`, found by what it does: steps
 /// that other work appends before it move its number.
 fn snooze_step() -> usize {
@@ -1566,4 +1616,60 @@ fn the_mail_organization_step_adds_its_tables_and_keeps_stored_mail() {
     assert!(storage.templates().unwrap().is_empty());
     assert!(storage.reply_reminders().unwrap().is_empty());
     assert!(storage.retention_policies().unwrap().is_empty());
+}
+
+#[test]
+fn stored_mail_is_sorted_into_its_category_once() {
+    use fluxmail_engine::category::classify;
+    use fluxmail_proto::{MailCategory, MailView, MailboxRole, MessageScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CATEGORY_STEP)
+        .unwrap();
+    {
+        let mut db = Connection::open(&path).unwrap();
+        prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, address) VALUES (1, '', 'a@b.example');
+            INSERT INTO mailboxes (id, account_id, remote, path, role)
+                VALUES (1, 1, 'INBOX', '["INBOX"]', 'inbox');
+            INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen, flagged,
+                    answered, draft, size, sender, keywords, focused, list_id, unsubscribe_hint)
+            VALUES
+                (1, 1, 1, '', '[]', 1, 0, 0, 0, 0, 1,
+                    '{"name":null,"address":"ada@example.com"}', '[]', NULL, NULL, NULL),
+                (2, 1, 2, '', '[]', 2, 0, 0, 0, 0, 1,
+                    '{"name":null,"address":"Bob@LinkedIn.com"}', '[]', NULL, NULL, NULL),
+                (3, 1, 3, '', '[]', 3, 0, 0, 0, 0, 1,
+                    NULL, '["CATEGORY_PROMOTIONS"]', NULL, NULL, NULL),
+                (4, 1, 4, '', '[]', 4, 0, 0, 0, 0, 1,
+                    '{"name":null,"address":"ada@example.com"}', '[]', 0, NULL, NULL),
+                (5, 1, 5, '', '[]', 5, 0, 0, 0, 0, 1,
+                    '{"name":null,"address":"ada@example.com"}', '[]', NULL, 'dev', NULL);"#,
+        )
+        .unwrap();
+    }
+    let storage = SqliteStorage::open(&path).unwrap();
+    let all = storage
+        .messages(MessageScope::Role(MailboxRole::Inbox), None, 10)
+        .unwrap();
+    assert_eq!(all.len(), 5);
+    for (category, id) in [
+        (MailCategory::Primary, 1),
+        (MailCategory::Social, 2),
+        (MailCategory::Promotions, 3),
+        (MailCategory::Updates, 4),
+        (MailCategory::Forums, 5),
+    ] {
+        let listed: Vec<_> = storage
+            .messages(MessageScope::View(MailView::Category(category)), None, 10)
+            .unwrap()
+            .iter()
+            .map(|row| (row.id.get(), classify(row)))
+            .collect();
+        assert_eq!(listed, [(id, category)]);
+    }
 }

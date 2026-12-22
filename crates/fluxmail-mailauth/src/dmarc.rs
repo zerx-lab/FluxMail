@@ -316,13 +316,24 @@ fn milder(policy: DmarcPolicy) -> DmarcPolicy {
     }
 }
 
-/// Whether `identifier`, authenticated by DKIM or SPF, aligns with `from`.
-/// Names that differ only in their organizational domain need tree walks;
-/// a name under another top-level domain cannot share one.
+/// Whether `name` is `ancestor` or below it.
+fn within(name: &str, ancestor: &str) -> bool {
+    name.strip_suffix(ancestor)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Whether `identifier`, authenticated by DKIM or SPF, aligns with `from`,
+/// whose organizational domain is `organization`.
+///
+/// An organizational domain is the name itself or one above it, so a name
+/// outside `organization` cannot share it. Its DNS is not asked: whoever
+/// forges `from` controls it, and could turn the failure into a check that
+/// got no answer.
 fn aligned(
     lookups: &mut Lookups<'_>,
     identifier: &str,
     from: &str,
+    organization: &str,
     mode: DmarcAlignment,
 ) -> Result<bool, RemoteError> {
     let identifier = identifier.trim_end_matches('.').to_ascii_lowercase();
@@ -331,11 +342,11 @@ fn aligned(
     }
     if mode == DmarcAlignment::Strict
         || !dns_name(&identifier)
-        || identifier.rsplit('.').next() != from.rsplit('.').next()
+        || !within(&identifier, organization)
     {
         return Ok(false);
     }
-    Ok(lookups.organizational(&identifier)? == lookups.organizational(from)?)
+    Ok(lookups.organizational(&identifier)? == organization)
 }
 
 /// Evaluates DMARC (RFC 9989) for the message. `dkim` are the DKIM results
@@ -365,6 +376,13 @@ pub(crate) fn evaluate(
         spf_alignment: DmarcAlignment::Relaxed,
         dkim_aligned: false,
         spf_aligned: false,
+        unsigned_tail: false,
+        several_from: message
+            .headers
+            .iter()
+            .filter(|field| field.is("From"))
+            .nth(1)
+            .is_some(),
     };
     let from = match author_domain(message) {
         Ok(domain) => domain,
@@ -395,11 +413,8 @@ pub(crate) fn evaluate(
         );
         return result;
     };
-    lookups
-        .organizations
-        .insert(from.clone(), organization.clone());
     result.record_domain = Some(published.domain.clone());
-    result.organizational_domain = Some(organization);
+    result.organizational_domain = Some(organization.clone());
     result.psd = published.psd;
     let record = match parse_record(&published.text) {
         Ok(record) => record,
@@ -449,36 +464,65 @@ pub(crate) fn evaluate(
             false
         }
     };
+    // A check of an aligned domain that got no answer: it might have passed.
+    let mut unanswered = None;
     for signature in dkim {
-        if signature.result == AuthVerdict::Pass && !signature.domain.is_empty() {
-            let outcome = aligned(
-                &mut lookups,
-                &signature.domain,
-                &from,
-                record.dkim_alignment,
-            );
-            if remember(outcome) {
-                result.dkim_aligned = true;
-                break;
+        if !matches!(signature.result, AuthVerdict::Pass | AuthVerdict::TempError)
+            || signature.domain.is_empty()
+        {
+            continue;
+        }
+        let outcome = aligned(
+            &mut lookups,
+            &signature.domain,
+            &from,
+            &organization,
+            record.dkim_alignment,
+        );
+        if !remember(outcome) {
+            continue;
+        }
+        if signature.result == AuthVerdict::TempError {
+            unanswered.get_or_insert_with(|| {
+                signature
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "the DKIM key could not be looked up".to_owned())
+            });
+            continue;
+        }
+        result.dkim_aligned = true;
+        result.unsigned_tail = signature.unsigned_tail;
+        if !result.unsigned_tail {
+            break;
+        }
+    }
+    let checked = match reported.iter().find_map(|server| server.spf.as_ref()) {
+        Some(spf) => spf.domain.as_deref().map(|domain| (spf.result, domain)),
+        None => spf.map(|check| (check.result, check.domain.as_str())),
+    };
+    if let Some((verdict @ (SpfVerdict::Pass | SpfVerdict::TempError), domain)) = checked {
+        let outcome = aligned(
+            &mut lookups,
+            domain,
+            &from,
+            &organization,
+            record.spf_alignment,
+        );
+        if remember(outcome) {
+            if verdict == SpfVerdict::Pass {
+                result.spf_aligned = true;
+                result.unsigned_tail = false;
+            } else {
+                unanswered.get_or_insert_with(|| "the SPF check got no answer".to_owned());
             }
         }
     }
-    let passed = match reported.iter().find_map(|server| server.spf.as_ref()) {
-        Some(spf) if spf.result == SpfVerdict::Pass => spf.domain.as_deref(),
-        Some(_) => None,
-        None => spf
-            .filter(|check| check.result == SpfVerdict::Pass)
-            .map(|check| check.domain.as_str()),
-    };
-    if let Some(domain) = passed {
-        let outcome = aligned(&mut lookups, domain, &from, record.spf_alignment);
-        result.spf_aligned = remember(outcome);
-    }
     if result.dkim_aligned || result.spf_aligned {
         result.result = AuthVerdict::Pass;
-    } else if let Some(failure) = error {
+    } else if let Some(reason) = error.map(|failure| failure.to_string()).or(unanswered) {
         result.result = AuthVerdict::TempError;
-        result.reason = Some(failure.to_string());
+        result.reason = Some(reason);
     } else {
         result.result = AuthVerdict::Fail;
         result.reason = Some("no authenticated domain aligns with the From domain".to_owned());

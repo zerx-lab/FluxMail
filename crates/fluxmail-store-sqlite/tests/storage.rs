@@ -23,10 +23,12 @@ use fluxmail_proto::{
     MailView, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope,
     NewAccount, OutboxId, OutboxKind, OutboxState, PartId, Participant, ParticipantRole,
     ParticipationStatus, Priority, Proxy, ProxyKind, Query, ReplyReminder, Response,
-    RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId, Scheduled, Search,
-    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, TagId, Template,
-    TemplateDraft, TemplateId, ThreadId, TrustedCertificate, UnsubscribeHint,
+    RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId, Scheduled, Screening, Search,
+    SearchCriteria, SearchScope, Security, SendUndo, SenderDecision, SenderGroupCursor,
+    SenderGrouping, ServerSettings, TagId, Template, TemplateDraft, TemplateId, ThreadId,
+    TrustedCertificate, UnsubscribeHint,
 };
+use fluxmail_proto::{CorrespondenceCursor, ScopePick};
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
 
@@ -34,7 +36,16 @@ use rusqlite::Connection;
 #[path = "../../fluxmail-engine/src/testing/unused.rs"]
 mod unused;
 
+// What the engine's in-memory storage does with marks, this one does too.
+#[path = "../../fluxmail-engine/src/testing/mark_semantics.rs"]
+mod mark_semantics;
+
 use unused::UnusedService;
+
+/// The storage [`mark_semantics`] tests.
+fn empty_storage() -> impl Storage {
+    SqliteStorage::open_in_memory().unwrap()
+}
 
 fn new_account(display_name: &str, address: &str) -> NewAccount {
     NewAccount {
@@ -2932,6 +2943,139 @@ fn moving_a_maildrop_renames_what_is_stored_of_it_with_the_settings() {
         storage.remote_ids_outside_trash(bob.id).unwrap(),
         [old("a 1")]
     );
+}
+
+#[test]
+fn switching_the_mailbox_forgets_the_old_one_but_no_local_folder() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let mut filled = Vec::new();
+    for account in [ada.id, bob.id] {
+        let inbox = add_mailbox(&mut storage, account, "inbox", MailboxRole::Inbox);
+        storage.set_mailbox_sync_state(inbox, Some("s1")).unwrap();
+        storage
+            .insert_messages(inbox, vec![remote_message("m1", 10)])
+            .unwrap();
+        storage
+            .enqueue_op(account, OpKind::Move, vec![1], 5)
+            .unwrap();
+        let held = storage
+            .messages(MessageScope::Mailbox(inbox), None, 10)
+            .unwrap();
+        filled.push((inbox, ids(&held)));
+    }
+    let local = storage
+        .create_local_mailbox(ada.id, vec!["Here".to_owned()], MailboxRole::Other)
+        .unwrap();
+    storage
+        .insert_messages(local.mailbox.id, vec![message(1, 20)])
+        .unwrap();
+    let next = settings("example.com", Security::Tls, Security::StartTls);
+
+    assert_eq!(
+        storage
+            .switch_mailbox(AccountId::new(99), &next, &[])
+            .unwrap(),
+        None
+    );
+    let switched = storage.switch_mailbox(ada.id, &next, &[]).unwrap().unwrap();
+
+    assert_eq!(switched.account.settings, Some(next));
+    assert_eq!(switched.removed, filled[0].1);
+    assert!(storage.queued_ops(ada.id).unwrap().is_empty());
+    let left: Vec<_> = storage
+        .mailboxes(Some(ada.id))
+        .unwrap()
+        .into_iter()
+        .map(|stored| stored.mailbox.id)
+        .collect();
+    assert_eq!(left, [local.mailbox.id]);
+    let kept = MessageScope::Mailbox(local.mailbox.id);
+    assert_eq!(storage.messages(kept, None, 10).unwrap().len(), 1);
+
+    // The other account, with the same server ids, keeps everything.
+    assert_eq!(storage.queued_ops(bob.id).unwrap().len(), 1);
+    let row = storage.mailbox(filled[1].0).unwrap().unwrap();
+    assert_eq!(row.sync_state.as_deref(), Some("s1"));
+    let theirs = MessageScope::Mailbox(filled[1].0);
+    assert_eq!(storage.messages(theirs, None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn what_only_this_device_knows_comes_back_with_its_mailbox() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap()
+        .id;
+    let next = settings("example.com", Security::Tls, Security::StartTls);
+    let mail = |remote_id: &str, date| NewMessage {
+        links: ThreadLinks {
+            message_id: Some("a@x".to_owned()),
+            ..ThreadLinks::default()
+        },
+        ..remote_message(remote_id, date)
+    };
+    // Opens a mailbox and downloads one message of it.
+    let fill = |storage: &mut SqliteStorage, opened: &str, new: NewMessage| {
+        storage.set_opened_mailbox(ada, opened).unwrap();
+        let inbox = add_mailbox(storage, ada, "inbox", MailboxRole::Inbox);
+        storage.insert_messages(inbox, vec![new]).unwrap();
+        let held = storage
+            .messages(MessageScope::Mailbox(inbox), None, 10)
+            .unwrap();
+        (inbox, held[0].id)
+    };
+    let (_, id) = fill(&mut storage, "own", mail("m1", 10));
+    let kept = storage.insert_tag("Kept", KeywordHue::Red).unwrap().id;
+    let deleted = storage.insert_tag("Deleted", KeywordHue::Blue).unwrap().id;
+    storage
+        .set_message_tags(&[(id, vec![kept, deleted])])
+        .unwrap();
+    let reminder = ReplyReminder {
+        message: id,
+        account: ada,
+        due: 700,
+        fired: false,
+    };
+    storage.put_reply_reminder(&reminder).unwrap();
+    storage.set_snoozed(&[id], Some(900)).unwrap();
+
+    storage.switch_mailbox(ada, &next, &[]).unwrap().unwrap();
+    assert!(storage.reply_reminders().unwrap().is_empty());
+    storage.delete_tag(deleted).unwrap();
+
+    // The same message in another mailbox is not the one that was marked.
+    fill(&mut storage, "team", mail("m1", 10));
+    assert!(storage.restore_parked(ada).unwrap().is_empty());
+    storage.switch_mailbox(ada, &next, &[]).unwrap().unwrap();
+
+    // Nor is another message that took its Message-ID.
+    let (inbox, _) = fill(&mut storage, "own", mail("m2", 11));
+    assert!(storage.restore_parked(ada).unwrap().is_empty());
+    assert!(storage.reply_reminders().unwrap().is_empty());
+
+    storage
+        .insert_messages(inbox, vec![mail("m3", 10)])
+        .unwrap();
+    let back = storage.restore_parked(ada).unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].date, 10);
+    assert_eq!(back[0].snoozed_until, Some(900));
+    assert_eq!(back[0].tags, [kept]);
+    assert_eq!(
+        storage.reply_reminders().unwrap(),
+        [ReplyReminder {
+            message: back[0].id,
+            ..reminder
+        }]
+    );
+    assert!(storage.restore_parked(ada).unwrap().is_empty());
 }
 
 #[test]
@@ -6518,6 +6662,7 @@ fn authority(name: &str, sha256: &str) -> engine::Authority {
             not_before: 1_000,
             not_after: 2_000,
             names: vec![format!("{name}.example.com")],
+            public_key_sha256: None,
         },
     }
 }
@@ -10119,6 +10264,104 @@ fn category_views_agree_with_the_classifier_on_a_fixture_set() {
     }
 }
 
+/// Fails unless each category lists and counts exactly the messages the
+/// classifier puts there, of all those in the inboxes.
+fn assert_filed(storage: &SqliteStorage, step: &str) {
+    let all = storage
+        .messages(MessageScope::Role(MailboxRole::Inbox), None, 1_000)
+        .unwrap();
+    for category in [
+        MailCategory::Primary,
+        MailCategory::Social,
+        MailCategory::Promotions,
+        MailCategory::Updates,
+        MailCategory::Forums,
+    ] {
+        let expected: Vec<MessageId> = all
+            .iter()
+            .filter(|summary| engine::category::classify(summary) == category)
+            .map(|summary| summary.id)
+            .collect();
+        let view = MailView::Category(category);
+        assert_eq!(view_ids(storage, view), expected, "{step}: {category:?}");
+        let counts = storage
+            .scope_counts(MessageScope::View(view), &ScopePick::All)
+            .unwrap();
+        assert_eq!(
+            (usize::try_from(counts.total).unwrap(), counts.highest),
+            (expected.len(), expected.iter().copied().max()),
+            "{step}: {category:?}"
+        );
+    }
+}
+
+#[test]
+fn categories_follow_every_change_of_what_decides_them() {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+    let ids: Vec<MessageId> = [
+        "ada@example.com",
+        "bob@linkedin.com",
+        "noreply@shop.example",
+        "eve@example.com",
+    ]
+    .iter()
+    .zip(1..)
+    .map(|(from, uid)| {
+        insert_one(
+            &mut storage,
+            inbox,
+            NewMessage {
+                uid,
+                ..sent_by(from, &format!("f{uid}"), i64::from(uid))
+            },
+        )
+    })
+    .collect();
+    assert_filed(&storage, "stored");
+    let updates = MailView::Category(MailCategory::Updates);
+    assert_eq!(view_ids(&storage, updates), [ids[2]]);
+
+    storage
+        .set_keywords(&[(ids[0], strings(&["CATEGORY_FORUMS"]))], false)
+        .unwrap();
+    assert_filed(&storage, "keywords set");
+    storage
+        .merge_flags(&[
+            (ids[0], MessageFlags::default(), strings(&["Mine"])),
+            (
+                ids[1],
+                MessageFlags::default(),
+                strings(&["category_promotions"]),
+            ),
+        ])
+        .unwrap();
+    assert_filed(&storage, "keywords merged");
+    storage
+        .rename_keywords(account.id, &[("Mine".into(), "CATEGORY_SOCIAL".into())])
+        .unwrap();
+    assert_filed(&storage, "keyword renamed");
+    let social = MailView::Category(MailCategory::Social);
+    assert_eq!(view_ids(&storage, social), [ids[0]]);
+
+    storage
+        .set_focused(&[(ids[2], Some(true)), (ids[3], Some(false))])
+        .unwrap();
+    assert_filed(&storage, "focused");
+    assert_eq!(view_ids(&storage, updates), [ids[3]]);
+    storage
+        .set_focused(&[(ids[2], None), (ids[3], None)])
+        .unwrap();
+    assert_filed(&storage, "focus cleared");
+
+    storage.move_messages(&[ids[1]], archive, false).unwrap();
+    assert_filed(&storage, "moved away");
+    storage.copy_messages(&[ids[1]], inbox, false).unwrap();
+    assert_filed(&storage, "copied back");
+    let promotions = MailView::Category(MailCategory::Promotions);
+    assert_eq!(view_ids(&storage, promotions).len(), 1);
+}
+
 #[test]
 fn tag_view_finds_local_tags_keywords_and_label_folders_and_search_filters_by_tag() {
     let (mut storage, ada, ada_inbox) = with_inbox();
@@ -10413,4 +10656,633 @@ fn the_subject_rule_threads_do_not_depend_on_the_order_of_arrival() {
     for days in [[8, 0, 7], [0, 8, 7]] {
         assert_eq!(threads(&days, false), [0], "{days:?}");
     }
+}
+
+/// `linked` from a sender.
+fn sent_by(address: &str, message_id: &str, date: i64) -> NewMessage {
+    NewMessage {
+        from: Some(person(address)),
+        ..linked(message_id, date, &[], &[])
+    }
+}
+
+fn insert_one(storage: &mut SqliteStorage, mailbox: MailboxId, new: NewMessage) -> MessageId {
+    storage.insert_messages(mailbox, vec![new]).unwrap().added[0].id
+}
+
+#[test]
+fn marks_and_sender_decisions_survive_reopening_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let (id, thread) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let inbox = add_mailbox(&mut storage, account.id, "INBOX", MailboxRole::Inbox);
+        let id = insert_one(&mut storage, inbox, sent_by("eve@example.org", "a", 10));
+        let thread = storage.summaries(&[id]).unwrap()[0].thread;
+        storage.set_pinned(&[id], true).unwrap();
+        storage.set_aside(&[id], true).unwrap();
+        storage.set_muted(&[thread], true).unwrap();
+        storage.set_screening(&[id], Screening::Held).unwrap();
+        storage.set_sender_screening(Some(5)).unwrap();
+        storage
+            .decide_senders(&strings(&["bob@example.org"]), Some(SenderDecision::Accept))
+            .unwrap();
+        storage
+            .decide_senders(&strings(&["spam@example.org"]), Some(SenderDecision::Block))
+            .unwrap();
+        (id, thread)
+    };
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    let row = &storage.summaries(&[id]).unwrap()[0];
+    assert!(row.pinned && row.set_aside && row.muted);
+    assert_eq!((row.screening, row.thread), (Screening::Held, thread));
+    let policies = storage.sender_policies().unwrap();
+    assert!(policies.screening);
+    assert_eq!(policies.accepted, ["bob@example.org"]);
+    assert_eq!(policies.blocked, ["spam@example.org"]);
+}
+
+#[test]
+fn marks_return_with_a_renumbered_message_and_not_to_another() {
+    let (mut storage, account, inbox) = with_inbox();
+    let kept = insert_one(&mut storage, inbox, sent_by("eve@example.org", "a", 10));
+    let plain = insert_one(&mut storage, inbox, sent_by("eve@example.org", "b", 20));
+    let thread = storage.summaries(&[kept]).unwrap()[0].thread;
+    storage.set_pinned(&[kept], true).unwrap();
+    storage.set_muted(&[thread], true).unwrap();
+    storage.set_screening(&[kept], Screening::Held).unwrap();
+
+    let mut removed = storage.reset_mailbox(inbox, 2).unwrap();
+    removed.sort_unstable();
+    assert_eq!(removed, [kept, plain]);
+    // Another sender's message that claims the Message-ID, one of another
+    // date, the message itself, and the one that had no mark.
+    let forged = NewMessage {
+        uid: 900,
+        ..sent_by("mallory@example.org", "a", 10)
+    };
+    let other_date = sent_by("eve@example.org", "a", 11);
+    let added = storage
+        .insert_messages(inbox, vec![forged, other_date])
+        .unwrap()
+        .added;
+    assert!(added.iter().all(|row| !row.pinned), "{added:?}");
+    assert!(added.iter().all(|row| row.screening == Screening::Clear));
+    storage.delete_messages(&ids(&added)).unwrap();
+
+    let again = storage
+        .insert_messages(
+            inbox,
+            vec![
+                sent_by("Eve@Example.org", "a", 10),
+                sent_by("eve@example.org", "b", 20),
+            ],
+        )
+        .unwrap()
+        .added;
+    assert!(again[0].pinned && again[0].muted && !again[0].set_aside);
+    assert_eq!(again[0].screening, Screening::Held);
+    assert!(!again[1].pinned && !again[1].muted);
+    assert_eq!(again[1].screening, Screening::Clear);
+
+    // Taken back, the mark does not return with the next renumbering.
+    storage.set_pinned(&[again[0].id], false).unwrap();
+    storage.reset_mailbox(inbox, 3).unwrap();
+    let third = insert_one(&mut storage, inbox, sent_by("eve@example.org", "a", 10));
+    let third = &storage.summaries(&[third]).unwrap()[0];
+    assert!(!third.pinned && third.muted);
+
+    // Another account's copy is another message.
+    let other = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let other_inbox = add_mailbox(&mut storage, other.id, "INBOX", MailboxRole::Inbox);
+    storage.reset_mailbox(inbox, 4).unwrap();
+    let foreign = insert_one(
+        &mut storage,
+        other_inbox,
+        sent_by("eve@example.org", "a", 10),
+    );
+    assert!(!storage.summaries(&[foreign]).unwrap()[0].muted);
+    assert!(storage.delete_account(account.id).unwrap());
+}
+
+#[test]
+fn an_answered_receipt_holds_for_the_message_and_not_for_its_stored_copy() {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+    let id = insert_one(&mut storage, inbox, sent_by("eve@example.org", "a", 10));
+    assert!(!storage.receipt_answered(id).unwrap());
+    storage.set_receipt_answered(id, true).unwrap();
+    storage.set_receipt_answered(id, true).unwrap();
+    assert!(storage.receipt_answered(id).unwrap());
+
+    // A copy in another folder is the same request.
+    let copy = insert_one(
+        &mut storage,
+        archive,
+        NewMessage {
+            uid: 77,
+            ..sent_by("eve@example.org", "a", 10)
+        },
+    );
+    assert!(storage.receipt_answered(copy).unwrap());
+
+    storage.delete_messages(&[copy]).unwrap();
+    storage.reset_mailbox(inbox, 2).unwrap();
+    let again = insert_one(&mut storage, inbox, sent_by("Eve@Example.org", "a", 10));
+    assert!(storage.receipt_answered(again).unwrap());
+    for other in [
+        NewMessage {
+            uid: 900,
+            ..sent_by("mallory@example.org", "a", 10)
+        },
+        NewMessage {
+            uid: 901,
+            ..sent_by("eve@example.org", "a", 11)
+        },
+    ] {
+        let other = insert_one(&mut storage, inbox, other);
+        assert!(!storage.receipt_answered(other).unwrap());
+    }
+
+    storage.set_receipt_answered(again, false).unwrap();
+    assert!(!storage.receipt_answered(again).unwrap());
+    // A message that is gone has no answer and takes none.
+    storage.set_receipt_answered(id, true).unwrap();
+    assert!(!storage.receipt_answered(id).unwrap());
+}
+
+#[test]
+fn a_message_another_client_moved_keeps_its_marks_whichever_folder_syncs_first() {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+    for (name, target_first) in [("a", true), ("b", false)] {
+        let id = insert_one(&mut storage, inbox, sent_by("eve@example.org", name, 10));
+        storage.set_pinned(&[id], true).unwrap();
+        let moved = NewMessage {
+            uid: 77 + u32::from(target_first),
+            ..sent_by("eve@example.org", name, 10)
+        };
+        let moved = if target_first {
+            let moved = insert_one(&mut storage, archive, moved);
+            storage.delete_messages(&[id]).unwrap();
+            moved
+        } else {
+            storage.delete_messages(&[id]).unwrap();
+            insert_one(&mut storage, archive, moved)
+        };
+        assert!(storage.summaries(&[moved]).unwrap()[0].pinned, "{name}");
+    }
+}
+
+#[test]
+fn screening_takes_effect_only_in_an_inbox_and_returns_with_a_refused_move() {
+    let (mut storage, account, inbox) = with_inbox();
+    let junk = add_mailbox(&mut storage, account.id, "Junk", MailboxRole::Junk);
+    let id = insert_one(&mut storage, inbox, sent_by("eve@example.org", "a", 10));
+    storage.set_screening(&[id], Screening::Blocked).unwrap();
+    let row = |storage: &SqliteStorage| storage.summaries(&[id]).unwrap()[0].screening;
+
+    storage.move_messages(&[id], junk, true).unwrap();
+    assert_eq!(row(&storage), Screening::Clear);
+    assert_eq!(
+        ids(&storage
+            .messages(MessageScope::Mailbox(junk), None, 10)
+            .unwrap()),
+        [id]
+    );
+    assert!(storage.withheld_counts().unwrap().is_empty());
+
+    storage
+        .relocate_messages(&[Relocation {
+            id,
+            mailbox: inbox,
+            uid: Some(10),
+            remote_id: None,
+        }])
+        .unwrap();
+    assert_eq!(row(&storage), Screening::Blocked);
+    assert_eq!(storage.withheld_counts().unwrap(), [(inbox, 1, 1)]);
+}
+
+#[test]
+fn lists_leave_out_what_is_set_aside_or_screened_in_messages_and_threads_alike() {
+    let (mut storage, _, inbox) = with_inbox();
+    let [plain, aside, held, blocked] = ["a", "b", "c", "d"].map(|name| {
+        let date = 10 + i64::from(name.as_bytes()[0]);
+        insert_one(&mut storage, inbox, sent_by("eve@example.org", name, date))
+    });
+    storage.set_pinned(&[plain, aside, held], true).unwrap();
+    storage.set_aside(&[aside], true).unwrap();
+    storage.set_screening(&[held], Screening::Held).unwrap();
+    storage
+        .set_screening(&[blocked], Screening::Blocked)
+        .unwrap();
+
+    let primary = MessageScope::View(MailView::Category(MailCategory::Primary));
+    for (scope, listed) in [
+        (MessageScope::Mailbox(inbox), vec![plain]),
+        (MessageScope::Role(MailboxRole::Inbox), vec![plain]),
+        (primary, vec![plain]),
+        (MessageScope::View(MailView::Pinned), vec![plain]),
+        (MessageScope::View(MailView::SetAside), vec![aside]),
+        (MessageScope::View(MailView::Screened), vec![held]),
+        (
+            MessageScope::View(MailView::Everything),
+            vec![blocked, held, aside, plain],
+        ),
+    ] {
+        assert_eq!(
+            ids(&storage.messages(scope, None, 10).unwrap()),
+            listed,
+            "{scope:?}"
+        );
+        let latest: Vec<MessageId> = storage
+            .threads(scope, None, 10)
+            .unwrap()
+            .iter()
+            .map(|thread| thread.latest.id)
+            .collect();
+        assert_eq!(latest, listed, "{scope:?}");
+        let mut unread = storage.unread_messages(scope).unwrap();
+        unread.reverse();
+        assert_eq!(unread, listed, "{scope:?}");
+    }
+    assert_eq!(storage.withheld_counts().unwrap(), [(inbox, 3, 3)]);
+    assert_eq!(storage.held_messages().unwrap(), [held]);
+    storage.set_aside(&[aside], false).unwrap();
+    assert_eq!(
+        ids(&storage.messages(primary, None, 10).unwrap()),
+        [aside, plain]
+    );
+}
+
+#[test]
+fn a_held_message_hides_its_all_mail_copy_from_the_gmail_categories() {
+    let (mut storage, account, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, account.id, "All", MailboxRole::All);
+    let new = || NewMessage {
+        keywords: strings(&["CATEGORY_PERSONAL"]),
+        from: Some(person("eve@example.org")),
+        ..remote_message("r1", 10)
+    };
+    let copy = insert_one(&mut storage, all, new());
+    let held = insert_one(&mut storage, inbox, new());
+    let personal = MessageScope::Gmail {
+        all,
+        view: GmailView::Personal,
+    };
+    assert_eq!(ids(&storage.messages(personal, None, 5).unwrap()), [copy]);
+
+    storage
+        .set_screening(&[copy, held], Screening::Held)
+        .unwrap();
+    assert!(storage.messages(personal, None, 5).unwrap().is_empty());
+    assert!(storage.threads(personal, None, 5).unwrap().is_empty());
+    assert_eq!(view_ids(&storage, MailView::Everything).len(), 1);
+    assert_eq!(
+        ids(&storage
+            .messages(MessageScope::Mailbox(all), None, 5)
+            .unwrap()),
+        [copy]
+    );
+
+    // Archived elsewhere, it is out of the inbox and no longer screened.
+    storage.delete_messages(&[held]).unwrap();
+    assert_eq!(ids(&storage.messages(personal, None, 5).unwrap()), [copy]);
+}
+
+#[test]
+fn a_conversation_that_merges_with_a_muted_one_is_muted_whole() {
+    for muted in ["a", "b"] {
+        let (mut storage, _, inbox) = with_inbox();
+        let a = insert_one(&mut storage, inbox, linked("a", 10, &[], &[]));
+        let b = insert_one(&mut storage, inbox, linked("b", 20, &[], &[]));
+        let which = if muted == "a" { a } else { b };
+        let thread = storage.summaries(&[which]).unwrap()[0].thread;
+        storage.set_muted(&[thread], true).unwrap();
+
+        let merged = storage
+            .insert_messages(inbox, vec![linked("c", 30, &["b"], &["a", "b"])])
+            .unwrap();
+        assert!(merged.added[0].muted, "{muted}");
+        // Every message whose row changed is reported for its event.
+        let told = ids(&merged.rethreaded);
+        let other = if muted == "a" { b } else { a };
+        assert!(told.contains(&other), "{muted}: {told:?}");
+        assert!(merged.rethreaded.iter().all(|row| row.muted));
+        assert!(
+            storage
+                .summaries(&[a, b])
+                .unwrap()
+                .iter()
+                .all(|row| row.muted)
+        );
+    }
+}
+
+#[test]
+fn a_sender_is_known_by_earlier_mail_inbox_mail_or_mail_sent_to_it() {
+    let (mut storage, account, inbox) = with_inbox();
+    let sent = add_mailbox(&mut storage, account.id, "Sent", MailboxRole::Sent);
+    let junk = add_mailbox(&mut storage, account.id, "Junk", MailboxRole::Junk);
+    let lists = add_mailbox(&mut storage, account.id, "Lists", MailboxRole::Other);
+    insert_one(&mut storage, lists, sent_by("Early@Example.org", "a", 10));
+    insert_one(&mut storage, junk, sent_by("spam@example.org", "b", 10));
+    insert_one(
+        &mut storage,
+        sent,
+        NewMessage {
+            to: vec![person("To@Example.org")],
+            cc: vec![person("cc@example.org")],
+            ..sent_by("ada@example.com", "c", 10)
+        },
+    );
+    storage.set_sender_screening(Some(100)).unwrap();
+    insert_one(&mut storage, lists, sent_by("late@example.org", "d", 200));
+    insert_one(&mut storage, inbox, sent_by("listed@example.org", "e", 201));
+    let held = insert_one(&mut storage, inbox, sent_by("held@example.org", "f", 202));
+    storage.set_screening(&[held], Screening::Held).unwrap();
+    // It claims to be old, and is the message that arrives.
+    let new = insert_one(&mut storage, inbox, sent_by("new@example.org", "g", 5));
+
+    let asked = strings(&[
+        "early@example.org",
+        "spam@example.org",
+        "to@example.org",
+        "cc@example.org",
+        "late@example.org",
+        "listed@example.org",
+        "held@example.org",
+        "new@example.org",
+    ]);
+    let mut known = storage.known_senders(&asked, &[new]).unwrap();
+    known.sort_unstable();
+    assert_eq!(
+        known,
+        [
+            "cc@example.org",
+            "early@example.org",
+            "listed@example.org",
+            "to@example.org"
+        ]
+    );
+}
+
+#[test]
+fn sender_groups_page_without_repeats_or_gaps() {
+    let (mut storage, _, inbox) = with_inbox();
+    // Seven senders of three domains, three messages each, all of one date
+    // per round, so that only the id tells the groups apart.
+    let mut new = Vec::new();
+    for round in 0..3_u32 {
+        for sender in 0..7_u32 {
+            let uid = 1 + round * 7 + sender;
+            new.push(NewMessage {
+                uid,
+                flags: if round == 0 {
+                    read()
+                } else {
+                    MessageFlags::default()
+                },
+                ..sent_by(
+                    &format!("P{sender}@D{}.example", sender % 3),
+                    &format!("m{uid}"),
+                    100 + i64::from(round / 2),
+                )
+            });
+        }
+    }
+    storage.insert_messages(inbox, new).unwrap();
+    insert_one(
+        &mut storage,
+        inbox,
+        NewMessage {
+            uid: 500,
+            ..linked("none", 1, &[], &[])
+        },
+    );
+
+    let scope = MessageScope::Mailbox(inbox);
+    for (by, expected) in [(SenderGrouping::Sender, 8), (SenderGrouping::Domain, 4)] {
+        let whole = storage.sender_groups(scope, by, None, 100).unwrap();
+        assert_eq!(whole.len(), expected);
+        assert_eq!(whole.iter().map(|group| group.total).sum::<u32>(), 22);
+        assert_eq!(whole.iter().map(|group| group.unread).sum::<u32>(), 15);
+        assert!(
+            whole.is_sorted_by_key(|group| {
+                std::cmp::Reverse((group.latest.date, group.latest.id))
+            })
+        );
+        let mut paged = Vec::new();
+        let mut before: Option<SenderGroupCursor> = None;
+        loop {
+            let page = storage.sender_groups(scope, by, before, 3).unwrap();
+            let Some(last) = page.last() else { break };
+            before = Some(last.cursor());
+            paged.extend(page);
+        }
+        assert_eq!(paged, whole);
+    }
+    let domains = storage
+        .sender_groups(scope, SenderGrouping::Domain, None, 1)
+        .unwrap();
+    assert_eq!(
+        (domains[0].key.as_str(), domains[0].total),
+        ("d0.example", 9)
+    );
+    assert!(
+        storage
+            .sender_groups(scope, SenderGrouping::Sender, None, 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Every page of `pick` in `scope`, `limit` rows each.
+fn picked(
+    storage: &SqliteStorage,
+    scope: MessageScope,
+    pick: &ScopePick,
+    limit: u32,
+) -> Vec<MessageId> {
+    let mut found = Vec::new();
+    let mut after = None;
+    loop {
+        let page = storage.scope_page(scope, pick, after, limit).unwrap();
+        let Some(last) = page.last() else {
+            return found;
+        };
+        after = Some(CorrespondenceCursor {
+            date: last.date,
+            id: last.id,
+        });
+        found.extend(page.iter().map(|row| row.id));
+    }
+}
+
+#[test]
+fn a_group_lists_exactly_the_messages_it_counts() {
+    let (mut storage, _, inbox) = with_inbox();
+    let addresses = [
+        "Ann@One.example",
+        "bob@one.example",
+        "ann@sub.one.example",
+        "\"a@one.example\"@two.example",
+        "one.example",
+        "x@",
+        "ann@one.example",
+    ];
+    for (index, address) in addresses.iter().enumerate() {
+        // Two dates only, so that the id orders most of them.
+        let date = i64::try_from(index % 2).unwrap();
+        insert_one(
+            &mut storage,
+            inbox,
+            NewMessage {
+                uid: u32::try_from(index).unwrap() + 1,
+                ..sent_by(address, &format!("g{index}"), date)
+            },
+        );
+    }
+    insert_one(
+        &mut storage,
+        inbox,
+        NewMessage {
+            uid: 100,
+            flags: read(),
+            ..linked("none", 1, &[], &[])
+        },
+    );
+
+    let scope = MessageScope::Mailbox(inbox);
+    let all = picked(&storage, scope, &ScopePick::All, 3);
+    assert_eq!(all.len(), addresses.len() + 1);
+    assert_eq!(all, picked(&storage, scope, &ScopePick::All, 100));
+    for by in [SenderGrouping::Sender, SenderGrouping::Domain] {
+        let mut listed = Vec::new();
+        for group in storage.sender_groups(scope, by, None, 100).unwrap() {
+            let pick = ScopePick::Group {
+                by,
+                key: group.key.clone(),
+            };
+            let ids = picked(&storage, scope, &pick, 1);
+            assert_eq!(ids.first(), Some(&group.latest.id), "{:?}", group.key);
+            assert_eq!(ids, picked(&storage, scope, &pick, 100));
+            let counts = storage.scope_counts(scope, &pick).unwrap();
+            assert_eq!(
+                (counts.total, counts.unread),
+                (group.total, group.unread),
+                "{:?}",
+                group.key
+            );
+            assert_eq!(ids.len(), usize::try_from(group.total).unwrap());
+            listed.extend(ids);
+        }
+        listed.sort_unstable();
+        let mut expected = all.clone();
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "{by:?}");
+    }
+}
+
+#[test]
+fn a_page_continues_after_a_message_that_is_gone() {
+    let (mut storage, _, inbox) = with_inbox();
+    let ids: Vec<MessageId> = (1..=4)
+        .map(|uid| {
+            insert_one(
+                &mut storage,
+                inbox,
+                NewMessage {
+                    uid,
+                    ..sent_by("eve@one.example", &format!("c{uid}"), 7)
+                },
+            )
+        })
+        .collect();
+    let scope = MessageScope::Mailbox(inbox);
+    let page = storage.scope_page(scope, &ScopePick::All, None, 2).unwrap();
+    assert_eq!(page[1].id, ids[2]);
+    let after = CorrespondenceCursor {
+        date: page[1].date,
+        id: page[1].id,
+    };
+    storage.delete_messages(&[ids[2]]).unwrap();
+    let rest: Vec<MessageId> = storage
+        .scope_page(scope, &ScopePick::All, Some(after), 10)
+        .unwrap()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(rest, [ids[1], ids[0]]);
+}
+
+#[test]
+fn pins_and_a_senders_inbox_copies_are_found_past_label_copies() {
+    let (mut storage, account, inbox) = with_inbox();
+    let label = add_mailbox(&mut storage, account.id, "Work", MailboxRole::Other);
+    let all = add_mailbox(&mut storage, account.id, "All Mail", MailboxRole::All);
+    let from_eve = |remote: &str, date| NewMessage {
+        from: Some(person("Eve@one.example")),
+        ..remote_message(remote, date)
+    };
+    // The label's copy has the lowest id, so views show that one.
+    let in_label = insert_one(&mut storage, label, from_eve("r1", 10));
+    let in_inbox = insert_one(&mut storage, inbox, from_eve("r1", 10));
+    let in_all = insert_one(&mut storage, all, from_eve("r1", 10));
+    let aside = insert_one(&mut storage, inbox, from_eve("r2", 9));
+    insert_one(&mut storage, inbox, sent_by("bob@one.example", "b", 8));
+    storage
+        .set_pinned(&[in_label, in_inbox, in_all], true)
+        .unwrap();
+    storage.set_aside(&[aside], true).unwrap();
+
+    let pinned = |scope| picked(&storage, scope, &ScopePick::Pinned, 10);
+    assert_eq!(pinned(MessageScope::Mailbox(inbox)), [in_inbox]);
+    assert_eq!(pinned(MessageScope::Role(MailboxRole::Inbox)), [in_inbox]);
+    assert_eq!(pinned(MessageScope::Mailbox(all)), [in_all]);
+    assert_eq!(
+        pinned(MessageScope::Gmail {
+            all,
+            view: GmailView::Starred
+        }),
+        []
+    );
+    assert_eq!(pinned(MessageScope::View(MailView::Everything)), [in_label]);
+
+    let senders = ["eve@one.example".to_owned()];
+    let copies: Vec<MessageId> = storage
+        .sender_copies(&senders, MailboxRole::Inbox, None, 10)
+        .unwrap()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(copies, [in_inbox, aside], "one copy each, set aside too");
+}
+
+#[test]
+fn a_domain_is_what_follows_the_last_at_sign() {
+    let (mut storage, _, inbox) = with_inbox();
+    for (uid, address) in ["\"a@b\"@c.example", "local", "x@"].iter().enumerate() {
+        let date = i64::try_from(uid).unwrap() + 1;
+        insert_one(&mut storage, inbox, sent_by(address, address, date));
+    }
+    let keys: Vec<String> = storage
+        .sender_groups(
+            MessageScope::Mailbox(inbox),
+            SenderGrouping::Domain,
+            None,
+            10,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|group| group.key)
+        .collect();
+    assert_eq!(keys, ["x@", "local", "c.example"]);
 }

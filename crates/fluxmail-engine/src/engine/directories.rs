@@ -1,12 +1,12 @@
 //! LDAP directories: the ones a person added, searching them for
-//! correspondents, and keeping the S/MIME certificates they hold for an
-//! address so mail to it can be encrypted.
+//! correspondents, and finding the S/MIME certificates they hold for an
+//! address, to keep the one a person chose so mail can be encrypted to it.
 
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    CryptoScheme, Directory, DirectoryEntry, DirectorySearch, Event, KeyOrigin, NewDirectory,
-    Security,
+    CryptoScheme, Directory, DirectoryEntry, DirectorySearch, DiscoveredCertificate, Event,
+    KeyOrigin, NewDirectory, Security,
 };
 
 use super::Engine;
@@ -16,7 +16,7 @@ use crate::driver::credentials::{check_client_certificate, check_server, client_
 use crate::shared::Shared;
 use crate::{
     ClientCertificate, DirectoryAuth, DirectoryFields, DirectoryQuery, DirectoryRecord, Error,
-    RemoteError, SecretSlot,
+    KeyMaterial, RemoteError, SecretSlot,
 };
 
 /// How long a directory's name or base may be.
@@ -106,11 +106,70 @@ impl Engine {
         }
     }
 
-    /// Keeps the usable S/MIME certificates the directories hold for
-    /// `address`: ones for that address, valid now and not revoked.
-    pub(super) fn discover_certificate(&self, address: &str) -> Result<(), Error> {
+    /// The usable S/MIME certificates the directories hold for `address`.
+    /// Keeps nothing.
+    pub(super) fn discover_certificates(
+        &self,
+        address: &str,
+    ) -> Result<Vec<DiscoveredCertificate>, Error> {
+        let mut certificates: Vec<DiscoveredCertificate> = Vec::new();
+        for (security, material) in self.certificates_for(&plain_address(address)?)? {
+            let encrypted = security != Security::Plain;
+            // Several directories may hold the same one: any that is
+            // reached over TLS vouches for the answer.
+            if let Some(known) = certificates
+                .iter_mut()
+                .find(|known| known.fingerprint == material.fingerprint)
+            {
+                known.encrypted |= encrypted;
+                continue;
+            }
+            certificates.push(DiscoveredCertificate {
+                fingerprint: material.fingerprint,
+                subject: material.names.into_iter().next().unwrap_or_default(),
+                addresses: material.addresses,
+                not_before: material.created,
+                not_after: material.expires,
+                encrypted,
+            });
+        }
+        Ok(certificates)
+    }
+
+    /// Looks `address` up again and keeps the certificate with
+    /// `fingerprint`, the one the person was shown; never another.
+    pub(super) fn import_discovered_certificate(
+        &self,
+        address: &str,
+        fingerprint: &str,
+    ) -> Result<(), Error> {
         let shared = &self.shared;
         let address = plain_address(address)?;
+        let Some((_, material)) = self
+            .certificates_for(&address)?
+            .into_iter()
+            .find(|(_, material)| material.fingerprint == fingerprint)
+        else {
+            return Err(Error::DirectoryCertificateNotFound(address));
+        };
+        let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+        let held = shared
+            .lock()?
+            .key_by_fingerprint(CryptoScheme::Smime, &material.fingerprint)?
+            .is_some();
+        if !held {
+            keep_key(shared, material, None, KeyOrigin::Directory)?;
+            announce_keys(&shared.lock()?)?;
+        }
+        Ok(())
+    }
+
+    /// The certificates the directories hold for `address`, for that
+    /// address, valid now and not revoked, each with how its directory was
+    /// reached. A directory that does not answer is skipped, unless none
+    /// answers.
+    fn certificates_for(&self, address: &str) -> Result<Vec<(Security, KeyMaterial)>, Error> {
+        let shared = &self.shared;
         let directories = shared.lock()?.directories()?;
         if directories.is_empty() {
             return Err(Error::InvalidDirectory(
@@ -122,10 +181,14 @@ impl Engine {
         let mut answered = false;
         let mut failure: Option<RemoteError> = None;
         for directory in &directories {
-            match ask(shared, directory, &DirectoryQuery::Address(&address)) {
+            match ask(shared, directory, &DirectoryQuery::Address(address)) {
                 Ok(records) => {
                     answered = true;
-                    found.extend(usable_certificates(shared, &address, records, now));
+                    found.extend(
+                        usable_certificates(shared, address, records, now)
+                            .into_iter()
+                            .map(|material| (directory.security, material)),
+                    );
                 }
                 Err(error) => {
                     log::warn!("directory {} did not answer: {error}", directory.name);
@@ -133,28 +196,10 @@ impl Engine {
                 }
             }
         }
-        if found.is_empty() {
-            return match failure {
-                Some(error) if !answered => Err(error.into()),
-                _ => Err(Error::DirectoryCertificateNotFound(address)),
-            };
+        match failure {
+            Some(error) if !answered => Err(error.into()),
+            _ => Ok(found),
         }
-        let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
-        let mut kept = false;
-        for material in found {
-            let held = shared
-                .lock()?
-                .key_by_fingerprint(CryptoScheme::Smime, &material.fingerprint)?
-                .is_some();
-            if !held {
-                keep_key(shared, material, None, KeyOrigin::Directory)?;
-                kept = true;
-            }
-        }
-        if kept {
-            announce_keys(&shared.lock()?)?;
-        }
-        Ok(())
     }
 }
 
@@ -167,7 +212,7 @@ fn usable_certificates(
     address: &str,
     records: Vec<DirectoryRecord>,
     now: i64,
-) -> Vec<crate::KeyMaterial> {
+) -> Vec<KeyMaterial> {
     let lookup = Lookup::unscoped(shared);
     let mut usable = Vec::new();
     for record in records {

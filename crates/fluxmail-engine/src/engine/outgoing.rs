@@ -647,6 +647,23 @@ impl Engine {
         .map(|_| ())
     }
 
+    /// What the server holds of an account whose mailbox is gone.
+    pub(super) fn stranded_outgoing(&self, account: AccountId) -> Result<Vec<OutboxItem>, Error> {
+        let storage = self.shared.lock()?;
+        if storage.account(account)?.is_none() {
+            return Err(Error::AccountNotFound(account));
+        }
+        if !self.shared.mailbox_unavailable(account) {
+            return Ok(Vec::new());
+        }
+        Ok(storage
+            .outbox(Some(account))?
+            .into_iter()
+            .filter(is_server_pending)
+            .map(|entry| entry.item)
+            .collect())
+    }
+
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
@@ -694,6 +711,7 @@ impl Engine {
             }
             Cancellation::Undo | Cancellation::Discard => {
                 give_up_filing(&mut storage, &entry)?;
+                reopen_receipt(&mut storage, &entry)?;
                 storage.delete_outbox(id)?;
                 announce_outbox(&storage)
             }
@@ -977,6 +995,7 @@ pub(super) fn receipt_pending(storage: &dyn Storage, id: MessageId) -> Result<bo
         .keywords
         .iter()
         .any(|keyword| keyword.eq_ignore_ascii_case(MDN_SENT))
+        && !storage.receipt_answered(id)?
         && !storage
             .outbox(Some(location.account))?
             .iter()
@@ -1041,10 +1060,21 @@ fn enqueue_copies(
     {
         return Err(invalid("a read receipt has already been queued or sent"));
     }
+    let receipt_for = new.receipt_for;
     let entry = storage.enqueue_outbox_copies(new, copies)?;
+    // At once: the message may have moved, or have another id, by the time
+    // the receipt is out.
+    if let Some(id) = receipt_for {
+        storage.set_receipt_answered(id, true)?;
+    }
     announce_outbox(&storage)?;
     shared.wake(account);
     Ok(entry.item.id)
+}
+
+/// Whether the server holds the entry's message and says what becomes of it.
+pub(super) fn is_server_pending(entry: &OutboxEntry) -> bool {
+    matches!(entry.phase, OutboxPhase::ServerPending { .. })
 }
 
 pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {
@@ -1082,11 +1112,33 @@ pub(super) fn resume_accepted(storage: &mut Locked<'_>, account: AccountId) -> R
     Ok(())
 }
 
+/// Lets a message ask for its receipt again whose `entry` is given up,
+/// unless the receipt may have reached the sender.
+fn reopen_receipt(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    let may_have_left = entry.uncertain
+        || entry.item.accepted
+        || matches!(
+            entry.phase,
+            OutboxPhase::Submitting
+                | OutboxPhase::Staged {
+                    submitting: true,
+                    ..
+                }
+        );
+    if let Some(id) = entry.receipt_for
+        && !may_have_left
+    {
+        storage.set_receipt_answered(id, false)?;
+    }
+    Ok(())
+}
+
 /// Removes an entry whose last attempt reached nobody. It is announced as
 /// taken back unless an earlier one may have reached someone.
 fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
     let id = entry.item.id;
     give_up_filing(storage, entry)?;
+    reopen_receipt(storage, entry)?;
     if storage.delete_outbox(id)? {
         announce_outbox(storage)?;
         if !entry.uncertain {

@@ -1,6 +1,8 @@
 //! The reading pane: its toolbar of grouped icon buttons, the
 //! message's envelope, and its plain text in a centered reading column.
 
+pub(crate) mod security;
+
 use std::rc::Rc;
 
 use nsh_base::{ButtonElement, PopoverEvent, button, input, theme};
@@ -603,7 +605,7 @@ pub(crate) fn quick_reply_bar(
 
 /// High-visibility warning bar shown when a message is flagged `$Phishing`.
 pub(crate) fn phishing_banner() -> impl IntoElement {
-    view()
+    security::warning(view())
         .flex_row()
         .items_start()
         .gap_2p5()

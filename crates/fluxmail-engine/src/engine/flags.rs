@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use fluxmail_proto::{
-    AccountId, Event, FlagChange, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary,
-    ServerSettings,
+    AccountId, Event, FlagChange, KEYWORD_MDN_SENT, MailboxId, MessageFlags, MessageId,
+    MessageScope, MessageSummary, ServerSettings,
 };
 
 use super::Engine;
@@ -246,8 +246,18 @@ pub(super) fn change_flags(
         placed.iter().map(|message| message.location.mailbox),
         Needs::Write,
     )?;
+    // The keyword settles the receipt here even where the server does not
+    // keep it.
+    let settles_receipt = change
+        .add_keywords
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(KEYWORD_MDN_SENT));
+    let mut settled = Vec::new();
     let mut by_mailbox: BTreeMap<MailboxId, Located> = BTreeMap::new();
     for message in placed {
+        if settles_receipt {
+            settled.push(message.id);
+        }
         by_mailbox
             .entry(message.location.mailbox)
             .or_insert_with(|| Located {
@@ -262,7 +272,12 @@ pub(super) fn change_flags(
             ));
     }
     let mut applied = Applied::default();
-    let outcome = apply_flags(&mut **storage, by_mailbox, change, &mut applied);
+    let outcome = apply_flags(&mut **storage, by_mailbox, change, &mut applied).and_then(|()| {
+        for id in settled {
+            storage.set_receipt_answered(id, true)?;
+        }
+        Ok(())
+    });
     // Announce what was applied even when a storage call failed midway.
     if !applied.messages.is_empty() {
         storage.publish(Event::MessagesUpserted(applied.messages));

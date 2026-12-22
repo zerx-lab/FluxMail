@@ -90,7 +90,6 @@ pub(super) fn answer(
             session.destroy_identity(remote_id)?;
             Ok(Reply::Done)
         }
-        Request::SessionAccounts => Ok(Reply::SessionAccounts(session.session_accounts()?)),
         Request::Principals if session.features().sharing => {
             Ok(Reply::Principals(session.principals()?))
         }
@@ -119,7 +118,9 @@ pub(super) fn answer(
         | Request::DeleteAcl { .. } => Err(unsupported(
             "the server has no access control lists on its mailboxes",
         )),
-        Request::SetQuota { .. } => Err(unsupported("the server has no quota to set")),
+        Request::QuotaRoots | Request::SetQuota { .. } => {
+            Err(unsupported("the server has no quota to set"))
+        }
     }
 }
 

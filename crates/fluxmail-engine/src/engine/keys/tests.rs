@@ -1987,12 +1987,20 @@ fn a_client_certificate_directory_whose_key_is_gone_does_not_search_anonymously(
 }
 
 #[test]
-fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable() {
+fn only_the_directory_certificate_a_person_chose_is_kept() {
     let fx = Fixture::new();
     let engine = engine(&fx);
-    let find = |address: &str| {
-        engine.execute(Command::DiscoverCertificate {
+    let find = |address: &str| match engine.query(Query::DiscoverCertificates {
+        address: address.into(),
+    }) {
+        Ok(Response::DiscoveredCertificates(found)) => Ok(found),
+        Ok(other) => panic!("unexpected {other:?}"),
+        Err(error) => Err(error),
+    };
+    let import = |address: &str, fingerprint: &str| {
+        engine.execute(Command::ImportDiscoveredCertificate {
             address: address.into(),
+            fingerprint: fingerprint.into(),
         })
     };
     // Nowhere to look.
@@ -2010,10 +2018,7 @@ fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable()
         find("not an address"),
         Err(Error::InvalidDirectory(_))
     ));
-    assert!(matches!(
-        find("bob@example.com"),
-        Err(Error::DirectoryCertificateNotFound(_))
-    ));
+    assert_eq!(find("bob@example.com").unwrap(), []);
 
     for address in [
         "bob@example.com",
@@ -2032,8 +2037,19 @@ fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable()
         record("Mallory", &["frank@example.com"], &["mallory@example.com"]),
     );
 
+    // Looking keeps nothing.
     let events = engine.subscribe();
-    find("BOB@example.com").unwrap();
+    let found = find("BOB@example.com").unwrap();
+    let [certificate] = &found[..] else {
+        panic!("expected one certificate: {found:?}")
+    };
+    assert_eq!(certificate.fingerprint, "BOB@EXAMPLE.COM");
+    assert_eq!(certificate.addresses, ["bob@example.com"]);
+    assert!(certificate.encrypted);
+    assert!(keys_of(&engine).is_empty());
+    assert!(events.try_recv().is_err());
+
+    import("BOB@example.com", &certificate.fingerprint).unwrap();
     let keys = keys_of(&engine);
     let bob = keys.first().unwrap();
     assert_eq!(bob.addresses, ["bob@example.com"]);
@@ -2041,24 +2057,21 @@ fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable()
     assert!(!bob.secret && !bob.pending);
     assert!(matches!(events.try_recv(), Ok(Event::KeysChanged(_))));
     // A certificate already held is not kept twice, nor announced again.
-    find("bob@example.com").unwrap();
+    import("bob@example.com", &certificate.fingerprint).unwrap();
     assert_eq!(keys_of(&engine).len(), 1);
     assert!(events.try_recv().is_err());
 
     // Revoked, expired and misaddressed certificates are skipped; one whose
-    // revocation cannot be asked is kept.
+    // revocation cannot be asked is offered.
     for address in [
         "revoked-carol@example.com",
         "expired-dave@example.com",
         "frank@example.com",
     ] {
-        assert!(matches!(
-            find(address),
-            Err(Error::DirectoryCertificateNotFound(_))
-        ));
+        assert_eq!(find(address).unwrap(), []);
     }
-    find("unreachable-erin@example.com").unwrap();
-    assert_eq!(keys_of(&engine).len(), 2);
+    assert_eq!(find("unreachable-erin@example.com").unwrap().len(), 1);
+    assert_eq!(keys_of(&engine).len(), 1);
 
     // When the directory is down the failure is the answer.
     fx.directory.take_down("ldap.example.com");
@@ -2066,6 +2079,76 @@ fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable()
         find("someone@example.com"),
         Err(Error::Remote { .. })
     ));
+}
+
+#[test]
+fn a_directory_certificate_swapped_after_it_was_shown_is_refused() {
+    const HOST: &str = "ldap.example.com";
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    engine
+        .execute(Command::AddDirectory(new_directory(HOST, None)))
+        .unwrap();
+    let entry = |certificate: &[u8]| DirectoryRecord {
+        name: "Bob".to_owned(),
+        addresses: vec!["bob@example.com".to_owned()],
+        certificates: vec![certificate.to_vec()],
+    };
+    fx.directory.put(HOST, entry(b"bob@example.com"));
+    let Response::DiscoveredCertificates(shown) = engine
+        .query(Query::DiscoverCertificates {
+            address: "bob@example.com".into(),
+        })
+        .unwrap()
+    else {
+        panic!("no certificates")
+    };
+
+    // The same address, another certificate.
+    fx.directory.clear(HOST);
+    fx.directory
+        .put(HOST, entry(&certificate_for("bob@example.com")));
+    assert!(matches!(
+        engine.execute(Command::ImportDiscoveredCertificate {
+            address: "bob@example.com".into(),
+            fingerprint: shown[0].fingerprint.clone(),
+        }),
+        Err(Error::DirectoryCertificateNotFound(_))
+    ));
+    assert!(keys_of(&engine).is_empty());
+}
+
+#[test]
+fn a_certificate_is_vouched_for_only_by_a_directory_reached_over_tls() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let encrypted = || match engine
+        .query(Query::DiscoverCertificates {
+            address: "bob@example.com".into(),
+        })
+        .unwrap()
+    {
+        Response::DiscoveredCertificates(found) => found
+            .iter()
+            .map(|certificate| certificate.encrypted)
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let entry = || record("Bob", &["bob@example.com"], &["bob@example.com"]);
+    let mut plain = new_directory("plain.example.com", None);
+    plain.security = Security::Plain;
+    engine.execute(Command::AddDirectory(plain)).unwrap();
+    fx.directory.put("plain.example.com", entry());
+    assert_eq!(encrypted(), [false]);
+
+    engine
+        .execute(Command::AddDirectory(new_directory(
+            "ldap.example.com",
+            None,
+        )))
+        .unwrap();
+    fx.directory.put("ldap.example.com", entry());
+    assert_eq!(encrypted(), [true]);
 }
 
 #[test]

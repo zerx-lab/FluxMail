@@ -85,8 +85,27 @@ pub enum FailureKind {
     /// `Command::AddTrustedCertificate` is how a person decides to trust it.
     UntrustedCertificate,
     Unsubscribe(UnsubscribeError),
+    /// The passphrase does not open the secret keys of a backup. Nothing of
+    /// the backup was restored; ask for the passphrase again.
+    WrongPassphrase,
     /// A defect in the engine; retrying will not help.
     Internal,
+    /// The code of a device sign-in expired before anyone approved it; ask
+    /// for another with `Command::AuthorizeWithDeviceCode`.
+    CodeExpired,
+    /// The person signed in at the provider with another address than the
+    /// account's; sign in again with the right one.
+    WrongAddress,
+    /// The mailbox a JMAP account opens (`JmapSettings::account_id`) is no
+    /// longer among those of its login; `Query::JmapAccounts` names the ones
+    /// to choose from.
+    MailboxUnavailable,
+    /// The account cannot open another mailbox while `waiting` unsent
+    /// messages and queued changes are for the one it opens; send them or
+    /// give them up first.
+    MailboxInUse {
+        waiting: u32,
+    },
 }
 
 impl fmt::Display for FailureKind {
@@ -103,7 +122,12 @@ impl fmt::Display for FailureKind {
             Self::QuotaExceeded => "quota exceeded",
             Self::UntrustedCertificate => "untrusted certificate",
             Self::Unsubscribe(_) => "unsubscribe failed",
+            Self::WrongPassphrase => "wrong passphrase",
             Self::Internal => "internal error",
+            Self::CodeExpired => "code expired",
+            Self::WrongAddress => "wrong address",
+            Self::MailboxUnavailable => "mailbox unavailable",
+            Self::MailboxInUse { .. } => "mailbox in use",
         })
     }
 }

@@ -530,5 +530,6 @@ fn keep_labeled_messages(
     if !relocated.moved.is_empty() {
         storage.publish(Event::MessagesUpserted(relocated.moved));
     }
+    super::marks::announce(storage, relocated.marked);
     Ok(relocated.dropped)
 }

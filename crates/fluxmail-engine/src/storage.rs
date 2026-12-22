@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
@@ -10,9 +10,12 @@ use fluxmail_proto::{
     MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
     OutboxItem, OutboxKind, OutboxState, PartId, Participant, Priority, Proxy, ProxyMode,
     ProxyRoute, ReceiptPolicy, RemoteContentRule, RevocationPolicy, Rule, SavedSearch,
-    SavedSearchId, Scheduled, Search, SearchCriteria, SearchScope, Security, SendUndo, Sensitivity,
-    ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate, Vacation,
+    SavedSearchId, Scheduled, ScreenedSender, Screening, Search, SearchCriteria, SearchScope,
+    Security, SendUndo, SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping,
+    SenderPolicies, Sensitivity, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
+    TrustedCertificate, Vacation,
 };
+use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
 
@@ -118,6 +121,35 @@ pub trait Storage: Send {
         id: AccountId,
         settings: &ServerSettings,
     ) -> Result<Option<(Account, Option<Identity>)>, StorageError>;
+
+    /// Like [`Self::set_account_settings`], for settings that open another
+    /// mailbox of the same login. Server ids are only unique within one
+    /// mailbox, so in the same write everything stored of the old one goes:
+    /// the server mailboxes with their messages and sync state, the
+    /// operations queued for it, and the outbox entries `abandoned`. Local
+    /// mailboxes stay. The snoozes, reply reminders and tags of the messages
+    /// are parked under the mailbox that
+    /// [`set_opened_mailbox`](Self::set_opened_mailbox) named last, for
+    /// [`restore_parked`](Self::restore_parked).
+    fn switch_mailbox(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+        abandoned: &[OutboxId],
+    ) -> Result<Option<MailboxSwitched>, StorageError>;
+
+    /// Notes which mailbox the account has open. `opened` names it across
+    /// every server and login, also when the settings leave the choice to
+    /// the server.
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError>;
+
+    /// Gives the account's messages back what
+    /// [`switch_mailbox`](Self::switch_mailbox) parked of them: those of the
+    /// mailbox open now that are stored again, known by their server id or
+    /// Message-ID with their sender and date. The rest stays parked. A
+    /// snooze or reminder set meanwhile wins. Returns the messages changed,
+    /// by id.
+    fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError>;
 
     /// Deletes the account with everything it holds; `Ok(false)` when no
     /// account has `id`.
@@ -360,10 +392,27 @@ pub trait Storage: Send {
     /// joins the thread of the account's messages it is linked to, see
     /// [`ThreadLinks`], and a message that links two threads merges them.
     /// The mailbox's search entries are updated alike.
+    ///
+    /// A message that is stored already elsewhere in the account, or was
+    /// dropped before, gets the marks of this device that the other one has
+    /// or had (see [`set_pinned`](Self::set_pinned)).
     fn insert_messages(
         &mut self,
         mailbox: MailboxId,
         messages: Vec<NewMessage>,
+    ) -> Result<Inserted, StorageError> {
+        self.insert_arrivals(mailbox, messages, &HashSet::new())
+    }
+
+    /// [`insert_messages`](Self::insert_messages) where those with a uid in
+    /// `copied` are copies the person made of other messages. Like the ones
+    /// [`copy_messages`](Self::copy_messages) stores they are muted with
+    /// their conversation and get no other mark.
+    fn insert_arrivals(
+        &mut self,
+        mailbox: MailboxId,
+        messages: Vec<NewMessage>,
+        copied: &HashSet<Uid>,
     ) -> Result<Inserted, StorageError>;
 
     /// Sets each message's flags and returns the messages that exist as
@@ -439,6 +488,155 @@ pub trait Storage: Send {
     /// When the first snooze ends; `None` when no message is snoozed.
     fn next_snooze(&self) -> Result<Option<i64>, StorageError>;
 
+    /// Pins the messages or unpins them. Returns the messages that exist as
+    /// stored, in the order given. Like the other marks of this device (set
+    /// aside, muted, screening) a pin never reaches a server; when sync drops
+    /// a message and stores it again, the mark comes back with it, unless it
+    /// was taken off meanwhile where another copy of the message is.
+    fn set_pinned(
+        &mut self,
+        ids: &[MessageId],
+        pinned: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Sets the messages aside or takes them back, like
+    /// [`set_pinned`](Self::set_pinned).
+    fn set_aside(
+        &mut self,
+        ids: &[MessageId],
+        aside: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Mutes the conversations or ends that. Returns every message of them,
+    /// by id. A message that joins a muted conversation is muted, and so is
+    /// a conversation that merges with one. Once ended, the messages of it
+    /// that were dropped before come back unmuted.
+    fn set_muted(
+        &mut self,
+        threads: &[ThreadId],
+        muted: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Records whether the messages are kept out of the inbox. It takes
+    /// effect while a message lies in an inbox: elsewhere its summary reads
+    /// [`Screening::Clear`]. Returns the messages that exist as stored, in
+    /// the order given.
+    fn set_screening(
+        &mut self,
+        ids: &[MessageId],
+        screening: Screening,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Changes the screening of every message that has `from` into `to`, of
+    /// `senders` alone when given (as [`fluxmail_proto::sender_key`] writes
+    /// them). Returns the messages changed, by id.
+    fn rescreen(
+        &mut self,
+        from: Screening,
+        to: Screening,
+        senders: Option<&[String]>,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// The messages held in an inbox, by id.
+    fn held_messages(&self) -> Result<Vec<MessageId>, StorageError>;
+
+    /// The messages of blocked senders in the account's inbox, by id.
+    fn blocked_messages(&self, account: AccountId) -> Result<Vec<MessageId>, StorageError>;
+
+    /// Gives settled messages of `mailbox` with one of these Message-IDs the
+    /// marks kept of the same message when it was dropped: for a message the
+    /// server took into a mailbox that turned out to hold it already, so
+    /// that it is not stored anew. Returns the messages changed, by id.
+    fn reclaim_marks(
+        &mut self,
+        mailbox: MailboxId,
+        message_ids: &[String],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// For each mailbox with messages its list leaves out because they are
+    /// set aside or kept out of the inbox: how many, and how many of those
+    /// are unread. By mailbox. The counts of a [`Mailbox`] are the server's
+    /// and include them.
+    fn withheld_counts(&self) -> Result<Vec<(MailboxId, u32, u32)>, StorageError>;
+
+    /// Whether the message's request for a read receipt is settled on this
+    /// device: answered, or dismissed by the person. It holds for the
+    /// message (its Message-ID, sender and date in its account), so for its
+    /// copies too, and stays when the message is dropped and stored again.
+    fn receipt_answered(&self, id: MessageId) -> Result<bool, StorageError>;
+
+    /// Records what [`Self::receipt_answered`] says. Does nothing for a
+    /// message that does not exist.
+    fn set_receipt_answered(&mut self, id: MessageId, answered: bool) -> Result<(), StorageError>;
+
+    /// The switch and the decisions about senders.
+    fn sender_policies(&self) -> Result<SenderPolicies, StorageError>;
+
+    /// Switches the screening of strangers on, from the time `since` on, or
+    /// off with `None`. Switching on what is on changes nothing.
+    fn set_sender_screening(&mut self, since: Option<i64>) -> Result<(), StorageError>;
+
+    /// Records a decision about senders, or takes it back with `None`.
+    fn decide_senders(
+        &mut self,
+        senders: &[String],
+        decision: Option<SenderDecision>,
+    ) -> Result<(), StorageError>;
+
+    /// Those of `senders` that are no strangers by the stored mail: they
+    /// wrote before the screening was switched on, have mail in an inbox
+    /// that is not kept out of it, or are recipients of sent mail. Junk,
+    /// trash, drafts, and the messages `arriving` with their copies do not
+    /// count.
+    fn known_senders(
+        &self,
+        senders: &[String],
+        arriving: &[MessageId],
+    ) -> Result<Vec<String>, StorageError>;
+
+    /// The senders of [`MailView::Screened`](fluxmail_proto::MailView), the
+    /// one with the newest message first.
+    fn screened_senders(&self) -> Result<Vec<ScreenedSender>, StorageError>;
+
+    /// The senders or domains of the messages `scope` lists; see
+    /// [`Query::SenderGroups`](fluxmail_proto::Query::SenderGroups).
+    fn sender_groups(
+        &self,
+        scope: MessageScope,
+        by: SenderGrouping,
+        before: Option<SenderGroupCursor>,
+        limit: u32,
+    ) -> Result<Vec<SenderGroup>, StorageError>;
+
+    /// Up to `limit` of the messages `scope` lists that `pick` names, newest
+    /// first by date and then id, after `after` when given.
+    fn scope_page(
+        &self,
+        scope: MessageScope,
+        pick: &ScopePick,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// How many messages [`scope_page`](Self::scope_page) lists in all.
+    fn scope_counts(
+        &self,
+        scope: MessageScope,
+        pick: &ScopePick,
+    ) -> Result<ScopeCounts, StorageError>;
+
+    /// Up to `limit` of the messages from `senders` (as
+    /// [`fluxmail_proto::sender_key`] writes them) stored in the mailboxes of
+    /// `role`, drafts left out, newest first by date and then id, after
+    /// `after` when given.
+    fn sender_copies(
+        &self,
+        senders: &[String],
+        role: MailboxRole,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
     /// Sets each message's Focused Inbox classification and returns the
     /// messages that exist as stored, in the order given. The classification
     /// is the server's: nothing is marked dirty.
@@ -480,6 +678,15 @@ pub trait Storage: Send {
     /// The stored RFC 5322 identifiers for a reply, without fetching its body.
     fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError>;
 
+    /// The messages in `mailbox` that have one of `ids`, Message-IDs in the
+    /// form [`ThreadLinks::message_id`] keeps, by that id. Those still
+    /// waiting for their server are included.
+    fn messages_by_message_id(
+        &self,
+        mailbox: MailboxId,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Vec<MessageId>>, StorageError>;
+
     /// The messages that exist among `ids` as stored, in the order given,
     /// once per mention; ids that do not exist are skipped. How the engine
     /// reads a message it knows only by id (a server-side search hit).
@@ -495,8 +702,8 @@ pub trait Storage: Send {
     ///
     /// Skipped, and not returned: ids that do not exist, messages of another
     /// account than `to`'s, and messages already in `to`. A message whose
-    /// `remote_id` `to` holds already is deleted instead (the target has it)
-    /// and listed in [`Relocated::dropped`].
+    /// `remote_id` `to` holds already is deleted instead (the target has it,
+    /// and gets its marks) and listed in [`Relocated::dropped`].
     fn move_messages(
         &mut self,
         ids: &[MessageId],
@@ -505,8 +712,9 @@ pub trait Storage: Send {
     ) -> Result<Relocated, StorageError>;
 
     /// Copies messages into the mailbox `to` as new messages, with their
-    /// flags, keywords, thread, body and search text, not dirty. Returns
-    /// each source id with its copy as stored, in the order given.
+    /// flags, keywords, thread, body and search text, not dirty. Of the
+    /// marks of this device a copy only keeps that its conversation is muted.
+    /// Returns each source id with its copy as stored, in the order given.
     ///
     /// With `pending` the copies take placeholder uids, no `remote_id`, and
     /// wait for [`relocate_messages`](Storage::relocate_messages). Without it
@@ -525,7 +733,8 @@ pub trait Storage: Send {
     /// Puts messages where the server says they are, or back where they were
     /// (see [`Relocation`]), and settles them: they are no longer pending.
     /// A message whose new place another message holds (sync found the
-    /// moved copy first) is deleted and listed in [`Relocated::dropped`].
+    /// moved copy first) is deleted and listed in [`Relocated::dropped`];
+    /// the other one gets its marks.
     /// Ids that do not exist are skipped.
     fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError>;
 
@@ -1660,6 +1869,16 @@ pub struct MailboxAccess {
     pub rights: Option<MailboxRights>,
 }
 
+/// What [`Storage::switch_mailbox`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxSwitched {
+    pub account: Account,
+    /// The default identity, when the account had none.
+    pub identity: Option<Identity>,
+    /// The messages deleted with the server mailboxes.
+    pub removed: Vec<MessageId>,
+}
+
 /// What [`Storage::replace_mailboxes`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxesReplaced {
@@ -1870,6 +2089,10 @@ pub struct Relocated {
     pub moved: Vec<MessageSummary>,
     /// Messages deleted because their new place was held by another message.
     pub dropped: Vec<MessageId>,
+    /// Other messages that changed, as stored now, by id: those that hold
+    /// the place of a dropped one and got its marks, and what is muted with
+    /// them.
+    pub marked: Vec<MessageSummary>,
 }
 
 /// The text of a message's body, as the engine read it.

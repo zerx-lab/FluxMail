@@ -642,6 +642,7 @@ pub(crate) fn authorities(data: &[u8]) -> Result<Vec<Authority>, CryptoError> {
                 not_before: summary.created,
                 not_after: summary.expires,
                 names: summary.addresses,
+                public_key_sha256: None,
             },
             der: cert.der,
         });

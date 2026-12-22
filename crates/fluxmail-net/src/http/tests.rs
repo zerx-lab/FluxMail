@@ -347,6 +347,67 @@ fn a_custom_direct_resolver_locks_the_dial_and_keeps_the_host() {
     assert_eq!(host.as_deref(), Some(expected_host.as_str()));
 }
 
+/// Surge and Clash answer lookups with addresses of their own (Fake-IP) and
+/// set themselves as the system's proxy on loopback: names go to the proxy
+/// unresolved, and only a host the system excepts is resolved and checked.
+#[test]
+fn a_local_system_proxy_gets_names_and_its_exceptions_are_still_checked() {
+    use std::net::IpAddr;
+    use std::sync::Mutex;
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        let (mut tcp, _) = proxy.accept().unwrap();
+        let connect = request_line(&mut tcp);
+        tcp.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        request_line(&mut tcp);
+        tcp.write_all(OK).unwrap();
+        connect
+    });
+    let settings = format!(
+        "<dictionary> {{\n  ExceptionsList : <array> {{\n    0 : *.direct.test\n  }}\n  \
+         HTTPEnable : 1\n  HTTPPort : {port}\n  HTTPProxy : 127.0.0.1\n}}\n"
+    );
+    let network = Network::new().with_system(crate::system::System::scripted(
+        Arc::new(|_| None),
+        Some(settings.leak()),
+    ));
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::System,
+        ..NetworkConfig::default()
+    });
+    let resolved = Arc::new(Mutex::new(Vec::new()));
+    let hosts = Arc::clone(&resolved);
+    let resolver: Arc<DirectResolver> = Arc::new(
+        move |host: &str,
+              _port: u16,
+              _timeout: std::time::Duration|
+              -> Result<Vec<SocketAddr>, crate::ConnectError> {
+            hosts.lock().unwrap().push(host.to_owned());
+            Err(crate::ConnectError::Forbidden {
+                host: host.to_owned(),
+            })
+        },
+    );
+    // Only public addresses are allowed, which the proxy's own is not.
+    let agent = restricted_agent_with_resolver(
+        &network,
+        Arc::new(|ip: IpAddr| !ip.is_loopback()),
+        resolver,
+        builder(),
+    );
+    agent.get("http://icons.example.test/p").call().unwrap();
+    assert!(resolved.lock().unwrap().is_empty());
+    assert_eq!(
+        served.join().unwrap(),
+        "CONNECT icons.example.test:80 HTTP/1.1"
+    );
+    assert!(agent.get("http://a.direct.test/p").call().is_err());
+    assert_eq!(*resolved.lock().unwrap(), ["a.direct.test"]);
+}
+
 #[test]
 fn a_custom_direct_resolver_is_not_called_through_a_proxy() {
     use std::net::IpAddr;

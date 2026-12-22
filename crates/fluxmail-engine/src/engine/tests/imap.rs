@@ -1234,6 +1234,52 @@ fn part(section: &str, mime_type: &str, size: u32) -> BodyPart {
 }
 
 #[test]
+fn a_message_stored_without_its_source_still_asks_for_a_receipt_until_answered() {
+    const RAW: &[u8] = b"From: Bob <bob@example.org>\r\nSubject: Plans\r\nDisposition-Notification-To: bob@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nNeedle text\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=plan.bin\r\n\r\nABEiMw==\r\n--x--\r\n";
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = fx.server.deliver_raw("INBOX", RAW, unseen());
+    fx.server.set_structure(
+        "INBOX",
+        uid,
+        BodyPart {
+            parts: vec![
+                part("1", "text/plain", 11),
+                part("2", "application/octet-stream", 8),
+            ],
+            ..part("", "multipart/mixed", 0)
+        },
+        vec![("1".into(), b"Needle text".to_vec())],
+    );
+    let (engine, _events, _) = synced(
+        &fx,
+        EngineOptions {
+            whole_message_bytes: 8,
+            ..manual_sync(50)
+        },
+    );
+    let id = inbox_messages(&engine, 10)[0].id;
+    let body = body_of(&engine, id).unwrap();
+    assert_eq!(fx.storage.body_state(id).unwrap(), Some(BodyState::Partial));
+    assert_eq!(body.receipt_to.unwrap().address, "bob@example.org");
+    let pending = || engine.query(Query::ReceiptPending { message: id }).unwrap();
+    assert_eq!(pending(), Response::ReceiptPending(true));
+
+    engine
+        .execute(Command::SetFlags {
+            messages: vec![id],
+            change: FlagChange {
+                add_keywords: vec![fluxmail_proto::KEYWORD_MDN_SENT.to_owned()],
+                ..FlagChange::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(pending(), Response::ReceiptPending(false));
+    assert_eq!(body_of(&engine, id).unwrap().receipt_to, None);
+    assert_eq!(fx.server.raw_fetches(), 0);
+}
+
+#[test]
 fn large_body_keeps_text_then_fetches_and_caches_attachment_and_source() {
     const RAW: &[u8] = b"From: Ada <ada@example.com>\r\nSubject: Multipart\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nNeedle text\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=report.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nABEiMw==\r\n--x--\r\n";
     let fx = Fixture::new();
@@ -2818,6 +2864,7 @@ fn mail_a_rule_could_not_copy_is_not_taken_out_of_the_inbox_next() {
                     add_keywords: Vec::new(),
                     remove_keywords: Vec::new(),
                     can_cancel: false,
+                    quiet: false,
                 };
                 queue(&fx, account, &op, crate::OpKind::Move);
                 let moves = ids.map(|id| crate::Relocation {
@@ -5074,6 +5121,22 @@ fn quota_reports_every_root_once_and_limits_are_set_on_the_server() {
         }]
     );
     assert_eq!(quotas(&engine)[1].limit, Some(250));
+
+    // A root whose last limit is lifted can still be found, to set one again.
+    engine
+        .execute(Command::SetQuota {
+            account,
+            root: "archive".to_owned(),
+            limits: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(quotas(&engine).len(), 1);
+    let Response::QuotaRoots(roots) = engine.query(Query::QuotaRoots { account }).unwrap() else {
+        panic!("not quota roots");
+    };
+    let names: Vec<&str> = roots.iter().map(|root| root.root.as_str()).collect();
+    assert_eq!(names, ["", "archive"]);
+    assert!(roots[1].quotas.is_empty());
 }
 
 #[test]

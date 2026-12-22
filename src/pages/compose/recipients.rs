@@ -88,6 +88,14 @@ impl Recipients {
         seen
     }
 
+    /// Everyone the message would go to now, tracked: committed people and the
+    /// complete addresses still being typed, lowercase and in a stable order.
+    pub(super) fn mailboxes(self) -> Vec<String> {
+        let mut all: Vec<String> = self.existing(Field::To, true).into_iter().collect();
+        all.sort_unstable();
+        all
+    }
+
     fn add(
         self,
         field: Field,

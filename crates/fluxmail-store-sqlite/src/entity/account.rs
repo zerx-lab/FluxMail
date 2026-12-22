@@ -21,6 +21,10 @@ pub struct Model {
     /// Optional per-account sync interval override, in seconds.
     #[sea_orm(column_type = "Integer", nullable)]
     pub sync_interval_secs: Option<i64>,
+    /// The mailbox of the login that is open, by a name no other mailbox
+    /// has; `NULL` until the server told, or where a login has only one.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub opened_mailbox: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

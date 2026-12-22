@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AclEntry, AclRights, Endpoint, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota,
-    QuotaLimit, SearchCriteria,
+    AclEntry, AclRights, Endpoint, MailboxColor, MailboxRights, MailboxRole, MessageFlags,
+    QuotaLimit, QuotaRoot, SearchCriteria,
 };
 
 use crate::Login;
@@ -279,17 +279,22 @@ pub trait MailSession: Send {
     /// Ends the subscription to mailbox `remote` (a server name).
     fn unsubscribe(&mut self, remote: &str) -> Result<(), RemoteError>;
 
-    /// Every quota that applies to mailbox `remote` (a server name), under
-    /// each quota root of it and for each resource the server reports
-    /// (STORAGE, MESSAGE, MAILBOX, ANNOTATION-STORAGE; RFC 9208). Servers
-    /// without QUOTA refuse it with [`RemoteErrorKind::Protocol`].
-    fn quota(&mut self, remote: &str) -> Result<Vec<Quota>, RemoteError>;
+    /// The quota roots of mailbox `remote` (a server name) that the server
+    /// reports, each once, with every limit it holds: those on the known
+    /// resources (STORAGE, MESSAGE, MAILBOX, ANNOTATION-STORAGE; RFC 9208)
+    /// and those on others. Servers without QUOTA refuse it with
+    /// [`RemoteErrorKind::Protocol`].
+    fn quota_roots(&mut self, remote: &str) -> Result<Vec<QuotaRoot>, RemoteError>;
 
     /// Sets the limits of quota root `root` to `limits`: each resource named
     /// there gets its limit, and one left out loses the one it had
-    /// (`SETQUOTA`, RFC 9208). A server without QUOTA refuses with
-    /// [`RemoteErrorKind::Unsupported`], one that does not let the account
-    /// set limits with [`RemoteErrorKind::Denied`].
+    /// (`SETQUOTA`, RFC 9208). The command replaces all limits of a root, so
+    /// the session sends those on resources
+    /// [`QuotaResource`](fluxmail_proto::QuotaResource) does not name along
+    /// as they are, and changes nothing when the server does not tell them.
+    /// A server without QUOTA refuses with [`RemoteErrorKind::Unsupported`],
+    /// one that does not let the account set limits with
+    /// [`RemoteErrorKind::Denied`].
     fn set_quota(&mut self, _root: &str, _limits: &[QuotaLimit]) -> Result<(), RemoteError> {
         Err(RemoteError::new(
             RemoteErrorKind::Unsupported,
@@ -535,6 +540,9 @@ pub struct SessionFeatures {
     /// ACL (RFC 4314): [`RemoteMailbox::rights`] of shared folders are
     /// known.
     pub acl: bool,
+    /// The server's access lists are those of RFC 2086, before RFC 4314
+    /// split `c` and `d` into finer rights: it has ACL but no `RIGHTS=`.
+    pub acl_rfc2086: bool,
     /// THREAD=REFERENCES (RFC 5256): the server threads a mailbox itself.
     pub thread: bool,
     /// ESORT (RFC 5267): `SORT` takes return options.
@@ -1089,6 +1097,7 @@ impl RemoteError {
                 | RemoteErrorKind::InvalidInput
                 | RemoteErrorKind::Denied
                 | RemoteErrorKind::OverQuota
+                | RemoteErrorKind::MailboxUnavailable
         )
     }
 }
@@ -1131,6 +1140,10 @@ pub enum RemoteErrorKind {
     /// The server's storage or sending limit is reached (IMAP OVERQUOTA,
     /// SMTP 552): retrying will not help until space is freed.
     OverQuota,
+    /// The login is fine, but the mailbox the account opens with it is not
+    /// among those it may open (any more): a JMAP account that was shared
+    /// and no longer is. Only choosing another one helps.
+    MailboxUnavailable,
 }
 
 #[cfg(test)]

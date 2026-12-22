@@ -660,9 +660,10 @@ fn an_account_scope_has_its_own_proxy_and_others_follow_the_global_one() {
 fn the_system_choice_follows_the_environment_and_its_exceptions() {
     let variables = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
     let reader = Arc::clone(&variables);
-    let network = Network::new().with_environment(Arc::new(move |name| {
-        reader.lock().unwrap().get(name).cloned()
-    }));
+    let network = Network::new().with_system(crate::system::System::scripted(
+        Arc::new(move |name| reader.lock().unwrap().get(name).cloned()),
+        None,
+    ));
     network.configure(NetworkConfig {
         proxy: ProxyChoice::System,
         ..NetworkConfig::default()

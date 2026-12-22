@@ -4,7 +4,7 @@ use std::{
 };
 
 use fluxmail_proto::{
-    Account, AccountId, Command, FlagChange, Mailbox, MailboxId, MailboxRole, MessageId,
+    Account, AccountId, Command, Event, FlagChange, Mailbox, MailboxId, MailboxRole, MessageId,
     MessageSummary,
 };
 use nsh_core::prelude::*;
@@ -16,10 +16,69 @@ use crate::{
     store::{
         Message, MoveKind, MoveReceipt, Moved, Preferences, Store,
         folders::{ArchiveTarget, archive_target},
+        triage::Ran,
         use_preferences,
     },
     ui::{self, ButtonSize, Icon, Variant, reader as toolbar},
 };
+
+/// Messages to archive once their account's folder is chosen. They are kept
+/// here, never as a selection, which stays the person's own.
+#[derive(Clone, Copy)]
+pub(super) struct Archiving {
+    account: Signal<Option<AccountId>>,
+    busy: Signal<bool>,
+    messages: Stored<Vec<Rc<MessageSummary>>>,
+    /// Where they lay when the question was asked.
+    asked: Stored<Vec<(MessageId, MailboxId)>>,
+}
+
+impl Archiving {
+    fn new() -> Self {
+        Self {
+            account: signal(None),
+            busy: signal(false),
+            messages: stored(Vec::new()),
+            asked: stored(Vec::new()),
+        }
+    }
+
+    fn ask(self, account: AccountId, messages: Vec<Rc<MessageSummary>>) {
+        self.asked.replace(
+            messages
+                .iter()
+                .map(|message| (message.id, message.mailbox))
+                .collect(),
+        );
+        self.messages.replace(messages);
+        self.account.set(Some(account));
+    }
+
+    /// Lets go of the messages that leave their folder while the question is
+    /// open.
+    pub(super) fn follow(self, event: &Event) {
+        self.messages.with(|messages| {
+            if messages.is_empty() {
+                return;
+            }
+            match event {
+                Event::MessagesUpserted(rows) => messages.retain_mut(|message| {
+                    let Some(row) = rows.iter().find(|row| row.id == message.id) else {
+                        return true;
+                    };
+                    let stays = row.mailbox == message.mailbox;
+                    *message = Rc::new(row.clone());
+                    stays
+                }),
+                Event::MessagesRemoved { ids } => {
+                    messages.retain(|message| !ids.contains(&message.id));
+                }
+                Event::AccountRemoved { id } => messages.retain(|message| message.account != *id),
+                _ => {}
+            }
+        });
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Selection {
@@ -30,6 +89,7 @@ pub(super) struct Selection {
     explicit: Stored<bool>,
     picker: Signal<Option<bool>>,
     choosing_archive: Signal<Option<AccountId>>,
+    pub(super) archiving: Archiving,
 }
 
 impl Selection {
@@ -42,6 +102,7 @@ impl Selection {
             explicit: stored(false),
             picker: signal(None),
             choosing_archive: signal(None),
+            archiving: Archiving::new(),
         }
     }
 
@@ -58,6 +119,21 @@ impl Selection {
 
     pub(super) fn contains(self, id: MessageId) -> bool {
         self.ids.with(|ids| ids.contains(&id))
+    }
+
+    /// The picked messages the list shows (tracked).
+    pub(super) fn messages(self, list: MailList) -> Vec<Rc<MessageSummary>> {
+        self.ids.with(|ids| {
+            if ids.is_empty() {
+                return Vec::new();
+            }
+            list.visible.with(|rows| {
+                rows.iter()
+                    .filter(|row| ids.contains(&row.id))
+                    .cloned()
+                    .collect()
+            })
+        })
     }
 
     pub(super) fn check_mode(self) -> bool {
@@ -171,8 +247,11 @@ impl ui::BandRows for MailList {
     }
 }
 
+/// The most messages one command names.
+const CHUNK: usize = 500;
+
 #[derive(Clone, Copy)]
-enum Action {
+pub(super) enum Action {
     Seen(bool),
     Star(bool),
     Move(MailboxId),
@@ -188,15 +267,6 @@ struct Plan {
     permanent: usize,
 }
 
-impl Plan {
-    fn one(command: Command) -> Self {
-        Self {
-            commands: vec![command],
-            permanent: 0,
-        }
-    }
-}
-
 #[derive(Clone, Default, PartialEq)]
 struct Actions {
     messages: Vec<Rc<MessageSummary>>,
@@ -210,7 +280,6 @@ impl Actions {
         if self.messages.is_empty() {
             return None;
         }
-        let ids = || self.messages.iter().map(|message| message.id).collect();
         let has_flags = || {
             self.messages.iter().all(|message| {
                 self.source(message)
@@ -226,8 +295,8 @@ impl Actions {
             Action::Seen(seen)
                 if self.messages.iter().any(|m| m.flags.seen != seen) && has_flags() =>
             {
-                Some(Plan::one(Command::SetFlags {
-                    messages: ids(),
+                Some(self.by_account(|messages| Command::SetFlags {
+                    messages,
                     change: FlagChange {
                         seen: Some(seen),
                         ..FlagChange::default()
@@ -237,8 +306,8 @@ impl Actions {
             Action::Star(flagged)
                 if self.messages.iter().any(|m| m.flags.flagged != flagged) && has_flags() =>
             {
-                Some(Plan::one(Command::SetFlags {
-                    messages: ids(),
+                Some(self.by_account(|messages| Command::SetFlags {
+                    messages,
                     change: FlagChange {
                         flagged: Some(flagged),
                         ..FlagChange::default()
@@ -249,15 +318,11 @@ impl Actions {
                 let moving = matches!(action, Action::Move(_));
                 let target = self.mailboxes.iter().find(|target| target.id == to)?;
                 (self.configured(target.account) && self.can_file(target, moving)).then(|| {
-                    Plan::one(if moving {
-                        Command::MoveMessages {
-                            messages: ids(),
-                            to,
-                        }
-                    } else {
-                        Command::CopyMessages {
-                            messages: ids(),
-                            to,
+                    self.by_account(|messages| {
+                        if moving {
+                            Command::MoveMessages { messages, to }
+                        } else {
+                            Command::CopyMessages { messages, to }
                         }
                     })
                 })
@@ -265,24 +330,25 @@ impl Actions {
             Action::Archive if configured() => self.archive(),
             Action::Delete if configured() => self.delete(),
             Action::Junk(junk) if configured() && self.can_mark_junk(junk) => {
-                // One command per account: when one fails, what the others
-                // moved is known and can be undone.
-                let mut accounts = BTreeMap::<AccountId, Vec<MessageId>>::new();
-                for message in &self.messages {
-                    accounts
-                        .entry(message.account)
-                        .or_default()
-                        .push(message.id);
-                }
-                Some(Plan {
-                    commands: accounts
-                        .into_values()
-                        .map(|messages| Command::MarkJunk { messages, junk })
-                        .collect(),
-                    permanent: 0,
-                })
+                Some(self.by_account(|messages| Command::MarkJunk { messages, junk }))
             }
             _ => None,
+        }
+    }
+
+    /// One command per account: when one fails, the others still run, and
+    /// what they moved is known and can be undone.
+    fn by_account(&self, command: impl Fn(Vec<MessageId>) -> Command) -> Plan {
+        let mut accounts = BTreeMap::<AccountId, Vec<MessageId>>::new();
+        for message in &self.messages {
+            accounts
+                .entry(message.account)
+                .or_default()
+                .push(message.id);
+        }
+        Plan {
+            commands: accounts.into_values().map(command).collect(),
+            permanent: 0,
         }
     }
 
@@ -333,6 +399,14 @@ impl Actions {
             .values()
             .all(|target| *target == ArchiveTarget::Choose(account))
             .then_some(account)
+    }
+
+    /// An account whose archive folder must be chosen first.
+    fn unchosen_archive(&self) -> Option<AccountId> {
+        self.archives.values().find_map(|target| match target {
+            ArchiveTarget::Choose(account) => Some(*account),
+            _ => None,
+        })
     }
 
     fn archive(&self) -> Option<Plan> {
@@ -493,17 +567,10 @@ fn move_commands(moves: BTreeMap<MailboxId, Vec<MessageId>>) -> Vec<Command> {
 }
 
 fn selected_actions(store: Store, list: MailList, prefs: Preferences) -> Actions {
-    let messages: Vec<_> = list.batch.ids.with(|ids| {
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        list.visible.with(|rows| {
-            rows.iter()
-                .filter(|row| ids.contains(&row.id))
-                .cloned()
-                .collect()
-        })
-    });
+    actions_for(store, prefs, list.batch.messages(list))
+}
+
+fn actions_for(store: Store, prefs: Preferences, messages: Vec<Rc<MessageSummary>>) -> Actions {
     let (mailboxes, accounts) = if messages.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -527,6 +594,203 @@ fn selected_actions(store: Store, list: MailList, prefs: Preferences) -> Actions
         accounts,
         archives,
     }
+}
+
+/// The locale key naming the junk command for `messages`; `None` while
+/// neither direction applies (tracked).
+pub(super) fn junk_label(
+    store: Store,
+    prefs: Preferences,
+    messages: Vec<Rc<MessageSummary>>,
+) -> Option<&'static str> {
+    let actions = actions_for(store, prefs, messages);
+    // From a junk folder the way out is what is meant.
+    if actions.plan(Action::Junk(false)).is_some() {
+        Some("mail.reader.not_junk")
+    } else {
+        actions
+            .plan(Action::Junk(true))
+            .map(|_| "mail.reader.mark_junk")
+    }
+}
+
+/// The locale key naming `action` on one message; `None` while it does not
+/// apply (tracked).
+pub(super) fn label(
+    store: Store,
+    prefs: Preferences,
+    message: &Rc<MessageSummary>,
+    action: Action,
+) -> Option<&'static str> {
+    let actions = actions_for(store, prefs, vec![Rc::clone(message)]);
+    let plan = actions.plan(action);
+    match action {
+        Action::Archive if actions.archive_setup().is_some() => Some("mail.reader.archive"),
+        _ => {
+            let plan = plan?;
+            Some(match action {
+                Action::Seen(true) => "mail.reader.mark_read",
+                Action::Seen(false) => "mail.reader.mark_unread",
+                Action::Star(true) => "mail.reader.star",
+                Action::Star(false) => "mail.reader.unstar",
+                Action::Move(_) => "mail.reader.move",
+                Action::Copy(_) => "mail.batch.copy",
+                Action::Archive => "mail.reader.archive",
+                Action::Delete if plan.permanent > 0 => "mail.reader.delete",
+                Action::Delete => "mail.reader.trash",
+                Action::Junk(true) => "mail.reader.mark_junk",
+                Action::Junk(false) => "mail.reader.not_junk",
+            })
+        }
+    }
+}
+
+/// Runs `action` on `messages`, any number of them from any folders, with
+/// one Undo for all that moved. What one folder or account refuses does not
+/// keep the others from it.
+pub(super) fn act(
+    store: Store,
+    list: MailList,
+    prefs: Preferences,
+    pane: Owner,
+    messages: Vec<Rc<MessageSummary>>,
+    action: Action,
+) {
+    act_then(store, list, prefs, pane, messages, action, |_| {});
+}
+
+/// [`act`], which then tells `done` whether it went through for all of them.
+/// Gives `false`, and never calls `done`, when nothing was sent: something is
+/// asked first, or nothing allows it.
+pub(super) fn act_then(
+    store: Store,
+    list: MailList,
+    prefs: Preferences,
+    pane: Owner,
+    messages: Vec<Rc<MessageSummary>>,
+    action: Action,
+    done: impl FnOnce(bool) + 'static,
+) -> bool {
+    if let ([message], Action::Delete) = (messages.as_slice(), action)
+        && row_deletion(store, list, message.id).is_some_and(|(_, plan)| plan.permanent > 0)
+    {
+        // From Trash it is for good, and asks first.
+        delete_row(store, list, pane, message.id);
+        return false;
+    }
+    if matches!(action, Action::Archive) {
+        let account = untracked(|| actions_for(store, prefs, messages.clone()).unchosen_archive());
+        if let Some(account) = account {
+            list.batch.archiving.ask(account, messages);
+            return false;
+        }
+    }
+    let total = messages.len();
+    let mut folders = BTreeMap::<MailboxId, Vec<Rc<MessageSummary>>>::new();
+    for message in messages {
+        let done = match action {
+            Action::Seen(seen) => message.flags.seen == seen,
+            Action::Star(starred) => message.flags.flagged == starred,
+            _ => false,
+        };
+        if !done {
+            folders.entry(message.mailbox).or_default().push(message);
+        }
+    }
+    let mut parts = Vec::new();
+    let mut all = Ran::default();
+    for messages in folders.into_values() {
+        for chunk in messages.chunks(CHUNK) {
+            let actions = untracked(|| actions_for(store, prefs, chunk.to_vec()));
+            match actions.plan(action).filter(|plan| plan.permanent == 0) {
+                Some(plan) => {
+                    let receipt = actions.receipt(action, &plan);
+                    parts.push((plan.commands, receipt));
+                }
+                None => all.fail(Message::Label("triage.group.refused"), chunk.len()),
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(failure) = all.failure {
+            store.report_unhandled(total, failure);
+        }
+        return false;
+    }
+    store.run_operation(async move {
+        let mut undo: Option<MoveReceipt> = None;
+        for (commands, receipt) in parts {
+            let ran = store.run_each(commands).await;
+            if let Some(receipt) =
+                receipt.and_then(|receipt| receipt.keeping(|id| ran.moved.contains(&id)))
+            {
+                match &mut undo {
+                    Some(undo) => undo.moves.extend(receipt.moves),
+                    None => undo = Some(receipt),
+                }
+            }
+            if let Some((error, count)) = ran.failure {
+                all.fail(error, count);
+            }
+        }
+        if let Some(receipt) = undo {
+            store.notifications().moved(receipt);
+        }
+        done(all.failure.is_none());
+        if let Some(failure) = all.failure {
+            store.report_unhandled(total, failure);
+        }
+    });
+    true
+}
+
+/// The menu commands that change one row's message where it lies or put it
+/// away: read, starred, archived, junk.
+pub(super) fn row_menu(
+    store: Store,
+    list: MailList,
+    prefs: Preferences,
+    pane: Owner,
+    message: Memo<Option<Rc<MessageSummary>>>,
+) -> impl IntoElement {
+    // The menu places its items only while open: what applies is known then.
+    dynamic(move || {
+        let message = untracked(|| message.get())?;
+        let junk = untracked(|| junk_label(store, prefs, vec![Rc::clone(&message)]))
+            != Some("mail.reader.not_junk");
+        let item = |glyph, action| {
+            let message = Rc::clone(&message);
+            untracked(|| label(store, prefs, &message, action)).map(|name| {
+                ui::menu_item(Some(glyph), tr(name), move || {
+                    act(store, list, prefs, pane, vec![Rc::clone(&message)], action);
+                })
+            })
+        };
+        let seen = message.flags.seen;
+        let starred = message.flags.flagged;
+        Some(
+            view()
+                .child(ui::menu_separator())
+                .child(item(
+                    if seen { Icon::Mail } else { Icon::MailCheck },
+                    Action::Seen(!seen),
+                ))
+                .child(item(
+                    if starred {
+                        Icon::StarFilled
+                    } else {
+                        Icon::Star
+                    },
+                    Action::Star(!starred),
+                ))
+                .child(item(Icon::Archive, Action::Archive))
+                .child(item(
+                    if junk { Icon::Junk } else { Icon::Inbox },
+                    Action::Junk(junk),
+                ))
+                .into_element(),
+        )
+    })
 }
 
 /// The plan to delete the listed message `id` as the delete button deletes a
@@ -640,7 +904,7 @@ fn delete_row(store: Store, list: MailList, pane: Owner, id: MessageId) {
 pub(super) fn select_button(list: MailList) -> impl IntoElement {
     let selection = list.batch;
     when(
-        move || !selection.active.get(),
+        move || !selection.active.get() && list.grouped.with(Option::is_none),
         move || {
             ui::header_button(Icon::CheckCircle, "mail.batch.select", || false)
                 .disabled(move || selection.busy.get() || list.visible.with(Vec::is_empty))
@@ -686,11 +950,11 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
         if !selection.active.get_untracked() || selection.busy.get_untracked() {
             return;
         }
-        let Some((plan, receipt, copied)) = actions.with_untracked(|actions| {
+        let Some((plan, receipt, copied, total)) = actions.with_untracked(|actions| {
             let plan = actions.plan(action)?;
             let receipt = actions.receipt(action, &plan);
             let copied = actions.copied(action, &plan);
-            Some((plan, receipt, copied))
+            Some((plan, receipt, copied, actions.messages.len()))
         }) else {
             return;
         };
@@ -735,28 +999,21 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         return Err(Message::MailOperation);
                     }
                 }
-                let (done, sent) = store.run_mail_batch(&plan.commands).await;
-                // What went through can be undone, also when a later
-                // command failed.
-                let mut moved = HashSet::<MessageId>::new();
-                for command in plan.commands.iter().take(done) {
-                    match command {
-                        Command::DeleteMessages { messages, .. } => {
-                            for id in messages {
-                                store.notifications().forget_move(*id);
-                            }
-                        }
-                        Command::MoveMessages { messages, .. }
-                        | Command::MarkJunk { messages, .. } => moved.extend(messages),
-                        _ => {}
-                    }
+                // What went through can be undone, also when another command
+                // failed.
+                let ran = store.run_each(plan.commands).await;
+                for id in ran.deleted {
+                    store.notifications().forget_move(id);
                 }
                 if let Some(receipt) =
-                    receipt.and_then(|receipt| receipt.keeping(|id| moved.contains(&id)))
+                    receipt.and_then(|receipt| receipt.keeping(|id| ran.moved.contains(&id)))
                 {
                     store.notifications().moved(receipt);
                 }
-                sent?;
+                if let Some(failure) = ran.failure {
+                    store.report_unhandled(total, failure);
+                    return Ok(false);
+                }
                 if let Some(copied) = copied {
                     store.notifications().done(copied);
                 }
@@ -823,6 +1080,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                     && !book.editing()
                     && picker.get_untracked().is_none()
                     && selection.choosing_archive.get_untracked().is_none()
+                    && selection.archiving.account.get_untracked().is_none()
                     && !selection.busy.get_untracked()
             };
             on_key_with("mod+a", hotkey, move |_| {
@@ -947,6 +1205,10 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         Icon::Inbox,
                         "mail.reader.not_junk",
                         Action::Junk(false),
+                    ))
+                    .child(crate::pages::message_actions::block_item(
+                        store,
+                        &more_targets,
                     ));
                     view()
                         .flex_row()
@@ -1024,6 +1286,20 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                     start(Action::Archive);
                 } else {
                     store.report("notifications.message_action", Message::MailOperation);
+                }
+            },
+        ))
+        .child(crate::pages::archive::picker(
+            store,
+            selection.archiving.account,
+            selection.archiving.busy,
+            move || selection.archiving.asked.get(),
+            move |_| {
+                let messages = selection.archiving.messages.replace(Vec::new());
+                if messages.is_empty() {
+                    store.report("notifications.message_action", Message::MailOperation);
+                } else {
+                    act(store, list, prefs, outcome, messages, Action::Archive);
                 }
             },
         ))

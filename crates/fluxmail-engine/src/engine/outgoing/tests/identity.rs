@@ -35,9 +35,10 @@ pub(super) struct ServerState {
     pub(super) gate: Option<GateReceiver<()>>,
     /// The folders made on the server: parent, name and role asked for.
     pub(super) made: Vec<(Option<String>, String, Option<MailboxRole>)>,
-    /// What the session lists as the person's accounts; empty: the server
-    /// has no accounts to choose from.
+    /// What the session lists as the person's accounts.
     pub(super) accounts: Vec<JmapAccount>,
+    /// The mail in the inbox of each of `accounts`, by the account's id.
+    pub(super) mail: BTreeMap<String, Vec<RemoteItem>>,
     /// The server shares mailboxes (JMAP principals).
     pub(super) sharing: bool,
     pub(super) principals: Vec<SharingPrincipal>,
@@ -50,18 +51,37 @@ pub(super) struct ServerState {
 /// A mail server that keeps sending identities, as JMAP and Gmail do: it
 /// applies the change it is asked for and lists the result.
 #[derive(Clone, Default)]
-pub(super) struct Server(Arc<Mutex<ServerState>>);
+pub(super) struct Server {
+    state: Arc<Mutex<ServerState>>,
+    /// The one of its accounts a session has open, when it was named.
+    opened: Option<String>,
+}
 
 impl Server {
     pub(super) fn new(identities: Vec<ServerIdentity>) -> Self {
-        Self(Arc::new(Mutex::new(ServerState {
-            identities,
-            ..ServerState::default()
-        })))
+        Self {
+            state: Arc::new(Mutex::new(ServerState {
+                identities,
+                ..ServerState::default()
+            })),
+            opened: None,
+        }
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, ServerState> {
-        self.0.lock().unwrap()
+        self.state.lock().unwrap()
+    }
+
+    /// Refuses `account` once the person may not open it any more.
+    fn available(&self, account: Option<&str>) -> Result<(), RemoteError> {
+        let gone = |wanted: &str| !self.state().accounts.iter().any(|known| known.id == wanted);
+        if account.is_some_and(gone) {
+            return Err(RemoteError::new(
+                RemoteErrorKind::MailboxUnavailable,
+                "no such mailbox",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -92,9 +112,31 @@ impl StoreConnector for Server {
         }
         Ok(Box::new(self.clone()))
     }
+
+    fn connect_account(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+        account: Option<&str>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        self.available(account)?;
+        Self {
+            state: Arc::clone(&self.state),
+            opened: account.map(str::to_owned),
+        }
+        .connect(endpoint, login)
+    }
+
+    fn accounts(&self, _: &str, _: &Login<'_>) -> Result<Vec<JmapAccount>, RemoteError> {
+        Ok(self.state().accounts.clone())
+    }
 }
 
 impl StoreSession for Server {
+    fn opened_account(&self) -> Option<&str> {
+        self.opened.as_deref()
+    }
+
     fn features(&self) -> StoreFeatures {
         StoreFeatures {
             sharing: self.state().sharing,
@@ -103,6 +145,7 @@ impl StoreSession for Server {
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        self.available(self.opened.as_deref())?;
         let mut folders = vec![RemoteFolder {
             id: "inbox".to_owned(),
             parent: None,
@@ -132,10 +175,15 @@ impl StoreSession for Server {
         Ok(folders)
     }
 
-    fn changes(&mut self, _: &str, _: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
+    fn changes(&mut self, _: &str, since: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
+        let mail = match &self.opened {
+            Some(opened) if since.is_none() => self.state().mail.get(opened).cloned(),
+            _ => None,
+        }
+        .unwrap_or_default();
         Ok(Delta {
-            arrived: Vec::new(),
-            upserted: Vec::new(),
+            arrived: mail.iter().map(|item| item.id.clone()).collect(),
+            upserted: mail,
             removed: Vec::new(),
             state: "unchanged".into(),
             more: false,
@@ -299,17 +347,6 @@ impl StoreSession for Server {
         Ok(())
     }
 
-    fn session_accounts(&mut self) -> Result<Vec<JmapAccount>, RemoteError> {
-        let accounts = self.state().accounts.clone();
-        if accounts.is_empty() {
-            return Err(RemoteError::new(
-                RemoteErrorKind::Unsupported,
-                "no accounts to choose from",
-            ));
-        }
-        Ok(accounts)
-    }
-
     fn principals(&mut self) -> Result<Vec<SharingPrincipal>, RemoteError> {
         Ok(self.state().principals.clone())
     }
@@ -340,6 +377,7 @@ impl StoreSession for Server {
         list.push(AclEntry {
             identifier: identifier.to_owned(),
             rights: rights.to_owned(),
+            others: Vec::new(),
         });
         Ok(())
     }
@@ -366,9 +404,9 @@ impl StoreSession for Server {
 }
 
 pub(super) struct Harness {
-    _fixture: Fixture,
+    pub(super) fixture: Fixture,
     pub(super) engine: Engine,
-    events: Receiver<Event>,
+    pub(super) events: Receiver<Event>,
     pub(super) account: AccountId,
 }
 
@@ -408,7 +446,7 @@ impl Harness {
             )
         });
         Self {
-            _fixture: fixture,
+            fixture,
             engine,
             events,
             account,

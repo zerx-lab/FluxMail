@@ -19,7 +19,9 @@
 //!
 //! A group is all or nothing: JMAP cannot grant lookup without read, so a
 //! rights string that names part of a group, or a letter outside the
-//! table, is refused rather than guessed at.
+//! table, is refused rather than guessed at. A group the server grants only
+//! in part, and rights outside the table, have no letters: they are listed
+//! by name and no change touches them.
 
 use std::collections::BTreeMap;
 
@@ -95,6 +97,22 @@ fn letters(rights: &BTreeMap<String, bool>) -> String {
         .collect()
 }
 
+/// The rights in `rights` that [`letters`] leaves out, by name.
+fn others(rights: &BTreeMap<String, bool>) -> Vec<String> {
+    let stated = letters(rights);
+    rights
+        .iter()
+        .filter(|(_, granted)| **granted)
+        .map(|(right, _)| right)
+        .filter(|right| {
+            !GROUPS.iter().any(|(group, names)| {
+                names.contains(&right.as_str()) && group.chars().all(|ch| stated.contains(ch))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// The sorted letters of `raw`, each belonging to a whole group.
 fn parse_letters(raw: &str) -> Result<Vec<char>, RemoteError> {
     let mut wanted: Vec<char> = Vec::new();
@@ -122,43 +140,51 @@ fn parse_letters(raw: &str) -> Result<Vec<char>, RemoteError> {
     Ok(wanted)
 }
 
-/// `rights` as the letters the entry ends up with, given `current`: a
-/// replacement, or with a leading `+` or `-` added to or taken from it.
-fn resulting(current: &str, rights: &str) -> Result<Vec<char>, RemoteError> {
-    let (modifier, raw) = match rights.strip_prefix('+') {
-        Some(rest) => (Some('+'), rest),
-        None => match rights.strip_prefix('-') {
-            Some(rest) => (Some('-'), rest),
-            None => (None, rights),
-        },
+/// The JMAP rights that `rights` turns on or off for someone who has
+/// `current`: it replaces the letters they have, or with a leading `+` or
+/// `-` adds to or takes from them.
+fn changes(
+    current: &BTreeMap<String, bool>,
+    rights: &str,
+) -> Result<Vec<(&'static str, bool)>, RemoteError> {
+    let (named_to, others_to, raw) = if let Some(raw) = rights.strip_prefix('+') {
+        (true, None, raw)
+    } else if let Some(raw) = rights.strip_prefix('-') {
+        (false, None, raw)
+    } else {
+        (true, Some(false), rights)
     };
     let named = parse_letters(raw)?;
-    Ok(match modifier {
-        None => named,
-        Some('+') => {
-            let mut all: Vec<char> = current.chars().collect();
-            all.extend(
-                named
-                    .into_iter()
-                    .filter(|letter| !current.contains(*letter)),
-            );
-            all
-        }
-        Some(_) => current
-            .chars()
-            .filter(|letter| !named.contains(letter))
-            .collect(),
-    })
+    let held = letters(current);
+    let mut changed = Vec::new();
+    for (group, names) in GROUPS {
+        let has = |letters: &str| group.chars().all(|letter| letters.contains(letter));
+        let to = if group.chars().all(|letter| named.contains(&letter)) {
+            Some(named_to)
+        } else {
+            // A group held in part has no letter to replace.
+            others_to.filter(|_| has(&held))
+        };
+        let Some(to) = to else { continue };
+        changed.extend(
+            names
+                .iter()
+                .filter(|right| current.get(**right).copied().unwrap_or(false) != to)
+                .map(|right| (*right, to)),
+        );
+    }
+    Ok(changed)
 }
 
-/// The `ShareRights` object for `letters`: every right stated.
-fn share_rights(letters: &[char]) -> Value {
+/// The `ShareRights` object for someone new who gets the rights `granted`:
+/// every right stated.
+fn share_rights(granted: &[(&str, bool)]) -> Value {
     let mut object = Map::new();
-    for (group, rights) in GROUPS {
-        let granted = group.chars().all(|letter| letters.contains(&letter));
-        for right in rights {
-            object.insert((*right).to_owned(), Value::Bool(granted));
-        }
+    for right in GROUPS.iter().flat_map(|(_, rights)| *rights) {
+        object.insert(
+            (*right).to_owned(),
+            Value::Bool(granted.contains(&(*right, true))),
+        );
     }
     Value::Object(object)
 }
@@ -199,9 +225,10 @@ impl JmapSession {
             .into_iter()
             .map(|(identifier, rights)| AclEntry {
                 rights: letters(&rights),
+                others: others(&rights),
                 identifier,
             })
-            .filter(|entry| !entry.rights.is_empty())
+            .filter(|entry| !entry.rights.is_empty() || !entry.others.is_empty())
             .collect())
     }
 
@@ -221,8 +248,9 @@ impl JmapSession {
         })
     }
 
-    /// Changes what `identifier` (a principal id) may do in `folder`
-    /// (`Mailbox/set` of `shareWith/<id>`). No rights at all stop sharing.
+    /// Changes what `identifier` (a principal id) may do in `folder`: only
+    /// the rights that differ are written (`shareWith/<id>/<right>`), so
+    /// that those without letters stay. No rights at all stop sharing.
     pub(crate) fn set_folder_acl(
         &mut self,
         folder: &str,
@@ -235,18 +263,34 @@ impl JmapSession {
                 "a JMAP server has no entries that take rights away",
             ));
         }
-        let current = self
-            .share_with(folder)?
-            .get(identifier)
-            .map(letters)
-            .unwrap_or_default();
-        let wanted = resulting(&current, rights)?;
-        let value = if wanted.is_empty() {
-            Value::Null
-        } else {
-            share_rights(&wanted)
+        let mut shared = self.share_with(folder)?;
+        let path = format!("shareWith/{}", pointer_escape(identifier));
+        let Some(mut current) = shared.remove(identifier) else {
+            let granted = changes(&BTreeMap::new(), rights)?;
+            if granted.is_empty() {
+                return Ok(());
+            }
+            return self.update_sharing(folder, single(&path, share_rights(&granted)));
         };
-        self.update_sharing(folder, identifier, value)
+        let changed = changes(&current, rights)?;
+        if changed.is_empty() && !rights.is_empty() {
+            return Ok(());
+        }
+        current.extend(
+            changed
+                .iter()
+                .map(|(right, granted)| ((*right).to_owned(), *granted)),
+        );
+        let patch = if rights.is_empty() || !current.values().any(|granted| *granted) {
+            single(&path, Value::Null)
+        } else {
+            changed
+                .into_iter()
+                .map(|(right, granted)| (format!("{path}/{right}"), Value::Bool(granted)))
+                .collect::<Map<_, _>>()
+                .into()
+        };
+        self.update_sharing(folder, patch)
     }
 
     /// Stops sharing `folder` with `identifier`.
@@ -256,7 +300,8 @@ impl JmapSession {
         identifier: &str,
     ) -> Result<(), RemoteError> {
         self.principals_account()?;
-        self.update_sharing(folder, identifier, Value::Null)
+        let path = format!("shareWith/{}", pointer_escape(identifier));
+        self.update_sharing(folder, single(&path, Value::Null))
     }
 
     fn share_with(
@@ -280,16 +325,10 @@ impl JmapSession {
             .ok_or_else(|| protocol(format!("the server has no mailbox {folder}")))
     }
 
-    fn update_sharing(
-        &mut self,
-        folder: &str,
-        identifier: &str,
-        value: Value,
-    ) -> Result<(), RemoteError> {
+    fn update_sharing(&mut self, folder: &str, patch: Value) -> Result<(), RemoteError> {
         let account = self.account();
         let mut batch = Batch::new();
         batch.uses_sharing();
-        let patch = single(&format!("shareWith/{}", pointer_escape(identifier)), value);
         let call = batch.call(
             "Mailbox/set",
             &account,
@@ -326,24 +365,38 @@ mod tests {
             "maySetSeen",
         ]);
         assert_eq!(letters(&all), "lrsxtea");
+        assert!(others(&all).is_empty());
         // Rename without delete is no `x`: the letter means both.
-        assert_eq!(letters(&rights(&["mayRename", "mayReadItems"])), "lr");
+        let partial = rights(&["mayRename", "mayReadItems", "example.com:mayPin"]);
+        assert_eq!(letters(&partial), "lr");
+        assert_eq!(others(&partial), ["example.com:mayPin", "mayRename"]);
     }
 
     #[test]
     fn a_replacement_or_a_change_names_whole_groups() {
-        assert_eq!(resulting("lrs", "lrw").unwrap(), ['l', 'r', 'w']);
-        assert_eq!(resulting("lr", "+s").unwrap(), ['l', 'r', 's']);
-        assert_eq!(resulting("lrs", "-lr").unwrap(), ['s']);
-        assert_eq!(resulting("lr", "").unwrap(), Vec::<char>::new());
+        let current = rights(&["mayReadItems", "maySetSeen", "mayRename"]);
+        let changed = |rights| changes(&current, rights).unwrap();
+        assert_eq!(
+            changed("lrw"),
+            [("maySetSeen", false), ("maySetKeywords", true)]
+        );
+        assert_eq!(changed("+lri"), [("mayAddItems", true)]);
+        assert_eq!(changed("-lr"), [("mayReadItems", false)]);
+        // The half of `x` they lack completes it.
+        assert_eq!(changed("+x"), [("mayDelete", true)]);
+        assert_eq!(changed("lrs"), []);
         for bad in ["l", "+t", "lrd", "-1"] {
-            assert!(resulting("lr", bad).is_err(), "{bad}");
+            assert!(changes(&current, bad).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn share_rights_state_every_right() {
-        let object = share_rights(&['l', 'r', 'x']);
+        let object = share_rights(&[
+            ("mayReadItems", true),
+            ("mayRename", true),
+            ("mayDelete", true),
+        ]);
         assert_eq!(object["mayReadItems"], true);
         assert_eq!(object["mayRename"], true);
         assert_eq!(object["mayDelete"], true);

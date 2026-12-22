@@ -5,7 +5,7 @@
 //! under [`Shared::key_changes`], which also serializes the key flows of
 //! [`keys`](super::keys), so a signature never meets a half-replaced key.
 
-use fluxmail_proto::{AccountId, DkimKeyConfig, DkimKeySource, IdentityId};
+use fluxmail_proto::{AccountId, DkimKeyConfig, DkimKeySource, DkimPublication, IdentityId};
 
 use super::{Engine, keys};
 use crate::shared::Shared;
@@ -24,6 +24,18 @@ impl Engine {
             .identity(identity)?
             .ok_or(Error::IdentityNotFound(identity))?;
         Ok(storage.dkim_setup(identity)?.map(config))
+    }
+
+    /// Whether DNS holds the identity's record. No lock is held while it
+    /// is asked.
+    pub(super) fn dkim_publication(&self, identity: IdentityId) -> Result<DkimPublication, Error> {
+        let key = self
+            .dkim_key(identity)?
+            .ok_or(Error::DkimKeyMissing(identity))?;
+        Ok(self
+            .shared
+            .mail_auth
+            .dkim_publication(&key.record_name, &key.record_value)?)
     }
 
     /// Makes the identity sign with a new or imported key, replacing an

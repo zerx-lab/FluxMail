@@ -13,7 +13,8 @@ use fluxmail_net::{
 };
 use fluxmail_proto::{
     AccountId, CertificateInfo, Endpoint, NewProxy, NewProxyRoute, PinKind, ProxyKind, ProxyMode,
-    RevocationPolicy, Security, ServerProtocol,
+    ProxyTraffic, RevocationPolicy, Security, ServerProtocol, SystemProxy, SystemProxyEntry,
+    SystemProxyProblem, SystemProxySource,
 };
 
 /// The engine's `Services::network` over the one [`Network`] the whole process shares.
@@ -86,18 +87,7 @@ impl EngineNetwork for SharedNetwork {
     }
 
     fn read_authorities(&self, pem: &str) -> Result<Vec<Authority>, String> {
-        net::from_pem(pem)
-            .and_then(|certificates| {
-                certificates
-                    .into_iter()
-                    .map(|der| {
-                        net::check_anchor(&der)?;
-                        let info = info(describe(&der)?);
-                        Ok(Authority { der, info })
-                    })
-                    .collect()
-            })
-            .map_err(|error: net::CertificateError| error.to_string())
+        authorities(pem)
     }
 
     fn server_certificates(
@@ -147,9 +137,37 @@ impl EngineNetwork for SharedNetwork {
             .map_err(|error| error.to_string())
     }
 
+    fn system_proxy(&self) -> SystemProxy {
+        system_proxy_of(self.0.system_proxy())
+    }
+
     fn enter(&self, account: AccountId) -> Box<dyn Any> {
         Box::new(self.0.enter(&account.to_string()))
     }
+}
+
+/// The authorities `pem` holds, read as the engine reads them when they are
+/// added, so that a person can judge them before that.
+pub(crate) fn read_certificates(pem: &str) -> Result<Vec<CertificateInfo>, String> {
+    Ok(authorities(pem)?
+        .into_iter()
+        .map(|authority| authority.info)
+        .collect())
+}
+
+fn authorities(pem: &str) -> Result<Vec<Authority>, String> {
+    net::from_pem(pem)
+        .and_then(|certificates| {
+            certificates
+                .into_iter()
+                .map(|der| {
+                    net::check_anchor(&der)?;
+                    let info = info(describe(&der)?);
+                    Ok(Authority { der, info })
+                })
+                .collect()
+        })
+        .map_err(|error: net::CertificateError| error.to_string())
 }
 
 /// The network layer's form of a proxy the engine holds.
@@ -170,6 +188,47 @@ fn proxy_of(proxy: &NewProxy) -> net::Proxy {
     }
 }
 
+/// What a person is told of the system's proxy: a login stays here.
+fn system_proxy_of(found: net::SystemProxy) -> SystemProxy {
+    SystemProxy {
+        source: match found.source {
+            net::SystemProxySource::Environment => SystemProxySource::Environment,
+            net::SystemProxySource::Settings => SystemProxySource::Settings,
+            net::SystemProxySource::None => SystemProxySource::None,
+        },
+        proxies: found
+            .proxies
+            .into_iter()
+            .map(|(traffic, proxy)| SystemProxyEntry {
+                traffic: match traffic {
+                    net::ProxyTraffic::All => ProxyTraffic::All,
+                    net::ProxyTraffic::Socks => ProxyTraffic::Socks,
+                    net::ProxyTraffic::Https => ProxyTraffic::Https,
+                    net::ProxyTraffic::Http => ProxyTraffic::Http,
+                },
+                kind: match proxy.kind {
+                    net::ProxyKind::Socks5 => ProxyKind::Socks5,
+                    net::ProxyKind::HttpConnect => ProxyKind::HttpConnect,
+                    net::ProxyKind::Socks4 => ProxyKind::Socks4,
+                    net::ProxyKind::Https => ProxyKind::Https,
+                },
+                host: proxy.host,
+                port: proxy.port,
+            })
+            .collect(),
+        exceptions: found.exceptions,
+        script_ignored: found.script_ignored,
+        detection_ignored: found.detection_ignored,
+        problem: found.problem.map(|problem| match problem {
+            net::SystemProxyProblem::Unsupported => SystemProxyProblem::Unsupported,
+            net::SystemProxyProblem::Unreadable => SystemProxyProblem::Unreadable,
+            net::SystemProxyProblem::UnusableVariable(name) => {
+                SystemProxyProblem::UnusableVariable(name.to_owned())
+            }
+        }),
+    }
+}
+
 fn info(details: CertificateDetails) -> CertificateInfo {
     CertificateInfo {
         sha256: details.sha256,
@@ -182,6 +241,7 @@ fn info(details: CertificateDetails) -> CertificateInfo {
             .into_iter()
             .map(|name| name.to_ascii_lowercase())
             .collect(),
+        public_key_sha256: Some(details.spki_sha256).filter(|digest| !digest.is_empty()),
     }
 }
 
@@ -350,6 +410,32 @@ mod tests {
         assert_eq!(network.route("mail.example").unwrap(), Some(routed));
         assert!(engine.check_bypass(&["not a rule".to_owned()]).is_err());
         assert!(engine.check_bypass(&[".example.com".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn a_login_in_the_systems_proxy_is_not_told() {
+        let told = system_proxy_of(net::SystemProxy {
+            source: net::SystemProxySource::Environment,
+            proxies: vec![(
+                net::ProxyTraffic::All,
+                net::Proxy {
+                    kind: net::ProxyKind::Socks5,
+                    host: "proxy.example".to_owned(),
+                    port: 1080,
+                    credentials: Some(net::ProxyCredentials {
+                        username: "ada".to_owned(),
+                        password: "hunter2".to_owned(),
+                    }),
+                },
+            )],
+            exceptions: Vec::new(),
+            script_ignored: false,
+            detection_ignored: false,
+            problem: None,
+        });
+        assert_eq!(told.proxies[0].host, "proxy.example");
+        let told = format!("{told:?}");
+        assert!(!told.contains("ada") && !told.contains("hunter2"));
     }
 
     #[test]

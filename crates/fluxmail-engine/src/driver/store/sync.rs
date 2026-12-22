@@ -11,7 +11,7 @@ use super::{
     label, protocol, rename_labels, throttled,
 };
 use crate::driver::unread;
-use crate::engine::{junk, notify};
+use crate::engine::{notify, senders};
 use crate::ops::{self, Op};
 use crate::shared::{Locked, Shared, Signals};
 use crate::{
@@ -574,6 +574,7 @@ fn apply_delta(
         hits,
         changed: mut updated,
         mut fresh,
+        mut added,
     } = store_items(storage, stored, protected, delta.upserted)?;
     let gone = if delta.removed.is_empty() {
         Vec::new()
@@ -596,20 +597,28 @@ fn apply_delta(
             removed.sort_unstable();
             updated.retain(|row| removed.binary_search(&row.id).is_err());
             fresh.retain(|id| removed.binary_search(id).is_err());
+            added.retain(|id| removed.binary_search(id).is_err());
         }
         announce_removals(storage, removed);
     }
-    announce_upserts(storage, updated);
-    if let Some((shared, signals)) = news.filter(|_| !fresh.is_empty()) {
+    let news = news.filter(|_| !added.is_empty());
+    if news.is_some() {
         let arrived: HashSet<MessageId> = storage
             .refs_by_remote(mailbox, &delta.arrived)?
             .into_iter()
             .map(|item| item.id)
             .collect();
         fresh.retain(|id| arrived.contains(id));
+        added.retain(|id| arrived.contains(id));
+    } else {
+        added.clear();
+    }
+    let admission = senders::admit(storage, mailbox, &added, &mut updated);
+    announce_upserts(storage, updated);
+    if let Some((shared, signals)) = news {
         let announces = notify::announces(&**storage, &stored.mailbox)?;
-        if !fresh.is_empty() && (announces || stored.mailbox.role == MailboxRole::Inbox) {
-            let fresh = junk::screen(shared, storage, stored.mailbox.account, fresh);
+        if announces || stored.mailbox.role == MailboxRole::Inbox {
+            let fresh = senders::settle(shared, storage, stored.mailbox.account, admission, fresh);
             signals.note_arrivals(&fresh);
             if announces {
                 storage.publish_new_mail(stored.mailbox.account, fresh);
@@ -646,6 +655,8 @@ pub(super) struct Stored {
     pub(super) changed: Vec<MessageSummary>,
     /// The unread messages stored for the first time.
     pub(super) fresh: Vec<MessageId>,
+    /// All messages stored for the first time.
+    pub(super) added: HashSet<MessageId>,
 }
 
 /// Stores new items and updates known ones, except where local edits have
@@ -737,11 +748,13 @@ pub(super) fn store_items(
         record(storage.set_follow_ups(&follow)?);
     }
     let mut fresh = Vec::new();
+    let mut added = HashSet::new();
     let mut changed = Vec::new();
     if !missing.is_empty() {
         let inserted = storage.insert_messages(mailbox, missing)?;
         fresh = unread(&inserted.added);
-        hits.extend(inserted.added.iter().map(|item| item.id));
+        added.extend(inserted.added.iter().map(|item| item.id));
+        hits.extend(&added);
         record(inserted.rethreaded);
         changed = inserted.added;
     }
@@ -751,6 +764,7 @@ pub(super) fn store_items(
         hits,
         changed,
         fresh,
+        added,
     })
 }
 

@@ -74,6 +74,13 @@ pub struct CertificateInfo {
     /// The DNS names and addresses it is valid for (subject alternative
     /// names), lowercase.
     pub names: Vec<String>,
+    /// SHA-256 of its `SubjectPublicKeyInfo`, uppercase hex: what
+    /// [`Command::PinPublicKey`](crate::Command::PinPublicKey) takes. Told
+    /// of the certificates a server presents
+    /// ([`Query::ServerCertificate`](crate::Query::ServerCertificate));
+    /// `None` where it was not read.
+    #[serde(default)]
+    pub public_key_sha256: Option<String>,
 }
 
 /// One exact leaf certificate, or one public key, trusted for one server,
@@ -115,9 +122,10 @@ pub enum ProxyMode {
     #[default]
     Manual,
     /// The proxy the environment names (`ALL_PROXY`, `HTTPS_PROXY`,
-    /// `HTTP_PROXY`, minus the hosts of `NO_PROXY`), read at each
-    /// connection. Only the environment is read: the operating system's own
-    /// proxy settings and PAC scripts are not.
+    /// `HTTP_PROXY`, minus the hosts of `NO_PROXY`), else the one of the
+    /// operating system's settings, minus its exceptions. Automatic
+    /// configuration scripts (PAC) are not run.
+    /// [`Query::SystemProxy`](crate::Query::SystemProxy) tells what that is.
     System,
 }
 
@@ -141,7 +149,7 @@ pub enum RevocationPolicy {
 pub enum ProxyRoute {
     /// Straight to the servers, whatever the global proxy.
     Direct,
-    /// The proxy the environment names, as [`ProxyMode::System`].
+    /// The system's proxy, as [`ProxyMode::System`].
     System,
     /// This proxy.
     Proxy(Proxy),
@@ -189,6 +197,69 @@ pub struct NetworkSettings {
     pub pins: Vec<CertificatePin>,
     #[serde(default)]
     pub revocation: RevocationPolicy,
+}
+
+/// The traffic a system names a proxy for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyTraffic {
+    All,
+    Socks,
+    Https,
+    Http,
+}
+
+/// One proxy a system names. Whether it takes a login is not told.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SystemProxyEntry {
+    pub traffic: ProxyTraffic,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+}
+
+/// Where the system's proxy was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemProxySource {
+    /// The environment variables, which come before the settings.
+    Environment,
+    /// The operating system's settings.
+    Settings,
+    /// Nowhere: connections are direct.
+    #[default]
+    None,
+}
+
+/// Why the system's proxy cannot be told or used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemProxyProblem {
+    /// The operating system's settings cannot be read on this platform.
+    /// Connections are direct.
+    Unsupported,
+    /// Reading the settings failed. Connections are direct meanwhile.
+    Unreadable,
+    /// This environment variable names no usable proxy. Connections fail.
+    UnusableVariable(String),
+}
+
+/// What [`ProxyMode::System`] follows, on the machine the engine runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemProxy {
+    pub source: SystemProxySource,
+    /// The proxies named; every connection uses the first.
+    pub proxies: Vec<SystemProxyEntry>,
+    /// The destinations that skip them, as the system writes them. This
+    /// machine itself always does.
+    pub exceptions: Vec<String>,
+    /// The system has an automatic configuration script (PAC), which the
+    /// engine does not run: connections use `proxies`, or are direct.
+    pub script_ignored: bool,
+    /// The system looks for such a script on the network by itself, which
+    /// the engine does not do.
+    pub detection_ignored: bool,
+    pub problem: Option<SystemProxyProblem>,
 }
 
 /// Which protocol speaks on an endpoint. The endpoint alone does not say:

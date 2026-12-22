@@ -668,7 +668,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
     }
 }
 
-fn placeholders(draft: &TemplateDraft) -> BTreeSet<String> {
+pub(super) fn placeholders(draft: &TemplateDraft) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for field in [
         Some(draft.subject.as_str()),

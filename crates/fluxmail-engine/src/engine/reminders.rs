@@ -203,7 +203,7 @@ fn end(storage: &mut Locked<'_>, messages: &[MessageId]) -> Result<(), Error> {
 }
 
 /// Tells the subscribers the reminders as they are now.
-fn announce(storage: &Locked<'_>) -> Result<(), Error> {
+pub(super) fn announce(storage: &Locked<'_>) -> Result<(), Error> {
     storage.publish(Event::ReplyRemindersChanged(storage.reply_reminders()?));
     Ok(())
 }
