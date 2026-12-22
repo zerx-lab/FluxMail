@@ -36,7 +36,7 @@ use crate::{
     recipient::recipient_address,
     store::{ComposeSender, Message, Store, next_compose_id, use_store},
     ui::{
-        self, ButtonSize, FilterTab, Icon, ModalPlacement, RichDocSession, Variant,
+        self, BodyHeight, ButtonSize, FilterTab, Icon, ModalPlacement, RichDocSession, Variant,
         escape_plain_html, markdown_to_html_and_text,
     },
 };
@@ -50,14 +50,38 @@ enum EditorMode {
     RichText,
     Markdown,
 }
-/// An attachment added by the user from disk or inherited from a forwarded message.
+
+/// Only added files belong to the editable template, even when the user can
+/// individually remove a file carried by a forward.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentOrigin {
+    Added,
+    Reply,
+    Forward,
+}
+
 #[derive(Clone, PartialEq)]
 struct AttachedFile {
     id: u64,
-    name: SharedString,
-    size: u64,
-    removable: bool,
+    origin: AttachmentOrigin,
     attachment: NewAttachment,
+}
+
+impl AttachedFile {
+    fn removable(&self) -> bool {
+        match self.origin {
+            AttachmentOrigin::Added => true,
+            AttachmentOrigin::Reply => false,
+            AttachmentOrigin::Forward => self.attachment.content_id.is_none(),
+        }
+    }
+}
+
+fn attachment_size(attachment: &NewAttachment) -> Option<u64> {
+    match &attachment.content {
+        AttachmentContent::Bytes(bytes) => u64::try_from(bytes.0.len()).ok(),
+        AttachmentContent::Part { .. } | AttachmentContent::Message(_) => None,
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -95,16 +119,8 @@ struct ComposeSnapshot {
     dirty: Cell<bool>,
 }
 
-/// An attachment read from disk, waiting for the next editor to give it an id.
-#[derive(Clone)]
-struct ImportedFile {
-    name: SharedString,
-    size: u64,
-    attachment: NewAttachment,
-}
-
 /// What an attachment import produced: a file to attach, or what went wrong.
-type ImportOutcome = Result<ImportedFile, Issue>;
+type ImportOutcome = Result<NewAttachment, Issue>;
 
 /// Reactive state of one compose session, owned by the cache's creator so a
 /// remounted editor follows a submission or import that finished while it was
@@ -525,7 +541,11 @@ impl ComposeSession {
                 None => {
                     // A reply handed off by the reader already contains the
                     // user's work, even before the editor receives a key.
-                    let dirty = matches!(&request, ComposeRequest::Reply(_, Some(text)) if !text.trim().is_empty());
+                    let dirty = matches!(
+                        &request,
+                        ComposeRequest::Reply(_, Some(text)) | ComposeRequest::ReplyAll(_, Some(text))
+                            if !text.trim().is_empty()
+                    );
                     (None, EditorMode::RichText, true, dirty, None)
                 }
             };
@@ -710,14 +730,16 @@ fn mobile_composer(store: Store, nav: Nav, cache: ComposeTabCache, id: u64) -> A
             return;
         }
         spawn(async move {
-            if let Ok(true) = ui::confirm_destructive(
+            match ui::confirm_destructive(
                 nsh_core::t!("compose.discard_title"),
                 "compose.discard_hint",
                 "compose.discard",
             )
             .await
             {
-                dismiss();
+                Ok(true) => dismiss(),
+                Ok(false) => {}
+                Err(error) => store.report("notifications.discard_confirmation", error),
             }
         });
     };
@@ -733,7 +755,11 @@ fn mobile_composer(store: Store, nav: Nav, cache: ComposeTabCache, id: u64) -> A
         move || !nav.composer_suspended(),
         move || {
             let body = view()
-                .child(ui::dialog_header(title, close))
+                .child(ui::dialog_header_with_disabled_close(
+                    title,
+                    move || busy.get(),
+                    close,
+                ))
                 .child(when(
                     move || nav.waiting_composers() > 0,
                     move || {
@@ -745,16 +771,19 @@ fn mobile_composer(store: Store, nav: Nav, cache: ComposeTabCache, id: u64) -> A
                         )
                     },
                 ))
-                .child(compose_surface(store, session.clone(), dismiss));
-            let (placement, body) = if ui::is_compact() {
-                (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
-            } else {
-                (
-                    ModalPlacement::Center,
-                    body.max_h(move || px((window().height.0 - 80.0).max(320.0))),
-                )
-            };
-            ui::modal(title, MOBILE_DIALOG_WIDTH, placement, close, body)
+                .child(compose_surface(store, session.clone(), dismiss))
+                .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
+                .style_when(
+                    || !ui::is_compact(),
+                    |s| s.max_h(move || px((window().height.0 - 80.0).max(320.0))),
+                );
+            ui::modal(
+                title,
+                MOBILE_DIALOG_WIDTH,
+                ModalPlacement::Adaptive,
+                close,
+                body,
+            )
         },
     )
     .into_element()
@@ -820,6 +849,7 @@ async fn prepare_request(
             });
         }
         ComposeRequest::Reply(message, body) => (message, QuoteKind::Reply, body),
+        ComposeRequest::ReplyAll(message, body) => (message, QuoteKind::ReplyAll, body),
         ComposeRequest::Forward(message) => (message, QuoteKind::ForwardInline, None),
     };
     let (quote, sender) = store
@@ -976,17 +1006,13 @@ impl ComposeFields {
                     .map(|att| {
                         let id = next_id;
                         next_id = next_id.wrapping_add(1);
-                        let size = match &att.content {
-                            AttachmentContent::Bytes(bytes) => {
-                                u64::try_from(bytes.0.len()).unwrap_or(u64::MAX)
-                            }
-                            AttachmentContent::Part { .. } | AttachmentContent::Message(_) => 0,
-                        };
                         AttachedFile {
                             id,
-                            name: SharedString::from(att.name.clone()),
-                            size,
-                            removable: false,
+                            origin: if draft.forward_of.is_some() {
+                                AttachmentOrigin::Forward
+                            } else {
+                                AttachmentOrigin::Reply
+                            },
                             attachment: att.clone(),
                         }
                     })
@@ -1267,7 +1293,7 @@ fn compose_editor_body(
     let schedule_open = signal(false);
     let templates_open = signal(false);
     let fields_for_submit = fields.clone();
-    let submit = move |action: Action| {
+    let submit: Rc<dyn Fn(Action)> = Rc::new(move |action: Action| {
         if busy.get_untracked()
             || requoting.get_untracked()
             || picker.get_untracked().is_some()
@@ -1361,24 +1387,29 @@ fn compose_editor_body(
                 }
             });
         });
-    };
+    });
 
-    let save_action = submit.clone();
-    let send_action = submit.clone();
-    let schedule_confirm = move |at| submit(Action::Schedule(at));
+    let schedule_submit = Rc::clone(&submit);
+    let schedule_confirm = move |at| schedule_submit(Action::Schedule(at));
     let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
 
-    let fields_for_attach = fields.clone();
+    let attachments_sig = fields.attachments;
+    let next_attachment_id = fields.next_attachment_id;
     if let Some(cache) = cache {
-        let attachments = fields_for_attach.attachments;
-        let next_id = fields_for_attach.next_attachment_id;
         effect(move || {
             let _ = cache.imports_changed.get();
             let outcomes = cache.take_imports(compose.0);
             if outcomes.is_empty() {
                 return;
             }
-            apply_imports(outcomes, attachments, next_id, issue, dirty, saved_notice);
+            apply_imports(
+                outcomes,
+                attachments_sig,
+                next_attachment_id,
+                issue,
+                dirty,
+                saved_notice,
+            );
         });
     }
     let attach_files = move || {
@@ -1392,8 +1423,6 @@ fn compose_editor_body(
             cache.pick_imports(compose.0, dialog);
             return;
         }
-        let attachments_sig = fields_for_attach.attachments;
-        let next_id_store = fields_for_attach.next_attachment_id;
         importing.set(true);
         spawn(async move {
             let Ok(Some(paths)) = pick_paths(dialog).await else {
@@ -1405,7 +1434,7 @@ fn compose_editor_body(
                 apply_imports(
                     vec![outcome],
                     attachments_sig,
-                    next_id_store,
+                    next_attachment_id,
                     issue,
                     dirty,
                     saved_notice,
@@ -1444,178 +1473,259 @@ fn compose_editor_body(
         Some(Priority::Low) => nsh_core::t!("compose.priority.low"),
         None => nsh_core::t!("compose.priority.normal"),
     };
+    let priority_items = move || {
+        let choice = move |label: &'static str, priority: Option<Priority>| {
+            ui::check_menu_item(
+                tr(label),
+                move || priority_sig.get() == priority,
+                move || {
+                    priority_sig.set(priority);
+                    mark_dirty();
+                },
+            )
+            .into_element()
+        };
+        vec![
+            choice("compose.priority.normal", None),
+            choice("compose.priority.high", Some(Priority::High)),
+            choice("compose.priority.low", Some(Priority::Low)),
+            ui::menu_separator().into_element(),
+            ui::check_menu_item(
+                tr("compose.request_receipt"),
+                move || receipt_sig.get(),
+                move || {
+                    receipt_sig.update(|v| *v = !*v);
+                    mark_dirty();
+                },
+            )
+            .into_element(),
+        ]
+    };
+    let preview_label = move || {
+        if md_preview.get() {
+            nsh_core::t!("compose.markdown.hide_preview")
+        } else {
+            nsh_core::t!("compose.markdown.show_preview")
+        }
+    };
+    let toggle_preview = move || md_preview.update(|open| *open = !*open);
+    let protection = fields.protection;
 
-    let top_toolbar = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px_5()
-        .py_2()
-        .border_b(px(1.0))
-        .border_color(move || nsh_base::theme().border)
-        .bg(move || nsh_base::theme().background)
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    ui::sized_icon_label_button(
-                        Variant::Primary,
-                        ButtonSize::Sm,
-                        Icon::Send,
-                        tr("compose.send"),
-                    )
-                    .busy(move || pending.get() == Some(Action::Send))
-                    .disabled(move || {
-                        editing_busy.get() || picker.get().is_some() || importing.get()
-                    })
-                    .on_press(move || send_action(Action::Send)),
-                )
-                .child(
-                    ui::sized_icon_label_button(
-                        Variant::Outline,
-                        ButtonSize::Sm,
-                        Icon::Clock,
-                        tr("compose.schedule.open"),
-                    )
-                    .busy(move || matches!(pending.get(), Some(Action::Schedule(_))))
-                    .disabled(unavailable)
-                    .on_press(move || schedule_open.set(true)),
-                )
-                .child(
-                    ui::sized_icon_label_button(
-                        Variant::Outline,
-                        ButtonSize::Sm,
-                        Icon::Drafts,
-                        tr("compose.save"),
-                    )
-                    .busy(move || pending.get() == Some(Action::Save))
-                    .disabled(move || {
-                        editing_busy.get() || picker.get().is_some() || importing.get()
-                    })
-                    .on_press(move || save_action(Action::Save)),
-                )
-                .child(
-                    ui::sized_icon_label_button(
-                        Variant::Ghost,
-                        ButtonSize::Sm,
-                        Icon::Paperclip,
-                        tr("compose.add_attachment"),
-                    )
-                    .disabled(move || editing_busy.get() || importing.get())
-                    .on_press(attach_files),
-                )
-                .child(when(saved_notice, || {
-                    text(tr("compose.draft_saved_inline"))
-                        .text_xs()
-                        .text_color(move || nsh_base::theme().muted_foreground)
-                })),
+    let send_submit = Rc::clone(&submit);
+    let send_button = move || {
+        let submit = Rc::clone(&send_submit);
+        ui::sized_icon_label_button(
+            Variant::Primary,
+            ButtonSize::Sm,
+            Icon::Send,
+            tr("compose.send"),
         )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
-                .child(delivery::protection_menu(
-                    fields.protection,
-                    editing_busy,
-                    mark_dirty,
-                ))
-                .child(
-                    ui::sized_icon_label_button(
-                        Variant::Ghost,
-                        ButtonSize::Sm,
-                        Icon::FileText,
-                        tr("compose.templates.open"),
+        .busy(move || pending.get() == Some(Action::Send))
+        .disabled(unavailable)
+        .on_press(move || submit(Action::Send))
+    };
+    let attach_button = move || {
+        ui::sized_icon_label_button(
+            Variant::Ghost,
+            ButtonSize::Sm,
+            Icon::Paperclip,
+            tr("compose.add_attachment"),
+        )
+        .disabled(move || editing_busy.get() || importing.get())
+        .on_press(attach_files)
+    };
+    let saved_label = move || {
+        when(saved_notice, || {
+            text(tr("compose.draft_saved_inline"))
+                .text_xs()
+                .text_color(move || nsh_base::theme().muted_foreground)
+        })
+    };
+    let toolbar_bar = || {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_5()
+            .py_2()
+            .border_b(px(1.0))
+            .border_color(move || nsh_base::theme().border)
+            .bg(move || nsh_base::theme().background)
+    };
+
+    let wide_send = send_button.clone();
+    let wide_submit = Rc::clone(&submit);
+    let wide_toolbar = move || {
+        let submit = Rc::clone(&wide_submit);
+        toolbar_bar()
+            .flex_wrap()
+            .justify_between()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(wide_send())
+                    .child(
+                        ui::sized_icon_label_button(
+                            Variant::Outline,
+                            ButtonSize::Sm,
+                            Icon::Clock,
+                            tr("compose.schedule.open"),
+                        )
+                        .busy(move || matches!(pending.get(), Some(Action::Schedule(_))))
+                        .disabled(unavailable)
+                        .on_press(move || schedule_open.set(true)),
                     )
-                    .disabled(unavailable)
-                    .on_press(move || templates_open.set(true)),
-                )
-                .child(ui::filter_bar(
-                    vec![
-                        FilterTab {
-                            value: EditorMode::RichText,
-                            label: "compose.mode.rich_text",
-                            count: None,
-                        },
-                        FilterTab {
-                            value: EditorMode::Markdown,
-                            label: "compose.mode.markdown",
-                            count: None,
-                        },
-                    ],
-                    ButtonSize::Sm,
-                    move || editor_mode.get(),
-                    switch_mode,
-                ))
-                .child(when(
-                    move || editor_mode.get() == EditorMode::Markdown,
-                    move || {
+                    .child(
+                        ui::sized_icon_label_button(
+                            Variant::Outline,
+                            ButtonSize::Sm,
+                            Icon::Drafts,
+                            tr("compose.save"),
+                        )
+                        .busy(move || pending.get() == Some(Action::Save))
+                        .disabled(unavailable)
+                        .on_press(move || submit(Action::Save)),
+                    )
+                    .child(attach_button())
+                    .child(saved_label()),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
+                    .child(delivery::protection_menu(
+                        protection,
+                        editing_busy,
+                        mark_dirty,
+                    ))
+                    .child(
                         ui::sized_icon_label_button(
                             Variant::Ghost,
                             ButtonSize::Sm,
-                            Icon::Eye,
-                            move || {
-                                if md_preview.get() {
-                                    nsh_core::t!("compose.markdown.hide_preview")
-                                } else {
-                                    nsh_core::t!("compose.markdown.show_preview")
-                                }
-                            },
+                            Icon::FileText,
+                            tr("compose.templates.open"),
                         )
-                        .on_press(move || md_preview.update(|open| *open = !*open))
-                    },
+                        .disabled(unavailable)
+                        .on_press(move || templates_open.set(true)),
+                    )
+                    .child(ui::filter_bar(
+                        vec![
+                            FilterTab {
+                                value: EditorMode::RichText,
+                                label: "compose.mode.rich_text",
+                                count: None,
+                            },
+                            FilterTab {
+                                value: EditorMode::Markdown,
+                                label: "compose.mode.markdown",
+                                count: None,
+                            },
+                        ],
+                        ButtonSize::Sm,
+                        move || editor_mode.get(),
+                        switch_mode,
+                    ))
+                    .child(when(
+                        move || editor_mode.get() == EditorMode::Markdown,
+                        move || {
+                            ui::sized_icon_label_button(
+                                Variant::Ghost,
+                                ButtonSize::Sm,
+                                Icon::Eye,
+                                preview_label,
+                            )
+                            .on_press(toggle_preview)
+                        },
+                    ))
+                    .child(
+                        ui::trailing_menu(ui::menu_button(
+                            ButtonSize::Sm,
+                            priority_label,
+                            tr("compose.priority"),
+                        ))
+                        .children(priority_items()),
+                    ),
+            )
+    };
+
+    // One row on a phone, whose height the message needs: what is not
+    // pressed for every message waits in the menu. Extensions draw controls
+    // of their own, which no menu can hold: theirs go in the scroll view.
+    let compact_toolbar = move || {
+        let submit = Rc::clone(&submit);
+        let mode_item = move |label: &'static str, mode: EditorMode| {
+            ui::check_menu_item(
+                tr(label),
+                move || editor_mode.get() == mode,
+                move || switch_mode(mode),
+            )
+        };
+        toolbar_bar()
+            .child(send_button())
+            .child(attach_button())
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_end()
+                    .child(saved_label()),
+            )
+            .child(
+                ui::trailing_menu(ui::menu_trigger(
+                    ButtonSize::Sm,
+                    Icon::More,
+                    tr("compose.more_actions"),
                 ))
                 .child(
-                    ui::trailing_menu(ui::menu_button(
-                        ButtonSize::Sm,
-                        priority_label,
-                        tr("compose.priority"),
-                    ))
-                    .child(ui::check_menu_item(
-                        tr("compose.priority.normal"),
-                        move || priority_sig.get().is_none(),
-                        move || {
-                            priority_sig.set(None);
-                            mark_dirty();
-                        },
-                    ))
-                    .child(ui::check_menu_item(
-                        tr("compose.priority.high"),
-                        move || priority_sig.get() == Some(Priority::High),
-                        move || {
-                            priority_sig.set(Some(Priority::High));
-                            mark_dirty();
-                        },
-                    ))
-                    .child(ui::check_menu_item(
-                        tr("compose.priority.low"),
-                        move || priority_sig.get() == Some(Priority::Low),
-                        move || {
-                            priority_sig.set(Some(Priority::Low));
-                            mark_dirty();
-                        },
-                    ))
-                    .child(ui::menu_separator())
-                    .child(ui::check_menu_item(
-                        tr("compose.request_receipt"),
-                        move || receipt_sig.get(),
-                        move || {
-                            receipt_sig.update(|v| *v = !*v);
-                            mark_dirty();
-                        },
-                    )),
-                ),
-        );
+                    ui::menu_item(Some(Icon::Clock), tr("compose.schedule.open"), move || {
+                        schedule_open.set(true);
+                    })
+                    .disabled(unavailable),
+                )
+                .child(
+                    ui::menu_item(Some(Icon::Drafts), tr("compose.save"), move || {
+                        submit(Action::Save);
+                    })
+                    .disabled(unavailable),
+                )
+                .child(
+                    ui::menu_item(
+                        Some(Icon::FileText),
+                        tr("compose.templates.open"),
+                        move || templates_open.set(true),
+                    )
+                    .disabled(unavailable),
+                )
+                .child(ui::menu_separator())
+                .child(delivery::protection_submenu(
+                    protection,
+                    editing_busy,
+                    mark_dirty,
+                ))
+                .child(ui::submenu(
+                    Some(Icon::Settings),
+                    tr("compose.priority"),
+                    priority_items,
+                ))
+                .child(ui::menu_separator())
+                .child(mode_item("compose.mode.rich_text", EditorMode::RichText))
+                .child(mode_item("compose.mode.markdown", EditorMode::Markdown))
+                .child(when(
+                    move || editor_mode.get() == EditorMode::Markdown,
+                    move || ui::menu_item(Some(Icon::Eye), preview_label, toggle_preview),
+                )),
+            )
+    };
 
     let requote = match session.request {
         ComposeRequest::Reply(message, _) => Some((message, QuoteKind::Reply)),
+        ComposeRequest::ReplyAll(message, _) => Some((message, QuoteKind::ReplyAll)),
         ComposeRequest::Forward(message) => Some((message, QuoteKind::ForwardInline)),
         _ => None,
     };
@@ -1644,188 +1754,222 @@ fn compose_editor_body(
             });
         });
     };
+    let senders = prepared.senders;
     let sender_row =
-        sender_header_row(fields.sender, prepared.senders, editing_busy, select_sender);
+        move || sender_header_row(sender, senders.clone(), editing_busy, select_sender);
 
-    let recipient_rows = fields.recipients().editor(
-        store,
-        fields.sender,
-        RecipientSession {
-            show_cc: fields.show_cc,
-            show_bcc: fields.show_bcc,
-            busy: editing_busy,
-            picker,
-            edit: mark_dirty,
-        },
-    );
+    let recipients = fields.recipients();
+    let (show_cc, show_bcc) = (fields.show_cc, fields.show_bcc);
+    let recipient_rows = move || {
+        recipients.editor(
+            store,
+            sender,
+            RecipientSession {
+                show_cc,
+                show_bcc,
+                busy: editing_busy,
+                picker,
+                edit: mark_dirty,
+            },
+        )
+    };
 
     let subject_sig = fields.subject;
-    let subject_row = ui::compose_header_row(
-        tr("compose.subject"),
-        ui::inline_header_input(
-            subject_sig,
-            "compose.subject",
+    let subject_row = move || {
+        ui::compose_header_row(
+            tr("compose.subject"),
+            ui::inline_header_input(
+                subject_sig,
+                "compose.subject",
+                None,
+                move || editing_busy.get(),
+                move |next| {
+                    subject_sig.set(next.clone());
+                    let trimmed = next.trim();
+                    tab_title
+                        .set((!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned())));
+                    mark_dirty();
+                },
+                || {},
+            ),
             None,
-            move || editing_busy.get(),
-            move |next| {
-                subject_sig.set(next.clone());
-                let trimmed = next.trim();
-                tab_title
-                    .set((!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned())));
-                mark_dirty();
+        )
+    };
+
+    let attachment_bar = move || {
+        when(
+            move || attachments_sig.with(|list| !list.is_empty()),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_5()
+                    .py_2()
+                    .border_b(px(1.0))
+                    .border_color(move || nsh_base::theme().border)
+                    .bg(move || nsh_base::theme().sidebar.opacity(0.6))
+                    .child(each(
+                        move || attachments_sig.get(),
+                        |file: &AttachedFile| file.id,
+                        move |file, _| {
+                            let (file_id, name, size, removable) = file.with_untracked(|f| {
+                                (
+                                    f.id,
+                                    SharedString::from(f.attachment.name.clone()),
+                                    attachment_size(&f.attachment),
+                                    f.removable(),
+                                )
+                            });
+                            let size_label = size.map_or_else(
+                                || nsh_core::t!("compose.attachment_quoted"),
+                                format_file_size,
+                            );
+                            ui::attachment_chip(
+                                name,
+                                size_label.into(),
+                                removable,
+                                move || editing_busy.get(),
+                                move || {
+                                    attachments_sig
+                                        .update(|list| list.retain(|it| it.id != file_id));
+                                    mark_dirty();
+                                },
+                            )
+                        },
+                    ))
             },
-            || {},
-        ),
-        None,
-    );
+        )
+    };
 
-    let attachments_sig = fields.attachments;
-    let attachment_bar = when(
-        move || attachments_sig.with(|list| !list.is_empty()),
-        move || {
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .px_5()
-                .py_2()
-                .border_b(px(1.0))
-                .border_color(move || nsh_base::theme().border)
-                .bg(move || nsh_base::theme().sidebar.opacity(0.6))
-                .child(each(
-                    move || attachments_sig.get(),
-                    |file: &AttachedFile| file.id,
-                    move |file, _| {
-                        let f = file.get_untracked();
-                        let file_id = f.id;
-                        let size_str = if f.size > 0 {
-                            SharedString::from(format_file_size(f.size))
-                        } else {
-                            SharedString::from(nsh_core::t!("compose.attachment_quoted"))
-                        };
-                        ui::attachment_chip(
-                            f.name,
-                            size_str,
-                            f.removable,
-                            move || editing_busy.get(),
-                            move || {
-                                attachments_sig.update(|list| list.retain(|it| it.id != file_id));
-                                mark_dirty();
-                            },
-                        )
-                    },
-                ))
-        },
-    );
-
-    let risky_attachment_ids = computed(move || {
+    let risky_attachments = computed(move || {
         attachments_sig.with(|list| {
-            list.iter()
-                .filter(|f| is_outgoing_attachment_risky(&f.attachment))
-                .map(|f| f.id)
-                .collect::<Vec<_>>()
+            let mut count = 0_usize;
+            let mut removable = Vec::new();
+            for file in list {
+                if is_outgoing_attachment_risky(&file.attachment) {
+                    count += 1;
+                    if file.removable() {
+                        removable.push(file.id);
+                    }
+                }
+            }
+            (count, removable)
         })
     });
-    let attachment_security_bar = when(
-        move || risky_attachment_ids.with(|ids| !ids.is_empty()),
-        move || {
-            let count = risky_attachment_ids.with(Vec::len);
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_5()
-                .py_2()
-                .border_b(px(1.0))
-                .border_color(move || nsh_base::theme().destructive.opacity(0.35))
-                .bg(move || nsh_base::theme().destructive.opacity(0.07))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            ui::icon(Icon::ShieldAlert, ui::IconSize::Sm)
-                                .text_color(move || nsh_base::theme().destructive),
-                        )
-                        .child(
-                            text(move || {
-                                nsh_core::t!("compose.attachment_security_warning", count = count)
-                            })
+    let attachment_security_bar = move || {
+        when(
+            move || risky_attachments.with(|(count, _)| *count > 0),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_5()
+                    .py_2()
+                    .border_b(px(1.0))
+                    .border_color(move || nsh_base::theme().destructive.opacity(0.35))
+                    .bg(move || nsh_base::theme().destructive.opacity(0.07))
+                    .child(
+                        view()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_xs()
-                            .text_color(move || nsh_base::theme().popover_foreground),
-                        ),
-                )
-                .child(
-                    ui::sized_button(
-                        Variant::Danger,
-                        ButtonSize::Xs,
-                        tr("compose.attachment_strip_risky"),
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                ui::icon(Icon::ShieldAlert, ui::IconSize::Sm)
+                                    .text_color(move || nsh_base::theme().destructive),
+                            )
+                            .child(
+                                text(move || {
+                                    let count = risky_attachments.with(|(count, _)| *count);
+                                    nsh_core::t!(
+                                        "compose.attachment_security_warning",
+                                        count = count
+                                    )
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(move || nsh_base::theme().popover_foreground),
+                            ),
                     )
-                    .on_press(move || {
-                        let drop_ids = risky_attachment_ids.get_untracked();
-                        attachments_sig.update(|list| {
-                            list.retain(|f| !drop_ids.contains(&f.id));
-                        });
-                        mark_dirty();
-                    }),
-                )
-        },
-    );
+                    .child(
+                        ui::sized_button(
+                            Variant::Danger,
+                            ButtonSize::Xs,
+                            tr("compose.attachment_strip_risky"),
+                        )
+                        .disabled(move || {
+                            editing_busy.get() || risky_attachments.with(|(_, ids)| ids.is_empty())
+                        })
+                        .on_press(move || {
+                            risky_attachments.with_untracked(|(_, ids)| {
+                                attachments_sig
+                                    .update(|list| list.retain(|f| !ids.contains(&f.id)));
+                            });
+                            mark_dirty();
+                        }),
+                    )
+            },
+        )
+    };
 
-    let rich_doc_for_bar = fields.rich_doc.clone();
-    let rich_doc_for_view = fields.rich_doc.clone();
+    let rich_doc = fields.rich_doc.clone();
     let md_sig = fields.markdown;
-    let editor_area =
+    let editor_area = move |height: BodyHeight| {
+        let rich_doc = rich_doc.clone();
+        // A pane shares its height out; in the scroll view every part is as
+        // tall as its content, and the text takes what is left.
+        let part = move || match height {
+            BodyHeight::Pane => view().flex_1().min_h(px(0.0)),
+            BodyHeight::Flow(_) => view().flex_grow(1.0),
+        };
         dynamic(move || match editor_mode.get() {
-            EditorMode::RichText => {
-                let doc_bar = rich_doc_for_bar.clone();
-                let doc_view = rich_doc_for_view.clone();
-                view()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(ui::format_toolbar(doc_bar, selection_rev, move || {
-                        editing_busy.get()
-                    }))
-                    .child(view().flex_1().min_h(px(0.0)).child(ui::rich_text_editor(
-                        doc_view,
-                        tr("compose.body_placeholder"),
-                        move || !editing_busy.get(),
-                        mark_dirty,
-                        move || selection_rev.update(|r| *r = r.wrapping_add(1)),
-                    )))
-                    .into_element()
-            }
-            EditorMode::Markdown => view()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex_row()
-                .child(view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
-                    ui::markdown_source_editor(
+            EditorMode::RichText => part()
+                .child(ui::format_toolbar(
+                    rich_doc.clone(),
+                    selection_rev,
+                    move || editing_busy.get(),
+                ))
+                .child(part().child(ui::rich_text_editor(
+                    rich_doc.clone(),
+                    height,
+                    tr("compose.body_placeholder"),
+                    move || !editing_busy.get(),
+                    mark_dirty,
+                    move || selection_rev.update(|r| *r = r.wrapping_add(1)),
+                )))
+                .into_element(),
+            EditorMode::Markdown => {
+                let beside = height == BodyHeight::Pane;
+                part()
+                    .when(beside, |area| area.flex_row())
+                    .child(part().min_w(px(0.0)).child(ui::markdown_source_editor(
                         md_sig,
+                        height,
                         tr("compose.markdown.placeholder"),
                         move || editing_busy.get(),
                         mark_dirty,
-                    ),
-                ))
-                .child(when(md_preview, move || {
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .border_l(px(1.0))
-                        .border_color(move || nsh_base::theme().border)
-                        .bg(move || nsh_base::theme().sidebar.opacity(0.4))
-                        .child(ui::markdown_preview(move || md_sig.get()))
-                }))
-                .into_element(),
-        });
+                    )))
+                    .child(when(md_preview, move || {
+                        let preview = if beside {
+                            part().min_w(px(0.0)).border_l(px(1.0))
+                        } else {
+                            view().border_t(px(1.0))
+                        };
+                        preview
+                            .border_color(move || nsh_base::theme().border)
+                            .bg(move || nsh_base::theme().sidebar.opacity(0.4))
+                            .child(ui::markdown_preview(height, move || md_sig.get()))
+                    }))
+                    .into_element()
+            }
+        })
+    };
 
     let template_context = templates::Context {
         store,
@@ -1841,9 +1985,8 @@ fn compose_editor_body(
 
     // Recipient problems sit under the address fields. Delivery problems
     // sit below the attachments.
-    let importing_band = when(
-        move || importing.get(),
-        || {
+    let importing_band = move || {
+        when(importing, || {
             view()
                 .flex_row()
                 .items_center()
@@ -1858,8 +2001,8 @@ fn compose_editor_body(
                         .text_xs()
                         .text_color(move || nsh_base::theme().muted_foreground),
                 )
-        },
-    );
+        })
+    };
 
     let issue_row = move |recipients: bool| {
         when(
@@ -1882,25 +2025,85 @@ fn compose_editor_body(
         )
     };
 
+    let quote_row = move |height: BodyHeight| {
+        when(
+            move || quote.with(Option::is_some),
+            move || quote_collapsible(quote, height),
+        )
+    };
+    let footer = move || extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx);
+
+    // The rows are made again when the window turns between compact and
+    // regular width. What they edit lives in `fields` and stays.
+    let compact = computed(ui::is_compact);
+    let layout = dynamic(move || {
+        let compact = compact.get();
+        untracked(|| {
+            if !compact {
+                return vec![
+                    wide_toolbar().into_element(),
+                    importing_band().into_element(),
+                    sender_row().into_element(),
+                    recipient_rows().into_element(),
+                    issue_row(true).into_element(),
+                    subject_row().into_element(),
+                    attachment_bar().into_element(),
+                    attachment_security_bar().into_element(),
+                    issue_row(false).into_element(),
+                    editor_area(BodyHeight::Pane),
+                    quote_row(BodyHeight::Pane).into_element(),
+                    footer(),
+                ];
+            }
+            let visible = signal(px(0.0));
+            let height = BodyHeight::Flow(visible);
+            // One scroll view holds every row, so the keyboard never leaves
+            // the text without room. Progress and problems stay over it, in
+            // sight wherever it is scrolled.
+            vec![
+                compact_toolbar().into_element(),
+                importing_band().into_element(),
+                issue_row(true).into_element(),
+                issue_row(false).into_element(),
+                scroll()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .keyboard_taps(KeyboardTaps::Handled)
+                    .on_layout(move |bounds: &Bounds<Points>| visible.set(bounds.size.height))
+                    .child(
+                        view()
+                            .min_h(relative(1.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_5()
+                                    .child(
+                                        extensions
+                                            .render_slot_with(SlotId::ComposeToolbar, compose_ctx),
+                                    ),
+                            )
+                            .child(sender_row())
+                            .child(recipient_rows())
+                            .child(subject_row())
+                            .child(attachment_bar())
+                            .child(attachment_security_bar())
+                            .child(editor_area(height))
+                            .child(quote_row(height))
+                            .child(footer()),
+                    )
+                    .into_element(),
+            ]
+        })
+    });
+
     view()
         .flex_1()
         .min_h(px(0.0))
         .bg(move || nsh_base::theme().background)
-        .child(top_toolbar)
-        .child(importing_band)
-        .child(sender_row)
-        .child(recipient_rows)
-        .child(issue_row(true))
-        .child(subject_row)
-        .child(attachment_bar)
-        .child(attachment_security_bar)
-        .child(issue_row(false))
-        .child(editor_area)
-        .child(when(
-            move || quote.with(Option::is_some),
-            move || quote_collapsible(quote),
-        ))
-        .child(extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx))
+        .child(layout)
         .child(schedule_dialog)
         .child(template_dialog)
 }
@@ -1935,31 +2138,36 @@ fn sender_header_row(
 }
 
 async fn read_import(path: PathBuf) -> ImportOutcome {
-    let name: SharedString = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("attachment")
-        .to_owned()
-        .into();
-    let read_path = path.clone();
-    let bytes = match blocking(move || std::fs::read(&read_path)).await {
-        Ok(Ok(data)) => data,
-        Ok(Err(_)) | Err(_) => return Err(Issue::AttachmentReadFailed(name)),
-    };
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(Issue::AttachmentTooLarge(name));
-    }
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    Ok(ImportedFile {
-        name: name.clone(),
-        size,
-        attachment: NewAttachment {
-            name: name.to_string(),
+    let name = path.file_name().and_then(|n| n.to_str()).map_or_else(
+        || nsh_core::t!("mail.reader.attachment_unnamed"),
+        str::to_owned,
+    );
+    match blocking(move || read_attachment_bytes(&path)).await {
+        Ok(Ok(Some(bytes))) => Ok(NewAttachment {
+            name,
             mime_type: String::new(),
             content_id: None,
             content: AttachmentContent::Bytes(Bytes(bytes)),
-        },
-    })
+        }),
+        Ok(Ok(None)) => Err(Issue::AttachmentTooLarge(name.into())),
+        Ok(Err(_)) | Err(_) => Err(Issue::AttachmentReadFailed(name.into())),
+    }
+}
+
+/// `None` means too large. Bound the read too: a file can grow after stat,
+/// and a stream may report a length of zero.
+fn read_attachment_bytes(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let limit = u64::try_from(MAX_ATTACHMENT_BYTES).unwrap_or(u64::MAX);
+    if len > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= MAX_ATTACHMENT_BYTES).then_some(bytes))
 }
 
 /// Applies finished attachment imports to a mounted editor in their order.
@@ -1982,10 +2190,8 @@ fn apply_imports(
                     });
                     let attached = AttachedFile {
                         id,
-                        name: file.name,
-                        size: file.size,
-                        removable: true,
-                        attachment: file.attachment,
+                        origin: AttachmentOrigin::Added,
+                        attachment: file,
                     };
                     attachments.update(|list| list.push(attached));
                     dirty.try_set(true);
@@ -2005,10 +2211,7 @@ fn outgoing_attachment_report(att: &NewAttachment) -> fluxmail_proto::Attachment
         part: fluxmail_proto::PartId(String::new()),
         name: Some(att.name.clone()),
         mime_type: att.mime_type.clone(),
-        size: match &att.content {
-            AttachmentContent::Bytes(b) => u64::try_from(b.0.len()).unwrap_or(u64::MAX),
-            AttachmentContent::Part { .. } | AttachmentContent::Message(_) => 0,
-        },
+        size: attachment_size(att).unwrap_or_default(),
         content_id: att.content_id.clone(),
         inline: att.content_id.is_some(),
         location: fluxmail_proto::AttachmentLocation::LocalMessage,
@@ -2061,7 +2264,7 @@ async fn check_outgoing_attachments_blocked(
     false
 }
 
-fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>) -> impl IntoElement {
+fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>, height: BodyHeight) -> impl IntoElement {
     let show = signal(false);
     view()
         .px_5()
@@ -2081,7 +2284,7 @@ fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>) -> impl IntoElement {
             .on_press(move || show.update(|open| *open = !*open)),
         )
         .child(when(show, move || {
-            scroll().max_h(px(160.0)).child(ui::note(move || {
+            let preview = ui::note(move || {
                 quote.with(|quote| {
                     let preview = quote
                         .as_ref()
@@ -2090,7 +2293,11 @@ fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>) -> impl IntoElement {
                         .trim_start_matches('\n');
                     SharedString::from(Arc::<str>::from(preview))
                 })
-            }))
+            });
+            match height {
+                BodyHeight::Pane => scroll().max_h(px(160.0)).child(preview).into_element(),
+                BodyHeight::Flow(_) => preview.into_element(),
+            }
         }))
 }
 
@@ -2337,17 +2544,38 @@ mod tests {
         drop(gate_sender);
     }
 
-    fn imported_file() -> ImportedFile {
-        ImportedFile {
-            name: SharedString::from("notes.txt"),
-            size: 3,
-            attachment: NewAttachment {
-                name: "notes.txt".to_owned(),
-                mime_type: String::new(),
-                content_id: None,
-                content: AttachmentContent::Bytes(Bytes(vec![1, 2, 3])),
-            },
+    fn imported_file() -> NewAttachment {
+        NewAttachment {
+            name: "notes.txt".to_owned(),
+            mime_type: String::new(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(vec![1, 2, 3])),
         }
+    }
+
+    #[test]
+    fn forwarded_files_can_be_removed_but_quoted_images_stay() {
+        let mut file = AttachedFile {
+            id: 1,
+            origin: AttachmentOrigin::Forward,
+            attachment: NewAttachment {
+                content: AttachmentContent::Part {
+                    message: MessageId::new(31),
+                    part: PartId("2".to_owned()),
+                },
+                ..imported_file()
+            },
+        };
+        assert!(file.removable());
+        assert_eq!(attachment_size(&file.attachment), None);
+        file.attachment.content_id = Some("image".to_owned());
+        assert!(!file.removable());
+        file.origin = AttachmentOrigin::Reply;
+        assert!(!file.removable());
+        file.attachment.content_id = None;
+        assert!(!file.removable());
+        file.attachment.content = AttachmentContent::Bytes(Bytes(Vec::new()));
+        assert_eq!(attachment_size(&file.attachment), Some(0));
     }
 
     #[component]

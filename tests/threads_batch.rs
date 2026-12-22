@@ -17,6 +17,7 @@ use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use tempfile::tempdir;
 
+const GONE: Duration = Duration::from_secs(3);
 const INBOX: &str = "role:tab[Inbox]";
 const SENT: &str = "role:tab[Sent]";
 const ARCHIVE: &str = "role:tab[Done]";
@@ -154,6 +155,106 @@ fn select_both(app: &mut Headless) {
 fn wait_for_inbox(app: &mut Headless) {
     app.wait_for(FIRST).unwrap();
     app.wait_for(SECOND).unwrap();
+}
+
+#[test]
+fn message_keys_act_on_the_reader_but_never_while_typing_or_picking_rows() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    let row = format!("id:pane-mailbox >> text:{SECOND}");
+    app.press(&row).unwrap();
+    app.wait_for("Results from night two.").unwrap();
+
+    // The keys belong to the search text while the person types.
+    app.type_text("id:pane-mailbox >> label:Search mail", "nights")
+        .unwrap();
+    app.press_key("backspace").unwrap();
+    app.press_key("Meta+e").unwrap();
+    app.settle();
+    assert!(!app.shows("Moved to Trash"));
+    assert!(!app.shows("Message archived"));
+    app.press("role:button[Clear search]").unwrap();
+    wait_for_inbox(&mut app);
+
+    // Rows picked for a command of their own keep the reader out of it.
+    select_both(&mut app);
+    app.press_key("backspace").unwrap();
+    app.settle();
+    assert!(!app.shows("Moved to Trash"));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:2 selected", GONE).unwrap();
+
+    app.press(&row).unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("Moved to Trash").unwrap();
+    app.wait_for_gone(&row, GONE).unwrap();
+    app.press_key("Meta+z").unwrap();
+    wait_for_inbox(&mut app);
+
+    app.press(&row).unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    app.press_key("Meta+Shift+r").unwrap();
+    app.wait_for(&format!("role:tab[Re: {SECOND}]")).unwrap();
+}
+
+#[test]
+fn a_batch_moved_to_trash_comes_back_whole_with_undo() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    app.press("id:pane-mailbox >> role:button[Move to Trash]")
+        .unwrap();
+    app.wait_for("Moved 2 messages to Trash").unwrap();
+    assert!(!app.shows("role:button[View]"));
+    wait_for_empty(&mut app);
+    app.press("role:button[Undo]").unwrap();
+    wait_for_inbox(&mut app);
+    app.wait_for_gone("Moved 2 messages to Trash", GONE)
+        .unwrap();
+}
+
+#[test]
+fn the_palette_leaves_a_message_under_a_dialog_alone() {
+    const TO_TRASH: &str = "role:option[Move to Trash]";
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(&format!("id:pane-mailbox >> text:{SECOND}"))
+        .unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.type_text("text:Type a command", "Move to Trash")
+        .unwrap();
+    app.wait_for(TO_TRASH).unwrap();
+    app.press_key("escape").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(TO_TRASH, GONE).unwrap();
+
+    app.press("role:button[New tag]").unwrap();
+    app.wait_for("role:button[Create tag]").unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.type_text("text:Type a command", "Move to Trash")
+        .unwrap();
+    app.settle();
+    assert!(!app.screen().matches(TO_TRASH).unwrap());
+}
+
+#[test]
+fn a_filter_that_hides_every_row_says_so_and_offers_the_way_back() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press("role:button[/^Starred/]").unwrap();
+    app.wait_for("No starred messages").unwrap();
+    app.press("role:button[Show all messages]").unwrap();
+    wait_for_inbox(&mut app);
 }
 
 fn wait_for_empty(app: &mut Headless) {
@@ -682,6 +783,7 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     select_both(&mut app);
     choose(&mut app, "Copy to…");
     app.press("role:option[Research]").unwrap();
+    app.wait_for("Copied 2 messages to “Research”").unwrap();
     app.wait_for(SELECT).unwrap();
     wait_for_inbox(&mut app);
     app.press("role:button[owner@example.org]").unwrap();
@@ -819,8 +921,7 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
     app.wait_for_gone(FIRST, Duration::from_secs(3)).unwrap();
     app.type_text("label:Search mail", "survey").unwrap();
     app.submit("label:Search mail").unwrap();
-    app.wait_for("owner@example.org · up to 100 results")
-        .unwrap();
+    app.wait_for("On this device · owner@example.org").unwrap();
     app.wait_for(FIRST).unwrap();
     assert!(!app.screen().shows("Quarterly survey"));
     app.press("role:button[All accounts]").unwrap();
@@ -828,7 +929,7 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
     app.wait_for("role:tab[Inbox]").unwrap();
     app.type_text("label:Search mail", "survey").unwrap();
     app.submit("label:Search mail").unwrap();
-    app.wait_for("On this device · up to 100 results").unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
     app.wait_for(FIRST).unwrap();
     app.wait_for("Quarterly survey").unwrap();
     assert!(
@@ -841,6 +942,63 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
             .matches("id:pane-mailbox >> text:owner@example.org")
             .unwrap()
     );
+}
+
+#[test]
+fn a_search_pages_through_every_match() -> Result<(), String> {
+    const MORE: &str = "id:pane-mailbox >> role:button[Load more]";
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let other = account(&mut db, "gallery@example.org");
+        let inbox = folder(&mut db, other, MailboxRole::Inbox, "INBOX");
+        let messages = (1..=130)
+            .map(|uid| message(uid, &format!("Gallery {uid:03}"), "Opening hours.", true))
+            .collect();
+        db.insert_messages(inbox, messages).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Gallery 130")?;
+    app.type_text("label:Search mail", "gallery")?;
+    app.submit("label:Search mail")?;
+    app.wait_for("On this device · all accounts")?;
+    for _ in 0..5 {
+        app.wait_until("a settled page", GONE, |screen| {
+            screen.enabled(MORE) == Ok(true) || screen.matches(MORE) == Ok(false)
+        })?;
+        if !app.screen().matches(MORE)? {
+            break;
+        }
+        app.press(MORE)?;
+    }
+    app.wait_for_gone(MORE, GONE)?;
+    app.scroll("id:pane-mailbox >> text:Gallery 130", px(20_000.0))?;
+    app.wait_for("id:pane-mailbox >> text:Gallery 001")
+}
+
+#[test]
+fn a_dialog_left_behind_in_mail_does_not_block_a_message_tab() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press("role:button[Switch to list layout]")?;
+    app.press(&format!("id:pane-mailbox >> text:{SECOND}"))?;
+    app.wait_for(&format!("role:tab[{SECOND}]"))?;
+    app.press("role:tab[Mail] >> nth=0")?;
+    app.press("role:button[New tag]")?;
+    app.press_key("Meta+,")?;
+    app.wait_for("role:tab[Accounts]")?;
+    app.press(&format!("role:tab[{SECOND}]"))?;
+    app.wait_for("Results from night two.")?;
+    app.press_key("backspace")?;
+    app.wait_for_gone(&format!("role:tab[{SECOND}]"), GONE)?;
+    app.wait_for_gone(SECOND, GONE)?;
+    // Back in Mail its dialog shows again, and holds the receipt until it
+    // closes.
+    app.press("role:button[Cancel]")?;
+    app.wait_for("Moved to Trash")
 }
 
 #[test]
@@ -894,7 +1052,7 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     app.wait_for("Departing survey").unwrap();
     app.type_text("label:Search mail", "survey").unwrap();
     app.submit("label:Search mail").unwrap();
-    app.wait_for("On this device · up to 100 results").unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
     app.wait_for("Departing survey").unwrap();
     app.press(SENT).unwrap();
     app.wait_for("Unrelated delivery").unwrap();
@@ -916,7 +1074,7 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     assert!(!app.screen().matches("Departing survey").unwrap());
     app.type_text("label:Search mail", "survey").unwrap();
     app.submit("label:Search mail").unwrap();
-    app.wait_for("On this device · up to 100 results").unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
     wait_for_inbox(&mut app);
     assert!(!app.screen().matches("Departing survey").unwrap());
 }

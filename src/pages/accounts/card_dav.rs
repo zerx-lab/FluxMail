@@ -162,6 +162,22 @@ impl Feedback {
     }
 }
 
+#[derive(Default)]
+struct Edits {
+    url: bool,
+    username: bool,
+}
+
+impl Edits {
+    // An explicitly cleared field is still an edit.
+    fn prefill(&self, saved: &CardDavSettings) -> (Option<String>, Option<String>) {
+        (
+            (!self.url).then(|| saved.url.clone()),
+            (!self.username).then(|| saved.username.clone().unwrap_or_default()),
+        )
+    }
+}
+
 pub(super) fn card_dav_dialog(
     store: Store,
     account: ReadSignal<Account>,
@@ -178,34 +194,31 @@ pub(super) fn card_dav_dialog(
     let password = signal(String::new());
     let work = signal(Work::Idle);
     let feedback = signal(None::<Feedback>);
-    let filled = signal(false);
+    let edits = stored(Edits::default());
 
-    // Load the kept settings once and fill the fields; later changes arrive
-    // as `Event::CardDavChanged` in `state`.
+    // A newer CardDavChanged event supersedes the initial snapshot.
     let owner = Owner::current();
     spawn(async move {
         let result = store.card_dav(id).await;
-        if !owner.is_live() {
+        if !owner.is_live()
+            || !state.with_untracked(|current| matches!(current, CardDavState::Loading))
+        {
             return;
         }
         match result {
-            Ok(settings) => {
-                if !filled.with_untracked(|filled| *filled) {
-                    if let Some(settings) = &settings {
-                        url.set(settings.url.clone());
-                        username.set(settings.username.clone().unwrap_or_default());
+            Ok(settings) => batch(|| {
+                if let Some(saved) = &settings {
+                    let (server, login) = edits.with(|edits| edits.prefill(saved));
+                    if let Some(server) = server {
+                        url.set(server);
                     }
-                    filled.set(true);
+                    if let Some(login) = login {
+                        username.set(login);
+                    }
                 }
-                if state.with_untracked(|current| matches!(current, CardDavState::Loading)) {
-                    state.set(CardDavState::Ready(settings));
-                }
-            }
-            Err(message) => {
-                if state.with_untracked(|current| matches!(current, CardDavState::Loading)) {
-                    state.set(CardDavState::Failed(message));
-                }
-            }
+                state.set(CardDavState::Ready(settings));
+            }),
+            Err(message) => state.set(CardDavState::Failed(message)),
         }
     });
 
@@ -245,6 +258,10 @@ pub(super) fn card_dav_dialog(
                 .await
             {
                 Ok(Some(settings)) if owner.is_live() => batch(|| {
+                    edits.replace(Edits {
+                        url: true,
+                        username: true,
+                    });
                     url.set(settings.url);
                     username.set(settings.username.unwrap_or_default());
                     feedback.set(Some(Feedback::Note("accounts.card_dav.found")));
@@ -371,7 +388,6 @@ pub(super) fn card_dav_dialog(
         }
     };
     let title = move || nsh_core::t!("accounts.card_dav.title");
-    let compact = ui::is_compact();
     let form = ui::dialog_body()
         .gap_4()
         .child(ui::note(address))
@@ -390,7 +406,10 @@ pub(super) fn card_dav_dialog(
             ui::text_field("accounts.card_dav.url", url)
                 .placeholder("accounts.card_dav.url_placeholder")
                 .disabled(busy)
-                .on_edit(edited)
+                .on_edit(move || {
+                    edits.with(|edits| edits.url = true);
+                    edited();
+                })
                 .on_submit(submit_url),
         )
         .child(
@@ -398,7 +417,10 @@ pub(super) fn card_dav_dialog(
                 .placeholder_value(move || login.clone())
                 .optional()
                 .disabled(busy)
-                .on_edit(edited),
+                .on_edit(move || {
+                    edits.with(|edits| edits.username = true);
+                    edited();
+                }),
         )
         .child(
             ui::text_field("accounts.card_dav.password", password)
@@ -459,18 +481,38 @@ pub(super) fn card_dav_dialog(
     ui::modal(
         title,
         ui::DIALOG_WIDTH,
-        if compact {
-            ModalPlacement::Fill
-        } else {
-            ModalPlacement::Center
-        },
+        ModalPlacement::Adaptive,
         dismiss,
         view()
-            .when(compact, |content| content.flex_1().min_h(px(0.0)))
-            .when(!compact, |content| {
-                content.h(move || px((window().height.0 - 48.0).clamp(0.0, 640.0)))
-            })
+            .min_h(px(0.0))
+            .style_when(ui::is_compact, |s| s.flex_1())
+            .style_when(
+                || !ui::is_compact(),
+                |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 640.0))),
+            )
             .child(ui::dialog_header(title, dismiss))
             .child(body),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_settings_only_fill_untouched_fields() {
+        let saved = CardDavSettings {
+            url: "https://dav.example.org".into(),
+            username: Some("ada".into()),
+        };
+        let mut edits = Edits {
+            url: true,
+            username: false,
+        };
+        assert_eq!(edits.prefill(&saved), (None, Some("ada".into())));
+        edits.username = true;
+        assert_eq!(edits.prefill(&saved), (None, None));
+        edits.url = false;
+        assert_eq!(edits.prefill(&saved), (Some(saved.url.clone()), None));
+    }
 }

@@ -11,12 +11,13 @@ use fluxmail_proto::{
     Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole, MessageScope,
 };
 use nsh_base::ColumnVisibility;
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 
 use super::{
     confirm_remove_account,
     mail_list::{
-        ensure_mail_workspace, mail_list_surface, provide_mail_workspace, split_reader_surface,
+        MailWorkspace, ensure_mail_workspace, mail_list_surface, provide_mail_workspace,
+        split_reader_surface,
     },
     mail_reader::mail_reader_surface,
     tasks::outbox_dialog,
@@ -59,8 +60,16 @@ fn mail_view() -> impl IntoElement {
         is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
     let ws = provide_mail_workspace(layout);
     let outbox = ws.outbox;
-    effect(move || nav.set_outbox_dialog_open(outbox.get()));
+    // Behind another tab the dialog is hidden and holds no keys.
+    effect(move || nav.set_outbox_dialog_open(outbox.get() && nav.active() == Tab::Mail));
     cleanup(move || nav.set_outbox_dialog_open(false));
+    if !is_desktop() {
+        let over = super::provide_over_pages();
+        effect(move || {
+            ui::is_compact();
+            untracked(|| nav.fit_columns(ws.selected.with(Option::is_some), over.open()));
+        });
+    }
     let columns = if let Some(layout) = layout {
         ui::desktop_mail_columns(
             layout,
@@ -82,8 +91,55 @@ fn mail_view() -> impl IntoElement {
         .flex_1()
         .min_h(px(0.0))
         .child(columns)
+        .child((os() == Os::Android).then(|| column_back(nav, ws)))
         .child(outbox_dialog(ws.outbox))
         .child(labels::dialogs(store))
+}
+
+/// Android's Back through a phone's columns: the reader, the list, the
+/// sidebar, then out of the app. It listens only while the column in front
+/// has one to go back to, so Back leaves from the sidebar and stays with
+/// the pages, dialogs and composer over the mail.
+fn column_back(nav: Nav, ws: MailWorkspace) -> impl IntoElement {
+    let over = super::provide_over_pages();
+    let book = super::contacts::provide_book();
+    when(
+        move || {
+            ui::is_compact()
+                && matches!(
+                    nav.columns(),
+                    ColumnVisibility::DetailOnly | ColumnVisibility::DoubleColumn
+                )
+                && !over.open()
+                && nav.standalone_page().is_none()
+                && !nav.modal_owns_keyboard()
+                && !book.editing()
+        },
+        move || {
+            on_back_press(move || {
+                untracked(|| match nav.columns() {
+                    ColumnVisibility::DetailOnly => nav.show_message_list(),
+                    _ => ws.list.back_to_mailboxes(nav),
+                });
+                true
+            });
+            view()
+        },
+    )
+}
+
+/// Keeps notices above the sidebar's footer while the sidebar is the one
+/// column a phone shows: `height` is the footer's.
+fn footer_clearance(store: Store, nav: Nav, height: Signal<f32>) -> impl IntoElement {
+    let over = super::provide_over_pages();
+    when(
+        move || ui::is_compact() && nav.columns() == ColumnVisibility::All && !over.open(),
+        move || {
+            let keep_clear = store.notifications().pin_bottom_bar();
+            effect(move || keep_clear(height.get()));
+            view()
+        },
+    )
 }
 
 /// The extension workspaces off the desktops, where the activity rail's
@@ -269,12 +325,18 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let pane = if is_desktop() {
         pane
     } else {
+        let height = signal(0.0_f32);
         pane.footer(
-            view().p_2().child(super::contacts::mobile_button()).child(
-                ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
-                    .justify_start()
-                    .on_press(move || nav.open_settings_home()),
-            ),
+            view()
+                .p_2()
+                .on_layout(move |bounds: &Bounds<Points>| height.set(bounds.size.height.0))
+                .child(super::contacts::mobile_button())
+                .child(
+                    ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
+                        .justify_start()
+                        .on_press(move || nav.open_settings_home()),
+                )
+                .child(footer_clearance(store, nav, height)),
         )
         .over(super::settings::compact_over_pages())
     };
@@ -384,8 +446,6 @@ fn account_section(
         )
     };
     let actions = move || account_actions(store, nav, account, FolderManagement(managing));
-    let menu =
-        ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name)).children(actions());
     let folders = move || {
         let mut folders = store.account_folders(account_id);
         folders.retain(visible_in_sidebar);
@@ -420,6 +480,8 @@ fn account_section(
         ))
     };
     if rail {
+        let menu =
+            ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name)).children(actions());
         return view()
             .child(ui::sidebar_heading(label, Some(menu.into_element())))
             .child(items());
@@ -454,35 +516,8 @@ fn account_section(
     .child(ui::count_badge(std::rc::Rc::new(account_unread)))
     .child(chevron)
     .on_press(move || nav.select_mail_account(account_id));
-    let head = if desktop {
-        let actions_slot = ui::settle(
-            view()
-                .absolute()
-                .top(px(0.0))
-                .bottom(px(0.0))
-                .right(px(4.0))
-                .justify_center()
-                .opacity(0.0)
-                .group_hover(|s| s.opacity(1.0))
-                .group_focus_within(|s| s.opacity(1.0))
-                .focus_within(|s| s.opacity(1.0)),
-            reduced,
-        )
-        .child(menu);
-        view()
-            .relative()
-            .group()
-            .child(ui::context_menu(row).children(actions()))
-            .child(actions_slot)
-    } else {
-        view()
-            .flex_row()
-            .items_center()
-            .child(ui::context_menu(row).flex_1().children(actions()))
-            .child(menu)
-    };
     view()
-        .child(head)
+        .child(ui::sidebar_row_with_menu(row, name, actions))
         .child(when(expanded, move || items().ps_3()))
 }
 
@@ -492,7 +527,7 @@ fn gmail_row(
     selected: Memo<Option<MailboxId>>,
     all: MailboxId,
     filter: GmailView,
-) -> impl IntoElement {
+) -> AnyElement {
     let glyph = match filter {
         GmailView::Archive => Icon::Archive,
         GmailView::Important => Icon::CircleAlert,
@@ -507,8 +542,13 @@ fn gmail_row(
         selected.get() == Some(all) && nav.gmail_view() == Some(filter)
     })
     .on_press(move || nav.select_folder_view(all, Some(filter)));
+    if filter == GmailView::Archive {
+        return row.into_element();
+    }
     let scope = MessageScope::Gmail { all, view: filter };
-    ui::context_menu(row).child(super::mark_all_read_item(store, move || vec![scope]))
+    ui::context_menu(row)
+        .child(super::mark_all_read_item(store, move || vec![scope]))
+        .into_element()
 }
 
 fn gmail_categories(
@@ -517,12 +557,18 @@ fn gmail_categories(
     selected: Memo<Option<MailboxId>>,
     all: MailboxId,
 ) -> impl IntoElement {
-    let expanded = signal(
-        selected.get_untracked() == Some(all)
-            && nav
-                .gmail_view()
-                .is_some_and(|filter| filter != GmailView::Archive),
-    );
+    let expanded = signal(false);
+    let category = computed(move || {
+        nav.gmail_view()
+            .filter(|filter| selected.get() == Some(all) && *filter != GmailView::Archive)
+    });
+    // Going to a category, from the list's chips too, shows its row. Leaving
+    // closes nothing the person opened.
+    effect(move || {
+        if category.get().is_some() {
+            expanded.set(true);
+        }
+    });
     view()
         .child(
             ui::sidebar_row(Icon::List, tr("mail.gmail.categories"), || false)
@@ -555,6 +601,23 @@ fn folder_item(
     current: Memo<Option<MailboxId>>,
     folder: ReadSignal<Folder>,
 ) -> impl IntoElement {
+    // The server, or the choice of an archive folder, can change its role.
+    let incoming =
+        computed(move || folder.with(|folder| crate::store::folders::holds_incoming(folder.role)));
+    dynamic(move || {
+        let incoming = incoming.get();
+        untracked(move || folder_row(store, nav, current, folder, incoming))
+    })
+}
+
+/// `incoming`: it holds mail that can be marked read as a whole.
+fn folder_row(
+    store: Store,
+    nav: Nav,
+    current: Memo<Option<MailboxId>>,
+    folder: ReadSignal<Folder>,
+    incoming: bool,
+) -> AnyElement {
     let id = move || folder.with(|folder| folder.id);
     let unread = move || folder.with(|folder| folder.unread);
     let glyph = computed(move || folder.with(|folder| folder_glyph(folder.role)));
@@ -579,7 +642,12 @@ fn folder_item(
     .accessibility_value(move || ui::unread_value(unread()))
     .child(ui::count_badge(std::rc::Rc::new(unread)))
     .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)));
-    ui::context_menu(row).child(super::mark_all_read_item(store, move || {
-        vec![MessageScope::Mailbox(id())]
-    }))
+    if !incoming {
+        return row.into_element();
+    }
+    ui::context_menu(row)
+        .child(super::mark_all_read_item(store, move || {
+            vec![MessageScope::Mailbox(id())]
+        }))
+        .into_element()
 }

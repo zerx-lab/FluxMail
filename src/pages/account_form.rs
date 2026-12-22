@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 use super::server_settings::{Feedback, Fields, server_sections};
 use crate::{
     i18n::tr,
-    store::{AddMethod, Message, Store},
+    store::{AccountSetup, AddMethod, Attempt, Message, SetupEnd, Store},
     ui::{self, Icon, Variant},
 };
 
@@ -57,36 +57,126 @@ fn field_message(feedback: Feedback) -> Message {
     }
 }
 
-/// The form's draft, shared by both steps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Idle,
+    /// Looking up the servers of the address.
+    Finding,
+    /// Adding the account: until it is signed in, the person can cancel.
+    SigningIn,
+}
+
+/// The form's draft, shared by both steps and by the dialog, which asks it
+/// before closing.
 #[derive(Clone, Copy)]
-struct Draft {
+pub(super) struct Draft {
+    owner: Owner,
     store: Store,
     method: AddMethod,
     name: Signal<String>,
     address: Signal<String>,
     /// The address the second step adds, as checked by the first.
     checked: Signal<Option<EmailAddress>>,
+    /// What the last lookup for `checked` found.
+    discovered: Stored<Vec<ServerSettings>>,
     servers: Fields,
     /// The second step, or `None` on the first.
     setup: Signal<Option<Setup>>,
     /// Whether the password servers show under their summary.
     servers_open: Signal<bool>,
     error: Signal<Option<Message>>,
-    busy: Signal<bool>,
+    work: Signal<Work>,
+    /// The running sign-in, while `work` is [`Work::SigningIn`].
+    attempt: Stored<Option<Attempt>>,
+    /// Whether the question about discarding the draft is open.
+    asking: Stored<bool>,
     /// Whether the step coming in slides from the end (forward) or from
     /// the start (back).
     forward: Stored<bool>,
 }
 
 impl Draft {
+    /// An empty draft that lives as long as the current owner.
+    pub(super) fn new(store: Store, method: AddMethod) -> Self {
+        Self {
+            owner: Owner::current(),
+            store,
+            method,
+            name: signal(String::new()),
+            address: signal(String::new()),
+            checked: signal(None),
+            discovered: stored(Vec::new()),
+            servers: Fields::blank(),
+            setup: signal(None),
+            servers_open: signal(false),
+            error: signal(None),
+            work: signal(Work::Idle),
+            attempt: stored(None),
+            asking: stored(false),
+            forward: stored(true),
+        }
+    }
+
+    fn busy(self) -> bool {
+        self.work.get() != Work::Idle
+    }
+
     fn edited(self) {
         self.error.set(None);
+    }
+
+    /// Whether closing loses something typed. The servers only show once an
+    /// address was checked.
+    fn dirty(self) -> bool {
+        let typed = |field: Signal<String>| field.with_untracked(|text| !text.trim().is_empty());
+        typed(self.name) || typed(self.address) || self.checked.with_untracked(Option::is_some)
+    }
+
+    /// Ends the running sign-in; `finish` then frees the form.
+    fn cancel(self) {
+        if let Some(attempt) = self.attempt.get() {
+            self.store.cancel_setup(&attempt);
+        }
+    }
+
+    /// Runs `dismiss`, which closes the dialog: at once during a sign-in,
+    /// which it ends, or with nothing typed; otherwise once the person
+    /// agrees to lose the draft.
+    pub(super) fn close(self, dismiss: impl Fn() + 'static) {
+        if self.work.get_untracked() == Work::SigningIn {
+            self.cancel();
+            dismiss();
+            return;
+        }
+        if !self.dirty() {
+            dismiss();
+            return;
+        }
+        if self.asking.replace(true) {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let answer = ui::confirm_destructive(
+                    nsh_core::t!("accounts.add.discard_title"),
+                    "accounts.add.discard_hint",
+                    "accounts.add.discard",
+                )
+                .await;
+                self.asking.replace(false);
+                match answer {
+                    Ok(true) => dismiss(),
+                    Ok(false) => {}
+                    Err(message) => self.error.set(Some(message)),
+                }
+            });
+        });
     }
 
     /// The first step's commit: Google signs in at once; any other address
     /// looks up its servers and goes on to the second step.
     fn proceed(self, on_added: Rc<dyn Fn()>) {
-        if self.busy.get_untracked() {
+        if self.work.get_untracked() != Work::Idle {
             return;
         }
         let address = match EmailAddress::parse(&self.address.get_untracked()) {
@@ -100,33 +190,41 @@ impl Draft {
             self.error.set(Some(Message::Conflict));
             return;
         }
-        batch(|| {
-            self.error.set(None);
-            self.busy.set(true);
-        });
-        let owner = Owner::current();
-        let store = self.store;
         if self.method.uses_gmail(&address) {
-            let display_name = self.name.get_untracked();
-            store.run_operation(async move {
-                let result = store
-                    .add_account(&display_name, address.as_str(), AddMethod::Gmail)
-                    .await;
-                self.finish(owner, result, on_added);
-            });
+            self.sign_in(address, AccountSetup::Gmail, on_added);
             return;
         }
+        batch(|| {
+            self.error.set(None);
+            self.work.set(Work::Finding);
+        });
+        let store = self.store;
         store.run_operation(async move {
             let found = store.discover_server_settings(address.clone()).await;
-            if !owner.is_live() {
+            if !self.owner.is_live() {
                 return;
             }
             batch(|| {
-                self.busy.set(false);
-                self.servers.reset(address.as_str());
+                self.work.set(Work::Idle);
+                // The same address keeps what the person typed or changed,
+                // unless the lookup now finds something else.
+                let same = self
+                    .checked
+                    .with_untracked(|checked| checked.as_ref() == Some(&address));
+                if !same {
+                    self.servers.reset(address.as_str());
+                    self.discovered.replace(Vec::new());
+                }
                 let setup = match found {
                     Ok(found) => {
-                        let prefilled = self.servers.prefill_found(&found);
+                        let prefilled = if self.discovered.with(|known| *known == found) {
+                            Fields::can_prefill(&found)
+                        } else {
+                            self.servers.prefill_found(&found)
+                        };
+                        if prefilled {
+                            self.discovered.replace(found.clone());
+                        }
                         match found.into_iter().next() {
                             Some(best) if signs_in_itself(&best) => Setup::Provider {
                                 settings: best,
@@ -143,7 +241,7 @@ impl Draft {
                         }
                     }
                     Err(message) => {
-                        log::warn!("cannot look up the servers of a new account: {message:?}");
+                        store.report("notifications.find_servers", message);
                         Setup::Servers {
                             note: "accounts.add.lookup_failed",
                             found: false,
@@ -171,9 +269,21 @@ impl Draft {
         });
     }
 
+    /// Leaves the provider's own sign-in for password servers, shown open.
+    fn set_up_by_hand(self, prefilled: bool) {
+        batch(|| {
+            self.edited();
+            self.show(Setup::Servers {
+                note: "accounts.add.manual_note",
+                found: prefilled,
+            });
+            self.servers_open.set(true);
+        });
+    }
+
     /// The second step's commit: adds the account with its servers.
     fn add(self, on_added: Rc<dyn Fn()>) {
-        if self.busy.get_untracked() {
+        if self.work.get_untracked() != Work::Idle {
             return;
         }
         let (Some(setup), Some(address)) =
@@ -215,60 +325,63 @@ impl Draft {
                 return;
             }
         };
+        self.sign_in(
+            address,
+            AccountSetup::Servers { settings, secret },
+            on_added,
+        );
+    }
+
+    fn sign_in(self, address: EmailAddress, setup: AccountSetup, on_added: Rc<dyn Fn()>) {
+        let attempt = Attempt::new(address);
+        self.attempt.replace(Some(attempt.clone()));
         batch(|| {
             self.error.set(None);
-            self.busy.set(true);
+            self.work.set(Work::SigningIn);
         });
         let display_name = self.name.get_untracked();
-        let owner = Owner::current();
         let store = self.store;
         store.run_operation(async move {
-            let result = store
-                .add_account_with_servers(&display_name, address, settings, secret)
-                .await;
-            self.finish(owner, result, on_added);
+            let result = store.add_account(&display_name, setup, &attempt).await;
+            self.finish(result, on_added);
         });
     }
 
     /// Closes the form on success; a refusal stays in the form while it is
-    /// open, and becomes a notification once it closed.
-    fn finish(self, owner: Owner, result: Result<(), Message>, on_added: Rc<dyn Fn()>) {
-        batch(|| match result {
-            Ok(()) if owner.is_live() => {
-                self.busy.set(false);
-                on_added();
+    /// open, and becomes a notification once it is gone. Cancelling says
+    /// nothing.
+    fn finish(self, result: Result<SetupEnd, Message>, on_added: Rc<dyn Fn()>) {
+        if !self.owner.is_live() {
+            if let Err(message) = result {
+                self.store.report("notifications.add_account", message);
             }
-            Ok(()) => {}
-            Err(message) if owner.is_live() => {
-                self.busy.set(false);
-                self.error.set(Some(message));
+            return;
+        }
+        self.attempt.replace(None);
+        batch(|| {
+            self.work.set(Work::Idle);
+            match result {
+                Ok(SetupEnd::Added) => on_added(),
+                Ok(SetupEnd::Cancelled) => {}
+                Err(message) => {
+                    // The username to check is among the folded servers.
+                    if message == Message::Label("accounts.server.refused") {
+                        self.servers_open.set(true);
+                    }
+                    self.error.set(Some(message));
+                }
             }
-            Err(message) => self.store.report("notifications.add_account", message),
         });
     }
 }
 
-/// The form owns its draft and error. Only a successful add runs
-/// `on_added`; `on_back` returns to the choice of how to add it.
-pub(crate) fn account_form(
-    store: Store,
-    method: AddMethod,
+/// The form of `draft`. Only a successful add runs `on_added`; `on_back`
+/// returns to the choice of how to add it.
+pub(super) fn account_form(
+    draft: Draft,
     on_back: impl Fn() + Copy + 'static,
     on_added: Rc<dyn Fn()>,
 ) -> impl IntoElement {
-    let draft = Draft {
-        store,
-        method,
-        name: signal(String::new()),
-        address: signal(String::new()),
-        checked: signal(None),
-        servers: Fields::blank(),
-        setup: signal(None),
-        servers_open: signal(false),
-        error: signal(None),
-        busy: signal(false),
-        forward: stored(true),
-    };
     let reduced = reduce_motion();
     dynamic(move || {
         let content = match draft.setup.get() {
@@ -293,13 +406,26 @@ fn on_press(action: &Rc<dyn Fn()>) -> impl Fn() + 'static {
     move || action()
 }
 
+/// The step's way out: back, or ending the sign-in while one runs.
+fn leave_button(draft: Draft, on_back: impl Fn() + Copy + 'static) -> impl IntoElement {
+    when(
+        move || draft.work.get() == Work::SigningIn,
+        move || ui::button(Variant::Ghost, tr("common.cancel")).on_press(move || draft.cancel()),
+    )
+    .otherwise(move || {
+        ui::icon_label_button(Variant::Ghost, Icon::Back, tr("nav.back"))
+            .disabled(move || draft.busy())
+            .on_press(on_back)
+    })
+}
+
 /// The address and the name to send as.
 fn address_step(
     draft: Draft,
-    on_back: impl Fn() + 'static,
+    on_back: impl Fn() + Copy + 'static,
     on_added: Rc<dyn Fn()>,
 ) -> impl IntoElement {
-    let busy = move || draft.busy.get();
+    let busy = move || draft.busy();
     let edited = move || draft.edited();
     let proceed: Rc<dyn Fn()> = Rc::new(move || draft.proceed(Rc::clone(&on_added)));
     let (hint, commit) = match draft.method {
@@ -336,11 +462,7 @@ fn address_step(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    ui::icon_label_button(Variant::Ghost, Icon::Back, tr("nav.back"))
-                        .disabled(busy)
-                        .on_press(on_back),
-                )
+                .child(leave_button(draft, on_back))
                 .child(
                     ui::button(Variant::Primary, tr(commit))
                         .busy(busy)
@@ -391,7 +513,7 @@ fn identity(draft: Draft) -> impl IntoElement {
 /// Everything the account still needs, asked at once; the fields scroll
 /// while the error and the actions stay in reach under them.
 fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl IntoElement {
-    let busy = move || draft.busy.get();
+    let busy = move || draft.busy();
     let edited = move || draft.edited();
     let add: Rc<dyn Fn()> = Rc::new(move || draft.add(Rc::clone(&on_added)));
     let password = |label: &'static str| {
@@ -442,20 +564,7 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
                 ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("accounts.add.manual"))
                     .self_start()
                     .disabled(busy)
-                    .on_press(move || {
-                        draft.edited();
-                        draft.show(if prefilled {
-                            Setup::Servers {
-                                note: "accounts.add.found",
-                                found: true,
-                            }
-                        } else {
-                            Setup::Servers {
-                                note: "accounts.add.not_found",
-                                found: false,
-                            }
-                        });
-                    });
+                    .on_press(move || draft.set_up_by_hand(prefilled));
             match auth {
                 Auth::OAuth2(_) => (
                     "accounts.add.browser",
@@ -512,11 +621,7 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            ui::icon_label_button(Variant::Ghost, Icon::Back, tr("nav.back"))
-                                .disabled(busy)
-                                .on_press(move || draft.back()),
-                        )
+                        .child(leave_button(draft, move || draft.back()))
                         .child(
                             ui::button(Variant::Primary, tr(commit))
                                 .busy(busy)

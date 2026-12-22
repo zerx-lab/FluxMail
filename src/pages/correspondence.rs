@@ -15,7 +15,7 @@ use super::{
 use crate::{
     i18n::tr,
     nav::{MailPage, MailRoute, Nav, Tab, ensure_nav},
-    store::{Message, Store, use_store},
+    store::{Message, Store, provide_surface_shown, use_store},
     ui::{self, ButtonSize, FilterTab, Icon, PaneSurface, Variant},
 };
 
@@ -97,8 +97,9 @@ pub(super) fn correspondence(
                 })
             },
         ))
+        // A failed refresh keeps the rows it had, and says so under them.
         .child(when(
-            move || rows.with(Vec::is_empty),
+            move || rows.with(Vec::is_empty) || recent.with_error(|error| error.is_some()),
             move || {
                 dynamic(move || {
                     if recent.loading() {
@@ -145,6 +146,7 @@ pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoEleme
                     nav.standalone_page() != Some(key)
                 }
             };
+            provide_surface_shown(move || !hidden());
             let back = move || {
                 ui::sized_icon_label_button(
                     Variant::Ghost,
@@ -468,10 +470,19 @@ fn message(store: Store, nav: Nav, key: u64, id: MessageId) -> impl IntoElement 
     let unavailable = move || summary.with_error(|error| error == Some(&Message::NotFound));
     let selected = computed(move || summary.with(|loaded| loaded.cloned()));
     let departure = move || nav.close_mail_page(key);
+    let in_front = move || {
+        if is_desktop() {
+            nav.active() == Tab::MailPage(key)
+        } else {
+            nav.standalone_page() == Some(key)
+        }
+    };
     view().flex_1().min_h(px(0.0)).child(
         when(
             move || !unavailable() && selected.with(Option::is_some),
-            move || standalone_message_reader(store, nav, selected, id, departure),
+            move || {
+                standalone_message_reader(store, nav, selected, id, in_front, in_front, departure)
+            },
         )
         .otherwise(move || {
             dynamic(move || {

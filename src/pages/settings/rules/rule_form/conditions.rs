@@ -192,6 +192,15 @@ impl Line {
         self.key
     }
 
+    /// Raw editor state, including incomplete values. The validation binding
+    /// subscribes to the text in place; only a discard check needs a copy.
+    pub(super) fn inputs(self) -> (impl PartialEq, [Signal<String>; 3]) {
+        (
+            (self.kind.get(), self.how.get(), self.negate.get()),
+            [self.header, self.text, self.amount],
+        )
+    }
+
     pub(super) fn value(&self) -> Result<RuleCondition, &'static str> {
         use RuleCondition as Condition;
         let negated = self.negate.get_untracked();

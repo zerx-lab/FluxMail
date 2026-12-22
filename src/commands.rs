@@ -12,14 +12,90 @@ use nsh_core::{
 
 use crate::{
     extensions::{ExtensionId, Extensions},
-    nav::{AddStep, Mailbox, Nav, SettingsSection, Tab},
+    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab},
     store::{Preferences, Residency, ThemeMode},
     ui::UiLabel,
 };
 
+/// What a command does to the message being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MessageAction {
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    Move,
+    Delete,
+    ToggleRead,
+    ToggleStar,
+}
+
+impl MessageAction {
+    const ALL: [Self; 8] = [
+        Self::Reply,
+        Self::ReplyAll,
+        Self::Forward,
+        Self::Archive,
+        Self::Move,
+        Self::Delete,
+        Self::ToggleRead,
+        Self::ToggleStar,
+    ];
+
+    /// Its locale key while no message says which way it goes.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reply => "mail.reader.reply",
+            Self::ReplyAll => "mail.reader.reply_all",
+            Self::Forward => "mail.reader.forward",
+            Self::Archive => "mail.reader.archive",
+            Self::Move => "mail.reader.move",
+            Self::Delete => "mail.reader.trash",
+            Self::ToggleRead => "mail.reader.mark_read",
+            Self::ToggleStar => "mail.reader.star",
+        }
+    }
+
+    /// Its key chord (`keymap` notation), which its button's tooltip names.
+    pub(crate) fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Reply => Some("mod+r"),
+            Self::ReplyAll => Some("mod+shift+r"),
+            Self::Forward => Some("mod+shift+f"),
+            Self::Archive => Some("mod+e"),
+            Self::Move => None,
+            Self::Delete => Some("backspace"),
+            Self::ToggleRead => Some("mod+shift+u"),
+            Self::ToggleStar => Some("mod+shift+l"),
+        }
+    }
+
+    /// Whether it changes the message, which its keys never do while the
+    /// person types.
+    pub(crate) fn changes_message(self) -> bool {
+        !matches!(self, Self::Reply | Self::ReplyAll | Self::Forward)
+    }
+
+    /// Other chords people know it by.
+    pub(crate) fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Delete => &["delete", "mod+backspace"],
+            _ => &[],
+        }
+    }
+}
+
 /// A command of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Command {
+    /// Writes a new message.
+    Compose,
+    /// Acts on the message being read.
+    Message(MessageAction),
+    /// Puts the focus in the mail list's search field.
+    SearchMail,
+    /// Asks the servers of the mail shown for new messages.
+    SyncMail,
     /// Shows a mailbox in the mail.
     GoTo(Mailbox),
     /// Opens the contacts' tab.
@@ -49,6 +125,7 @@ pub(crate) enum Command {
 /// A group of the palette, in its order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Group {
+    Mail,
     GoTo,
     Accounts,
     Settings,
@@ -59,7 +136,8 @@ pub(crate) enum Group {
 
 impl Group {
     #[cfg(test)]
-    pub(crate) const ALL: [Group; 6] = [
+    pub(crate) const ALL: [Group; 7] = [
+        Group::Mail,
         Group::GoTo,
         Group::Accounts,
         Group::Settings,
@@ -71,6 +149,7 @@ impl Group {
     /// The locale key of its heading.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Group::Mail => "command.group.mail",
             Group::GoTo => "command.group.go_to",
             Group::Accounts => "command.group.accounts",
             Group::Settings => "command.group.settings",
@@ -90,6 +169,86 @@ pub(crate) struct Context {
     /// The main window's owner; `None` in a tree that does not own it.
     pub(crate) residency: Option<Residency>,
     pub(crate) panes: Panes,
+    pub(crate) mail: MailTargets,
+}
+
+/// A reader the message commands act through.
+#[derive(Clone)]
+pub(crate) struct MessageTarget {
+    /// Whether the person reads in it now (tracked).
+    pub(crate) in_front: Rc<dyn Fn() -> bool>,
+    /// The locale key naming an action as it applies now; `None` while it
+    /// does not (tracked).
+    pub(crate) label: Rc<dyn Fn(MessageAction) -> Option<&'static str>>,
+    pub(crate) run: Rc<dyn Fn(MessageAction)>,
+}
+
+/// The mail list the search and sync commands act through.
+#[derive(Clone)]
+pub(crate) struct ListTarget {
+    /// Whether the list shows now (tracked).
+    pub(crate) in_front: Rc<dyn Fn() -> bool>,
+    pub(crate) search: Rc<dyn Fn()>,
+    /// Whether a sync can start now (tracked).
+    pub(crate) can_sync: Rc<dyn Fn() -> bool>,
+    pub(crate) sync: Rc<dyn Fn()>,
+}
+
+/// The mail the commands act on. The list and every reader name themselves
+/// here while they live, and the one in front takes the command.
+#[derive(Clone, Copy)]
+pub(crate) struct MailTargets {
+    readers: Stored<Vec<(u64, MessageTarget)>>,
+    list: Stored<Option<ListTarget>>,
+    next: Stored<u64>,
+}
+
+impl MailTargets {
+    pub(crate) fn new() -> Self {
+        Self {
+            readers: stored(Vec::new()),
+            list: stored(None),
+            next: stored(0),
+        }
+    }
+
+    /// Names a reader for as long as the current owner lives.
+    pub(crate) fn add_reader(self, target: MessageTarget) {
+        let id = self.next.with(|next| {
+            *next = next.wrapping_add(1);
+            *next
+        });
+        self.readers.with(|readers| readers.push((id, target)));
+        cleanup(move || {
+            self.readers
+                .try_with(|readers| readers.retain(|(known, _)| *known != id));
+        });
+    }
+
+    /// Names the list for as long as the current owner lives.
+    pub(crate) fn set_list(self, target: ListTarget) {
+        self.list.replace(Some(target));
+        cleanup(move || {
+            self.list.try_with(|list| *list = None);
+        });
+    }
+
+    fn reader(self) -> Option<MessageTarget> {
+        self.readers
+            .get()
+            .into_iter()
+            .rev()
+            .map(|(_, target)| target)
+            .find(|target| (target.in_front)())
+    }
+
+    fn list(self) -> Option<ListTarget> {
+        self.list.get().filter(|target| (target.in_front)())
+    }
+
+    fn label(self, action: MessageAction) -> Option<&'static str> {
+        (self.reader()?.label)(action)
+    }
 }
 
 /// The split a page shows, whose pane in focus `⌘W` / `Ctrl+W` closes
@@ -134,7 +293,8 @@ impl Panes {
 impl Command {
     /// Built-in commands, in the palette's order.
     pub(crate) fn all() -> Vec<Command> {
-        let mut all: Vec<Command> = Mailbox::ALL.into_iter().map(Command::GoTo).collect();
+        let mut all = Command::mail();
+        all.extend(Mailbox::ALL.map(Command::GoTo));
         all.extend([Command::Contacts, Command::NewContact]);
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
@@ -143,6 +303,12 @@ impl Command {
         all.push(Command::CloseTab);
         all.push(Command::CloseWindow);
         all
+    }
+
+    fn mail() -> Vec<Command> {
+        let mut mail = vec![Command::Compose, Command::SearchMail, Command::SyncMail];
+        mail.extend(MessageAction::ALL.map(Command::Message));
+        mail
     }
 
     /// Built-in commands merged with dynamically registered workspaces,
@@ -156,7 +322,10 @@ impl Command {
                 }
             }
         };
-        let mut all: Vec<Command> = Mailbox::ALL.into_iter().map(Command::GoTo).collect();
+        let mut all = Command::mail();
+        push_custom(&mut all, Group::Mail);
+
+        all.extend(Mailbox::ALL.map(Command::GoTo));
         all.extend([Command::Contacts, Command::NewContact]);
         for ws in extensions.workspaces() {
             all.push(Command::GoToExtension(ws.id));
@@ -188,6 +357,10 @@ impl Command {
     #[cfg(test)]
     pub(crate) fn builtin_title_key(self) -> Option<&'static str> {
         match self {
+            Command::Compose => Some("mail.compose_new"),
+            Command::Message(action) => Some(action.label()),
+            Command::SearchMail => Some("mail.search_label"),
+            Command::SyncMail => Some("mail.refresh"),
             Command::GoTo(mailbox) => Some(mailbox.label()),
             Command::Contacts => Some("contacts.title"),
             Command::NewContact => Some("book.new"),
@@ -204,9 +377,17 @@ impl Command {
         }
     }
 
-    /// Resolves the display label for both built-in and dynamic commands.
-    pub(crate) fn title_label(self, extensions: Extensions) -> UiLabel {
+    /// Resolves the display label for both built-in and dynamic commands: a
+    /// message's command says what it does to the message in front.
+    pub(crate) fn title_label(self, cx: Context) -> UiLabel {
+        let extensions = cx.extensions;
         match self {
+            Command::Compose => UiLabel::Key("mail.compose_new"),
+            Command::Message(action) => {
+                UiLabel::Key(cx.mail.label(action).unwrap_or_else(|| action.label()))
+            }
+            Command::SearchMail => UiLabel::Key("mail.search_label"),
+            Command::SyncMail => UiLabel::Key("mail.refresh"),
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
             Command::Contacts => UiLabel::Key("contacts.title"),
             Command::NewContact => UiLabel::Key("book.new"),
@@ -230,6 +411,9 @@ impl Command {
 
     pub(crate) fn group(self, extensions: Extensions) -> Group {
         match self {
+            Command::Compose | Command::Message(_) | Command::SearchMail | Command::SyncMail => {
+                Group::Mail
+            }
             Command::GoTo(_)
             | Command::Contacts
             | Command::NewContact
@@ -249,6 +433,10 @@ impl Command {
     /// Built-in static key chord (`keymap` notation), on the desktops.
     pub(crate) fn builtin_shortcut(self) -> Option<&'static str> {
         match self {
+            Command::Compose => Some("mod+n"),
+            Command::Message(action) => action.shortcut(),
+            Command::SearchMail => Some("mod+f"),
+            Command::SyncMail => Some("mod+shift+n"),
             Command::Settings(SettingsSection::Accounts) => Some("mod+,"),
             Command::CloseTab => Some("mod+w"),
             Command::CloseWindow => Some("mod+shift+w"),
@@ -270,6 +458,15 @@ impl Command {
         None
     }
 
+    /// Whether it acts on the page under an open dialog, which then keeps
+    /// the keyboard to itself.
+    pub(crate) fn acts_on_page(self) -> bool {
+        matches!(
+            self,
+            Command::Message(_) | Command::SearchMail | Command::SyncMail
+        )
+    }
+
     /// Whether the command exists on this target at all, whatever is shown:
     /// closing a pane, a tab or the window belongs to the desktops.
     pub(crate) fn available_on_target(self) -> bool {
@@ -282,6 +479,17 @@ impl Command {
     /// Whether it does something now: closing needs a closable tab shown,
     /// or the main window's owner.
     pub(crate) fn available(self, cx: Context) -> bool {
+        // The palette opens over dialogs too, where the page under them is
+        // out of reach. It is a dialog itself, which does not count.
+        if self.acts_on_page() {
+            let palette = usize::from(cx.nav.palette_open());
+            if cx.nav.dialog_over_page()
+                || crate::store::try_use_store()
+                    .is_some_and(|store| store.notifications().open_dialogs() > palette)
+            {
+                return false;
+            }
+        }
         match self {
             // Phones and tablets have neither tabs nor a window of the app's.
             Command::ClosePane => is_desktop() && cx.panes.closable(),
@@ -290,6 +498,15 @@ impl Command {
             Command::GoTo(_) => {
                 crate::store::try_use_store().is_some_and(|store| store.has_accounts())
             }
+            Command::Compose => crate::store::try_use_store().is_some_and(|store| {
+                store
+                    .accounts()
+                    .iter()
+                    .any(|account| account.settings.is_some())
+            }),
+            Command::Message(action) => cx.mail.label(action).is_some(),
+            Command::SearchMail => cx.mail.list().is_some(),
+            Command::SyncMail => cx.mail.list().is_some_and(|list| (list.can_sync)()),
             Command::Settings(section) => section.is_available(),
             Command::Extension(id) => cx
                 .extensions
@@ -335,14 +552,28 @@ impl Command {
             extensions,
             residency,
             panes,
+            mail,
         } = cx;
         match self {
-            Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
-            Command::Contacts => crate::pages::open_contacts(nav),
-            Command::NewContact => {
-                crate::pages::open_contacts(nav);
-                crate::pages::provide_book().create();
+            Command::Compose => nav.open_compose(ComposeRequest::New),
+            Command::Message(action) => {
+                if let Some(reader) = mail.reader() {
+                    (reader.run)(action);
+                }
             }
+            Command::SearchMail => {
+                if let Some(list) = mail.list() {
+                    (list.search)();
+                }
+            }
+            Command::SyncMail => {
+                if let Some(list) = mail.list() {
+                    (list.sync)();
+                }
+            }
+            Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
+            Command::Contacts => crate::pages::open_contacts(nav, |_| {}),
+            Command::NewContact => crate::pages::open_contacts(nav, |book| book.create()),
             Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
             Command::Settings(section) => nav.open_settings(section),
@@ -390,8 +621,12 @@ mod tests {
     fn no_two_commands_share_a_shortcut() {
         let mut seen = HashSet::new();
         for command in Command::all().into_iter().chain([Command::Palette]) {
-            if let Some(chord) = command.builtin_shortcut() {
-                assert!(seen.insert(chord), "{chord} twice");
+            let aliases = match command {
+                Command::Message(action) => action.aliases(),
+                _ => &[],
+            };
+            for chord in command.builtin_shortcut().iter().chain(aliases) {
+                assert!(seen.insert(*chord), "{chord} twice");
             }
         }
     }
@@ -402,6 +637,10 @@ mod tests {
         let groups: Vec<Group> = Command::all()
             .into_iter()
             .map(|cmd| match cmd {
+                Command::Compose
+                | Command::Message(_)
+                | Command::SearchMail
+                | Command::SyncMail => Group::Mail,
                 Command::GoTo(_)
                 | Command::Contacts
                 | Command::NewContact

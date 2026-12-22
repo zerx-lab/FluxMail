@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    ui::{self, ButtonSize, ModalPlacement, Variant},
+    ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
 
 const LOCAL_FORMAT: &str = "%Y-%m-%d %H:%M";
@@ -173,11 +173,19 @@ fn protection_key(option: Option<Protection>) -> &'static str {
     }
 }
 
-pub(super) fn protection_menu(
+/// The protection in use, or what the choice is about while there is none.
+fn protection_label(protection: Signal<Option<Protection>>) -> String {
+    match protection.get() {
+        None => nsh_core::t!("compose.protection.title"),
+        option => nsh_core::t!(protection_key(option)),
+    }
+}
+
+fn protection_items(
     protection: Signal<Option<Protection>>,
     busy: Signal<bool>,
     mark_dirty: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
+) -> Vec<AnyElement> {
     let choose = move |option| {
         if !busy.get_untracked() && option != protection.get_untracked() {
             protection.set(option);
@@ -191,6 +199,7 @@ pub(super) fn protection_menu(
             move || choose(option),
         )
         .disabled(busy)
+        .into_element()
     };
     let choices = move |scheme| {
         [(true, false), (false, true), (true, true)].map(|(sign, encrypt)| {
@@ -202,17 +211,35 @@ pub(super) fn protection_menu(
             }))
         })
     };
+    let mut items = vec![item(None), ui::menu_separator().into_element()];
+    items.extend(choices(CryptoScheme::OpenPgp));
+    items.push(ui::menu_separator().into_element());
+    items.extend(choices(CryptoScheme::Smime));
+    items
+}
+
+pub(super) fn protection_menu(
+    protection: Signal<Option<Protection>>,
+    busy: Signal<bool>,
+    mark_dirty: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     ui::trailing_menu(ui::menu_button(
         ui::ButtonSize::Sm,
-        move || match protection.get() {
-            None => nsh_core::t!("compose.protection.title"),
-            Some(option) => nsh_core::t!(protection_key(Some(option))),
-        },
+        move || protection_label(protection),
         tr("compose.protection.title"),
     ))
-    .child(item(None))
-    .child(ui::menu_separator())
-    .children(choices(CryptoScheme::OpenPgp))
-    .child(ui::menu_separator())
-    .children(choices(CryptoScheme::Smime))
+    .children(protection_items(protection, busy, mark_dirty))
+}
+
+/// [`protection_menu`] as a row of another menu.
+pub(super) fn protection_submenu(
+    protection: Signal<Option<Protection>>,
+    busy: Signal<bool>,
+    mark_dirty: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    ui::submenu(
+        Some(Icon::ShieldCheck),
+        move || protection_label(protection),
+        move || protection_items(protection, busy, mark_dirty),
+    )
 }

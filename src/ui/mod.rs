@@ -98,9 +98,10 @@ pub(crate) use columns::{
     compact_columns, desktop_columns, desktop_mail_columns, list_beside_detail,
 };
 pub(crate) use composer::{
-    RichDocSession, attachment_chip, compose_header_row, escape_plain_html, format_toolbar,
-    inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
-    recipient_chip, recipient_suggestion_option, recipient_suggestions_popover, rich_text_editor,
+    BodyHeight, RichDocSession, attachment_chip, compose_header_row, escape_plain_html,
+    format_toolbar, inline_header_input, markdown_preview, markdown_source_editor,
+    markdown_to_html_and_text, recipient_chip, recipient_suggestion_option,
+    recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{
     date_group, full_date, list_date, message_date, relative_day, reminder_due, snooze_later_today,
@@ -108,8 +109,8 @@ pub(crate) use date::{
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
-    ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, dialog_notice,
-    modal,
+    ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header,
+    dialog_header_with_disabled_close, dialog_notice, modal,
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
@@ -133,7 +134,8 @@ pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, list_tools, nav_columns, pane,
-    sidebar_heading, sidebar_row, sidebar_row_with_leading, unread_value,
+    row_menu_space, sidebar_heading, sidebar_row, sidebar_row_with_leading, sidebar_row_with_menu,
+    unread_value,
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};
 pub(crate) use provider::{EmailProvider, provider_badge};

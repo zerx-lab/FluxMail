@@ -14,7 +14,7 @@ use crate::{
     i18n::tr,
     nav::{Nav, Tab, folder_display_name, folder_sort_rank},
     store::{
-        Message, MoveReceipt, Preferences, Store,
+        Message, MoveKind, MoveReceipt, Moved, Preferences, Store,
         folders::{ArchiveTarget, archive_target},
         use_preferences,
     },
@@ -265,10 +265,22 @@ impl Actions {
             Action::Archive if configured() => self.archive(),
             Action::Delete if configured() => self.delete(),
             Action::Junk(junk) if configured() && self.can_mark_junk(junk) => {
-                Some(Plan::one(Command::MarkJunk {
-                    messages: ids(),
-                    junk,
-                }))
+                // One command per account: when one fails, what the others
+                // moved is known and can be undone.
+                let mut accounts = BTreeMap::<AccountId, Vec<MessageId>>::new();
+                for message in &self.messages {
+                    accounts
+                        .entry(message.account)
+                        .or_default()
+                        .push(message.id);
+                }
+                Some(Plan {
+                    commands: accounts
+                        .into_values()
+                        .map(|messages| Command::MarkJunk { messages, junk })
+                        .collect(),
+                    permanent: 0,
+                })
             }
             _ => None,
         }
@@ -365,6 +377,69 @@ impl Actions {
             commands,
             permanent,
         })
+    }
+
+    /// What to say once `plan` copied messages, which changes nothing the
+    /// list shows.
+    fn copied(&self, action: Action, plan: &Plan) -> Option<String> {
+        let Action::Copy(to) = action else {
+            return None;
+        };
+        let folder = self.mailboxes.iter().find(|folder| folder.id == to)?;
+        let count: usize = plan
+            .commands
+            .iter()
+            .map(|command| match command {
+                Command::CopyMessages { messages, .. } => messages.len(),
+                _ => 0,
+            })
+            .sum();
+        let key = if count == 1 {
+            "mail.batch.copied_one"
+        } else {
+            "mail.batch.copied"
+        };
+        Some(nsh_core::t!(
+            key,
+            count = count,
+            folder = folder_display_name(folder)
+        ))
+    }
+
+    /// What Undo takes back of `plan`; none when a message leaves its
+    /// account, where it becomes another one.
+    fn receipt(&self, action: Action, plan: &Plan) -> Option<MoveReceipt> {
+        let mut moves = Vec::new();
+        for command in &plan.commands {
+            let (ids, target, marks_junk) = match command {
+                Command::MoveMessages { messages, to } => (messages, Some(*to), false),
+                Command::MarkJunk { messages, .. } => (messages, None, true),
+                _ => continue,
+            };
+            for message in self.messages.iter().filter(|m| ids.contains(&m.id)) {
+                let to = match (target, action) {
+                    (Some(to), _) => self.mailboxes.iter().find(|folder| folder.id == to),
+                    (None, Action::Junk(true)) => self.role(message.account, MailboxRole::Junk),
+                    (None, _) => self.role(message.account, MailboxRole::Inbox),
+                }?;
+                if to.account != message.account {
+                    return None;
+                }
+                moves.push(Moved::new(message, to.id, marks_junk));
+            }
+        }
+        let kind = match action {
+            _ if moves.is_empty() => return None,
+            Action::Archive => MoveKind::Archived,
+            Action::Delete => MoveKind::Trash,
+            Action::Junk(true) => MoveKind::Spam,
+            Action::Junk(false) => MoveKind::Restored,
+            Action::Move(to) => {
+                MoveKind::into(self.mailboxes.iter().find(|folder| folder.id == to)?)
+            }
+            Action::Seen(_) | Action::Star(_) | Action::Copy(_) => return None,
+        };
+        Some(MoveReceipt { moves, kind })
     }
 
     fn can_mark_junk(&self, junk: bool) -> bool {
@@ -521,11 +596,13 @@ fn delete_row(store: Store, list: MailList, pane: Owner, id: MessageId) {
     };
     let receipt = match plan.commands.as_slice() {
         [Command::MoveMessages { to, .. }] => Some(MoveReceipt {
-            message: id,
-            from,
-            to: *to,
-            junk_keywords: None,
-            description: nsh_core::t!("mail.move.trash"),
+            moves: vec![Moved {
+                message: id,
+                from,
+                to: *to,
+                junk_keywords: None,
+            }],
+            kind: MoveKind::Trash,
         }),
         _ => None,
     };
@@ -546,7 +623,7 @@ fn delete_row(store: Store, list: MailList, pane: Owner, id: MessageId) {
                     return Err(Message::MailOperation);
                 }
             }
-            store.run_mail_batch(plan.commands).await?;
+            store.run_mail_batch(&plan.commands).await.1?;
             match receipt {
                 Some(receipt) => store.notifications().moved(receipt),
                 None => store.notifications().forget_move(id),
@@ -609,19 +686,45 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
         if !selection.active.get_untracked() || selection.busy.get_untracked() {
             return;
         }
-        let Some(plan) = actions.with_untracked(|actions| actions.plan(action)) else {
+        let Some((plan, receipt, copied)) = actions.with_untracked(|actions| {
+            let plan = actions.plan(action)?;
+            let receipt = actions.receipt(action, &plan);
+            let copied = actions.copied(action, &plan);
+            Some((plan, receipt, copied))
+        }) else {
             return;
         };
         selection.busy.set(true);
         store.run_operation(async move {
             let result = async {
                 if plan.permanent > 0 {
-                    let confirmed = ui::confirm_destructive(
-                        nsh_core::t!("mail.batch.delete_title", count = plan.permanent),
-                        "mail.batch.delete_consequence",
-                        "mail.reader.delete",
-                    )
-                    .await?;
+                    let trashed: usize = plan
+                        .commands
+                        .iter()
+                        .map(|command| match command {
+                            Command::MoveMessages { messages, .. } => messages.len(),
+                            _ => 0,
+                        })
+                        .sum();
+                    let (title, consequence) = if trashed > 0 {
+                        (
+                            nsh_core::t!(
+                                "mail.batch.delete_mixed_title",
+                                count = plan.permanent,
+                                total = plan.permanent.saturating_add(trashed)
+                            ),
+                            "mail.batch.delete_mixed_consequence",
+                        )
+                    } else {
+                        let title = if plan.permanent == 1 {
+                            nsh_core::t!("mail.reader.delete_prompt")
+                        } else {
+                            nsh_core::t!("mail.batch.delete_title", count = plan.permanent)
+                        };
+                        (title, "mail.batch.delete_consequence")
+                    };
+                    let confirmed =
+                        ui::confirm_destructive(title, consequence, "mail.reader.delete").await?;
                     if !confirmed || !outcome.is_live() || !selection.active.get_untracked() {
                         return Ok(false);
                     }
@@ -632,7 +735,31 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         return Err(Message::MailOperation);
                     }
                 }
-                store.run_mail_batch(plan.commands).await?;
+                let (done, sent) = store.run_mail_batch(&plan.commands).await;
+                // What went through can be undone, also when a later
+                // command failed.
+                let mut moved = HashSet::<MessageId>::new();
+                for command in plan.commands.iter().take(done) {
+                    match command {
+                        Command::DeleteMessages { messages, .. } => {
+                            for id in messages {
+                                store.notifications().forget_move(*id);
+                            }
+                        }
+                        Command::MoveMessages { messages, .. }
+                        | Command::MarkJunk { messages, .. } => moved.extend(messages),
+                        _ => {}
+                    }
+                }
+                if let Some(receipt) =
+                    receipt.and_then(|receipt| receipt.keeping(|id| moved.contains(&id)))
+                {
+                    store.notifications().moved(receipt);
+                }
+                sent?;
+                if let Some(copied) = copied {
+                    store.notifications().done(copied);
+                }
                 Ok(true)
             }
             .await;
@@ -829,12 +956,12 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         .flex_shrink(1.0)
                         .gap_0p5()
                         .child(
-                            toolbar::read_button(move || seen.get())
+                            toolbar::read_button(move || seen.get(), None)
                                 .disabled(move || unavailable(Action::Seen(!seen.get())))
                                 .on_press(move || start(Action::Seen(!seen.get_untracked()))),
                         )
                         .child(
-                            toolbar::star_button(move || starred.get())
+                            toolbar::star_button(move || starred.get(), None)
                                 .disabled(move || unavailable(Action::Star(!starred.get())))
                                 .on_press(move || start(Action::Star(!starred.get_untracked()))),
                         )
@@ -847,13 +974,16 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                             .on_press(move || picker.set(Some(true))),
                         )
                         .child(
-                            toolbar::delete_button(move || {
-                                nsh_core::t!(if deletion.get() == Some(true) {
-                                    "mail.batch.delete"
-                                } else {
-                                    "mail.reader.trash"
-                                })
-                            })
+                            toolbar::delete_button(
+                                move || {
+                                    nsh_core::t!(if deletion.get() == Some(true) {
+                                        "mail.batch.delete"
+                                    } else {
+                                        "mail.reader.trash"
+                                    })
+                                },
+                                None,
+                            )
                             .disabled(move || deletion.get().is_none())
                             .on_press(move || start(Action::Delete)),
                         )

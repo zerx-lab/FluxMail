@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use nsh_core::{
-    Command,
+    Checked, Command,
     desktop::{DesktopCommand, MenuItem, Tray},
     platform::{Idiom, Os},
 };
@@ -68,6 +68,23 @@ fn open_general(app: &mut Headless) {
     app.wait_for(GENERAL_TAB).unwrap();
     app.press(GENERAL_TAB).unwrap();
     app.wait_for(KEEP_RUNNING).unwrap();
+}
+
+#[test]
+fn unavailable_login_item_restores_the_switch_and_reports_the_error() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = start(Os::MacOs, Idiom::Desktop, dir.path());
+    open_general(&mut app);
+    let switch = "role:switch[Open at login]";
+    app.press(switch)?;
+    app.wait_for("Couldn’t change opening at login")?;
+    app.wait_for("Opening at login is only available in an installed copy of FluxMail.")?;
+    if app.screen().accessibility_state(switch)?.checked != Some(Checked::False)
+        || !app.screen().enabled(switch)?
+    {
+        return Err("The unavailable login item left the switch on or locked".into());
+    }
+    Ok(())
 }
 
 #[test]

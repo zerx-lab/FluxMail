@@ -2,12 +2,15 @@
 //! optional line of explanation) at the start, the switch at the end. The
 //! whole row is the switch, so a press on the label toggles it too.
 
-use nsh_base::{switch, theme};
+use nsh_base::{SwitchElement, switch, theme};
 use nsh_core::prelude::*;
 
 use super::{
     motion::settle,
-    tokens::{RING_WIDTH, SWITCH_HEIGHT, SWITCH_INSET, SWITCH_WIDTH, THUMB_SIZE, control_height},
+    tokens::{
+        DISABLED_OPACITY, RING_WIDTH, SWITCH_HEIGHT, SWITCH_INSET, SWITCH_WIDTH, THUMB_SIZE,
+        control_height,
+    },
 };
 use crate::i18n::tr;
 
@@ -19,7 +22,7 @@ pub(crate) fn switch_row(
     hint: Option<&'static str>,
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
-) -> impl IntoElement {
+) -> SwitchElement {
     let reduced = reduce_motion();
     let travel = px(SWITCH_WIDTH.0 - 2.0 * SWITCH_INSET.0 - THUMB_SIZE.0);
     switch()
@@ -34,6 +37,7 @@ pub(crate) fn switch_row(
         .min_h(control_height())
         .rounded(move || theme().radius)
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .disabled_style(|s| s.opacity(DISABLED_OPACITY))
         .track_style(move |s| {
             let track = s
                 .w(SWITCH_WIDTH)

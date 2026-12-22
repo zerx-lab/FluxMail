@@ -28,6 +28,7 @@ use serde_json::Value;
 use super::{
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
+    layout::is_compact,
     motion::{BASE_MS, INSTANT_MS, popup_away, popup_motion, settle},
     tokens::{
         HAIRLINE, RING_WIDTH, control_height, row_height, small_radius, strip_button,
@@ -310,9 +311,30 @@ pub(crate) fn escape_plain_html(entered: &str) -> String {
     html
 }
 
-/// Styled `RichEditor` surface using the app's semantic tokens.
+/// The least height of a body that flows in its composer's scroll view:
+/// room to press and a few lines to read, under any keyboard.
+const FLOW_MIN_HEIGHT: Points = px(160.0);
+
+/// The room the platforms keep above and below a focused field they scroll
+/// clear of the keyboard.
+const FOCUS_MARGIN: Points = px(12.0);
+
+/// How a message body takes its height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BodyHeight {
+    /// It fills its pane and scrolls its own text.
+    Pane,
+    /// It lies in the composer's scroll view, whose visible height is given,
+    /// after the rows above it.
+    Flow(Signal<Points>),
+}
+
+/// Styled `RichEditor` surface using the app's semantic tokens. One that
+/// flows is as tall as its text: it reveals its caret in the scroll view
+/// around it.
 pub(crate) fn rich_text_editor(
     doc: RichDocSession,
+    height: BodyHeight,
     placeholder: impl IntoReactive<SharedString>,
     editable: impl Fn() -> bool + Copy + 'static,
     on_change: impl Fn() + Copy + 'static,
@@ -360,7 +382,10 @@ pub(crate) fn rich_text_editor(
     marks.insert("link".into(), "text-primary underline".into());
 
     let mut classes = RichEditorClasses::default();
-    classes.root = Some(SharedString::from("flex-1 min-h-0 bg-background"));
+    classes.root = Some(SharedString::from(match height {
+        BodyHeight::Pane => "flex-1 min-h-0 bg-background",
+        BodyHeight::Flow(_) => "bg-background",
+    }));
     classes.content = Some(SharedString::from("px-5 py-4 min-h-full text-foreground"));
     classes.placeholder = Some(SharedString::from("text-muted-foreground"));
     classes.caret = Some(SharedString::from("bg-primary"));
@@ -368,9 +393,11 @@ pub(crate) fn rich_text_editor(
     classes.marks = Some(marks);
 
     let placeholder_signal = placeholder.into_reactive();
-    rich_editor()
-        .flex_1()
-        .min_h(px(260.0))
+    let editor = match height {
+        BodyHeight::Pane => rich_editor().flex_1().min_h(px(260.0)),
+        BodyHeight::Flow(_) => rich_editor().flex_auto().min_h(FLOW_MIN_HEIGHT),
+    };
+    editor
         .editor(Some(doc.session))
         .editable(editable)
         .placeholder(move || Some(placeholder_signal.get()))
@@ -381,27 +408,40 @@ pub(crate) fn rich_text_editor(
 }
 
 /// Live Markdown preview surface built on `nsh_base::text_view`.
-pub(crate) fn markdown_preview(markdown: impl Fn() -> String + 'static) -> impl IntoElement {
-    scroll().flex_1().child(
-        view().px_5().py_4().child(
-            text_view()
-                .markdown(move || Some(SharedString::from(markdown())))
-                .selectable(true),
-        ),
-    )
+pub(crate) fn markdown_preview(
+    height: BodyHeight,
+    markdown: impl Fn() -> String + 'static,
+) -> AnyElement {
+    let preview = view().px_5().py_4().child(
+        text_view()
+            .markdown(move || Some(SharedString::from(markdown())))
+            .selectable(true),
+    );
+    match height {
+        BodyHeight::Pane => scroll().flex_1().child(preview).into_element(),
+        BodyHeight::Flow(_) => preview.into_element(),
+    }
 }
 
-/// Multiline Markdown source editor surface.
+/// Multiline Markdown source editor surface. The platform keeps the caret of
+/// a native field in view only inside the field, so one that flows stops
+/// growing at the visible height and scrolls its text from there.
 pub(crate) fn markdown_source_editor(
     value: Signal<String>,
+    height: BodyHeight,
     placeholder: impl IntoReactive<SharedString>,
     disabled: impl Fn() -> bool + Copy + 'static,
     on_edit: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let placeholder = placeholder.into_reactive();
-    input()
-        .flex_1()
-        .min_h(px(220.0))
+    let field = match height {
+        BodyHeight::Pane => input().flex_1().min_h(px(220.0)),
+        BodyHeight::Flow(visible) => input()
+            .flex_auto()
+            .min_h(FLOW_MIN_HEIGHT)
+            .max_h(move || (visible.get() - FOCUS_MARGIN * 2.0).max(FLOW_MIN_HEIGHT)),
+    };
+    field
         .label(tr("compose.body"))
         .multiline(true)
         .value(move || value.get())
@@ -567,8 +607,20 @@ pub(crate) fn format_toolbar(
         band.child(row.flex_wrap())
     } else {
         // One line that scrolls sideways where fingers press: a second line
-        // of formats would take the height the message needs.
-        band.child(scroll().horizontal().child(row))
+        // of formats would take the height the message needs. In a compact
+        // window the keyboard stays up under a press on a format.
+        band.child(
+            scroll()
+                .horizontal()
+                .keyboard_taps(move || {
+                    if is_compact() {
+                        KeyboardTaps::Handled
+                    } else {
+                        KeyboardTaps::Never
+                    }
+                })
+                .child(row),
+        )
     }
 }
 

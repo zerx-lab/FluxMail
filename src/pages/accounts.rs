@@ -7,10 +7,15 @@
 mod card_dav;
 mod identities;
 
+use std::{cell::Cell, rc::Rc};
+
 use fluxmail_proto::{Account, AccountId, FailureKind, ServerSettings, SyncState};
 use nsh_core::prelude::*;
 
-use super::{confirm_remove_account, server_settings::server_settings_dialog};
+use super::{
+    confirm_remove_account,
+    server_settings::{credential_action, server_settings_dialog},
+};
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
@@ -66,21 +71,6 @@ const SYNC_INTERVAL_PRESETS: [Option<u32>; 8] = [
     Some(1_800),
 ];
 
-fn set_sync_interval(store: Store, account: Account, interval_secs: Option<u32>) {
-    if account.sync_interval_secs == interval_secs {
-        return;
-    }
-    store.run_operation(async move {
-        let address = account.address.to_string();
-        if let Err(message) = store
-            .set_account_sync_interval(account.id, interval_secs)
-            .await
-        {
-            store.report_for("notifications.sync_interval", address.into(), message);
-        }
-    });
-}
-
 fn sync_interval_label(interval_secs: Option<u32>) -> String {
     match interval_secs {
         None => nsh_core::t!("accounts.sync_interval.default"),
@@ -104,11 +94,34 @@ fn sync_interval_menu(
     account: ReadSignal<Account>,
     trigger: impl IntoElement,
 ) -> impl IntoElement {
+    // Serialize writes, including a return to the value still shown by the
+    // store. The outer Option is the queue; Some(None) restores the default.
+    let pending = Rc::new(Cell::new(None));
+    let choose = move |choice| {
+        if pending.replace(Some(choice)).is_some() {
+            return;
+        }
+        let pending = Rc::clone(&pending);
+        let (id, address) = account.with_untracked(|a| (a.id, a.address.to_string()));
+        store.run_operation(async move {
+            while let Some(interval) = pending.get() {
+                let result = store.set_account_sync_interval(id, interval).await;
+                if pending.get() == Some(interval) {
+                    pending.set(None);
+                    if let Err(message) = result {
+                        store.report_for("notifications.sync_interval", address.into(), message);
+                    }
+                    break;
+                }
+            }
+        });
+    };
     ui::menu(trigger, false).children(SYNC_INTERVAL_PRESETS.into_iter().map(move |choice| {
+        let choose = choose.clone();
         ui::check_menu_item(
             move || sync_interval_label(choice),
             move || account.with(|account| account.sync_interval_secs == choice),
-            move || set_sync_interval(store, account.get_untracked(), choice),
+            move || choose(choice),
         )
     }))
 }
@@ -139,22 +152,39 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
         })
     });
     let signatures = signal(false);
-    let sidebar = list(move || accounts.with(Vec::len), move |at| {
-        let id = move || accounts.with(|items| items.get(at.index()).map(|a| a.id));
-        let address = move || accounts.with(|items| {
-            items.get(at.index()).map(|a| a.address.to_string()).unwrap_or_default()
-        });
-        ui::sidebar_row_with_leading(
-            ui::provider_badge(address, px(18.0)),
-            address,
-            move || id() == selected.get(),
-        )
-        .accessibility_label(move || Some(address().into()))
-        .child(when(move || id().is_some_and(|id| {
-            matches!(store.account_sync(id).map(|s| s.state), Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited)
-        }), ui::accounts::error_mark))
-        .on_press(move || nav.select_settings_account(id()))
-    })
+    let sidebar = list(
+        move || accounts.with(Vec::len),
+        move |at| {
+            let id = move || accounts.with(|items| items.get(at.index()).map(|a| a.id));
+            let address = move || {
+                accounts.with(|items| {
+                    items
+                        .get(at.index())
+                        .map(|a| a.address.to_string())
+                        .unwrap_or_default()
+                })
+            };
+            let failed = move || {
+                id().is_some_and(|id| {
+                    matches!(
+                        store.account_sync(id).map(|s| s.state),
+                        Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited
+                    )
+                })
+            };
+            ui::sidebar_row_with_leading(
+                ui::provider_badge(address, px(18.0)),
+                address,
+                move || id() == selected.get(),
+            )
+            .accessibility_label(move || Some(address().into()))
+            .accessibility_hint(move || {
+                failed().then(|| nsh_core::t!("accounts.sync.failed").into())
+            })
+            .child(when(failed, ui::accounts::error_mark))
+            .on_press(move || nav.select_settings_account(id()))
+        },
+    )
     .keys(move || accounts.with(|items| items.iter().map(|a| a.id.get()).collect::<Vec<_>>()))
     .estimated_item_size(ui::sidebar_row_height())
     .flex_1();
@@ -252,7 +282,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                         let message = store.sync_message(id, &failure);
                         Some(ui::note(move || message.text()))
                     }))
-                    .child(recovery(store, id)),
+                    .child(recovery(store, id, move || servers.set(true))),
             ))
             .child(ui::accounts::property(
                 "accounts.interval",
@@ -295,17 +325,29 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
     )
 }
 
-fn recovery(store: Store, id: AccountId) -> impl IntoElement {
+/// The ways back when the account's sync needs the person; `on_credentials`
+/// opens the server settings, where a password or token is replaced.
+fn recovery(
+    store: Store,
+    id: AccountId,
+    on_credentials: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     dynamic(move || {
-        let oauth = store.uses_oauth(id);
-        let retry = match store.account_sync(id).map(|s| s.state) {
-            Some(SyncState::Failed(f)) => !matches!(
-                f.kind,
-                FailureKind::RateLimited | FailureKind::Unauthenticated
-            ),
-            _ => false,
+        let failed = match store.account_sync(id).map(|s| s.state) {
+            Some(SyncState::Failed(failure)) => Some(failure.kind),
+            _ => None,
         };
-        (oauth || retry).then(move || ui::accounts::recovery_actions(store, id, retry))
+        let refused = failed == Some(FailureKind::Unauthenticated);
+        let retry = !refused && failed.is_some_and(|kind| kind != FailureKind::RateLimited);
+        if retry || store.uses_oauth(id) {
+            return Some(ui::accounts::recovery_actions(store, id, retry).into_element());
+        }
+        let settings = store
+            .server_settings_account(id)
+            .filter(|_| refused)?
+            .settings?;
+        credential_action(&settings)
+            .map(|label| ui::accounts::credential_button(label, on_credentials).into_element())
     })
 }
 
@@ -403,7 +445,9 @@ fn account_card(
     );
     ui::group(
         view()
-            .child(account_header(store, account))
+            .child(account_header(store, account, move || {
+                open(AccountDialog::Servers)
+            }))
             .child(ui::row_divider())
             .child(sync_interval_menu(store, account, interval))
             .child(when(
@@ -447,7 +491,11 @@ fn account_card(
 
 /// The card's head: the account's mark, name, address and sync status, and
 /// the ways back where its sync needs the person.
-fn account_header(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+fn account_header(
+    store: Store,
+    account: ReadSignal<Account>,
+    on_credentials: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     view()
         .gap_3()
         .px_3()
@@ -459,7 +507,11 @@ fn account_header(store: Store, account: ReadSignal<Account>) -> impl IntoElemen
             move || SharedString::from(account.with(|account| sync_status(store, account))),
             move || account.with(|account| sync_failed(store, account)),
         ))
-        .child(recovery(store, account.with_untracked(|a| a.id)))
+        .child(recovery(
+            store,
+            account.with_untracked(|a| a.id),
+            on_credentials,
+        ))
 }
 
 fn sync_status(store: Store, account: &Account) -> String {

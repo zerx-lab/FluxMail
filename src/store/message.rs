@@ -5,7 +5,7 @@
 //! it inside a closure ([`Message::text`]), so a message that stays on screen
 //! follows a change of language.
 
-use fluxmail_proto::{AddressError, Failure, FailureKind, UnsubscribeError};
+use fluxmail_proto::{AddressError, Auth, Failure, FailureKind, UnsubscribeError};
 use nsh_core::prelude::SharedString;
 
 /// Why a request failed, in what the screen needs to word it.
@@ -86,6 +86,17 @@ impl Message {
             | Self::OverQuota(detail)
             | Self::GoogleSignIn(detail) => Some(detail),
             _ => None,
+        }
+    }
+
+    /// The message for credentials the person just gave: a refusal is about
+    /// them, not about ones the account has lost.
+    pub(crate) fn refused(self, auth: &Auth) -> Self {
+        match (self, auth) {
+            (Self::Unauthenticated, Auth::Password) => Self::Label("accounts.server.refused"),
+            (Self::Unauthenticated, Auth::Token) => Self::Label("accounts.server.token_refused"),
+            (Self::Unauthenticated, Auth::OAuth2(_)) => Self::Label("accounts.auth.denied"),
+            (message, _) => message,
         }
     }
 
@@ -199,6 +210,10 @@ mod tests {
             Message::RateLimited,
             Message::Server("text from the server".into()),
             Message::Label("accounts.server.changed"),
+            Message::Unauthenticated.refused(&Auth::Password),
+            Message::Unauthenticated.refused(&Auth::Token),
+            Message::Unauthenticated
+                .refused(&Auth::OAuth2(fluxmail_proto::OAuthProvider::Microsoft)),
             Message::Invalid(String::new()),
             Message::Unavailable(String::new()),
             Message::Internal(String::new()),

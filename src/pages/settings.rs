@@ -301,6 +301,12 @@ pub(crate) fn compact_over_pages() -> AnyElement {
             MobileOver::SettingsSection => ui::page(section_title(nav, extensions))
                 .back(move || nav.close_settings_section_page())
                 .fill(ui::reading_column(section_body(nav, extensions, false)))
+                .pop_on_back(move || !nav.settings_guarded())
+                .on_back_press(move || {
+                    if nav.settings_guarded() {
+                        nav.close_settings_section_page();
+                    }
+                })
                 .on_dismiss(move || nav.close_settings_section_page()),
             MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
                 .back(move || nav.close_extension_page())
@@ -459,7 +465,7 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 ),
                 SettingsSection::Rules => (
                     SharedString::from(nsh_core::t!("settings.rules")),
-                    rules::rules_settings_view().into_element(),
+                    rules::rules_settings_view(nav).into_element(),
                 ),
                 SettingsSection::Appearance => (
                     SharedString::from(nsh_core::t!("settings.appearance")),

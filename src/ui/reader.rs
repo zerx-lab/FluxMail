@@ -7,6 +7,7 @@ use nsh_base::{ButtonElement, PopoverEvent, button, input, theme};
 use nsh_core::{
     LineHeight,
     element::{Style, StyleRefinement, web_view_html},
+    platform::Os,
     prelude::*,
     web_resource::WebResourceRequest,
 };
@@ -68,7 +69,21 @@ pub(crate) fn toolbar_button(
     glyph: impl Fn() -> (Icon, Option<AdaptiveColor>) + 'static,
     name: impl Fn() -> String + Copy + 'static,
 ) -> ButtonElement {
+    keyed_toolbar_button(glyph, name, None)
+}
+
+/// A [`toolbar_button`] whose tooltip also names `chord`, its shortcut in
+/// `keymap` notation.
+pub(crate) fn keyed_toolbar_button(
+    glyph: impl Fn() -> (Icon, Option<AdaptiveColor>) + 'static,
+    name: impl Fn() -> String + Copy + 'static,
+    chord: Option<&'static str>,
+) -> ButtonElement {
     let reduced = reduce_motion();
+    let explained = move || match chord {
+        Some(chord) => format!("{}  {}", name(), key_label(chord)),
+        None => name(),
+    };
     settle(button(), reduced)
         .items_center()
         .justify_center()
@@ -84,7 +99,7 @@ pub(crate) fn toolbar_button(
             button.active(|s| s.scale(PRESS_SCALE_ICON))
         })
         .when(is_desktop(), |button| {
-            button.tooltip(tip(name, Placement::Bottom))
+            button.tooltip(tip(explained, Placement::Bottom))
         })
         .child(dynamic(move || {
             let (glyph, tint) = glyph();
@@ -107,8 +122,11 @@ pub(crate) fn toolbar_button(
         }))
 }
 
-pub(crate) fn read_button(seen: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
-    toolbar_button(
+pub(crate) fn read_button(
+    seen: impl Fn() -> bool + Copy + 'static,
+    chord: Option<&'static str>,
+) -> ButtonElement {
+    keyed_toolbar_button(
         move || (if seen() { Icon::Mail } else { Icon::MailOpen }, None),
         move || {
             nsh_core::t!(if seen() {
@@ -117,11 +135,15 @@ pub(crate) fn read_button(seen: impl Fn() -> bool + Copy + 'static) -> ButtonEle
                 "mail.reader.mark_read"
             })
         },
+        chord,
     )
 }
 
-pub(crate) fn star_button(starred: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
-    toolbar_button(
+pub(crate) fn star_button(
+    starred: impl Fn() -> bool + Copy + 'static,
+    chord: Option<&'static str>,
+) -> ButtonElement {
+    keyed_toolbar_button(
         move || {
             if starred() {
                 (Icon::StarFilled, Some(super::star_color()))
@@ -136,11 +158,15 @@ pub(crate) fn star_button(starred: impl Fn() -> bool + Copy + 'static) -> Button
                 "mail.reader.star"
             })
         },
+        chord,
     )
 }
 
-pub(crate) fn delete_button(name: impl Fn() -> String + Copy + 'static) -> ButtonElement {
-    toolbar_button(|| (Icon::Trash, Some(theme().destructive)), name)
+pub(crate) fn delete_button(
+    name: impl Fn() -> String + Copy + 'static,
+    chord: Option<&'static str>,
+) -> ButtonElement {
+    keyed_toolbar_button(|| (Icon::Trash, Some(theme().destructive)), name, chord)
 }
 
 /// The pane's full width inside its gutters: the envelope, notices,
@@ -882,14 +908,27 @@ pub(crate) struct AttachmentCardData {
     pub dangerous: bool,
 }
 
-/// The attachment strip above the message body: count + total size, optional
-/// "Save all" button, and the attachments' `cards` in rows that wrap at the
-/// reading column's edge.
+/// Whether the person can choose where a file is saved. NSH 0.10 has no
+/// save dialog on iOS and Android, and a folder picked there is the app's
+/// own copy, so nothing saved into it reaches the person.
+pub(crate) fn can_save_files() -> bool {
+    !matches!(os(), Os::Ios | Os::Android)
+}
+
+/// Whether another app can open a file from here. NSH 0.10 opens no local
+/// paths on iOS, where the app's own preview is the one way in.
+pub(crate) fn can_open_files() -> bool {
+    os() != Os::Ios
+}
+
+/// The attachment strip above the message body: count + total size, a
+/// "Save all" button where `on_save_all` is given, and the attachments'
+/// `cards` in rows that wrap at the reading column's edge.
 pub(crate) fn attachments_section(
     count: usize,
     total_bytes: u64,
     saving_all: impl Fn() -> bool + Copy + 'static,
-    on_save_all: impl Fn() + 'static,
+    on_save_all: Option<impl Fn() + 'static>,
     cards: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
     let size_label = format_file_size(total_bytes);
@@ -932,7 +971,7 @@ pub(crate) fn attachments_section(
                                 .text_color(move || theme().muted_foreground),
                         ),
                 )
-                .child((count >= 2).then(move || {
+                .child(on_save_all.filter(|_| count >= 2).map(|on_save_all| {
                     sized_icon_label_button(
                         Variant::Outline,
                         ButtonSize::Sm,
@@ -947,12 +986,13 @@ pub(crate) fn attachments_section(
 }
 
 /// One tactile attachment card: clicking the card previews the file; the
-/// trailing download icon saves it directly via the system save dialog.
+/// trailing download icon, where `on_download` is given, saves it directly
+/// via the system save dialog.
 pub(crate) fn attachment_card(
     data: AttachmentCardData,
     downloading: impl Fn() -> bool + 'static,
     on_preview: impl Fn() + 'static,
-    on_download: impl Fn() + 'static,
+    on_download: Option<impl Fn() + 'static>,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
     let glyph = match data.kind {
@@ -972,6 +1012,7 @@ pub(crate) fn attachment_card(
     let download_tip_name = data.name.clone();
     let dangerous = data.dangerous;
     let is_remote = !data.location.is_local();
+    let saves = on_download.is_some();
     let preview_area = settle(button(), reduced)
         .flex_1()
         .min_w(px(0.0))
@@ -979,9 +1020,14 @@ pub(crate) fn attachment_card(
         .items_center()
         .gap_2()
         .ps_3()
-        .pe_1p5()
         .py_2()
-        .rounded_l(small_radius)
+        .map(|area| {
+            if saves {
+                area.pe_1p5().rounded_l(small_radius)
+            } else {
+                area.pe_3().rounded(small_radius)
+            }
+        })
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.bg(move || theme().secondary))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
@@ -1048,39 +1094,43 @@ pub(crate) fn attachment_card(
                 ),
         );
 
-    let download_btn = settle(button(), reduced)
-        .size(ATTACHMENT_ACTION)
-        .hit_slop(touch_slop(ATTACHMENT_ACTION))
-        .me_1p5()
-        .flex_shrink(0.0)
-        .items_center()
-        .justify_center()
-        .rounded(small_radius)
-        .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.bg(move || theme().secondary))
-        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .disabled(downloading)
-        .disabled_style(|s| s.opacity(DISABLED_OPACITY))
-        .accessibility_label(move || {
-            Some(SharedString::from(nsh_core::t!(
-                "mail.reader.attachment_download",
-                name = download_name.as_ref()
-            )))
-        })
-        .when(!reduced, |btn| btn.active(|s| s.scale(PRESS_SCALE_ICON)))
-        .when(is_desktop(), |btn| {
-            btn.tooltip(tip(
-                move || {
-                    nsh_core::t!(
-                        "mail.reader.attachment_download",
-                        name = download_tip_name.as_ref()
-                    )
-                },
-                Placement::Top,
-            ))
-        })
-        .on_press(on_download)
-        .child(icon(Icon::Download, IconSize::Md).text_color(move || theme().secondary_foreground));
+    let download_btn = on_download.map(|on_download| {
+        settle(button(), reduced)
+            .size(ATTACHMENT_ACTION)
+            .hit_slop(touch_slop(ATTACHMENT_ACTION))
+            .me_1p5()
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(small_radius)
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.bg(move || theme().secondary))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+            .disabled(downloading)
+            .disabled_style(|s| s.opacity(DISABLED_OPACITY))
+            .accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!(
+                    "mail.reader.attachment_download",
+                    name = download_name.as_ref()
+                )))
+            })
+            .when(!reduced, |btn| btn.active(|s| s.scale(PRESS_SCALE_ICON)))
+            .when(is_desktop(), |btn| {
+                btn.tooltip(tip(
+                    move || {
+                        nsh_core::t!(
+                            "mail.reader.attachment_download",
+                            name = download_tip_name.as_ref()
+                        )
+                    },
+                    Placement::Top,
+                ))
+            })
+            .on_press(on_download)
+            .child(
+                icon(Icon::Download, IconSize::Md).text_color(move || theme().secondary_foreground),
+            )
+    });
 
     view()
         .flex_row()
@@ -1390,7 +1440,7 @@ pub(crate) fn message_source(
     truncated: bool,
     on_copy: impl Fn(CopyDone) + 'static,
     saving: Signal<bool>,
-    on_save: impl Fn() + 'static,
+    on_save: Option<impl Fn() + 'static>,
 ) -> impl IntoElement {
     let feedback = CopyFeedback::<()>::new();
     view()
@@ -1431,7 +1481,7 @@ pub(crate) fn message_source(
                     })
                     .on_press(move || on_copy(feedback.begin(()))),
                 )
-                .child(
+                .child(on_save.map(|on_save| {
                     sized_icon_label_button(
                         Variant::Outline,
                         ButtonSize::Sm,
@@ -1439,8 +1489,8 @@ pub(crate) fn message_source(
                         tr("mail.reader.export_eml"),
                     )
                     .disabled(saving)
-                    .on_press(on_save),
-                ),
+                    .on_press(on_save)
+                })),
         ))
 }
 

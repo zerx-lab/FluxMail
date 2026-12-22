@@ -38,6 +38,7 @@ use crate::{
     attachment_security::{
         PolicyDecision, evaluate_action, inspect_attachment_bytes, inspect_attachment_metadata,
     },
+    commands::{MailTargets, MessageAction, MessageTarget},
     extensions::{
         AttachmentInspectionInput, AttachmentViewerContext, Extensions, MessageContext, SlotId,
         SurfaceId, TranslationPayload, ensure_extensions,
@@ -53,7 +54,7 @@ use crate::{
     },
     nav::{ComposeRequest, Nav, ensure_nav},
     store::{
-        Message, MoveReceipt, Store, TranslationTarget,
+        Message, MoveKind, MoveReceipt, Moved, Store, TranslationTarget,
         folders::{ArchiveTarget, archive_target},
         use_preferences, use_store,
     },
@@ -97,6 +98,8 @@ fn reader(
                     auto_selected,
                     id,
                     cid_route.clone(),
+                    super::mail_list::mail_shown(nav),
+                    super::mail_list::reader_in_front(nav),
                     move || nav.show_message_list(),
                 )
             }),
@@ -115,6 +118,8 @@ pub(super) fn standalone_message_reader(
     nav: Nav,
     selected: Memo<Option<Rc<MessageSummary>>>,
     id: MessageId,
+    shown: impl Fn() -> bool + Copy + 'static,
+    in_front: impl Fn() -> bool + Copy + 'static,
     on_departure: impl Fn() + Copy + 'static,
 ) -> AnyElement {
     let auto_selected = signal(false);
@@ -127,6 +132,8 @@ pub(super) fn standalone_message_reader(
                 auto_selected,
                 id,
                 CidRoute::default(),
+                shown,
+                in_front,
                 on_departure,
             )
         })
@@ -161,6 +168,10 @@ impl CidRoute {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the reader's hosts each decide its selection, front state and departure"
+)]
 fn selected_message(
     store: Store,
     nav: Nav,
@@ -168,6 +179,8 @@ fn selected_message(
     auto_selected: Signal<bool>,
     id: MessageId,
     cid_route: CidRoute,
+    shown: impl Fn() -> bool + Copy + 'static,
+    in_front: impl Fn() -> bool + Copy + 'static,
     on_departure: impl Fn() + Copy + 'static,
 ) -> AnyElement {
     let body = BodyHandle::new(store, id);
@@ -481,6 +494,9 @@ fn selected_message(
             texts.insert(0, subject);
         }
         if texts.is_empty() {
+            store
+                .notifications()
+                .done(nsh_core::t!("mail.reader.nothing_to_translate"));
             return;
         }
 
@@ -573,6 +589,7 @@ fn selected_message(
             || marked_read.with(|done| *done)
             || seen.get_untracked()
             || !folders.with_untracked(|folders| folders.flags)
+            || !shown()
         {
             return;
         }
@@ -595,65 +612,142 @@ fn selected_message(
         let text = quick_draft.get();
         split.set_quick_draft(id, text);
     });
-    let open_reply = move || {
+    let answer = move |everyone: bool| {
         let mut draft = String::new();
         quick_draft.update(|value| draft = std::mem::take(value));
         split.set_quick_draft(id, String::new());
         let text = (!draft.trim().is_empty()).then(|| SharedString::from(draft));
-        nav.open_compose(ComposeRequest::Reply(id, text));
+        nav.open_compose(if everyone {
+            ComposeRequest::ReplyAll(id, text)
+        } else {
+            ComposeRequest::Reply(id, text)
+        });
     };
+    let open_reply = move || answer(false);
+    let forward = move || nav.open_compose(ComposeRequest::Forward(id));
+    let file_away = move || match untracked(archive) {
+        ArchiveTarget::Move(to) => start(Action::Archive(to)),
+        ArchiveTarget::Choose(account) => choosing_archive.set(Some(account)),
+        _ => {}
+    };
+    let can_archive =
+        move || matches!(archive(), ArchiveTarget::Move(_) | ArchiveTarget::Choose(_));
+    let can_move = move || !busy() && folders.with(|folders| !folders.destinations.is_empty());
+    let delete = move || {
+        if let Some(action) = untracked(deletion) {
+            start(action);
+        }
+    };
+    let delete_label = move || {
+        if folders.with(|f| f.source_role == Some(MailboxRole::Trash)) {
+            "mail.reader.delete"
+        } else {
+            "mail.reader.trash"
+        }
+    };
+    // More than one recipient: there is someone else to answer.
+    let has_others = computed(move || {
+        selected.with(|message| {
+            message
+                .as_ref()
+                .is_some_and(|message| message.to.len() + message.cc.len() > 1)
+        })
+    });
+    if let Some(targets) = use_context::<MailTargets>() {
+        targets.add_reader(MessageTarget {
+            in_front: Rc::new(in_front),
+            label: Rc::new(move |action| match action {
+                MessageAction::Reply => Some("mail.reader.reply"),
+                MessageAction::ReplyAll => Some("mail.reader.reply_all"),
+                MessageAction::Forward => Some("mail.reader.forward"),
+                MessageAction::Archive => {
+                    (!busy() && can_archive()).then_some("mail.reader.archive")
+                }
+                MessageAction::Move => can_move().then_some("mail.reader.move"),
+                MessageAction::Delete => (!busy() && deletion().is_some()).then(delete_label),
+                MessageAction::ToggleRead => (!flag_disabled()).then(|| {
+                    if seen.get() {
+                        "mail.reader.mark_unread"
+                    } else {
+                        "mail.reader.mark_read"
+                    }
+                }),
+                MessageAction::ToggleStar => (!flag_disabled()).then(|| {
+                    if starred.get() {
+                        "mail.reader.unstar"
+                    } else {
+                        "mail.reader.star"
+                    }
+                }),
+            }),
+            run: Rc::new(move |action| match action {
+                MessageAction::Reply => answer(false),
+                MessageAction::ReplyAll => answer(true),
+                MessageAction::Forward => forward(),
+                MessageAction::Archive => file_away(),
+                MessageAction::Move => moving.set(true),
+                MessageAction::Delete => delete(),
+                MessageAction::ToggleRead => start(Action::Seen(!seen.get_untracked())),
+                MessageAction::ToggleStar => start(Action::Star(!starred.get_untracked())),
+            }),
+        });
+    }
     let respond = styled::toolbar_group()
         .child(
-            styled::toolbar_button(|| (Icon::Reply, None), tr("mail.reader.reply"))
-                .on_press(open_reply),
+            styled::keyed_toolbar_button(
+                || (Icon::Reply, None),
+                tr("mail.reader.reply"),
+                MessageAction::Reply.shortcut(),
+            )
+            .on_press(open_reply),
         )
+        .child(when(has_others, move || {
+            styled::keyed_toolbar_button(
+                || (Icon::ReplyAll, None),
+                tr("mail.reader.reply_all"),
+                MessageAction::ReplyAll.shortcut(),
+            )
+            .on_press(move || answer(true))
+        }))
         .child(
-            styled::toolbar_button(|| (Icon::ForwardMail, None), tr("mail.reader.forward"))
-                .on_press(move || nav.open_compose(ComposeRequest::Forward(id))),
+            styled::keyed_toolbar_button(
+                || (Icon::ForwardMail, None),
+                tr("mail.reader.forward"),
+                MessageAction::Forward.shortcut(),
+            )
+            .on_press(forward),
         );
     let file = styled::toolbar_group()
-        .child(when(
-            move || matches!(archive(), ArchiveTarget::Move(_) | ArchiveTarget::Choose(_)),
-            move || {
-                styled::toolbar_button(|| (Icon::Archive, None), tr("mail.reader.archive"))
-                    .disabled(busy)
-                    .on_press(move || match archive() {
-                        ArchiveTarget::Move(to) => start(Action::Archive(to)),
-                        ArchiveTarget::Choose(account) => choosing_archive.set(Some(account)),
-                        _ => {}
-                    })
-            },
-        ))
+        .child(when(can_archive, move || {
+            styled::keyed_toolbar_button(
+                || (Icon::Archive, None),
+                tr("mail.reader.archive"),
+                MessageAction::Archive.shortcut(),
+            )
+            .disabled(busy)
+            .on_press(file_away)
+        }))
         .child(
             styled::toolbar_button(|| (Icon::MoveTo, None), tr("mail.reader.move"))
-                .disabled(move || busy() || folders.with(|folders| folders.destinations.is_empty()))
+                .disabled(move || !can_move())
                 .on_press(move || moving.set(true)),
         )
         .child(
-            styled::delete_button(move || {
-                nsh_core::t!(
-                    if folders.with(|f| f.source_role == Some(MailboxRole::Trash)) {
-                        "mail.reader.delete"
-                    } else {
-                        "mail.reader.trash"
-                    }
-                )
-            })
+            styled::delete_button(
+                move || nsh_core::t!(delete_label()),
+                MessageAction::Delete.shortcut(),
+            )
             .disabled(move || busy() || deletion().is_none())
-            .on_press(move || {
-                if let Some(action) = deletion() {
-                    start(action);
-                }
-            }),
+            .on_press(delete),
         );
     let mark = styled::toolbar_group()
         .child(
-            styled::read_button(move || seen.get())
+            styled::read_button(move || seen.get(), MessageAction::ToggleRead.shortcut())
                 .disabled(flag_disabled)
                 .on_press(move || start(Action::Seen(!seen.get_untracked()))),
         )
         .child(
-            styled::star_button(move || starred.get())
+            styled::star_button(move || starred.get(), MessageAction::ToggleStar.shortcut())
                 .disabled(flag_disabled)
                 .on_press(move || start(Action::Star(!starred.get_untracked()))),
         );
@@ -926,6 +1020,35 @@ fn selected_message(
         .child(when(
             move || preview.with(Option::is_some),
             move || {
+                let actions = AttachmentActions {
+                    store,
+                    extensions,
+                    message: id,
+                    downloading,
+                    cache: part_cache,
+                    owner: message_owner,
+                };
+                let navigate = move |command| {
+                    let next = preview.with_untracked(|cur| {
+                        let state = cur.as_ref()?;
+                        let (index, request) = state.navigate(command)?;
+                        Some((state.attachments.clone(), index, request))
+                    });
+                    if let Some((list, index, request)) = next {
+                        open_preview(
+                            store,
+                            extensions,
+                            id,
+                            list,
+                            index,
+                            request,
+                            preview,
+                            part_cache,
+                            message_owner,
+                        );
+                    }
+                };
+                let active_file = move || preview.with_untracked(|cur| cur.as_ref()?.active_file());
                 styled::attachment_preview_modal(
                     move || {
                         preview
@@ -936,16 +1059,22 @@ fn selected_message(
                                         att.name.as_deref(),
                                         &nsh_core::t!("mail.reader.attachment_unnamed"),
                                     );
+                                    let displayed = state
+                                        .extracted
+                                        .as_ref()
+                                        .map_or(att, |file| &file.attachment);
                                     Some(PreviewSnapshot {
                                         name: SharedString::from(safe.name),
-                                        size_text: SharedString::from(format_file_size(att.size)),
-                                        location: att.location,
+                                        size_text: format_file_size(displayed.size).into(),
+                                        location: displayed.location,
                                         index: state.index,
                                         total: state.attachments.len(),
-                                        archive_entry: state
-                                            .archive_entry
-                                            .clone()
-                                            .map(SharedString::from),
+                                        archive_entry: match &state.request {
+                                            PreviewRequest::Entry(path) => {
+                                                Some(path.clone().into())
+                                            }
+                                            _ => None,
+                                        },
                                         can_load_full: state.can_load_full,
                                         security: state.security.clone(),
                                         stage: state.stage.clone(),
@@ -964,142 +1093,22 @@ fn selected_message(
                                 stage: PreviewStage::Loading,
                             })
                     },
-                    move || {
-                        if let Some((list, next_idx)) = preview.with_untracked(|cur| {
-                            cur.as_ref()
-                                .filter(|s| s.index > 0)
-                                .map(|s| (s.attachments.clone(), s.index - 1))
-                        }) {
-                            open_preview(
-                                store,
-                                extensions,
-                                id,
-                                list,
-                                next_idx,
-                                false,
-                                preview,
-                                part_cache,
-                                message_owner,
-                            );
+                    move || navigate(PreviewCommand::Previous),
+                    move || navigate(PreviewCommand::Next),
+                    move || navigate(PreviewCommand::Full),
+                    move |path| navigate(PreviewCommand::Entry(path)),
+                    move || navigate(PreviewCommand::BackToArchive),
+                    move || navigate(PreviewCommand::Retry),
+                    styled::can_open_files().then_some(move || {
+                        if let Some(file) = active_file() {
+                            actions.open_external(file);
                         }
-                    },
-                    move || {
-                        if let Some((list, next_idx)) = preview.with_untracked(|cur| {
-                            cur.as_ref()
-                                .filter(|s| s.index + 1 < s.attachments.len())
-                                .map(|s| (s.attachments.clone(), s.index + 1))
-                        }) {
-                            open_preview(
-                                store,
-                                extensions,
-                                id,
-                                list,
-                                next_idx,
-                                false,
-                                preview,
-                                part_cache,
-                                message_owner,
-                            );
+                    }),
+                    styled::can_save_files().then_some(move || {
+                        if let Some(file) = active_file() {
+                            actions.save_single(file);
                         }
-                    },
-                    move || {
-                        if let Some((list, idx)) = preview.with_untracked(|cur| {
-                            cur.as_ref().map(|s| (s.attachments.clone(), s.index))
-                        }) {
-                            open_preview(
-                                store,
-                                extensions,
-                                id,
-                                list,
-                                idx,
-                                true,
-                                preview,
-                                part_cache,
-                                message_owner,
-                            );
-                        }
-                    },
-                    move |entry_path| {
-                        if let Some((list, idx)) = preview.with_untracked(|cur| {
-                            cur.as_ref().map(|s| (s.attachments.clone(), s.index))
-                        }) {
-                            open_archive_entry_preview(
-                                store,
-                                extensions,
-                                id,
-                                list,
-                                idx,
-                                entry_path,
-                                preview,
-                                part_cache,
-                                message_owner,
-                            );
-                        }
-                    },
-                    move || {
-                        if let Some((list, idx)) = preview.with_untracked(|cur| {
-                            cur.as_ref().map(|s| (s.attachments.clone(), s.index))
-                        }) {
-                            open_preview(
-                                store,
-                                extensions,
-                                id,
-                                list,
-                                idx,
-                                false,
-                                preview,
-                                part_cache,
-                                message_owner,
-                            );
-                        }
-                    },
-                    move || {
-                        if let Some((list, idx)) = preview.with_untracked(|cur| {
-                            cur.as_ref().map(|s| (s.attachments.clone(), s.index))
-                        }) {
-                            open_preview(
-                                store,
-                                extensions,
-                                id,
-                                list,
-                                idx,
-                                false,
-                                preview,
-                                part_cache,
-                                message_owner,
-                            );
-                        }
-                    },
-                    move || {
-                        if let Some(att) = preview.with_untracked(|cur| {
-                            cur.as_ref().and_then(|s| s.active_attachment().cloned())
-                        }) {
-                            open_attachment_external(
-                                store,
-                                extensions,
-                                id,
-                                att,
-                                downloading,
-                                part_cache,
-                                message_owner,
-                            );
-                        }
-                    },
-                    move || {
-                        if let Some(att) = preview.with_untracked(|cur| {
-                            cur.as_ref().and_then(|s| s.active_attachment().cloned())
-                        }) {
-                            save_single_attachment(
-                                store,
-                                extensions,
-                                id,
-                                att,
-                                downloading,
-                                part_cache,
-                                message_owner,
-                            );
-                        }
-                    },
+                    }),
                     move || preview.set(None),
                 )
             },
@@ -1163,7 +1172,7 @@ fn message_source_dialog(
             truncated,
             move |done| copy_to_clipboard(String::from_utf8_lossy(&copy).into_owned(), done),
             saving,
-            move || {
+            styled::can_save_files().then_some(move || {
                 if saving.get_untracked() {
                     return;
                 }
@@ -1175,7 +1184,7 @@ fn message_source_dialog(
                     }
                     saving.try_set(false);
                 });
-            },
+            }),
         )
         .into_element()
     });
@@ -1200,11 +1209,28 @@ fn copy_to_clipboard(text: String, done: CopyDone) {
     });
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreviewRequest {
+    Automatic,
+    Full,
+    Entry(String),
+}
+
+enum PreviewCommand {
+    Previous,
+    Next,
+    Full,
+    Entry(String),
+    BackToArchive,
+    Retry,
+}
+
 #[derive(Clone, PartialEq)]
 struct AttachmentPreviewState {
     attachments: Vec<Attachment>,
     index: usize,
-    archive_entry: Option<String>,
+    request: PreviewRequest,
+    extracted: Option<AttachmentData>,
     can_load_full: bool,
     security: AttachmentSecurityReport,
     stage: PreviewStage,
@@ -1214,9 +1240,26 @@ struct AttachmentPreviewState {
 
 impl AttachmentPreviewState {
     fn active_attachment(&self) -> Option<&Attachment> {
-        self.attachments
-            .get(self.index)
-            .or_else(|| self.attachments.first())
+        self.attachments.get(self.index)
+    }
+
+    fn active_file(&self) -> Option<AttachmentSource> {
+        match self.request {
+            PreviewRequest::Entry(_) => self.extracted.clone().map(AttachmentSource::Entry),
+            _ => Some(AttachmentSource::Part(self.active_attachment()?.clone())),
+        }
+    }
+
+    fn navigate(&self, command: PreviewCommand) -> Option<(usize, PreviewRequest)> {
+        let next = match command {
+            PreviewCommand::Previous => (self.index.checked_sub(1)?, PreviewRequest::Automatic),
+            PreviewCommand::Next => (self.index + 1, PreviewRequest::Automatic),
+            PreviewCommand::Full => (self.index, PreviewRequest::Full),
+            PreviewCommand::Entry(path) => (self.index, PreviewRequest::Entry(path)),
+            PreviewCommand::BackToArchive => (self.index, PreviewRequest::Automatic),
+            PreviewCommand::Retry => (self.index, self.request.clone()),
+        };
+        (next.0 < self.attachments.len()).then_some(next)
     }
 }
 
@@ -1568,6 +1611,14 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
         let preview = ctx.preview;
         let message_owner = ctx.message_owner;
         let extensions = ensure_extensions();
+        let actions = AttachmentActions {
+            store,
+            extensions,
+            message: id,
+            downloading,
+            cache: part_cache,
+            owner: message_owner,
+        };
         let all_for_cards = all_attachments.clone();
         let cards = visible.into_iter().enumerate().map(move |(idx, att)| {
             let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
@@ -1593,39 +1644,24 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
                         id,
                         list_for_preview.clone(),
                         idx,
-                        false,
+                        PreviewRequest::Automatic,
                         preview,
                         part_cache,
                         message_owner,
                     );
                 },
-                move || {
-                    save_single_attachment(
-                        store,
-                        extensions,
-                        id,
-                        download_att.clone(),
-                        downloading,
-                        part_cache,
-                        message_owner,
-                    );
-                },
+                styled::can_save_files().then_some(move || {
+                    actions.save_single(AttachmentSource::Part(download_att.clone()));
+                }),
             )
         });
         column = column.child(styled::attachments_section(
             all_attachments.len(),
             total_bytes,
             move || saving_all.get(),
-            move || {
-                save_all_attachments(
-                    store,
-                    id,
-                    all_attachments.clone(),
-                    saving_all,
-                    part_cache,
-                    message_owner,
-                )
-            },
+            styled::can_save_files().then_some(move || {
+                actions.save_all_attachments(all_attachments.clone(), saving_all);
+            }),
             cards,
         ));
     }
@@ -1701,6 +1737,15 @@ async fn fetch_part_cached(
     Ok(bytes)
 }
 
+// Closing the modal clears its state but not the message owner's in-flight
+// tasks. Reopening must never let an older result supply the active bytes.
+fn next_preview_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "preview loader coordinates store, extensions, message, attachment list, fetch mode, and UI signals"
@@ -1711,26 +1756,39 @@ fn open_preview(
     message: MessageId,
     attachments: Vec<Attachment>,
     index: usize,
-    force_full: bool,
+    request: PreviewRequest,
     preview: Signal<Option<AttachmentPreviewState>>,
     cache: Stored<HashMap<String, Vec<u8>>>,
     owner: Owner,
 ) {
+    if let PreviewRequest::Entry(path) = request {
+        open_archive_entry_preview(
+            store,
+            extensions,
+            message,
+            attachments,
+            index,
+            path,
+            preview,
+            cache,
+            owner,
+        );
+        return;
+    }
     let Some(attachment) = attachments.get(index).cloned() else {
         return;
     };
-    let seq = preview
-        .with_untracked(|cur| cur.as_ref().map_or(0, |s| s.request_seq))
-        .wrapping_add(1);
+    let seq = next_preview_request();
     let meta_report = inspect_attachment_metadata(&attachment);
-    let strategy = plan_fetch_strategy(&attachment, force_full);
+    let strategy = plan_fetch_strategy(&attachment, request == PreviewRequest::Full);
 
     if strategy == FetchStrategy::MetadataOnly {
         let mime = attachment.mime_type.clone();
         preview.set(Some(AttachmentPreviewState {
             attachments,
             index,
-            archive_entry: None,
+            request,
+            extracted: None,
             can_load_full: false,
             security: meta_report,
             stage: PreviewStage::Parsed(Box::new(
@@ -1747,7 +1805,8 @@ fn open_preview(
         preview.set(Some(AttachmentPreviewState {
             attachments: attachments.clone(),
             index,
-            archive_entry: None,
+            request,
+            extracted: None,
             can_load_full: false,
             security: meta_report,
             stage: PreviewStage::Loading,
@@ -1762,7 +1821,8 @@ fn open_preview(
             if let Some(state) = current {
                 state.attachments = attachments.clone();
                 state.index = index;
-                state.archive_entry = None;
+                state.request = request;
+                state.extracted = None;
                 state.can_load_full = false;
                 state.security = meta_report;
                 state.request_seq = seq;
@@ -1910,9 +1970,7 @@ fn open_archive_entry_preview(
     let Some(parent) = attachments.get(index).cloned() else {
         return;
     };
-    let seq = preview
-        .with_untracked(|cur| cur.as_ref().map_or(0, |s| s.request_seq))
-        .wrapping_add(1);
+    let seq = next_preview_request();
     let archive_kind = match classify_format(&parent, None) {
         AttachmentFormat::Archive { kind } => kind,
         _ => ArchiveFormat::Zip,
@@ -1923,7 +1981,8 @@ fn open_archive_entry_preview(
     preview.set(Some(AttachmentPreviewState {
         attachments,
         index,
-        archive_entry: Some(entry_path.clone()),
+        request: PreviewRequest::Entry(entry_path.clone()),
+        extracted: None,
         can_load_full: false,
         security: AttachmentSecurityReport::default(),
         stage: PreviewStage::Loading,
@@ -1945,9 +2004,14 @@ fn open_archive_entry_preview(
                         return;
                     }
                 };
-            let target_path = entry_path.clone();
+            let entry_name = entry_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let part = PartId(format!("{}!{entry_path}", parent.part.0));
             let extracted =
-                blocking(move || extract_archive_entry(&archive_bytes, archive_kind, &target_path))
+                blocking(move || extract_archive_entry(&archive_bytes, archive_kind, &entry_path))
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r);
@@ -1965,13 +2029,8 @@ fn open_archive_entry_preview(
                     return;
                 }
             };
-            let entry_name = entry_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&entry_path)
-                .to_owned();
             let virtual_att = Attachment {
-                part: PartId(format!("{}!{entry_path}", parent.part.0)),
+                part,
                 name: Some(entry_name),
                 mime_type: "application/octet-stream".to_owned(),
                 size: u64::try_from(entry_bytes.len()).unwrap_or(u64::MAX),
@@ -2010,36 +2069,38 @@ async fn finish_attachment_preview(
     seq: u64,
     owner: Owner,
 ) {
-    let att_for_scan = attachment.clone();
-    let bytes_for_scan = bytes.clone();
-    let base_report =
-        blocking(move || inspect_attachment_bytes(&att_for_scan, &bytes_for_scan, is_partial))
-            .await
-            .unwrap_or_else(|_| inspect_attachment_metadata(&attachment));
+    let data = AttachmentData {
+        attachment,
+        bytes: Arc::new(bytes),
+    };
+    let report = match data
+        .inspect(extensions, message, AttachmentAction::Preview, is_partial)
+        .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            log::warn!("attachment preview inspection failed: {error:?}");
+            update_preview_if_current(preview, seq, |state| {
+                state.stage = PreviewStage::Failed;
+                state.stage_seq = seq;
+            });
+            return;
+        }
+    };
+    let attachment = &data.attachment;
 
     if !owner.is_live() {
         return;
     }
 
-    let bytes_rc: Rc<[u8]> = Rc::from(bytes.as_slice());
-    let inspect_input = AttachmentInspectionInput {
-        message_id: message.get(),
-        part: SharedString::from(attachment.part.0.clone()),
-        name: attachment.name.clone().map(SharedString::from),
-        declared_mime: SharedString::from(attachment.mime_type.clone()),
-        detected_mime: base_report.detected_mime.clone().map(SharedString::from),
-        sha256: base_report.sha256.clone().map(SharedString::from),
-        size: attachment.size,
-        is_partial,
-        bytes: Rc::clone(&bytes_rc),
-        action: AttachmentAction::Preview,
-    };
-    let report = extensions
-        .run_security_inspectors(inspect_input, base_report)
-        .await;
-
-    if !owner.is_live() {
-        return;
+    // Keep extracted bytes only for this entry and this preview request. An
+    // entry's synthetic part id must never reach the message-part backend.
+    if preview.with_untracked(|cur| {
+        cur.as_ref().is_some_and(|state| {
+            state.request_seq == seq && matches!(state.request, PreviewRequest::Entry(_))
+        })
+    }) {
+        update_preview_if_current(preview, seq, |state| state.extracted = Some(data.clone()));
     }
 
     if evaluate_action(&report, AttachmentAction::Preview) == PolicyDecision::Deny {
@@ -2061,39 +2122,38 @@ async fn finish_attachment_preview(
         return;
     }
 
-    let safe_name = sanitize_filename(
-        attachment.name.as_deref(),
-        &nsh_core::t!("mail.reader.attachment_unnamed"),
-    );
-    let viewer_ctx = AttachmentViewerContext {
-        message_id: message.get(),
-        part: SharedString::from(attachment.part.0.clone()),
-        name: SharedString::from(safe_name.name),
-        mime_type: SharedString::from(attachment.mime_type.clone()),
-        detected_mime: report.detected_mime.clone().map(SharedString::from),
-        size: attachment.size,
-        bytes: bytes_rc,
-    };
-    let has_custom = extensions
-        .attachment_viewers()
-        .iter()
-        .any(|v| (v.matcher)(&viewer_ctx));
-    if has_custom {
-        let ctx_for_render = viewer_ctx;
-        update_preview_if_current(preview, seq, |state| {
-            state.security = report;
-            state.can_load_full = is_partial;
-            state.stage = PreviewStage::Custom(Rc::new(move || {
-                extensions
-                    .render_attachment_viewer(&ctx_for_render)
-                    .unwrap_or_else(|| view().into_element())
-            }));
-            state.stage_seq = seq;
-        });
-        return;
+    let viewers = extensions.attachment_viewers();
+    if !viewers.is_empty() {
+        let safe_name = sanitize_filename(
+            attachment.name.as_deref(),
+            &nsh_core::t!("mail.reader.attachment_unnamed"),
+        );
+        let ctx_for_render = AttachmentViewerContext {
+            message_id: message.get(),
+            part: SharedString::from(attachment.part.0.clone()),
+            name: SharedString::from(safe_name.name),
+            mime_type: SharedString::from(attachment.mime_type.clone()),
+            detected_mime: report.detected_mime.clone().map(SharedString::from),
+            size: attachment.size,
+            bytes: Rc::from(data.bytes.as_slice()),
+        };
+        if viewers.iter().any(|v| (v.matcher)(&ctx_for_render)) {
+            update_preview_if_current(preview, seq, |state| {
+                state.security = report;
+                state.can_load_full = is_partial;
+                state.stage = PreviewStage::Custom(Rc::new(move || {
+                    extensions
+                        .render_attachment_viewer(&ctx_for_render)
+                        .unwrap_or_else(|| view().into_element())
+                }));
+                state.stage_seq = seq;
+            });
+            return;
+        }
     }
 
     let att_for_parse = attachment.clone();
+    let bytes = data.bytes;
     let parsed = blocking(move || {
         parse_attachment_preview(&att_for_parse, &bytes, is_partial, cache_root.as_deref())
     })
@@ -2144,267 +2204,334 @@ fn update_preview_if_current(
     });
 }
 
-fn save_single_attachment(
-    store: Store,
-    extensions: Extensions,
-    message: MessageId,
-    attachment: Attachment,
-    downloading: Signal<HashSet<String>>,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-    owner: Owner,
-) {
-    let part_key = attachment.part.0.clone();
-    if downloading.with_untracked(|set| set.contains(&part_key)) {
-        return;
-    }
-    let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
-    let safe = sanitize_filename(attachment.name.as_deref(), &unnamed);
-    downloading.update(|set| {
-        set.insert(part_key.clone());
-    });
-    owner.run(|| {
-        spawn(async move {
-            let picked = pick_save_path(SaveDialog::new().file_name(&safe.name)).await;
-            match picked {
-                Ok(Some(dest)) => {
-                    match fetch_part_cached(store, message, attachment.part.clone(), cache).await {
-                        Ok(bytes) => {
-                            let att_scan = attachment.clone();
-                            let bytes_scan = bytes.clone();
-                            let base = blocking(move || {
-                                inspect_attachment_bytes(&att_scan, &bytes_scan, false)
-                            })
-                            .await
-                            .unwrap_or_else(|_| inspect_attachment_metadata(&attachment));
-                            let input = AttachmentInspectionInput {
-                                message_id: message.get(),
-                                part: SharedString::from(attachment.part.0.clone()),
-                                name: attachment.name.clone().map(SharedString::from),
-                                declared_mime: SharedString::from(attachment.mime_type.clone()),
-                                detected_mime: base.detected_mime.clone().map(SharedString::from),
-                                sha256: base.sha256.clone().map(SharedString::from),
-                                size: attachment.size,
-                                is_partial: false,
-                                bytes: Rc::from(bytes.as_slice()),
-                                action: AttachmentAction::Save,
-                            };
-                            let report = extensions.run_security_inspectors(input, base).await;
-                            let allow_write = match evaluate_action(&report, AttachmentAction::Save)
-                            {
-                                PolicyDecision::Deny => false,
-                                PolicyDecision::Confirm => ui::confirm_destructive(
-                                    nsh_core::t!("mail.reader.attachment_security_confirm_title"),
-                                    "mail.reader.attachment_security_confirm_body",
-                                    "mail.reader.attachment_save_as",
-                                )
-                                .await
-                                .unwrap_or(false),
-                                PolicyDecision::Allow | PolicyDecision::Warn => true,
-                            };
-                            if allow_write {
-                                let write_res =
-                                    blocking(move || std::fs::write(&dest, &bytes)).await;
-                                if let Err(err) = write_res
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|r| r.map_err(|e| e.to_string()))
-                                {
-                                    store.report(
-                                        "notifications.attachment",
-                                        Message::Unavailable(err),
-                                    );
-                                }
-                            }
-                        }
-                        Err(error) => store.report("notifications.attachment", error),
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
-            }
-            if owner.is_live() {
-                downloading.update(|set| {
-                    set.remove(&part_key);
-                });
-            }
-        });
-    });
+/// A real MIME part can be fetched on demand. An extracted entry is already
+/// complete; its synthetic part id is only for viewers and inspectors.
+enum AttachmentSource {
+    Part(Attachment),
+    Entry(AttachmentData),
 }
 
-fn save_all_attachments(
-    store: Store,
-    message: MessageId,
-    attachments: Vec<Attachment>,
-    saving_all: Signal<bool>,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-    owner: Owner,
-) {
-    if saving_all.get_untracked() || attachments.is_empty() {
-        return;
-    }
-    saving_all.set(true);
-    owner.run(|| {
-        spawn(async move {
-            let picked = pick_paths(OpenDialog::folders()).await;
-            match picked {
-                Ok(Some(dirs)) => {
-                    if let Some(dir) = dirs.into_iter().next() {
-                        let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
-                        for att in attachments {
-                            let safe = sanitize_filename(att.name.as_deref(), &unnamed);
-                            match fetch_part_cached(store, message, att.part, cache).await {
-                                Ok(bytes) => {
-                                    let target_dir = dir.clone();
-                                    let file_name = safe.name;
-                                    let write_res = blocking(move || {
-                                        let dest = unique_path(&target_dir, &file_name);
-                                        std::fs::write(dest, bytes)
-                                    })
-                                    .await;
-                                    if let Err(err) = write_res
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|r| r.map_err(|e| e.to_string()))
-                                    {
-                                        store.report(
-                                            "notifications.attachment",
-                                            Message::Unavailable(err),
-                                        );
-                                        break;
-                                    }
-                                }
-                                Err(error) => {
-                                    store.report("notifications.attachment", error);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
-            }
-            saving_all.try_set(false);
-        });
-    });
-}
-
-fn open_attachment_external(
-    store: Store,
-    extensions: Extensions,
-    message: MessageId,
-    attachment: Attachment,
-    downloading: Signal<HashSet<String>>,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-    owner: Owner,
-) {
-    let part_key = attachment.part.0.clone();
-    if downloading.with_untracked(|set| set.contains(&part_key)) {
-        return;
-    }
-    let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
-    let safe = sanitize_filename(attachment.name.as_deref(), &unnamed);
-    downloading.update(|set| {
-        set.insert(part_key.clone());
-    });
-    owner.run(|| {
-        spawn(async move {
-            match fetch_part_cached(store, message, attachment.part.clone(), cache).await {
-                Ok(bytes) => {
-                    let att_scan = attachment.clone();
-                    let bytes_scan = bytes.clone();
-                    let base =
-                        blocking(move || inspect_attachment_bytes(&att_scan, &bytes_scan, false))
-                            .await
-                            .unwrap_or_else(|_| inspect_attachment_metadata(&attachment));
-                    let input = AttachmentInspectionInput {
-                        message_id: message.get(),
-                        part: SharedString::from(attachment.part.0.clone()),
-                        name: attachment.name.clone().map(SharedString::from),
-                        declared_mime: SharedString::from(attachment.mime_type.clone()),
-                        detected_mime: base.detected_mime.clone().map(SharedString::from),
-                        sha256: base.sha256.clone().map(SharedString::from),
-                        size: attachment.size,
-                        is_partial: false,
-                        bytes: Rc::from(bytes.as_slice()),
-                        action: AttachmentAction::OpenExternal,
-                    };
-                    let report = extensions.run_security_inspectors(input, base).await;
-                    let proceed = match evaluate_action(&report, AttachmentAction::OpenExternal) {
-                        PolicyDecision::Deny => {
-                            store.report(
-                                "notifications.attachment",
-                                Message::Label("mail.reader.attachment_security_blocked_open"),
-                            );
-                            false
-                        }
-                        PolicyDecision::Confirm => ui::confirm_destructive(
-                            nsh_core::t!("mail.reader.attachment_security_confirm_title"),
-                            "mail.reader.attachment_security_confirm_body",
-                            "mail.reader.attachment_security_confirm_action",
-                        )
-                        .await
-                        .unwrap_or(false),
-                        PolicyDecision::Allow | PolicyDecision::Warn => true,
-                    };
-                    if proceed {
-                        let file_name = safe.name;
-                        let written = blocking(move || -> Result<PathBuf, String> {
-                            let dir = std::env::temp_dir()
-                                .join("fluxmail-attachments")
-                                .join(format!("msg-{}", message.get()));
-                            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                            let path = dir.join(file_name);
-                            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-                            Ok(path)
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r);
-                        match written {
-                            Ok(path) => {
-                                if let Err(err) = open_path(path).await {
-                                    store.report(
-                                        "notifications.attachment",
-                                        Message::Unavailable(err),
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                store.report("notifications.attachment", Message::Unavailable(err));
-                            }
-                        }
-                    }
-                }
-                Err(error) => store.report("notifications.attachment", error),
-            }
-            if owner.is_live() {
-                downloading.update(|set| {
-                    set.remove(&part_key);
-                });
-            }
-        });
-    });
-}
-
-fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
-    let candidate = dir.join(file_name);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
-        _ => (file_name, None),
-    };
-    for index in 1u32..=999 {
-        let numbered = match ext {
-            Some(ext) => format!("{stem} ({index}).{ext}"),
-            None => format!("{stem} ({index})"),
-        };
-        let next = dir.join(numbered);
-        if !next.exists() {
-            return next;
+impl AttachmentSource {
+    fn attachment(&self) -> &Attachment {
+        match self {
+            Self::Part(attachment) => attachment,
+            Self::Entry(data) => &data.attachment,
         }
     }
-    candidate
+}
+
+#[derive(Clone, PartialEq)]
+struct AttachmentData {
+    attachment: Attachment,
+    bytes: Arc<Vec<u8>>,
+}
+
+impl AttachmentData {
+    async fn inspect(
+        &self,
+        extensions: Extensions,
+        message: MessageId,
+        action: AttachmentAction,
+        is_partial: bool,
+    ) -> Result<AttachmentSecurityReport, Message> {
+        let attachment = self.attachment.clone();
+        let bytes = Arc::clone(&self.bytes);
+        let base = blocking(move || inspect_attachment_bytes(&attachment, &bytes, is_partial))
+            .await
+            .map_err(|error| Message::Internal(error.to_string()))?;
+        if extensions.security_inspectors().is_empty() {
+            return Ok(base);
+        }
+        let input = AttachmentInspectionInput {
+            message_id: message.get(),
+            part: self.attachment.part.0.clone().into(),
+            name: self.attachment.name.clone().map(SharedString::from),
+            declared_mime: self.attachment.mime_type.clone().into(),
+            detected_mime: base.detected_mime.clone().map(SharedString::from),
+            sha256: base.sha256.clone().map(SharedString::from),
+            size: self.attachment.size,
+            is_partial,
+            bytes: Rc::from(self.bytes.as_slice()),
+            action,
+        };
+        Ok(extensions.run_security_inspectors(input, base).await)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttachmentActions {
+    store: Store,
+    extensions: Extensions,
+    message: MessageId,
+    downloading: Signal<HashSet<String>>,
+    cache: Stored<HashMap<String, Vec<u8>>>,
+    owner: Owner,
+}
+
+impl AttachmentActions {
+    fn run(self, part: String, action: impl Future<Output = Result<(), Message>> + 'static) {
+        if self.downloading.with_untracked(|set| set.contains(&part)) {
+            return;
+        }
+        self.downloading.update(|set| {
+            set.insert(part.clone());
+        });
+        self.owner.run(|| {
+            spawn(async move {
+                if let Err(error) = action.await {
+                    self.store.report("notifications.attachment", error);
+                }
+                if self.owner.is_live() {
+                    self.downloading.update(|set| {
+                        set.remove(&part);
+                    });
+                }
+            });
+        });
+    }
+
+    async fn load(self, source: AttachmentSource) -> Result<AttachmentData, Message> {
+        match source {
+            AttachmentSource::Entry(data) => Ok(data),
+            AttachmentSource::Part(attachment) => {
+                let bytes = fetch_part_cached(
+                    self.store,
+                    self.message,
+                    attachment.part.clone(),
+                    self.cache,
+                )
+                .await?;
+                Ok(AttachmentData {
+                    attachment,
+                    bytes: Arc::new(bytes),
+                })
+            }
+        }
+    }
+
+    async fn policy(
+        self,
+        data: &AttachmentData,
+        action: AttachmentAction,
+    ) -> Result<PolicyDecision, Message> {
+        let report = data
+            .inspect(self.extensions, self.message, action, false)
+            .await?;
+        Ok(evaluate_action(&report, action))
+    }
+
+    fn save_single(self, source: AttachmentSource) {
+        self.run(source.attachment().part.0.clone(), async move {
+            let name = attachment_filename(source.attachment());
+            let Some(dest) = pick_save_path(SaveDialog::new().file_name(&name))
+                .await
+                .map_err(Message::Unavailable)?
+            else {
+                return Ok(());
+            };
+            let data = self.load(source).await?;
+            match self.policy(&data, AttachmentAction::Save).await? {
+                PolicyDecision::Deny => {
+                    return Err(Message::Label(
+                        "mail.reader.attachment_security_blocked_save",
+                    ));
+                }
+                PolicyDecision::Confirm if !confirm_save(&name, 1).await? => return Ok(()),
+                _ => {}
+            }
+            let saved_name = dest
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or(name, str::to_owned);
+            blocking(move || std::fs::write(dest, data.bytes.as_slice()))
+                .await
+                .map_err(|e| Message::Internal(e.to_string()))?
+                .map_err(|e| Message::Unavailable(e.to_string()))?;
+            self.store.notifications().done(nsh_core::t!(
+                "mail.reader.attachment_saved",
+                name = saved_name
+            ));
+            Ok(())
+        });
+    }
+
+    fn open_external(self, source: AttachmentSource) {
+        self.run(source.attachment().part.0.clone(), async move {
+            let data = self.load(source).await?;
+            match self.policy(&data, AttachmentAction::OpenExternal).await? {
+                PolicyDecision::Deny => {
+                    return Err(Message::Label(
+                        "mail.reader.attachment_security_blocked_open",
+                    ));
+                }
+                PolicyDecision::Confirm => {
+                    if !ui::confirm_destructive(
+                        nsh_core::t!("mail.reader.attachment_security_confirm_title"),
+                        "mail.reader.attachment_security_confirm_body",
+                        "mail.reader.attachment_security_confirm_action",
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                PolicyDecision::Allow | PolicyDecision::Warn => {}
+            }
+            let file_name = attachment_filename(&data.attachment);
+            let message = self.message;
+            let path = blocking(move || {
+                let dir = std::env::temp_dir()
+                    .join("fluxmail-attachments")
+                    .join(format!("msg-{}", message.get()));
+                std::fs::create_dir_all(&dir)?;
+                write_unique(&dir, &file_name, &data.bytes)
+            })
+            .await
+            .map_err(|e| Message::Internal(e.to_string()))?
+            .map_err(|e| Message::Unavailable(e.to_string()))?;
+            open_path(path).await.map_err(Message::Unavailable)
+        });
+    }
+
+    fn save_all_attachments(self, attachments: Vec<Attachment>, saving_all: Signal<bool>) {
+        if saving_all.get_untracked() || attachments.is_empty() {
+            return;
+        }
+        saving_all.set(true);
+        self.owner.run(|| {
+            spawn(async move {
+                match pick_paths(OpenDialog::folders()).await {
+                    Ok(Some(dirs)) => {
+                        if let Some(dir) = dirs.into_iter().next() {
+                            self.save_to_folder(dir, attachments).await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => self
+                        .store
+                        .report("notifications.attachment", Message::Unavailable(error)),
+                }
+                saving_all.try_set(false);
+            });
+        });
+    }
+
+    async fn save_to_folder(self, dir: PathBuf, attachments: Vec<Attachment>) {
+        let total = attachments.len();
+        let mut saved = 0;
+        let mut pending = Vec::new();
+        for attachment in attachments {
+            // Do not retain every file in the preview cache for a bulk export.
+            let bytes = match self.cache.with(|map| map.get(&attachment.part.0).cloned()) {
+                Some(bytes) => bytes,
+                None => match self
+                    .store
+                    .attachment(self.message, attachment.part.clone())
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                },
+            };
+            let data = AttachmentData {
+                attachment,
+                bytes: Arc::new(bytes),
+            };
+            match self.policy(&data, AttachmentAction::Save).await {
+                Ok(PolicyDecision::Deny) | Err(_) => continue,
+                Ok(PolicyDecision::Confirm) => pending.push(data),
+                Ok(PolicyDecision::Allow | PolicyDecision::Warn) => {
+                    saved += usize::from(save_in_folder(&dir, data).await);
+                }
+            }
+        }
+        if let Some(first) = pending.first() {
+            match confirm_save(&attachment_filename(&first.attachment), pending.len()).await {
+                Ok(true) => {
+                    for data in pending {
+                        saved += usize::from(save_in_folder(&dir, data).await);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => self.store.report("notifications.attachment", error),
+            }
+        }
+        if saved == total {
+            let text = if total == 1 {
+                nsh_core::t!("mail.reader.attachment_saved_one")
+            } else {
+                nsh_core::t!("mail.reader.attachment_saved_all", count = saved)
+            };
+            self.store.notifications().done(text);
+        } else {
+            self.store.report(
+                "notifications.attachment",
+                Message::Invalid(nsh_core::t!(
+                    "mail.reader.attachment_saved_partial",
+                    saved = saved,
+                    total = total
+                )),
+            );
+        }
+    }
+}
+
+fn attachment_filename(attachment: &Attachment) -> String {
+    sanitize_filename(
+        attachment.name.as_deref(),
+        &nsh_core::t!("mail.reader.attachment_unnamed"),
+    )
+    .name
+}
+
+async fn confirm_save(name: &str, count: usize) -> Result<bool, Message> {
+    let title = if count == 1 {
+        nsh_core::t!("mail.reader.attachment_security_save_title", name = name)
+    } else {
+        nsh_core::t!("mail.reader.attachment_security_save_many", count = count)
+    };
+    ui::confirm_destructive(
+        title,
+        "mail.reader.attachment_security_save_body",
+        "mail.reader.attachment_security_save_action",
+    )
+    .await
+}
+
+async fn save_in_folder(dir: &Path, data: AttachmentData) -> bool {
+    let dir = dir.to_owned();
+    let name = attachment_filename(&data.attachment);
+    blocking(move || write_unique(&dir, &name, &data.bytes))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+/// Reserve the name atomically. A collision must never replace another file
+/// (including one already counted as saved).
+fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    let mut path = dir.join(name);
+    for index in 1_u32..=u32::MAX {
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                path.set_file_name(match ext {
+                    Some(ext) => format!("{stem} ({index}).{ext}"),
+                    None => format!("{stem} ({index})"),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 #[derive(Clone)]
@@ -2877,42 +3004,24 @@ enum Action {
 
 impl Action {
     fn receipt(self, message: &MessageSummary, folders: &FolderActions) -> Option<MoveReceipt> {
-        use fluxmail_proto::{KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING};
-        let (to, description) = match self {
-            Self::Archive(to) => (to, nsh_core::t!("mail.move.archived")),
+        let (to, kind) = match self {
+            Self::Archive(to) => (to, MoveKind::Archived),
             Self::Move(to) => {
                 let folder = folders.destinations.iter().find(|f| f.id == to)?;
-                let text = match folder.role {
-                    MailboxRole::Trash => nsh_core::t!("mail.move.trash"),
-                    MailboxRole::Junk => nsh_core::t!("mail.move.spam"),
-                    _ => nsh_core::t!(
-                        "mail.move.moved",
-                        folder = crate::nav::folder_display_name(folder)
-                    ),
-                };
-                (to, text)
+                (to, MoveKind::into(folder))
             }
-            Self::Junk(true) => (folders.junk_target?, nsh_core::t!("mail.move.spam")),
-            Self::Junk(false) => (folders.junk_target?, nsh_core::t!("mail.move.restored")),
+            Self::Junk(true) => (folders.junk_target?, MoveKind::Spam),
+            Self::Junk(false) => (folders.junk_target?, MoveKind::Restored),
             Self::ReportPhishing if folders.source_role == Some(MailboxRole::Junk) => {
-                (message.mailbox, nsh_core::t!("mail.move.flagged"))
+                (message.mailbox, MoveKind::Flagged)
             }
-            Self::ReportPhishing => (folders.junk_target?, nsh_core::t!("mail.move.phishing")),
+            Self::ReportPhishing => (folders.junk_target?, MoveKind::Phishing),
             Self::Seen(_) | Self::Star(_) | Self::Delete => return None,
         };
-        let junk_keywords = matches!(self, Self::Junk(_) | Self::ReportPhishing).then(|| {
-            [KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING]
-                .into_iter()
-                .filter(|key| message.has_keyword(key))
-                .map(str::to_owned)
-                .collect()
-        });
+        let marks_junk = matches!(self, Self::Junk(_) | Self::ReportPhishing);
         Some(MoveReceipt {
-            message: message.id,
-            from: message.mailbox,
-            to,
-            junk_keywords,
-            description,
+            moves: vec![Moved::new(message, to, marks_junk)],
+            kind,
         })
     }
 
@@ -3128,6 +3237,43 @@ fn decode_html_entity(entity: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_repeats_full_download_or_entry_without_exposing_the_archive() {
+        let mut state = AttachmentPreviewState {
+            attachments: vec![Attachment {
+                part: PartId("2".into()),
+                name: Some("bundle.zip".into()),
+                mime_type: "application/zip".into(),
+                size: 2_000_000,
+                content_id: None,
+                inline: false,
+                location: AttachmentLocation::Remote,
+            }],
+            index: 0,
+            request: PreviewRequest::Full,
+            extracted: None,
+            can_load_full: false,
+            security: AttachmentSecurityReport::default(),
+            stage: PreviewStage::Failed,
+            stage_seq: 1,
+            request_seq: 1,
+        };
+        assert_eq!(
+            state.navigate(PreviewCommand::Retry),
+            Some((0, PreviewRequest::Full))
+        );
+        state.request = PreviewRequest::Entry("reports/march.txt".into());
+        assert_eq!(
+            state.navigate(PreviewCommand::Retry),
+            Some((0, PreviewRequest::Entry("reports/march.txt".into())))
+        );
+        assert!(state.active_file().is_none());
+        assert_eq!(
+            state.navigate(PreviewCommand::BackToArchive),
+            Some((0, PreviewRequest::Automatic))
+        );
+    }
 
     fn folder(id: i64, account: i64, role: MailboxRole, selectable: bool) -> Mailbox {
         Mailbox {

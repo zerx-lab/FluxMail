@@ -248,7 +248,7 @@ impl<T: Copy + PartialEq + 'static> CopyFeedback<T> {
     }
 }
 
-fn success_color() -> AdaptiveColor {
+pub(super) fn success_color() -> AdaptiveColor {
     theme().color("success").unwrap_or(theme().primary)
 }
 

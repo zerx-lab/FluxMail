@@ -11,7 +11,24 @@ use fluxmail_proto::{
 
 use super::{BodyResult, Message, MoveReceipt, PendingBody, Store};
 
-const SEARCH_LIMIT: u32 = 100;
+/// The first page of a text search; the mail list asks for its own depth.
+const SEARCH_PAGE: u32 = 50;
+
+/// A search of the local mail for `term`, in one account or in all; `None`
+/// when there is nothing to look for.
+pub(crate) fn text_search(term: &str, account: Option<AccountId>) -> Option<Search> {
+    let term = term.trim();
+    (!term.is_empty()).then(|| Search {
+        scope: account.map_or(SearchScope::All, SearchScope::Account),
+        criteria: SearchCriteria {
+            text: Some(term.to_owned()),
+            ..SearchCriteria::default()
+        },
+        remote: false,
+        limit: SEARCH_PAGE,
+        cursor: None,
+    })
+}
 
 impl Store {
     /// The current folders (tracked where read).
@@ -67,37 +84,7 @@ impl Store {
         }
     }
 
-    /// Apply the account scope before limiting local text matches to the newest 100.
-    pub(crate) async fn search(
-        self,
-        term: &str,
-        account: Option<AccountId>,
-    ) -> Result<Vec<MessageSummary>, Message> {
-        let term = term.trim();
-        if term.is_empty() {
-            return Ok(Vec::new());
-        }
-        let search = Search {
-            scope: account.map_or(SearchScope::All, SearchScope::Account),
-            criteria: SearchCriteria {
-                text: Some(term.to_owned()),
-                ..SearchCriteria::default()
-            },
-            remote: false,
-            limit: SEARCH_LIMIT,
-            cursor: None,
-        };
-        match self
-            .request(Query::Search(search))
-            .await
-            .map_err(mail_failure)?
-        {
-            Response::Search(result) => Ok(result.messages),
-            _ => Err(Message::MailOperation),
-        }
-    }
-
-    /// Runs a full search with the engine's cursor, for smart folders.
+    /// Runs one page of a search with the engine's cursor.
     pub(crate) async fn search_page(self, search: Search) -> Result<SearchResult, Message> {
         match self
             .request(Query::Search(search))
@@ -421,14 +408,25 @@ impl Store {
     }
 
     pub(crate) fn undo_move(self, receipt: &MoveReceipt) {
-        let command = Command::UndoMessageMove {
-            message: receipt.message,
-            from: receipt.from,
-            to: receipt.to,
-            junk_keywords: receipt.junk_keywords.clone(),
-        };
+        let commands: Vec<_> = receipt
+            .moves
+            .iter()
+            .map(|moved| Command::UndoMessageMove {
+                message: moved.message,
+                from: moved.from,
+                to: moved.to,
+                junk_keywords: moved.junk_keywords.clone(),
+            })
+            .collect();
         self.run_operation(async move {
-            if let Err(error) = self.send(command).await {
+            // One message that changed since keeps none of the others away.
+            let mut failure = None;
+            for command in commands {
+                if let Err(error) = self.send(command).await {
+                    failure.get_or_insert(error);
+                }
+            }
+            if let Some(error) = failure {
                 let reason = match error {
                     Message::Conflict | Message::NotFound => Message::Label("mail.move.changed"),
                     other => other,

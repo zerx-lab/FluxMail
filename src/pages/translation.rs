@@ -45,30 +45,45 @@ fn translation_settings_view() -> impl IntoElement {
 
 fn provider(prefs: Preferences, extensions: Extensions) -> impl IntoElement {
     let builtin_id = ExtensionId::new(BUILTIN_GOOGLE_FREE_PROVIDER);
+    let selected = computed(move || {
+        let saved = prefs.translation();
+        extensions
+            .translator(&saved.provider)
+            .map(|provider| provider.id)
+    });
     view()
         .gap_3()
         .child(dynamic(move || {
             let dynamic_providers = extensions.translators();
             let mut options = Vec::with_capacity(dynamic_providers.len() + 1);
             let builtin_overridden = dynamic_providers.iter().any(|p| p.id == builtin_id);
-            if !builtin_overridden {
+            // A missing provider uses Google directly, even if another
+            // extension has registered under Google's usual ID.
+            if !builtin_overridden || selected.get().is_none() {
                 options.push(option_label(
-                    builtin_id,
+                    None,
                     UiLabel::Key("translation.provider.google_free"),
                 ));
             }
             for ext in dynamic_providers {
-                options.push(option_label(ext.id, ext.label));
+                options.push(option_label(Some(ext.id), ext.label));
             }
             ui::choice(
                 "translation.provider.title",
                 options,
-                move || ExtensionId::new(prefs.translation().provider.as_str()),
-                move |selected| prefs.set_translation_provider(selected.as_str().to_string()),
+                move || selected.get(),
+                move |provider| {
+                    prefs.set_translation_provider(
+                        provider.unwrap_or(builtin_id).as_str().to_string(),
+                    )
+                },
             )
             .stacked()
         }))
-        .child(ui::note(tr("translation.provider.hint")))
+        .child(when(
+            move || selected.get().is_none(),
+            || ui::note(tr("translation.provider.hint")),
+        ))
 }
 
 fn target_language(prefs: Preferences) -> impl IntoElement {

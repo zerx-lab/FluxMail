@@ -18,8 +18,9 @@ use nsh_core::{
 
 use super::{
     appearance::{content_surface, sidebar_surface},
-    button::icon_button,
+    button::{ButtonSize, icon_button},
     icon::{Icon, IconSize, icon},
+    menu::{context_menu, menu_trigger, trailing_menu},
     motion::settle,
     tokens::{
         GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, sidebar_row_height,
@@ -452,6 +453,52 @@ pub(crate) fn sidebar_row_with_leading(
                     }
                 }),
         )
+}
+
+/// The free width at a row's end that [`sidebar_row_with_menu`] needs where
+/// the row shows nothing there itself.
+pub(crate) fn row_menu_space() -> Option<View> {
+    is_desktop().then(|| view().w(ButtonSize::Xs.height()))
+}
+
+/// A sidebar row whose `actions` open from a button at its end, named
+/// `name`, and from its context menu. On the desktops the button shows while
+/// the row is hovered or the button has the focus, over the row's last
+/// [`ButtonSize::Xs`] of width, which the row keeps free or fades.
+pub(crate) fn sidebar_row_with_menu<A: IntoIterator<Item = AnyElement>>(
+    row: ButtonElement,
+    name: impl Fn() -> String + 'static,
+    actions: impl Fn() -> A,
+) -> AnyElement {
+    let menu = trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name)).children(actions());
+    if !is_desktop() {
+        return view()
+            .flex_row()
+            .items_center()
+            .child(context_menu(row).flex_1().children(actions()))
+            .child(menu)
+            .into_element();
+    }
+    let slot = settle(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .right(px(4.0))
+            .justify_center()
+            .opacity(0.0)
+            .group_hover(|s| s.opacity(1.0))
+            .group_focus_within(|s| s.opacity(1.0))
+            .focus_within(|s| s.opacity(1.0)),
+        reduce_motion(),
+    )
+    .child(menu);
+    view()
+        .relative()
+        .group()
+        .child(context_menu(row).children(actions()))
+        .child(slot)
+        .into_element()
 }
 
 /// The unread count at a sidebar row's end while there are any, in

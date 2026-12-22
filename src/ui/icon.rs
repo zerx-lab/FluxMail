@@ -41,6 +41,8 @@ pub enum Icon {
     Compose,
     Refresh,
     Reply,
+    /// The reply arrow doubled: an answer to everyone.
+    ReplyAll,
     ForwardMail,
     MoveTo,
     Outbox,
@@ -216,6 +218,9 @@ fn paths(icon: Icon) -> &'static str {
             r#"<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>"#
         }
         Icon::Reply => r#"<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>"#,
+        Icon::ReplyAll => {
+            r#"<path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/><path d="m7 17-5-5 5-5"/>"#
+        }
         Icon::ForwardMail => {
             r#"<polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#
         }

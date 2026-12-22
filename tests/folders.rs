@@ -973,6 +973,52 @@ fn gmail_categories_disclosure_exposes_expanded_state() {
     app.wait_for_gone(IMPORTANT, GONE).unwrap();
 }
 
+#[test]
+fn a_gmail_category_chip_opens_its_category_and_shows_it_in_the_sidebar() {
+    const CATEGORIES: &str = "id:pane-sidebar >> role:button[Categories]";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(
+            &mut cache,
+            "Ada",
+            "ada@example.org",
+            ServerSettings::Gmail(GmailSettings::default()),
+        );
+        cache
+            .insert_mailbox(
+                ada,
+                &MailboxRecord {
+                    remote: "ALL".to_owned(),
+                    path: vec!["All Mail".to_owned()],
+                    role: MailboxRole::All,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(ADA).unwrap();
+    app.press(ADA).unwrap();
+    app.press("id:pane-sidebar >> role:button[All Mail]")
+        .unwrap();
+    let state = app.screen().accessibility_state(CATEGORIES).unwrap();
+    assert_eq!(state.expanded, Some(false));
+    for chip in ["Primary", "Forums"] {
+        app.press(&format!("id:pane-mailbox >> role:button[{chip}]"))
+            .unwrap();
+        let row = format!("id:pane-sidebar >> role:button[{chip}]");
+        app.wait_for(&row).unwrap();
+        let state = app.screen().accessibility_state(&row).unwrap();
+        assert!(state.selected, "{chip}");
+        // Closed by hand, it opens again for the next category.
+        app.press(CATEGORIES).unwrap();
+        app.wait_for_gone(&row, GONE).unwrap();
+    }
+}
 fn phone_with_root(dir: &Path, root: Root) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),

@@ -2,7 +2,7 @@
 
 行格式:`- [<id>](entries/<id>.md) · <kind> · <summary>`;kind 取 decision|constraint|gotcha|preference|fact。协议见 `.omp/RULES.md`。
 
-- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 用 ephemeral;滑杆与活动栏用 Tab 聚焦;Tabs 保留分组;非负 nth;文字 shows、选择器 matches;保存后等行标签;窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件
+- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 用 ephemeral;滑杆与活动栏用 Tab 聚焦;Tabs 保留分组;非负 nth;文字 shows、选择器 matches;保存后等行标签;窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件;依赖焦点事件时逐个 press_key
 - [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target;nsh 自动选最新 NDK 并覆盖 CC_*,装坏的 NDK 须移出 sdk/ndk
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.9.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
@@ -34,7 +34,7 @@
 - [modular-hot-ui-architecture](entries/modular-hot-ui-architecture.md) · preference · UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
 - [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
 - [nsh-rn-layout-defaults](entries/nsh-rn-layout-defaults.md) · gotcha · NSH 沿用 React Native 布局默认值(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
-- [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 监听 on_cancel 会抢先消费 Escape；受控 dialog 须设 close_on_escape(false) 才能返回子页或等待放弃确认
+- [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 监听 on_cancel 会抢先消费 Escape；受控 dialog 须设 close_on_escape(false) 才能返回子页或等待放弃确认；非输入控件的方向键用聚焦时绑定的 on_key_with，capture_keys/on_key_down 在 Headless 收不到
 - [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios:在 iOS 模拟器上跑真实 UIKit 并 app.screenshot 出 PNG;需 rustup target aarch64-apple-ios-sim(首次宿主构建约 3 分钟);模拟器能读宿主 /tmp 种子库;open 不可传 width/height;菜单是贴底 sheet,靠选项或 Escape 关闭
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 在 macOS 下 scrollable(false) 会拦截双轴滚轮；Android(0.10.1)上从 scrollable(false) WebView 起拖不滚外层 Scroll(nsh#6837);主帧拒绝 blob:null 和非 HTTP(S) base_url；Tree 自带滚动，需 render_item 画缩进与箭头；点 WebView 正文时外层祖先的按下/聚焦监听能收到

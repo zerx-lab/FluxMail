@@ -6,6 +6,7 @@ use fluxmail_proto::{
     AccountId, KeywordHue, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope, Tag,
     TagId,
 };
+use nsh_base::ButtonElement;
 use nsh_core::prelude::*;
 
 use crate::{
@@ -90,6 +91,19 @@ pub(super) fn dialogs(store: Store) -> impl IntoElement {
         }))
 }
 
+/// A row the person made, with what can be done with it at its end.
+fn managed_row<A: IntoIterator<Item = AnyElement>>(
+    row: ButtonElement,
+    name: impl Fn() -> String + 'static,
+    actions: impl Fn() -> A,
+) -> AnyElement {
+    ui::sidebar_row_with_menu(
+        row.child(ui::row_menu_space()),
+        move || nsh_core::t!("sidebar.row_menu", name = name()),
+        actions,
+    )
+}
+
 /// The tags section of both the unified and the account sidebar.
 pub(super) fn tags_section(store: Store, nav: Nav) -> impl IntoElement {
     let dialogs = LabelDialogs::ensure();
@@ -108,28 +122,31 @@ pub(super) fn tags_section(store: Store, nav: Nav) -> impl IntoElement {
                     selected,
                 )
                 .on_press(move || nav.select_mailbox(Mailbox::Tag(id)));
-                ui::context_menu(row).children([
-                    menu_item(Some(Icon::Pencil), tr("mail.tag.rename_menu"), move || {
-                        dialogs.open_tag(TagRequest::Rename(id))
-                    })
-                    .into_element(),
-                    menu_item(
-                        Some(Icon::Palette),
-                        tr("mail.tag.recolor_menu"),
-                        move || dialogs.open_tag(TagRequest::Recolor(id)),
-                    )
-                    .into_element(),
-                    ui::menu_separator().into_element(),
-                    ui::danger_menu_item(
-                        Some(Icon::Trash),
-                        tr("mail.tag.delete_menu"),
-                        move || {
-                            let tag = current.get();
-                            store.run_operation(delete_tag(store, tag));
-                        },
-                    )
-                    .into_element(),
-                ])
+                let actions = move || {
+                    [
+                        menu_item(Some(Icon::Pencil), tr("mail.tag.rename_menu"), move || {
+                            dialogs.open_tag(TagRequest::Rename(id))
+                        })
+                        .into_element(),
+                        menu_item(
+                            Some(Icon::Palette),
+                            tr("mail.tag.recolor_menu"),
+                            move || dialogs.open_tag(TagRequest::Recolor(id)),
+                        )
+                        .into_element(),
+                        ui::menu_separator().into_element(),
+                        ui::danger_menu_item(
+                            Some(Icon::Trash),
+                            tr("mail.tag.delete_menu"),
+                            move || {
+                                let tag = current.get();
+                                store.run_operation(delete_tag(store, tag));
+                            },
+                        )
+                        .into_element(),
+                    ]
+                };
+                managed_row(row, move || tag.with(|tag| tag.name.clone()), actions)
             },
         ))
         .child(
@@ -156,22 +173,25 @@ pub(super) fn smart_folders_section(store: Store, nav: Nav) -> impl IntoElement 
                     selected,
                 )
                 .on_press(move || nav.select_mailbox(Mailbox::SmartFolder(id)));
-                ui::context_menu(row).children([
-                    menu_item(Some(Icon::Pencil), tr("mail.smart.edit_menu"), move || {
-                        dialogs.open_smart(SmartRequest::Edit(id))
-                    })
-                    .into_element(),
-                    ui::menu_separator().into_element(),
-                    ui::danger_menu_item(
-                        Some(Icon::Trash),
-                        tr("mail.smart.delete_menu"),
-                        move || {
-                            let saved = current.get();
-                            store.run_operation(delete_saved_search(store, saved));
-                        },
-                    )
-                    .into_element(),
-                ])
+                let actions = move || {
+                    [
+                        menu_item(Some(Icon::Pencil), tr("mail.smart.edit_menu"), move || {
+                            dialogs.open_smart(SmartRequest::Edit(id))
+                        })
+                        .into_element(),
+                        ui::menu_separator().into_element(),
+                        ui::danger_menu_item(
+                            Some(Icon::Trash),
+                            tr("mail.smart.delete_menu"),
+                            move || {
+                                let saved = current.get();
+                                store.run_operation(delete_saved_search(store, saved));
+                            },
+                        )
+                        .into_element(),
+                    ]
+                };
+                managed_row(row, move || saved.with(|saved| saved.name.clone()), actions)
             },
         ))
         .child(
@@ -214,6 +234,12 @@ async fn delete_saved_search(store: Store, saved: SavedSearch) {
         Ok(false) => {}
         Err(error) => store.report("notifications.smart_folder", error),
     }
+}
+
+fn editor_scroll(max_height: Points) -> Scroll {
+    scroll()
+        .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
+        .style_when(|| !ui::is_compact(), |s| s.max_h(max_height))
 }
 
 fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl IntoElement {
@@ -302,18 +328,16 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
             }
         });
     };
-    let compact = ui::is_compact();
-    let placement = if compact {
-        ui::ModalPlacement::Fill
-    } else {
-        ui::ModalPlacement::Center
-    };
     let content = view()
-        .when(compact, |body| body.flex_1())
+        .style_when(ui::is_compact, |s| s.flex_1())
         .min_h(px(0.0))
-        .child(ui::dialog_header(tr(title), close))
+        .child(ui::dialog_header_with_disabled_close(
+            tr(title),
+            move || busy.get(),
+            close,
+        ))
         .child(
-            scroll().max_h(px(460.0)).child(
+            editor_scroll(px(460.0)).child(
                 ui::dialog_body()
                     .gap_3()
                     .child(
@@ -330,6 +354,7 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
                             .child(ui::hue_swatches(
                                 "mail.tag.color",
                                 move || color.get(),
+                                move || busy.get(),
                                 move |pick: KeywordHue| {
                                     batch(|| {
                                         color.set(pick);
@@ -362,7 +387,13 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
                         .on_press(save),
                 ),
         ));
-    ui::modal(tr(title), ui::DIALOG_WIDTH, placement, close, content)
+    ui::modal(
+        tr(title),
+        ui::DIALOG_WIDTH,
+        ui::ModalPlacement::Adaptive,
+        close,
+        content,
+    )
 }
 
 fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> impl IntoElement {
@@ -521,14 +552,18 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
         SharedString::from(picked)
     };
     let tag_menu = ui::menu(
-        ui::dropdown_field_trigger(tag_label, tr("mail.smart.tag"), || true),
+        ui::dropdown_field_trigger(tag_label, tr("mail.smart.tag"), move || !busy.get())
+            .disabled(busy),
         false,
     )
-    .child(ui::check_menu_item(
-        tr("mail.smart.any_tag"),
-        move || tag.get().is_none(),
-        move || tag.set(None),
-    ))
+    .child(
+        ui::check_menu_item(
+            tr("mail.smart.any_tag"),
+            move || tag.get().is_none(),
+            move || tag.set(None),
+        )
+        .disabled(busy),
+    )
     .children(store.tags().into_iter().map(move |option| {
         let id = option.id;
         let label = option.name;
@@ -537,6 +572,7 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
             move || tag.get() == Some(id),
             move || tag.set(Some(id)),
         )
+        .disabled(busy)
     }));
     let account_label = move || {
         let picked = match account.get() {
@@ -554,14 +590,18 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
         SharedString::from(picked)
     };
     let account_menu = ui::menu(
-        ui::dropdown_field_trigger(account_label, tr("mail.smart.account"), || true),
+        ui::dropdown_field_trigger(account_label, tr("mail.smart.account"), move || !busy.get())
+            .disabled(busy),
         false,
     )
-    .child(ui::check_menu_item(
-        tr("mail.all_accounts"),
-        move || account.get() == AccountScope::All,
-        move || account.set(AccountScope::All),
-    ))
+    .child(
+        ui::check_menu_item(
+            tr("mail.all_accounts"),
+            move || account.get() == AccountScope::All,
+            move || account.set(AccountScope::All),
+        )
+        .disabled(busy),
+    )
     .children(store.accounts().into_iter().map(move |option| {
         let id = option.id;
         let label = option.label().to_owned();
@@ -570,20 +610,19 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
             move || account.get() == AccountScope::Account(id),
             move || account.set(AccountScope::Account(id)),
         )
+        .disabled(busy)
     }));
     let disabled_busy = move || busy.get();
-    let compact = ui::is_compact();
-    let placement = if compact {
-        ui::ModalPlacement::Fill
-    } else {
-        ui::ModalPlacement::Center
-    };
     let content = view()
-        .when(compact, |body| body.flex_1())
+        .style_when(ui::is_compact, |s| s.flex_1())
         .min_h(px(0.0))
-        .child(ui::dialog_header(tr(title), close))
+        .child(ui::dialog_header_with_disabled_close(
+            tr(title),
+            move || busy.get(),
+            close,
+        ))
         .child(
-            scroll().max_h(px(540.0)).child(
+            editor_scroll(px(540.0)).child(
                 ui::dialog_body()
                     .gap_3()
                     .child(
@@ -607,21 +646,24 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
                                 view().flex_1().min_w(px(0.0)).child(
                                     ui::text_field("mail.smart.from", from)
                                         .optional()
-                                        .disabled(disabled_busy),
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None)),
                                 ),
                             )
                             .child(
                                 view().flex_1().min_w(px(0.0)).child(
                                     ui::text_field("mail.smart.to", to)
                                         .optional()
-                                        .disabled(disabled_busy),
+                                        .disabled(disabled_busy)
+                                        .on_edit(move || issue.set(None)),
                                 ),
                             ),
                     )
                     .child(
                         ui::text_field("mail.smart.subject", subject)
                             .optional()
-                            .disabled(disabled_busy),
+                            .disabled(disabled_busy)
+                            .on_edit(move || issue.set(None)),
                     )
                     .child(
                         view()
@@ -636,26 +678,22 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
                             .child(account_menu),
                     )
                     .child(
-                        view()
-                            .gap_0p5()
-                            .child(ui::switch_row(
-                                "mail.smart.unread",
-                                None,
-                                move || unread.get(),
-                                move |next| unread.set(next),
-                            ))
-                            .child(ui::switch_row(
-                                "mail.smart.starred",
-                                None,
-                                move || starred.get(),
-                                move |next| starred.set(next),
-                            ))
-                            .child(ui::switch_row(
-                                "mail.smart.attachments",
-                                None,
-                                move || attachments.get(),
-                                move |next| attachments.set(next),
-                            )),
+                        view().gap_0p5().children(
+                            [
+                                ("mail.smart.unread", unread),
+                                ("mail.smart.starred", starred),
+                                ("mail.smart.attachments", attachments),
+                            ]
+                            .map(|(label, value)| {
+                                ui::switch_row(
+                                    label,
+                                    None,
+                                    move || value.get(),
+                                    move |next| value.set(next),
+                                )
+                                .disabled(busy)
+                            }),
+                        ),
                     )
                     .child(dynamic(move || {
                         issue
@@ -681,7 +719,13 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
                         .on_press(submit_button),
                 ),
         ));
-    ui::modal(tr(title), ui::DIALOG_WIDTH, placement, close, content)
+    ui::modal(
+        tr(title),
+        ui::DIALOG_WIDTH,
+        ui::ModalPlacement::Adaptive,
+        close,
+        content,
+    )
 }
 
 fn non_empty(value: String) -> Option<String> {

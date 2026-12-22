@@ -172,6 +172,19 @@ pub(crate) fn error_mark() -> impl IntoElement {
     icon(Icon::CircleAlert, IconSize::Md).text_color(move || theme().destructive)
 }
 
+/// Leads to where the account gets a new password or token.
+pub(crate) fn credential_button(
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view().flex_row().pt_1().child(
+        sized_icon_label_button(Variant::Outline, ButtonSize::Sm, Icon::SignIn, tr(label))
+            .on_press(on_press),
+    )
+}
+
+/// Retries the sync, and signs in again in the browser. While the browser is
+/// waited for, the same button opens its page once more.
 pub(crate) fn recovery_actions(store: Store, id: AccountId, retry: bool) -> impl IntoElement {
     let waiting = move || store.authorizing(id);
     view()
@@ -203,16 +216,18 @@ pub(crate) fn recovery_actions(store: Store, id: AccountId, retry: bool) -> impl
                     Icon::SignIn,
                     move || {
                         if waiting() {
-                            nsh_core::t!("accounts.auth.waiting")
+                            nsh_core::t!("accounts.auth.again")
                         } else {
                             nsh_core::t!("accounts.auth.action")
                         }
                     },
                 )
-                .disabled(waiting)
                 .on_press(move || store.reauthorize(id))
             },
         ))
+        .child(when(waiting, || {
+            super::caption(tr("accounts.auth.waiting"))
+        }))
 }
 
 pub(crate) fn signature_preview(

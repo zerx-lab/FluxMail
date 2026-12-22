@@ -1,8 +1,8 @@
 //! A message address and the address-book cards and correspondence it matches.
 
 use fluxmail_proto::{
-    Account, Contact, ContactEmail, ContactFields, ContactPageRequest, ContactSort, ContactSource,
-    ContactSummary, Correspondent,
+    Account, Contact, ContactEmail, ContactFields, ContactId, ContactPageRequest, ContactSort,
+    ContactSource, ContactSummary, Correspondent,
 };
 use nsh_core::{element::set_clipboard_text, prelude::*};
 
@@ -269,6 +269,30 @@ fn match_row(accounts: &[Account], card: &Contact, on_edit: impl Fn() + 'static)
         .into_element()
 }
 
+/// A second tap supersedes the first, even after picking A, B, then A again.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PickerChoice {
+    contact: Option<ContactId>,
+    revision: u64,
+}
+
+impl PickerChoice {
+    fn choose(self, id: ContactId) -> Self {
+        Self {
+            contact: Some(id),
+            revision: self.revision.wrapping_add(1),
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.contact = None;
+    }
+
+    fn accepts(self, request: Self) -> bool {
+        self.contact.is_some() && self == request
+    }
+}
+
 fn existing_contact_picker(
     store: Store,
     address: SharedString,
@@ -278,7 +302,8 @@ fn existing_contact_picker(
     let offset = signal(0_u32);
     let draft = signal(String::new());
     let submitted = signal(String::new());
-    let pending = signal(false);
+    let choice = signal(PickerChoice::default());
+    let pending = move || choice.with(|choice| choice.contact.is_some());
     let selection_error = signal(None::<Message>);
     let owner = Owner::current();
     let accounts = computed(move || store.accounts());
@@ -298,12 +323,16 @@ fn existing_contact_picker(
     );
     let submit = move || {
         batch(|| {
+            choice.update(PickerChoice::cancel);
             offset.set(0);
             submitted.set(draft.with_untracked(|term| term.trim().to_owned()));
             selection_error.set(None);
         })
     };
-    let close = move || choosing.set(false);
+    let close = move || {
+        choice.update(PickerChoice::cancel);
+        choosing.set(false);
+    };
     let card_list = dynamic(move || {
         if page.loading() {
             return ui::loading_state("contacts.loading").into_element();
@@ -349,17 +378,19 @@ fn existing_contact_picker(
                                 existing.then(|| ui::caption(tr("contacts.person.already_added"))),
                             ),
                     )
-                    .disabled(move || existing || pending.get())
+                    .disabled(move || existing || choice.with(|pick| pick.contact == Some(id)))
                     .on_press(move || {
-                        if pending.get_untracked() {
-                            return;
-                        }
-                        pending.set(true);
+                        let request = choice.get_untracked().choose(id);
+                        choice.set(request);
                         selection_error.set(None);
                         let address = address.clone();
                         owner.run(|| {
                             spawn(async move {
-                                let next = store.contact(id).await.and_then(|card| {
+                                let result = store.contact(id).await;
+                                if !choice.get_untracked().accepts(request) {
+                                    return;
+                                }
+                                let next = result.and_then(|card| {
                                     add_email_request(card, address.as_str())
                                         .ok_or(Message::Label("contacts.person.already_added"))
                                 });
@@ -370,7 +401,7 @@ fn existing_contact_picker(
                                     }),
                                     Err(error) => batch(|| {
                                         selection_error.set(Some(error));
-                                        pending.set(false);
+                                        choice.update(PickerChoice::cancel);
                                     }),
                                 }
                             })
@@ -385,13 +416,13 @@ fn existing_contact_picker(
             .into_element()
     });
     let title = tr("contacts.person.choose_title");
-    let compact = ui::is_compact();
     let body = view()
         .min_h(px(0.0))
-        .when(compact, |body| body.flex_1())
-        .when(!compact, |body| {
-            body.max_h(move || px((window().height.0 - 48.0).min(560.0)))
-        })
+        .style_when(ui::is_compact, |s| s.flex_1())
+        .style_when(
+            || !ui::is_compact(),
+            |s| s.max_h(move || px((window().height.0 - 48.0).min(560.0))),
+        )
         .child(ui::dialog_header(title, close))
         .child(
             ui::dialog_body()
@@ -430,7 +461,7 @@ fn existing_contact_picker(
                         ButtonSize::Sm,
                         tr("contacts.person.previous"),
                     )
-                    .disabled(move || pending.get() || offset.get() == 0)
+                    .disabled(move || pending() || offset.get() == 0)
                     .on_press(move || {
                         offset.update(|old| *old = old.saturating_sub(PICKER_PAGE_SIZE))
                     }),
@@ -438,7 +469,7 @@ fn existing_contact_picker(
                 .child(
                     ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("contacts.person.next"))
                         .disabled(move || {
-                            pending.get()
+                            pending()
                                 || page.loading()
                                 || page.with_error(|error| error.is_some())
                                 || page.with(|result| {
@@ -452,12 +483,13 @@ fn existing_contact_picker(
                         }),
                 ),
         ));
-    let placement = if compact {
-        ModalPlacement::Fill
-    } else {
-        ModalPlacement::Center
-    };
-    ui::modal(title, ui::DIALOG_WIDTH, placement, close, body)
+    ui::modal(
+        title,
+        ui::DIALOG_WIDTH,
+        ModalPlacement::Adaptive,
+        close,
+        body,
+    )
 }
 
 fn source_label(
@@ -568,7 +600,24 @@ pub(super) fn mailbox_label(person: &Correspondent) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluxmail_proto::{AccountId, ContactId};
+    use fluxmail_proto::AccountId;
+
+    #[test]
+    fn dismissing_or_reselecting_discards_late_picker_results() {
+        let ada = ContactId::new(1);
+        let bob = ContactId::new(2);
+        let first = PickerChoice::default().choose(ada);
+        let second = first.choose(bob);
+        assert!(!second.accepts(first));
+        assert!(second.accepts(second));
+        let mut current = second.choose(ada);
+        assert!(!current.accepts(first));
+        assert!(!current.accepts(second));
+        let before_close = current;
+        current.cancel();
+        assert!(!current.accepts(before_close));
+        assert!(!current.choose(ada).accepts(before_close));
+    }
 
     #[test]
     fn an_address_like_sender_name_does_not_replace_the_message_mailbox() {

@@ -131,9 +131,17 @@ fn macos_dynamic_island_preview_supports_reply_undo_and_sent() {
     assert_eq!(open.options.attributes.activate, Some(false));
     assert_eq!(open.options.attributes.focusable, Some(true));
 
-    // Clicking the preview header expands the quick-reply pill.
-    app.press("id:dynamic-island-header").unwrap();
+    // Reply opens the quick reply with the keyboard in its field.
+    app.press("id:dynamic-island-reply").unwrap();
     app.wait_for("id:dynamic-island-input").unwrap();
+    app.press_key("a").unwrap();
+    app.wait_until("typing in the reply", GONE, |screen| {
+        screen
+            .input_text("id:dynamic-island-input")
+            .is_ok_and(|text| text == Some("a"))
+    })
+    .unwrap();
+    app.press_key("backspace").unwrap();
 
     // Type a quick reply and submit.
     app.type_text("id:dynamic-island-input", "Friday works!")

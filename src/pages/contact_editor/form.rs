@@ -16,6 +16,7 @@ const LABEL_WIDTH: Points = px(108.0);
 
 #[derive(Clone, Copy)]
 pub(super) struct Form {
+    extra: Signal<bool>,
     name: Signal<String>,
     photo: Signal<Option<fluxmail_proto::ContactPhoto>>,
     given_name: Signal<String>,
@@ -45,6 +46,7 @@ impl Form {
             emails.push(Labeled::empty());
         }
         Self {
+            extra: signal(false),
             name: field(&fields.name),
             photo: signal(fields.photo.clone()),
             given_name: field(&fields.given_name),
@@ -88,6 +90,18 @@ impl Form {
     pub(super) fn finish(self, original: &ContactFields) -> Result<ContactFields, &'static str> {
         let mut fields = self.fields();
         validate(&mut fields, original)?;
+        self.finish_details(&mut fields, original)
+            .inspect_err(|_| self.extra.set(true))?;
+        fields.photo = self.photo.get_untracked();
+        Ok(fields)
+    }
+
+    fn finish_details(
+        self,
+        fields: &mut ContactFields,
+        original: &ContactFields,
+    ) -> Result<(), &'static str> {
+        validate_details(fields)?;
         fields.birthday = self
             .birthday
             .with_untracked(|value| edited_date(value, original.birthday))
@@ -96,8 +110,7 @@ impl Form {
             .anniversary
             .with_untracked(|value| edited_date(value, original.anniversary))
             .map_err(|()| "contact_editor.invalid_anniversary")?;
-        fields.photo = self.photo.get_untracked();
-        Ok(fields)
+        Ok(())
     }
 
     fn fields(self) -> ContactFields {
@@ -133,7 +146,7 @@ impl Form {
         locked: impl Fn() -> bool + Copy + 'static,
         edited: impl Fn() + Copy + 'static,
     ) -> impl IntoElement {
-        let extra = signal(false);
+        let extra = self.extra;
         let field = move |label, value| {
             ui::text_field(label, value)
                 .disabled(locked)
@@ -545,6 +558,10 @@ fn validate(fields: &mut ContactFields, original: &ContactFields) -> Result<(), 
             }
         }
     }
+    Ok(())
+}
+
+fn validate_details(fields: &ContactFields) -> Result<(), &'static str> {
     let mut urls = HashSet::new();
     for url in &fields.urls {
         let address = url.url.trim();

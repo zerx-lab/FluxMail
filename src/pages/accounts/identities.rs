@@ -103,21 +103,18 @@ pub(super) fn identities_dialog(
             Some(EditIdentity::Edit(_)) => nsh_core::t!("accounts.identities.edit_title"),
         })
     };
-    let compact = ui::is_compact();
     ui::modal(
         title,
         ui::DIALOG_WIDTH,
-        if compact {
-            ModalPlacement::Fill
-        } else {
-            ModalPlacement::Center
-        },
+        ModalPlacement::Adaptive,
         dismiss,
         view()
-            .when(compact, |content| content.flex_1().min_h(px(0.0)))
-            .when(!compact, |content| {
-                content.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0)))
-            })
+            .min_h(px(0.0))
+            .style_when(ui::is_compact, |s| s.flex_1())
+            .style_when(
+                || !ui::is_compact(),
+                |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
+            )
             .child(ui::dialog_header(title, dismiss))
             .child(when(
                 move || editing.with(Option::is_none),

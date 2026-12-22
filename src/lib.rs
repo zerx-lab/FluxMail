@@ -252,6 +252,7 @@ fn app_shell(
     provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);
     provide_context(alerts);
+    provide_context(commands::MailTargets::new());
     bridge::bind_active_app(store, nav, prefs, extensions);
 
     let surface = computed(move || match store.load() {

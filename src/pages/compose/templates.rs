@@ -13,7 +13,7 @@ use crate::{
     ui::{self, ButtonSize, ModalPlacement, Variant},
 };
 
-use super::{AttachedFile, ComposeFields, EditorMode, Issue, RecipientLists};
+use super::{AttachedFile, AttachmentOrigin, ComposeFields, EditorMode, Issue, RecipientLists};
 
 pub(super) struct Context<E> {
     pub(super) store: Store,
@@ -41,7 +41,7 @@ impl<E: Fn()> Context<E> {
             attachments: fields.attachments.with_untracked(|files| {
                 files
                     .iter()
-                    .filter(|file| file.removable)
+                    .filter(|file| file.origin == AttachmentOrigin::Added)
                     .map(|file| file.attachment.clone())
                     .collect()
             }),
@@ -57,9 +57,11 @@ impl<E: Fn()> Context<E> {
             || [fields.to_input, fields.cc_input, fields.bcc_input]
                 .into_iter()
                 .any(|input| input.with_untracked(|input| !input.is_empty()))
-            || fields
-                .attachments
-                .with_untracked(|files| files.iter().any(|file| file.removable))
+            || fields.attachments.with_untracked(|files| {
+                files
+                    .iter()
+                    .any(|file| file.origin == AttachmentOrigin::Added)
+            })
             || match self.editor_mode.get_untracked() {
                 EditorMode::RichText => !fields.rich_doc.is_empty(),
                 EditorMode::Markdown => fields
@@ -97,29 +99,23 @@ impl<E: Fn()> Context<E> {
             }
             self.selection_rev.update(|rev| *rev = rev.wrapping_add(1));
             if !draft.attachments.is_empty()
-                || fields
-                    .attachments
-                    .with_untracked(|files| files.iter().any(|file| file.removable))
+                || fields.attachments.with_untracked(|files| {
+                    files
+                        .iter()
+                        .any(|file| file.origin == AttachmentOrigin::Added)
+                })
             {
                 fields.attachments.update(|files| {
-                    files.retain(|file| !file.removable);
+                    files.retain(|file| file.origin != AttachmentOrigin::Added);
                     files.extend(draft.attachments.into_iter().map(|attachment| {
                         let id = fields.next_attachment_id.with(|next| {
                             let id = *next;
                             *next = next.wrapping_add(1);
                             id
                         });
-                        let size = match &attachment.content {
-                            fluxmail_proto::AttachmentContent::Bytes(bytes) => {
-                                u64::try_from(bytes.0.len()).unwrap_or(u64::MAX)
-                            }
-                            _ => 0,
-                        };
                         AttachedFile {
                             id,
-                            name: attachment.name.clone().into(),
-                            size,
-                            removable: true,
+                            origin: AttachmentOrigin::Added,
                             attachment,
                         }
                     }));

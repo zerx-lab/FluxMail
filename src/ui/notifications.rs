@@ -7,7 +7,7 @@ use nsh_base::{SwipeDirection, theme, toast};
 use nsh_core::prelude::*;
 
 use super::{
-    button::{ButtonSize, Variant, sized_button, sized_icon_button},
+    button::{ButtonSize, Variant, sized_button, sized_icon_button, success_color},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, rise_in},
     tokens::{GUTTER, HAIRLINE},
@@ -20,6 +20,8 @@ use crate::{
 };
 
 const MAX_WIDTH: Points = px(400.0);
+/// How long a finished task says so.
+const DONE_FOR: Duration = Duration::from_secs(4);
 
 pub(crate) fn notification_layer(
     notifications: Notifications,
@@ -28,7 +30,9 @@ pub(crate) fn notification_layer(
     let visible = computed(move || notifications.visible(dialog));
     dynamic(move || {
         let desktop = is_desktop();
-        let content = if dialog.is_none()
+        let content = if let Some((id, text)) = notifications.finished(dialog) {
+            done_feedback(notifications, id, text).into_element()
+        } else if dialog.is_none()
             && let Some(receipt) = notifications.movement()
         {
             move_feedback(notifications, receipt).into_element()
@@ -151,9 +155,32 @@ pub(crate) fn notification_layer(
     })
 }
 
+fn done_feedback(notifications: Notifications, id: u64, done: SharedString) -> impl IntoElement {
+    let dismiss = move || notifications.dismiss_done(id);
+    spawn(async move {
+        timer(DONE_FOR).await;
+        dismiss();
+    });
+    let spoken = done.clone();
+    toast()
+        .accessibility_label(move || Some(spoken.clone()))
+        .on_dismiss_request(dismiss)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .p_3()
+        .child(icon(Icon::CheckCircle, IconSize::Md).text_color(success_color))
+        .child(text(done).text_sm().flex_1().min_w(px(0.0)))
+        .child(
+            sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
+                .on_press(dismiss),
+        )
+}
+
 fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
+    let single = receipt.moves.len() == 1;
     let current = stored(receipt);
     let dismiss = move || {
         current.with(|r| notifications.consume_move(r));
@@ -167,8 +194,10 @@ fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl
     };
     let show = move || {
         current.with(|r| {
-            if notifications.consume_move(r) {
-                nav.open_message(Some(r.to), r.message);
+            if notifications.consume_move(r)
+                && let Some(moved) = r.moves.first()
+            {
+                nav.open_message(Some(moved.to), moved.message);
             }
         })
     };
@@ -209,14 +238,14 @@ fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl
         .child(
             toast()
                 .accessibility_label(move || {
-                    Some(current.with(|r| SharedString::from(r.description.clone())))
+                    Some(current.with(|r| SharedString::from(r.description())))
                 })
                 .on_dismiss_request(dismiss)
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .child(
-                    text(current.with(|r| r.description.clone()))
+                    text(current.with(|r| r.description()))
                         .text_sm()
                         .flex_1()
                         .min_w(px(0.0)),
@@ -228,10 +257,10 @@ fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl
                         })
                         .on_press(undo),
                 )
-                .child(
+                .child(single.then(|| {
                     sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.move.view"))
-                        .on_press(show),
-                )
+                        .on_press(show)
+                }))
                 .child(
                     sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
                         .on_press(dismiss),

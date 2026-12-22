@@ -1,12 +1,27 @@
 //! Errors remain queued until acknowledged. One short-lived move receipt
 //! survives changes of reader, but is superseded by the next successful move.
+//! A finished task says so for a moment over either, the latest one only.
 
 use std::{collections::VecDeque, rc::Rc};
 
-use fluxmail_proto::{AccountId, MailboxId, MessageId};
+use fluxmail_proto::{
+    AccountId, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, Mailbox, MailboxId, MailboxRole,
+    MessageId, MessageSummary,
+};
 use nsh_core::prelude::*;
 
 use super::Message;
+
+/// Whether the surface around a scope shows. One kept mounted behind another
+/// tab provides it, so its open dialogs cover nothing meanwhile.
+#[derive(Clone, Copy)]
+struct SurfaceShown(Memo<bool>);
+
+/// Declares that the current scope's surface shows only while `shown`
+/// (tracked).
+pub(crate) fn provide_surface_shown(shown: impl Fn() -> bool + 'static) {
+    provide_context(SurfaceShown(computed(shown)));
+}
 
 #[derive(PartialEq)]
 pub(crate) struct Notice {
@@ -17,13 +32,101 @@ pub(crate) struct Notice {
     pub(crate) sync_account: Option<AccountId>,
 }
 
-#[derive(PartialEq)]
-pub(crate) struct MoveReceipt {
+/// One message moved: where from, where to, and the junk marks it had when
+/// the move changed them.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Moved {
     pub(crate) message: MessageId,
     pub(crate) from: MailboxId,
     pub(crate) to: MailboxId,
     pub(crate) junk_keywords: Option<Vec<String>>,
-    pub(crate) description: String,
+}
+
+impl Moved {
+    pub(crate) fn new(message: &MessageSummary, to: MailboxId, marks_junk: bool) -> Self {
+        Self {
+            message: message.id,
+            from: message.mailbox,
+            to,
+            junk_keywords: marks_junk.then(|| {
+                [KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING]
+                    .into_iter()
+                    .filter(|key| message.has_keyword(key))
+                    .map(str::to_owned)
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// What a move did with its messages.
+#[derive(Clone, PartialEq)]
+pub(crate) enum MoveKind {
+    Archived,
+    Trash,
+    Spam,
+    Restored,
+    /// Marked as phishing where it was, in Spam.
+    Flagged,
+    Phishing,
+    /// Filed in the folder shown under this name.
+    Folder(String),
+}
+
+impl MoveKind {
+    pub(crate) fn into(folder: &Mailbox) -> Self {
+        match folder.role {
+            MailboxRole::Trash => Self::Trash,
+            MailboxRole::Junk => Self::Spam,
+            _ => Self::Folder(crate::nav::folder_display_name(folder)),
+        }
+    }
+}
+
+/// What one command moved, for its Undo.
+#[derive(PartialEq)]
+pub(crate) struct MoveReceipt {
+    pub(crate) moves: Vec<Moved>,
+    pub(crate) kind: MoveKind,
+}
+
+impl MoveReceipt {
+    /// What the notice says, for the messages it still covers.
+    pub(crate) fn description(&self) -> String {
+        let count = self.moves.len();
+        let key = match (&self.kind, count) {
+            (MoveKind::Archived, 1) => "mail.move.archived",
+            (MoveKind::Archived, _) => "mail.move.archived_many",
+            (MoveKind::Trash, 1) => "mail.move.trash",
+            (MoveKind::Trash, _) => "mail.move.trash_many",
+            (MoveKind::Spam, 1) => "mail.move.spam",
+            (MoveKind::Spam, _) => "mail.move.spam_many",
+            (MoveKind::Restored, 1) => "mail.move.restored",
+            (MoveKind::Restored, _) => "mail.move.restored_many",
+            (MoveKind::Flagged, _) => "mail.move.flagged",
+            (MoveKind::Phishing, _) => "mail.move.phishing",
+            (MoveKind::Folder(_), 1) => "mail.move.moved",
+            (MoveKind::Folder(_), _) => "mail.move.moved_many",
+        };
+        match &self.kind {
+            MoveKind::Folder(folder) => nsh_core::t!(key, count = count, folder = folder),
+            _ => nsh_core::t!(key, count = count),
+        }
+    }
+
+    /// The receipt for only the messages `keep` holds for, if any.
+    pub(crate) fn keeping(&self, keep: impl Fn(MessageId) -> bool) -> Option<Self> {
+        let moves: Vec<_> = self
+            .moves
+            .iter()
+            .filter(|moved| keep(moved.message))
+            .cloned()
+            .collect();
+        (!moves.is_empty()).then(|| Self {
+            moves,
+            kind: self.kind.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +134,7 @@ pub(crate) struct Notifications {
     queue: Signal<VecDeque<Rc<Notice>>>,
     sync_deferrals: Signal<usize>,
     movement: Signal<Option<Rc<MoveReceipt>>>,
+    done: Signal<Option<(u64, SharedString)>>,
     next_id: Stored<u64>,
     dialogs: Signal<Vec<u64>>,
     bottom_bars: Signal<Vec<(u64, f32)>>,
@@ -42,6 +146,7 @@ impl Notifications {
             queue: signal(VecDeque::new()),
             sync_deferrals: signal(0),
             movement: signal(None),
+            done: signal(None),
             next_id: stored(0),
             dialogs: signal(Vec::new()),
             bottom_bars: signal(Vec::new()),
@@ -118,6 +223,34 @@ impl Notifications {
         })
     }
 
+    /// Says that a task whose result shows nowhere else is done.
+    pub(crate) fn done(self, text: impl Into<SharedString>) {
+        self.done.set(Some((self.next_id(), text.into())));
+    }
+
+    /// The finished task the top surface names (tracked).
+    pub(crate) fn finished(self, dialog: Option<u64>) -> Option<(u64, SharedString)> {
+        (self.dialogs.with(|dialogs| dialogs.last().copied()) == dialog)
+            .then(|| self.done.get())
+            .flatten()
+    }
+
+    /// A timeout must not take a newer task's notice.
+    pub(crate) fn dismiss_done(self, id: u64) {
+        if self
+            .done
+            .with_untracked(|done| done.as_ref().is_some_and(|(known, _)| *known == id))
+        {
+            self.done.set(None);
+        }
+    }
+
+    /// How many dialogs cover the window, the command palette included
+    /// (tracked).
+    pub(crate) fn open_dialogs(self) -> usize {
+        self.dialogs.with(Vec::len)
+    }
+
     pub(crate) fn moved(self, receipt: MoveReceipt) {
         self.movement.set(Some(Rc::new(receipt)));
     }
@@ -142,12 +275,14 @@ impl Notifications {
         current
     }
 
+    /// `message` is gone for good; Undo goes on for the others.
     pub(crate) fn forget_move(self, message: MessageId) {
-        if self
-            .movement
-            .with_untracked(|latest| latest.as_ref().is_some_and(|m| m.message == message))
-        {
-            self.movement.set(None);
+        let Some(latest) = self.movement.get_untracked() else {
+            return;
+        };
+        if latest.moves.iter().any(|moved| moved.message == message) {
+            self.movement
+                .set(latest.keeping(|id| id != message).map(Rc::new));
         }
     }
 
@@ -156,10 +291,26 @@ impl Notifications {
     }
 
     /// NSH draws native dialogs above their window's overlays. Move the one
-    /// visible notification into the top dialog and back when it closes.
+    /// visible notification into the top dialog and back when it closes, or
+    /// while the tab it belongs to is behind another.
     pub(crate) fn enter_dialog(self) -> u64 {
         let id = self.next_id();
         self.dialogs.update(|dialogs| dialogs.push(id));
+        if let Some(SurfaceShown(shown)) = use_context::<SurfaceShown>() {
+            effect(move || {
+                let shows = shown.get();
+                let counted = self.dialogs.with_untracked(|dialogs| dialogs.contains(&id));
+                if shows != counted {
+                    self.dialogs.update(|dialogs| {
+                        if shows {
+                            dialogs.push(id);
+                        } else {
+                            dialogs.retain(|open| *open != id);
+                        }
+                    });
+                }
+            });
+        }
         cleanup(move || {
             if let Some(mut dialogs) = self.dialogs.try_get() {
                 dialogs.retain(|open| *open != id);

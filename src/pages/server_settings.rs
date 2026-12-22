@@ -1,5 +1,6 @@
 //! The explicit review and save step for password-based IMAP and POP3
-//! accounts, and the server fields the dialog that adds an account shares.
+//! accounts, a new password or token for JMAP ones, and the server fields
+//! the dialog that adds an account shares.
 
 use std::{net::IpAddr, rc::Rc};
 
@@ -67,6 +68,24 @@ fn editable(settings: &ServerSettings) -> Option<PasswordServers<'_>> {
             username,
         },
     )
+}
+
+/// The JMAP sign-in whose password or token the dialog replaces.
+fn jmap_secret(settings: &ServerSettings) -> Option<&Auth> {
+    match settings {
+        ServerSettings::Jmap(jmap) if jmap.auth.takes_secret() => Some(&jmap.auth),
+        _ => None,
+    }
+}
+
+/// The key of the action that gives an account a new password or token in
+/// its server settings; `None` where they cannot.
+pub(super) fn credential_action(settings: &ServerSettings) -> Option<&'static str> {
+    match jmap_secret(settings) {
+        Some(Auth::Token) => Some("accounts.auth.token_action"),
+        Some(_) => Some("accounts.auth.password_action"),
+        None => editable(settings).map(|_| "accounts.auth.password_action"),
+    }
 }
 
 fn first_discovered(settings: &[ServerSettings]) -> Option<PasswordServers<'_>> {
@@ -246,6 +265,12 @@ impl Fields {
         true
     }
 
+    /// Whether `found` has servers [`prefill_found`](Self::prefill_found)
+    /// can fill in.
+    pub(super) fn can_prefill(found: &[ServerSettings]) -> bool {
+        first_discovered(found).is_some()
+    }
+
     /// The hosts the draft names, incoming first (tracked).
     pub(super) fn summary(self) -> String {
         let incoming = self.incoming.host.with(|host| host.trim().to_owned());
@@ -327,7 +352,13 @@ pub(super) fn server_settings_dialog(
     };
     let saved = original.settings.as_ref().and_then(editable);
     let supported = original.settings.is_none() || saved.is_some();
-    let body = if !supported {
+    let secret = original
+        .settings
+        .as_ref()
+        .and_then(|settings| Some((settings.clone(), jmap_secret(settings)?.clone())));
+    let body = if let Some((settings, auth)) = secret {
+        credential_form(store, account, original, settings, auth, work, close).into_element()
+    } else if !supported {
         ui::dialog_body()
             .gap_3()
             .child(ui::note(original.address.to_string()))
@@ -351,6 +382,156 @@ pub(super) fn server_settings_dialog(
     )
 }
 
+/// Saves what `read` returns to the account and closes the dialog; a draft
+/// that is not ready stays with its `feedback`.
+fn save_action(
+    store: Store,
+    account: ReadSignal<Account>,
+    original: Account,
+    work: Signal<Work>,
+    feedback: Signal<Option<Feedback>>,
+    close: impl Fn() + Copy + 'static,
+    read: impl Fn(Option<&ServerSettings>) -> Result<(ServerSettings, String), Feedback> + 'static,
+) -> Rc<dyn Fn()> {
+    Rc::new(move || {
+        if work.get_untracked() != Work::Idle {
+            return;
+        }
+        if account.with_untracked(|current| current.settings != original.settings) {
+            store.report(
+                "notifications.save_servers",
+                Message::Label("accounts.server.changed"),
+            );
+            return;
+        }
+        let (settings, secret) = match read(original.settings.as_ref()) {
+            Ok(draft) => draft,
+            Err(error) => {
+                feedback.set(Some(error));
+                return;
+            }
+        };
+        batch(|| {
+            feedback.set(None);
+            work.set(Work::Saving);
+        });
+        let owner = Owner::current();
+        let auth = settings.auth();
+        store.run_operation(async move {
+            match store
+                .configure_mail_servers(original.id, settings, secret)
+                .await
+            {
+                Ok(()) if owner.is_live() => close(),
+                Ok(()) => {}
+                Err(error) => {
+                    work.try_set(Work::Idle);
+                    store.report("notifications.save_servers", error.refused(&auth));
+                }
+            }
+        });
+    })
+}
+
+/// The error and the actions, in reach under the dialog's fields.
+fn save_footer(
+    work: Signal<Work>,
+    feedback: Signal<Option<Feedback>>,
+    close: impl Fn() + 'static,
+    save: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    ui::dialog_footer(
+        view()
+            .flex_1()
+            .gap_2()
+            .child(when(
+                move || feedback.with(|value| matches!(value, Some(Feedback::Invalid(_)))),
+                move || ui::inline_error(feedback_text(feedback)),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ui::button(Variant::Ghost, tr("common.cancel"))
+                            .disabled(move || work.get() == Work::Saving)
+                            .on_press(close),
+                    )
+                    .child(
+                        ui::button(Variant::Primary, tr("accounts.server.save"))
+                            .busy(move || work.get() == Work::Saving)
+                            .disabled(move || work.get() != Work::Idle)
+                            .on_press(move || save()),
+                    ),
+            ),
+    )
+}
+
+fn feedback_text(feedback: Signal<Option<Feedback>>) -> impl Fn() -> SharedString + 'static {
+    move || {
+        SharedString::from(
+            feedback.with(|value| value.as_ref().map(Feedback::text).unwrap_or_default()),
+        )
+    }
+}
+
+/// A new password or token for an account whose other `settings` stay.
+fn credential_form(
+    store: Store,
+    account: ReadSignal<Account>,
+    original: Account,
+    settings: ServerSettings,
+    auth: Auth,
+    work: Signal<Work>,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let (label, hint, missing) = if auth == Auth::Token {
+        (
+            "accounts.add.token",
+            "accounts.server.new_token",
+            "accounts.add.token_error",
+        )
+    } else {
+        (
+            "accounts.server.password",
+            "accounts.server.new_password",
+            "accounts.server.password_error",
+        )
+    };
+    let secret = signal(String::new());
+    let feedback = signal(None::<Feedback>);
+    let address = original.address.to_string();
+    let save = save_action(store, account, original, work, feedback, close, move |_| {
+        let secret = secret.get_untracked();
+        if secret.is_empty() {
+            Err(Feedback::Invalid(missing))
+        } else {
+            Ok((settings.clone(), secret))
+        }
+    });
+    let on_submit = {
+        let save = Rc::clone(&save);
+        move || save()
+    };
+    view()
+        .child(
+            ui::dialog_body()
+                .gap_3()
+                .child(ui::note(address))
+                .child(ui::note(tr(hint)))
+                .child(
+                    ui::text_field(label, secret)
+                        .masked()
+                        .auto_focus()
+                        .disabled(move || work.get() != Work::Idle)
+                        .on_edit(move || feedback.set(None))
+                        .on_submit(on_submit),
+                ),
+        )
+        .child(save_footer(work, feedback, close, save))
+}
+
 fn server_form(
     store: Store,
     account: ReadSignal<Account>,
@@ -363,7 +544,7 @@ fn server_form(
     let feedback = signal(None::<Feedback>);
     let busy = move || work.get() != Work::Idle;
     let edited = move || feedback.set(None);
-    let address = original.address;
+    let address = original.address.clone();
     let discover = {
         let address = address.clone();
         move || {
@@ -398,54 +579,20 @@ fn server_form(
             });
         }
     };
-    let save: Rc<dyn Fn()> = Rc::new(move || {
-        if work.get_untracked() != Work::Idle {
-            return;
-        }
-        if account.with_untracked(|current| current.settings != original.settings) {
-            store.report(
-                "notifications.save_servers",
-                Message::Label("accounts.server.changed"),
-            );
-            return;
-        }
-        let (settings, password) = match fields.read(original.settings.as_ref()) {
-            Ok(draft) => draft,
-            Err(error) => {
-                feedback.set(Some(error));
-                return;
-            }
-        };
-        batch(|| {
-            feedback.set(None);
-            work.set(Work::Saving);
-        });
-        let owner = Owner::current();
-        store.run_operation(async move {
-            match store
-                .configure_mail_servers(original.id, settings, password)
-                .await
-            {
-                Ok(()) if owner.is_live() => close(),
-                Ok(()) => {}
-                Err(error) => {
-                    work.try_set(Work::Idle);
-                    store.report("notifications.save_servers", error);
-                }
-            }
-        });
-    });
+    let save = save_action(
+        store,
+        account,
+        original,
+        work,
+        feedback,
+        close,
+        move |settings| fields.read(settings),
+    );
     let on_submit = {
         let save = Rc::clone(&save);
         move || save()
     };
     let is_note = move || feedback.with(|value| matches!(value, Some(Feedback::Note(_))));
-    let is_error = move || feedback.with(|value| matches!(value, Some(Feedback::Invalid(_))));
-    let message = move || {
-        SharedString::from(
-            feedback.with(|value| value.as_ref().map(Feedback::text).unwrap_or_default()),
-        )
-    };
     let password_hint = if configured {
         "accounts.server.reenter_password"
     } else {
@@ -461,7 +608,7 @@ fn server_form(
                 .disabled(busy)
                 .on_press(discover)
         }))
-        .child(when(is_note, move || ui::note(message)))
+        .child(when(is_note, move || ui::note(feedback_text(feedback))))
         .child(server_sections(
             fields,
             configured,
@@ -489,29 +636,7 @@ fn server_form(
                 .keyboard_taps(KeyboardTaps::Handled)
                 .child(form),
         )
-        .child(ui::dialog_footer(
-            view()
-                .flex_1()
-                .gap_2()
-                .child(when(is_error, move || ui::inline_error(message)))
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            ui::button(Variant::Ghost, tr("common.cancel"))
-                                .disabled(move || work.get() == Work::Saving)
-                                .on_press(close),
-                        )
-                        .child(
-                            ui::button(Variant::Primary, tr("accounts.server.save"))
-                                .busy(move || work.get() == Work::Saving)
-                                .disabled(busy)
-                                .on_press(move || save()),
-                        ),
-                ),
-        ))
+        .child(save_footer(work, feedback, close, save))
 }
 
 /// The incoming server and its protocol (fixed while `protocol_fixed`),

@@ -4,9 +4,10 @@
 //! edge of another while both keep their least size there; one pane can
 //! fill the grid for a while, the others kept as they were behind it.
 
-use nsh_base::resize_handle;
+use nsh_base::{resize_handle, theme};
 use nsh_core::{
-    element::{LayoutCurve, LayoutTransition, StyleRefinement},
+    AccessibilityActionDef, AccessibilityValue,
+    element::{KeyOptions, LayoutCurve, LayoutTransition, StyleRefinement, on_key_with},
     geometry::Axis,
     prelude::*,
 };
@@ -14,6 +15,7 @@ use nsh_core::{
 use super::{
     columns::HANDLE_THUMB_CLASS,
     motion::{BASE_MS, fade_in, settle},
+    tokens::RING_WIDTH,
 };
 
 /// What tells one pane of the grid from the others.
@@ -25,6 +27,9 @@ const PANE_MIN_WIDTH: Points = px(240.0);
 /// The least height a pane keeps where the grid has the room: the
 /// toolbar and the envelope's first lines.
 const PANE_MIN_HEIGHT: Points = px(200.0);
+
+/// Points per arrow press or assistive adjustment.
+const RESIZE_STEP: f32 = 16.0;
 
 /// The grip of a seam between stacked panes, lying across it.
 const HANDLE_THUMB_CLASS_STACKED: &str = "w-8 h-1 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
@@ -466,14 +471,15 @@ impl Node {
         children.get_mut(*first)?.0.at_mut(rest)
     }
 
-    /// The line `seam` runs along within `area`: no width across it.
-    pub(crate) fn seam_line(&self, seam: &Seam, area: PaneRect) -> Option<PaneRect> {
+    /// The line `seam` runs along and the size of the adjacent pane it
+    /// adjusts, not its offset from the outer grid's origin.
+    fn seam_line(&self, seam: &Seam, area: PaneRect) -> Option<(PaneRect, f32)> {
         let (node, rect) = self.at(&seam.path, area)?;
         let Self::Split { stacked, children } = node else {
             return None;
         };
         let (_, before) = parts(*stacked, children, rect).nth(seam.index)?;
-        Some(if *stacked {
+        let line = if *stacked {
             PaneRect {
                 y: before.y + before.height,
                 height: 0.0,
@@ -485,7 +491,8 @@ impl Node {
                 width: 0.0,
                 ..rect
             }
-        })
+        };
+        Some((line, before.extent(*stacked)))
     }
 
     /// Moves `seam` `delta` points right or down within `area`, the two
@@ -614,25 +621,32 @@ fn seam_handle(
     reduced: bool,
 ) -> View {
     let stacked = seam.stacked;
-    let line = {
-        let seam = seam.clone();
-        computed(move || {
-            let area = PaneRect::of(size.get());
-            layout
-                .with(|layout| layout.seam_line(&seam, area))
-                .unwrap_or_default()
-        })
+    let seam = stored(seam);
+    let geometry = computed(move || {
+        let area = PaneRect::of(size.get());
+        layout
+            .with(|layout| seam.with(|seam| layout.seam_line(seam, area)))
+            .unwrap_or_default()
+    });
+    let nudge = move |delta| {
+        let area = PaneRect::of(size.get_untracked());
+        layout.update(|layout| seam.with(|seam| layout.resize(seam, delta, area)));
     };
     // The layout a drag started from.
     let start = stored(None::<Node>);
     let follow = move |offset: Points| {
         if let Some(mut next) = start.get() {
-            next.resize(&seam, offset.0, PaneRect::of(size.get_untracked()));
+            seam.with(|seam| next.resize(seam, offset.0, PaneRect::of(size.get_untracked())));
             layout.set(next);
         }
     };
-    let follow_end = follow.clone();
+    let action = |name: &str| AccessibilityActionDef {
+        name: name.into(),
+        label: None,
+    };
     let handle = resize_handle()
+        .focusable(true)
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .axis(if stacked {
             Axis::Vertical
         } else {
@@ -645,12 +659,31 @@ fn seam_handle(
         })))
         .thumb_style(move |s: StyleRefinement| settle(s, reduced))
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!("mail.split.width"))))
+        .accessibility_value(move || {
+            let size = geometry.get().1.round();
+            let label = if stacked {
+                "mail.split.top_height"
+            } else {
+                "mail.split.left_width"
+            };
+            Some(AccessibilityValue {
+                now: Some(size),
+                text: Some(nsh_core::t!(label, size = size).into()),
+                ..AccessibilityValue::default()
+            })
+        })
+        .accessibility_actions(vec![action("increment"), action("decrement")])
+        .on_accessibility_action(move |name: &str| match name {
+            "increment" => nudge(RESIZE_STEP),
+            "decrement" => nudge(-RESIZE_STEP),
+            _ => {}
+        })
         .on_drag_start(move || {
             start.replace(Some(layout.get_untracked()));
         })
         .on_drag_move(move |offset: &Points| follow(*offset))
         .on_drag_end(move |offset: &Points| {
-            follow_end(*offset);
+            follow(*offset);
             start.replace(None);
         })
         .child(if stacked {
@@ -658,13 +691,34 @@ fn seam_handle(
         } else {
             view().w(px(1.0))
         });
+    // Only Linux hands a focused view its keys; the keymap works everywhere.
+    let seam_ref = element_ref();
+    let focused = signal(false);
+    seam_ref.on_focus_in(move || focused.set(true));
+    seam_ref.on_focus_out(move || focused.set(false));
+    effect(move || {
+        if focused.get() {
+            let options = KeyOptions {
+                repeat: true,
+                ..KeyOptions::default()
+            };
+            let (back, forward) = if stacked {
+                ("up", "down")
+            } else {
+                ("left", "right")
+            };
+            on_key_with(back, options, move |_| nudge(-RESIZE_STEP));
+            on_key_with(forward, options, move |_| nudge(RESIZE_STEP));
+        }
+    });
     view()
         .absolute()
         .pointer_events(PointerEvents::BoxNone)
-        .left(move || px(line.get().x))
-        .top(move || px(line.get().y))
-        .w(move || px(line.get().width))
-        .h(move || px(line.get().height))
+        .left(move || px(geometry.get().0.x))
+        .top(move || px(geometry.get().0.y))
+        .w(move || px(geometry.get().0.width))
+        .h(move || px(geometry.get().0.height))
+        .element_ref(&seam_ref)
         .child(handle)
 }
 
@@ -803,11 +857,14 @@ mod tests {
         let seam = grid.seams().pop().unwrap();
         assert_eq!(
             grid.seam_line(&seam, AREA),
-            Some(PaneRect {
-                x: 450.0,
-                width: 0.0,
-                ..AREA
-            })
+            Some((
+                PaneRect {
+                    x: 450.0,
+                    width: 0.0,
+                    ..AREA
+                },
+                450.0
+            ))
         );
         grid.resize(&seam, 100.0, AREA);
         assert_eq!(grid.rect_of(0, AREA).map(|rect| rect.width), Some(550.0));

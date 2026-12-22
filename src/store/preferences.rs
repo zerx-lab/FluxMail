@@ -364,6 +364,8 @@ pub(crate) struct Preferences {
     close_action: Signal<CloseAction>,
     archive_folders: Signal<BTreeMap<AccountId, MailboxId>>,
     site_icons: Signal<SiteIcons>,
+    notifications: Option<super::Notifications>,
+    save_failed: Stored<bool>,
 }
 
 /// Returns the ambient [`Preferences`], or loads and provides them when a
@@ -401,6 +403,8 @@ impl Preferences {
             close_action: signal(saved.close_action),
             archive_folders: signal(saved.archive_folders),
             site_icons: signal(saved.site_icons),
+            notifications: super::try_use_store().map(super::Store::notifications),
+            save_failed: stored(false),
         }
     }
 
@@ -594,13 +598,23 @@ impl Preferences {
             archive_folders: self.archive_folders.get_untracked(),
             site_icons: self.site_icons.get_untracked(),
         };
-        match serde_json::to_string(&saved) {
-            Ok(json) => {
-                if let Err(error) = Storage::set_item(KEY, json) {
-                    log::warn!("preferences: not saved: {error:?}");
-                }
+        let result = serde_json::to_string(&saved)
+            .map_err(|error| error.to_string())
+            .and_then(|json| Storage::set_item(KEY, json).map_err(|error| format!("{error:?}")));
+        // A slider can emit dozens of changes during one storage failure.
+        // Each write saves all settings, so the next success ends the failure.
+        let already_reported = self.save_failed.replace(result.is_err());
+        if let Err(error) = result
+            && !already_reported
+        {
+            log::warn!("preferences: not saved: {error}");
+            if let Some(notifications) = self.notifications {
+                notifications.push(
+                    "notifications.preferences",
+                    None,
+                    super::Message::Label("notifications.preferences.detail"),
+                );
             }
-            Err(error) => log::warn!("preferences: not saved: {error}"),
         }
     }
 }

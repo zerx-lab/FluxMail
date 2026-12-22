@@ -10,7 +10,7 @@ use nsh_core::{
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    store::{CloseAction, Preferences, use_preferences},
+    store::{CloseAction, Message, Preferences, use_preferences, use_store},
     ui::{self, option},
 };
 
@@ -44,56 +44,59 @@ fn close_action(prefs: Preferences) -> impl IntoElement {
         .child(ui::note(tr("general.close.hint")))
 }
 
-/// Why opening at login is not as the person set it.
-#[derive(Debug, Clone, PartialEq)]
-enum LoginNote {
-    /// This copy cannot launch at login (`nsh run`, `cargo run`).
-    Unavailable,
-    /// macOS waits for the person to allow it in Login Items.
-    Approval,
-    /// The system refused, with its reason.
-    Failed(String),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Login {
+    Loading,
+    Ready(bool),
+    Changing(bool),
 }
 
-/// The open-at-login switch, as the system has it: read when the tab
-/// shows, read again after each change.
+/// Only a confirmed state accepts a change. Keep the switch locked through
+/// the read-back so that an older read can never replace a newer choice.
 fn open_at_login() -> impl IntoElement {
-    let enabled = signal(false);
-    let note = signal(None::<LoginNote>);
-    spawn(async move { enabled.set(launch_at_login().await) });
+    let store = use_store();
+    let login = signal(Login::Loading);
+    let approval = signal(false);
+    spawn(async move {
+        login.set(Login::Ready(launch_at_login().await));
+    });
+    let change = move |next| {
+        let Login::Ready(confirmed) = login.get_untracked() else {
+            return;
+        };
+        login.set(Login::Changing(next));
+        approval.set(false);
+        let change = set_launch_at_login(next);
+        store.run_operation(async move {
+            match change.await {
+                Ok(()) => {
+                    let now = launch_at_login().await;
+                    approval.try_set(next && !now);
+                    login.try_set(Login::Ready(now));
+                }
+                Err(error) => {
+                    login.try_set(Login::Ready(confirmed));
+                    let reason = match error {
+                        LaunchAtLoginError::Unavailable => {
+                            Message::Label("general.login.unavailable")
+                        }
+                        other => Message::Invalid(other.to_string()),
+                    };
+                    store.report("general.login.failed", reason);
+                }
+            }
+        });
+    };
     view()
         .gap_3()
-        .child(ui::switch_row(
-            "general.login",
-            Some("general.login.hint"),
-            move || enabled.get(),
-            move |next| {
-                enabled.set(next);
-                note.set(None);
-                spawn(async move {
-                    let result = set_launch_at_login(next).await;
-                    let now = launch_at_login().await;
-                    enabled.set(now);
-                    note.set(match result {
-                        Err(LaunchAtLoginError::Unavailable) => Some(LoginNote::Unavailable),
-                        Err(error) => Some(LoginNote::Failed(error.to_string())),
-                        Ok(()) if next && !now => Some(LoginNote::Approval),
-                        Ok(()) => None,
-                    });
-                });
-            },
-        ))
-        .child(dynamic(move || {
-            note.get().map(|shown| {
-                ui::note(move || {
-                    SharedString::from(match &shown {
-                        LoginNote::Unavailable => nsh_core::t!("general.login.unavailable"),
-                        LoginNote::Approval => nsh_core::t!("general.login.approval"),
-                        LoginNote::Failed(detail) => {
-                            nsh_core::t!("general.login.failed", detail = detail)
-                        }
-                    })
-                })
-            })
-        }))
+        .child(
+            ui::switch_row(
+                "general.login",
+                Some("general.login.hint"),
+                move || matches!(login.get(), Login::Ready(true) | Login::Changing(true)),
+                change,
+            )
+            .disabled(move || !matches!(login.get(), Login::Ready(_))),
+        )
+        .child(when(approval, || ui::note(tr("general.login.approval"))))
 }

@@ -12,9 +12,9 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ComposeId, Event, FlagChange, JunkState, MailboxId, MailboxRole, MessageId,
-    MessageScope, MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest,
-    QuoteStyle, VerificationCode,
+    AccountId, ComposeId, Event, FailureKind, FlagChange, JunkState, MailboxId, MailboxRole,
+    MessageId, MessageScope, MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels,
+    QuoteRequest, QuoteStyle, VerificationCode,
 };
 use nsh_core::{
     notifications::{Notification, NotificationPermission},
@@ -36,6 +36,13 @@ const HOVER_COLLAPSE_GRACE: Duration = Duration::from_millis(900);
 
 /// How long the green "Sent!" pill remains visible before retracting into the notch.
 const SENT_HOLD: Duration = Duration::from_millis(1300);
+
+/// How long a released reply may take to be delivered before the island says
+/// it waits in the outbox.
+const DELIVERY_GRACE: Duration = Duration::from_secs(6);
+
+/// How long the island says that a reply stayed in the outbox.
+const KEPT_HOLD: Duration = Duration::from_secs(3);
 
 /// Duration of the retract animation before closing the overlay window.
 const CLOSE_RETRACT: Duration = Duration::from_millis(260);
@@ -167,9 +174,14 @@ pub(crate) enum IslandPhase {
         reply_text: SharedString,
         undo_secs: u32,
         send_token: u64,
+        /// The undo window is over and delivery has begun.
+        released: bool,
     },
     /// Reply confirmed sent ("✓ Sent!" green pill) before retracting.
     Sent,
+    /// The reply is still in the outbox, which takes over from here: not
+    /// delivered yet, or refused.
+    Kept { failed: bool },
     /// Retracting back up into the notch prior to closing the overlay window.
     Closing,
 }
@@ -226,6 +238,8 @@ pub(crate) struct MailAlerts {
     phase: Signal<IslandPhase>,
     alert: Signal<Option<IncomingMailAlert>>,
     reply_draft: Signal<String>,
+    /// The reply field takes the focus once it shows.
+    reply_focus: Signal<bool>,
     permission: Signal<NotificationPermission>,
     summaries: Stored<SummaryCache>,
     pending: Stored<PendingState>,
@@ -248,6 +262,7 @@ impl MailAlerts {
             nav,
             residency: try_use_residency(),
             phase: signal(IslandPhase::Hidden),
+            reply_focus: signal(false),
             alert: signal(None),
             reply_draft: signal(String::new()),
             permission: signal(NotificationPermission::Default),
@@ -359,7 +374,7 @@ impl MailAlerts {
         }
         let busy = matches!(
             self.phase.get_untracked(),
-            IslandPhase::Sending { .. } | IslandPhase::Sent
+            IslandPhase::Sending { .. } | IslandPhase::Sent | IslandPhase::Kept { .. }
         ) || (matches!(self.phase.get_untracked(), IslandPhase::Expanded)
             && !self.reply_draft.with_untracked(|s| s.trim().is_empty()));
         if busy {
@@ -381,6 +396,7 @@ impl MailAlerts {
         let timer_gen = self.bump_timer();
         batch(|| {
             self.reply_draft.set(String::new());
+            self.reply_focus.set(false);
             self.alert.set(Some(alert));
             self.phase.set(IslandPhase::Compact);
         });
@@ -417,6 +433,24 @@ impl MailAlerts {
             self.bump_timer();
             self.phase.set(IslandPhase::Expanded);
         }
+    }
+
+    /// Opens the quick reply with the focus in its field, for the keyboard.
+    pub(crate) fn start_reply(self) {
+        if self.accepts_actions() {
+            self.expand();
+            self.reply_focus.set(true);
+        }
+    }
+
+    /// Whether the reply field should take the focus now (tracked); asking
+    /// settles it.
+    pub(crate) fn take_reply_focus(self) -> bool {
+        let wanted = self.reply_focus.get();
+        if wanted {
+            self.reply_focus.set(false);
+        }
+        wanted
     }
 
     /// Tracks pointer hover over the Dynamic Island body.
@@ -506,6 +540,7 @@ impl MailAlerts {
                     reply_text: reply_shared.clone(),
                     undo_secs: ISLAND_UNDO_SECONDS,
                     send_token,
+                    released: false,
                 });
             });
 
@@ -560,12 +595,13 @@ impl MailAlerts {
                     return;
                 }
 
-                // Fallback progression once the undo window finishes (in case
-                // the server delivery itself takes a moment after the hold expires,
-                // or is queued offline): transition to Sent once released.
+                // Only `MessageSent` says it was delivered. Offline, or with a
+                // slow server, the reply waits in the outbox.
                 timer(Duration::from_secs(u64::from(ISLAND_UNDO_SECONDS))).await;
+                self.release_send(send_token);
+                timer(DELIVERY_GRACE).await;
                 if self.is_active_send(send_token) {
-                    self.finish_sent();
+                    self.finish(IslandPhase::Kept { failed: false });
                 }
             });
         } else {
@@ -578,12 +614,13 @@ impl MailAlerts {
                     reply_text: reply_shared,
                     undo_secs: ISLAND_UNDO_SECONDS,
                     send_token,
+                    released: false,
                 });
             });
             self.spawn_task(async move {
                 timer(Duration::from_secs(u64::from(ISLAND_UNDO_SECONDS))).await;
                 if self.is_active_send(send_token) {
-                    self.finish_sent();
+                    self.finish(IslandPhase::Sent);
                 }
             });
         }
@@ -596,6 +633,7 @@ impl MailAlerts {
             compose_id,
             outbox_id,
             reply_text,
+            released: false,
             ..
         } = self.phase.get_untracked()
         else {
@@ -712,17 +750,34 @@ impl MailAlerts {
         }
     }
 
-    fn finish_sent(self) {
+    /// Shows how the reply ended for a moment, then retracts.
+    fn finish(self, outcome: IslandPhase) {
         let timer_id = self.bump_timer();
-        self.phase.set(IslandPhase::Sent);
+        let hold = if outcome == IslandPhase::Sent {
+            SENT_HOLD
+        } else {
+            KEPT_HOLD
+        };
+        self.phase.set(outcome.clone());
         self.spawn_task(async move {
-            timer(SENT_HOLD).await;
-            let still_sent = self.pending.with(|state| state.timer_gen == timer_id)
-                && matches!(self.phase.get_untracked(), IslandPhase::Sent);
-            if still_sent {
+            timer(hold).await;
+            if self.pending.with(|state| state.timer_gen == timer_id)
+                && self.phase.get_untracked() == outcome
+            {
                 self.dismiss();
             }
         });
+    }
+
+    /// The undo window of a reply is over: taking it back is no longer sure.
+    fn release_send(self, send_token: u64) {
+        if self.is_active_send(send_token) {
+            self.phase.update(|phase| {
+                if let IslandPhase::Sending { released, .. } = phase {
+                    *released = true;
+                }
+            });
+        }
     }
 
     fn restore_failed_reply(self, send_token: u64, reply_text: SharedString, error: Message) {
@@ -814,11 +869,17 @@ impl MailAlerts {
                     reply_text,
                     undo_secs,
                     send_token,
+                    released,
                 } = current
                     && let Some(item) = items.iter().find(|item| item.compose == cid)
                 {
+                    // The outbox reports the failure and keeps the reply; a
+                    // second copy here could be sent twice. Without a
+                    // connection it goes out later by itself.
                     if let OutboxState::Failed(failure) = &item.state {
-                        self.restore_failed_reply(send_token, reply_text, super::describe(failure));
+                        self.finish(IslandPhase::Kept {
+                            failed: failure.kind != FailureKind::Unavailable,
+                        });
                     } else if outbox_id != Some(item.id) {
                         self.phase.set(IslandPhase::Sending {
                             compose_id: Some(cid),
@@ -826,6 +887,7 @@ impl MailAlerts {
                             reply_text,
                             undo_secs,
                             send_token,
+                            released,
                         });
                     }
                 }
@@ -837,7 +899,7 @@ impl MailAlerts {
                 } = self.phase.get_untracked()
                     && active_id == *id
                 {
-                    self.finish_sent();
+                    self.finish(IslandPhase::Sent);
                 }
             }
             _ => {}

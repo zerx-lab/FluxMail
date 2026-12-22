@@ -103,6 +103,26 @@ fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
 }
 
 #[test]
+fn saving_reveals_a_collapsed_invalid_birthday_without_losing_the_edit() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path(), false);
+    app.wait_for("No contacts yet")?;
+    app.press("role:button[New contact…]")?;
+    app.type_text("label:Display name", "Ada")?;
+    app.press("role:button[Show more fields]")?;
+    app.type_text("label:Birthday", "2023-02-29")?;
+    app.press("role:button[Hide more fields]")?;
+    app.wait_for_gone("label:Birthday", Duration::from_secs(5))?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for("Enter a valid birthday in YYYY-MM-DD or MM-DD format.")?;
+    app.wait_for("role:button[Hide more fields]")?;
+    if app.screen().input_text("label:Birthday")? != Some("2023-02-29") {
+        return Err("Opening the invalid date field lost its value".into());
+    }
+    Ok(())
+}
+
+#[test]
 fn modifier_clicks_and_a_drag_select_contacts_that_delete_together() -> Result<(), String> {
     let dir = tempdir().unwrap();
     seed(dir.path(), 5);
@@ -188,13 +208,13 @@ fn paging_keyboard_and_scope_never_reuse_a_stale_card() -> Result<(), String> {
         "friend211@example.org",
     )?;
     app.wait_for("Private note 211")?;
-    app.press("role:button[Previous recipients]")?;
+    app.press("role:button[Mail history]")?;
     app.wait_for("Past recipient")?;
     app.wait_for("Private note 212")?;
     app.wait_for_gone("Private note 211", Duration::from_secs(5))?;
     app.press("role:button[Save as contact…]")?;
     app.press("role:button[Save contact]")?;
-    app.wait_for("No recipients yet")?;
+    app.wait_for("People you exchange mail with will appear here.")?;
     app.press("role:button[All contacts]")?;
     app.type_text(
         "label:Search contacts or recipients",
@@ -210,10 +230,10 @@ fn disabling_history_survives_reopening_without_erasing_recipients() -> Result<(
     seed(dir.path(), 1);
     {
         let mut app = open(dir.path(), false);
-        app.press("role:button[Previous recipients]")?;
+        app.press("role:button[Mail history]")?;
         app.wait_for("Private note 1")?;
         let observer = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
-        app.press("role:switch[Remember recipients]")?;
+        app.press("role:switch[Remember contacts]")?;
         app.wait_until("history disabled", Duration::from_secs(5), |_| {
             !observer.remember_recipients().unwrap()
         })?;
@@ -306,6 +326,37 @@ fn a_tablet_contact_detail_has_one_reactive_more_menu() -> Result<(), String> {
     app.wait_for("Private note 1")?;
     if app.screen().count("role:button[More contact actions]")? != 1 {
         return Err("selected tablet contact duplicated the More menu".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn resizing_a_contact_editor_keeps_the_same_input_and_draft() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = tablet(dir.path());
+    app.wait_for("Welcome to FluxMail")?;
+    app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+    app.press("role:button[Contacts]")?;
+    app.wait_for("No contacts yet")?;
+    app.press("role:button[New contact…]")?;
+    let field = "label:Display name";
+    app.type_text(field, "Ada")?;
+    let input = app.screen().id(field)?;
+    let left = |app: &Headless| -> Result<_, String> {
+        let layout = app.screen().layout(field)?.ok_or("missing name field")?;
+        Ok(layout.bounds.origin.x)
+    };
+    let compact = left(&app)?;
+    app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
+    if left(&app)? <= compact {
+        return Err("The editor still fills the regular-width window".into());
+    }
+    app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+    if left(&app)? != compact
+        || app.screen().id(field)? != input
+        || app.screen().input_text(field)? != Some("Ada")
+    {
+        return Err("Resizing changed the compact form or lost its draft".into());
     }
     Ok(())
 }

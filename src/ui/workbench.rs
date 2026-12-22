@@ -8,6 +8,7 @@ use std::hash::Hash;
 
 use nsh_base::{ButtonElement, button, tab, tabs, theme, title_bar};
 use nsh_core::{
+    RevealOptions,
     element::{Style, StyleRefinement},
     geometry::Axis,
     prelude::*,
@@ -114,6 +115,7 @@ pub(crate) struct StripTab<T> {
     pub(crate) glyph: Icon,
     pub(crate) label: UiLabel,
     pub(crate) title: Option<SharedString>,
+    pub(crate) busy: bool,
     pub(crate) closable: bool,
 }
 
@@ -124,6 +126,7 @@ pub(crate) struct StripTab<T> {
 /// its value. A tab that opens fades in. Cmd/Alt+1–9 select by strip position.
 pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     name: &'static str,
+    body: ElementRef,
     items: impl Fn() -> Vec<StripTab<T>> + 'static,
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
@@ -132,6 +135,18 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     let reduced = reduce_motion();
     let items = computed(items);
     let count = computed(move || items.with(Vec::len));
+    // Track keyboard ownership, not selection: a pointer can close a
+    // background tab while focus stays in the visible editor or on the rail.
+    let focused_tab = stored(None::<T>);
+    let body_focused = stored(false);
+    let previous = stored(untracked(selected));
+    body.on_focus_in(move || {
+        body_focused.replace(true);
+    });
+    body.on_focus_out(move || {
+        body_focused.replace(false);
+    });
+    let viewport = signal(Points::ZERO);
     for (index, number) in (1..=9).enumerate() {
         // Bind only occupied positions. Keep a binding when its tab changes.
         let occupied = computed(move || index < count.get());
@@ -162,6 +177,38 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 ..
             } = item.get_untracked();
             let current = move || selected() == value;
+            let busy = move || item.with(|tab| tab.busy);
+            let row = element_ref();
+            let target = element_ref();
+            let reveal = move || row.reveal(RevealOptions::default().animated(false));
+            row.on_focus_in(move || {
+                focused_tab.replace(Some(value));
+                reveal();
+            });
+            row.on_focus_out(move || {
+                focused_tab.replace(None);
+            });
+            effect(move || {
+                if !current() {
+                    return;
+                }
+                // A removal can move this tab even when it stays selected.
+                let _ = (count.get(), viewport.get());
+                let old = previous.replace(value);
+                let owner = if body_focused.get() {
+                    Some(old)
+                } else {
+                    focused_tab.get()
+                };
+                if let Some(owner) = owner
+                    && owner != value
+                    && !items.with_untracked(|tabs| tabs.iter().any(|tab| tab.value == owner))
+                {
+                    focused_tab.replace(None);
+                    target.focus();
+                }
+                reveal();
+            });
             let display = move || {
                 item.with(|tab| {
                     tab.title
@@ -172,6 +219,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
             };
             let entrance = motion().entering(fade_in(FAST_MS));
             let tab = tab()
+                .element_ref(&target)
                 .selected(current)
                 .on_press(move |_: &()| on_select(value))
                 .flex_row()
@@ -187,13 +235,22 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .hover(|s| s.bg(move || theme().foreground.opacity(0.045)))
                 .active(|s| s.bg(move || theme().foreground.opacity(0.085)))
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-                .child(icon(glyph, IconSize::Md).text_color(move || {
-                    if current() {
-                        theme().foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                }))
+                .child(
+                    when(busy, move || {
+                        icon(Icon::Loader, IconSize::Md)
+                            .text_color(move || theme().primary)
+                            .when(!reduced, |icon| icon.animate_spin())
+                    })
+                    .otherwise(move || {
+                        icon(glyph, IconSize::Md).text_color(move || {
+                            if current() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        })
+                    }),
+                )
                 .child(
                     text(display)
                         .flex_1()
@@ -233,6 +290,12 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 }
             };
             view()
+                .element_ref(&row)
+                .on_layout(move |_: &Bounds<Points>| {
+                    if current() {
+                        reveal();
+                    }
+                })
                 .relative()
                 .min_w(if closable { TAB_MIN_WIDTH } else { px(0.0) })
                 .max_w(TAB_MAX_WIDTH)
@@ -253,10 +316,16 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                         .bottom_0()
                         .right_1()
                         .justify_center()
+                        .tooltip(
+                            tip(tr("tabs.compose_busy"), Placement::Bottom)
+                                .disabled(move || !busy()),
+                        )
                         .child(
                             sized_icon_button(ButtonSize::Xs, Icon::Close, move || {
                                 nsh_core::t!("tabs.close", name = display())
                             })
+                            .busy(busy)
+                            .disabled(busy)
                             .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
                             .active(|s| s.bg(move || theme().foreground.opacity(0.14)))
                             .on_press(move || on_close(value)),
@@ -264,24 +333,32 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 }))
         },
     );
-    tabs()
-        .orientation(Axis::Horizontal)
-        .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
-        .flex_row()
-        .items_center()
+    // The strip still gives up width in the original order. Only the
+    // overflow beyond its tabs' minimum widths belongs to the scroll view.
+    scroll()
+        .horizontal()
+        .scrollbar(false)
+        .h(TAB_HEIGHT)
         .min_w(px(0.0))
-        // Views do not shrink unless told to: without this the strip keeps
-        // its tabs' full widths and its end is cut instead.
         .flex_shrink(1.0)
-        .overflow_hidden()
-        .gap_1()
-        .indicator_style(|s: StyleRefinement| {
-            s.top_0()
-                .bottom_0()
-                .rounded(move || theme().radius)
-                .bg(move || theme().sidebar_accent)
-        })
-        .child(strip)
+        .on_layout(move |bounds: &Bounds<Points>| viewport.set(bounds.size.width))
+        .child(
+            tabs()
+                .orientation(Axis::Horizontal)
+                .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
+                .flex_row()
+                .items_center()
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .gap_1()
+                .indicator_style(|s: StyleRefinement| {
+                    s.top_0()
+                        .bottom_0()
+                        .rounded(move || theme().radius)
+                        .bg(move || theme().sidebar_accent)
+                })
+                .child(strip),
+        )
 }
 
 /// Title-bar bell trigger that opens the background task / outbox queue

@@ -1149,6 +1149,137 @@ fn attachments_render_caution_badge_and_preview_text_attachment() -> Result<(), 
     app.wait_for("Calibration readings: 42.5")
 }
 
+fn message_with_files(dir: &Path, subject: &str, files: &[(&str, &[u8])]) {
+    use base64::Engine as _;
+
+    let mut storage = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+    let ada = account(&mut storage, "Ada", "ada@example.org");
+    let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+    let mut raw = format!(
+        "From: Observatory <observatory@example.org>\r\n\
+         To: Ada <ada@example.org>\r\n\
+         Subject: {subject}\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"files\"\r\n\r\n\
+         --files\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n"
+    );
+    for (name, bytes) in files {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        raw.push_str(&format!(
+            "--files\r\nContent-Type: application/octet-stream; name=\"{name}\"\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
+        ));
+    }
+    raw.push_str("--files--\r\n");
+    let mut message = cached_message(1, subject, "");
+    message.raw = Some(raw.into_bytes());
+    storage.insert_messages(inbox, vec![message]).unwrap();
+}
+
+#[test]
+fn declining_one_bulk_confirmation_saves_only_unflagged_files() -> Result<(), String> {
+    use fluxmail_proto::{AttachmentAction, AttachmentRiskLevel, AttachmentSecurityReport};
+    use nsh_app_fluxmail::{
+        AttachmentSecurityInspectorRegistration, ExtensionId, test_root_with_extensions,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    let subject = "Field reports";
+    message_with_files(
+        dir.path(),
+        subject,
+        &[
+            ("first.txt", b"restricted 1"),
+            ("second.txt", b"restricted 2"),
+            ("public.txt", b"published"),
+        ],
+    );
+    let root = test_root_with_extensions(|extensions| {
+        extensions
+            .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+                ExtensionId::new("reader.flagged"),
+                "Restricted reports",
+                |file| async move {
+                    let mut report = AttachmentSecurityReport::default();
+                    if file.action == AttachmentAction::Save
+                        && file.bytes.starts_with(b"restricted")
+                    {
+                        report.level = AttachmentRiskLevel::Blocked;
+                    }
+                    Ok(report)
+                },
+            ))
+            .leak();
+    });
+    let mut app = desktop_root(dir.path(), root);
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let shown = Arc::clone(&prompts);
+    app.on_dialog(move |_| {
+        shown.fetch_add(1, Ordering::Relaxed);
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.wait_for(subject)?;
+    app.press(subject)?;
+    app.wait_for("Save all")?;
+    app.press("Save all")?;
+    // Only a step answers a dialog, and this one comes once the files have
+    // loaded, which takes real time: the wait spends it, the step answers.
+    let saved = "Attachments saved: 1 of 3.";
+    for _ in 0..100 {
+        if app
+            .wait_for_within(saved, Duration::from_millis(50))
+            .is_ok()
+        {
+            break;
+        }
+        app.run_for(Duration::from_millis(20))?;
+    }
+    app.wait_for(saved)?;
+    assert_eq!(prompts.load(Ordering::Relaxed), 1);
+    assert!(!output.path().join("first.txt").exists());
+    assert!(!output.path().join("second.txt").exists());
+    assert_eq!(
+        std::fs::read(output.path().join("public.txt")).unwrap(),
+        b"published"
+    );
+    Ok(())
+}
+
+#[test]
+fn saving_an_archive_entry_writes_the_selected_file_not_the_zip() -> Result<(), String> {
+    use std::io::{Cursor, Write};
+
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("notes.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"March readings").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let dir = tempdir().unwrap();
+    let subject = "Bundled notes";
+    message_with_files(dir.path(), subject, &[("bundle.zip", &bytes)]);
+    let mut app = desktop(dir.path());
+    let path = dir.path().join("notes.txt");
+    app.on_pick_save_path(Some(path.clone()))?;
+    app.wait_for(subject)?;
+    app.press(subject)?;
+    app.wait_for("role:button[Preview bundle.zip]")?;
+    app.press("role:button[Preview bundle.zip]")?;
+    app.wait_for("text:/notes\\.txt/")?;
+    app.press("text:/notes\\.txt/")?;
+    app.wait_for("March readings")?;
+    app.press("Save as…")?;
+    app.wait_for("Saved notes.txt")?;
+    assert_eq!(std::fs::read(path).unwrap(), b"March readings");
+    Ok(())
+}
+
 #[test]
 fn attachment_preview_switches_between_next_and_previous_attachments_without_hanging()
 -> Result<(), String> {
@@ -1600,6 +1731,65 @@ const FIRST_ROW: &str = "id:pane-mailbox >> role:button[/First message/]";
 const SECOND_ROW: &str = "id:pane-mailbox >> role:button[/Second message/]";
 const MAIN_FOCUS: &str = "id:reader-main >> id:reader-focus";
 const BESIDE_FOCUS: &str = "id:reader-beside >> id:reader-focus";
+
+#[test]
+fn returning_from_a_reader_tab_preserves_both_panes_and_the_selected_row() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+    app.press_key("Meta+\\")?;
+    app.wait_for(BESIDE_SECOND)?;
+    app.press(FIRST_ROW)?;
+    app.wait_for(READER_FIRST)?;
+    app.type_text("id:reader-main >> label:Quick reply…", "Draft for first")?;
+    app.press("id:reader-main >> role:button[Observatory <observatory@example.org>]")?;
+    let recent = "role:button[/Second message · From Observatory/]";
+    app.wait_for(recent)?;
+    app.press(recent)?;
+    app.wait_for("role:tab[Second message]")?;
+    app.wait_for_gone("id:reader-split", GONE)?;
+    app.press("role:tablist[Open tabs] >> role:tab[Mail]")?;
+    app.wait_for(READER_FIRST)?;
+    app.wait_for(BESIDE_SECOND)?;
+    check(
+        app.screen().selected(FIRST_ROW)?,
+        "the first row stays selected",
+    )?;
+    app.wait_for("id:reader-main >> text:Draft for first")
+}
+
+#[test]
+fn the_focused_seam_resizes_only_along_its_axis() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = split_fixture(dir.path());
+    app.press_key("Meta+\\")?;
+    app.wait_for(BESIDE_SECOND)?;
+    wait_beside(&mut app, "the side on the right", |x, _| x > 0.3)?;
+    let seam = "role:adjustable[Split size]";
+    let value = |screen: &nsh_testing::Screen| {
+        screen
+            .accessibility(Some(seam))
+            .map(|node| node.and_then(|node| node.value))
+    };
+    let before = value(app.screen())?;
+    let width = bounds(&mut app, "id:reader-main")?.size.width;
+    // Backwards from the window's end, the seam comes after the notices.
+    let mut wider = width;
+    for _ in 0..12 {
+        app.press_key("shift+tab")?;
+        app.press_key("right")?;
+        wider = bounds(&mut app, "id:reader-main")?.size.width;
+        if wider != width {
+            break;
+        }
+    }
+    check(wider > width, "Right expands the pane before the seam")?;
+    assert_ne!(value(app.screen())?, before);
+    app.press_key("down")?;
+    assert_eq!(bounds(&mut app, "id:reader-main")?.size.width, wider);
+    app.press_key("left")?;
+    assert_eq!(bounds(&mut app, "id:reader-main")?.size.width, width);
+    Ok(())
+}
 
 #[test]
 fn the_pane_in_focus_is_marked_and_one_beside_closes_from_its_toolbar() -> Result<(), String> {

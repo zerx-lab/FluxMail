@@ -148,22 +148,26 @@ pub(super) fn mobile_button() -> impl IntoElement {
     let nav = ensure_nav();
     ui::icon_label_button(Variant::Ghost, Icon::Contacts, tr("contacts.title"))
         .justify_start()
-        .on_press(move || open_contacts(nav))
+        .on_press(move || open_contacts(nav, |_| {}))
 }
 
 /// Shows the contacts: their tab on the desktops, their page over the mail
-/// elsewhere, in front of any other page there.
-pub(crate) fn open_contacts(nav: Nav) {
-    nav.open_over_page();
-    if is_desktop() {
-        nav.activate(Tab::Contacts);
-        return;
-    }
+/// elsewhere, in front of any other page there. `then` runs once they show;
+/// neither happens if the person keeps unsaved settings.
+pub(crate) fn open_contacts(nav: Nav, then: impl FnOnce(Book) + 'static) {
     let book = provide_book();
-    batch(|| {
-        nav.close_settings_page();
-        nav.close_extension_page();
-        book.open.set(true);
+    nav.leave_settings_page(move || {
+        batch(|| {
+            nav.open_over_page();
+            if is_desktop() {
+                nav.activate(Tab::Contacts);
+            } else {
+                nav.close_settings_page();
+                nav.close_extension_page();
+                book.open.set(true);
+            }
+            then(book);
+        });
     });
 }
 
@@ -528,7 +532,13 @@ fn directory(
         list_handle.on_focus_out(move || list_focused.set(false));
         search_handle.on_focus_in(move || search_focused.set(true));
         search_handle.on_focus_out(move || search_focused.set(false));
-        on_key("mod+f", move |_| search_handle.focus());
+        // A tab in the back keeps living: the key is the shown one's.
+        let nav = ensure_nav();
+        effect(move || {
+            if nav.active() == Tab::Contacts {
+                on_key("mod+f", move |_| search_handle.focus());
+            }
+        });
         let step = move |delta: isize| {
             let Some(r) = untracked(results) else { return };
             let position = r

@@ -9,6 +9,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
+    nav::Nav,
     store::{Message, Store, use_store},
     ui::{self, Variant},
 };
@@ -42,6 +43,8 @@ struct AccountOption {
 #[derive(Clone, Copy)]
 struct EditorScope {
     store: Store,
+    nav: Nav,
+    form_dirty: Signal<bool>,
     account: AccountId,
     provider: Provider,
     saving: Signal<bool>,
@@ -67,12 +70,35 @@ enum Load<T> {
     Ready(T),
 }
 
-pub(super) fn rules_settings_view() -> impl IntoElement {
+pub(super) fn rules_settings_view(nav: Nav) -> impl IntoElement {
     let store = use_store();
     let picked = signal(None::<AccountId>);
     let saving = signal(false);
     let filter_dirty = signal(false);
     let reply_dirty = signal(false);
+    let form_dirty = signal(false);
+    let dirty = computed(move || filter_dirty.get() || reply_dirty.get() || form_dirty.get());
+    let confirming = stored(false);
+    let owner = Owner::current();
+    effect(move || {
+        if dirty.get() {
+            nav.guard_settings(move |leave| {
+                if saving.get_untracked() || confirming.replace(true) {
+                    return;
+                }
+                // The initiating menu or tab button may disappear during the alert.
+                owner.run(|| {
+                    spawn(async move {
+                        let discard = discard_pending(store).await;
+                        confirming.replace(false);
+                        if discard && !saving.get_untracked() {
+                            leave();
+                        }
+                    });
+                });
+            });
+        }
+    });
     let accounts = computed(move || {
         store
             .accounts()
@@ -100,8 +126,7 @@ pub(super) fn rules_settings_view() -> impl IntoElement {
         {
             return;
         }
-        let dirty = filter_dirty.get_untracked() || reply_dirty.get_untracked();
-        if dirty {
+        if dirty.get_untracked() {
             spawn(async move {
                 if discard_pending(store).await && !saving.get_untracked() {
                     batch(|| {
@@ -162,6 +187,8 @@ pub(super) fn rules_settings_view() -> impl IntoElement {
             }) => {
                 let scope = EditorScope {
                     store,
+                    nav,
+                    form_dirty,
                     account: id,
                     provider,
                     saving,

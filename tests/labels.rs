@@ -142,6 +142,7 @@ fn open_reader(app: &mut Headless, subject: &str) -> Result<(), String> {
     let row = format!("id:pane-mailbox >> text:{subject}");
     app.wait_for(&row)?;
     app.press(&row)?;
+    app.wait_for(&format!("id:reader-main >> text:Body of {subject}."))?;
     app.wait_for(OPTIONS)?;
     app.press(OPTIONS)?;
     Ok(())
@@ -182,6 +183,33 @@ fn unified_sidebar_shows_the_new_sections_and_rows() -> Result<(), String> {
     }
     app.wait_for("role:button[New tag]")?;
     app.wait_for("role:button[New smart folder]")?;
+    Ok(())
+}
+
+#[test]
+fn phone_tag_editor_keeps_create_above_the_keyboard() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail")?;
+    app.press("role:button[Back] >> nth=0")?;
+    app.wait_for(INBOX)?;
+    app.press("role:button[New tag]")?;
+    app.type_text("label:Name", "Work")?;
+    app.set_environment("keyboard opens", |env| env.keyboard_height = px(300.0))?;
+    let create = "role:button[Create tag]";
+    app.wait_for(create)?;
+    let button = app.screen().layout(create)?.unwrap();
+    assert!(!button.hidden && !button.clipped);
+    assert!(button.bounds.size.height > px(0.0));
+    assert!(button.bounds.top() >= px(0.0) && button.bounds.bottom() <= px(340.0));
+    app.press(create)?;
+    app.wait_for_gone(create, GONE)?;
     Ok(())
 }
 
@@ -296,6 +324,25 @@ fn smart_folder_editor_shows_a_missing_tag_and_clears_it_on_save() -> Result<(),
     app.press("role:menuitem[Edit smart folder…]")?;
     app.wait_for("text:Any tag")?;
     app.press_key("escape")?;
+    Ok(())
+}
+
+#[test]
+fn a_tag_is_managed_from_the_button_at_its_row_end() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[New tag]")?;
+    app.type_text("label:Name", "Work")?;
+    app.press("role:button[Create tag]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+
+    app.on_dialog(|_| DialogAnswer::Press("Delete tag".to_owned()));
+    app.press("id:pane-sidebar >> role:button[Actions for Work]")?;
+    app.wait_for("role:menuitem[Rename tag…]")?;
+    app.press("role:menuitem[Delete tag…]")?;
+    app.wait_for_gone("id:pane-sidebar >> role:button[Work]", GONE)?;
     Ok(())
 }
 

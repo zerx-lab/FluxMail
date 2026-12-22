@@ -170,6 +170,19 @@ impl Line {
         self.key
     }
 
+    /// Use the raw inputs rather than parsed addresses or trimmed values.
+    pub(super) fn inputs(self) -> (impl PartialEq, [Signal<String>; 2]) {
+        (
+            (
+                self.kind.get(),
+                self.folder.get(),
+                self.how.get(),
+                self.flag.get(),
+            ),
+            [self.primary, self.secondary],
+        )
+    }
+
     pub(super) fn value(&self) -> Result<RuleAction, &'static str> {
         let folder = || self.folder.get_untracked().ok_or("rules.error.folder");
         let primary = || self.primary.with_untracked(|value| value.trim().to_owned());

@@ -28,6 +28,8 @@ mod residency;
 mod rules;
 mod saved_searches;
 mod server_settings;
+#[cfg(test)]
+mod sign_in_tests;
 mod tags;
 mod threads;
 use std::{
@@ -38,7 +40,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
-    MessageBody, MessageId, NewAccount, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState,
+    MessageBody, MessageId, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState,
     PendingOperation, Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
 };
 use nsh_core::prelude::*;
@@ -49,12 +51,15 @@ pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{ComposeSender, next_compose_id};
 pub(crate) use contact_tools::can_join_group;
 pub(crate) use contacts::ContactSuggestion;
-pub(crate) use gmail::AddMethod;
+pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd};
+pub(crate) use mail::text_search;
 pub(crate) use mail_alerts::{
     IncomingMailAlert, IslandPhase, MailAlerts, macos_mail_alerts_supported, try_use_mail_alerts,
 };
 pub(crate) use message::{Message, failure as describe};
-pub(crate) use notifications::{MoveReceipt, Notifications};
+pub(crate) use notifications::{
+    MoveKind, MoveReceipt, Moved, Notifications, provide_surface_shown,
+};
 pub(crate) use preferences::{
     Blur, CloseAction, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode,
     TranslationTarget, use_preferences,
@@ -169,6 +174,9 @@ pub(crate) struct Store {
     notifications: Notifications,
     sync_failures: Stored<HashMap<AccountId, Message>>,
     authorizing: Signal<Vec<AccountId>>,
+    /// Asks the task that waits for an account's browser sign-in to open a
+    /// new page.
+    browser_requests: Stored<HashMap<AccountId, Sender<()>>>,
     outbox_failures: Stored<HashMap<OutboxId, Message>>,
     pending_failures: Stored<HashMap<AccountId, HashMap<OperationId, SharedString>>>,
     load: Signal<Load>,
@@ -204,6 +212,8 @@ pub(crate) struct Store {
     /// the store says it is loading again.
     requests: Stored<Sender<()>>,
     gmail_requests: Stored<Sender<gmail::Request>>,
+    /// The addresses of cancelled setups whose account may still be listed.
+    cancelled_setups: Stored<Vec<EmailAddress>>,
     /// The first account while it is still signing in: the welcome keeps
     /// its form until the account has servers.
     first_setup: Signal<Option<EmailAddress>>,
@@ -232,13 +242,14 @@ impl Store {
     /// executor and keeps following it until the current owner ends.
     pub(crate) fn start(open: Open) -> Self {
         let (requests, retries) = async_channel::bounded(1);
-        let (gmail_requests, gmail_jobs) = async_channel::bounded(1);
+        let (gmail_requests, gmail_jobs) = async_channel::unbounded();
         let store = Self {
             open,
             owner: Owner::current(),
             notifications: Notifications::new(),
             sync_failures: stored(HashMap::new()),
             authorizing: signal(Vec::new()),
+            browser_requests: stored(HashMap::new()),
             outbox_failures: stored(HashMap::new()),
             pending_failures: stored(HashMap::new()),
             load: signal(Load::Loading),
@@ -267,6 +278,7 @@ impl Store {
             backend: stored(None),
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
+            cancelled_setups: stored(Vec::new()),
             first_setup: signal(None),
             next_listener_id: stored(1),
             event_listeners: stored(Vec::new()),
@@ -393,37 +405,8 @@ impl Store {
         }
     }
 
-    /// Asks the engine to add an account. `Err` is a message for the person
-    /// who typed the input. `Ok` means the engine accepted it: the account
-    /// shows up in [`accounts`](Self::accounts) when its event arrives.
-    pub(crate) async fn add_account(
-        self,
-        display_name: &str,
-        address: &str,
-        method: AddMethod,
-    ) -> Result<(), Message> {
-        let address = EmailAddress::parse(address).map_err(Message::Address)?;
-        let account = NewAccount {
-            display_name: display_name.trim().to_owned(),
-            address,
-        };
-        if method.uses_gmail(&account.address) {
-            let (reply, result) = async_channel::bounded(1);
-            self.gmail_requests
-                .get()
-                .send(gmail::Request {
-                    account,
-                    setup: gmail::Setup::Gmail,
-                    reply,
-                })
-                .await
-                .map_err(|_| Message::NotReady)?;
-            return result.recv().await.map_err(|_| Message::NotReady)?;
-        }
-        self.send(Command::AddAccount(account)).await
-    }
-
-    /// Asks the engine to remove an account; see [`add_account`](Self::add_account).
+    /// Asks the engine to remove an account. It leaves
+    /// [`accounts`](Self::accounts) when the engine's event arrives.
     pub(crate) async fn remove_account(self, id: AccountId) -> Result<(), Message> {
         self.send(Command::RemoveAccount { id }).await
     }

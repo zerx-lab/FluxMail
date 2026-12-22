@@ -26,6 +26,8 @@ pub(crate) enum ComposeRequest {
     NewTo(String),
     NewToMany(Vec<fluxmail_proto::Correspondent>),
     Reply(MessageId, Option<SharedString>),
+    /// Answers the sender and everyone else the message went to.
+    ReplyAll(MessageId, Option<SharedString>),
     Forward(MessageId),
 }
 
@@ -34,6 +36,7 @@ impl ComposeRequest {
         match self {
             Self::New | Self::NewTo(_) | Self::NewToMany(_) => "compose.new",
             Self::Reply(_, _) => "compose.reply",
+            Self::ReplyAll(_, _) => "compose.reply_all",
             Self::Forward(_) => "compose.forward",
         }
     }
@@ -565,6 +568,9 @@ enum SettingsPage {
     Section,
 }
 
+/// Installed by a settings section only while leaving would lose edits.
+type SettingsGuard = Rc<dyn Fn(Box<dyn FnOnce()>)>;
+
 /// A `Copy` handle to where the person is: the root makes it and hands it
 /// to the surfaces that read or change it.
 #[derive(Clone, Copy)]
@@ -572,9 +578,12 @@ pub(crate) struct Nav {
     mail_target: Signal<MailTarget>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
+    /// Whether `columns` was last chosen for a compact window.
+    columns_compact: Stored<bool>,
     tabs: Signal<Vec<Tab>>,
     active: Signal<Tab>,
     section: Signal<SettingsSection>,
+    settings_guard: Signal<Option<SettingsGuard>>,
     settings_account: Signal<Option<AccountId>>,
     settings_page: Signal<SettingsPage>,
     extension_page: Signal<Option<ExtensionId>>,
@@ -616,9 +625,11 @@ impl Nav {
             } else {
                 ColumnVisibility::All
             }),
+            columns_compact: stored(untracked(crate::ui::is_compact)),
             tabs: signal(vec![Tab::Mail]),
             active: signal(Tab::Mail),
             section: signal(SettingsSection::default()),
+            settings_guard: signal_with(None, SignalEquals::Never),
             settings_account: signal(None),
             settings_page: signal(SettingsPage::Closed),
             extension_page: signal(None),
@@ -711,10 +722,13 @@ impl Nav {
     }
 
     fn select_target(self, target: MailTarget) {
-        batch(|| {
-            self.dismiss_standalone_pages();
-            self.show_target(target);
-            self.request_mail();
+        self.leave_settings_page(move || {
+            batch(|| {
+                self.dismiss_standalone_pages();
+                self.settings_page.set(SettingsPage::Closed);
+                self.show_target(target);
+                self.request_mail();
+            });
         });
     }
 
@@ -732,18 +746,20 @@ impl Nav {
     /// Navigates to `message` (switching to `mailbox` if known, else Inbox) and
     /// schedules it for selection in the mail list.
     pub(crate) fn open_message(self, mailbox: Option<MailboxId>, message: MessageId) {
-        batch(|| {
-            self.dismiss_standalone_pages();
-            self.mail_target.set(match mailbox {
-                Some(folder) => MailTarget::Folder(folder, None),
-                None => MailTarget::Unified(Mailbox::Inbox),
+        self.leave_settings_page(move || {
+            batch(|| {
+                self.dismiss_standalone_pages();
+                self.mail_target.set(match mailbox {
+                    Some(folder) => MailTarget::Folder(folder, None),
+                    None => MailTarget::Unified(Mailbox::Inbox),
+                });
+                self.extension_page.set(None);
+                self.settings_page.set(SettingsPage::Closed);
+                self.active.set(Tab::Mail);
+                self.show_message_list();
+                self.pending_message.set(Some(message));
+                self.request_mail();
             });
-            self.extension_page.set(None);
-            self.settings_page.set(SettingsPage::Closed);
-            self.active.set(Tab::Mail);
-            self.show_message_list();
-            self.pending_message.set(Some(message));
-            self.request_mail();
         });
     }
 
@@ -880,9 +896,13 @@ impl Nav {
     /// Whether a modal dialog owns the keyboard: an Escape or shortcut then
     /// acts on the dialog, not on the page or list under it.
     pub(crate) fn modal_owns_keyboard(self) -> bool {
+        self.palette_open() || self.dialog_over_page()
+    }
+
+    /// Whether a dialog other than the command palette covers the page.
+    pub(crate) fn dialog_over_page(self) -> bool {
         (self.mobile_composer_id().is_some() && !self.composer_suspended())
             || self.adding_account().is_some()
-            || self.palette_open()
             || self.outbox_dialog_open()
     }
 
@@ -917,6 +937,24 @@ impl Nav {
         if crate::ui::is_compact() {
             self.columns.set(ColumnVisibility::DetailOnly);
         }
+    }
+
+    /// Refits the columns once the window's width class changes: room for
+    /// several shows them all, and one at a time shows the open message,
+    /// the list without one, or the sidebar that `page_open` pages are
+    /// pushed over.
+    pub(crate) fn fit_columns(self, message_open: bool, page_open: bool) {
+        let compact = untracked(crate::ui::is_compact);
+        if self.columns_compact.replace(compact) == compact {
+            return;
+        }
+        self.columns.set(if !compact || page_open {
+            ColumnVisibility::All
+        } else if message_open {
+            ColumnVisibility::DetailOnly
+        } else {
+            ColumnVisibility::DoubleColumn
+        });
     }
 
     /// Whether the desktop mail sidebar is expanded (tracked).
@@ -986,10 +1024,14 @@ impl Nav {
         });
     }
 
-    /// Closes `tab` (never the mail). Closing a dirty compose tab asks for
-    /// confirmation first; closing any other tab switches to its neighbour.
+    /// Closes `tab` (never the mail), checking for unsaved changes before
+    /// removing it. The strip restores focus only after removal succeeds.
     pub(crate) fn close(self, tab: Tab) {
         if tab == Tab::Mail {
+            return;
+        }
+        if tab == Tab::Settings {
+            self.leave_settings(move || self.remove_tab(Tab::Settings));
             return;
         }
         if let Tab::Extension(id) = tab
@@ -1230,25 +1272,79 @@ impl Nav {
         self.section.get()
     }
 
+    /// Keep the current page mounted until its owner approves leaving.
+    pub(crate) fn guard_settings(self, guard: impl Fn(Box<dyn FnOnce()>) + 'static) {
+        let guard: SettingsGuard = Rc::new(guard);
+        self.settings_guard.set(Some(Rc::clone(&guard)));
+        cleanup(move || {
+            // A new placement can mount before the old one is disposed.
+            if self
+                .settings_guard
+                .try_get()
+                .flatten()
+                .is_some_and(|current| Rc::ptr_eq(&current, &guard))
+            {
+                self.settings_guard.set(None);
+            }
+        });
+    }
+
+    pub(crate) fn settings_guarded(self) -> bool {
+        self.settings_guard.with(Option::is_some)
+    }
+
+    fn leave_settings(self, leave: impl FnOnce() + 'static) {
+        if let Some(guard) = self.settings_guard.get_untracked() {
+            guard(Box::new(move || {
+                batch(|| {
+                    // A hidden settings tab stays mounted only while guarded.
+                    self.settings_guard.set(None);
+                    leave();
+                });
+            }));
+        } else {
+            leave();
+        }
+    }
+
+    /// Runs `leave` at once, or once the person agrees to lose the edits of
+    /// the settings page open over the mail (phones and tablets).
+    pub(crate) fn leave_settings_page(self, leave: impl FnOnce() + 'static) {
+        if self.settings_page.get_untracked() == SettingsPage::Closed {
+            leave();
+        } else {
+            self.leave_settings(leave);
+        }
+    }
+
     /// Turns the settings to `section` where they are already open.
     pub(crate) fn select_settings_section(self, section: SettingsSection) {
-        self.section.set(section);
+        if self.section.get_untracked() != section {
+            self.leave_settings(move || self.section.set(section));
+        }
     }
 
     /// Opens the settings at `section`: their tab on the desktops; off them
     /// the section's page, pushed over the settings' list of sections.
     pub(crate) fn open_settings(self, section: SettingsSection) {
-        batch(|| {
-            self.section.set(section);
-            if is_desktop() {
-                self.dismiss_standalone_pages();
-                self.activate(Tab::Settings);
-            } else {
-                self.open_over_page();
-                self.extension_page.set(None);
-                self.settings_page.set(SettingsPage::Section);
-            }
-        });
+        let open = move || {
+            batch(|| {
+                self.section.set(section);
+                if is_desktop() {
+                    self.dismiss_standalone_pages();
+                    self.activate(Tab::Settings);
+                } else {
+                    self.open_over_page();
+                    self.extension_page.set(None);
+                    self.settings_page.set(SettingsPage::Section);
+                }
+            });
+        };
+        if self.section.get_untracked() == section {
+            open();
+        } else {
+            self.leave_settings(open);
+        }
     }
 
     /// Opens the settings where they start: their tab on the desktops, at
@@ -1258,10 +1354,12 @@ impl Nav {
             self.open_settings(self.section.get_untracked());
             return;
         }
-        batch(|| {
-            self.open_over_page();
-            self.extension_page.set(None);
-            self.settings_page.set(SettingsPage::Home);
+        self.leave_settings(move || {
+            batch(|| {
+                self.open_over_page();
+                self.extension_page.set(None);
+                self.settings_page.set(SettingsPage::Home);
+            });
         });
     }
 
@@ -1296,17 +1394,17 @@ impl Nav {
 
     /// Closes the settings' pages (phones and tablets).
     pub(crate) fn close_settings_page(self) {
-        self.settings_page.set(SettingsPage::Closed);
+        if self.settings_page.get_untracked() != SettingsPage::Closed {
+            self.leave_settings(move || self.settings_page.set(SettingsPage::Closed));
+        }
     }
 
     /// Goes back from a section's page to the list of sections (phones and
     /// tablets).
     pub(crate) fn close_settings_section_page(self) {
-        self.settings_page.update(|page| {
-            if *page == SettingsPage::Section {
-                *page = SettingsPage::Home;
-            }
-        });
+        if self.settings_page.get_untracked() == SettingsPage::Section {
+            self.leave_settings(move || self.settings_page.set(SettingsPage::Home));
+        }
     }
 
     /// Active dynamic workspace overlay on phones and tablets (tracked).

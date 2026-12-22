@@ -105,6 +105,15 @@ pub(crate) fn archive_target(
     ArchiveTarget::Choose(account)
 }
 
+/// Whether a folder of `role` holds mail the person reads as it comes in,
+/// which "mark all as read" is for; not what they wrote or put away.
+pub(crate) fn holds_incoming(role: MailboxRole) -> bool {
+    !matches!(
+        role,
+        MailboxRole::Drafts | MailboxRole::Sent | MailboxRole::Scheduled | MailboxRole::Archive
+    )
+}
+
 impl Store {
     pub(crate) fn folder_support(self, account: AccountId) -> Option<FolderSupport> {
         self.accounts.with(|accounts| {
@@ -213,7 +222,9 @@ impl Store {
                 empty: folder.role == MailboxRole::Trash
                     && folder.selectable
                     && folder.rights.is_none_or(|rights| rights.delete),
-                mark_read: folder.selectable && folder.rights.is_none_or(|rights| rights.write),
+                mark_read: folder.selectable
+                    && holds_incoming(folder.role)
+                    && folder.rights.is_none_or(|rights| rights.write),
                 subscribe: support.subscriptions && (custom || !folder.subscribed),
                 color: support.colors && admin && (!support.labels || custom),
             }
@@ -327,9 +338,13 @@ impl Store {
     /// unread mail by its count; a view across folders always, as it keeps
     /// no count.
     pub(crate) fn can_mark_all_read(self, scope: MessageScope) -> bool {
-        if let MessageScope::Mailbox(id) = scope
-            && !self.folder_actions(id).mark_read
-        {
+        let offered = match scope {
+            MessageScope::Mailbox(id) => self.folder_actions(id).mark_read,
+            MessageScope::Role(role) => holds_incoming(role),
+            MessageScope::Gmail { view, .. } => view != fluxmail_proto::GmailView::Archive,
+            MessageScope::View(_) => true,
+        };
+        if !offered {
             return false;
         }
         self.scope_unread(scope).is_none_or(|unread| unread > 0)

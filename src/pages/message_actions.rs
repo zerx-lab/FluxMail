@@ -18,66 +18,49 @@ pub(crate) type Targets = Rc<dyn Fn() -> Vec<MessageSummary>>;
 
 type SnoozeOption = (&'static str, fn() -> Option<i64>);
 
-/// The tags, snooze and reminder items for `targets` in a menu. The view
-/// re-renders when the targets or the tags change.
+/// The tags, snooze and reminder items for `targets` in a menu. The rows
+/// stay as the messages change (one is marked read, a sync ends), so an
+/// open submenu stays open; what a submenu lists follows the messages.
 pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
-    dynamic(move || {
-        let targets = Rc::clone(&targets);
-        Some(view().children(items(store, targets)).into_element())
-    })
-}
-
-fn items(store: Store, targets: Targets) -> Vec<AnyElement> {
     let dialogs = LabelDialogs::ensure();
-    let mut rows: Vec<AnyElement> = Vec::new();
-
     let tag_targets = Rc::clone(&targets);
-    rows.push(
-        ui::submenu(
+    let snooze_targets = Rc::clone(&targets);
+    let offer_targets = Rc::clone(&targets);
+    let reminder_targets = Rc::clone(&targets);
+    let offers_reminder = move || {
+        let list = offer_targets();
+        list.iter()
+            .any(|message| store.reply_reminder(message.id).is_some())
+            || (!list.is_empty() && list.iter().all(|message| is_sent(store, message)))
+    };
+    view()
+        .child(ui::submenu(
             Some(Icon::Tag),
             move || nsh_core::t!("mail.action.tags"),
             move || tag_items(store, Rc::clone(&tag_targets)),
-        )
-        .into_element(),
-    );
-
-    let snooze_targets = Rc::clone(&targets);
-    rows.push(
-        ui::submenu(
+        ))
+        .child(ui::submenu(
             Some(Icon::Clock),
             move || nsh_core::t!("mail.action.snooze"),
             move || snooze_items(store, Rc::clone(&snooze_targets)),
-        )
-        .into_element(),
-    );
-
-    let list = targets();
-    let all_sent = !list.is_empty() && list.iter().all(|message| is_sent(store, message));
-    let any_reminder = list
-        .iter()
-        .any(|message| store.reply_reminder(message.id).is_some());
-    if any_reminder || all_sent {
-        let reminder_targets = Rc::clone(&targets);
-        rows.push(
+        ))
+        .child(when(offers_reminder, move || {
+            let targets = Rc::clone(&reminder_targets);
             ui::submenu(
                 Some(Icon::Bell),
                 move || nsh_core::t!("mail.action.remind"),
-                move || reminder_items(store, Rc::clone(&reminder_targets)),
+                move || reminder_items(store, Rc::clone(&targets)),
             )
-            .into_element(),
-        );
-    }
-
-    let create_targets = targets;
-    rows.push(
-        ui::menu_item(Some(Icon::Plus), tr("mail.action.new_tag"), move || {
-            let messages = create_targets();
-            dialogs.open_tag(TagRequest::Create);
-            store.set_pending_tag_messages(messages);
-        })
-        .into_element(),
-    );
-    rows
+        }))
+        .child(ui::menu_item(
+            Some(Icon::Plus),
+            tr("mail.action.new_tag"),
+            move || {
+                let messages = targets();
+                dialogs.open_tag(TagRequest::Create);
+                store.set_pending_tag_messages(messages);
+            },
+        ))
 }
 
 fn tag_items(store: Store, targets: Targets) -> Vec<AnyElement> {

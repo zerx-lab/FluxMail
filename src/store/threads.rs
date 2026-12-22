@@ -71,11 +71,15 @@ impl Store {
         }
     }
 
-    pub(crate) async fn run_mail_batch(self, commands: Vec<Command>) -> Result<(), Message> {
-        for command in commands {
-            self.send_mail(command).await?;
+    /// Runs `commands` in order up to the first that fails; also returns how
+    /// many went through.
+    pub(crate) async fn run_mail_batch(self, commands: &[Command]) -> (usize, Result<(), Message>) {
+        for (done, command) in commands.iter().enumerate() {
+            if let Err(error) = self.send_mail(command.clone()).await {
+                return (done, Err(error));
+            }
         }
-        Ok(())
+        (commands.len(), Ok(()))
     }
 }
 

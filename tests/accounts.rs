@@ -9,7 +9,7 @@
 //! exist are kept in the database before the app starts. Each test owns a
 //! data directory; nothing is shared.
 
-use std::{fs, path::Path, time::Duration};
+use std::{fs, net::TcpListener, path::Path, time::Duration};
 
 use fluxmail_engine::Storage;
 use fluxmail_proto::{EmailAddress, NewAccount};
@@ -209,6 +209,113 @@ fn a_missing_server_shows_the_field_it_needs() {
     app.wait_for("Enter a valid incoming hostname or IP address without a port.")
         .unwrap();
     assert!(app.screen().shows(WELCOME));
+}
+
+#[test]
+fn typed_servers_stay_through_back_and_continue_for_the_same_address() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    open_form(&mut app);
+    submit(&mut app, "", "grace@example.org");
+    app.wait_for(NOT_FOUND).unwrap();
+    app.type_text("label:Incoming host", "imap.example.org")
+        .unwrap();
+    app.type_text("label:Outgoing host", "smtp.example.org")
+        .unwrap();
+
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(CONTINUE).unwrap();
+    app.type_text(DISPLAY_NAME, "Grace").unwrap();
+    app.press(CONTINUE).unwrap();
+    app.wait_for(NOT_FOUND).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Incoming host").unwrap(),
+        Some("imap.example.org")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Outgoing host").unwrap(),
+        Some("smtp.example.org")
+    );
+
+    // Another address has other servers.
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(CONTINUE).unwrap();
+    app.type_text(ADDRESS, ".uk").unwrap();
+    app.press(CONTINUE).unwrap();
+    app.wait_for(NOT_FOUND).unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text("label:Incoming host")
+            .unwrap()
+            .unwrap_or_default(),
+        ""
+    );
+}
+
+#[test]
+fn closing_a_form_with_edits_asks_before_discarding_them() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+
+    // Nothing typed: nothing to ask.
+    open_form(&mut app);
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    assert!(app.screen().dialogs().is_empty());
+
+    open_form(&mut app);
+    app.type_text(ADDRESS, "grace@example.org").unwrap();
+    app.on_dialog(|dialog| {
+        assert_eq!(dialog.title.as_deref(), Some("Discard this account setup?"));
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    app.press("role:button[Close]").unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert_eq!(
+        app.screen().input_text(ADDRESS).unwrap(),
+        Some("grace@example.org")
+    );
+
+    app.on_dialog(|_| DialogAnswer::Press("Discard setup".to_owned()));
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+    assert!(app.screen().shows(WELCOME));
+}
+
+#[test]
+fn closing_while_the_server_is_silent_leaves_the_address_free() {
+    let dir = tempdir().unwrap();
+    // Takes connections and never says a word.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port().to_string();
+    let mut app = start(dir.path());
+    open_form(&mut app);
+    submit(&mut app, "", "grace@example.org");
+    app.wait_for(NOT_FOUND).unwrap();
+    app.type_text("label:Password", "secret").unwrap();
+    app.type_text("label:Incoming host", "127.0.0.1").unwrap();
+    app.clear("label:Incoming port").unwrap();
+    app.type_text("label:Incoming port", &port).unwrap();
+    app.type_text("label:Outgoing host", "127.0.0.1").unwrap();
+    app.press(ADD).unwrap();
+    app.wait_for("role:button[Cancel]").unwrap();
+
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    assert!(app.screen().dialogs().is_empty());
+
+    open_form(&mut app);
+    submit(&mut app, "", "grace@example.org");
+    app.wait_for(NOT_FOUND).unwrap();
+    assert!(!app.screen().shows("That address is already added."));
+    assert_eq!(
+        app.screen()
+            .count("role:button[Dismiss notification]")
+            .unwrap(),
+        0
+    );
+    drop(silent);
 }
 
 #[test]

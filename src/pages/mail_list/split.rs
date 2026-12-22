@@ -16,7 +16,7 @@
 use std::{collections::HashMap, rc::Rc};
 
 use fluxmail_proto::{MessageId, MessageSummary};
-use nsh_base::MenuElement;
+use nsh_base::{ColumnVisibility, MenuElement};
 use nsh_core::{
     TouchEvent, TouchPhase,
     drag::{CanDrop, DragEvent, DragValue},
@@ -80,6 +80,8 @@ pub(crate) struct ReaderSplit {
     next: Signal<PaneKey>,
     maximized: Signal<Option<PaneKey>>,
     active: Signal<PaneKey>,
+    keyboard_pane: Stored<Option<PaneKey>>,
+    main_ref: ElementRef,
     over: Signal<Option<Hover>>,
     size: Signal<Size<Points>>,
     shown: Signal<bool>,
@@ -100,6 +102,8 @@ impl ReaderSplit {
             next: signal(MAIN + 1),
             maximized: signal(None),
             active: signal(MAIN),
+            keyboard_pane: stored(None),
+            main_ref: element_ref(),
             over: signal(None),
             size: signal(Size::default()),
             shown: signal(false),
@@ -198,7 +202,16 @@ impl ReaderSplit {
             if self.active.get_untracked() == key {
                 self.active.set(MAIN);
             }
+            self.restore_keyboard_from(key);
         });
+    }
+
+    /// Enter the main pane at its first control after the layout changes.
+    /// A pane can be active while the keyboard is elsewhere (e.g. Search).
+    fn restore_keyboard_from(self, key: PaneKey) {
+        if self.keyboard_pane.get() == Some(key) {
+            self.main_ref.focus_past(None, true);
+        }
     }
 
     /// Pane `key` takes the focus of the grid.
@@ -362,8 +375,18 @@ pub(crate) fn split_reader_surface() -> AnyElement {
                 })
                 .into_element()
             };
-            let pane_ref = element_ref();
-            pane_ref.on_focus_in(move || split.activate(key));
+            let pane_ref = if key == MAIN {
+                split.main_ref
+            } else {
+                element_ref()
+            };
+            pane_ref.on_focus_in(move || {
+                split.keyboard_pane.replace(Some(key));
+                split.activate(key);
+            });
+            pane_ref.on_focus_out(move || {
+                split.keyboard_pane.replace(None);
+            });
             view()
                 .test_id(if key == MAIN {
                     "reader-main"
@@ -389,13 +412,18 @@ pub(crate) fn split_reader_surface() -> AnyElement {
             move || close_focused(store, nav, ws),
         );
     }
-    on_key("mod+\\", move |_| {
-        if let Some(id) = ws
-            .selected
-            .with_untracked(|message| message.as_ref().map(|message| message.id))
-            && untracked(|| split.fits(MAIN, Edge::Right))
-        {
-            split.keep_beside(id);
+    let shown = super::mail_shown(nav);
+    effect(move || {
+        if shown() {
+            on_key("mod+\\", move |_| {
+                if let Some(id) = ws
+                    .selected
+                    .with_untracked(|message| message.as_ref().map(|message| message.id))
+                    && untracked(|| split.fits(MAIN, Edge::Right))
+                {
+                    split.keep_beside(id);
+                }
+            });
         }
     });
     let hover_at = move |event: &DragEvent| {
@@ -444,6 +472,7 @@ fn close_focused(store: Store, nav: Nav, ws: MailWorkspace) {
         if let Some(id) = newest.message {
             split.owner.run(|| ws.list.open_row(store, nav, id));
             split.focus_main();
+            split.restore_keyboard_from(MAIN);
         }
     });
 }
@@ -566,6 +595,21 @@ pub(crate) fn reader_handle(
         .child(when(move || split.split(), arrange))
 }
 
+/// Whether the reader made here is the one the person reads in (tracked):
+/// its pane has the focus of a mail that shows, and no rows are picked for
+/// a command of their own.
+pub(crate) fn reader_in_front(nav: Nav) -> impl Fn() -> bool + Copy + 'static {
+    let ws = ensure_mail_workspace();
+    let pane = use_context::<ReaderPane>().map_or(MAIN, |pane| pane.0);
+    let shown = super::mail_shown(nav);
+    move || {
+        shown()
+            && ws.split.active.get() == pane
+            && !ws.list.batch.active.get()
+            && (!ui::is_compact() || nav.columns() == ColumnVisibility::DetailOnly)
+    }
+}
+
 /// `menu`, the reading options of message `id`'s reader, with the
 /// commands that arrange the grid of readers: in the main pane, opening
 /// the message beside it; in another, turning the split holding it and
@@ -624,7 +668,17 @@ fn kept(store: Store, nav: Nav, ws: MailWorkspace, key: PaneKey, id: MessageId) 
     });
     let reader = when(
         move || selected.with(Option::is_some),
-        move || standalone_message_reader(store, nav, selected, id, move || split.close(key)),
+        move || {
+            standalone_message_reader(
+                store,
+                nav,
+                selected,
+                id,
+                super::mail_shown(nav),
+                reader_in_front(nav),
+                move || split.close(key),
+            )
+        },
     )
     .otherwise(|| ui::loading_state("mail.loading"));
     ui::pane(PaneSurface::Reader, tr("mail.message"))

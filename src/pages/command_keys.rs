@@ -2,50 +2,61 @@
 //! the workbench on the desktops, and the mail or the welcome on a phone or
 //! tablet with a keyboard attached.
 
+use std::rc::Rc;
+
 use nsh_core::prelude::*;
 
 use super::contacts::provide_book;
 use crate::{
-    commands::{Command, Context, Panes},
+    commands::{Command, Context, MailTargets, Panes},
     extensions::ensure_extensions,
     i18n::tr,
-    nav::{ComposeRequest, ensure_nav},
-    store::{Store, use_preferences, use_store},
+    nav::ensure_nav,
+    store::use_preferences,
     ui::{self, PaletteItem},
 };
 
-/// Binds every command's shortcut, and `mod+n` for a new message (a new
-/// contact while `contacts_shown`), for as long as the caller's owner lives.
-pub(super) fn bind_command_keys(
-    store: Store,
-    cx: Context,
-    contacts_shown: impl Fn() -> bool + 'static,
-) {
+/// Binds every command's shortcuts for as long as the caller's owner lives.
+/// The one of a new message makes a new contact while `contacts_shown`.
+pub(super) fn bind_command_keys(cx: Context, contacts_shown: impl Fn() -> bool + 'static) {
+    let contacts_shown = Rc::new(contacts_shown);
     for command in Command::all().into_iter().chain([Command::Palette]) {
         if !command.available_on_target() {
             continue;
         }
-        if let Some(chord) = command.shortcut(cx.extensions) {
-            on_key(&chord, move |_| {
-                if let Some(command) = command.for_shortcut(cx) {
-                    command.run(cx);
-                }
+        let aliases = match command {
+            Command::Message(action) => action.aliases(),
+            _ => &[],
+        };
+        // Typing is about the text, never about the message behind it.
+        let options = KeyOptions {
+            when: if matches!(command, Command::Message(action) if action.changes_message()) {
+                nsh_core::keymap::When::NotEditing
+            } else {
+                nsh_core::keymap::When::Always
+            },
+            ..Default::default()
+        };
+        let chords = command.builtin_shortcut().into_iter();
+        for chord in chords.chain(aliases.iter().copied()) {
+            let contacts_shown = Rc::clone(&contacts_shown);
+            on_key_with(chord, options, move |_| {
+                untracked(|| {
+                    if command.acts_on_page() && cx.nav.palette_open() {
+                        return;
+                    }
+                    let command = if command == Command::Compose && contacts_shown() {
+                        Command::NewContact
+                    } else {
+                        command
+                    };
+                    if let Some(command) = command.for_shortcut(cx) {
+                        command.run(cx);
+                    }
+                });
             });
         }
     }
-    on_key("mod+n", move |_| {
-        if contacts_shown() {
-            Command::NewContact.run(cx);
-            return;
-        }
-        let can_send = store
-            .accounts()
-            .iter()
-            .any(|account| account.settings.is_some());
-        if can_send {
-            cx.nav.open_compose(ComposeRequest::New);
-        }
-    });
 }
 
 /// The command palette over the window: every built-in and dynamically
@@ -62,7 +73,7 @@ pub(super) fn command_palette(cx: Context) -> impl IntoElement {
                 .filter(|(_, command)| command.available(cx))
                 .map(|(index, command)| PaletteItem {
                     id: index.to_string(),
-                    label: command.title_label(cx.extensions).resolve().to_string(),
+                    label: command.title_label(cx).resolve().to_string(),
                     group: nsh_core::t!(command.group(cx.extensions).label()),
                     shortcut: command.shortcut(cx.extensions),
                     checked: command.checked(cx),
@@ -87,7 +98,6 @@ pub(super) fn command_palette(cx: Context) -> impl IntoElement {
 /// attached to a tablet or phone. The window there is the system's: it has
 /// no command that closes it.
 pub(crate) fn mobile_commands() -> impl IntoElement {
-    let store = use_store();
     let nav = ensure_nav();
     let book = provide_book();
     let cx = Context {
@@ -96,8 +106,9 @@ pub(crate) fn mobile_commands() -> impl IntoElement {
         extensions: ensure_extensions(),
         residency: None,
         panes: Panes::new(),
+        mail: use_context::<MailTargets>().unwrap_or_else(MailTargets::new),
     };
-    bind_command_keys(store, cx, move || {
+    bind_command_keys(cx, move || {
         untracked(move || {
             book.open.get_untracked()
                 && !nav.settings_page_open()

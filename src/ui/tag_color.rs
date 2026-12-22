@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use super::{
     icon::{Icon, IconSize, icon},
     motion::settle,
-    tokens::{RING_WIDTH, small_radius},
+    tokens::{DISABLED_OPACITY, RING_WIDTH, small_radius, touch_target},
 };
 
 /// Every hue, in the server's preset order.
@@ -123,11 +123,17 @@ pub(crate) struct TagChip {
 pub(crate) fn hue_swatches(
     label: &'static str,
     selected: impl Fn() -> KeywordHue + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
     on_select: impl Fn(KeywordHue) + 'static,
 ) -> impl IntoElement {
     let selected = Rc::new(selected);
     let on_select = Rc::new(on_select);
     let reduced = reduce_motion();
+    let target = if is_desktop() {
+        px(30.0)
+    } else {
+        touch_target()
+    };
     let items = TAG_HUES.into_iter().map(move |hue| {
         let picked = {
             let selected = Rc::clone(&selected);
@@ -136,13 +142,15 @@ pub(crate) fn hue_swatches(
         let on_select = Rc::clone(&on_select);
         let swatch = radio()
             .checked(picked.clone())
+            .disabled(disabled)
+            .disabled_style(|s| s.opacity(DISABLED_OPACITY))
             .on_change(move |_: &bool| on_select(hue))
             .accessibility_label(move || Some(SharedString::from(nsh_core::t!(hue_label(hue)))))
             .flex_row()
             .items_center()
             .justify_center()
-            .w(px(30.0))
-            .h(px(30.0))
+            .w(target)
+            .h(target)
             .rounded(small_radius())
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
             .child(

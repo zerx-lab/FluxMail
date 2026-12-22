@@ -12,20 +12,22 @@ mod split;
 
 pub(super) use conversation::conversation;
 use split::ReaderSplit;
-pub(super) use split::{reader_handle, split_options, split_reader_surface};
+pub(super) use split::{reader_handle, reader_in_front, split_options, split_reader_surface};
 
 use fluxmail_proto::{
     AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
     Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
     SavedSearchId, SearchCursor, SyncState,
 };
+use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
 
 use crate::{
+    commands::{ListTarget, MailTargets},
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
-    store::{ColumnLayout, Load, Message, Store, use_preferences, use_store},
+    store::{ColumnLayout, Load, Message, Store, text_search, use_preferences, use_store},
     ui::{self, ButtonSize, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
 };
 
@@ -702,6 +704,14 @@ impl MailList {
         self.layout.is_some_and(ColumnLayout::mail_list_only)
     }
 
+    /// Back from the list to the mailboxes; picked rows are let go.
+    pub(super) fn back_to_mailboxes(self, nav: Nav) {
+        batch(|| {
+            self.batch.clear();
+            nav.show_mailboxes();
+        });
+    }
+
     fn with_page<T>(self, f: impl FnOnce(Option<&Page>) -> T) -> T {
         self.displayed.with(|page| f(page.as_deref()))
     }
@@ -820,21 +830,7 @@ async fn load(
         .saturating_sub(u32::try_from(prefix).unwrap_or(u32::MAX));
     match &source {
         Source::Empty(_) => {}
-        Source::Search(term, account) => {
-            let rows = store
-                .search(term.as_ref(), *account)
-                .await?
-                .into_iter()
-                .map(Rc::new)
-                .collect();
-            return Ok(Page {
-                source,
-                rows,
-                more: false,
-                next: None,
-            });
-        }
-        Source::SmartFolder(id) => {
+        Source::Search(..) | Source::SmartFolder(_) => {
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let need = u32::try_from(limit.saturating_sub(prefix)).unwrap_or(u32::MAX);
             if need == 0 {
@@ -847,7 +843,12 @@ async fn load(
                     next,
                 });
             }
-            let Some(saved) = store.saved_search(*id) else {
+            let search = match &source {
+                Source::Search(term, account) => text_search(term.as_ref(), *account),
+                Source::SmartFolder(id) => store.saved_search(*id).map(|saved| saved.search),
+                _ => None,
+            };
+            let Some(mut search) = search else {
                 return Ok(Page {
                     source,
                     rows: Vec::new(),
@@ -868,7 +869,6 @@ async fn load(
                     next: None,
                 });
             }
-            let mut search = saved.search.clone();
             search.limit = need;
             search.cursor = cursor;
             let next = loop {
@@ -948,6 +948,16 @@ async fn append_page(
         remaining -= size;
     }
     Ok(())
+}
+
+/// Whether the mail itself shows, with no other tab in front and no page
+/// over it (tracked): only then do its keys act.
+pub(super) fn mail_shown(nav: Nav) -> impl Fn() -> bool + Copy + 'static {
+    let over = (!is_desktop()).then(crate::pages::provide_over_pages);
+    move || {
+        nav.active() == Tab::Mail
+            && over.is_none_or(|over| !over.open() && nav.standalone_page().is_none())
+    }
 }
 
 pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<bool>) -> AnyElement {
@@ -1084,7 +1094,31 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 account_id: list.account.get().map(AccountId::get),
             }),
         );
-    let search = ui::search_field("mail.search_label", draft, clearable, submit, clear);
+    let search_handle = element_ref();
+    if let Some(targets) = use_context::<MailTargets>() {
+        let shown = mail_shown(nav);
+        targets.set_list(ListTarget {
+            in_front: Rc::new(move || {
+                shown()
+                    && if ui::is_compact() {
+                        nav.columns() == ColumnVisibility::DoubleColumn
+                    } else {
+                        is_desktop() || nav.columns() != ColumnVisibility::DetailOnly
+                    }
+            }),
+            search: Rc::new(move || search_handle.focus()),
+            can_sync: Rc::new(move || !refreshing() && can_send()),
+            sync: Rc::new(refresh),
+        });
+    }
+    let search = ui::search_with_ref(
+        "mail.search_label",
+        draft,
+        clearable,
+        submit,
+        clear,
+        search_handle,
+    );
     ui::pane(PaneSurface::Mailbox, move || {
         if let Some(view) = nav.gmail_view() {
             return nsh_core::t!(crate::nav::gmail_view_label(view));
@@ -1115,10 +1149,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         _ => nsh_core::t!("mail.just_updated"),
     })
     .actions(actions)
-    .back("nav.back", move || {
-        list.batch.clear();
-        nav.show_mailboxes();
-    })
+    .back("nav.back", move || list.back_to_mailboxes(nav))
     .content(
         view()
             .flex_1()
@@ -1130,7 +1161,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .child(
                 ui::list_tools()
                     .child(search)
-                    .child(filter_pills(nav, list)),
+                    .child(filter_pills(store, nav, list)),
             )
             .child(
                 extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
@@ -1204,60 +1235,75 @@ fn gmail_categories_available(store: Store, list: MailList) -> bool {
     })
 }
 
-/// The Gmail category chips: the whole inbox, then the server's tabs.
+/// The Gmail category chips: the server's inbox tabs. None is current while
+/// the list shows all mail.
 fn category_bar(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     let folder = move || list.folder.with(|folder| folder.as_ref().map(|f| f.id));
     let chips = [
-        (None, "mail.gmail.primary"),
-        (Some(GmailView::Updates), "mail.gmail.updates"),
-        (Some(GmailView::Promotions), "mail.gmail.promotions"),
-        (Some(GmailView::Social), "mail.gmail.social"),
+        GmailView::Personal,
+        GmailView::Updates,
+        GmailView::Promotions,
+        GmailView::Social,
+        GmailView::Forums,
     ];
-    view().px(GUTTER).pt_1().pb_2().child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .p_1()
-            .rounded_full()
-            .border(HAIRLINE)
-            .border_color(move || nsh_base::theme().border)
-            .children(chips.into_iter().map(|(view, key)| {
-                let current = move || {
-                    folder().is_some_and(|id| nav.folder(store) == Some(id))
-                        && nav.gmail_view() == view
-                };
-                let label = tr(key);
-                ui::button(Variant::Ghost, label)
-                    .h(px(30.0))
-                    .px_3()
-                    .rounded_full()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if current() {
-                            nsh_base::theme().foreground
-                        } else {
-                            nsh_base::theme().muted_foreground
-                        }
-                    })
-                    .style_with(move |s: StyleRefinement| {
-                        if current() {
-                            s.bg(move || nsh_base::theme().card).shadow_xs()
-                        } else {
-                            s
-                        }
-                    })
-                    .on_press(move || {
-                        if let Some(id) = folder() {
-                            nav.select_folder_view(id, view);
-                        }
-                    })
-            })),
-    )
+    let bar = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .p_1()
+        .rounded_full()
+        .border(HAIRLINE)
+        .border_color(move || nsh_base::theme().border)
+        .children(chips.into_iter().map(|view| {
+            let current = move || {
+                folder().is_some_and(|id| nav.folder(store) == Some(id))
+                    && nav.gmail_view() == Some(view)
+            };
+            let label = tr(crate::nav::gmail_view_label(view));
+            ui::button(Variant::Ghost, label)
+                .h(px(30.0))
+                .px_3()
+                .rounded_full()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if current() {
+                        nsh_base::theme().foreground
+                    } else {
+                        nsh_base::theme().muted_foreground
+                    }
+                })
+                .style_with(move |s: StyleRefinement| {
+                    if current() {
+                        s.bg(move || nsh_base::theme().card).shadow_xs()
+                    } else {
+                        s
+                    }
+                })
+                .on_press(move || {
+                    if let Some(id) = folder() {
+                        nav.select_folder_view(id, Some(view));
+                    }
+                })
+        }));
+    // A narrow column scrolls the chips instead of cutting the last ones.
+    view()
+        .px(GUTTER)
+        .pt_1()
+        .pb_2()
+        .child(scroll().horizontal().child(bar))
 }
 
-fn filter_pills(nav: Nav, list: MailList) -> impl IntoElement {
+fn filter_pills(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     let counts = computed(move || {
+        // The folder's own count covers mail not loaded yet, and can lag
+        // behind what the loaded rows show.
+        let in_folder = list
+            .source
+            .with(|source| match source {
+                Source::Mailbox(scope) => store.scope_unread(*scope),
+                _ => None,
+            })
+            .unwrap_or(0);
         list.with_page(|page| {
             let Some(page) = page else {
                 return (0_u32, 0_u32);
@@ -1272,7 +1318,7 @@ fn filter_pills(nav: Nav, list: MailList) -> impl IntoElement {
                     starred = starred.saturating_add(1);
                 }
             }
-            (unread, starred)
+            (unread.max(in_folder), starred)
         })
     });
     let items = vec![
@@ -1346,6 +1392,36 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
         }
         if list.page.with_error(|error| error.is_some()) {
             return ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element();
+        }
+        // Rows are loaded and the filter hides them all.
+        let hidden = list
+            .with_page(|page| page.and_then(|page| (!page.rows.is_empty()).then_some(page.more)));
+        let filtered = match list.filter.get() {
+            Filter::All => None,
+            Filter::Unread => Some((Icon::MailCheck, "mail.filter.no_unread")),
+            Filter::Starred => Some((Icon::Star, "mail.filter.no_starred")),
+        };
+        if let (Some(more), Some((glyph, title))) = (hidden, filtered) {
+            let hint = if more {
+                "mail.filter.more_hint"
+            } else {
+                "mail.filter.empty_hint"
+            };
+            return view()
+                .flex_1()
+                .child(ui::pane_placeholder(glyph, tr(title), tr(hint)))
+                .child(
+                    ui::button(Variant::Outline, tr("mail.filter.show_all"))
+                        .m_2()
+                        .self_center()
+                        .on_press(move || {
+                            batch(|| {
+                                nav.clear_pending_message();
+                                list.set_filter(Filter::All);
+                            });
+                        }),
+                )
+                .into_element();
         }
         let source = list.source.get();
         if matches!(source, Source::Search(..)) {

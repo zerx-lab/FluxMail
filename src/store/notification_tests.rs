@@ -77,6 +77,22 @@ impl Backend for ScriptedBackend {
             Query::Tags => Response::Tags(Vec::new()),
             Query::SavedSearches => Response::SavedSearches(Vec::new()),
             Query::ReplyReminders => Response::ReplyReminders(Vec::new()),
+            Query::Identities => Response::Identities(
+                serde_json::from_value(serde_json::json!([{
+                    "id": 1, "account": ACCOUNT, "name": "", "address": "reader@example.org",
+                    "reply_to": null, "signature": "", "is_default": true
+                }]))
+                .unwrap(),
+            ),
+            Query::QuotedDraft { request } => Response::QuotedDraft(
+                serde_json::from_value(serde_json::json!({
+                    "compose": request.compose, "account": ACCOUNT, "identity": 1,
+                    "to": [], "cc": [], "bcc": [], "subject": "Re: First message",
+                    "text": null, "html": null, "attachments": [], "reply_of": request.message,
+                    "forward_of": null, "request_receipt": false, "protection": null
+                }))
+                .unwrap(),
+            ),
             Query::Messages { .. } => Response::Messages(
                 self.inbox
                     .as_ref()
@@ -101,6 +117,23 @@ impl Backend for ScriptedBackend {
                 timer(Duration::from_millis(400)).await;
                 Err(Failure::new(FailureKind::Unavailable, "flag update failed"))
             });
+        }
+        if let Command::SendWithUndo { draft, .. } = command {
+            self.sender
+                .try_send(Event::OutboxChanged(vec![OutboxItem {
+                    id: OutboxId::new(1),
+                    compose: draft.compose,
+                    account: ACCOUNT,
+                    kind: OutboxKind::Send,
+                    subject: draft.subject,
+                    to: draft.to,
+                    queued_at: 0,
+                    state: OutboxState::Queued,
+                    undo: None,
+                    scheduled: None,
+                }]))
+                .unwrap();
+            return Box::pin(ready(Ok(())));
         }
         if let Command::Authorize { account, provider } = command {
             assert_eq!(account, ACCOUNT);
@@ -221,6 +254,25 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
             SyncState::Failed(Failure::new(FailureKind::Unauthenticated, "invalid_grant")),
             None,
         );
+    });
+    on_host_event("reply-sent", move |_| {
+        store.apply(Event::MessageSent {
+            id: OutboxId::new(1),
+            account: ACCOUNT,
+        });
+    });
+    let fail_reply = move |kind| {
+        let mut items = store.outbox.get_untracked();
+        for item in &mut items {
+            item.state = OutboxState::Failed(Failure::new(kind, "delivery failed"));
+        }
+        store.apply(Event::OutboxChanged(items));
+    };
+    on_host_event("reply-failed", move |_| {
+        fail_reply(FailureKind::Unauthenticated)
+    });
+    on_host_event("reply-offline", move |_| {
+        fail_reply(FailureKind::Unavailable)
     });
     on_host_event("island-code", move |value| {
         let id = value.as_i64().unwrap();
@@ -400,6 +452,56 @@ fn island_copy_keeps_draft_and_clears_action_on_queue_advance() -> Result<(), St
         .matches("id:dynamic-island-copy-verification-code")?
     {
         return Err("The next notification inherited the copy action".into());
+    }
+    Ok(())
+}
+
+/// A quick reply sent from the island, just after its undo window.
+fn released_reply() -> Result<Headless, String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Incoming mail")?;
+    app.wait_for("First message")?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("id:dynamic-island-undo")?;
+    app.run_for(Duration::from_millis(4200))?;
+    app.wait_for_gone("id:dynamic-island-undo", WINDOW_GONE)?;
+    if !app.screen().matches("id:dynamic-island-sending")? {
+        return Err("A reply no server confirmed looked finished".into());
+    }
+    Ok(app)
+}
+
+#[test]
+fn island_calls_a_reply_sent_only_once_it_was_delivered() -> Result<(), String> {
+    let mut app = released_reply()?;
+    app.send_host_event("reply-sent", nsh_core::JsonValue::Null)?;
+    app.wait_for("Sent!")
+}
+
+#[test]
+fn island_says_an_undelivered_reply_waits_in_the_outbox() -> Result<(), String> {
+    let mut app = released_reply()?;
+    app.run_for(Duration::from_millis(6200))?;
+    app.wait_for("Waiting in the outbox")?;
+    app.run_for(Duration::from_secs(4))?;
+    app.wait_for("Queued message")
+}
+
+#[test]
+fn island_says_an_offline_reply_waits_in_the_outbox() -> Result<(), String> {
+    let mut app = released_reply()?;
+    app.send_host_event("reply-offline", nsh_core::JsonValue::Null)?;
+    app.wait_for("Waiting in the outbox")
+}
+
+#[test]
+fn island_leaves_a_failed_reply_to_the_outbox() -> Result<(), String> {
+    let mut app = released_reply()?;
+    app.send_host_event("reply-failed", nsh_core::JsonValue::Null)?;
+    app.wait_for("Needs attention in the outbox")?;
+    if app.screen().matches("id:dynamic-island-input")? || app.screen().count(DISMISS)? != 1 {
+        return Err("expected one notice and no second copy of the reply".into());
     }
     Ok(())
 }

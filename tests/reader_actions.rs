@@ -13,6 +13,7 @@ use fluxmail_proto::{
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
     Size,
+    file_dialog::FileRequest,
     platform::{Idiom, Os},
     prelude::px,
 };
@@ -26,7 +27,9 @@ const OPTIONS: &str = "role:button[More reading options]";
 const UNSUBSCRIBE: &str = "text:Unsubscribe";
 
 fn unsubscribe(app: &mut Headless) {
+    app.wait_for(OPTIONS).unwrap();
     app.press(OPTIONS).unwrap();
+    app.wait_for(UNSUBSCRIBE).unwrap();
     app.press(UNSUBSCRIBE).unwrap();
 }
 const GONE: Duration = Duration::from_secs(3);
@@ -41,6 +44,36 @@ fn desktop(data_dir: &Path) -> Headless {
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     Headless::start(config).unwrap()
+}
+
+/// An Android window of `size`.
+fn android(data_dir: &Path, width: f32, height: f32) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(width), px(height)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(data_dir.to_owned());
+    config.environment.os = Os::Android;
+    Headless::start(config).unwrap()
+}
+
+const FILES: &str = "Field recordings";
+
+/// A message carrying two files the app can show.
+fn seed_files(data_dir: &Path) {
+    let part = |name: &str, body: &str| {
+        format!(
+            "--files\r\nContent-Type: text/plain; name=\"{name}\"\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{body}\r\n"
+        )
+    };
+    let mime = format!(
+        "Content-Type: multipart/mixed; boundary=files\r\n\r\n\
+         --files\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n{}{}--files--\r\n",
+        part("notes.txt", "Calibration readings"),
+        part("log.txt", "Second log"),
+    );
+    seed(data_dir, false, vec![message(1, FILES, &mime)]);
 }
 
 fn seed(data_dir: &Path, configured: bool, messages: Vec<NewMessage>) -> AccountId {
@@ -119,6 +152,115 @@ fn invitation(uid: u32, subject: &str, method: &str, attendee: &str) -> NewMessa
          END:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n"
         ),
     )
+}
+
+const SAVE_ALL: &str = "role:button[Save all]";
+const SAVE_ONE: &str = "role:button[Save notes.txt]";
+const SAVE_AS: &str = "role:button[Save as…]";
+const EXPORT: &str = "role:button[Export .eml]";
+const PREVIEW: &str = "role:button[Preview notes.txt]";
+const OPEN: &str = "role:button[Open]";
+const CLOSE: &str = "role:button[Close]";
+
+#[test]
+fn android_opens_attachments_but_offers_no_save_that_would_be_lost() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_files(dir.path());
+    let mut app = android(dir.path(), 390.0, 844.0);
+    app.on_pick_paths(Vec::new())?;
+    app.wait_for(FILES)?;
+    app.press(FILES)?;
+    app.wait_for(PREVIEW)?;
+    assert_eq!(app.screen().count(SAVE_ALL)?, 0);
+    assert_eq!(app.screen().count(SAVE_ONE)?, 0);
+
+    app.press(PREVIEW)?;
+    app.wait_for(OPEN)?;
+    assert_eq!(app.screen().count(SAVE_AS)?, 0);
+    app.press(OPEN)?;
+    app.wait_until("the file handed to another app", GONE, |screen| {
+        matches!(screen.file_requests(), [FileRequest::OpenPath(_)])
+    })?;
+    app.press(CLOSE)?;
+    app.wait_for_gone(OPEN, GONE)?;
+
+    app.press("role:button[View message source]")?;
+    app.wait_for("role:button[Copy source]")?;
+    assert_eq!(app.screen().count(EXPORT)?, 0);
+    Ok(())
+}
+
+#[test]
+fn ios_previews_attachments_and_says_which_it_cannot_open() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mime = "Content-Type: multipart/mixed; boundary=files\r\n\r\n\
+                --files\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n\
+                --files\r\nContent-Type: text/plain; name=\"notes.txt\"\r\n\
+                Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n\
+                Calibration readings\r\n\
+                --files\r\nContent-Type: application/octet-stream; name=\"readings.bin\"\r\n\
+                Content-Disposition: attachment; filename=\"readings.bin\"\r\n\r\n\
+                raw\r\n--files--\r\n";
+    seed(dir.path(), false, vec![message(1, FILES, mime)]);
+    // Headless draws iOS's split view with its columns over each other, so
+    // the message is opened before the platform changes.
+    let mut app = android(dir.path(), 390.0, 844.0);
+    app.wait_for(FILES)?;
+    app.press(FILES)?;
+    app.wait_for(PREVIEW)?;
+    app.set_environment("the platform is iOS", |env| env.os = Os::Ios)?;
+
+    app.press(PREVIEW)?;
+    app.wait_for("Calibration readings")?;
+    assert_eq!(app.screen().count(OPEN)?, 0);
+    app.press(CLOSE)?;
+    app.wait_for_gone("Calibration readings", GONE)?;
+
+    app.press("role:button[Preview readings.bin]")?;
+    app.wait_for("This file can’t be opened on this device.")?;
+    assert_eq!(app.screen().count(OPEN)?, 0);
+    assert!(app.screen().file_requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_desktop_keeps_every_way_to_save_a_message_and_its_files() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_files(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(PREVIEW)?;
+    app.wait_for(SAVE_ALL)?;
+    app.wait_for(SAVE_ONE)?;
+    app.press(PREVIEW)?;
+    app.wait_for(OPEN)?;
+    app.wait_for(SAVE_AS)?;
+    app.press(CLOSE)?;
+    app.wait_for_gone(SAVE_AS, GONE)?;
+    app.press("role:button[View message source]")?;
+    app.wait_for(EXPORT)?;
+    Ok(())
+}
+
+#[test]
+fn the_attachment_preview_keeps_its_buttons_on_a_short_screen() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_files(dir.path());
+    let mut app = android(dir.path(), 844.0, 390.0);
+    app.wait_for(FILES)?;
+    app.press(FILES)?;
+    app.wait_for(PREVIEW)?;
+    app.press(PREVIEW)?;
+    app.wait_for("Calibration readings")?;
+    for button in [CLOSE, OPEN] {
+        let bounds = app.screen().layout(button)?.unwrap().bounds;
+        assert!(
+            bounds.top().0 >= 0.0 && bounds.bottom().0 <= 390.0,
+            "{button} is off the screen: {bounds:?}"
+        );
+    }
+    app.press(CLOSE)?;
+    app.wait_for_gone(OPEN, GONE)?;
+    Ok(())
 }
 
 fn outbox(data_dir: &Path) -> Vec<OutboxEntry> {

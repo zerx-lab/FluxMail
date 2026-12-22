@@ -17,10 +17,10 @@ use nsh_app_fluxmail::{
     AttachmentSecurityInspectorRegistration, ExtensionId, test_root, test_root_with_extensions,
 };
 use nsh_core::{
-    Size,
+    Bounds, Size,
     element::Root,
     platform::{Idiom, Os, TimeZone},
-    prelude::px,
+    prelude::{Points, px},
 };
 use nsh_engine::{Clock, EngineConfig};
 use nsh_testing::{DialogAnswer, Headless};
@@ -726,10 +726,181 @@ fn a_phone_blocks_switching_replacing_and_sending_while_importing_attachments() 
 
     // The message opened while importing waited under it and comes next.
     app.press("role:button[Switch]").unwrap();
-    app.wait_for(SEND_LATER).unwrap();
+    app.wait_for(SUBJECT).unwrap();
     assert_eq!(
         app.screen().input_text(SUBJECT).unwrap(),
         Some(""),
         "the new draft waited under the importing one"
     );
+}
+
+const SEND: &str = "role:button[Send]";
+const ATTACH: &str = "role:button[Attach]";
+const MORE: &str = "role:button[More message actions]";
+const CARET: &str = "id:rich-editor-caret";
+
+fn open_phone_composer(app: &mut Headless) {
+    app.press_key("Control+n").unwrap();
+    app.wait_for(SUBJECT).unwrap();
+}
+
+fn shown_bounds(app: &Headless, selector: &str) -> Bounds<Points> {
+    let layout = app.screen().layout(selector).unwrap().unwrap();
+    assert!(!layout.hidden, "{selector} is hidden");
+    assert!(!layout.clipped, "{selector} is clipped");
+    layout.bounds
+}
+
+#[test]
+fn a_phone_composer_keeps_send_attach_and_the_menu_in_one_row() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+
+    let send = shown_bounds(&app, SEND);
+    for selector in [ATTACH, MORE] {
+        let bounds = shown_bounds(&app, selector);
+        assert!(
+            bounds.top() < send.bottom() && send.top() < bounds.bottom(),
+            "{selector} wrapped below Send"
+        );
+        assert!(bounds.right() <= px(390.0));
+    }
+    for name in [SEND_LATER, TEMPLATES, "role:button[Save draft]"] {
+        assert!(!app.screen().matches(name).unwrap(), "{name} takes room");
+    }
+
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, b"note").unwrap();
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press(ATTACH).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Phone message").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SUBJECT, GONE).unwrap();
+    assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
+}
+
+#[test]
+fn a_phone_composer_runs_its_other_actions_from_the_menu() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Later").unwrap();
+
+    app.press(MORE).unwrap();
+    app.press("role:menuitem[Message protection]").unwrap();
+    app.press("role:menuitemradio[Sign with OpenPGP]").unwrap();
+    app.wait_for_gone("role:menuitemradio[Sign with OpenPGP]", GONE)
+        .unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for("role:menuitem[Sign with OpenPGP]").unwrap();
+    app.press("role:menuitem[Sign with OpenPGP]").unwrap();
+    app.press("role:menuitemradio[No signature or encryption]")
+        .unwrap();
+    app.wait_for_gone("role:menuitemradio[No signature or encryption]", GONE)
+        .unwrap();
+
+    app.press(MORE).unwrap();
+    app.press("role:menuitem[Send later…]").unwrap();
+    app.wait_for(DATE).unwrap();
+    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for_gone(SUBJECT, GONE).unwrap();
+    let outbox = storage(dir.path()).outbox(None).unwrap();
+    assert!(outbox.first().unwrap().schedule.is_some());
+}
+
+#[test]
+fn a_phone_composer_menu_leaves_the_text_its_focus_and_its_history_alone() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+    app.type_text(BODY, "Hello").unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for("role:menuitem[Templates…]").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitem[Templates…]", GONE)
+        .unwrap();
+    // No press on the body in between: the keys go where the focus is.
+    app.press_keys(&["y", "o"]).unwrap();
+    app.wait_for("Helloyo").unwrap();
+    app.press("role:button[Undo]").unwrap();
+    app.wait_for_gone("Helloyo", GONE).unwrap();
+}
+
+#[test]
+fn a_phone_composer_keeps_the_caret_above_the_keyboard_under_many_recipients() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+    let people: String = (0..16)
+        .map(|index| format!("person{index}@example.org, "))
+        .collect();
+    app.type_text(TO, &people).unwrap();
+    app.wait_for("person15@example.org").unwrap();
+    app.set_environment("keyboard opens", |env| env.keyboard_height = px(300.0))
+        .unwrap();
+
+    app.type_text(BODY, "First line").unwrap();
+    let send = shown_bounds(&app, SEND);
+    let first = shown_bounds(&app, CARET);
+    assert!(first.top() >= send.bottom() && first.bottom() <= px(544.0));
+
+    // A body longer than the room above the keyboard follows its caret.
+    for _ in 0..30 {
+        app.type_text(BODY, "\nmore").unwrap();
+    }
+    let last = shown_bounds(&app, CARET);
+    assert!(last.top() >= send.bottom() && last.bottom() <= px(544.0));
+    assert_eq!(shown_bounds(&app, SEND), send);
+}
+
+#[test]
+fn a_phone_markdown_body_fits_above_the_keyboard() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+    app.press(MORE).unwrap();
+    app.press("role:menuitemradio[Markdown]").unwrap();
+    app.set_environment("keyboard opens", |env| env.keyboard_height = px(300.0))
+        .unwrap();
+    app.type_text(BODY, &"line\n".repeat(60)).unwrap();
+    let send = shown_bounds(&app, SEND);
+    let body = app.screen().layout(BODY).unwrap().unwrap().bounds;
+    // The field scrolls its own caret, so all of it must fit the room left.
+    assert!(body.size.height >= px(160.0));
+    assert!(body.size.height <= px(544.0) - send.bottom());
+}
+
+/// The composer follows the window as the device turns, with its work kept.
+#[test]
+fn a_turned_phone_gives_the_composer_the_layout_of_its_new_width() {
+    let landscape = Size::new(px(844.0), px(390.0));
+    let portrait = Size::new(px(390.0), px(844.0));
+    let fresh = {
+        let dir = tempdir().unwrap();
+        let mut app = start_phone(dir.path(), test_root());
+        open_phone_composer(&mut app);
+        shown_bounds(&app, SEND)
+    };
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    app.set_viewport(landscape).unwrap();
+    open_phone_composer(&mut app);
+    app.type_text(SUBJECT, "Turned").unwrap();
+    app.set_viewport(portrait).unwrap();
+    app.run_for(Duration::from_secs(1)).unwrap();
+    assert_eq!(shown_bounds(&app, SEND), fresh);
+    app.type_text(BODY, "Kept").unwrap();
+    app.set_viewport(landscape).unwrap();
+    app.set_viewport(portrait).unwrap();
+    app.run_for(Duration::from_secs(1)).unwrap();
+    assert_eq!(shown_bounds(&app, SEND), fresh);
+    assert_eq!(app.screen().input_text(SUBJECT).unwrap(), Some("Turned"));
+    app.wait_for("Kept").unwrap();
+    app.press("role:button[Undo]").unwrap();
+    app.wait_for_gone("Kept", GONE).unwrap();
 }

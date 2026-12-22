@@ -26,7 +26,7 @@ use super::{
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
     state::{loading_state, retry_state},
-    tokens::{HAIRLINE, small_radius},
+    tokens::{GUTTER, HAIRLINE, small_radius},
 };
 use crate::{
     attachment_preview::{
@@ -39,6 +39,8 @@ use crate::{
     mail_security::format_file_size,
 };
 
+/// The preview stage's height where the window has the room; a shorter
+/// window shrinks the stage and the viewer in it ([`shrinks`]).
 const PREVIEW_STAGE_HEIGHT: f32 = 520.0;
 const PDF_PREVIEW_SCHEME: &str = "fluxmail-att";
 
@@ -78,7 +80,15 @@ pub(crate) struct AttachmentPreviewSnapshot {
     pub stage: PreviewStage,
 }
 
-/// Full-featured multi-format attachment preview dialog.
+/// Lets `area` give way in a window too short for its full height, so the
+/// dialog's header and footer stay in reach.
+fn shrinks<S: Styled>(area: S) -> S {
+    area.flex_shrink(1.0).min_h(px(0.0))
+}
+
+/// Full-featured multi-format attachment preview dialog. Without `on_save`
+/// it offers no "Save as…", and Open is its main action; without `on_open`
+/// it offers no Open, and says so of a file it cannot show.
 #[expect(
     clippy::too_many_arguments,
     reason = "modal coordinates snapshot signal, navigation, archive recursion, retry, full-load, open, save, and close"
@@ -91,8 +101,8 @@ pub(crate) fn attachment_preview_modal(
     on_open_archive_entry: impl Fn(String) + 'static,
     on_back_to_archive: impl Fn() + 'static,
     on_retry: impl Fn() + 'static,
-    on_open: impl Fn() + 'static,
-    on_save: impl Fn() + 'static,
+    on_open: Option<impl Fn() + 'static>,
+    on_save: Option<impl Fn() + 'static>,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
     let extensions = ensure_extensions();
@@ -103,8 +113,9 @@ pub(crate) fn attachment_preview_modal(
     let on_load_full: Rc<dyn Fn()> = Rc::new(on_load_full);
     let on_open_archive_entry: Rc<dyn Fn(String)> = Rc::new(on_open_archive_entry);
     let on_back_to_archive: Rc<dyn Fn()> = Rc::new(on_back_to_archive);
-    let on_open: Rc<dyn Fn()> = Rc::new(on_open);
-    let on_save: Rc<dyn Fn()> = Rc::new(on_save);
+    let on_open = on_open.map(|on_open| Rc::new(on_open) as Rc<dyn Fn()>);
+    let opens = on_open.is_some();
+    let on_save = on_save.map(|on_save| Rc::new(on_save) as Rc<dyn Fn()>);
 
     let header_close = Rc::clone(&on_close);
     let modal_close = Rc::clone(&on_close);
@@ -118,6 +129,9 @@ pub(crate) fn attachment_preview_modal(
             nsh_core::t!("mail.reader.attachment_remote")
         };
         if let Some(entry) = snap.archive_entry {
+            if matches!(snap.stage, PreviewStage::Loading | PreviewStage::Failed) {
+                return format!("{} / {}", snap.name, entry);
+            }
             format!("{} / {} · {} · {loc}", snap.name, entry, snap.size_text)
         } else {
             format!("{} · {} · {loc}", snap.name, snap.size_text)
@@ -205,7 +219,7 @@ pub(crate) fn attachment_preview_modal(
 
     let on_load_full_stage = Rc::clone(&on_load_full);
     let stage_memo = computed(move || snapshot().stage);
-    let stage_view = view()
+    let stage_view = shrinks(view())
         .w_full()
         .h(px(PREVIEW_STAGE_HEIGHT))
         .justify_center()
@@ -233,7 +247,9 @@ pub(crate) fn attachment_preview_modal(
                     .into_element(),
                 PreviewStage::Blocked { reason } => render_blocked_stage(reason),
                 PreviewStage::Custom(render_fn) => (render_fn)(),
-                PreviewStage::Parsed(parsed) => render_parsed_stage(*parsed, load_full, open_entry),
+                PreviewStage::Parsed(parsed) => {
+                    render_parsed_stage(*parsed, opens, load_full, open_entry)
+                }
             }
         }));
 
@@ -241,10 +257,21 @@ pub(crate) fn attachment_preview_modal(
         let snap = snapshot();
         let open_policy = evaluate_action(&snap.security, AttachmentAction::OpenExternal);
         let open_denied = open_policy == PolicyDecision::Deny;
+        let entry_unavailable = snap.archive_entry.is_some()
+            && matches!(snap.stage, PreviewStage::Loading | PreviewStage::Failed);
         let can_load_full = snap.can_load_full;
         let load_full = Rc::clone(&on_load_full);
-        let open_cb = Rc::clone(&on_open);
-        let save_cb = Rc::clone(&on_save);
+        let open_cb = on_open.clone();
+        let saves = on_save.is_some();
+        let save_cb = on_save.clone();
+        if !opens && !saves && !can_load_full {
+            // No action of ours: no band, only what extensions add.
+            return view()
+                .flex_row()
+                .px_5()
+                .child(extensions.render_slot(SlotId::AttachmentPreviewActions))
+                .into_element();
+        }
 
         dialog_footer(
             view()
@@ -274,12 +301,14 @@ pub(crate) fn attachment_preview_modal(
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(
+                        .child(open_cb.map(|open_cb| {
                             sized_icon_label_button(
                                 if open_policy == PolicyDecision::Confirm {
                                     Variant::Danger
-                                } else {
+                                } else if saves {
                                     Variant::Outline
+                                } else {
+                                    Variant::Primary
                                 },
                                 ButtonSize::Sm,
                                 if open_denied {
@@ -289,32 +318,43 @@ pub(crate) fn attachment_preview_modal(
                                 },
                                 tr("mail.reader.attachment_open"),
                             )
-                            .disabled(open_denied)
-                            .on_press(move || open_cb()),
-                        )
-                        .child(
+                            .disabled(open_denied || entry_unavailable)
+                            .on_press(move || open_cb())
+                        }))
+                        .child(save_cb.map(|save_cb| {
                             sized_icon_label_button(
                                 Variant::Primary,
                                 ButtonSize::Sm,
                                 Icon::Download,
                                 tr("mail.reader.attachment_save_as"),
                             )
-                            .on_press(move || save_cb()),
-                        ),
+                            .disabled(entry_unavailable)
+                            .on_press(move || save_cb())
+                        })),
                 ),
         )
         .into_element()
     });
 
     let panel = view()
+        // The room `ModalPlacement::Center` leaves inside its gutters.
+        .max_h(move || px((window().height - GUTTER - GUTTER).0.max(0.0)))
         .child(dialog_header(header_title, move || header_close()))
         .child(nav_bar)
         .child(
-            view()
+            shrinks(view())
+                .overflow_hidden()
                 .px_5()
                 .py_4()
                 .gap_3()
-                .child(security_section)
+                // Expanded findings scroll rather than push the preview and
+                // the actions out of the window.
+                .child(
+                    scroll()
+                        .w_full()
+                        .max_h(move || px(window().height.0 / 4.0))
+                        .child(security_section),
+                )
                 .child(extensions.render_slot(SlotId::AttachmentSecurityBanner))
                 .child(stage_view),
         )
@@ -500,6 +540,7 @@ fn render_blocked_stage(reason: SharedString) -> AnyElement {
 
 fn render_parsed_stage(
     parsed: ParsedPreview,
+    opens: bool,
     on_load_full: Rc<dyn Fn()>,
     on_open_archive_entry: Rc<dyn Fn(String)>,
 ) -> AnyElement {
@@ -516,9 +557,8 @@ fn render_parsed_stage(
             let src = ImageSrc::from(format!("data:{mime};base64,{encoded}"));
             render_image_stage(src, dimensions)
         }
-        ParsedPreview::Svg { sanitized_markup } => view()
+        ParsedPreview::Svg { sanitized_markup } => shrinks(view())
             .w_full()
-            .min_h(px(260.0))
             .max_h(px(520.0))
             .p_4()
             .items_center()
@@ -526,7 +566,7 @@ fn render_parsed_stage(
             .rounded(small_radius)
             .bg(move || theme().muted.opacity(0.45))
             .child(
-                svg(ImageSrc::svg_markup(&sanitized_markup))
+                shrinks(svg(ImageSrc::svg_markup(&sanitized_markup)))
                     .w_full()
                     .h(px(440.0)),
             )
@@ -550,10 +590,10 @@ fn render_parsed_stage(
             charset,
             truncated,
         } => render_code_stage(source, language, Some(charset), truncated, on_load_full),
-        ParsedPreview::Diff { patch, truncated } => view()
+        ParsedPreview::Diff { patch, truncated } => shrinks(view())
             .gap_2()
             .child(
-                view()
+                shrinks(view())
                     .w_full()
                     .h(px(480.0))
                     .rounded(small_radius)
@@ -593,12 +633,16 @@ fn render_parsed_stage(
         ),
         ParsedPreview::Pdf { bytes, summary } => render_pdf_stage(bytes, summary),
         ParsedPreview::Html { sanitized_html } => render_html_stage(sanitized_html),
-        ParsedPreview::Video { uri, .. } => view()
+        ParsedPreview::Video { uri, .. } => shrinks(view())
             .w_full()
             .rounded(small_radius)
             .overflow_hidden()
             .bg(move || theme().muted.opacity(0.45))
-            .child(video(uri).controls(true).paused(true).w_full().h(px(460.0)))
+            .child(
+                shrinks(video(uri).controls(true).paused(true))
+                    .w_full()
+                    .h(px(460.0)),
+            )
             .into_element(),
         ParsedPreview::Audio { uri, mime } => render_audio_stage(uri, mime),
         ParsedPreview::Email {
@@ -637,10 +681,14 @@ fn render_parsed_stage(
             .bg(move || theme().muted.opacity(0.45))
             .child(icon(Icon::File, IconSize::Lg).text_color(move || theme().muted_foreground))
             .child(
-                text(tr("mail.reader.attachment_no_preview"))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().popover_foreground),
+                text(tr(if opens {
+                    "mail.reader.attachment_no_preview"
+                } else {
+                    "mail.reader.attachment_cannot_open"
+                }))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
             )
             .child(
                 text(mime)
@@ -656,7 +704,7 @@ fn render_image_stage(src: ImageSrc, dimensions: Option<(u32, u32)>) -> AnyEleme
     let rotation_deg = signal(0.0_f32);
     let dim_label = dimensions.map(|(w, h)| format!("{w} × {h} px"));
 
-    view()
+    shrinks(view())
         .gap_2()
         .child(
             view()
@@ -725,9 +773,8 @@ fn render_image_stage(src: ImageSrc, dimensions: Option<(u32, u32)>) -> AnyEleme
                 ),
         )
         .child(
-            scroll()
+            shrinks(scroll())
                 .w_full()
-                .min_h(px(260.0))
                 .max_h(px(500.0))
                 .rounded(small_radius)
                 .bg(move || theme().muted.opacity(0.5))
@@ -756,7 +803,7 @@ fn render_markdown_stage(
     truncated: Option<String>,
     on_load_full: Rc<dyn Fn()>,
 ) -> AnyElement {
-    view()
+    shrinks(view())
         .gap_2()
         .child(subtitle.map(|s| {
             text(s)
@@ -764,7 +811,7 @@ fn render_markdown_stage(
                 .text_color(move || theme().muted_foreground)
         }))
         .child(
-            scroll()
+            shrinks(scroll())
                 .w_full()
                 .max_h(px(480.0))
                 .rounded(small_radius)
@@ -793,7 +840,7 @@ fn render_code_stage(
         Some(cs) => format!("{language} · {cs}"),
         None => language.clone(),
     };
-    view()
+    shrinks(view())
         .gap_2()
         .child(
             text(badge)
@@ -801,7 +848,7 @@ fn render_code_stage(
                 .text_color(move || theme().muted_foreground),
         )
         .child(
-            view()
+            shrinks(view())
                 .w_full()
                 .h(px(460.0))
                 .rounded(small_radius)
@@ -835,7 +882,7 @@ fn render_structured_tree_stage(
     let mut default_expanded: Vec<SharedString> = Vec::new();
     collect_initial_expanded(&nodes, 0, 2, &mut default_expanded);
 
-    view()
+    shrinks(view())
         .gap_2()
         .child(mode_toggle_bar(
             tr("mail.reader.attachment_view_tree"),
@@ -845,7 +892,7 @@ fn render_structured_tree_stage(
         ))
         .child(dynamic(move || {
             if show_tree.get() {
-                view()
+                shrinks(view())
                     .w_full()
                     .h(px(450.0))
                     .rounded(small_radius)
@@ -867,7 +914,7 @@ fn render_structured_tree_stage(
                     )
                     .into_element()
             } else {
-                view()
+                shrinks(view())
                     .w_full()
                     .h(px(450.0))
                     .rounded(small_radius)
@@ -1029,7 +1076,7 @@ fn render_ofd_stage(
     let total_pages = pages_rc.len();
     let header_title = title.unwrap_or_default();
 
-    view()
+    shrinks(view())
         .gap_2()
         .child(
             view()
@@ -1117,7 +1164,7 @@ svg {{ width: 100%; height: auto; max-width: 820px; background: white; box-shado
 </html>"#,
                     page.svg_markup
                 );
-                view()
+                shrinks(view())
                     .w_full()
                     .h(px(480.0))
                     .rounded(small_radius)
@@ -1137,7 +1184,7 @@ svg {{ width: 100%; height: auto; max-width: 820px; background: white; box-shado
                     )
                     .into_element()
             } else {
-                scroll()
+                shrinks(scroll())
                     .w_full()
                     .h(px(480.0))
                     .rounded(small_radius)
@@ -1166,7 +1213,7 @@ fn render_table_stage(
     let tab_sheets = Rc::clone(&sheets_rc);
     let body_sheets = Rc::clone(&sheets_rc);
 
-    view()
+    shrinks(view())
         .gap_2()
         .child((tab_sheets.len() > 1).then(move || {
             dynamic(move || {
@@ -1215,7 +1262,7 @@ fn render_table_stage(
                     .collect();
                 data = data.texts(&col_key, values);
             }
-            view()
+            shrinks(view())
                 .w_full()
                 .h(px(440.0))
                 .rounded(small_radius)
@@ -1271,7 +1318,7 @@ fn render_archive_stage(
     let paths_for_select = Rc::clone(&file_paths);
     let open_for_select = Rc::clone(&on_open_entry);
 
-    view()
+    shrinks(view())
         .gap_2()
         .child(remote_listing_only.then(|| {
             text(tr("mail.reader.attachment_remote_listing_hint"))
@@ -1279,7 +1326,7 @@ fn render_archive_stage(
                 .text_color(move || theme().muted_foreground)
         }))
         .child(
-            view()
+            shrinks(view())
                 .w_full()
                 .h(px(450.0))
                 .rounded(small_radius)
@@ -1402,7 +1449,7 @@ html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden
     let meta_line = meta_parts.join(" · ");
     let extracted_text = summary.extracted_text;
 
-    view()
+    shrinks(view())
         .gap_2()
         .child(
             view()
@@ -1429,7 +1476,7 @@ html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden
                 } else {
                     extracted_text.clone()
                 };
-                scroll()
+                shrinks(scroll())
                     .w_full()
                     .h(px(480.0))
                     .rounded(small_radius)
@@ -1447,7 +1494,7 @@ html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden
             } else {
                 let data = Arc::clone(&pdf_bytes);
                 let shell = html_shell.clone();
-                view()
+                shrinks(view())
                     .w_full()
                     .h(px(480.0))
                     .rounded(small_radius)
@@ -1486,7 +1533,7 @@ fn render_html_stage(sanitized_html: String) -> AnyElement {
 <body>{sanitized_html}</body>
 </html>"#
     );
-    view()
+    shrinks(view())
         .w_full()
         .h(px(460.0))
         .rounded(small_radius)
@@ -1605,7 +1652,7 @@ fn render_email_stage(
     let body = if let Some(html) = sanitized_html {
         render_html_stage(html)
     } else {
-        scroll()
+        shrinks(scroll())
             .w_full()
             .max_h(px(360.0))
             .rounded(small_radius)
@@ -1622,12 +1669,16 @@ fn render_email_stage(
             .into_element()
     };
 
-    view().gap_3().child(header).child(body).into_element()
+    shrinks(view())
+        .gap_3()
+        .child(header)
+        .child(body)
+        .into_element()
 }
 
 fn render_calendar_stage(events: Vec<CalendarEventPreview>, raw_fallback: String) -> AnyElement {
     if events.is_empty() {
-        return scroll()
+        return shrinks(scroll())
             .w_full()
             .max_h(px(440.0))
             .rounded(small_radius)
@@ -1687,12 +1738,16 @@ fn render_calendar_stage(events: Vec<CalendarEventPreview>, raw_fallback: String
         }
         col = col.child(card);
     }
-    scroll().w_full().max_h(px(460.0)).child(col).into_element()
+    shrinks(scroll())
+        .w_full()
+        .max_h(px(460.0))
+        .child(col)
+        .into_element()
 }
 
 fn render_contact_stage(cards: Vec<ContactCardPreview>, raw_fallback: String) -> AnyElement {
     if cards.is_empty() {
-        return scroll()
+        return shrinks(scroll())
             .w_full()
             .max_h(px(440.0))
             .rounded(small_radius)
@@ -1749,7 +1804,11 @@ fn render_contact_stage(cards: Vec<ContactCardPreview>, raw_fallback: String) ->
         }
         col = col.child(card);
     }
-    scroll().w_full().max_h(px(460.0)).child(col).into_element()
+    shrinks(scroll())
+        .w_full()
+        .max_h(px(460.0))
+        .child(col)
+        .into_element()
 }
 
 fn render_truncation_footer(

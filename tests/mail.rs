@@ -475,6 +475,60 @@ fn the_settings_open_as_a_tab_and_close_with_it() {
 }
 
 #[test]
+fn closing_from_the_keyboard_returns_focus_to_the_active_tab() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX)?;
+    app.press_key("Meta+,")?;
+    app.wait_for(CLOSE_SETTINGS)?;
+    // Settings is the strip's single tab stop, then its close button. One
+    // key at a time: focus moves are heard once a frame, not between keys
+    // sent together.
+    for key in ["tab", "tab", "enter"] {
+        app.press_key(key)?;
+    }
+    app.wait_for_gone(CLOSE_SETTINGS, GONE)?;
+    app.wait_for(INBOX)?;
+    // From Mail, the next Tab reaches Search. With no focus it would
+    // instead reach the sidebar toggle at the start of the title bar.
+    app.press_keys(&["tab", "enter"])?;
+    app.wait_for(PALETTE_SEARCH)
+}
+
+#[test]
+fn opening_and_selecting_tabs_reveals_them_in_a_narrow_window() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 900.0, dir.path());
+    app.wait_for(INBOX)?;
+    for _ in 0..10 {
+        app.press("role:tablist[Places] >> role:button[New message]")?;
+    }
+    app.press_key("Meta+,")?;
+    let settings = "role:tablist[Open tabs] >> role:tab[Settings]";
+    app.wait_for(settings)?;
+    let visible = |screen: &Screen, tab: &str| {
+        screen.layout(tab).is_ok_and(|layout| {
+            layout.is_some_and(|layout| {
+                !layout.hidden
+                    && !layout.clipped
+                    && layout.bounds.left() >= px(0.0)
+                    && layout.bounds.right() <= bounds(screen, SEARCH).left()
+            })
+        })
+    };
+    app.wait_until("the new tab is visible", GONE, |screen| {
+        visible(screen, settings)
+    })?;
+    app.press_key("Meta+1")?;
+    app.wait_for(INBOX)?;
+    app.wait_until("Mail is back in view", GONE, |screen| {
+        visible(screen, MAIL_TAB)
+    })
+}
+
+#[test]
 fn closing_the_tab_shown_shows_the_one_before_it_then_closes_the_window() {
     for (os, primary) in [(Os::MacOs, "Meta"), (Os::Windows, "Control")] {
         let close = format!("{primary}+w");
@@ -1073,6 +1127,165 @@ mod over_page_regressions {
             },
         )?;
         app.wait_for("role:button[Accounts]")?;
+        Ok(())
+    }
+
+    const FIRST: &str = "First message";
+    const BODY: &str = "First body.";
+    /// Only the reader shows the sender's address; the list previews the body.
+    const READER: &str = "observatory@example.org";
+    const LIST: &str = "label:Search mail";
+
+    fn phone_with_mail(data: &Path) -> Result<Headless, String> {
+        seed(data, true, &[(FIRST, BODY)]);
+        let mut app = phone(data);
+        app.wait_for(FIRST)?;
+        Ok(app)
+    }
+
+    #[test]
+    fn android_back_goes_through_the_columns_before_leaving() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        app.press(FIRST)?;
+        app.wait_for(READER)?;
+
+        app.back()?;
+        app.wait_for(LIST)?;
+        app.wait_for_gone(READER, GONE)?;
+        app.back()?;
+        app.wait_for(INBOX)?;
+        app.wait_for_gone(LIST, GONE)?;
+        // Nothing listens on the sidebar: the system leaves the app.
+        assert!(app.back().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn android_back_closes_a_dialog_before_the_column_under_it() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        app.press(FIRST)?;
+        app.wait_for(READER)?;
+        app.press("role:button[View message source]")?;
+        app.wait_for("role:button[Copy source]")?;
+
+        app.back()?;
+        app.wait_for_gone("role:button[Copy source]", GONE)?;
+        app.wait_for(READER)?;
+        app.back()?;
+        app.wait_for(LIST)?;
+
+        app.press("role:button[New message…]")?;
+        app.wait_for("label:Subject")?;
+        app.back()?;
+        app.wait_for_gone("label:Subject", GONE)?;
+        app.wait_for(LIST)?;
+        Ok(())
+    }
+
+    #[test]
+    fn turning_a_phone_keeps_the_message_and_shows_the_list_beside_it() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        app.press(FIRST)?;
+        app.wait_for(READER)?;
+
+        app.set_viewport(Size::new(px(1024.0), px(500.0)))?;
+        app.wait_for(LIST)?;
+        app.wait_for(INBOX)?;
+        app.wait_for(READER)?;
+
+        app.set_viewport(Size::new(px(390.0), px(844.0)))?;
+        app.wait_for_gone(INBOX, GONE)?;
+        app.wait_for(READER)?;
+        app.back()?;
+        app.wait_for(LIST)?;
+        app.wait_for(FIRST)?;
+        Ok(())
+    }
+
+    #[test]
+    fn narrowing_a_tablet_shows_the_open_message_or_the_list() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), true, &[(FIRST, BODY)]);
+        let mut app = tablet(dir.path());
+        app.wait_for(FIRST)?;
+        app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+        app.wait_for_gone(INBOX, GONE)?;
+        app.wait_for(LIST)?;
+
+        app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
+        app.wait_for(INBOX)?;
+        app.press(FIRST)?;
+        app.wait_for(READER)?;
+        app.set_viewport(Size::new(px(500.0), px(768.0)))?;
+        app.wait_for_gone(INBOX, GONE)?;
+        app.wait_for(READER)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_notice_leaves_the_phone_sidebars_footer_in_reach() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        to_sidebar(&mut app)?;
+        app.wait_for("role:button[Dismiss notification]")?;
+        let notice = bounds(app.screen(), "role:button[Dismiss notification]");
+        let contacts = bounds(app.screen(), "role:button[Contacts]");
+        assert!(notice.bottom() <= contacts.top(), "{notice:?} {contacts:?}");
+        // A covered button refuses the press.
+        app.press(SETTINGS)?;
+        app.wait_for("role:button[Accounts]")?;
+        Ok(())
+    }
+
+    #[test]
+    fn tag_colors_are_large_enough_to_press_on_a_phone() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        to_sidebar(&mut app)?;
+        app.press("role:button[New tag]")?;
+        app.wait_for("role:radio[Red]")?;
+        let swatch = bounds(app.screen(), "role:radio[Red]").size;
+        assert!(swatch.width >= px(48.0) && swatch.height >= px(48.0));
+        Ok(())
+    }
+
+    #[test]
+    fn declining_to_discard_leaves_a_phones_settings_where_they_were() -> Result<(), String> {
+        use nsh_testing::DialogAnswer;
+
+        const REPLY: &str = "label:Reply message";
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        to_sidebar(&mut app)?;
+        app.press(SETTINGS)?;
+        app.press("role:button[Mail rules]")?;
+        app.wait_for(REPLY)?;
+        app.type_text(REPLY, "Back Friday.")?;
+
+        let run = |app: &mut Headless, command: &str| -> Result<(), String> {
+            app.press_key("Control+k")?;
+            app.wait_for(PALETTE_SEARCH)?;
+            app.type_text(PALETTE_SEARCH, command)?;
+            app.press(&format!("role:option[{command}]"))?;
+            app.wait_for_gone(PALETTE_SEARCH, GONE)
+        };
+        app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+        for (asked, command) in ["Sent", "Contacts", "New contact…"].into_iter().enumerate() {
+            run(&mut app, command)?;
+            assert_eq!(app.screen().dialogs().len(), asked + 1, "{command}");
+            assert_eq!(app.screen().input_text(REPLY)?, Some("Back Friday."));
+            assert_eq!(app.screen().count("No contacts yet")?, 0);
+            assert_eq!(app.screen().count("role:button[Cancel]")?, 0);
+        }
+
+        app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+        run(&mut app, "Sent")?;
+        app.wait_for_gone(REPLY, GONE)?;
+        app.wait_for(LIST)?;
+        app.wait_for_gone(FIRST, GONE)?;
         Ok(())
     }
 

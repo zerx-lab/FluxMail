@@ -165,6 +165,156 @@ fn rules_are_edited_ordered_and_saved_for_the_selected_account() {
 }
 
 #[test]
+fn leaving_rules_asks_before_losing_filter_or_reply_edits() {
+    let dir = tempdir().unwrap();
+    account(&mut storage(dir.path()), ADA);
+    let mut app = open(dir.path());
+    add(&mut app, "Receipts", "invoice", false);
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
+    app.press("role:tab[Settings] >> nth=0").unwrap();
+    app.wait_for("Receipts").unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    app.on_dialog(|dialog| {
+        assert_eq!(dialog.title.as_deref(), Some("Discard unsaved changes?"));
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    app.press("role:tab[Appearance]").unwrap();
+    app.wait_for("Receipts").unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert!(app.screen().enabled(SAVE).unwrap());
+
+    app.press(SAVE).unwrap();
+    saved(&mut app, SAVE);
+    app.press("role:radio[On]").unwrap();
+    app.type_text(MESSAGE, "Back Friday.").unwrap();
+    app.press("role:button[Close Settings]").unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+    assert_eq!(
+        app.screen().input_text(MESSAGE).unwrap(),
+        Some("Back Friday.")
+    );
+
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.press("role:tab[Appearance]").unwrap();
+    app.wait_for_gone(MESSAGE, TIMEOUT).unwrap();
+    app.press("role:tab[Mail rules]").unwrap();
+    app.wait_for("Receipts").unwrap();
+    app.wait_for(MESSAGE).unwrap();
+    assert_eq!(app.screen().input_text(MESSAGE).unwrap(), Some(""));
+    app.press("role:tab[Appearance]").unwrap();
+    app.wait_for_gone(MESSAGE, TIMEOUT).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 3);
+}
+
+#[test]
+fn phone_back_keeps_the_automatic_reply_until_discard_is_confirmed() {
+    let dir = tempdir().unwrap();
+    account(&mut storage(dir.path()), ADA);
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.data_dir = Some(dir.path().to_owned());
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press("role:button[Back] >> nth=0").unwrap();
+    app.wait_for("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.press("role:button[Mail rules]").unwrap();
+    app.wait_for(MESSAGE).unwrap();
+    app.type_text(MESSAGE, "Back Friday.").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.back().unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert_eq!(
+        app.screen().input_text(MESSAGE).unwrap(),
+        Some("Back Friday.")
+    );
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.back().unwrap();
+    app.wait_for_gone(MESSAGE, TIMEOUT).unwrap();
+    app.wait_for("role:button[Mail rules]").unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+}
+
+#[test]
+fn escape_asks_only_for_changed_rules_and_cancel_stays_immediate() {
+    let dir = tempdir().unwrap();
+    account(&mut storage(dir.path()), ADA);
+    let mut app = open(dir.path());
+    app.press(ADD).unwrap();
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone(APPLY, TIMEOUT).unwrap();
+    assert!(app.screen().dialogs().is_empty());
+
+    app.on_dialog(|dialog| {
+        assert_eq!(dialog.title.as_deref(), Some("Discard unsaved changes?"));
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    app.press(ADD).unwrap();
+    app.type_text(NAME, "Unfinished").unwrap();
+    app.press_key("Escape").unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some("Unfinished"));
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone(APPLY, TIMEOUT).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert!(!app.screen().enabled(SAVE).unwrap());
+
+    add(&mut app, "Receipts", "invoice", false);
+    app.press(FIRST_EDIT).unwrap();
+    app.type_text(MATCH_VALUE, " revised").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone(APPLY, TIMEOUT).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+    app.press(FIRST_EDIT).unwrap();
+    assert_eq!(
+        app.screen().input_text(MATCH_VALUE).unwrap(),
+        Some("invoice")
+    );
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone(APPLY, TIMEOUT).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+}
+
+#[test]
+fn editing_a_rule_clears_validation_without_reapplying() {
+    let dir = tempdir().unwrap();
+    account(&mut storage(dir.path()), ADA);
+    let mut app = open(dir.path());
+    app.press(ADD).unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("Enter a value to match.").unwrap();
+    app.press("role:button[Condition type]").unwrap();
+    app.press("role:menuitemradio[Sender]").unwrap();
+    app.wait_for_gone("Enter a value to match.", TIMEOUT)
+        .unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("Enter a value to match.").unwrap();
+    app.press("role:button[Remove condition]").unwrap();
+    app.wait_for_gone("Enter a value to match.", TIMEOUT)
+        .unwrap();
+    app.press("role:button[Add condition]").unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("Enter a value to match.").unwrap();
+    app.type_text(MATCH_VALUE, "invoice").unwrap();
+    app.wait_for_gone("Enter a value to match.", TIMEOUT)
+        .unwrap();
+    app.press("role:button[Remove action]").unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("Add at least one action.").unwrap();
+    app.press("role:button[Add action]").unwrap();
+    app.wait_for_gone("Add at least one action.", TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text(MATCH_VALUE).unwrap(),
+        Some("invoice")
+    );
+}
+
+#[test]
 fn invalid_regex_keeps_the_rule_editable_and_saves_nothing() {
     let dir = tempdir().unwrap();
     let ada = account(&mut storage(dir.path()), ADA);

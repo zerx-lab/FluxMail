@@ -29,6 +29,25 @@ pub(crate) enum ModalPlacement {
     /// task that takes a phone's whole screen (writing a message). The
     /// panel's `width` does not apply.
     Fill,
+    /// Fill compact windows and center elsewhere, keeping the form mounted.
+    Adaptive,
+}
+
+fn fill_panel<S: Styled>(panel: S) -> S {
+    panel
+        .flex_1()
+        .min_h(px(0.0))
+        .pt(move || safe_area().top)
+        .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
+}
+
+fn framed_panel<S: Styled>(panel: S, width: Points) -> S {
+    panel
+        .max_w(width)
+        .rounded(surface_radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .shadow_lg()
 }
 
 /// What dims the window behind a dialog or a sheet.
@@ -71,19 +90,13 @@ pub(crate) fn modal(
         .text_color(move || theme().popover_foreground)
         .overflow_hidden()
         .child(content);
-    let panel = if placement == ModalPlacement::Fill {
-        panel
-            .flex_1()
-            .min_h(px(0.0))
-            .pt(move || safe_area().top)
-            .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
-    } else {
-        panel
-            .max_w(width)
-            .rounded(surface_radius)
-            .border(HAIRLINE)
-            .border_color(move || theme().border)
-            .shadow_lg()
+    let framed = || !super::is_compact();
+    let panel = match placement {
+        ModalPlacement::Fill => fill_panel(panel),
+        ModalPlacement::Center | ModalPlacement::Top => framed_panel(panel, width),
+        ModalPlacement::Adaptive => panel
+            .style_when(super::is_compact, fill_panel)
+            .style_when(framed, |s| framed_panel(s, width)),
     };
     let layer = view()
         .absolute()
@@ -95,6 +108,7 @@ pub(crate) fn modal(
         ModalPlacement::Center => layer.p(GUTTER).justify_center(),
         ModalPlacement::Top => layer.p(GUTTER).justify_start().pt_16(),
         ModalPlacement::Fill => layer,
+        ModalPlacement::Adaptive => layer.style_when(framed, |s| s.p(GUTTER).justify_center()),
     };
     dialog()
         .label(move || SharedString::from(name()))
@@ -116,6 +130,15 @@ pub(crate) fn dialog_header(
     title: impl Fn() -> String + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
+    dialog_header_with_disabled_close(title, || false, on_close)
+}
+
+/// A header for tasks that cannot be dismissed during an operation.
+pub(crate) fn dialog_header_with_disabled_close(
+    title: impl Fn() -> String + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -134,7 +157,9 @@ pub(crate) fn dialog_header(
                 .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
-            sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close")).on_press(on_close),
+            sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close"))
+                .disabled(disabled)
+                .on_press(on_close),
         )
 }
 
