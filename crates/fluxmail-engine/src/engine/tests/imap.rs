@@ -1403,8 +1403,9 @@ fn a_claimed_first_archive_move_keeps_its_id_through_sync_then_can_move_back() {
 }
 
 #[test]
-fn an_unsent_batch_move_cannot_be_partly_cancelled() {
+fn one_message_of_an_unsent_batch_move_can_be_taken_back() {
     let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
     let (engine, _, account) = super::synced(&fx, &["One", "Two"]);
     let inbox = mailbox(&engine, &["INBOX"]).id;
     let ids: Vec<_> = inbox_messages(&engine, 10)
@@ -1423,19 +1424,26 @@ fn an_unsent_batch_move_cannot_be_partly_cancelled() {
             to: archive,
         })
         .unwrap();
-    let id = ids[0];
-    assert!(matches!(
-        engine.execute(Command::MoveMessages {
-            messages: vec![id],
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![ids[0]],
             to: inbox,
-        }),
-        Err(Error::MessageBusy(message)) if message == id
-    ));
+        })
+        .unwrap();
 
     release.send(()).unwrap();
     wait_for(&events, is_idle);
-    assert_eq!(fx.server.uids_of("Archive").len(), 2);
-    assert!(fx.server.uids_of("INBOX").is_empty());
+    assert_eq!(fx.server.uids_of("Archive").len(), 1);
+    assert_eq!(fx.server.uids_of("INBOX").len(), 1);
+    let rows = |mailbox| {
+        messages(&engine, mailbox)
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(inbox), [ids[0]]);
+    assert_eq!(rows(archive), [ids[1]]);
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
 }
 
 #[test]

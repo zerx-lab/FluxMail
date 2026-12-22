@@ -506,6 +506,13 @@ fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_
     );
     let [batch, entry]: [QueuedOp; 2] = storage.queued_ops(account).unwrap().try_into().unwrap();
     let mut worker_snapshot = ops::Op::decode(&entry).unwrap();
+    let mut batch_snapshot = ops::Op::decode(&batch).unwrap();
+    let undo_archive = |message| Command::UndoMessageMove {
+        message,
+        from: inbox,
+        to: archive,
+        junk_keywords: None,
+    };
 
     engine
         .execute(Command::UndoMessageMove {
@@ -515,17 +522,28 @@ fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_
             junk_keywords: Some(vec!["$NotJunk".to_owned()]),
         })
         .unwrap();
+    // One message of a queued batch comes back; the other stays on its way,
+    // also for a worker that listed the queue before.
+    engine.execute(undo_archive(other.id)).unwrap();
+    assert!(!worker_snapshot.claim_move(&mut storage, &entry).unwrap());
+    assert!(batch_snapshot.claim_move(&mut storage, &batch).unwrap());
+    let ops::Op::Move { items, .. } = &batch_snapshot else {
+        panic!("not a move: {batch_snapshot:?}");
+    };
+    assert_eq!(
+        items.iter().map(|origin| origin.id).collect::<Vec<_>>(),
+        [third.id]
+    );
+    let queue = storage.queued_ops(account).unwrap();
+    assert_eq!(
+        queue.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [batch.id]
+    );
+    // Claimed: the server may have it already.
     assert!(matches!(
-        engine.execute(Command::UndoMessageMove {
-            message: other.id,
-            from: inbox,
-            to: archive,
-            junk_keywords: None,
-        }),
-        Err(Error::MessageBusy(id)) if id == other.id
+        engine.execute(undo_archive(third.id)),
+        Err(Error::MessageBusy(id)) if id == third.id
     ));
-    assert!(!worker_snapshot.claim_move(&mut storage, entry.id).unwrap());
-    assert_eq!(storage.queued_ops(account).unwrap(), [batch]);
 
     let restored = storage.message_location(message.id).unwrap().unwrap();
     assert_eq!(restored.mailbox, inbox);
@@ -538,9 +556,9 @@ fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_
         let mailbox = storage.mailbox(id).unwrap().unwrap().mailbox;
         (mailbox.total, mailbox.unread)
     };
-    assert_eq!(counts(inbox), (1, 0));
+    assert_eq!(counts(inbox), (2, 1));
     assert_eq!(counts(junk), (0, 0));
-    assert_eq!(counts(archive), (2, 2));
+    assert_eq!(counts(archive), (1, 1));
 }
 
 #[test]

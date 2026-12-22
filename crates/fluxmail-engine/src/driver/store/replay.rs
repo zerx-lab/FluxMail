@@ -33,7 +33,7 @@ impl Round<'_, '_, '_> {
                     can_cancel: true,
                     ..
                 }
-            ) && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
+            ) && !op.claim_move(&mut *self.ctx.lock()?, &entry)?
             {
                 continue;
             }
@@ -673,7 +673,7 @@ impl Round<'_, '_, '_> {
                                 can_cancel: true,
                                 ..
                             }
-                        ) && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
+                        ) && !dependent.claim_move(&mut *self.ctx.lock()?, &entry)?
                         {
                             continue;
                         }

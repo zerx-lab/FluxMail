@@ -378,7 +378,8 @@ fn restore_junk_keywords(
     })
 }
 
-/// Cancels an exact inverse of an unsent move after checking mailbox rights.
+/// Takes one message back out of an unsent move, whose exact inverse this is,
+/// after checking mailbox rights; the move's other messages stay queued.
 /// Other operations still block the change, including moves to another account.
 fn cancel_inverse(
     storage: &mut Locked<'_>,
@@ -393,37 +394,45 @@ fn cancel_inverse(
         if entry.discarded || entry.kind != crate::OpKind::Move {
             continue;
         }
-        let Some(Op::Move {
+        let Some(mut op) = Op::decode(&entry) else {
+            continue;
+        };
+        let Op::Move {
             items,
             to: target,
             add_keywords,
             remove_keywords,
             can_cancel: true,
-        }) = Op::decode(&entry)
+        } = &mut op
         else {
             continue;
         };
         let had_keywords = !add_keywords.is_empty() || !remove_keywords.is_empty();
-        if target == to
-            && restore_keywords == had_keywords
-            && items.len() == 1
-            && let Some(origin) = items.into_iter().next()
-            && origin.id == placed.id
-            && origin.mailbox == from
-        {
-            ensure_settled_except(&**storage, std::iter::once(placed), Some(entry.id))?;
-            cancel_move(storage, &entry, origin, placed, retag)?;
-            return Ok(true);
+        if *target != to || restore_keywords != had_keywords {
+            continue;
         }
+        let Some(at) = items
+            .iter()
+            .position(|origin| origin.id == placed.id && origin.mailbox == from)
+        else {
+            continue;
+        };
+        let origin = items.remove(at);
+        let rest = (!items.is_empty()).then_some(op);
+        ensure_settled_except(&**storage, std::iter::once(placed), Some(entry.id))?;
+        cancel_move(storage, &entry, rest.as_ref(), origin, placed, retag)?;
+        return Ok(true);
     }
     Ok(false)
 }
 
-/// Takes an unsent move off the queue and restores its server identity.
-/// The same lock protects this change and the worker's replay claim.
+/// Takes a message off an unsent move and restores its server identity;
+/// `rest` is what the move still does without it. The same lock protects
+/// this change and the worker's replay claim.
 fn cancel_move(
     storage: &mut Locked<'_>,
     queued: &QueuedOp,
+    rest: Option<&Op>,
     origin: Origin,
     placed: &Placed,
     retag: &FlagChange,
@@ -462,7 +471,10 @@ fn cancel_move(
             ids: relocated.dropped,
         });
     }
-    ops::finish(storage, queued)?;
+    match rest {
+        Some(rest) => ops::shorten(storage, queued, rest)?,
+        None => ops::finish(storage, queued)?,
+    }
     announce_mailboxes(storage, account)
 }
 
@@ -558,7 +570,7 @@ fn relocate(
         let now = shared.clock.now();
         for (_, items) in by_mailbox(origins.clone()) {
             Op::Move {
-                can_cancel: items.len() == 1,
+                can_cancel: true,
                 items,
                 to,
                 add_keywords: retag.add_keywords.clone(),

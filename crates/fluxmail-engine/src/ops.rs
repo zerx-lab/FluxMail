@@ -126,8 +126,9 @@ pub(crate) enum Op {
         to: MailboxId,
         add_keywords: Vec<String>,
         remove_keywords: Vec<String>,
-        /// A new single-message move can be cancelled before replay claims
-        /// it. Old payloads and retried moves may already have been sent.
+        /// Each message of a new move can be taken back before replay
+        /// claims it. Old payloads and retried moves may already have been
+        /// sent.
         #[serde(default)]
         can_cancel: bool,
     },
@@ -311,21 +312,36 @@ impl Op {
         Ok(())
     }
 
-    /// Claims a cancellable move before doing anything with it. The
-    /// checkpoint both closes the undo window durably and detects an undo
-    /// that already removed the entry after the worker listed the queue.
+    /// Claims a cancellable move before doing anything with it: closes the
+    /// undo window durably, and takes over what an undo left of the entry
+    /// since the worker listed the queue. `false` when it left nothing.
     pub(crate) fn claim_move(
         &mut self,
         storage: &mut dyn Storage,
-        id: OpId,
+        queued: &QueuedOp,
     ) -> Result<bool, Error> {
-        if let Self::Move { can_cancel, .. } = self
-            && std::mem::take(can_cancel)
-        {
-            let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
-            return Ok(storage.replace_op_payload(id, payload)?);
+        if !matches!(
+            self,
+            Self::Move {
+                can_cancel: true,
+                ..
+            }
+        ) {
+            return Ok(true);
         }
-        Ok(true)
+        let current = storage
+            .queued_ops(queued.account)?
+            .into_iter()
+            .find(|entry| entry.id == queued.id);
+        let Some(mut op) = current.as_ref().and_then(Self::decode) else {
+            return Ok(false);
+        };
+        if let Self::Move { can_cancel, .. } = &mut op {
+            *can_cancel = false;
+        }
+        *self = op;
+        let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
+        Ok(storage.replace_op_payload(queued.id, payload)?)
     }
 
     /// The operation a queue entry holds; `None` for one this engine cannot
@@ -522,6 +538,13 @@ pub(crate) fn pending(
         pending.push(op.describe(&queued, storage)?);
     }
     Ok(pending)
+}
+
+/// Leaves `op` of a queued operation, in its place in the queue.
+pub(crate) fn shorten(storage: &mut Locked<'_>, queued: &QueuedOp, op: &Op) -> Result<(), Error> {
+    op.checkpoint(&mut **storage, queued.id)?;
+    announce(storage, queued.account);
+    Ok(())
 }
 
 /// Removes an operation the driver has carried out (or taken back) from the
