@@ -1,0 +1,21 @@
+---
+id: cn-imap-quirks
+kind: gotcha
+summary: 网易 163/126/yeah 登录后不发 IMAP ID 就拒绝 SELECT(Unsafe Login);QQ 邮箱声明 IDLE 但实测不推送 EXISTS,新邮件到达后 SELECT 的 UIDNEXT 可能滞后,无 CONDSTORE/UNSELECT
+anchors: [crates/fluxmail-imap/src/session.rs, crates/fluxmail-engine/src/driver/imap/sync.rs, crates/fluxmail-engine/src/driver/imap/listen.rs]
+verified: 2026-12-09
+ttl_days: 90
+---
+
+## 网易(Coremail)
+- 登录后须发 RFC 2971 `ID ("name" ... "version" ...)`,否则 `SELECT` 回 `NO SELECT Unsafe Login`。
+- 改登录流程时保留:能力里有 `ID` 就在登录后、任何 `SELECT` 前发送。服务器拒绝 ID 不算登录失败(有测试覆盖)。
+
+## QQ(`imap.qq.com:993`,`QQMail XMIMAP4Server`)
+- 登录后才声明 `IDLE`,完整能力为 `IMAP4 IMAP4rev1 XLIST MOVE IDLE XAPPLEPUSHSERVICE NAMESPACE CHILDREN ID UIDPLUS COMPRESS=DEFLATE`。
+- 接受 `IDLE` 并回 `+ idling`,但 SMTP 投递或 `APPEND` 到达后 20s 内不推 `* n EXISTS`,`DONE` 时也不推；重新 `SELECT INBOX` 才看到增长。收信只能靠轮询(默认 120s)或用户刷新。
+- 到达后 `[UIDNEXT]` 可能仍是旧值，小于新邮件的实际 UID。改 `fetch_arrived` 时保留 `selected.exists > before.exists` 判断；手动刷新(`Scope::Full { force_fetch: true }`)与定向同步(`Scope::Only`)无条件 `UID FETCH (newest.uid + 1):*`。
+- 无 `UNSELECT` 时 `status()` 发 `NOOP`;若没推 `EXISTS`,不得用旧 `selected.exists` 覆盖 `STATUS` 返回的更大值。
+
+## 证据
+`session.rs` 的 `ID (\"name\" \"FluxMail\" ...)` 及 `tests.rs` 的 ID 测试;2026-12-09 直连 `imap.qq.com:993` 实测(含开/关 `COMPRESS=DEFLATE` 两组)。

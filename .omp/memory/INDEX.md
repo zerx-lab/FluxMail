@@ -2,12 +2,11 @@
 
 行格式:`- [<id>](entries/<id>.md) · <kind> · <summary>`;kind 取 decision|constraint|gotcha|preference|fact。协议见 `.omp/RULES.md`。
 
-- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 用 ephemeral;滑杆与活动栏用 Tab 聚焦;Tabs 保留分组;非负 nth;文字 shows、选择器 matches;保存后等行标签;窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件;依赖焦点事件时逐个 press_key
-- [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
+- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 用 ephemeral;手机分栏设 Os::Android;滑杆与活动栏用 Tab 聚焦,外观页模糊强度滑杆须是最后一个 Tab 停靠点;非负 nth;文字 shows、选择器 matches;点击前先等控件出现(满载时会抢跑);窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件;逐个 press_key;假后端不得 panic
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target;nsh 自动选最新 NDK 并覆盖 CC_*,装坏的 NDK 须移出 sdk/ndk
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.9.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
 - [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
-- [netease-imap-id](entries/netease-imap-id.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送
+- [cn-imap-quirks](entries/cn-imap-quirks.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 就拒绝 SELECT(Unsafe Login);QQ 邮箱声明 IDLE 但实测不推送 EXISTS,新邮件到达后 SELECT 的 UIDNEXT 可能滞后,无 CONDSTORE/UNSELECT
 - [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID;FETCH 漏答不代表邮件已删
 - [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已启动已配置账户的同步线程。Store 先订阅，再取全部启动快照(含 Tags、SavedSearches、ReplyReminders)，随后消费事件；测试假后端漏答任一快照查询则整个 Store 不加载
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
@@ -27,10 +26,8 @@
 - [wks-protocol-facts](entries/wks-protocol-facts.md) · fact · WKS 确认请求外层 multipart/signed,内层 application/vnd.gnupg.wks 部分是 ASCII 装甲的加密消息;keyserver 找到的提供方密钥签名状态为 Unverified,引擎接受 Valid/Unverified 但要求签名指纹等于该密钥
 - [arrival-hooks-per-round](entries/arrival-hooks-per-round.md) · decision · 新邮件到达类钩子(回复提醒取消、IMAP 正文预取)挂在 worker 每轮同步末按轮运行,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
 - [jscontact-vcard-bridge](entries/jscontact-vcard-bridge.md) · gotcha · JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
-- [people-api-quirks](entries/people-api-quirks.md) · fact · Google People API:syncToken 约 7 天过期回 400 EXPIRED_SYNC_TOKEN(或 410)须全量重拉且绑定首次 personFields;updateContact etag 冲突是 400 FAILED_PRECONDITION 非 412;contactGroups.list 不带成员需 batchGet+maxMembers;缺 contacts 作用域回 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT;OAuth 项目未启用 API 回 403 SERVICE_DISABLED
-- [graph-contacts-facts](entries/graph-contacts-facts.md) · fact · Graph 联系人:v1.0 GET contactFolders 不列默认文件夹(用 contactFolders/contacts 或 /me/contacts 的 parentFolderId);delta 只有按文件夹;无 UID 查找(丢应答重试会建出重复卡)、无分组、无删除照片接口
+- [contacts-api-quirks](entries/contacts-api-quirks.md) · fact · Google People:syncToken 约 7 天过期回 400/410 须全量重拉且绑定 personFields;etag 冲突是 400 非 412;成员需 batchGet;缺作用域 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT,项目未启用 API 403 SERVICE_DISABLED。Graph:contactFolders 不列默认文件夹;delta 按文件夹;无 UID 查找(重试会重复)、无分组、无删照片
 - [nsh-part-state-styles](entries/nsh-part-state-styles.md) · gotcha · NSH 0.9.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
-- [qq-imap-quirks](entries/qq-imap-quirks.md) · fact · QQ 邮箱 XMIMAP4Server 登录后声明 IDLE 但实测不实时推送 EXISTS(SMTP 与 APPEND 到达后 20s 内及 DONE 均无推送),且新邮件到达后 SELECT 的 UIDNEXT 可能滞后小于实际新邮件 UID;无 CONDSTORE/UNSELECT
 - [modular-hot-ui-architecture](entries/modular-hot-ui-architecture.md) · preference · UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
 - [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
 - [nsh-rn-layout-defaults](entries/nsh-rn-layout-defaults.md) · gotcha · NSH 沿用 React Native 布局默认值(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
@@ -44,5 +41,4 @@
 - [verification-logging](entries/verification-logging.md) · preference · 邮件验证码识别要记录清楚判定过程，允许日志包含命中的验证码
 - [fix-not-bypass](entries/fix-not-bypass.md) · preference · 行为正常与协议正确优先；发现错误(含 lint 与测试本身的错)就改对，不加豁免、不降级门禁、不绕过
 - [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
-- [appearance-slider-last-tab](entries/appearance-slider-last-tab.md) · gotcha · 外观设置页的模糊强度滑杆必须是最后一个 Tab 停靠点(tests/appearance.rs 用 shift+tab 聚焦它);新增设置行放在“窗口”分区之前
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
