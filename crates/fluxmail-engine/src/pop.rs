@@ -1,12 +1,14 @@
 //! What the engine needs from a POP3 server: one inbox, downloaded by
-//! message number and tracked by the server's unique ids.
+//! message number and tracked by the server's unique ids. Also how the
+//! storage names a maildrop, and what a change of its address does to that.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_proto::Endpoint;
+use fluxmail_proto::{AccountId, Endpoint, MailboxId, Pop3Settings, ServerSettings};
 
-use crate::{Interrupt, Login, RemoteError};
+use crate::{Error, Interrupt, Login, RemoteError, Storage, StorageError};
 
 /// Opens logged-in sessions to POP3 servers.
 pub trait PopConnector: Send + Sync {
@@ -90,6 +92,101 @@ pub enum PopExpire {
     /// `Days(0)` means a message may not stay on the server after it is
     /// retrieved.
     Days(u32),
+}
+
+/// A maildrop that is reached another way than before (see
+/// [`Storage::move_maildrop`]): what is stored under its old name goes on
+/// under the new one, or its messages would be downloaded a second time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildropRename {
+    /// The prefix its UIDLs and remote ids have in the storage.
+    pub from: String,
+    /// The prefix they get.
+    pub to: String,
+    /// The mailbox whose sync state names the maildrop, with its new state.
+    pub sync_state: Option<(MailboxId, String)>,
+}
+
+/// UIDLs belong to one maildrop. A new server or username can assign the
+/// same UIDL to unrelated bytes, so neither deduplication nor DELE can use it.
+pub(crate) fn maildrop_prefix(settings: &Pop3Settings) -> String {
+    let host = settings.incoming.host.to_ascii_lowercase();
+    let username = &settings.username;
+    format!(
+        "{}:{host}:{}:{}:{username}:",
+        host.len(),
+        settings.incoming.port,
+        username.len(),
+    )
+}
+
+/// What the change from `previous` to `next` renames: the port is part of a
+/// maildrop's name, but the same user on the same host has the same maildrop
+/// on another port. `None` when the name stays or the maildrop is another.
+pub(crate) fn maildrop_rename(
+    storage: &dyn Storage,
+    account: AccountId,
+    previous: &ServerSettings,
+    next: &ServerSettings,
+) -> Result<Option<MaildropRename>, Error> {
+    let (ServerSettings::Pop3(previous), ServerSettings::Pop3(next)) = (previous, next) else {
+        return Ok(None);
+    };
+    if !previous
+        .incoming
+        .host
+        .eq_ignore_ascii_case(&next.incoming.host)
+        || previous.username != next.username
+        || previous.incoming.port == next.incoming.port
+    {
+        return Ok(None);
+    }
+    let (from, to) = (maildrop_prefix(previous), maildrop_prefix(next));
+    let mut sync_state = None;
+    for row in storage.mailboxes(Some(account))? {
+        if let Some(mut history) = History::read(row.sync_state.as_deref())?
+            && history.maildrop == from
+        {
+            history.maildrop.clone_from(&to);
+            sync_state = Some((row.mailbox.id, history.sync_state()?));
+        }
+    }
+    Ok(Some(MaildropRename {
+        from,
+        to,
+        sync_state,
+    }))
+}
+
+/// Marks a [`History`] among the sync states.
+const HISTORY: &str = "pop3:";
+
+/// The initial snapshot's deferred history and outstanding first-page
+/// downloads. Neither is news. Keep this independent of the download
+/// ledger: a search can load isolated old messages, and retention can
+/// remove every downloaded UIDL from the next snapshot.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct History {
+    /// The [prefix](maildrop_prefix) of the maildrop it is about.
+    pub(crate) maildrop: String,
+    pub(crate) deferred: HashSet<String>,
+    pub(crate) initial: HashSet<String>,
+}
+
+impl History {
+    /// The history an inbox's sync state holds, if it holds one.
+    pub(crate) fn read(state: Option<&str>) -> Result<Option<Self>, StorageError> {
+        state
+            .and_then(|state| state.strip_prefix(HISTORY))
+            .map(|encoded| serde_json::from_str(encoded).map_err(StorageError::backend))
+            .transpose()
+    }
+
+    /// The sync state that holds this history.
+    pub(crate) fn sync_state(&self) -> Result<String, StorageError> {
+        let state = serde_json::to_string(self).map_err(StorageError::backend)?;
+        Ok(format!("{HISTORY}{state}"))
+    }
 }
 
 /// A message in the inbox.

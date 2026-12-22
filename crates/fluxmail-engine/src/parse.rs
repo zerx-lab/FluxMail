@@ -25,7 +25,8 @@ use mail_parser::{
 };
 use percent_encoding::percent_decode_str;
 
-use crate::{NewMessage, RemoteMessage, ThreadLinks};
+use self::charsets::Declared;
+use crate::{NewMessage, RemoteMessage, ThreadLinks, compose::quote::escape};
 
 pub(crate) mod arrival;
 mod charsets;
@@ -105,9 +106,14 @@ pub fn listing(block: &[u8]) -> Listing {
     let Some(message) = PARSER.parse_headers(block) else {
         return Listing::default();
     };
+    let readable = readable_head(&message, &|| declared_charsets(Some(&message), &message));
+    let reread = readable
+        .as_deref()
+        .and_then(|block| PARSER.parse_headers(block));
+    let message = reread.as_ref().unwrap_or(&message);
     let headers = message.headers();
     Listing {
-        subject: subject_of(&message, &headers),
+        subject: subject_of(message, &headers),
         from: message.from().and_then(|list| correspondents(list).next()),
         to: message.all_to().flat_map(correspondents).collect(),
         cc: message.all_cc().flat_map(correspondents).collect(),
@@ -156,6 +162,11 @@ pub fn header_fields(block: &[u8]) -> HeaderFields {
     let Some(head) = PARSER.parse_headers(block) else {
         return HeaderFields::default();
     };
+    let readable = readable_head(&head, &|| declared_charsets(Some(&head), &head));
+    let reread = readable
+        .as_deref()
+        .and_then(|block| PARSER.parse_headers(block));
+    let head = reread.as_ref().unwrap_or(&head);
     let headers = head.headers();
     HeaderFields {
         cc: head.all_cc().flat_map(correspondents).collect(),
@@ -448,7 +459,8 @@ pub fn spam_signals(raw: &[u8], reported: &[ReportedAuthentication]) -> Vec<Stri
 /// left at its default: what the account knows beyond the message is the
 /// engine's to add.
 pub fn invitation(raw: &[u8]) -> Option<Invitation> {
-    invitation_of(&PARSER.parse(raw)?)
+    let message = PARSER.parse(raw)?;
+    invitation_of(&message, &|| declared_charsets(Some(&message), &message))
 }
 
 /// Whether a part of this `type/subtype` may hold a calendar: iMIP's
@@ -457,7 +469,7 @@ fn is_calendar_part(mime_type: &str) -> bool {
     mime_type == "text/calendar" || mime_type == "application/ics"
 }
 
-fn invitation_of(content: &Message<'_>) -> Option<Invitation> {
+fn invitation_of(content: &Message<'_>, declared: Declared<'_>) -> Option<Invitation> {
     let mut parts = Vec::new();
     number(entities(content.root()), "", false, &mut parts);
     parts
@@ -467,7 +479,14 @@ fn invitation_of(content: &Message<'_>) -> Option<Invitation> {
             let method = part
                 .content_type()
                 .and_then(|content_type| content_type.attribute("method"));
-            ical::read(&part.decoded(), method)
+            // Unfolded first: a fold may stand inside a character.
+            let bytes = ical::unfold(&part.decoded());
+            // Calendars are UTF-8 unless declared otherwise (RFC 5545 section
+            // 3.1.4), and programs that write one leave the mail's default
+            // label on it.
+            let charset =
+                charset_of(part).filter(|label| !charsets::is_mislabeled_utf8(label, &bytes));
+            ical::read(decode_in(charset, &bytes, declared).as_bytes(), method)
         })
 }
 
@@ -630,6 +649,16 @@ pub fn body_sections(structure: &Structure) -> Vec<String> {
         .collect()
 }
 
+/// Whether the message `structure` describes holds a TNEF container
+/// (`winmail.dat`): what is in it, its text included, is known only once it is
+/// downloaded.
+pub(crate) fn holds_container(structure: &Structure) -> bool {
+    let skeleton = skeleton(structure, &|_| None);
+    PARSER
+        .parse(&skeleton)
+        .is_some_and(|message| files(&message).iter().any(|(_, part)| tnef_part(part)))
+}
+
 /// A message's content when only its structure and some of its parts were
 /// downloaded.
 ///
@@ -755,14 +784,10 @@ fn assemble(
     content: &Message<'_>,
     whole: bool,
 ) -> MessageBody {
-    let (shown, pasted) = shown_texts(content, whole);
-    let mut text = join(shown.into_iter());
-    let mut html = join(
-        content
-            .html_body()
-            .filter(|part| matches!(part.kind(), PartKind::Html))
-            .filter_map(|part| text_of(&part)),
-    );
+    let declared = || declared_charsets(head, content);
+    let (shown, pasted) = shown_texts(content, whole, &declared);
+    let mut text = join(shown.iter().map(|(_, text)| text));
+    let mut html = shown_html(content, &shown, &declared);
     let numbered = files(content);
     let streams: Vec<Option<Cow<'_, [u8]>>> = numbered
         .iter()
@@ -786,7 +811,7 @@ fn assemble(
             .clone()
             .or_else(|| html.as_deref().map(html_to_text));
     }
-    let mut attachments = attachments(numbered, &containers, html.as_deref());
+    let mut attachments = attachments(numbered, &containers, html.as_deref(), &declared);
     for (section, files) in pasted {
         attachments.extend(files.iter().enumerate().map(|(index, file)| Attachment {
             part: PartId(format!("{section}.{}", index + 1)),
@@ -799,7 +824,7 @@ fn assemble(
         }));
     }
     let report = report::read(content).map(Box::new);
-    let invitation = invitation_of(content).map(Box::new);
+    let invitation = invitation_of(content, &declared).map(Box::new);
     let Some(head) = head else {
         return MessageBody {
             text,
@@ -810,6 +835,11 @@ fn assemble(
             ..empty_body(id)
         };
     };
+    let readable = readable_head(head, &declared);
+    let reread = readable
+        .as_deref()
+        .and_then(|block| PARSER.parse_headers(block));
+    let head = reread.as_ref().unwrap_or(head);
     let headers = head.headers();
     MessageBody {
         id,
@@ -864,14 +894,75 @@ pub fn empty_body(id: MessageId) -> MessageBody {
     }
 }
 
+/// The charsets the parts of `content` declare, then those of the encoded
+/// words in the header block of `head`: what text that declares none may be in.
+fn declared_charsets(head: Option<&Message<'_>>, content: &Message<'_>) -> Vec<Charset> {
+    let mut parts = Vec::new();
+    number(entities(content.root()), "", false, &mut parts);
+    let mut charsets: Vec<Charset> = parts
+        .iter()
+        .filter_map(|(_, part)| charset_of(part))
+        .filter_map(charsets::legacy)
+        .collect();
+    if let Some(head) = head {
+        charsets.extend(charsets::in_words(head.root_part().raw_headers()));
+    }
+    charsets
+}
+
+/// The header block of `message` in UTF-8, when it has raw bytes in another
+/// charset (RFC 5322 allows none, old clients send them): `mail-parser` would
+/// read those as replacement characters.
+fn readable_head(message: &Message<'_>, declared: Declared<'_>) -> Option<Vec<u8>> {
+    charsets::utf8_headers(message.root_part().raw_headers(), declared).map(String::into_bytes)
+}
+
 /// The files pasted into a message's text as encoded blocks, by the section
 /// of the part that held them.
 type Pasted = Vec<(String, Vec<encoded::Found>)>;
 
+/// The parts of the text body as text.
+type Shown<'m> = Vec<(mail_parser::PartId, Cow<'m, str>)>;
+
+/// The HTML body: its HTML parts and, in the order of RFC 8621 `htmlBody`,
+/// the plain text parts shown beside them (a list's footer, a note above a
+/// forwarded page). `None` when no part is HTML.
+fn shown_html(content: &Message<'_>, shown: &Shown<'_>, declared: Declared<'_>) -> Option<String> {
+    let is_html = |part: &MessagePart<'_>| matches!(part.kind(), PartKind::Html);
+    if !content.html_body().any(|part| is_html(&part)) {
+        return None;
+    }
+    join(content.html_body().filter_map(|part| {
+        if is_html(&part) {
+            return text_of(&part, declared);
+        }
+        // As the text body has it: without the files pasted into it.
+        let text = match shown.iter().find(|(id, _)| *id == part.id()) {
+            Some((_, text)) => Cow::Borrowed(text.as_ref()),
+            None => shown_text(part, declared)?,
+        };
+        Some(Cow::Owned(text_as_html(&text)))
+    }))
+}
+
+/// Plain text as a block of an HTML body, its line breaks kept; empty when
+/// the text is blank.
+pub fn text_as_html(text: &str) -> String {
+    let text = text.trim_matches(['\r', '\n']);
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    format!("<div style=\"white-space:pre-wrap\">{}</div>", escape(text))
+}
+
 /// The parts of the text body as text, and, for a whole message, the files
 /// pasted into them as encoded blocks, by the section of the part that held
 /// them. The blocks are not part of the text.
-fn shown_texts<'m>(content: &'m Message<'_>, whole: bool) -> (Vec<Cow<'m, str>>, Pasted) {
+fn shown_texts<'m>(
+    content: &'m Message<'_>,
+    whole: bool,
+    declared: Declared<'_>,
+) -> (Shown<'m>, Pasted) {
     let mut sections = Vec::new();
     if whole {
         number(entities(content.root()), "", false, &mut sections);
@@ -884,22 +975,22 @@ fn shown_texts<'m>(content: &'m Message<'_>, whole: bool) -> (Vec<Cow<'m, str>>,
             && let Some(extracted) = encoded::extract(&part.decoded())
             && let Some((section, _)) = sections.iter().find(|(_, held)| held.id() == part.id())
         {
-            let text = text_in_charset(&part, &extracted.rest);
-            texts.push(flowed_text(&part, Cow::Owned(text)));
+            let text = decode_in(charset_of(&part), &extracted.rest, declared);
+            texts.push((part.id(), flowed_text(&part, Cow::Owned(text))));
             pasted.push((section.clone(), extracted.files));
             continue;
         }
-        texts.extend(shown_text(part));
+        texts.extend(shown_text(part, declared).map(|text| (part.id(), text)));
     }
     (texts, pasted)
 }
 
 /// A part of the text body as text: HTML converted, and `format=flowed` text
 /// (RFC 3676) joined again into the lines its writer meant.
-fn shown_text<'m>(part: MessagePart<'m>) -> Option<Cow<'m, str>> {
+fn shown_text<'m>(part: MessagePart<'m>, declared: Declared<'_>) -> Option<Cow<'m, str>> {
     match part.kind() {
-        PartKind::Text => Some(flowed_text(&part, text_of(&part)?)),
-        PartKind::Html => text_of(&part).map(|html| Cow::Owned(html_to_text(&html))),
+        PartKind::Text => Some(flowed_text(&part, text_of(&part, declared)?)),
+        PartKind::Html => text_of(&part, declared).map(|html| Cow::Owned(html_to_text(&html))),
         _ => None,
     }
 }
@@ -912,37 +1003,41 @@ fn flowed_text<'m>(part: &MessagePart<'m>, text: Cow<'m, str>) -> Cow<'m, str> {
     }
 }
 
-/// `bytes` as text in the charset `part` declares.
+/// `bytes` as text in the charset a part declares; when that is missing or
+/// unknown and they are not UTF-8, in the one they name or look like.
 pub fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
-    if let Some(label) = charset {
-        if let Some(text) = charsets::decode(label, bytes) {
-            return text;
-        }
-        if let Some(charset) = Charset::from_label(label.as_bytes()) {
-            return charset.decode_checked(bytes).0.into_owned();
-        }
-    }
-    String::from_utf8_lossy(bytes).into_owned()
+    decode_in(charset, bytes, &Vec::new)
 }
 
-fn text_in_charset(part: &MessagePart<'_>, bytes: &[u8]) -> String {
-    let label = part
-        .content_type()
-        .and_then(|content_type| content_type.attribute("charset"));
-    decode_charset(label, bytes)
+/// [`decode_charset`] for text of a message that declares the charsets
+/// `declared` elsewhere.
+fn decode_in(charset: Option<&str>, bytes: &[u8], declared: Declared<'_>) -> String {
+    charset
+        .and_then(|label| charsets::decode_label(label, bytes))
+        .or_else(|| charsets::undeclared(bytes, declared))
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// The text of a text or HTML part. `mail-parser` reads every charset but
-/// ISO-2022-KR and HZ-GB-2312, which [`charsets`] reads.
-fn text_of<'m>(part: &MessagePart<'m>) -> Option<Cow<'m, str>> {
-    if let Some(label) = part
-        .content_type()
-        .and_then(|content_type| content_type.attribute("charset"))
-        && let Some(text) = charsets::decode(label, &part.decoded())
-    {
-        return Some(Cow::Owned(text));
+/// The `charset` parameter of `part`.
+fn charset_of<'m>(part: &MessagePart<'m>) -> Option<&'m str> {
+    part.content_type()?.attribute("charset")
+}
+
+/// The text of a text or HTML part. `mail-parser` reads the charsets it knows;
+/// ISO-2022-KR, HZ-GB-2312 and text that declares none are for [`charsets`].
+fn text_of<'m>(part: &MessagePart<'m>, declared: Declared<'_>) -> Option<Cow<'m, str>> {
+    if !part.is_text() {
+        return None;
     }
-    part.text()
+    let read = match charset_of(part) {
+        Some(label) if Charset::from_label(label.as_bytes()).is_some() => {
+            charsets::decode(label, &part.decoded())
+        }
+        label => label
+            .and_then(|label| charsets::decode(label, &part.decoded()))
+            .or_else(|| charsets::undeclared(&part.decoded(), declared)),
+    };
+    read.map(Cow::Owned).or_else(|| part.text())
 }
 
 /// For a `format=flowed` part, whether it is also `delsp=yes`; `None` for
@@ -981,6 +1076,7 @@ fn attachments(
     numbered: Vec<(String, MessagePart<'_>)>,
     containers: &[Option<tnef::Tnef<'_>>],
     html: Option<&str>,
+    declared: Declared<'_>,
 ) -> Vec<Attachment> {
     let has_ids = numbered.iter().any(|(_, part)| part.content_id().is_some())
         || containers
@@ -1021,11 +1117,7 @@ fn attachments(
         });
         attachments.push(Attachment {
             part: PartId(section),
-            name: part
-                .attachment_name()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned),
+            name: file_name(&part, declared),
             mime_type: mime_type(&part),
             size: u64::try_from(part.decoded_len()).unwrap_or(u64::MAX),
             content_id: content_id.map(str::to_owned),
@@ -1035,6 +1127,29 @@ fn attachments(
         attachments.extend(contained);
     }
     attachments
+}
+
+/// The name of the file `part` is. Its header block is read again when
+/// `mail-parser` cannot read the name as sent: raw bytes in a charset that is
+/// not UTF-8, or encoded words split inside a character.
+fn file_name(part: &MessagePart<'_>, declared: Declared<'_>) -> Option<String> {
+    let trimmed = |name: Option<&str>| {
+        name.map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    let headers = part.raw_headers();
+    let utf8 = charsets::utf8_headers(headers, declared);
+    let joined = utf8
+        .as_deref()
+        .or_else(|| std::str::from_utf8(headers).ok())
+        .and_then(charsets::join_words);
+    if let Some(headers) = joined.or(utf8)
+        && let Some(reread) = PARSER.parse_headers(&headers)
+    {
+        return trimmed(reread.root_part().attachment_name());
+    }
+    trimmed(part.attachment_name())
 }
 
 /// `type/subtype` in lowercase; `application/octet-stream` for a part with
@@ -2481,6 +2596,229 @@ mod tests {
         let body = body(MessageId::new(1), &raw);
         assert_eq!(body.text.as_deref().map(str::trim), Some("你好"));
         assert_eq!(body.html, None);
+    }
+
+    /// "会议通知" and "请各位同事准时参加今天下午的会议" in GBK.
+    const NOTICE: &[u8] = b"\xBB\xE1\xD2\xE9\xCD\xA8\xD6\xAA";
+    const LINE: &[u8] = b"\xC7\xEB\xB8\xF7\xCE\xBB\xCD\xAC\xCA\xC2\xD7\xBC\xCA\xB1\xB2\xCE\xBC\xD3\xBD\xF1\xCC\xEC\xCF\xC2\xCE\xE7\xB5\xC4\xBB\xE1\xD2\xE9";
+
+    #[test]
+    fn body_guesses_the_charset_of_text_that_declares_none() {
+        for content_type in ["text/plain", "text/plain; charset=x-unknown"] {
+            let raw = [
+                format!("Content-Type: {content_type}\r\n\r\n").as_bytes(),
+                LINE,
+            ]
+            .concat();
+            assert_eq!(
+                body(MessageId::new(1), &raw).text.as_deref(),
+                Some("请各位同事准时参加今天下午的会议"),
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_reads_html_in_the_charset_of_its_meta_tag_before_any_other() {
+        // "日本" in Shift_JIS, beside a part in Big5.
+        let raw = [
+            &b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+               Content-Type: text/plain; charset=big5\r\n\r\nhi\r\n--b\r\n\
+               Content-Type: text/html\r\n\r\n<meta charset=\"shift_jis\"><p>"[..],
+            b"\x93\xFA\x96\x7B",
+            b"</p>\r\n--b--\r\n",
+        ]
+        .concat();
+        let html = body(MessageId::new(1), &raw).html.unwrap();
+        assert!(html.contains("<p>日本</p>"), "{html}");
+    }
+
+    #[test]
+    fn body_reads_undeclared_text_in_the_charset_of_another_part() {
+        // "中文" in Big5: too short to tell from GBK.
+        let raw = [
+            &b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+               Content-Type: text/plain; charset=big5\r\n\r\nhi\r\n--b\r\n\
+               Content-Type: text/plain\r\n\r\n"[..],
+            b"\xA4\xA4\xA4\xE5",
+            b"\r\n--b--\r\n",
+        ]
+        .concat();
+        let text = body(MessageId::new(1), &raw).text.unwrap();
+        assert!(text.contains("中文"), "{text}");
+    }
+
+    #[test]
+    fn headers_with_raw_bytes_are_read_in_the_charset_of_the_message() {
+        let mut raw = b"From: \"\xC4\xE3\xBA\xC3\" <a@example.com>\r\nCc: \xC4\xE3\xBA\xC3 <c@example.com>\r\nSubject: ".to_vec();
+        raw.extend_from_slice(NOTICE);
+        raw.extend_from_slice(
+            b"\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\
+              X-Note: =?gb2312?B?xOM=?=\r\n\r\n--b\r\n\
+              Content-Type: text/plain; charset=gbk\r\n\r\nhi\r\n--b\r\n\
+              Content-Type: application/octet-stream\r\n\
+              Content-Disposition: attachment; filename=\"\xB1\xA8\xB8\xE6.docx\"\r\n\r\nx\r\n--b--\r\n",
+        );
+        let listing = listing(&raw);
+        assert_eq!(listing.subject, "会议通知");
+        assert_eq!(listing.from, Some(mailbox(Some("你好"), "a@example.com")));
+        assert_eq!(listing.cc, [mailbox(Some("你好"), "c@example.com")]);
+        assert_eq!(header_fields(&raw).cc, listing.cc);
+        let body = body(MessageId::new(1), &raw);
+        assert_eq!(body.cc, listing.cc);
+        assert_eq!(body.attachments[0].name.as_deref(), Some("报告.docx"));
+    }
+
+    #[test]
+    fn headers_with_raw_bytes_are_not_read_in_the_latin_1_of_an_english_part() {
+        let raw = [
+            &b"Subject: "[..],
+            NOTICE,
+            b"\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+              Content-Type: text/plain; charset=iso-8859-1\r\n\r\nhi\r\n--b\r\n\
+              Content-Type: application/octet-stream\r\n\
+              Content-Disposition: attachment; filename=\"",
+            NOTICE,
+            b".docx\"\r\n\r\nx\r\n--b--\r\n",
+        ]
+        .concat();
+        assert_eq!(listing(&raw).subject, "会议通知");
+        assert_eq!(
+            body(MessageId::new(1), &raw).attachments[0].name.as_deref(),
+            Some("会议通知.docx")
+        );
+    }
+
+    #[test]
+    fn a_raw_subject_is_read_without_any_declaration() {
+        let raw = [&b"Subject: "[..], LINE, b"\r\n\r\n"].concat();
+        assert_eq!(listing(&raw).subject, "请各位同事准时参加今天下午的会议");
+    }
+
+    #[test]
+    fn a_file_name_split_inside_a_character_is_joined() {
+        // "报告.docx": the second character has a byte in each word.
+        for separator in [" ", "\r\n "] {
+            let raw = top(
+                "",
+                &entity(
+                    &[
+                        "Content-Type: application/octet-stream",
+                        &format!(
+                            "Content-Disposition: attachment; filename=\"=?GB2312?B?sai4?={separator}=?GB2312?B?5i5kb2N4?=\""
+                        ),
+                    ],
+                    "x",
+                ),
+            );
+            assert_eq!(
+                body(MessageId::new(1), &raw).attachments[0].name.as_deref(),
+                Some("报告.docx")
+            );
+        }
+    }
+
+    #[test]
+    fn an_invitation_is_read_in_the_charset_of_its_part() {
+        // The summary "会议通知" is folded inside its second character.
+        let raw = [
+            &b"Content-Type: text/calendar; charset=gb2312; method=REQUEST\r\n\r\n\
+               BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:1@example.com\r\n\
+               DTSTART:20260708T100000Z\r\nSUMMARY:"[..],
+            &NOTICE[..3],
+            b"\r\n ",
+            &NOTICE[3..],
+            b"\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        ]
+        .concat();
+        let invitation = invitation(&raw).unwrap();
+        assert_eq!(invitation.summary.as_deref(), Some("会议通知"));
+        assert_eq!(
+            body(MessageId::new(1), &raw).invitation.as_deref(),
+            Some(&invitation)
+        );
+    }
+
+    #[test]
+    fn an_invitation_in_utf8_is_read_as_such_under_a_single_byte_label() {
+        let summary = |charset: &str, summary: &[u8]| {
+            let raw = [
+                format!(
+                    "Content-Type: text/calendar; charset={charset}; method=REQUEST\r\n\r\n\
+                     BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1@example.com\r\n\
+                     DTSTART:20260708T100000Z\r\nSUMMARY:"
+                )
+                .as_bytes(),
+                summary,
+                b"\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            ]
+            .concat();
+            invitation(&raw).unwrap().summary.unwrap()
+        };
+        for charset in ["us-ascii", "iso-8859-1", "windows-1251"] {
+            assert_eq!(summary(charset, "会议 é".as_bytes()), "会议 é", "{charset}");
+        }
+        // Not UTF-8: the label holds.
+        assert_eq!(summary("iso-8859-1", b"Caf\xE9"), "Café");
+        // 7-bit charsets are valid UTF-8 and still need their label.
+        assert_eq!(summary("iso-2022-jp", b"\x1b$BF|K\\\x1b(B"), "日本");
+        assert_eq!(summary("hz-gb-2312", b"~{VPND~}"), "中文");
+        assert_eq!(
+            summary("iso-2022-kr", b"\x1b$)C\x0e\x47\x51\x31\x39\x3E\x6E\x0f"),
+            "한국어"
+        );
+    }
+
+    #[test]
+    fn plain_text_beside_html_is_part_of_the_html_body_in_order() {
+        let alternative = multipart(
+            "alternative",
+            "a",
+            &[
+                text("text/plain", "Hello"),
+                text("text/html", "<p>Hello</p>"),
+            ],
+        );
+        let html = |content: &str| body(MessageId::new(1), &top("", content)).html.unwrap();
+        assert_eq!(html(&alternative), "<p>Hello</p>");
+        assert_eq!(
+            html(&multipart(
+                "mixed",
+                "m",
+                &[alternative, text("text/plain", "-- \r\nList <l@x> & co")],
+            )),
+            "<p>Hello</p>\n\n<div style=\"white-space:pre-wrap\">-- \r\nList &lt;l@x&gt; &amp; co</div>"
+        );
+        assert_eq!(
+            html(&multipart(
+                "mixed",
+                "m",
+                &[
+                    text(
+                        "text/plain",
+                        "Note\r\nbegin 644 a.txt\r\n\"86D \r\n`\r\nend\r\n"
+                    ),
+                    text("text/html", "<p>Page</p>")
+                ],
+            )),
+            "<div style=\"white-space:pre-wrap\">Note</div>\n\n<p>Page</p>"
+        );
+        // Text alone makes no HTML body.
+        assert_eq!(
+            body(
+                MessageId::new(1),
+                &top(
+                    "",
+                    &multipart(
+                        "mixed",
+                        "m",
+                        &[text("text/plain", "a"), text("text/plain", "b")]
+                    )
+                )
+            )
+            .html,
+            None
+        );
     }
 
     #[test]

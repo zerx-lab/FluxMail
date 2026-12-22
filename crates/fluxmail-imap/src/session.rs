@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    AppendMessage, Appended, BodyPart, CatenatePart, CopyUid, FlagState, FlagUpdate, IdleOutcome,
-    Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace, Namespaces,
-    Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind,
+    AppendMessage, Appended, BodyPart, CatenatePart, CopyUid, FlagState, FlagUpdate, FlagsLeft,
+    IdleOutcome, Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace,
+    Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind,
     RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess,
 };
 use fluxmail_proto::{
@@ -180,12 +180,7 @@ impl ImapSession {
             }
         }
         if capabilities.has("ID") {
-            match self.exec(&Command::new(IDENTIFY)) {
-                Err(error) if error.kind == RemoteErrorKind::Protocol => {}
-                outcome => {
-                    outcome?;
-                }
-            }
+            self.exchange(&Command::new(IDENTIFY))?;
         }
         let mut enable = Vec::new();
         if capabilities.has("IMAP4rev2") {
@@ -285,6 +280,12 @@ so mailbox names cannot be exchanged with it",
             }
             Err(error) => Err(self.failed(error)),
         }
+    }
+
+    /// Whether `error` is the server's answer to one command only: it
+    /// refused it or put it off, and takes the next one.
+    fn spares_others(&self, error: &RemoteError) -> bool {
+        self.check_open().is_ok() && (error.is_refusal() || error.kind == RemoteErrorKind::Deferred)
     }
 
     /// Sends `command` and returns its answer when the server said `OK`.
@@ -566,7 +567,12 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
     /// the keywords that are not flags (`\...`) and not reserved control
     /// keywords. `IMPORTANT` is Gmail's `\Important` label, so a keyword
     /// read from that system label is written back as the same label.
-    fn store_labels(&mut self, updates: &[FlagUpdate]) -> Result<(), RemoteError> {
+    /// Returns the commands that failed, as [`FlagsLeft::failed`].
+    fn store_labels(
+        &mut self,
+        updates: &[FlagUpdate],
+    ) -> Result<Vec<(Vec<Uid>, RemoteError)>, RemoteError> {
+        let mut failed = Vec::new();
         let mut groups: BTreeMap<(Vec<String>, Vec<String>), Vec<Uid>> = BTreeMap::new();
         for update in updates {
             let labels = |names: &[String]| {
@@ -612,10 +618,48 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
                             .arg(&format!("{operation} ({names})"))
                     })
                     .collect();
-                self.exec_all(&commands)?;
+                match self.exec_all(&commands) {
+                    Ok(_) => {}
+                    Err(error) if self.spares_others(&error) => {
+                        failed.push((uids, error));
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
-        Ok(())
+        Ok(failed)
+    }
+
+    /// Carries out one batch of [`store_flags`](MailSession::store_flags),
+    /// adding the flags `add`: the uids the server refused because they
+    /// changed since.
+    fn store_batch(
+        &mut self,
+        batch: &store::Batch,
+        add: &[String],
+    ) -> Result<Vec<Uid>, RemoteError> {
+        let unchanged = batch.unchanged_since.filter(|_| self.features.condstore);
+        if batch.remove.is_empty() {
+            return self.store_operation(&batch.uids, "+FLAGS.SILENT", add, unchanged);
+        }
+        // Clearing goes first and carries the condition; what the server
+        // refused is left alone by the adding that follows, which would fail
+        // the same way after the clearing changed the message.
+        let skipped =
+            self.store_operation(&batch.uids, "-FLAGS.SILENT", &batch.remove, unchanged)?;
+        if !add.is_empty() {
+            let targets: Vec<Uid> = batch
+                .uids
+                .iter()
+                .copied()
+                .filter(|uid| !skipped.contains(uid))
+                .collect();
+            if !targets.is_empty() {
+                self.store_operation(&targets, "+FLAGS.SILENT", add, None)?;
+            }
+        }
+        Ok(skipped)
     }
 
     /// Marks and expunges only the requested UIDs. The caller has made sure
@@ -747,11 +791,12 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
                 } else {
                     &fetch.body
                 };
-                let data = found
-                    .iter()
-                    .find(|(have, _)| *have == section)
-                    .and_then(|(_, data)| data.as_deref());
-                *content = data.map(|data| {
+                // A line without the section only reports other news of the
+                // message, such as a flag another client set meanwhile.
+                let Some((_, data)) = found.iter().find(|(have, _)| *have == section) else {
+                    continue;
+                };
+                *content = data.as_deref().map(|data| {
                     if *by_server {
                         data.to_vec()
                     } else {
@@ -781,8 +826,7 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
 
     /// What the `PERMANENTFLAGS` code of a `SELECT` answer says.
     fn permanent_of(answer: &Answer) -> Option<Permanent> {
-        answer
-            .untagged
+        mailbox::of_selected(answer)
             .iter()
             .find_map(|line| match response::parse(line) {
                 Some(Response::State(completion)) => match completion.code {
@@ -874,7 +918,7 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
     ) -> Result<(), RemoteError> {
         if let Some(mut listed) = listed {
             for mailbox in mailboxes.iter_mut().filter(|mailbox| mailbox.selectable) {
-                mailbox.color = listed.remove(&mailbox.remote).flatten();
+                mailbox.color = listed.remove(mailbox::key(&mailbox.remote)).flatten();
             }
             return Ok(());
         }
@@ -911,6 +955,13 @@ fn header_is_utf8(raw: &[u8]) -> bool {
         .is_some_and(|header| !header.is_ascii())
 }
 
+/// A `Message-ID` as a header search takes it. The search matches a
+/// substring: the bracketed id, quoted. `None` for an id that a quoted
+/// string cannot carry, which is not searched for.
+fn quoted_id(id: &str) -> Option<String> {
+    (id.is_ascii() && !id.contains(['"', '\\', '\r', '\n'])).then(|| format!("\"<{id}>\""))
+}
+
 impl MailSession for ImapSession {
     fn features(&self) -> SessionFeatures {
         self.features
@@ -936,12 +987,11 @@ impl MailSession for ImapSession {
         }
         // What the list itself carried (LIST-METADATA, LIST-MYRIGHTS) is not
         // asked for again mailbox by mailbox.
-        let utf8 = self.utf8_mailboxes();
         let rights = (self.features.list_myrights && self.features.acl)
-            .then(|| listed.as_ref().map(|answer| listed_rights(answer, utf8)))
+            .then(|| listed.as_ref().map(listed_rights))
             .flatten();
         let colors = (self.features.list_metadata && self.features.metadata)
-            .then(|| listed.as_ref().map(|answer| listed_colors(answer, utf8)))
+            .then(|| listed.as_ref().map(listed_colors))
             .flatten();
         if self.features.namespace {
             self.mark_shared(&mut mailboxes, rights)?;
@@ -1151,14 +1201,20 @@ impl MailSession for ImapSession {
         Ok(expand(&self.search_range(&uids)?))
     }
 
+    fn search_message_id(&mut self, message_id: &str) -> Result<Vec<Uid>, RemoteError> {
+        let Some(value) = quoted_id(message_id) else {
+            return Ok(Vec::new());
+        };
+        let command = Command::new("UID SEARCH")
+            .arg("HEADER")
+            .arg("Message-ID")
+            .arg(&value);
+        let answer = self.exec(&command)?;
+        Ok(expand(&Self::ranges_of(&answer)))
+    }
+
     fn search_thread(&mut self, message_ids: &[String]) -> Result<Vec<Uid>, RemoteError> {
-        // A header search matches a substring: the bracketed id, quoted.
-        // Ids that a quoted string cannot carry are not searched for.
-        let values: Vec<String> = message_ids
-            .iter()
-            .filter(|id| id.is_ascii() && !id.contains(['"', '\\', '\r', '\n']))
-            .map(|id| format!("\"<{id}>\""))
-            .collect();
+        let values: Vec<String> = message_ids.iter().filter_map(|id| quoted_id(id)).collect();
         if values.is_empty() {
             return Ok(Vec::new());
         }
@@ -1378,13 +1434,13 @@ impl MailSession for ImapSession {
         Ok(whole.map(|data| fluxmail_engine::cut(data, offset, length)))
     }
 
-    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
-        let mut refused = Vec::new();
+    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<FlagsLeft, RemoteError> {
+        let mut left = FlagsLeft::default();
         // Gmail keeps its labels apart from the flags: they are written with
         // `X-GM-LABELS`, and the rest goes as flags.
         let plain: Vec<FlagUpdate>;
         let updates = if self.features.gmail {
-            self.store_labels(updates)?;
+            left.failed = self.store_labels(updates)?;
             plain = updates
                 .iter()
                 .map(|update| {
@@ -1405,37 +1461,17 @@ impl MailSession for ImapSession {
             if add.is_empty() && batch.remove.is_empty() {
                 continue;
             }
-            let unchanged = batch.unchanged_since.filter(|_| self.features.condstore);
-            if batch.remove.is_empty() {
-                refused.extend(self.store_operation(
-                    &batch.uids,
-                    "+FLAGS.SILENT",
-                    &add,
-                    unchanged,
-                )?);
-                continue;
-            }
-            // Clearing goes first and carries the condition; what the
-            // server refused is left alone by the adding that follows, which
-            // would fail the same way after the clearing changed the message.
-            let skipped =
-                self.store_operation(&batch.uids, "-FLAGS.SILENT", &batch.remove, unchanged)?;
-            if !add.is_empty() {
-                let targets: Vec<Uid> = batch
-                    .uids
-                    .iter()
-                    .copied()
-                    .filter(|uid| !skipped.contains(uid))
-                    .collect();
-                if !targets.is_empty() {
-                    self.store_operation(&targets, "+FLAGS.SILENT", &add, None)?;
+            match self.store_batch(&batch, &add) {
+                Ok(changed) => left.changed.extend(changed),
+                Err(error) if self.spares_others(&error) => {
+                    left.failed.push((batch.uids, error));
                 }
+                Err(error) => return Err(error),
             }
-            refused.extend(skipped);
         }
-        refused.sort_unstable();
-        refused.dedup();
-        Ok(refused)
+        left.changed.sort_unstable();
+        left.changed.dedup();
+        Ok(left)
     }
 
     fn set_quota(&mut self, root: &str, limits: &[QuotaLimit]) -> Result<(), RemoteError> {
@@ -1466,11 +1502,7 @@ impl MailSession for ImapSession {
         if !self.features.multisearch || !self.features.esearch || remotes.is_empty() {
             return Ok(None);
         }
-        let names: Vec<String> = remotes
-            .iter()
-            .map(|remote| self.server_name(remote))
-            .collect();
-        let search = search::command_in(criteria, self.features, &names)?;
+        let search = search::command_in(criteria, self.features, remotes)?;
         if search.attachments.is_some() {
             // A filter the server cannot apply runs on each mailbox's hits.
             return Ok(None);
@@ -1485,10 +1517,10 @@ impl MailSession for ImapSession {
             let (Some(name), Some(uid_validity)) = (data.mailbox, data.uid_validity) else {
                 continue;
             };
-            let Some(remote) = names
+            let Some(remote) = remotes
                 .iter()
-                .zip(remotes)
-                .find_map(|(sent, remote)| (*sent == name).then(|| remote.clone()))
+                .find(|remote| mailbox::key(remote) == mailbox::key(&name))
+                .cloned()
             else {
                 continue;
             };
@@ -1886,31 +1918,33 @@ impl MailSession for ImapSession {
             }
         };
 
+        // What came ahead of the go-ahead is news as well, and the server
+        // will not repeat it. Only a count that is known already is none.
+        let known = self.selected.as_ref().and_then(|selected| selected.exists);
+        let mut changed = untagged.iter().any(|line| match response::parse(line) {
+            Some(Response::Exists(count)) => known != Some(count),
+            Some(answer) => is_change(&answer),
+            None => false,
+        });
+        let mut hung_up = false;
         // The wire enforces `timeout` across servers' keepalive lines.
         self.client
             .begin_wait(timeout)
             .map_err(|e| self.failed(e))?;
-        let mut changed = false;
-        let mut hung_up = false;
         let waited = loop {
+            if changed || hung_up {
+                break Ok(());
+            }
             match self.client.read_until_deadline() {
                 Ok(Some(line)) => {
                     match response::parse(&line) {
-                        Some(
-                            Response::Exists(_)
-                            | Response::Expunge
-                            | Response::Fetch(_)
-                            | Response::Vanished { .. },
-                        ) => changed = true,
                         Some(Response::State(completion)) if completion.status == Status::Bye => {
                             hung_up = true;
                         }
-                        _ => {}
+                        Some(answer) => changed = is_change(&answer),
+                        None => {}
                     }
                     untagged.push(line);
-                    if changed || hung_up {
-                        break Ok(());
-                    }
                 }
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),
@@ -2344,7 +2378,8 @@ impl ImapSession {
 
     /// The bytes a ranged `FETCH` of `section` returned for `uid`: empty
     /// when the range lies past the end of the part, `None` when the server
-    /// has no such message.
+    /// has no such message. An answer without the section only reports other
+    /// news of the message, such as a flag another client set meanwhile.
     fn ranged(answer: &Answer, uid: Uid, section: &str, binary: bool) -> Option<Vec<u8>> {
         let section = section.to_ascii_uppercase();
         answer.untagged.iter().find_map(|line| {
@@ -2355,14 +2390,8 @@ impl ImapSession {
                 return None;
             }
             let found = if binary { &fetch.binary } else { &fetch.body };
-            Some(
-                found
-                    .iter()
-                    .find(|(have, _)| *have == section)
-                    .and_then(|(_, data)| data.as_deref())
-                    .map(<[u8]>::to_vec)
-                    .unwrap_or_default(),
-            )
+            let (_, data) = found.iter().find(|(have, _)| *have == section)?;
+            Some(data.as_deref().map(<[u8]>::to_vec).unwrap_or_default())
         })
     }
 
@@ -2401,7 +2430,7 @@ impl ImapSession {
                 .iter_mut()
                 .filter(|mailbox| mailbox.shared && mailbox.selectable)
             {
-                mailbox.rights = listed.get(&mailbox.remote).copied();
+                mailbox.rights = listed.get(mailbox::key(&mailbox.remote)).copied();
             }
             return Ok(());
         }
@@ -2435,15 +2464,23 @@ impl ImapSession {
     }
 }
 
+/// Whether an untagged answer reports a change in the selected mailbox.
+fn is_change(answer: &Response<'_>) -> bool {
+    matches!(
+        answer,
+        Response::Exists(_) | Response::Expunge | Response::Fetch(_) | Response::Vanished { .. }
+    )
+}
+
 /// The rights the `MYRIGHTS` answers of a `LIST ... RETURN (MYRIGHTS)` carry
-/// (RFC 8440), by the mailbox's name.
-fn listed_rights(answer: &Answer, utf8: bool) -> HashMap<String, MailboxRights> {
+/// (RFC 8440), by the [`key`](mailbox::key) of the mailbox.
+fn listed_rights(answer: &Answer) -> HashMap<String, MailboxRights> {
     answer
         .untagged
         .iter()
         .filter_map(|line| match response::parse(line) {
             Some(Response::MyRights { mailbox, rights }) => Some((
-                listed_name(mailbox, utf8),
+                mailbox::key(&mailbox).to_owned(),
                 MailboxRights::from_letters(&rights),
             )),
             _ => None,
@@ -2452,8 +2489,9 @@ fn listed_rights(answer: &Answer, utf8: bool) -> HashMap<String, MailboxRights> 
 }
 
 /// The color the `METADATA` answers of a `LIST ... RETURN (METADATA (...))`
-/// carry (RFC 9590), by the mailbox's name; `None` for a mailbox without one.
-fn listed_colors(answer: &Answer, utf8: bool) -> HashMap<String, Option<MailboxColor>> {
+/// carry (RFC 9590), by the [`key`](mailbox::key) of the mailbox; `None` for a
+/// mailbox without one.
+fn listed_colors(answer: &Answer) -> HashMap<String, Option<MailboxColor>> {
     let mut entries: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     for line in &answer.untagged {
         if let Some(Response::Metadata {
@@ -2462,7 +2500,7 @@ fn listed_colors(answer: &Answer, utf8: bool) -> HashMap<String, Option<MailboxC
         }) = response::parse(line)
         {
             entries
-                .entry(listed_name(mailbox, utf8))
+                .entry(mailbox::key(&mailbox).to_owned())
                 .or_default()
                 .extend(found);
         }
@@ -2471,11 +2509,6 @@ fn listed_colors(answer: &Answer, utf8: bool) -> HashMap<String, Option<MailboxC
         .into_iter()
         .map(|(mailbox, entries)| (mailbox, color_in(entries)))
         .collect()
-}
-
-/// A mailbox name as the answers of a `LIST` send it, as it is stored.
-fn listed_name(name: String, utf8: bool) -> String {
-    if utf8 { name } else { utf7::decode(&name) }
 }
 
 /// The color a `GETMETADATA` answer carries: FluxMail's own entry, else the

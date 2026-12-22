@@ -95,10 +95,11 @@ impl<'a> Body<'a> {
     }
 
     /// Writes the message as the text of a `DATA` command: a dot that
-    /// starts a line is doubled, and the end of data (`.` on a line of its
-    /// own) follows. The message is not copied: the stretches between dots
-    /// go to `out` as they are.
-    pub(crate) fn write_data(&self, out: &mut impl Write) -> io::Result<()> {
+    /// starts a line is doubled. The message is not copied: the stretches
+    /// between dots go to `out` as they are. Until the
+    /// [end of data](Self::end_of_data) follows, the server does not have
+    /// the message.
+    pub(crate) fn write_text(&self, out: &mut impl Write) -> io::Result<()> {
         let mut rest = self.as_bytes();
         // The message's first line has no line break before it, and still
         // must not start with a lone dot.
@@ -115,13 +116,16 @@ impl<'a> Body<'a> {
             out.write_all(b".")?;
             rest = tail;
         }
-        out.write_all(rest)?;
-        let end: &[u8] = if self.bytes.ends_with(b"\r\n") {
+        out.write_all(rest)
+    }
+
+    /// What ends the text of a `DATA` command: `.` on a line of its own.
+    pub(crate) fn end_of_data(&self) -> &'static [u8] {
+        if self.bytes.ends_with(b"\r\n") {
             b".\r\n"
         } else {
             b"\r\n.\r\n"
-        };
-        out.write_all(end)
+        }
     }
 }
 
@@ -150,7 +154,9 @@ mod tests {
 
     fn data(message: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        Body::new(message).write_data(&mut out).unwrap();
+        let body = Body::new(message);
+        body.write_text(&mut out).unwrap();
+        out.extend_from_slice(body.end_of_data());
         out
     }
 

@@ -200,16 +200,17 @@ fn usable_certificates(
                 {
                     continue;
                 }
+                // The log names no address: it may be a `Bcc` recipient's.
                 match shared
                     .crypto
                     .certificate_revocation(&material.public, &lookup)
                 {
                     Ok(crate::Revocation::Revoked(why)) => {
-                        log::warn!("a directory certificate for {address} {why}: skipped");
+                        log::warn!("skipped a directory certificate: it {why}");
                     }
                     Ok(_) => usable.push(material),
                     Err(error) => {
-                        log::warn!("cannot check a directory certificate for {address}: {error}");
+                        log::warn!("cannot check a directory certificate: {error}");
                         usable.push(material);
                     }
                 }

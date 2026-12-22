@@ -148,12 +148,10 @@ fn apply(
     }
     let placed = place(&**storage, ids)?;
     let count = placed.len();
+    let push = |account: AccountId| shared.push_flags(account);
     match target(&**storage, account, policy.action)? {
-        Some(to) => {
-            let push = |account: AccountId| shared.push_flags(account);
-            move_with(shared, &push, storage, placed, to, &FlagChange::default())?;
-        }
-        None => erase_placed(shared, storage, account, placed, true)?,
+        Some(to) => move_with(shared, &push, storage, placed, to, &FlagChange::default())?,
+        None => erase_placed(shared, &push, storage, account, placed, true)?,
     }
     Ok(count)
 }

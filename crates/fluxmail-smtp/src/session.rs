@@ -1,7 +1,7 @@
 //! One SMTP submission session: connecting, signing in, and the mail
 //! transactions that follow.
 
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::net::{IpAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +17,8 @@ use crate::auth;
 use crate::body::Body;
 use crate::capabilities::Capabilities;
 use crate::error::{
-    Stage, classify, from_connect, from_io, invalid, no_connection, protocol, refusal, status_of,
-    transaction_refusal, unsupported, url_refusal,
+    Stage, before_handoff, classify, from_connect, from_io, invalid, no_connection, protocol,
+    refusal, status_of, too_many_recipients, transaction_refusal, unsupported, url_refusal,
 };
 use crate::plan::Plan;
 use crate::reply::Reply;
@@ -40,6 +40,9 @@ pub(crate) struct SmtpSession {
     wire: Wire,
     link: Arc<Link>,
     capabilities: Capabilities,
+    /// How many recipients the server took before it refused the others for
+    /// their number: the limit it did not announce.
+    recipient_limit: Option<u32>,
     closed: bool,
 }
 
@@ -111,6 +114,7 @@ pub(crate) fn open(
         link: wire.link(),
         wire,
         capabilities,
+        recipient_limit: None,
         closed: false,
     })
 }
@@ -153,12 +157,16 @@ fn ehlo(wire: &mut Wire, name: &str) -> Result<Capabilities, RemoteError> {
 
 impl Submission for SmtpSession {
     fn features(&self) -> SubmissionFeatures {
-        self.capabilities.features()
+        let announced = self.capabilities.features();
+        SubmissionFeatures {
+            max_recipients: self.recipient_limit.or(announced.max_recipients),
+            ..announced
+        }
     }
 
     fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
         if self.closed {
-            return Err(no_connection("the session is closed"));
+            return Err(before_handoff(no_connection("the session is closed")));
         }
         let outcome = self.transact(envelope, message);
         self.settle(outcome)
@@ -171,7 +179,7 @@ impl Submission for SmtpSession {
         message: &[u8],
     ) -> Result<(), RemoteError> {
         if self.closed {
-            return Err(no_connection("the session is closed"));
+            return Err(before_handoff(no_connection("the session is closed")));
         }
         if !self.capabilities.burl_imap {
             return Err(unsupported("the server does not offer BURL with IMAP URLs"));
@@ -239,12 +247,7 @@ impl SmtpSession {
     fn transact(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
         let body = Body::new(message);
         let plan = Plan::new(envelope, &body, &self.capabilities, self.wire.encrypted())?;
-        let opening = if self.capabilities.pipelining {
-            self.open_pipelined(&plan, !self.capabilities.chunking)?
-        } else {
-            self.open_in_turn(&plan)?
-        };
-        self.check_opening(&plan, &opening)?;
+        let opening = self.open_transaction(&plan, !self.capabilities.chunking)?;
 
         if self.capabilities.chunking {
             self.send_chunks(&body)
@@ -266,16 +269,29 @@ impl SmtpSession {
     ) -> Result<(), RemoteError> {
         let body = Body::new(message);
         let plan = Plan::new(envelope, &body, &self.capabilities, self.wire.encrypted())?;
+        self.open_transaction(&plan, false)?;
+        self.hand_over(SmtpTransfer::Burl, |out, complete| {
+            *complete = true;
+            write!(out, "BURL {url} LAST\r\n")
+        })
+    }
+
+    /// Names the sender and the recipients, all of whom the server has to
+    /// take. `with_data` lets a server that pipelines have `DATA` along with
+    /// them.
+    fn open_transaction(
+        &mut self,
+        plan: &Plan<'_>,
+        with_data: bool,
+    ) -> Result<Opening, RemoteError> {
         let opening = if self.capabilities.pipelining {
-            self.open_pipelined(&plan, false)?
+            self.open_pipelined(plan, with_data)
         } else {
-            self.open_in_turn(&plan)?
-        };
-        self.check_opening(&plan, &opening)?;
-        let written = self
-            .wire
-            .write_with(|out| write!(out, "BURL {url} LAST\r\n"));
-        self.finish_delivery(written, SmtpTransfer::Burl)
+            self.open_in_turn(plan)
+        }
+        .map_err(before_handoff)?;
+        self.check_opening(plan, &opening)?;
+        Ok(opening)
     }
 
     /// Sends the sender, the recipients and, when `with_data`, `DATA` in
@@ -340,6 +356,9 @@ impl SmtpSession {
             if refused.is_empty() {
                 return Ok(());
             }
+            if let Some(limit) = recipient_limit(&opening.recipients) {
+                self.recipient_limit = Some(limit);
+            }
             recipients_error(&refused, plan.recipients.len())
         } else {
             transaction_refusal(
@@ -364,7 +383,7 @@ impl SmtpSession {
     fn send_data(&mut self, body: &Body<'_>, answered: Option<Reply>) -> Result<(), RemoteError> {
         let go_ahead = match answered {
             Some(reply) => reply,
-            None => self.wire.exchange(b"DATA\r\n")?,
+            None => self.wire.exchange(b"DATA\r\n").map_err(before_handoff)?,
         };
         if go_ahead.code != 354 {
             let error =
@@ -372,8 +391,11 @@ impl SmtpSession {
             self.reset();
             return Err(error);
         }
-        let written = self.wire.write_with(|out| body.write_data(out));
-        self.finish_delivery(written, SmtpTransfer::Data)
+        self.hand_over(SmtpTransfer::Data, |out, complete| {
+            body.write_text(out)?;
+            *complete = true;
+            out.write_all(body.end_of_data())
+        })
     }
 
     /// `BDAT` (RFC 3030): the message in chunks as it is, with no
@@ -393,16 +415,25 @@ impl SmtpSession {
     /// One `BDAT` command with its chunk, and the reply to it. The reply
     /// to the last one is the delivery reply.
     fn send_chunk(&mut self, chunk: &[u8], last: bool) -> Result<(), RemoteError> {
-        let written = self.wire.write_with(|out| {
-            let end = if last { " LAST" } else { "" };
-            write!(out, "BDAT {}{end}\r\n", chunk.len())?;
-            out.write_all(chunk)
-        });
         if last {
-            return self.finish_delivery(written, SmtpTransfer::Bdat);
+            return self.hand_over(SmtpTransfer::Bdat, |out, complete| {
+                write!(out, "BDAT {} LAST\r\n", chunk.len())?;
+                // The server has the message once it has the last octet of
+                // the chunk, which for an empty one is the command itself.
+                let (most, end) = chunk.split_at(chunk.len().saturating_sub(1));
+                out.write_all(most)?;
+                *complete = true;
+                out.write_all(end)
+            });
         }
-        written?;
-        let reply = self.wire.read_reply()?;
+        let reply = self
+            .wire
+            .write_with(|out| {
+                write!(out, "BDAT {}\r\n", chunk.len())?;
+                out.write_all(chunk)
+            })
+            .and_then(|()| self.wire.read_reply())
+            .map_err(before_handoff)?;
         if reply.is_positive() {
             return Ok(());
         }
@@ -411,6 +442,23 @@ impl SmtpSession {
         let error = transaction_refusal("the server refused the message", &reply, Stage::Message);
         self.reset();
         Err(error)
+    }
+
+    /// Writes the last of the message and reads the reply that settles its
+    /// delivery. `fill` sets its flag right before it writes the bytes that
+    /// complete the message: a write that fails sooner leaves the server
+    /// with a part of the message, which it drops.
+    fn hand_over(
+        &mut self,
+        transfer: SmtpTransfer,
+        fill: impl FnOnce(&mut BufWriter<&mut Transport>, &mut bool) -> io::Result<()>,
+    ) -> Result<(), RemoteError> {
+        let mut complete = false;
+        let written = self.wire.write_with(|out| fill(out, &mut complete));
+        if !complete && let Err(error) = written {
+            return Err(before_handoff(error));
+        }
+        self.finish_delivery(written, transfer)
     }
 
     /// A write failure can occur after the server has received the final
@@ -478,6 +526,20 @@ impl SmtpSession {
             self.wire.poison();
         }
     }
+}
+
+/// How many recipients the server takes in one transaction, when `replies`
+/// show it: it took the first ones and refused every other for the number.
+fn recipient_limit(replies: &[Reply]) -> Option<u32> {
+    let taken = replies
+        .iter()
+        .take_while(|reply| reply.is_positive())
+        .count();
+    let refused = replies.get(taken..)?;
+    if taken == 0 || refused.is_empty() || !refused.iter().all(too_many_recipients) {
+        return None;
+    }
+    u32::try_from(taken).ok()
 }
 
 /// The error for recipients the server refused. All of them are named;

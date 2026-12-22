@@ -205,6 +205,7 @@ pub(crate) fn stored_mailbox(
         status,
         sync_state: row.sync_state,
         has_older: row.has_older,
+        history_from: row.history_from,
     })
 }
 

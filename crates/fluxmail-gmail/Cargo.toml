@@ -10,6 +10,7 @@ fluxmail-engine.workspace = true
 fluxmail-net.workspace = true
 fluxmail-proto.workspace = true
 base64.workspace = true
+log.workspace = true
 mail-parser.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true

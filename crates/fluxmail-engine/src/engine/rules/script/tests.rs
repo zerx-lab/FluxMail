@@ -1093,6 +1093,28 @@ fn a_scripts_tests_and_nesting_read_as_conditions() {
 }
 
 #[test]
+fn an_address_that_contains_a_text_has_no_reading_as_a_rule() {
+    // `From` and `To` look for a text in the whole header, names included:
+    // written back, this script would file mail it does not file now.
+    for test in [
+        "address :contains \"from\" \"boss\"",
+        "address :all :contains [\"to\", \"cc\"] \"boss\"",
+    ] {
+        let source = format!("if {test} {{ fileinto \"VIP\"; }}\r\n");
+        assert_eq!(parse(&source, &account()), None, "{source}");
+    }
+    // What the address must be, or look like, is written back as it was.
+    let script = parse(
+        "if address :is \"from\" \"boss@example.com\" { discard; }\r\nif address :matches \"from\" \"boss@*\" { discard; }\r\n",
+        &account(),
+    )
+    .unwrap();
+    let source = written(&script, &plain());
+    assert!(source.contains("address :is \"from\""), "{source}");
+    assert!(source.contains("address :matches \"from\""), "{source}");
+}
+
+#[test]
 fn a_disabled_rule_reads_as_off_whoever_wrote_it() {
     let [off, also_off] = &rules_of(
         "if allof (false, header :contains \"subject\" \"a\") { discard; }\r\nif false { discard; }\r\n",

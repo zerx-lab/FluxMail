@@ -424,7 +424,7 @@ impl AddressBookSession for CardDavSession {
                 href: None,
                 etag: reply.etag,
             }),
-            412 => Ok(Stored::Conflict),
+            412 => Ok(Stored::Conflict { href: None }),
             _ => Err(reply.error()),
         }
     }

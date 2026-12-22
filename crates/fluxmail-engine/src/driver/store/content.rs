@@ -7,7 +7,7 @@ use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteri
 use super::{
     Protected, Reply, Request, announce_upserts, protocol,
     sync::{Reset, store_items},
-    unsupported, usable,
+    throttled, unsupported, usable,
 };
 use crate::driver::text_of;
 use crate::shared::Ctx;
@@ -385,6 +385,8 @@ fn search(
                 refusal.get_or_insert(error);
                 continue;
             }
+            // The other folders would be held back as well.
+            Err(error) if throttled(&error) && !found.is_empty() => break,
             Err(error) => return Err(error.into()),
         };
         let mut storage = ctx.lock()?;

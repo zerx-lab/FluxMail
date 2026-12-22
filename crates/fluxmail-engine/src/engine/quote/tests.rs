@@ -114,6 +114,49 @@ fn a_reply_to_the_account_s_own_message_goes_to_its_recipients() {
 }
 
 #[test]
+fn a_reply_to_the_account_s_own_message_ignores_where_it_asked_for_answers() {
+    let (rig, id) = start(
+        "From: ada@example.com\r\nReply-To: ada@example.com\r\nTo: bob@example.org\r\n\
+Cc: eve@example.net\r\nSubject: Plans\r\n\r\nBody\r\n",
+    );
+
+    let reply = quote(&rig, id, QuoteKind::Reply);
+    assert_eq!(addresses(&reply.to), ["bob@example.org"]);
+    let all = quote(&rig, id, QuoteKind::ReplyAll);
+    assert_eq!(addresses(&all.to), ["bob@example.org"]);
+    assert_eq!(addresses(&all.cc), ["eve@example.net"]);
+}
+
+#[test]
+fn a_reply_to_a_web_form_s_message_goes_to_the_visitor() {
+    let (rig, id) = start(
+        "From: ada@example.com\r\nReply-To: visitor@example.net\r\nTo: ada@example.com\r\n\
+Subject: Contact form\r\n\r\nBody\r\n",
+    );
+
+    let reply = quote(&rig, id, QuoteKind::Reply);
+
+    assert_eq!(addresses(&reply.to), ["visitor@example.net"]);
+}
+
+#[test]
+fn a_forwarded_attachment_stays_one_though_it_has_a_content_id() {
+    let raw = WITH_FILE.replace(
+        "Content-Disposition: attachment",
+        "Content-ID: <notes@example.org>\r\nContent-Disposition: attachment",
+    );
+    let (rig, id) = start(&raw);
+
+    let draft = quote(&rig, id, QuoteKind::ForwardInline);
+
+    let [file] = draft.attachments.as_slice() else {
+        panic!("{:?}", draft.attachments);
+    };
+    assert_eq!(file.name, "notes.txt");
+    assert_eq!(file.content_id, None);
+}
+
+#[test]
 fn an_inline_forward_quotes_the_message_with_its_files_and_a_clean_html_body() {
     let (rig, id) = start(WITH_FILE);
 

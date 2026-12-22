@@ -250,8 +250,8 @@ impl Network for FakeNetwork {
 // ----------------------------------------------------------------- server
 
 use crate::remote::{
-    AppendMessage, Appended, BodyPart, CatenatePart, FlagState, FlagUpdate, MessageUrl, Namespace,
-    Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, UrlAccess,
+    AppendMessage, Appended, BodyPart, CatenatePart, FlagState, FlagUpdate, FlagsLeft, MessageUrl,
+    Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, UrlAccess,
 };
 
 /// A scripted IMAP server: tests change its mailboxes between sync rounds
@@ -297,6 +297,7 @@ pub(crate) enum Call {
         changed_since: Option<u64>,
     },
     SearchUids(RangeInclusive<Uid>),
+    SearchMessageId(String),
     SearchThread(Vec<String>),
     Search(fluxmail_proto::SearchCriteria),
     /// A search whose answer came with the envelopes of the newest `count`
@@ -438,6 +439,14 @@ struct ServerData {
     /// Mailboxes whose next `UID FETCH from:*` answers empty even when newer
     /// messages exist.
     empty_fetch_from: Vec<String>,
+    /// The next command that adds a message or a mailbox is carried out, and
+    /// the connection is lost before its answer arrives.
+    lose_reply: bool,
+    /// The calls answered with a temporary failure (`NO [SERVERBUG]`), not
+    /// carried out.
+    put_off: Option<fn(&Call) -> bool>,
+    /// The calls that are refused for good.
+    refuse: Option<fn(&Call) -> bool>,
     /// Sessions that began in an earlier epoch are lost: their calls fail as
     /// unreachable, new connections work.
     epoch: u64,
@@ -453,16 +462,23 @@ struct ServerData {
     /// The server takes no new keywords, as a mailbox without `\*`
     /// PERMANENTFLAGS: added keywords are dropped.
     refuse_keywords: bool,
+    /// The changes of flags that `STORE` fails, and how.
+    refuse_store: Option<fn(&FlagUpdate) -> Option<RemoteErrorKind>>,
     calls: Vec<Call>,
     hold_connect: Option<mpsc::Receiver<()>>,
     hold_list: Option<mpsc::Receiver<()>>,
     hold_move: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    hold_store: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    hold_append: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     logouts: mpsc::Sender<()>,
     logged_out: Arc<Mutex<mpsc::Receiver<()>>>,
 }
 
 struct FakeMailbox {
     remote: String,
+    /// The uids every `FETCH` of envelopes or flags leaves out, as when the
+    /// client cannot read the server's answer for them.
+    withheld: Vec<Uid>,
     role: Option<MailboxRole>,
     selectable: bool,
     subscribed: bool,
@@ -565,6 +581,7 @@ impl FakeMailbox {
     fn new(remote: &str, role: Option<MailboxRole>) -> Self {
         Self {
             remote: remote.to_owned(),
+            withheld: Vec::new(),
             role,
             selectable: true,
             subscribed: true,
@@ -579,6 +596,13 @@ impl FakeMailbox {
             color: None,
             quotas: Vec::new(),
         }
+    }
+
+    /// The messages a `FETCH` answers for.
+    fn fetchable(&self) -> impl Iterator<Item = &FakeMessage> {
+        self.messages
+            .iter()
+            .filter(|message| !self.withheld.contains(&message.uid))
     }
 
     /// The status the server reports; its SIZE is the bytes of the messages
@@ -705,6 +729,9 @@ impl FakeServer {
                 stale_selects: Vec::new(),
                 stale_statuses: Vec::new(),
                 empty_fetch_from: Vec::new(),
+                lose_reply: false,
+                put_off: None,
+                refuse: None,
                 epoch: 0,
                 connects: 0,
                 connect_limit: None,
@@ -712,10 +739,13 @@ impl FakeServer {
                 append_limit: None,
                 urlauth_refused: false,
                 refuse_keywords: false,
+                refuse_store: None,
                 calls: Vec::new(),
                 hold_connect: None,
                 hold_list: None,
                 hold_move: None,
+                hold_store: None,
+                hold_append: None,
                 logouts,
                 logged_out: Arc::new(Mutex::new(logged_out)),
             }),
@@ -780,6 +810,12 @@ impl FakeServer {
     /// PERMANENTFLAGS.
     pub(crate) fn set_refuse_keywords(&self, refused: bool) {
         self.update(|data| data.refuse_keywords = refused);
+    }
+
+    /// `STORE` fails the changes that `which` has an error for, and makes
+    /// the others.
+    pub(crate) fn refuse_store(&self, which: Option<fn(&FlagUpdate) -> Option<RemoteErrorKind>>) {
+        self.update(|data| data.refuse_store = which);
     }
 
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
@@ -921,6 +957,38 @@ impl FakeServer {
         self.update(|data| {
             data.empty_fetch_from.push(remote.to_owned());
         });
+    }
+
+    /// Has every `FETCH` of envelopes or flags leave the message out, though
+    /// the mailbox counts it.
+    pub(crate) fn withhold(&self, remote: &str, uid: Uid) {
+        self.with_mailbox(remote, |mailbox, _| mailbox.withheld.push(uid));
+    }
+
+    /// Answers for every message of the mailbox again, those
+    /// [`withhold`](Self::withhold) named included.
+    pub(crate) fn answer_for_all(&self, remote: &str) {
+        self.with_mailbox(remote, |mailbox, _| mailbox.withheld.clear());
+    }
+
+    /// The next `APPEND`, `COPY`, `MOVE`, `CREATE` or search for a
+    /// `Message-ID` is carried out, but the connection is lost before its
+    /// answer arrives; new connections work.
+    /// Without the MOVE extension a move is lost after its `COPY`, before
+    /// the originals are expunged.
+    pub(crate) fn lose_next_reply(&self) {
+        self.update(|data| data.lose_reply = true);
+    }
+
+    /// Answers the calls `which` picks with a temporary failure from now on;
+    /// `None` carries them out again.
+    pub(crate) fn put_off(&self, which: Option<fn(&Call) -> bool>) {
+        self.update(|data| data.put_off = which);
+    }
+
+    /// Refuses the calls `which` picks from now on.
+    pub(crate) fn refuse(&self, which: fn(&Call) -> bool) {
+        self.update(|data| data.refuse = Some(which));
     }
 
     /// Replaces the MIME structure of a message, and the decoded content
@@ -1203,6 +1271,24 @@ impl FakeServer {
         (release, ready)
     }
 
+    /// Signals when the next STORE reaches the session, then waits for
+    /// release before the server carries it out.
+    pub(crate) fn hold_next_store(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        let (reached, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        self.update(|data| data.hold_store = Some((reached, held)));
+        (release, ready)
+    }
+
+    /// Signals when the next APPEND reaches the session, then waits for
+    /// release before the server stores the message.
+    pub(crate) fn hold_next_append(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        let (reached, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        self.update(|data| data.hold_append = Some((reached, held)));
+        (release, ready)
+    }
+
     /// Waits until a session logs out.
     pub(crate) fn wait_for_logout(&self) {
         let logged_out = Arc::clone(&self.data().logged_out);
@@ -1356,6 +1442,16 @@ impl FakeSession {
             || self.link.interrupted.load(Ordering::Acquire)
     }
 
+    /// The answer to a command that was carried out, unless the connection
+    /// is to be lost before it arrives ([`FakeServer::lose_next_reply`]).
+    fn answer<T>(data: &mut ServerData, value: T) -> Result<T, RemoteError> {
+        if std::mem::take(&mut data.lose_reply) {
+            data.epoch += 1;
+            return Err(unreachable());
+        }
+        Ok(value)
+    }
+
     /// Runs `f` on the server's data, logging `call` first; fails as
     /// unreachable, without logging, when the session is lost.
     fn run<T>(
@@ -1367,7 +1463,22 @@ impl FakeSession {
             if self.lost(data) {
                 return Err(unreachable());
             }
+            let put_off = call
+                .as_ref()
+                .is_some_and(|call| data.put_off.is_some_and(|which| which(call)));
+            let refused = call
+                .as_ref()
+                .is_some_and(|call| data.refuse.is_some_and(|which| which(call)));
             data.calls.extend(call);
+            if refused {
+                return Err(protocol("NO [CANNOT] not here".to_owned()));
+            }
+            if put_off {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Deferred,
+                    "NO [SERVERBUG] try again later",
+                ));
+            }
             f(data)
         })
     }
@@ -1442,6 +1553,9 @@ impl FakeSession {
                 .iter()
                 .map(|message| (message.uid, data.mailboxes[target].adopt(message)))
                 .collect();
+            if remove && !features.uid_move && data.lose_reply {
+                return Self::answer(data, None);
+            }
             if remove {
                 // MOVE and `UID EXPUNGE` take exactly these messages; a
                 // plain EXPUNGE takes everything marked deleted too.
@@ -1451,10 +1565,11 @@ impl FakeSession {
                 }
                 data.mailboxes[source].remove(&gone, features.qresync);
             }
-            Ok((features.uidplus && !pairs.is_empty()).then(|| CopyUid {
+            let mapping = (features.uidplus && !pairs.is_empty()).then(|| CopyUid {
                 uid_validity: data.mailboxes[target].uid_validity,
                 pairs,
-            }))
+            });
+            Self::answer(data, mapping)
         })
     }
 
@@ -1642,8 +1757,28 @@ fn apply(message: &mut FakeMessage, update: &FlagUpdate) -> bool {
     changed
 }
 
-/// Whether a message matches every given criterion.
+/// Whether a message matches every given criterion. Dates match by calendar
+/// day, as IMAP compares them (RFC 3501 section 6.4.4): `since` and `before`
+/// the day the `Date` header writes in its own zone, the save dates the
+/// internal one. Every day the moment falls on somewhere counts.
 fn matches(message: &FakeMessage, criteria: &fluxmail_proto::SearchCriteria) -> bool {
+    const HOUR: i64 = 60 * 60;
+    let day = |seconds: i64| seconds.div_euclid(24 * HOUR);
+    let from_day = |held: i64, since: i64| held >= day(since - 12 * HOUR);
+    let to_day = |held: i64, before: i64| held <= day(before - 1 + 14 * HOUR);
+    let saved = day(message.internal_date);
+    let sent = mail_parser::MessageParser::default()
+        .parse_headers(&message.raw)
+        .and_then(|parsed| parsed.date())
+        .map_or(saved, |date| {
+            let written = mail_parser::DateTime {
+                tz_before_gmt: false,
+                tz_hour: 0,
+                tz_minute: 0,
+                ..date
+            };
+            day(written.to_timestamp())
+        });
     let (header, body) = message.raw.split_at(header_end(&message.raw));
     let header = String::from_utf8_lossy(header)
         .to_lowercase()
@@ -1671,18 +1806,14 @@ fn matches(message: &FakeMessage, criteria: &fluxmail_proto::SearchCriteria) -> 
             let text = text.to_lowercase();
             people.contains(&text) || body.contains(&text)
         })
-        && criteria
-            .since
-            .is_none_or(|since| message.internal_date >= since)
-        && criteria
-            .before
-            .is_none_or(|before| message.internal_date < before)
+        && criteria.since.is_none_or(|since| from_day(sent, since))
+        && criteria.before.is_none_or(|before| to_day(sent, before))
         && criteria
             .saved_since
-            .is_none_or(|since| message.internal_date >= since)
+            .is_none_or(|since| from_day(saved, since))
         && criteria
             .saved_before
-            .is_none_or(|before| message.internal_date < before)
+            .is_none_or(|before| to_day(saved, before))
         && criteria
             .unread
             .is_none_or(|unread| unread != message.flags.seen)
@@ -1850,6 +1981,7 @@ impl MailSession for FakeSession {
                 .messages
                 .iter()
                 .skip(skip)
+                .filter(|message| !mailbox.withheld.contains(&message.uid))
                 .map(|message| envelope(message, features))
                 .collect())
         })
@@ -1872,8 +2004,7 @@ impl MailSession for FakeSession {
                 return Ok(Vec::new());
             }
             Ok(mailbox
-                .messages
-                .iter()
+                .fetchable()
                 .filter(|message| message.uid >= from)
                 .map(|message| envelope(message, features))
                 .collect())
@@ -1900,8 +2031,7 @@ impl MailSession for FakeSession {
         let call = Call::FetchUids(uids.to_vec());
         self.on_selected(call, |mailbox, features| {
             Ok(mailbox
-                .messages
-                .iter()
+                .fetchable()
                 .filter(|message| uids.contains(&message.uid))
                 .map(|message| envelope(message, features))
                 .collect())
@@ -1922,8 +2052,7 @@ impl MailSession for FakeSession {
                 return Err(protocol("BAD CHANGEDSINCE needs CONDSTORE".to_owned()));
             }
             Ok(mailbox
-                .messages
-                .iter()
+                .fetchable()
                 .filter(|message| uids.contains(&message.uid))
                 .filter(|message| changed_since.is_none_or(|since| message.mod_seq > since))
                 .map(|message| flag_state(message, features.condstore))
@@ -1942,12 +2071,27 @@ impl MailSession for FakeSession {
         })
     }
 
+    fn search_message_id(&mut self, message_id: &str) -> Result<Vec<Uid>, RemoteError> {
+        let ids = [message_id.to_owned()];
+        let call = Call::SearchMessageId(message_id.to_owned());
+        let found = self.on_selected(call, |mailbox, _| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .filter(|message| names_one_of(&message.raw, &["message-id:"], &ids))
+                .map(|message| message.uid)
+                .collect())
+        })?;
+        self.run(None, |data| Self::answer(data, found))
+    }
+
     fn search_thread(&mut self, message_ids: &[String]) -> Result<Vec<Uid>, RemoteError> {
+        let fields = ["message-id:", "references:", "in-reply-to:"];
         self.on_selected(Call::SearchThread(message_ids.to_vec()), |mailbox, _| {
             Ok(mailbox
                 .messages
                 .iter()
-                .filter(|message| names_one_of(&message.raw, message_ids))
+                .filter(|message| names_one_of(&message.raw, &fields, message_ids))
                 .map(|message| message.uid)
                 .collect())
         })
@@ -2087,8 +2231,14 @@ impl MailSession for FakeSession {
         })
     }
 
-    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
+    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<FlagsLeft, RemoteError> {
+        let held = self.server.data().hold_store.take();
+        if let Some((reached, held)) = held {
+            reached.send(()).ok();
+            held.recv().ok();
+        }
         let refuse_keywords = self.server.data().refuse_keywords;
+        let refuse_store = self.server.data().refuse_store;
         let remote = self.selected.clone().unwrap_or_default();
         let call = Call::Store {
             remote: remote.clone(),
@@ -2107,10 +2257,15 @@ impl MailSession for FakeSession {
                 })
                 .collect(),
         };
-        let refused = self.on_selected(call, |mailbox, features| {
-            let mut refused = Vec::new();
+        let left = self.on_selected(call, |mailbox, features| {
+            let mut left = FlagsLeft::default();
             let mut moved = false;
             for update in updates {
+                if let Some(kind) = refuse_store.and_then(|which| which(update)) {
+                    let error = RemoteError::new(kind, "NO cannot change flags here");
+                    left.failed.push((vec![update.uid], error));
+                    continue;
+                }
                 for message in mailbox
                     .messages
                     .iter_mut()
@@ -2120,7 +2275,7 @@ impl MailSession for FakeSession {
                         .unchanged_since
                         .is_some_and(|since| message.mod_seq > since);
                     if features.condstore && stale {
-                        refused.push(update.uid);
+                        left.changed.push(update.uid);
                     } else {
                         let kept;
                         let update = if refuse_keywords {
@@ -2143,9 +2298,9 @@ impl MailSession for FakeSession {
             if moved {
                 mailbox.activity += 1;
             }
-            refused.sort_unstable();
-            refused.dedup();
-            Ok(refused)
+            left.changed.sort_unstable();
+            left.changed.dedup();
+            Ok(left)
         })?;
         // Keyword changes are logged after the store: the summary above has
         // no room for them.
@@ -2160,7 +2315,7 @@ impl MailSession for FakeSession {
             })
             .collect();
         self.server.update(|data| data.calls.extend(keywords));
-        Ok(refused)
+        Ok(left)
     }
 
     fn mark_seen(&mut self, uids: RangeInclusive<Uid>) -> Result<(), RemoteError> {
@@ -2249,6 +2404,11 @@ impl MailSession for FakeSession {
         keywords: &[String],
         internal_date: Option<i64>,
     ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        let held = self.server.data().hold_append.take();
+        if let Some((reached, held)) = held {
+            reached.send(()).ok();
+            held.recv().ok();
+        }
         let call = Call::Append {
             remote: remote.to_owned(),
             flags,
@@ -2265,7 +2425,8 @@ impl MailSession for FakeSession {
                 .find(|mailbox| mailbox.remote == remote && mailbox.selectable)
                 .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {remote}")))?;
             let uid = mailbox.add(raw.to_vec(), flags, keywords.to_vec(), internal_date);
-            Ok(uidplus.then_some((mailbox.uid_validity, uid)))
+            let stored = uidplus.then_some((mailbox.uid_validity, uid));
+            Self::answer(data, stored)
         })
     }
 
@@ -2454,10 +2615,13 @@ impl MailSession for FakeSession {
                     uidplus.then_some((mailbox.uid_validity, uid))
                 })
                 .collect();
-            Ok(Appended {
-                stored,
-                failure: None,
-            })
+            Self::answer(
+                data,
+                Appended {
+                    stored,
+                    failure: None,
+                },
+            )
         })
     }
 
@@ -2512,7 +2676,7 @@ impl MailSession for FakeSession {
                 return Err(protocol(format!("NO [ALREADYEXISTS] {name} exists")));
             }
             data.mailboxes.push(FakeMailbox::new(name, None));
-            Ok(name.to_owned())
+            Self::answer(data, name.to_owned())
         })
     }
 
@@ -3133,16 +3297,14 @@ pub(crate) fn person(name: Option<&str>, address: &str) -> Correspondent {
     }
 }
 
-/// Whether the message has a `Message-ID`, `References` or `In-Reply-To`
-/// header that names one of `ids`.
-fn names_one_of(raw: &[u8], ids: &[String]) -> bool {
+/// Whether one of the message's header `fields` (lowercase, with the colon)
+/// names one of `ids`.
+fn names_one_of(raw: &[u8], fields: &[&str], ids: &[String]) -> bool {
     let text = String::from_utf8_lossy(raw);
     let head = text.split("\r\n\r\n").next().unwrap_or_default();
     head.lines().any(|line| {
         let line_lower = line.to_ascii_lowercase();
-        ["message-id:", "references:", "in-reply-to:"]
-            .iter()
-            .any(|name| line_lower.starts_with(name))
+        fields.iter().any(|name| line_lower.starts_with(name))
             && ids.iter().any(|id| line.contains(&format!("<{id}>")))
     })
 }
@@ -3362,6 +3524,7 @@ mod fake_server_tests {
             session
                 .store_flags(std::slice::from_ref(&update))
                 .unwrap()
+                .changed
                 .is_empty()
         );
         assert_eq!(server.flags_of("INBOX", 1), Some(seen()));
@@ -3378,7 +3541,10 @@ mod fake_server_tests {
             ..update
         };
         assert_eq!(
-            session.store_flags(std::slice::from_ref(&again)).unwrap(),
+            session
+                .store_flags(std::slice::from_ref(&again))
+                .unwrap()
+                .changed,
             [1]
         );
         assert_eq!(server.flags_of("INBOX", 1), Some(seen()));
@@ -3388,7 +3554,7 @@ mod fake_server_tests {
             unchanged_since: None,
             ..again
         };
-        assert!(session.store_flags(&[again]).unwrap().is_empty());
+        assert!(session.store_flags(&[again]).unwrap().changed.is_empty());
         assert_eq!(server.flags_of("INBOX", 1), Some(unseen()));
         assert_eq!(
             server.keywords_of("INBOX", 1),
@@ -3414,7 +3580,7 @@ mod fake_server_tests {
             unchanged_since: Some(0),
             ..FlagUpdate::default()
         };
-        assert!(session.store_flags(&[update]).unwrap().is_empty());
+        assert!(session.store_flags(&[update]).unwrap().changed.is_empty());
         assert_eq!(server.flags_of("INBOX", 1), Some(seen()));
     }
 
@@ -3629,21 +3795,26 @@ mod fake_server_tests {
             }),
             [3]
         );
-        // Messages are dated 1_700_000_000 plus their uid.
-        assert_eq!(
+        // Messages are dated 1_700_000_000 plus their uid: all on one day,
+        // which is as finely as a server tells dates apart.
+        let moment = 1_700_000_002;
+        let two_days = 2 * 24 * 60 * 60;
+        let mut since = |since| {
             search(SearchCriteria {
-                since: Some(1_700_000_002),
+                since: Some(since),
                 ..SearchCriteria::default()
-            }),
-            [2, 3]
-        );
-        assert_eq!(
+            })
+        };
+        assert_eq!(since(moment), [1, 2, 3]);
+        assert_eq!(since(moment + two_days), Vec::<Uid>::new());
+        let mut before = |before| {
             search(SearchCriteria {
-                before: Some(1_700_000_002),
+                before: Some(before),
                 ..SearchCriteria::default()
-            }),
-            [1]
-        );
+            })
+        };
+        assert_eq!(before(moment), [1, 2, 3]);
+        assert_eq!(before(moment - two_days), Vec::<Uid>::new());
         assert_eq!(
             search(SearchCriteria {
                 subject: Some("lunch".to_owned()),

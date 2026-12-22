@@ -87,10 +87,10 @@ pub use calendar::{
     InvitationState, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
 };
 pub use compose::{
-    AttachmentContent, ComposeId, DeliverBy, DeliverByMode, Draft, DraftHeader, DsnNotify,
-    DsnRequest, DsnReturn, Identity, IdentityFields, IdentityId, NewAttachment, OutboxId,
-    OutboxItem, OutboxKind, OutboxState, Priority, Protection, QuoteKind, QuoteLabels,
-    QuoteRequest, QuoteStyle, Scheduled, SendUndo, Sensitivity, SignaturePosition,
+    AttachmentContent, BlindCopy, BlindCopyState, ComposeId, DeliverBy, DeliverByMode, Draft,
+    DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity, IdentityFields, IdentityId,
+    NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState, Priority, Protection, QuoteKind,
+    QuoteLabels, QuoteRequest, QuoteStyle, Scheduled, SendUndo, Sensitivity, SignaturePosition,
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,

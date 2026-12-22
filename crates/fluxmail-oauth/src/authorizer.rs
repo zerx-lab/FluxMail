@@ -643,7 +643,7 @@ impl PendingGrant for Pending {
                 "timed out waiting for the browser to return to the app",
             )),
             Arrival::Answer(answer) => {
-                // The listener took its one request; nothing else will come.
+                // The listener ended with its answer; nothing else will come.
                 self.finished = true;
                 self.exchange(&answer?)
             }
@@ -656,17 +656,19 @@ impl PendingGrant for Pending {
             .ok_or_else(|| invalid("the redirect address carries no query"))?;
         let code = match redirect::authorization_code(query, &self.state) {
             Ok(code) => code,
-            Err(error) => {
-                // A mangled address may be pasted again; the provider's
-                // refusal is final.
-                if error.kind != AuthErrorKind::Invalid {
-                    self.finish();
-                }
+            // The right address may still be pasted, or reach the listener.
+            Err(redirect::NoCode::Unrelated(error)) => return Err(error),
+            Err(redirect::NoCode::Refused(error)) => {
+                self.finish();
                 return Err(error);
             }
         };
         self.finish();
         self.exchange(&code)
+    }
+
+    fn is_open(&self) -> bool {
+        !self.finished && !self.loopback.cancelled()
     }
 
     fn interrupter(&self) -> Arc<dyn Interrupt> {

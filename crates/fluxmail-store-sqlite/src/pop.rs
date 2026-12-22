@@ -4,9 +4,8 @@
 
 use std::collections::HashMap;
 
-use fluxmail_engine::StorageError;
-use fluxmail_proto::AccountId;
-use fluxmail_proto::MailboxRole;
+use fluxmail_engine::{MaildropRename, StorageError};
+use fluxmail_proto::{Account, AccountId, Identity, MailboxRole, ServerSettings};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
     QuerySelect, RelationTrait,
@@ -15,6 +14,7 @@ use sea_orm::{
 use crate::convert::{Refused, role_text};
 use crate::db::{CHUNK, backend, exec, placeholders, write};
 use crate::entity::{account, mailbox, message, pop_download};
+use crate::{accounts, mailboxes};
 
 pub(crate) fn downloaded(
     db: &impl ConnectionTrait,
@@ -84,6 +84,50 @@ pub(crate) fn mark(
             )?;
         }
         Ok(())
+    })
+}
+
+/// Stores the account's new settings and gives its maildrop the name they
+/// make for it, in the ledger, the remote ids and the inbox's sync state.
+pub(crate) fn move_maildrop(
+    db: &DatabaseConnection,
+    account: AccountId,
+    settings: &ServerSettings,
+    rename: &MaildropRename,
+) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
+    write(db, |txn| {
+        let Some(stored) = accounts::set_settings_in(txn, account, settings)? else {
+            return Ok(None);
+        };
+        let from = rename.from.as_str();
+        let to = rename.to.as_str();
+        exec(
+            txn,
+            "INSERT INTO pop_downloads (account_id, uidl, downloaded_at)
+             SELECT account_id, ?3 || substr(uidl, length(?2) + 1), downloaded_at
+             FROM pop_downloads
+             WHERE account_id = ?1 AND substr(uidl, 1, length(?2)) = ?2
+             ON CONFLICT (account_id, uidl) DO UPDATE
+             SET downloaded_at = min(downloaded_at, excluded.downloaded_at)",
+            vec![account.get().into(), from.into(), to.into()],
+        )?;
+        exec(
+            txn,
+            "DELETE FROM pop_downloads
+             WHERE account_id = ?1 AND substr(uidl, 1, length(?2)) = ?2",
+            vec![account.get().into(), from.into()],
+        )?;
+        exec(
+            txn,
+            "UPDATE messages SET remote_id = ?3 || substr(remote_id, length(?2) + 1)
+             WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?1)
+               AND substr(remote_id, 1, length(?2)) = ?2",
+            vec![account.get().into(), from.into(), to.into()],
+        )?;
+        if let Some((mailbox, state)) = &rename.sync_state {
+            mailboxes::set_sync_state(txn, *mailbox, Some(state))?;
+        }
+        Ok(Some(stored))
     })
 }
 

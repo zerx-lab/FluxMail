@@ -243,9 +243,10 @@ pub(crate) fn unprotect(
                 keys,
                 now,
                 security: None,
+                pieces: Vec::new(),
             };
             let replaced = walk.entity(entity, 0)?;
-            Ok(walk.security.map(|security| Layer {
+            Ok(walk.verdict().map(|security| Layer {
                 opened: Unprotected {
                     security,
                     entity: replaced,
@@ -273,9 +274,36 @@ struct Inline<'a> {
     /// (that of an attachment says nothing of the message). `None` while
     /// nothing protected was found.
     security: Option<MessageSecurity>,
+    /// The signature on each piece of content the message shows, `None` for
+    /// one that is not signed.
+    pieces: Vec<Option<Signature>>,
 }
 
 impl Inline<'_> {
+    /// What the whole message is worth once every part was seen. A signature
+    /// in the text covers its own block and nothing around it, and the reader
+    /// shows all of it as one message: it is as good as its signature only
+    /// when every piece is signed as well by the same key.
+    fn verdict(self) -> Option<MessageSecurity> {
+        let mut security = self.security?;
+        if let Some(signature) = &mut security.signature
+            && matches!(
+                signature.status,
+                SignatureStatus::Valid | SignatureStatus::Unverified
+            )
+            && !self.pieces.iter().all(|piece| {
+                piece.as_ref().is_some_and(|piece| {
+                    piece.status == signature.status && piece.fingerprint == signature.fingerprint
+                })
+            })
+        {
+            signature.status = SignatureStatus::Untrusted;
+            signature.note =
+                Some("the signature covers only a part of what the message shows".to_owned());
+        }
+        Some(security)
+    }
+
     fn note(&mut self, found: MessageSecurity, signs: bool) {
         let (found_encrypted, found_decrypted) = (found.encrypted, found.decrypted);
         let signature = if signs { found.signature } else { None };
@@ -300,7 +328,8 @@ impl Inline<'_> {
         });
     }
 
-    /// `entity` as it reads once opened: `None` when it is left as it is.
+    /// `entity` as it reads once opened: `None` when it is left as it is,
+    /// and then it is not signed.
     fn entity(&mut self, entity: &Entity<'_>, depth: u8) -> Result<Option<Vec<u8>>, CryptoError> {
         if let Some(name) = encrypted_file_name(entity) {
             return self.file(entity, &name);
@@ -314,14 +343,29 @@ impl Inline<'_> {
             {
                 self.multipart(entity, &content_type, depth)
             }
-            _ => Ok(None),
+            _ => {
+                self.pieces.push(None);
+                Ok(None)
+            }
         }
     }
 
     fn text(&mut self, entity: &Entity<'_>, html: bool) -> Result<Option<Vec<u8>>, CryptoError> {
-        let Some(opened) = inline(entity, html, self.sender, self.keys, self.now)? else {
+        let Some(Block { opened, alone }) = inline(entity, html, self.sender, self.keys, self.now)?
+        else {
+            let body = mime::decode_transfer(
+                entity.body,
+                entity.header("content-transfer-encoding").as_deref(),
+            );
+            if !body.trim_ascii().is_empty() {
+                self.pieces.push(None);
+            }
             return Ok(None);
         };
+        self.pieces.push(opened.security.signature.clone());
+        if !alone {
+            self.pieces.push(None);
+        }
         self.note(opened.security, true);
         Ok(opened.entity)
     }
@@ -333,6 +377,7 @@ impl Inline<'_> {
         depth: u8,
     ) -> Result<Option<Vec<u8>>, CryptoError> {
         let Some(boundary) = content_type.param("boundary") else {
+            self.pieces.push(None);
             return Ok(None);
         };
         let mut changed = false;
@@ -365,13 +410,15 @@ impl Inline<'_> {
             entity.body,
             entity.header("content-transfer-encoding").as_deref(),
         );
-        let Ok(message) = parse_message(&data) else {
-            return Ok(None);
+        let message = match parse_message(&data) {
+            Ok(message) if message.is_encrypted() => message,
+            _ => {
+                self.pieces.push(None);
+                return Ok(None);
+            }
         };
-        if !message.is_encrypted() {
-            return Ok(None);
-        }
         let opened = decrypt_message(message, self.sender, self.keys, self.now)?;
+        self.pieces.push(opened.security.signature.clone());
         self.note(opened.security, false);
         Ok(opened.entity.map(|plain| {
             let original = without_extension(name).filter(|stem| !stem.is_empty());
@@ -625,6 +672,13 @@ const MESSAGE_END: &str = "-----END PGP MESSAGE-----";
 const CLEARTEXT_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
 const CLEARTEXT_END: &str = "-----END PGP SIGNATURE-----";
 
+/// The protected block [`inline`] found in a text part.
+struct Block {
+    opened: Unprotected,
+    /// The part has no other text.
+    alone: bool,
+}
+
 /// Inline PGP in one text part: an armored message or a cleartext signature
 /// somewhere in its text. `html` says the part is HTML: the block is looked
 /// for in the text the page shows, and the part becomes plain text.
@@ -634,7 +688,7 @@ fn inline(
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
-) -> Result<Option<Unprotected>, CryptoError> {
+) -> Result<Option<Block>, CryptoError> {
     let body = mime::decode_transfer(
         entity.body,
         entity.header("content-transfer-encoding").as_deref(),
@@ -666,13 +720,17 @@ fn inline(
         out.extend_from_slice(&mime::crlf(after.as_bytes()));
         out
     };
+    let alone = |before: &str, after: &str| before.trim().is_empty() && after.trim().is_empty();
 
     if let Some((before, block, after)) = armor_block(text, MESSAGE_BEGIN, MESSAGE_END) {
         let mut opened = decrypt(block.as_bytes(), sender, keys, now)?;
         if let Some(plain) = opened.entity.take() {
             opened.entity = Some(wrap(before, &plain, after));
         }
-        return Ok(Some(opened));
+        return Ok(Some(Block {
+            opened,
+            alone: alone(before, after),
+        }));
     }
     if let Some((before, block, after)) = armor_block(text, CLEARTEXT_BEGIN, CLEARTEXT_END) {
         let Ok((message, _)) = CleartextSignedMessage::from_string(block) else {
@@ -687,15 +745,18 @@ fn inline(
         let signature = judge(&candidates, &issuer, now, |verifier| {
             verifier.verifies_cleartext(&message)
         });
-        return Ok(Some(Unprotected {
-            security: MessageSecurity {
-                scheme: CryptoScheme::OpenPgp,
-                encrypted: false,
-                decrypted: false,
-                signature: Some(signature),
+        return Ok(Some(Block {
+            opened: Unprotected {
+                security: MessageSecurity {
+                    scheme: CryptoScheme::OpenPgp,
+                    encrypted: false,
+                    decrypted: false,
+                    signature: Some(signature),
+                },
+                entity: Some(wrap(before, message.signed_text().as_bytes(), after)),
+                learned: None,
             },
-            entity: Some(wrap(before, message.signed_text().as_bytes(), after)),
-            learned: None,
+            alone: alone(before, after),
         }));
     }
     Ok(None)

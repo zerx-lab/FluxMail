@@ -56,6 +56,8 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 log = "0.4"
 mail-parser = { version = "1", features = ["full_encoding"] }
 mail-builder = { version = "2", default-features = false }
+# fluxmail-engine: guesses the charset of text that declares none (pure Rust, on encoding_rs).
+chardetng = "1"
 # fluxmail-engine: HTML sanitizing of message bodies (pure Rust, html5ever based, builds for every target).
 ammonia = "4"
 html5ever = "0.27"

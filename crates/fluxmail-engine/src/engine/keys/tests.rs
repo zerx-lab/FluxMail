@@ -3,13 +3,14 @@ mod publish;
 
 use super::{
     CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, ProtectFile, Unprotected,
-    render_outgoing,
+    render_copies, render_draft,
 };
 use crate::compose::Outgoing;
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
-    Authority, AutocryptHeader, AutocryptSetupKey, Crypto, DirectoryRecord, Engine, Error, Fetch,
-    Generate, NewKey, NewMessage, Revocation, Revoke, SecretExport, SecretSlot, Secrets, Storage,
+    Authority, AutocryptHeader, AutocryptSetupKey, CertificateUsage, Crypto, DirectoryRecord,
+    Engine, Error, Fetch, Generate, NewKey, NewMessage, Revocation, Revoke, SecretExport,
+    SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
     AccountId, AutocryptPreference, Bytes, Command, CryptoScheme, Directory, DirectoryEntry,
@@ -143,6 +144,25 @@ impl Crypto for CryptoBox {
             .map(|pair| String::from_utf8_lossy(pair).into_owned()))
     }
 
+    /// A certificate does both, unless its bytes say `signs` or `receives`.
+    fn certificate_usage(&self, public: &[u8]) -> Result<CertificateUsage, CryptoError> {
+        let text = String::from_utf8_lossy(public);
+        Ok(CertificateUsage {
+            sign: !text.contains("receives"),
+            encrypt: !text.contains("signs"),
+        })
+    }
+
+    /// An authority vouches for a certificate whose bytes say `issued`.
+    fn certificate_trusted(
+        &self,
+        public: &[u8],
+        _: &str,
+        _: &dyn KeyLookup,
+    ) -> Result<bool, CryptoError> {
+        Ok(String::from_utf8_lossy(public).contains("issued"))
+    }
+
     #[expect(
         clippy::panic_in_result_fn,
         reason = "Scripted crypto adapter must reject a mismatch as a test failure, even when the caller expects a crypto error"
@@ -164,8 +184,11 @@ impl Crypto for CryptoBox {
             // The engine hands over the unprotected secret part.
             assert_eq!(signer.secret.as_deref(), Some(PRIVATE));
         }
+        if request.scheme == CryptoScheme::Smime && !request.hidden_to.is_empty() {
+            return Err(CryptoError::Unsupported("hiding a recipient".into()));
+        }
         if !request.encrypt_to.is_empty() && request.scheme == CryptoScheme::OpenPgp {
-            let mut recipients = request.encrypt_to.to_vec();
+            let mut recipients = [request.encrypt_to, request.hidden_to].concat();
             recipients.sort_unstable();
             assert_eq!(
                 recipients,
@@ -173,7 +196,19 @@ impl Crypto for CryptoBox {
             );
         }
         let body = if request.inline { "inline" } else { "opaque" };
-        Ok(format!("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=crypto\r\n\r\n{body}\r\n").into_bytes())
+        let names = |keys: &[&[u8]]| String::from_utf8_lossy(&keys.join(&b' ')).into_owned();
+        let signer: Vec<&[u8]> = request
+            .sign
+            .iter()
+            .map(|key| key.public.as_slice())
+            .collect();
+        Ok(format!(
+            "X-Keys: to [{}] hidden [{}] by [{}]\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=crypto\r\n\r\n{body}\r\n",
+            names(request.encrypt_to),
+            names(request.hidden_to),
+            names(&signer),
+        )
+        .into_bytes())
     }
 
     fn protect_file(&self, request: &ProtectFile<'_>) -> Result<Vec<u8>, CryptoError> {
@@ -316,6 +351,11 @@ impl Crypto for CryptoBox {
     /// appended, so that the test sees it carried over under the protection.
     fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
         Ok(format!("{secret}|{}", String::from_utf8_lossy(public)))
+    }
+
+    /// A key never changes here.
+    fn renew(&self, held: &[u8], _: &[u8]) -> Result<KeyMaterial, CryptoError> {
+        Ok(key(&base_address(held), CryptoScheme::OpenPgp, false))
     }
 
     fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError> {
@@ -1020,11 +1060,13 @@ fn removing_an_account_forgets_the_unlocked_keys_it_owned() {
 
 #[test]
 fn a_locked_client_certificate_signs_in_only_once_unlocked() {
-    use fluxmail_proto::{Auth, Failure, FailureKind, ImapSettings, ServerSettings};
+    use fluxmail_proto::{Auth, Failure, FailureKind, ImapSettings, ServerSettings, SyncState};
 
     let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
     let account = fx.account("ada@example.com").id;
     let engine = engine(&fx);
+    let events = engine.subscribe();
     let certificate = b"leaf certificate".to_vec();
     fx.server.accept_certificate(&certificate);
     let id = fx
@@ -1074,7 +1116,16 @@ fn a_locked_client_certificate_signs_in_only_once_unlocked() {
         })
         .unwrap();
     configure().unwrap();
-    assert_eq!(fx.server.connects(), 1);
+    let synced = loop {
+        if let Event::SyncStateChanged(sync) = events.recv_blocking().unwrap()
+            && sync.state != SyncState::Syncing
+        {
+            break sync.state;
+        }
+    };
+    assert_eq!(synced, SyncState::Idle);
+    // One login to verify, one by the worker.
+    assert_eq!(fx.server.connects(), 2);
 }
 
 #[test]
@@ -2058,6 +2109,407 @@ fn mail_is_not_encrypted_to_a_revoked_certificate() {
     // An answer that cannot be had does not stop the mail.
     render("unreachable-carol@example.com").unwrap();
     render("dave@example.com").unwrap();
+}
+
+/// The one text of a message: a draft `with_bcc`, else what is sent.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "A message that comes in several texts is a mistake of the test, not an error to look at"
+)]
+pub(super) fn render_outgoing(
+    shared: &crate::shared::Shared,
+    account: AccountId,
+    outgoing: &Outgoing<'_>,
+    protection: Option<Protection>,
+    with_bcc: bool,
+) -> Result<Vec<u8>, Error> {
+    if with_bcc {
+        return render_draft(shared, account, outgoing, protection);
+    }
+    let copies = render_copies(shared, account, outgoing, protection)?;
+    assert!(copies.hidden.is_empty());
+    Ok(copies.main.raw)
+}
+
+/// Holds the S/MIME certificate `public` for the address it starts with,
+/// with the private key when it is `account`'s own.
+fn certificate(
+    fx: &Fixture,
+    public: &str,
+    origin: KeyOrigin,
+    created: i64,
+    account: Option<AccountId>,
+) -> KeyInfo {
+    let held = fx
+        .storage
+        .clone()
+        .put_key(NewKey {
+            scheme: CryptoScheme::Smime,
+            fingerprint: public.to_ascii_uppercase(),
+            addresses: vec![base_address(public.as_bytes())],
+            names: Vec::new(),
+            secret: account.is_some(),
+            account,
+            created,
+            expires: None,
+            origin,
+            protected: false,
+            pending: false,
+            revoked: false,
+            public: public.as_bytes().to_vec(),
+        })
+        .unwrap();
+    if account.is_some() {
+        fx.secrets
+            .set(SecretSlot::PrivateKey(held.info.id), PRIVATE)
+            .unwrap();
+    }
+    held.info
+}
+
+const SMIME: Protection = Protection {
+    scheme: CryptoScheme::Smime,
+    sign: true,
+    encrypt: true,
+    inline: false,
+};
+
+fn message_to(to: &[&str], bcc: &[&str]) -> Outgoing<'static> {
+    let people = |addresses: &[&str]| {
+        addresses
+            .iter()
+            .map(|address| person(None, address))
+            .collect()
+    };
+    Outgoing {
+        to: people(to),
+        bcc: people(bcc),
+        ..plain_outgoing()
+    }
+}
+
+#[test]
+fn a_certificate_learned_from_a_signature_never_replaces_a_trusted_one() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    certificate(
+        &fx,
+        "ada@example.com",
+        KeyOrigin::Imported,
+        1,
+        Some(account),
+    );
+    let render = || {
+        render_outgoing(
+            &engine.shared,
+            account,
+            &message_to(&["bob@example.com"], &[]),
+            Some(SMIME),
+            false,
+        )
+        .map(|raw| String::from_utf8(raw).unwrap())
+    };
+    let refused = || {
+        let error = render().unwrap_err();
+        assert!(
+            matches!(&error, Error::Crypto(CryptoError::Unusable(why))
+                if why.contains("bob@example.com")),
+            "{error:?}"
+        );
+    };
+    refused();
+    // Anyone can make a certificate for bob and sign with it.
+    let forged = certificate(&fx, "bob@example.com+forged", KeyOrigin::Signature, 3, None);
+    refused();
+    // The one an authority issued is used, though the other is newer.
+    let issued = certificate(&fx, "bob@example.com+issued", KeyOrigin::Signature, 2, None);
+    assert!(
+        render()
+            .unwrap()
+            .contains("to [bob@example.com+issued ada@example.com]")
+    );
+    // The person's word counts as much as an authority's.
+    fx.storage.clone().delete_key(issued.id).unwrap();
+    refused();
+    engine
+        .execute(Command::SetKeyVerified {
+            fingerprint: forged.fingerprint,
+            verified: true,
+        })
+        .unwrap();
+    assert!(render().unwrap().contains("bob@example.com+forged"));
+}
+
+#[test]
+fn certificates_are_chosen_by_what_they_may_be_used_for() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    // Whichever of the two is newer.
+    for (signs, receives) in [(1, 2), (4, 3)] {
+        for (who, own) in [
+            ("ada@example.com", Some(account)),
+            ("bob@example.com", None),
+        ] {
+            certificate(
+                &fx,
+                &format!("{who}+signs{signs}"),
+                KeyOrigin::Imported,
+                signs,
+                own,
+            );
+            certificate(
+                &fx,
+                &format!("{who}+receives{receives}"),
+                KeyOrigin::Imported,
+                receives,
+                own,
+            );
+        }
+        let raw = render_outgoing(
+            &engine.shared,
+            account,
+            &message_to(&["bob@example.com"], &[]),
+            Some(SMIME),
+            false,
+        )
+        .unwrap();
+        let expected = format!(
+            "to [bob@example.com+receives{receives} ada@example.com+receives{receives}] \
+             hidden [] by [ada@example.com+signs{signs}]"
+        );
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(raw.contains(&expected), "{raw}");
+    }
+}
+
+#[test]
+fn a_sender_who_could_not_read_the_sent_copy_cannot_encrypt() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    certificate(
+        &fx,
+        "ada@example.com+signs",
+        KeyOrigin::Imported,
+        1,
+        Some(account),
+    );
+    certificate(&fx, "bob@example.com", KeyOrigin::Imported, 1, None);
+    let render = |protection| {
+        render_outgoing(
+            &engine.shared,
+            account,
+            &message_to(&["bob@example.com"], &[]),
+            Some(protection),
+            false,
+        )
+    };
+    let error = render(SMIME).unwrap_err();
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::Unusable(why))
+            if why.contains("ada@example.com")),
+        "{error:?}"
+    );
+    render(Protection {
+        encrypt: false,
+        ..SMIME
+    })
+    .unwrap();
+}
+
+#[test]
+fn an_smime_message_goes_to_each_bcc_recipient_on_its_own() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    certificate(
+        &fx,
+        "ada@example.com",
+        KeyOrigin::Imported,
+        1,
+        Some(account),
+    );
+    for who in ["bob@example.com", "carol@example.com", "dave@example.com"] {
+        certificate(&fx, who, KeyOrigin::Imported, 1, None);
+    }
+    let outgoing = message_to(
+        &["bob@example.com"],
+        &["carol@example.com", "dave@example.com"],
+    );
+    let copies = render_copies(&engine.shared, account, &outgoing, Some(SMIME)).unwrap();
+    let main = String::from_utf8(copies.main.raw).unwrap();
+    assert_eq!(copies.main.recipients, ["bob@example.com"]);
+    assert!(
+        main.contains("to [bob@example.com ada@example.com]"),
+        "{main}"
+    );
+    assert!(!main.contains("carol") && !main.contains("dave"), "{main}");
+    assert_eq!(copies.hidden.len(), 2);
+    for (copy, who) in copies
+        .hidden
+        .into_iter()
+        .zip(["carol@example.com", "dave@example.com"])
+    {
+        let raw = String::from_utf8(copy.raw).unwrap();
+        assert_eq!(copy.recipients, [who]);
+        assert!(raw.contains(&format!("to [{who}]")), "{raw}");
+        assert!(!raw.contains("Bcc"), "{raw}");
+    }
+
+    // A draft, which goes to nobody, is one text.
+    render_draft(&engine.shared, account, &outgoing, Some(SMIME)).unwrap();
+
+    // Only signed, the message names nobody and is one text.
+    let sign = Protection {
+        encrypt: false,
+        ..SMIME
+    };
+    let copies = render_copies(&engine.shared, account, &outgoing, Some(sign)).unwrap();
+    assert!(copies.hidden.is_empty());
+    assert_eq!(copies.main.recipients.len(), 3);
+}
+
+/// An encrypted S/MIME message to Bob, with Carol and Dave in `Bcc`.
+fn smime_draft(account: AccountId) -> fluxmail_proto::Draft {
+    fluxmail_proto::Draft {
+        compose: fluxmail_proto::ComposeId(42),
+        account,
+        identity: None,
+        to: vec![person(None, "bob@example.com")],
+        cc: Vec::new(),
+        bcc: vec![
+            person(None, "carol@example.com"),
+            person(None, "dave@example.com"),
+        ],
+        subject: "Plans".into(),
+        text: Some("See you there".into()),
+        html: None,
+        attachments: Vec::new(),
+        reply_of: None,
+        forward_of: None,
+        request_receipt: false,
+        protection: Some(SMIME),
+        dsn: None,
+        require_tls: false,
+        priority: None,
+        sensitivity: None,
+        reply_to: None,
+        headers: Vec::new(),
+        invitation: None,
+        deliver_by: None,
+    }
+}
+
+fn smime_certificates(fx: &Fixture, account: AccountId) {
+    certificate(fx, "ada@example.com", KeyOrigin::Imported, 1, Some(account));
+    for who in ["bob@example.com", "carol@example.com", "dave@example.com"] {
+        certificate(fx, who, KeyOrigin::Imported, 1, None);
+    }
+}
+
+#[test]
+fn a_sent_smime_message_reaches_each_bcc_recipient_without_naming_them_to_others() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Drafts", Some(MailboxRole::Drafts));
+    fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    let account = fx.configured_account("ada@example.com").id;
+    smime_certificates(&fx, account);
+    let smtp = publish::Smtp::default();
+    let mut services = fx.services();
+    // The engine opens the sent copy again.
+    services.crypto = Box::new(CryptoBox { loopback: true });
+    services.submitter = Box::new(smtp.clone());
+    let first_connect = fx.server.hold_next_connect();
+    let engine = Engine::new(services, manual_sync(50));
+    let events = engine.subscribe();
+    first_connect.send(()).unwrap();
+    publish::until(&events, publish::idle);
+
+    engine
+        .execute(Command::SendMessage {
+            draft: smime_draft(account),
+            replaces: None,
+        })
+        .unwrap();
+    publish::until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    let sends = smtp.sends();
+    let to: Vec<_> = sends
+        .iter()
+        .map(|(envelope, _)| envelope.recipients.join(" "))
+        .collect();
+    assert_eq!(
+        to,
+        ["bob@example.com", "carol@example.com", "dave@example.com"]
+    );
+    for ((_, raw), hidden) in sends
+        .iter()
+        .zip([&["carol", "dave"][..], &["dave"], &["carol"]])
+    {
+        for name in hidden {
+            assert!(!raw.contains(name), "{raw}");
+        }
+    }
+    assert_eq!(fx.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn an_account_whose_server_cannot_send_copies_apart_refuses_hidden_smime_recipients() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    fx.storage
+        .clone()
+        .set_account_settings(
+            account,
+            &fluxmail_proto::ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        )
+        .unwrap();
+    smime_certificates(&fx, account);
+    let engine = engine(&fx);
+    let error = engine
+        .execute(Command::SendMessage {
+            draft: smime_draft(account),
+            replaces: None,
+        })
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("Bcc"), "{error:?}");
+    assert!(fx.storage.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn an_openpgp_message_hides_its_bcc_recipients() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    generate_with(&engine, account, KeyGeneration::default());
+    let bob = b"From: bob@example.com\r\nDate: 1 Jan 2025 00:00:00 +0000\r\nAutocrypt: bob@example.com\r\n\r\nhello\r\n";
+    super::received_headers(&engine.shared, account, bob).unwrap();
+    let protection = Protection {
+        scheme: CryptoScheme::OpenPgp,
+        ..SMIME
+    };
+    for (to, bcc, expected) in [
+        (
+            &[][..],
+            &["bob@example.com"][..],
+            "to [ada@example.com] hidden [bob@example.com]",
+        ),
+        (
+            &["bob@example.com"],
+            &[],
+            "to [bob@example.com ada@example.com] hidden []",
+        ),
+    ] {
+        let outgoing = message_to(to, bcc);
+        let copies = render_copies(&engine.shared, account, &outgoing, Some(protection)).unwrap();
+        assert!(copies.hidden.is_empty());
+        assert_eq!(copies.main.recipients, ["bob@example.com"]);
+        let raw = String::from_utf8(copies.main.raw).unwrap();
+        assert!(raw.contains(expected), "{raw}");
+    }
 }
 
 #[test]

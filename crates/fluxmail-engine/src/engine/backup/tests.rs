@@ -1,12 +1,13 @@
 use fluxmail_proto::{
     AccountId, Bytes, Command, ContactEmail, ContactFields, EmailAddress, Event, Failure,
-    FailureKind, IdentityFields, IdentityId, KeywordHue, MailboxRole, NewAccount, Query, Response,
-    RestoredAccountOutcome, Search, SearchCriteria, SearchScope,
+    FailureKind, IdentityFields, IdentityId, KeyInfo, KeywordHue, MailboxRole, MatchKind,
+    NewAccount, Query, Response, RestoreReport, RestoredAccountOutcome, Rule, RuleAction,
+    RuleCondition, Search, SearchCriteria, SearchScope, TextMatch,
 };
 
 use crate::engine::rig::{Rig, server};
-use crate::testing::{Fixture, PASSWORD, manual_sync};
-use crate::{Engine, Storage};
+use crate::testing::{Fixture, PASSWORD, ScriptedPgp, manual_sync};
+use crate::{Engine, SecretSlot, Secrets, Storage};
 
 fn address(text: &str) -> EmailAddress {
     EmailAddress::parse(text).unwrap()
@@ -295,6 +296,224 @@ fn an_unresolved_secret_key_owner_never_becomes_a_global_grant() {
         keys.iter()
             .any(|key| key.fingerprint == "GLOBAL@EXAMPLE.ORG" && key.account.is_none())
     );
+}
+
+/// Restores `file` and returns what the engine reported.
+fn restore(engine: &Engine, file: &[u8], passphrase: Option<&str>) -> RestoreReport {
+    let events = engine.subscribe();
+    engine
+        .execute(Command::RestoreBackup {
+            data: Bytes(file.to_vec()),
+            secret_key_passphrase: passphrase.map(str::to_owned),
+        })
+        .unwrap();
+    std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::BackupRestored(report) => Some(report),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn pgp_engine(fx: &Fixture) -> Engine {
+    let mut services = fx.services();
+    services.crypto = Box::new(ScriptedPgp::default());
+    Engine::new(services, manual_sync(50))
+}
+
+/// A backup that holds `keys`: the address each is for, whether it was
+/// verified, and whether its secret part is there.
+fn keys_file(keys: &[(&str, bool, bool)]) -> Vec<u8> {
+    let keys: Vec<_> = keys
+        .iter()
+        .map(|(email, verified, secret)| {
+            let data = if *secret {
+                format!("secret-key:{email}")
+            } else {
+                (*email).to_owned()
+            };
+            serde_json::json!({
+                "fingerprint": email.to_ascii_uppercase(),
+                "verified": verified,
+                "secret": secret,
+                "data": Bytes(data.into_bytes()),
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "format": 1, "keys": keys })).unwrap()
+}
+
+fn key_of(fx: &Fixture, email: &str) -> KeyInfo {
+    fx.storage
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|key| key.fingerprint == email.to_ascii_uppercase())
+        .unwrap()
+}
+
+#[test]
+fn a_restored_key_is_verified_only_when_it_was_in_the_backup_or_is_here() {
+    let fx = Fixture::new();
+    let engine = pgp_engine(&fx);
+    let report = restore(
+        &engine,
+        &keys_file(&[
+            ("learned@example.org", false, false),
+            ("met@example.org", true, false),
+        ]),
+        None,
+    );
+    assert_eq!(report.keys, 2);
+    let verified = |email: &str| key_of(&fx, email).verification.is_verified();
+    assert!(!verified("learned@example.org"));
+    assert!(verified("met@example.org"));
+
+    // The other way round, the verdict of this device stays and that of the
+    // backup is added.
+    let report = restore(
+        &engine,
+        &keys_file(&[
+            ("learned@example.org", true, false),
+            ("met@example.org", false, false),
+        ]),
+        None,
+    );
+    assert_eq!(report.keys, 0);
+    assert!(verified("learned@example.org"));
+    assert!(verified("met@example.org"));
+}
+
+#[test]
+fn a_public_key_that_is_here_gets_the_secret_part_of_the_backup() {
+    let fx = Fixture::new();
+    let engine = pgp_engine(&fx);
+    restore(
+        &engine,
+        &keys_file(&[("me@example.org", true, false)]),
+        None,
+    );
+    let with_secret = keys_file(&[("me@example.org", false, true)]);
+
+    let refused = restore(&engine, &with_secret, None);
+    assert_eq!(refused.keys, 0);
+    assert!(
+        refused
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ME@EXAMPLE.ORG")),
+        "{refused:?}"
+    );
+    assert!(!key_of(&fx, "me@example.org").secret);
+
+    let restored = restore(&engine, &with_secret, Some("test"));
+    assert_eq!(restored.keys, 1);
+    let key = key_of(&fx, "me@example.org");
+    assert!(key.secret);
+    assert!(key.verification.is_verified(), "the verdict here stays");
+    assert_eq!(
+        fx.secrets
+            .get(SecretSlot::PrivateKey(key.id))
+            .unwrap()
+            .as_deref(),
+        Some("secret-key:me@example.org")
+    );
+}
+
+#[test]
+fn rules_wait_for_their_folders_and_come_back_whole_and_in_order() {
+    let rig = Rig::new(server());
+    let rule = |name: &str, action, stop| Rule {
+        id: None,
+        name: name.to_owned(),
+        enabled: true,
+        all: true,
+        conditions: vec![RuleCondition::Subject(TextMatch {
+            how: MatchKind::Contains,
+            value: name.to_owned(),
+            negated: false,
+        })],
+        actions: vec![action],
+        stop,
+    };
+    let archive = rig.mailbox("Archive").id;
+    rig.engine
+        .execute(Command::SetRules {
+            account: rig.account,
+            rules: vec![
+                rule("boss", RuleAction::MoveTo(archive), true),
+                rule("offer", RuleAction::Delete, false),
+            ],
+        })
+        .unwrap();
+    let file = export(&rig.engine, None);
+
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let first = restore(&engine, &file, None);
+    let account = fx.storage.accounts().unwrap()[0].id;
+    assert!(
+        fx.storage.local_rules(account).unwrap().rules.is_empty(),
+        "the second rule alone would delete the mail the first one keeps"
+    );
+    assert!(
+        first.accounts[0]
+            .notes
+            .iter()
+            .any(|note| note.contains("\"boss\"") && note.contains("restore the backup again")),
+        "{first:?}"
+    );
+
+    let folder = fx
+        .storage
+        .seed_mailbox(account, "Archive", MailboxRole::Archive, 1);
+    let second = restore(&engine, &file, None);
+    assert!(second.accounts[0].notes.is_empty(), "{second:?}");
+    assert_eq!(
+        fx.storage.local_rules(account).unwrap().rules,
+        [
+            rule("boss", RuleAction::MoveTo(folder), true),
+            rule("offer", RuleAction::Delete, false),
+        ]
+    );
+}
+
+#[test]
+fn an_account_the_restore_creates_gets_its_default_identity_back() {
+    let source = Fixture::new();
+    let (ada, _) = account(&source, "ada@example.com");
+    source
+        .storage
+        .clone()
+        .insert_identity(
+            ada,
+            &IdentityFields {
+                is_default: true,
+                ..identity("work@example.com", "")
+            },
+        )
+        .unwrap();
+    let file = export(&Engine::new(source.services(), manual_sync(50)), None);
+    let default_of = |fx: &Fixture| {
+        let defaults: Vec<_> = fx
+            .storage
+            .identities(None)
+            .unwrap()
+            .into_iter()
+            .filter(|identity| identity.is_default)
+            .map(|identity| identity.address)
+            .collect();
+        defaults
+    };
+
+    let new = Fixture::new();
+    restore(&Engine::new(new.services(), manual_sync(50)), &file, None);
+    assert_eq!(default_of(&new), [address("work@example.com")]);
+
+    let kept = Fixture::new();
+    account(&kept, "ada@example.com");
+    restore(&Engine::new(kept.services(), manual_sync(50)), &file, None);
+    assert_eq!(default_of(&kept), [address("ada@example.com")]);
 }
 
 #[test]

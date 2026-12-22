@@ -6,7 +6,7 @@ use std::io;
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
 use fluxmail_net::ConnectError;
 
-use crate::reply::Reply;
+use crate::reply::{Enhanced, Reply};
 
 /// DNS, TCP, TLS or a timeout: the connection is gone or never was.
 pub(crate) fn no_connection(message: impl Into<String>) -> RemoteError {
@@ -16,6 +16,16 @@ pub(crate) fn no_connection(message: impl Into<String>) -> RemoteError {
 /// The server said something unexpected or refused a command.
 pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
+}
+
+/// A failure before the server had the whole message. A lost connection then
+/// leaves no doubt: the server drops a transaction that never ended (RFC 5321
+/// section 4.1.1.4), so the message may go again later.
+pub(crate) fn before_handoff(mut error: RemoteError) -> RemoteError {
+    if error.kind == RemoteErrorKind::Unreachable {
+        error.kind = RemoteErrorKind::Deferred;
+    }
+    error
 }
 
 /// Something in the request is wrong, and nothing was sent about it: an
@@ -95,11 +105,12 @@ pub(crate) enum Stage {
 /// ENHANCEDSTATUSCODES may still lead with one, and text that only looks
 /// like a code (`5.1.1` after a 4xx) says nothing.
 ///
-/// A 4xx is the server's "not now" ([`RemoteErrorKind::Deferred`]), except
-/// 421, which is the server closing the connection. A full mailbox or
-/// mail system (x.2.2, x.3.1; without a code, 552 past the sender, and 452
-/// at the message) is [`RemoteErrorKind::OverQuota`], which waiting does
-/// not mend.
+/// A 4xx is the server's "not now" ([`RemoteErrorKind::Deferred`]). So is
+/// 421: the server closes the connection, but it said so in place of taking
+/// the message. A full mailbox or mail system (x.2.2, x.3.1; without a code,
+/// 552 past the sender, and 452 at the message) is
+/// [`RemoteErrorKind::OverQuota`], which waiting does not mend, unless a
+/// recipient is refused for the [number](too_many_recipients) of them.
 /// Among the final refusals, subject 1 (addressing) on the sender or a
 /// recipient names an address the server cannot take
 /// ([`RemoteErrorKind::InvalidInput`]). Subject 7 (security and policy)
@@ -109,34 +120,51 @@ pub(crate) enum Stage {
 /// credentials, mechanism, encryption, account, and the codes 530, 534,
 /// 535 and 538), which is [`RemoteErrorKind::Rejected`].
 pub(crate) fn classify(reply: &Reply, stage: Stage) -> RemoteErrorKind {
-    if reply.code == 421 {
-        return RemoteErrorKind::Unreachable;
-    }
     if matches!(reply.code, 530 | 534 | 535 | 538) {
         return RemoteErrorKind::Rejected;
     }
-    let enhanced = reply
-        .enhanced()
-        .filter(|code| u16::from(code.class) == reply.code / 100);
-    match enhanced.map(|code| (code.class, code.subject, code.detail)) {
+    if stage == Stage::Recipient && too_many_recipients(reply) {
+        return RemoteErrorKind::Deferred;
+    }
+    match enhanced_of(reply).map(|code| (code.class, code.subject, code.detail)) {
         Some((4 | 5, 2, 2) | (4 | 5, 3, 1)) => RemoteErrorKind::OverQuota,
         Some((5, 7, 8..=14)) => RemoteErrorKind::Rejected,
         Some((5, 7, _)) => RemoteErrorKind::Denied,
         Some((5, 1, _)) if stage != Stage::Message => RemoteErrorKind::InvalidInput,
         // The reply code alone tells what a reply says only when it leads
         // with no code of its own: 5.3.4 under a 552 is a message too big
-        // for the server, not a full mailbox. A 452 at a recipient is
-        // "too many recipients" (RFC 5321 section 4.5.3.1.10), which is
-        // for another try, not a full mailbox.
+        // for the server, not a full mailbox.
         status => {
             let uncoded = status.is_none();
             match reply.code {
-                452 if uncoded && stage != Stage::Recipient => RemoteErrorKind::OverQuota,
+                452 if uncoded => RemoteErrorKind::OverQuota,
                 552 if uncoded && stage != Stage::Sender => RemoteErrorKind::OverQuota,
                 400..=499 => RemoteErrorKind::Deferred,
                 _ => kind_of(reply.code),
             }
         }
+    }
+}
+
+/// Whether a reply refuses a recipient only because the transaction has too
+/// many: 452 (RFC 5321 section 4.5.3.1.10) unless its enhanced code says
+/// something else, or the code x.5.3 (RFC 3463). Older servers answer 552,
+/// which the same section has clients take for a 452; a 552 is also a full
+/// mailbox, so it counts only when it says that it is about the number.
+pub(crate) fn too_many_recipients(reply: &Reply) -> bool {
+    let status = enhanced_of(reply).map(|code| (code.subject, code.detail));
+    let coded = status == Some((5, 3));
+    let said = || {
+        reply
+            .lines
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("too many recipients"))
+    };
+    match reply.code {
+        452 => status.is_none() || coded || said(),
+        552 => coded || said(),
+        400..=499 => coded,
+        _ => false,
     }
 }
 
@@ -160,14 +188,19 @@ pub(crate) fn url_refusal(reply: &Reply) -> RemoteError {
     )
 }
 
+/// The enhanced status code (RFC 3463) the reply leads with, when its class
+/// agrees with the reply code's.
+fn enhanced_of(reply: &Reply) -> Option<Enhanced> {
+    reply
+        .enhanced()
+        .filter(|code| u16::from(code.class) == reply.code / 100)
+}
+
 /// The enhanced status code (RFC 3463) the reply leads with, as the text
 /// `class.subject.detail`. A code counts when its class agrees with the
 /// reply code's, as for [`classify`].
 pub(crate) fn status_of(reply: &Reply) -> Option<String> {
-    reply
-        .enhanced()
-        .filter(|code| u16::from(code.class) == reply.code / 100)
-        .map(|code| format!("{}.{}.{}", code.class, code.subject, code.detail))
+    enhanced_of(reply).map(|code| format!("{}.{}.{}", code.class, code.subject, code.detail))
 }
 
 /// `error` carrying the enhanced status code of `reply`, when it has one.
@@ -203,9 +236,7 @@ mod tests {
 
     #[test]
     fn enhanced_codes_tell_a_wrong_address_from_a_refused_login_from_a_refused_message() {
-        use RemoteErrorKind::{
-            Deferred, Denied, InvalidInput, OverQuota, Protocol, Rejected, Unreachable,
-        };
+        use RemoteErrorKind::{Deferred, Denied, InvalidInput, OverQuota, Protocol, Rejected};
         use Stage::{Message, Recipient, Sender};
         let cases = [
             // Addressing: the person has to change the address.
@@ -253,7 +284,11 @@ mod tests {
                 OverQuota,
             ),
             // A 452 at a recipient is too many recipients: for another try.
+            // So is a 552 that says it is about their number.
             (reply(452, "too many recipients"), Recipient, Deferred),
+            (reply(452, "4.5.3 recipient limit"), Recipient, Deferred),
+            (reply(552, "Too many recipients"), Recipient, Deferred),
+            (reply(552, "5.5.3 recipient limit"), Recipient, Deferred),
             // At the sender a bare 552 is about the size declared; and a
             // code of its own says what it is, which is not a quota here.
             (reply(552, "message size exceeds limit"), Sender, Protocol),
@@ -266,10 +301,12 @@ mod tests {
             // Other final refusals, and codes without an enhanced code.
             (reply(550, "no such user"), Recipient, Protocol),
             (reply(530, "authentication required"), Sender, Rejected),
-            // Temporary: try again later. 421 is the connection going away.
+            // Temporary: try again later. 421 also ends the connection, but
+            // it is an answer: the server did not take the message.
             (reply(451, "4.7.1 greylisted"), Recipient, Deferred),
             (reply(450, "4.2.1 mailbox busy"), Recipient, Deferred),
-            (reply(421, "4.3.2 shutting down"), Sender, Unreachable),
+            (reply(421, "4.3.2 shutting down"), Sender, Deferred),
+            (reply(421, "4.3.2 shutting down"), Message, Deferred),
             // A 4xx code with a final-looking text is still the server's
             // "not now"; a 5xx code with a 4.x.x text is still final.
             (reply(451, "5.1.1 odd"), Recipient, Deferred),

@@ -1,6 +1,7 @@
 use fluxmail_proto::{
-    Failure, FailureKind, GmailView, MailboxRole, MessageId, MessageScope, Query, RemoteSearch,
-    Response, Search, SearchCriteria, SearchResult, SearchScope, TagId,
+    Failure, FailureKind, GmailSettings, GmailView, MailboxRole, MessageId, MessageScope, Query,
+    RemoteSearch, Response, Search, SearchCriteria, SearchResult, SearchScope, ServerSettings,
+    TagId,
 };
 
 use crate::engine::rig::{Rig, server};
@@ -460,6 +461,136 @@ fn a_remote_search_of_a_role_asks_the_servers_folders_of_that_role_only() {
             .iter()
             .any(|call| matches!(call, Call::SearchMailboxes(folders) if folders.iter().any(|f| f == "Archive"))),
         "{calls:?}"
+    );
+}
+
+/// A search of the servers for Bob's messages, `limit` a page.
+fn from_bob(limit: u32) -> Search {
+    let criteria = SearchCriteria {
+        from: Some("bob@example.org".to_owned()),
+        ..SearchCriteria::default()
+    };
+    Search {
+        remote: true,
+        ..search(SearchScope::All, criteria, limit)
+    }
+}
+
+#[test]
+fn a_remote_search_pages_through_more_hits_of_one_day_than_a_page_holds() {
+    let rig = Rig::new(server());
+    // Delivered after the sync: only the server has them.
+    for minute in 0..45 {
+        let date = format!("Tue, 05 Mar 2024 09:{minute:02}:00 +0000");
+        rig.fx
+            .server
+            .deliver_raw("INBOX", &message(&format!("at {minute}"), &date), unseen());
+    }
+    let newest_first: Vec<String> = (0..45).rev().map(|minute| format!("at {minute}")).collect();
+
+    let paged = pages(&rig, from_bob(20));
+
+    assert_eq!(paged.concat(), newest_first);
+    let lengths: Vec<usize> = paged.iter().map(Vec::len).collect();
+    assert_eq!(lengths, [20, 20, 5]);
+}
+
+#[test]
+fn stored_hits_wait_for_the_newer_ones_a_server_has_yet_to_give() {
+    let fx = server();
+    let january = message("stored", "Mon, 01 Jan 2024 09:00:00 +0000");
+    fx.server.deliver_raw("INBOX", &january, unseen());
+    let rig = Rig::new(fx);
+    let mut expected = vec!["stored".to_owned()];
+    let days = [(5, 16), (8, 4)];
+    for (day, count) in days {
+        for minute in 0..count {
+            let subject = format!("{day} at {minute}");
+            let date = format!("{day} Mar 2024 09:{minute:02}:00 +0000");
+            rig.fx
+                .server
+                .deliver_raw("INBOX", &message(&subject, &date), unseen());
+            expected.push(subject);
+        }
+    }
+    expected.reverse();
+
+    // The second page repeats six messages of the 5th, so it has room for
+    // the stored one while the server still holds newer ones.
+    assert_eq!(pages(&rig, from_bob(10)).concat(), expected);
+}
+
+#[test]
+fn a_remote_search_keeps_to_the_second_whatever_the_zone_of_a_message() {
+    let rig = Rig::new(server());
+    for (subject, date) in [
+        ("before", "Tue, 05 Mar 2024 23:59:59 +0000"),
+        ("in the west", "Tue, 05 Mar 2024 23:30:00 -0800"),
+        ("in the east", "Thu, 07 Mar 2024 08:00:00 +1400"),
+        ("after", "Thu, 07 Mar 2024 00:00:00 +0000"),
+    ] {
+        rig.fx
+            .server
+            .deliver_raw("INBOX", &message(subject, date), unseen());
+    }
+    let mut asked = from_bob(10);
+    asked.criteria.since = Some(1_709_683_200);
+    asked.criteria.before = Some(1_709_683_200 + 86_400);
+
+    let found = run(&rig, asked).unwrap();
+
+    assert_eq!(subjects(&found), ["in the east", "in the west"]);
+}
+
+#[test]
+fn a_remote_search_keeps_to_the_second_of_the_save_date() {
+    let rig = Rig::new(server());
+    // The server files each message a second after the one before.
+    for minute in 0..3 {
+        let date = format!("Tue, 05 Mar 2024 09:{minute:02}:00 +0000");
+        rig.fx
+            .server
+            .deliver_raw("INBOX", &message(&format!("at {minute}"), &date), unseen());
+    }
+    let mut asked = from_bob(10);
+    asked.criteria.saved_since = Some(1_700_000_002);
+    asked.criteria.saved_before = Some(1_700_000_003);
+
+    let found = run(&rig, asked).unwrap();
+
+    assert_eq!(subjects(&found), ["at 1"]);
+}
+
+#[test]
+fn a_search_of_a_whole_gmail_account_leaves_out_the_labels_all_mail_covers() {
+    let fx = Fixture::new();
+    let gmail = fx.account("ada@gmail.com").id;
+    let unsynced = fx.account("bob@gmail.com").id;
+    let mut storage = fx.storage.clone();
+    for account in [gmail, unsynced] {
+        let settings = ServerSettings::Gmail(GmailSettings::default());
+        storage.set_account_settings(account, &settings).unwrap();
+    }
+    let inbox = storage.seed_mailbox(gmail, "INBOX", MailboxRole::Inbox, 1);
+    storage.seed_mailbox(gmail, "Work", MailboxRole::Other, 1);
+    let whole = [
+        storage.seed_mailbox(gmail, "All Mail", MailboxRole::All, 1),
+        storage.seed_mailbox(gmail, "SPAM", MailboxRole::Junk, 1),
+        storage.seed_mailbox(gmail, "TRASH", MailboxRole::Trash, 1),
+    ];
+    // Without All Mail every folder has to be asked.
+    let other = storage.seed_mailbox(unsynced, "INBOX", MailboxRole::Inbox, 1);
+
+    let asked = |scope| super::searchable(&storage, scope).unwrap();
+
+    let all = asked(SearchScope::All);
+    assert_eq!(all[&gmail], whole);
+    assert_eq!(all[&unsynced], [other]);
+    assert_eq!(asked(SearchScope::Account(gmail))[&gmail], whole);
+    assert_eq!(asked(SearchScope::Mailbox(inbox))[&gmail], [inbox]);
+    assert_eq!(
+        asked(SearchScope::Role(MailboxRole::Inbox))[&gmail],
+        [inbox]
     );
 }
 

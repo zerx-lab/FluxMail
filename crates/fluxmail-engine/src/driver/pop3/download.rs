@@ -4,33 +4,23 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageId};
+use mail_parser::{DateTime, MessageParser};
 use sha2::{Digest, Sha256};
 
 use super::super::{Between, Reply, Request, Scope};
-use super::{Transaction, is_refusal, protocol, unsupported};
+use super::{Transaction, check_maildrop, is_refusal, protocol, unsupported};
 use crate::driver::{text_of, unread};
 use crate::engine::{junk, notify};
 use crate::ops;
 use crate::parse::{self, Listing};
+use crate::pop::History;
 use crate::shared::{Ctx, Locked};
 use crate::{
     BodyState, Error, MailboxRecord, MessageLocation, MessageText, NewMessage, PopEntry,
-    StorageError, ThreadLinks,
+    ThreadLinks,
 };
 
 const INBOX: &str = "INBOX";
-const HISTORY: &str = "pop3:";
-
-/// The initial snapshot's deferred history and outstanding first-page
-/// downloads. Neither is news. Keep this independent of the download
-/// ledger: a search can load isolated old messages, and retention can
-/// remove every downloaded UIDL from the next snapshot.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct History {
-    maildrop: String,
-    deferred: HashSet<String>,
-    initial: HashSet<String>,
-}
 
 impl History {
     fn is_historical(&self, uid: &str) -> bool {
@@ -38,9 +28,10 @@ impl History {
     }
 
     fn save(&self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
-        let state = serde_json::to_string(self).map_err(StorageError::backend)?;
-        ctx.lock()?
-            .set_mailbox_sync_state(inbox, Some(&format!("{HISTORY}{state}")))?;
+        let state = self.sync_state()?;
+        let mut storage = ctx.lock()?;
+        check_maildrop(&storage, ctx.account, &self.maildrop)?;
+        storage.set_mailbox_sync_state(inbox, Some(&state))?;
         Ok(())
     }
 
@@ -239,15 +230,11 @@ impl Transaction<'_> {
             return Ok(());
         }
         let state = ctx.lock()?.mailbox(inbox)?.and_then(|row| row.sync_state);
-        if let Some(encoded) = state
-            .as_deref()
-            .and_then(|state| state.strip_prefix(HISTORY))
+        if let Some(history) = History::read(state.as_deref())?
+            && history.maildrop == self.prefix
         {
-            let history: History = serde_json::from_str(encoded).map_err(StorageError::backend)?;
-            if history.maildrop == self.prefix {
-                self.history = Some((inbox, history));
-                return Ok(());
-            }
+            self.history = Some((inbox, history));
+            return Ok(());
         }
 
         let entries = self.entries.as_deref().unwrap_or_default();
@@ -415,7 +402,10 @@ impl Transaction<'_> {
         // POP3 can reuse a UIDL once its old message leaves the maildrop.
         // Keep both local messages when that happens, even after moves.
         let remote_id = format!("{key} {:x}", Sha256::digest(&raw));
+        let now = ctx.shared.clock.now();
+        let date = date_of(&raw, &listing, now);
         let mut storage = ctx.lock()?;
+        check_maildrop(&storage, ctx.account, &self.prefix)?;
         let mut inserted = storage.insert_messages(
             inbox,
             vec![NewMessage {
@@ -425,7 +415,7 @@ impl Transaction<'_> {
                 from: listing.from,
                 to: listing.to,
                 cc: listing.cc,
-                date: listing.date.unwrap_or(0),
+                date,
                 size: entry.size,
                 has_attachments: Some(text.has_attachments),
                 links: ThreadLinks {
@@ -451,7 +441,6 @@ impl Transaction<'_> {
             announce_mailboxes(&storage, ctx)?;
         }
         // The whole message is durable before this UIDL becomes eligible for DELE.
-        let now = ctx.shared.clock.now();
         storage.mark_downloaded(ctx.account, &[key], now)?;
         self.downloaded.entry(entry.uid).or_insert(now);
         Ok(news)
@@ -481,6 +470,7 @@ impl Transaction<'_> {
         }
         let text = message_text(&raw);
         let mut storage = ctx.lock()?;
+        check_maildrop(&storage, ctx.account, &self.prefix)?;
         storage
             .set_message_body(id, raw.clone(), text.preview.clone())?
             .ok_or(Error::MessageGone(id))?;
@@ -492,6 +482,24 @@ impl Transaction<'_> {
         self.downloaded.entry(uid.to_owned()).or_insert(now);
         Ok(raw)
     }
+}
+
+/// When a message counts as sent: its `Date`, else when the last server on
+/// its way took it, else `now`, when it is first seen here. POP3 has no
+/// date of its own for a message, as IMAP's INTERNALDATE is.
+pub(super) fn date_of(raw: &[u8], listing: &Listing, now: i64) -> i64 {
+    listing.date.or_else(|| received_at(raw)).unwrap_or(now)
+}
+
+/// The time in the topmost `Received` that has one: each server adds its
+/// own above the others.
+fn received_at(raw: &[u8]) -> Option<i64> {
+    let message = MessageParser::new().parse_headers(raw)?;
+    message
+        .all_received()
+        .filter_map(|received| received.date())
+        .find(DateTime::is_valid)
+        .map(|date| date.to_timestamp())
 }
 
 pub(super) fn message_text(raw: &[u8]) -> MessageText {

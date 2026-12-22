@@ -47,6 +47,7 @@ fn protect(
         entity,
         sign: sign.as_ref(),
         encrypt_to: &publics,
+        hidden_to: &[],
         inline: false,
     })
 }
@@ -399,6 +400,16 @@ fn a_signature_from_a_certificate_the_engine_does_not_hold_is_untrusted_and_lear
 }
 
 #[test]
+fn a_certificate_for_another_address_than_the_senders_is_not_learned() {
+    let signed = protect(Some(&person("alice")), &[], &inner()).unwrap();
+    for sender in [Some("mallory@example.com"), None] {
+        let found = opened(&signed, sender, &Ring::new());
+        assert_eq!(status_of(&found), SignatureStatus::Untrusted);
+        assert!(found.learned.is_none());
+    }
+}
+
+#[test]
 fn a_certificate_found_by_fingerprint_only_is_not_learned_again() {
     let alice = person("alice");
     let signed = protect(Some(&alice), &[], &inner()).unwrap();
@@ -582,6 +593,7 @@ fn a_recipient_that_is_not_a_certificate_is_refused() {
             entity: &inner(),
             sign: Some(&stored(&alice)),
             encrypt_to: &publics,
+            hidden_to: &[],
             inline: false,
         })
         .unwrap_err();
@@ -624,8 +636,7 @@ fn the_recipient_sees_the_signature_inside() {
 #[test]
 fn the_sender_reads_her_own_signed_and_encrypted_message() {
     let (alice, bob) = (person("alice"), person("bob"));
-    // Addressed to bob alone; the signer's certificate is added.
-    let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
+    let message = protect(Some(&alice), &[&bob, &alice], &inner()).unwrap();
     let found = opened(
         &message,
         Some("alice@example.com"),
@@ -640,7 +651,7 @@ fn the_sender_reads_her_own_signed_and_encrypted_message() {
 #[test]
 fn signing_with_ecdsa_and_encrypting_to_rsa_works() {
     let (carol, bob) = (person("carol"), person("bob"));
-    let message = protect(Some(&carol), &[&bob], &inner()).unwrap();
+    let message = protect(Some(&carol), &[&bob, &carol], &inner()).unwrap();
     let ring = Ring::new().own(&bob).trusted(&public_only(&carol));
     let found = opened(&message, Some("carol@example.com"), &ring);
     assert!(found.security.decrypted);
@@ -659,7 +670,7 @@ fn signing_with_ecdsa_and_encrypting_to_rsa_works() {
 #[test]
 fn signing_with_ecdsa_and_encrypting_to_ec_works() {
     let (carol, dave) = (person("carol"), person("dave"));
-    let message = protect(Some(&carol), &[&dave], &inner()).unwrap();
+    let message = protect(Some(&carol), &[&dave, &carol], &inner()).unwrap();
     let ring = Ring::new().own(&dave).trusted(&public_only(&carol));
     let found = opened(&message, Some("carol@example.com"), &ring);
     assert!(found.security.decrypted);
@@ -672,11 +683,16 @@ fn signing_with_ecdsa_and_encrypting_to_ec_works() {
 }
 
 #[test]
-fn a_signer_that_cannot_receive_cannot_sign_and_encrypt() {
-    // Grace's certificate is for signing only; her sent copy could not be
-    // read, so the message is refused rather than sent without her.
+fn a_certificate_for_signing_signs_what_others_encrypt() {
+    // Grace's certificate is for signing only: it signs a message encrypted
+    // to other certificates, and is refused as one of those.
     let (grace, bob) = (person("grace"), person("bob"));
-    let error = protect(Some(&grace), &[&bob], &inner()).unwrap_err();
+    let message = protect(Some(&grace), &[&bob], &inner()).unwrap();
+    let ring = Ring::new().own(&bob).trusted(&public_only(&grace));
+    let found = opened(&message, Some("grace@example.com"), &ring);
+    assert!(found.security.decrypted);
+    assert_eq!(status_of(&found), SignatureStatus::Valid);
+    let error = protect(Some(&grace), &[&bob, &grace], &inner()).unwrap_err();
     assert!(
         matches!(&error, CryptoError::Unusable(text) if text.contains("encryption")),
         "{error:?}"
@@ -1205,6 +1221,151 @@ fn a_key_this_build_cannot_use_is_refused_with_its_reason() {
 }
 
 #[test]
+fn a_signer_whose_certificate_only_signs_reads_the_message_with_the_other_one() {
+    // Frank signs with one certificate and receives with another: alice's
+    // stands for the second.
+    let (signing, receiving, bob) = (person("frank"), person("alice"), person("bob"));
+    let message = protect(Some(&signing), &[&bob, &receiving], &inner()).unwrap();
+    for reader in [&bob, &receiving] {
+        let ring = Ring::new().own(reader).trusted(&public_only(&signing));
+        let found = opened(&message, Some("frank@example.com"), &ring);
+        assert!(found.security.decrypted);
+        assert_eq!(status_of(&found), SignatureStatus::Valid);
+    }
+}
+
+#[test]
+fn a_recipient_cannot_be_hidden_in_an_smime_message() {
+    let (alice, bob) = (person("alice"), person("bob"));
+    let error = crypto()
+        .protect(&Protect {
+            scheme: CryptoScheme::Smime,
+            entity: &inner(),
+            sign: None,
+            encrypt_to: &[alice.public.as_slice()],
+            hidden_to: &[bob.public.as_slice()],
+            inline: false,
+        })
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Unsupported(_)), "{error:?}");
+}
+
+#[test]
+fn a_certificate_says_whether_it_signs_or_receives() {
+    let table = [
+        ("alice", true, true),
+        ("carol", true, true),
+        ("frank", true, false),
+        ("grace", true, false),
+        ("henry", true, false),
+        // A curve this build cannot use.
+        ("jules", false, false),
+    ];
+    for (name, sign, encrypt) in table {
+        let usage = crypto().certificate_usage(&cert_only(name).public).unwrap();
+        assert_eq!((usage.sign, usage.encrypt), (sign, encrypt), "{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BER
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_signed_message_in_ber_is_checked() {
+    let message = ber_fixture("signed-opaque-ber");
+    let ring = Ring::new().trusted(&cert_only("alice"));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert_eq!(status_of(&found), SignatureStatus::Valid);
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
+fn a_changed_message_signed_in_ber_is_invalid() {
+    let message = String::from_utf8(with_signature(indefinite))
+        .unwrap()
+        .replace("Hello Bob", "Hello Eve");
+    let ring = Ring::new().trusted(&cert_only("alice"));
+    let found = opened(message.as_bytes(), Some("alice@example.com"), &ring);
+    assert_eq!(status_of(&found), SignatureStatus::Invalid);
+}
+
+#[test]
+fn envelopes_in_ber_are_opened() {
+    let ring = Ring::new().own(&person("alice"));
+    for name in ["enveloped-cbc256-ber", "enveloped-gcm256-ber"] {
+        let found = opened(&ber_fixture(name), None, &ring);
+        assert!(found.security.decrypted, "{name}");
+        assert_eq!(found.entity.as_deref(), Some(inner().as_slice()), "{name}");
+    }
+}
+
+/// A fixture whose structure has an indefinite length (`30 80`).
+fn ber_fixture(name: &str) -> Vec<u8> {
+    let message = fixture_text(&format!("smime/{name}.eml"));
+    let (_, body) = split(message.as_bytes());
+    assert!(body.trim_start().starts_with("MIAG"), "{name}");
+    message.into_bytes()
+}
+
+/// `der` with the length of every constructed element indefinite.
+fn indefinite(mut der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let [tag, first, rest @ ..] = der {
+        let octets = if *first < 0x80 {
+            0
+        } else {
+            usize::from(first & 0x7F)
+        };
+        let length = if octets == 0 {
+            usize::from(*first)
+        } else {
+            rest[..octets]
+                .iter()
+                .fold(0, |length, octet| length << 8 | usize::from(*octet))
+        };
+        let (value, after) = rest[octets..].split_at(length);
+        if tag & 0x20 == 0 {
+            out.extend_from_slice(&der[..2 + octets + length]);
+        } else {
+            out.extend_from_slice(&[*tag, 0x80]);
+            out.extend(indefinite(value));
+            out.extend_from_slice(&[0, 0]);
+        }
+        der = after;
+    }
+    out
+}
+
+/// `signed-detached.eml` with its signature replaced by what `change` makes
+/// of it.
+fn with_signature(change: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let text = fixture_text("smime/signed-detached.eml");
+    let (before, rest) = text.split_once("\nMII").expect("a signature");
+    let (signature, after) = rest.split_once("\n--").expect("a boundary");
+    let changed = base64::engine::general_purpose::STANDARD
+        .encode(change(&der_of(&format!("MII{signature}"))));
+    format!("{before}\n{changed}\n--{after}").into_bytes()
+}
+
+#[test]
+fn signed_attributes_sent_in_ber_are_checked_over_their_der() {
+    let message = with_signature(indefinite);
+    let ring = Ring::new().trusted(&cert_only("alice"));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert_eq!(status_of(&found), SignatureStatus::Valid);
+}
+
+#[test]
+fn a_message_whose_signature_is_unreadable_still_shows_its_content() {
+    let message = with_signature(|der| der[..der.len() / 2].to_vec());
+    let ring = Ring::new().trusted(&cert_only("alice"));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert_eq!(status_of(&found), SignatureStatus::Invalid);
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
 fn inline_protection_is_not_an_smime_thing() {
     let alice = person("alice");
     let sign = stored(&alice);
@@ -1214,6 +1375,7 @@ fn inline_protection_is_not_an_smime_thing() {
             entity: &inner(),
             sign: Some(&sign),
             encrypt_to: &[],
+            hidden_to: &[],
             inline: true,
         })
         .unwrap_err();

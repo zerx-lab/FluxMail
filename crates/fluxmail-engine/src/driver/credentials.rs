@@ -10,11 +10,12 @@ use fluxmail_proto::{
     AccountId, Auth, CryptoScheme, Endpoint, KeyId, KeyInfo, OAuthProvider, OAuthSasl, Security,
 };
 
-use crate::engine::authorize::resolve_token;
+use crate::engine::authorize::{forget_token, kept_token, resolve_token};
 use crate::engine::keys::secret_of;
 use crate::shared::Shared;
 use crate::{
-    AuthError, AuthErrorKind, ClientCertificate, Credential, Error, SecretSlot, TokenPurpose,
+    AuthError, AuthErrorKind, ClientCertificate, Credential, Error, RemoteError, RemoteErrorKind,
+    SecretSlot, TokenPurpose,
 };
 
 /// A login secret, borrowed when supplied directly and owned otherwise.
@@ -61,6 +62,40 @@ pub(crate) fn resolve<'a>(
     supplied: Option<&'a str>,
 ) -> Result<Secret<'a>, Error> {
     resolve_for(shared, account, auth, supplied, TokenPurpose::Mail)
+}
+
+/// Logs `account` in to its mail server with the secret `auth` names, and
+/// returns what `login` made and the secret the server took.
+///
+/// A provider can revoke an access token before it expires. When the server
+/// rejects one kept from earlier, it is forgotten and the login tried once
+/// more with a new one; a token issued just now is not at fault.
+pub(crate) fn sign_in<T>(
+    shared: &Shared,
+    account: AccountId,
+    auth: &Auth,
+    login: impl Fn(Credential<'_>) -> Result<T, RemoteError>,
+) -> Result<(T, Secret<'static>), Error> {
+    let kept = match auth {
+        Auth::OAuth2(_) => kept_token(shared, account, TokenPurpose::Mail)?,
+        _ => None,
+    };
+    let secret = resolve(shared, account, auth, None)?;
+    let rejected = match login(secret.credential()) {
+        Ok(made) => return Ok((made, secret)),
+        Err(error) => error,
+    };
+    match (&secret, kept) {
+        (Secret::Bearer(used, _), Some(kept))
+            if rejected.kind == RemoteErrorKind::Rejected && *used == kept =>
+        {
+            forget_token(shared, account, TokenPurpose::Mail, &kept)?;
+        }
+        _ => return Err(rejected.into()),
+    }
+    let secret = resolve(shared, account, auth, None)?;
+    let made = login(secret.credential())?;
+    Ok((made, secret))
 }
 
 /// Resolves a credential for a particular OAuth resource.

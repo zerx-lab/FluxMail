@@ -9,8 +9,10 @@ use fluxmail_proto::{
 
 use super::{Engine, choose_identity, configured, enqueue, invalid, sender, validate_address};
 use crate::compose::{self, Calendar, Outgoing, Reply};
+use crate::engine::keys;
 use crate::invites::{self, Event};
-use crate::{Error, NewOutbox, OutboxPhase};
+use crate::shared::Ctx;
+use crate::{Error, NewOutbox, OutboxEntry, OutboxPhase, parse};
 
 impl Engine {
     /// Reads the invitation of `body` against the account's record of the
@@ -214,20 +216,66 @@ impl Engine {
         storage.put_invitation(&record)?;
         Ok(())
     }
+}
 
-    /// Remembers the event of an invitation or cancellation the account
-    /// sent, so that the answers that come back reach its attendees.
-    pub(super) fn remember_sent_invitation(
-        &self,
-        account: AccountId,
-        invitation: &fluxmail_proto::Invitation,
-    ) -> Result<(), Error> {
-        let mut storage = self.shared.lock()?;
-        let instance = invites::instance_key(invitation.recurrence_id.as_ref());
-        let held = storage.invitation(account, &invitation.uid, &instance)?;
-        if let Some(record) = invites::track(account, held.as_ref(), invitation) {
-            storage.put_invitation(&record)?;
-        }
-        Ok(())
+/// Remembers the event of an invitation or cancellation a server has taken,
+/// so that the answers that come back reach its attendees. Not before that:
+/// one taken back inside its undo window told nobody anything.
+pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    const CALENDAR: &[u8] = b"text/calendar";
+    let Some(raw) = ctx.lock()?.outbox_raw(entry.item.id)? else {
+        return Ok(());
+    };
+    let in_clear = raw
+        .windows(CALENDAR.len())
+        .any(|bytes| bytes.eq_ignore_ascii_case(CALENDAR));
+    let protected = !in_clear && parse::security_headers(&raw).protected;
+    if !in_clear && !protected {
+        return Ok(());
     }
+    let entity = if protected {
+        match keys::open(ctx.shared, ctx.account, &raw, Some(&entry.envelope.from)) {
+            Ok(Some(opened)) => match opened.entity {
+                Some(entity) => entity,
+                // No key at hand opens it.
+                None => return Ok(()),
+            },
+            Ok(None) => raw,
+            // The message is out already: that its own copy cannot be read
+            // is no failure to send it.
+            Err(error) => {
+                log::warn!(
+                    "account {}: cannot read a sent message for an invitation: {error}",
+                    ctx.account
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        raw
+    };
+    let Some(invitation) = parse::body(MessageId::new(0), &entity).invitation else {
+        return Ok(());
+    };
+    // An answer was recorded when it was given, and an event of someone else
+    // that is only passed on is not the account's.
+    let own = matches!(
+        invitation.method,
+        InvitationMethod::Request | InvitationMethod::Cancel
+    ) && invitation.organizer.as_ref().is_some_and(|organizer| {
+        organizer
+            .address
+            .trim()
+            .eq_ignore_ascii_case(&entry.envelope.from)
+    });
+    if !own {
+        return Ok(());
+    }
+    let mut storage = ctx.lock()?;
+    let instance = invites::instance_key(invitation.recurrence_id.as_ref());
+    let held = storage.invitation(ctx.account, &invitation.uid, &instance)?;
+    if let Some(record) = invites::track(ctx.account, held.as_ref(), &invitation) {
+        storage.put_invitation(&record)?;
+    }
+    Ok(())
 }

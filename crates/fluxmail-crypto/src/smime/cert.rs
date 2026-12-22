@@ -238,11 +238,27 @@ pub(crate) enum Usage {
     Encrypt,
 }
 
+/// Whether the kind of `key`, the one of `cert`, and the certificate's key
+/// usage extension (when present) allow `usage`: `digitalSignature` or
+/// `nonRepudiation` to sign; to encrypt `keyEncipherment` for an RSA key and
+/// `keyAgreement` for an elliptic curve key (RFC 5480 section 3). An Ed25519
+/// key only signs.
+pub(crate) fn allows(cert: &Cert, key: &PublicKey, usage: Usage) -> bool {
+    if usage == Usage::Encrypt && matches!(key, PublicKey::Ed25519(_)) {
+        return false;
+    }
+    let Ok(Some((_, key_usage))) = cert.parsed.tbs_certificate.get::<KeyUsage>() else {
+        return true;
+    };
+    match (usage, key) {
+        (Usage::Sign, _) => key_usage.digital_signature() || key_usage.non_repudiation(),
+        (Usage::Encrypt, PublicKey::Rsa(_)) => key_usage.key_encipherment(),
+        (Usage::Encrypt, _) => key_usage.key_agreement(),
+    }
+}
+
 /// Whether `cert` may be used for `usage` at `now`: inside its validity
-/// period, its key type one this build uses, and its key usage extension
-/// (when present) allowing it: `digitalSignature` or `nonRepudiation` to
-/// sign; to encrypt `keyEncipherment` for an RSA key and `keyAgreement` for
-/// an elliptic curve key (RFC 5480 section 3).
+/// period, its key type one this build uses, and [allowed](allows) for it.
 pub(crate) fn check_usable(cert: &Cert, usage: Usage, now: i64) -> Result<(), CryptoError> {
     let summary = cert.summary();
     let name = format!("the certificate {} ({})", summary.name, summary.fingerprint);
@@ -252,24 +268,15 @@ pub(crate) fn check_usable(cert: &Cert, usage: Usage, now: i64) -> Result<(), Cr
     if summary.expires < now {
         return Err(CryptoError::Unusable(format!("{name} has expired")));
     }
-    let key = cert.public_key()?;
-    if let Ok(Some((_, key_usage))) = cert.parsed.tbs_certificate.get::<KeyUsage>() {
-        let allowed = match (usage, key) {
-            (Usage::Sign, _) => key_usage.digital_signature() || key_usage.non_repudiation(),
-            (Usage::Encrypt, PublicKey::Rsa(_)) => key_usage.key_encipherment(),
-            (Usage::Encrypt, PublicKey::Ed25519(_)) => false,
-            (Usage::Encrypt, _) => key_usage.key_agreement(),
-        };
-        if !allowed {
-            return Err(CryptoError::Unusable(format!(
-                "{name} is not for {}",
-                if usage == Usage::Sign {
-                    "signing"
-                } else {
-                    "encryption"
-                }
-            )));
-        }
+    if !allows(cert, &cert.public_key()?, usage) {
+        return Err(CryptoError::Unusable(format!(
+            "{name} is not for {}",
+            if usage == Usage::Sign {
+                "signing"
+            } else {
+                "encryption"
+            }
+        )));
     }
     Ok(())
 }

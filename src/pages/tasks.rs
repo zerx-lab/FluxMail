@@ -1,13 +1,13 @@
 //! Task & outbox center: title-bar bell popover on desktop and modal dialog on
 //! compact screens, showing live outgoing queue items plus recent completed tasks.
 
-use fluxmail_proto::{OutboxId, OutboxItem, OutboxKind, OutboxState};
+use fluxmail_proto::{BlindCopy, BlindCopyState, OutboxId, OutboxItem, OutboxKind, OutboxState};
 use nsh_core::prelude::*;
 
 use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
-    store::{Message, Store, TaskOutcome, TaskRecord, use_store},
+    store::{Message, Store, TaskOutcome, TaskRecord, outbox_failure, use_store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
 
@@ -310,6 +310,11 @@ fn active_task_row(
                     .text_color(move || nsh_base::theme().muted_foreground)
             },
         ))
+        .child(each(
+            move || item.with(|it| it.undelivered.clone()),
+            |copy: &BlindCopy| copy.address.clone(),
+            move |copy, _| undelivered_row(copy),
+        ))
         .child(when(
             move || available(OutboxAction::Retry) || available(OutboxAction::Cancel),
             move || {
@@ -340,6 +345,35 @@ fn active_task_row(
                     ))
             },
         ))
+}
+
+/// A `Bcc` recipient whose own copy has not arrived, and why. One text, so
+/// that a screen reader says the address together with its state.
+fn undelivered_row(copy: ReadSignal<BlindCopy>) -> impl IntoElement {
+    text(move || copy.with(undelivered_text))
+        .text_xs()
+        .text_color(move || {
+            if copy.with(|copy| copy.state == BlindCopyState::Waiting) {
+                nsh_base::theme().muted_foreground
+            } else {
+                nsh_base::theme().destructive
+            }
+        })
+}
+
+fn undelivered_text(copy: &BlindCopy) -> String {
+    let address = copy.address.as_str();
+    match &copy.state {
+        BlindCopyState::Waiting => nsh_core::t!("compose.outbox.bcc_waiting", address = address),
+        BlindCopyState::Refused(failure) => nsh_core::t!(
+            "compose.outbox.bcc_refused",
+            address = address,
+            reason = failure.message.as_str()
+        ),
+        BlindCopyState::Unconfirmed => {
+            nsh_core::t!("compose.outbox.bcc_unconfirmed", address = address)
+        }
+    }
 }
 
 fn recent_task_row(record: ReadSignal<TaskRecord>) -> impl IntoElement {
@@ -406,7 +440,11 @@ fn task_subject(subject: &str) -> SharedString {
 }
 
 fn outbox_status(item: &OutboxItem) -> String {
-    let key = if item
+    nsh_core::t!(status_key(item))
+}
+
+fn status_key(item: &OutboxItem) -> &'static str {
+    if item
         .scheduled
         .is_some_and(|held| held.cancellation_requested)
         || item.undo.is_some_and(|held| held.cancellation_requested)
@@ -416,26 +454,94 @@ fn outbox_status(item: &OutboxItem) -> String {
         "compose.outbox.scheduled"
     } else {
         match (item.kind, &item.state) {
+            (_, OutboxState::Failed(_)) => outbox_failure(item),
+            (OutboxKind::Send, _) if item.accepted => {
+                if item.undelivered.is_empty() {
+                    "compose.outbox.filing"
+                } else {
+                    "compose.outbox.bcc_pending"
+                }
+            }
             (OutboxKind::Send, OutboxState::Queued) => "compose.outbox.send_queued",
             (OutboxKind::Send, OutboxState::Working) => "compose.outbox.sending",
-            (OutboxKind::Send, OutboxState::Failed(_)) => "compose.outbox.send_failed",
             (OutboxKind::SaveDraft, OutboxState::Queued) => "compose.outbox.save_queued",
             (OutboxKind::SaveDraft, OutboxState::Working) => "compose.outbox.saving",
-            (OutboxKind::SaveDraft, OutboxState::Failed(_)) => "compose.outbox.save_failed",
         }
-    };
-    nsh_core::t!(key)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{AccountId, ComposeId, Scheduled};
+    use fluxmail_proto::{AccountId, ComposeId, Failure, FailureKind, Scheduled};
 
     use super::*;
 
     #[test]
+    fn a_message_the_server_took_is_never_called_unsent() {
+        let failed = || OutboxState::Failed(Failure::new(FailureKind::Unauthenticated, "no"));
+        let refused = || BlindCopyState::Refused(Failure::new(FailureKind::Conflict, "no"));
+        for (state, accepted, copies, key) in [
+            (failed(), false, vec![], "compose.outbox.send_failed"),
+            (
+                failed(),
+                false,
+                vec![refused()],
+                "compose.outbox.send_failed",
+            ),
+            (
+                failed(),
+                true,
+                vec![BlindCopyState::Waiting],
+                "compose.outbox.bcc_pending",
+            ),
+            (
+                failed(),
+                true,
+                vec![BlindCopyState::Waiting, refused()],
+                "compose.outbox.bcc_missing",
+            ),
+            (failed(), true, vec![], "compose.outbox.filing_failed"),
+            (
+                OutboxState::Queued,
+                true,
+                vec![BlindCopyState::Waiting],
+                "compose.outbox.bcc_pending",
+            ),
+            (OutboxState::Working, true, vec![], "compose.outbox.filing"),
+            (
+                OutboxState::Working,
+                false,
+                vec![BlindCopyState::Waiting],
+                "compose.outbox.sending",
+            ),
+        ] {
+            let item = OutboxItem {
+                state,
+                accepted,
+                undelivered: copies
+                    .into_iter()
+                    .map(|state| BlindCopy {
+                        address: "carol@example.net".to_owned(),
+                        state,
+                    })
+                    .collect(),
+                scheduled: None,
+                ..held()
+            };
+            assert_eq!(status_key(&item), key, "{item:?}");
+        }
+    }
+
+    #[test]
     fn a_server_hold_already_canceling_cannot_be_canceled_again() {
-        let item = OutboxItem {
+        let item = held();
+        assert!(!OutboxAction::Cancel.available(&item));
+        assert!(!OutboxAction::Retry.available(&item));
+    }
+
+    /// A send the server holds and was asked to give back.
+    fn held() -> OutboxItem {
+        OutboxItem {
             id: OutboxId::new(1),
             compose: ComposeId(1),
             account: AccountId::new(1),
@@ -451,8 +557,8 @@ mod tests {
                 cancelable: true,
                 cancellation_requested: true,
             }),
-        };
-        assert!(!OutboxAction::Cancel.available(&item));
-        assert!(!OutboxAction::Retry.available(&item));
+            accepted: false,
+            undelivered: Vec::new(),
+        }
     }
 }

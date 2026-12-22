@@ -1,7 +1,7 @@
 //! `changes`: deltas that catch arrivals, removals, keyword and mailbox
 //! changes, and what happens when the server cannot calculate them.
 
-use fluxmail_engine::{Delta, RemoteItem, StoreSession};
+use fluxmail_engine::{Delta, RemoteErrorKind, RemoteItem, StoreSession};
 
 use super::fake::{Fake, Mail};
 use super::{connect, inbox, seed, subjects};
@@ -64,6 +64,7 @@ fn an_arrival_is_one_request_and_nothing_else_is_listed() {
     let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
     assert_eq!(subjects(&delta.upserted), ["m4"]);
     assert_eq!(delta.upserted[0].id, new);
+    assert_eq!(delta.arrived, [new]);
     assert!(delta.removed.is_empty() && !delta.more && !delta.reset);
     assert_ne!(delta.state, state);
 
@@ -116,6 +117,7 @@ fn a_keyword_change_is_a_delta_that_a_folder_query_alone_would_miss() {
     assert!(item.flags.seen && item.flags.flagged);
     assert_eq!(item.keywords, ["label-a"]);
     assert!(delta.removed.is_empty());
+    assert!(delta.arrived.is_empty(), "it was in the folder before");
 }
 
 #[test]
@@ -152,6 +154,7 @@ fn moving_in_from_another_folder_is_an_arrival() {
 
     let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
     assert_eq!(subjects(&delta.upserted), ["from the archive"]);
+    assert_eq!(delta.arrived, [moved]);
     assert!(delta.removed.is_empty());
 }
 
@@ -189,6 +192,7 @@ fn without_folder_query_changes_the_email_changes_carry_the_delta() {
     let mut expected = vec![ids[0].as_str(), new.as_str()];
     expected.sort_unstable();
     assert_eq!(upserted, expected);
+    assert_eq!(delta.arrived, [new.as_str()]);
     assert!(delta.removed.contains(&ids[1]));
     assert!(delta.removed.contains(&ids[2]));
     assert!(!delta.reset);
@@ -245,6 +249,144 @@ fn a_server_that_stopped_calculating_query_changes_keeps_the_email_checkpoint() 
     assert!(!state.contains("\"q\""), "{state}");
 }
 
+/// Moves email `id` into the inbox as well, the way another client would.
+fn move_in(fake: &Fake, id: &str) {
+    let inbox_id = inbox(fake);
+    fake.with(|model| {
+        model.edit(id, |email| {
+            email.mailboxes.insert(inbox_id);
+        });
+    });
+}
+
+fn star(fake: &Fake, id: &str) {
+    fake.with(|model| {
+        model.edit(id, |email| {
+            email.keywords.insert("$flagged".into());
+        });
+    });
+}
+
+fn methods(fake: &Fake) -> Vec<String> {
+    fake.api_requests()
+        .iter()
+        .flat_map(|request| request.methods())
+        .collect()
+}
+
+#[test]
+fn too_many_query_changes_cost_the_query_state_only_until_the_next_delta() {
+    let fake = Fake::start();
+    let old = fake.with(|model| model.add_email(&["Archive"], Mail::new("old").at(1_000)));
+    let (mut session, _, state) = started(&fake);
+    fake.with(|model| {
+        for n in 4..=8 {
+            model.add_email(&["Inbox"], Mail::new(&format!("m{n}")));
+        }
+    });
+    let (upserted, _, state, _) = drain(session.as_mut(), &inbox(&fake), state, 2);
+    assert_eq!(upserted.len(), 5);
+
+    // The folder is queried anew, and nothing that happens meanwhile is lost.
+    let new = fake.with(|model| model.add_email(&["Inbox"], Mail::new("m9")));
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert!(!delta.reset);
+    assert_eq!(delta.arrived, [new]);
+
+    move_in(&fake, &old);
+    fake.clear_log();
+    let delta = session
+        .changes(&inbox(&fake), Some(&delta.state), 50)
+        .unwrap();
+    assert_eq!(delta.arrived, [old]);
+    let methods = methods(&fake);
+    assert!(methods.iter().any(|name| name == "Email/queryChanges"));
+    assert!(!methods.iter().any(|name| name == "Email/query"));
+}
+
+#[test]
+fn without_query_changes_mail_moved_in_is_told_from_mail_that_changed() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.config.query_changes = false;
+        model.config.max_query_limit = Some(2);
+    });
+    let moved = fake.with(|model| model.add_email(&["Archive"], Mail::new("old").at(1_000)));
+    let ids = seed(&fake, 5);
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    // Three of the five were never listed.
+    let first = session.changes(&folder, None, 2).unwrap();
+    let state = session.changes(&folder, Some(&first.state), 50).unwrap();
+
+    star(&fake, &ids[0]);
+    move_in(&fake, &moved);
+    fake.clear_log();
+    let delta = session.changes(&folder, Some(&state.state), 50).unwrap();
+    assert_eq!(delta.upserted.len(), 2);
+    assert_eq!(delta.arrived, [moved.as_str()]);
+    assert!(!methods(&fake).iter().any(|name| name == "Email/query"));
+
+    // Now it is old mail as well, until it leaves and comes back.
+    star(&fake, &moved);
+    let delta = session.changes(&folder, Some(&delta.state), 50).unwrap();
+    assert_eq!(delta.upserted.len(), 1);
+    assert!(delta.arrived.is_empty(), "{:?}", delta.arrived);
+    move_to_archive(&fake, &moved);
+    let delta = session.changes(&folder, Some(&delta.state), 50).unwrap();
+    assert_eq!(delta.removed, [moved.as_str()]);
+    move_in(&fake, &moved);
+    let delta = session.changes(&folder, Some(&delta.state), 50).unwrap();
+    assert_eq!(delta.arrived, [moved]);
+}
+
+#[test]
+fn a_checkpoint_that_lost_its_query_state_long_ago_still_tells_arrivals() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    let moved = fake.with(|model| model.add_email(&["Archive"], Mail::new("moved")));
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    let first = session.changes(&folder, None, 2).unwrap();
+    // As written before the folder's members were kept.
+    let mut text: serde_json::Value = serde_json::from_str(&first.state).unwrap();
+    text.as_object_mut().unwrap().remove("q");
+    move_in(&fake, &moved);
+    star(&fake, &ids[0]);
+
+    let delta = session
+        .changes(&folder, Some(&text.to_string()), 50)
+        .unwrap();
+    assert!(!delta.reset);
+    assert_eq!(delta.upserted.len(), 2);
+    assert_eq!(delta.arrived, [moved]);
+}
+
+#[test]
+fn a_server_that_only_claims_to_calculate_query_changes_is_not_asked_forever() {
+    let fake = Fake::start();
+    let old = fake.with(|model| model.add_email(&["Archive"], Mail::new("old").at(1_000)));
+    let ids = seed(&fake, 3);
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    let mut state = session.changes(&folder, None, 2).unwrap().state;
+    fake.with(|model| model.config.refuse_query_changes = Some("cannotCalculateChanges"));
+    for _ in 0..3 {
+        state = session.changes(&folder, Some(&state), 50).unwrap().state;
+    }
+
+    star(&fake, &ids[0]);
+    move_in(&fake, &old);
+    fake.clear_log();
+    let delta = session.changes(&folder, Some(&state), 50).unwrap();
+    assert_eq!(delta.arrived, [old]);
+    let methods = methods(&fake);
+    assert!(
+        !methods.iter().any(|name| name.starts_with("Email/query")),
+        "{methods:?}"
+    );
+}
+
 #[test]
 fn a_transient_query_changes_failure_does_not_discard_either_checkpoint() {
     let fake = Fake::start();
@@ -253,7 +395,10 @@ fn a_transient_query_changes_failure_does_not_discard_either_checkpoint() {
         model.config.refuse_query_changes = Some("serverFail");
         model.add_email(&["Inbox"], Mail::new("m4"));
     });
-    assert!(session.changes(&inbox(&fake), Some(&state), 50).is_err());
+    let error = session
+        .changes(&inbox(&fake), Some(&state), 50)
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Deferred);
     fake.with(|model| model.config.refuse_query_changes = None);
     let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
     assert!(!delta.reset);

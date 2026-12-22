@@ -100,10 +100,19 @@ pub struct Model {
     /// JSON array of the local tag ids on the message, sorted.
     #[sea_orm(column_type = "Text", default_value = "[]")]
     pub tags: String,
-    /// JSON array of keywords removed here since the last push to the
-    /// server, sorted.
+    /// JSON array of the keywords removed here that the server still has,
+    /// sorted.
     #[sea_orm(column_type = "Text", default_value = "[]")]
     pub removed_keywords: String,
+    /// The flags changed here that the server has yet to learn, as bits:
+    /// `1` seen, `2` flagged, `4` answered, `8` draft, `16` forwarded, and
+    /// `32` when the message was changed before edits were kept.
+    #[sea_orm(default_value = 0)]
+    pub edited_flags: i64,
+    /// JSON array of the keywords added here that the server has yet to
+    /// get, sorted.
+    #[sea_orm(column_type = "Text", default_value = "[]")]
+    pub added_keywords: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

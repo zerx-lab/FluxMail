@@ -286,10 +286,15 @@ impl VCard {
         }
     }
 
+    /// Replaces the card's `UID`.
+    pub(crate) fn set_uid(&mut self, uid: &str) {
+        self.set("UID", Some(escape(uid)));
+    }
+
     /// Gives a local recovery card its own identity and visible name,
     /// leaving its structured name and every other property intact.
     pub(crate) fn mark_sync_conflict(&mut self, uid: &str, name: &str, original_name: &str) {
-        self.set("UID", Some(escape(uid)));
+        self.set_uid(uid);
         self.set("FN", Some(escape(name)));
         self.set("X-FLUXMAIL-ORIGINAL-FN", Some(escape(original_name)));
     }
@@ -491,16 +496,14 @@ impl VCard {
             });
         }
         if fields.organization != held.organization {
-            let value = (!fields.organization.is_empty()).then(|| escape(&fields.organization));
-            self.set("ORG", value);
+            self.set_organization(&fields.organization);
         }
         if fields.notes != held.notes {
             let value = (!fields.notes.is_empty()).then(|| escape(&fields.notes));
             self.set("NOTE", value);
         }
         if fields.nickname != held.nickname {
-            let value = (!fields.nickname.is_empty()).then(|| escape(&fields.nickname));
-            self.set("NICKNAME", value);
+            self.set_nickname(&fields.nickname);
         }
         if fields.title != held.title {
             let value = (!fields.title.is_empty()).then(|| escape(&fields.title));
@@ -592,6 +595,54 @@ impl VCard {
             .collect::<Vec<_>>()
             .join(";");
         self.set("N", Some(value));
+    }
+
+    /// Sets the name of `ORG`, keeping the units after it (a department, a
+    /// team). Emptying it removes them too: they are units of that
+    /// organization.
+    fn set_organization(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set("ORG", None);
+            return;
+        }
+        let mut parts = self
+            .first("ORG")
+            .map(|property| components(&property.value))
+            .unwrap_or_default();
+        match parts.first_mut() {
+            Some(first) => name.clone_into(first),
+            None => parts.push(name.to_owned()),
+        }
+        let value = parts
+            .iter()
+            .map(|part| escape(part))
+            .collect::<Vec<_>>()
+            .join(";");
+        self.set("ORG", Some(value));
+    }
+
+    /// Replaces the nickname the address book shows, the first of
+    /// `NICKNAME`, keeping the others. Emptying it removes them all: the
+    /// next one would otherwise show up in its place.
+    fn set_nickname(&mut self, nickname: &str) {
+        if nickname.is_empty() {
+            self.set("NICKNAME", None);
+            return;
+        }
+        let mut names = self
+            .first("NICKNAME")
+            .map(|property| split_escaped(&property.value, ','))
+            .unwrap_or_default();
+        match names.iter_mut().find(|name| !name.trim().is_empty()) {
+            Some(shown) => nickname.clone_into(shown),
+            None => names = vec![nickname.to_owned()],
+        }
+        let value = names
+            .iter()
+            .map(|name| escape(name))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.set("NICKNAME", Some(value));
     }
 
     /// Whether the card is written the way version 3.0 has it (also a

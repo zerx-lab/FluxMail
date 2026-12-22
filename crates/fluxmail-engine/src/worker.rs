@@ -21,9 +21,12 @@ use fluxmail_proto::{
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authentication, authorize, contacts, outgoing, reminders, rules, site_icons};
-use crate::idle;
+use crate::idle::{self, IdleStop};
 use crate::shared::{Control, Ctx, Shared, Signals};
-use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteError, RemoteErrorKind, retry};
+use crate::{
+    AuthError, AuthErrorKind, CopyState, Error, OutboxEntry, OutboxPhase, RemoteError,
+    RemoteErrorKind, retry,
+};
 
 type Connection = Option<Box<dyn Driver>>;
 
@@ -72,7 +75,8 @@ pub(crate) fn run(
         next_inbox_poll: None,
         quota_retry: None,
         next_outbox: None,
-        listening: false,
+        resend: Resend::default(),
+        listener: None,
         index_due: true,
     };
     worker.run();
@@ -102,8 +106,10 @@ struct Worker<'a> {
     quota_retry: Option<Instant>,
     /// When the outbox next needs processing or reconciliation.
     next_outbox: Option<Instant>,
-    /// A listener was started since the last login with new credentials.
-    listening: bool,
+    /// The next attempt at the queued operations the server put off.
+    resend: Resend,
+    /// The listener started last; it may have ended by itself.
+    listener: Option<Arc<IdleStop>>,
     /// Stored bodies may lack their search text: read it once a full round
     /// has succeeded.
     index_due: bool,
@@ -124,6 +130,15 @@ struct Pending {
     /// A read interrupted by rejection of a live OAuth access token.
     oauth_request: Option<Job>,
     end: Option<End>,
+}
+
+/// Waiting to send again the operations a server put off (a temporary
+/// failure) in a round that was otherwise complete.
+#[derive(Default)]
+struct Resend {
+    /// The rounds in a row that left some behind.
+    rounds: u32,
+    at: Option<Instant>,
 }
 
 /// What ends the worker's current work.
@@ -235,6 +250,7 @@ impl Worker<'_> {
                 .into_iter()
                 .chain(self.next_inbox_poll)
                 .chain(self.next_outbox)
+                .chain(self.resend.at)
                 .min();
             match wait(self.inbox, deadline) {
                 Wake::Elapsed if !quota_wait => self.on_elapsed(),
@@ -260,6 +276,10 @@ impl Worker<'_> {
     /// `next_outbox` is due, else queues a lightweight inbox-only check.
     fn on_elapsed(&mut self) {
         let current = now();
+        if self.resend.at.is_some_and(|due| current >= due) {
+            self.resend.at = None;
+            self.pending.push = true;
+        }
         let full_due = self.next_poll.is_some_and(|due| current >= due)
             || self.next_outbox.is_some_and(|due| current >= due);
         if full_due {
@@ -324,7 +344,7 @@ impl Worker<'_> {
     /// the old ones.
     fn reconnect(&mut self) {
         self.signals.clear_idler();
-        self.listening = false;
+        self.listener = None;
         self.index_due = true;
         self.failures = 0;
         self.transient_limits = 0;
@@ -333,6 +353,36 @@ impl Worker<'_> {
         self.hang_up();
         self.pending.sync = true;
         self.serve_deferred();
+    }
+
+    /// Whether the round that `refusal` is of was complete but for what the
+    /// server put off: a queued operation that failed and was kept, or
+    /// changed flags. Flags it refused stay to be sent as well, but sending
+    /// them again soon would only have them refused again.
+    fn left_behind(&self, refusal: Option<&RemoteError>) -> Result<bool, Error> {
+        let Some(refusal) = refusal else {
+            return Ok(false);
+        };
+        let storage = self.ctx.lock()?;
+        Ok(storage
+            .queued_ops(self.ctx.account)?
+            .iter()
+            .any(|queued| queued.failure.is_some())
+            || (refusal.kind == RemoteErrorKind::Deferred
+                && !storage.dirty_messages(self.ctx.account)?.is_empty()))
+    }
+
+    /// Schedules the next attempt at the operations left behind, after a
+    /// wait that grows with each. Returns when it is due (Unix seconds).
+    fn resend_later(&mut self) -> Option<i64> {
+        let wall_time = self.shared.clock.now();
+        self.resend.rounds = self.resend.rounds.saturating_add(1);
+        let seed = retry::seed(self.ctx.account, self.resend.rounds, wall_time);
+        let wait = retry::delay(&self.ctx.shared.options, self.resend.rounds, None, seed);
+        self.resend.at = after(wait);
+        self.resend
+            .at
+            .map(|_| wall_time.saturating_add(ceil_seconds(wait)))
     }
 
     fn hang_up(&mut self) {
@@ -346,6 +396,11 @@ impl Worker<'_> {
         let account = self.ctx.account;
         let full = matches!(scope, Scope::Full { .. });
         let outcome = self.round(scope);
+        let refusal = self
+            .driver
+            .as_mut()
+            .filter(|_| outcome.is_ok())
+            .and_then(|driver| driver.take_refusal());
         let quota_wait = outcome.as_ref().err().and_then(quota_delay);
         let quota_retry = quota_wait.and_then(after);
         // Being told to stop or to log in again cuts a round short: what it
@@ -354,7 +409,7 @@ impl Worker<'_> {
             return;
         }
         let arrivals = self.signals.take_arrivals();
-        self.run_local_rules(arrivals.clone());
+        let unruled = self.run_local_rules(arrivals.clone());
         self.collect_contacts(&arrivals);
         self.end_answered_reminders();
         if full && !self.drain_outbox() {
@@ -364,16 +419,34 @@ impl Worker<'_> {
             return;
         }
         self.serve_deferred();
+        let outcome = outcome.and_then(|()| self.left_behind(refusal.as_ref()));
         match outcome {
-            Ok(()) => {
+            Ok(left_behind) => {
                 self.failed = false;
                 self.failures = 0;
                 self.transient_limits = 0;
+                // The person hears of a request the server refused and of
+                // what a rule could not do, but the round is complete:
+                // everything else goes on as usual.
+                let mut retry_at = None;
+                let mut caught_up = false;
+                if left_behind {
+                    retry_at = self.resend_later();
+                } else {
+                    caught_up = mem::take(&mut self.resend).rounds > 0;
+                }
+                let state = match refusal.map(Error::Remote).or(unruled) {
+                    Some(error) => Some(SyncState::Failed(error.into())),
+                    None => (full || caught_up).then_some(SyncState::Idle),
+                };
                 if full {
                     self.schedule_polls();
                     self.scan_contacts();
-                    self.shared
-                        .set_state(account, SyncState::Idle, self.signals);
+                }
+                if let Some(state) = state {
+                    self.shared.set_sync(account, state, retry_at, self.signals);
+                }
+                if full {
                     self.start_listener();
                     self.index();
                     self.prefetch();
@@ -390,6 +463,8 @@ impl Worker<'_> {
                 // Changes queued after this attempt must still wake the worker.
                 self.signals.push_started();
                 self.next_inbox_poll = None;
+                // The full round that follows sends what is queued.
+                self.resend = Resend::default();
                 let transient_limit = matches!(
                     &error,
                     Error::Remote(remote) if remote.kind == RemoteErrorKind::RateLimited
@@ -483,10 +558,11 @@ impl Worker<'_> {
 
     /// Applies the account's own rules and automatic reply (see
     /// [`rules::local`]) to the mail the round found, over the round's
-    /// connection when a message has to be read from the server.
-    fn run_local_rules(&mut self, arrivals: Vec<MessageId>) {
+    /// connection when a message has to be read from the server. Returns
+    /// what kept the rules from doing all they ask.
+    fn run_local_rules(&mut self, arrivals: Vec<MessageId>) -> Option<Error> {
         if arrivals.is_empty() {
-            return;
+            return None;
         }
         let (shared, signals, account) = (self.shared, self.signals, self.ctx.account);
         let mut source = |id, location| {
@@ -494,8 +570,11 @@ impl Worker<'_> {
                 .and_then(Reply::source)
         };
         match rules::local::arrival::run(shared, signals, account, arrivals, &mut source) {
-            Ok(()) | Err(Error::SyncStopped) => {}
-            Err(error) => log::warn!("account {account}: cannot run its rules: {error}"),
+            Ok(()) | Err(Error::SyncStopped) => None,
+            Err(error) => {
+                log::warn!("account {account}: cannot do all its rules ask: {error}");
+                Some(error)
+            }
         }
     }
 
@@ -652,7 +731,7 @@ impl Worker<'_> {
 
     fn reopen_oauth(&mut self) -> Result<(), Error> {
         self.signals.clear_idler();
-        self.listening = false;
+        self.listener = None;
         self.hang_up();
         connected(&self.ctx, &mut self.driver).map(|_| ())
     }
@@ -673,15 +752,21 @@ impl Worker<'_> {
         outcome
     }
 
-    /// Starts the account's listener once its server is known to push.
+    /// Starts the account's listener once its server is known to push, and
+    /// again when the server refused the last one's login: the round that
+    /// just succeeded shows that it takes the credentials.
     fn start_listener(&mut self) {
-        if self.listening || !self.ctx.shared.options.idle {
+        let listening = self
+            .listener
+            .as_ref()
+            .is_some_and(|listener| !listener.is_stopped());
+        if listening || !self.ctx.shared.options.idle {
             return;
         }
         let Some(listen) = self.driver.as_ref().and_then(|live| live.listener()) else {
             return;
         };
-        self.listening = idle::start(self.shared, self.ctx.account, self.signals, listen);
+        self.listener = idle::start(self.shared, self.ctx.account, self.signals, listen);
     }
 
     /// Reads the text of stored bodies that lack it, a batch at a time,
@@ -879,7 +964,7 @@ fn invalidates_connection(error: &RemoteError) -> bool {
     !error.is_refusal()
         && !matches!(
             error.kind,
-            RemoteErrorKind::Paced | RemoteErrorKind::RateLimited
+            RemoteErrorKind::Paced | RemoteErrorKind::RateLimited | RemoteErrorKind::Deferred
         )
 }
 
@@ -982,8 +1067,21 @@ fn poll_cadence(
 
 fn next_outbox_wake(ctx: &Ctx<'_>, drain_started: i64) -> Result<Option<Instant>, Error> {
     let entries = ctx.lock()?.outbox(Some(ctx.account))?;
-    let phases = entries.into_iter().map(|entry| entry.phase);
-    Ok(outbox_wake_delay(phases, drain_started, ctx.shared.clock.now()).and_then(after))
+    let holds = entries.into_iter().flat_map(waits);
+    Ok(outbox_wake_delay(holds, drain_started, ctx.shared.clock.now()).and_then(after))
+}
+
+/// What an entry may wait for: its phase, and the rate limits its copies ran
+/// into, which hold the entry like one of its own.
+fn waits(entry: OutboxEntry) -> impl Iterator<Item = OutboxPhase> {
+    let copies = entry
+        .copies
+        .into_iter()
+        .filter_map(|copy| match copy.state {
+            CopyState::Held { until, limited } => Some(OutboxPhase::LocalHold { until, limited }),
+            _ => None,
+        });
+    copies.chain(std::iter::once(entry.phase))
 }
 
 fn outbox_wake_delay(
@@ -998,14 +1096,17 @@ fn outbox_wake_delay(
         .filter_map(|phase| {
             let until = match phase {
                 OutboxPhase::UndoWindow { until }
-                | OutboxPhase::LocalHold { until }
+                | OutboxPhase::LocalHold { until, .. }
                 | OutboxPhase::ServerHeld { until }
                 | OutboxPhase::ServerPending {
                     until,
                     cancel: false,
                     ..
                 } if until > cutoff => until,
-                OutboxPhase::ServerPending { .. } => return Some(SERVER_PENDING_RETRY),
+                OutboxPhase::ServerPending { .. }
+                | OutboxPhase::HoldSubmitting { retry: true, .. } => {
+                    return Some(SERVER_PENDING_RETRY);
+                }
                 _ => return None,
             };
             Some(Duration::from_secs(until.abs_diff(current.min(until))))
@@ -1057,9 +1158,20 @@ fn connected<'s>(
 }
 
 /// Announces the texts the server said must be shown, in the order it said
-/// them.
+/// them, and that it fails to provide some messages.
 fn announce_alerts(ctx: &Ctx<'_>, driver: &mut dyn Driver) {
     publish_alerts(ctx, driver.take_alerts());
+    if driver.take_incomplete() {
+        match ctx.lock() {
+            Ok(locked) => locked.publish(Event::MailIncomplete {
+                account: ctx.account,
+            }),
+            Err(error) => log::warn!(
+                "account {}: cannot announce that mail is missing: {error}",
+                ctx.account
+            ),
+        }
+    }
 }
 
 /// Publishes `alerts` as [`Event::ServerAlert`]s.
@@ -1116,7 +1228,10 @@ mod deadline_tests {
     #[test]
     fn outbox_deadline_selects_the_nearest_future_entry() {
         let phases = [
-            OutboxPhase::LocalHold { until: 101 },
+            OutboxPhase::LocalHold {
+                until: 101,
+                limited: 0,
+            },
             OutboxPhase::UndoWindow { until: 100 },
             OutboxPhase::ServerPending {
                 submission: "server".into(),
@@ -1131,8 +1246,58 @@ mod deadline_tests {
     }
 
     #[test]
+    fn outbox_deadline_counts_the_copies_a_rate_limit_holds() {
+        use crate::Storage as _;
+
+        let fixture = crate::testing::Fixture::new();
+        let account = fixture.configured_account("ada@example.com").id;
+        let mut storage = fixture.storage.clone();
+        let entry = storage
+            .enqueue_outbox_copies(
+                crate::NewOutbox {
+                    compose: fluxmail_proto::ComposeId(1),
+                    account,
+                    kind: fluxmail_proto::OutboxKind::Send,
+                    phase: OutboxPhase::Filed(None),
+                    raw: Vec::new(),
+                    envelope: crate::Envelope::new("ada@example.com", Vec::new()),
+                    subject: String::new(),
+                    to: Vec::new(),
+                    replaces: None,
+                    reply_of: None,
+                    forward_of: None,
+                    receipt_for: None,
+                    queued_at: 0,
+                    schedule: None,
+                },
+                vec![crate::NewCopy {
+                    recipient: "carol@example.net".to_owned(),
+                    raw: Vec::new(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(outbox_wake_delay(waits(entry.clone()), 100, 100), None);
+
+        let held = CopyState::Held {
+            until: 107,
+            limited: 1,
+        };
+        let entry = storage
+            .set_outbox_copy(entry.item.id, "carol@example.net", &held)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outbox_wake_delay(waits(entry), 100, 100),
+            Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
     fn outbox_deadline_wakes_once_when_a_hold_expires_mid_drain() {
-        let hold = OutboxPhase::LocalHold { until: 101 };
+        let hold = OutboxPhase::LocalHold {
+            until: 101,
+            limited: 0,
+        };
         assert_eq!(
             outbox_wake_delay(std::iter::once(hold.clone()), 100, 102),
             Some(Duration::ZERO)

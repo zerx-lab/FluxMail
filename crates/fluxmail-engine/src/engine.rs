@@ -328,14 +328,20 @@ impl Engine {
                 self.set_account_sync_interval(id, interval_secs)
             }
             Command::DiscardOperation { id } => self.discard_operation(id),
-            Command::Authorize { account, provider } => self.authorize(account, provider),
+            Command::Authorize {
+                account,
+                provider,
+                settings,
+            } => self.authorize(account, provider, settings.as_ref()),
             Command::CompleteAuthorization {
                 account,
                 redirect_url,
             } => self.complete_authorization(account, redirect_url),
-            Command::AuthorizeWithDeviceCode { account, provider } => {
-                self.authorize_with_device_code(account, provider)
-            }
+            Command::AuthorizeWithDeviceCode {
+                account,
+                provider,
+                settings,
+            } => self.authorize_with_device_code(account, provider, settings.as_ref()),
             Command::Sync { account } => self.sync(account),
             Command::AddSmimeAuthority { pem } => self.add_smime_authority(&pem),
             Command::RemoveSmimeAuthority { sha256 } => self.remove_smime_authority(&sha256),

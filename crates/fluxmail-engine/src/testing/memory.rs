@@ -21,14 +21,14 @@ use super::locked;
 use crate::category;
 use crate::threading::{SUBJECT_WINDOW, SubjectKey, subject_key};
 use crate::{
-    Authority, AutocryptPeer, BodyState, ContactCandidate, ContactState, DirectoryFields,
-    DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining,
-    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
-    MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox,
-    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation,
-    SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredAddressBook, StoredContact,
-    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, Uid,
-    contact_search_text,
+    Authority, AutocryptPeer, BodyState, ContactCandidate, ContactState, CopyState,
+    DirectoryFields, DirtyMessage, DkimSetup, FlagEdits, HeldKey, HiddenCopy, Inserted,
+    InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
+    MailboxStatus, MailboxUpdate, MailboxesReplaced, MaildropRename, MessageLocation, MessageRef,
+    MessageText, NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind,
+    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord,
+    Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork,
+    StoredSmimeTrust, ThreadLinks, TokenCounts, Uid, accepted, contact_search_text, undelivered,
 };
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 
@@ -59,6 +59,7 @@ struct StorageData {
     pins: Vec<CertificatePin>,
     uidls: HashMap<AccountId, HashMap<String, i64>>,
     ops: Vec<QueuedOp>,
+    op_marks: HashMap<i64, Vec<u8>>,
     junk: HashMap<AccountId, JunkRow>,
     local_rules: HashMap<AccountId, LocalRules>,
     vacation_replies: HashMap<(AccountId, String), i64>,
@@ -108,7 +109,7 @@ struct StoredMessage {
     email_id: Option<String>,
     links: ThreadLinks,
     bcc: Vec<Correspondent>,
-    dirty: bool,
+    edits: FlagEdits,
     pending: bool,
     /// When the message reached its mailbox (`NewMessage::saved`).
     saved: Option<i64>,
@@ -120,8 +121,6 @@ struct StoredMessage {
     parts: Vec<CachedPart>,
     /// How the junk filter learned this message, if it did.
     trained: Option<JunkTraining>,
-    /// Keywords removed here since the last push to the server.
-    removed_keywords: Vec<String>,
 }
 
 /// Whether `a` and `b` are copies of one server message of an account: the
@@ -194,6 +193,8 @@ struct CachedPart {
 struct OutboxRow {
     entry: OutboxEntry,
     raw: Vec<u8>,
+    /// The texts of `entry.copies`, in their order.
+    copies: Vec<Vec<u8>>,
 }
 
 fn failure(message: &'static str) -> StorageError {
@@ -321,9 +322,19 @@ impl StorageData {
 
     fn new_mailbox(&mut self, account: AccountId, record: &MailboxRecord) -> StoredMailbox {
         self.last_mailbox += 1;
+        self.add_mailbox(MailboxId::new(self.last_mailbox), account, record, None)
+    }
+
+    fn add_mailbox(
+        &mut self,
+        id: MailboxId,
+        account: AccountId,
+        record: &MailboxRecord,
+        uid_validity: Option<u32>,
+    ) -> StoredMailbox {
         let stored = StoredMailbox {
             mailbox: Mailbox {
-                id: MailboxId::new(self.last_mailbox),
+                id,
                 account,
                 path: record.path.clone(),
                 role: record.role,
@@ -339,10 +350,11 @@ impl StorageData {
             remote: record.remote.clone(),
             local: false,
             parent_remote: record.parent_remote.clone(),
-            uid_validity: None,
+            uid_validity,
             status: None,
             sync_state: None,
             has_older: false,
+            history_from: None,
         };
         self.mailboxes.push(stored.clone());
         stored
@@ -407,7 +419,7 @@ impl StorageData {
                 has_attachments: message.summary.has_attachments,
                 focused: message.summary.focused,
                 follow_up: message.summary.follow_up,
-                dirty: message.dirty,
+                dirty: !message.edits.is_empty(),
             })
             .collect();
         refs.sort_by_key(|message| message.uid);
@@ -520,17 +532,22 @@ impl StorageData {
             {
                 threads.insert(nearest.summary.thread);
             }
-            // ...and the replies stored before it join it.
-            threads.extend(
-                same_subject
-                    .iter()
-                    .filter(|(reply, message)| {
-                        *reply
-                            && message.summary.date >= date
-                            && message.summary.date <= date.saturating_add(SUBJECT_WINDOW)
-                    })
-                    .map(|(_, message)| message.summary.thread),
-            );
+            // ...and a reply stored before it joins it, if that is the next
+            // message of the subject and had none earlier to join.
+            if let Some((true, next)) = same_subject
+                .iter()
+                .filter(|(_, message)| {
+                    message.summary.date >= date
+                        && message.summary.date <= date.saturating_add(SUBJECT_WINDOW)
+                })
+                .min_by_key(|(reply, message)| (message.summary.date, *reply, message.summary.id))
+                && !same_subject.iter().any(|(_, message)| {
+                    message.summary.date < date
+                        && message.summary.date >= next.summary.date.saturating_sub(SUBJECT_WINDOW)
+                })
+            {
+                threads.insert(next.summary.thread);
+            }
         }
         threads
     }
@@ -1085,6 +1102,29 @@ impl Storage for MemoryStorage {
         Ok(stored)
     }
 
+    fn restore_mailbox(
+        &mut self,
+        id: MailboxId,
+        account: AccountId,
+        record: &MailboxRecord,
+        uid_validity: Option<u32>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Err(failure("no such account"));
+        }
+        let taken = data.mailboxes.iter().any(|mailbox| {
+            mailbox.mailbox.id == id
+                || (mailbox.mailbox.account == account && mailbox.remote == record.remote)
+        });
+        if taken {
+            return Ok(false);
+        }
+        data.add_mailbox(id, account, record, uid_validity);
+        data.writes += 1;
+        Ok(true)
+    }
+
     fn create_local_mailbox(
         &mut self,
         account: AccountId,
@@ -1258,6 +1298,7 @@ impl Storage for MemoryStorage {
             mailbox.status = None;
             mailbox.mailbox.size = None;
             mailbox.sync_state = None;
+            mailbox.history_from = None;
         }
         data.writes += 1;
         Ok(removed)
@@ -1313,6 +1354,19 @@ impl Storage for MemoryStorage {
             return Ok(false);
         }
         mailbox.has_older = has_older;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn set_mailbox_history_from(&mut self, id: MailboxId, from: Uid) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(mailbox) = data.mailbox_mut(id) else {
+            return Ok(false);
+        };
+        if mailbox.history_from == Some(from) {
+            return Ok(false);
+        }
+        mailbox.history_from = Some(from);
         data.writes += 1;
         Ok(true)
     }
@@ -1543,13 +1597,6 @@ impl Storage for MemoryStorage {
                 unsubscribe_hint: new.unsubscribe_hint,
                 follow_up: new.follow_up,
             };
-            let subject = subject_key(&summary.subject, &new.links);
-            let linked = data.linked_threads(
-                account,
-                &new.links,
-                subject.as_ref().map(|key| (key, summary.date)),
-                None,
-            );
             data.messages.push(StoredMessage {
                 summary,
                 uid,
@@ -1557,7 +1604,7 @@ impl Storage for MemoryStorage {
                 email_id: new.email_id,
                 links: new.links,
                 bcc: new.bcc,
-                dirty: false,
+                edits: FlagEdits::default(),
                 pending: new.pending,
                 saved: new.saved,
                 raw: new.raw,
@@ -1566,18 +1613,36 @@ impl Storage for MemoryStorage {
                 structure: None,
                 parts: Vec::new(),
                 trained: None,
-                removed_keywords: Vec::new(),
             });
             batch.push(id);
+        }
+        // Linked once the whole batch is stored, as SQLite does it: the
+        // subject rule goes by the dates, not by the order in the batch.
+        for &id in &batch {
+            let Some(message) = data
+                .messages
+                .iter()
+                .find(|message| message.summary.id == id)
+            else {
+                continue;
+            };
+            let subject = subject_key(&message.summary.subject, &message.links);
+            let mut linked = data.linked_threads(
+                account,
+                &message.links,
+                subject.as_ref().map(|key| (key, message.summary.date)),
+                Some(id),
+            );
+            linked.insert(message.summary.thread);
             // Join the lowest linked thread, merging the others into it.
-            if let Some(&target) = linked.iter().next() {
-                for message in &mut data.messages {
-                    let thread = message.summary.thread;
-                    if (linked.contains(&thread) || message.summary.id == id) && thread != target {
-                        message.summary.thread = target;
-                        if !batch.contains(&message.summary.id) {
-                            rethreaded.insert(message.summary.id);
-                        }
+            let Some(target) = linked.pop_first() else {
+                continue;
+            };
+            for message in &mut data.messages {
+                if linked.contains(&message.summary.thread) {
+                    message.summary.thread = target;
+                    if !batch.contains(&message.summary.id) {
+                        rethreaded.insert(message.summary.id);
                     }
                 }
             }
@@ -1614,9 +1679,11 @@ impl Storage for MemoryStorage {
             let Some(message) = data.message_mut(id) else {
                 continue;
             };
-            if message.summary.flags != flags || message.dirty != dirty {
+            if message.summary.flags != flags {
+                message
+                    .edits
+                    .change_flags(message.summary.flags, flags, dirty);
                 message.summary.flags = flags;
-                message.dirty = dirty;
                 written = true;
             }
             found.push(message.summary.clone());
@@ -1637,7 +1704,11 @@ impl Storage for MemoryStorage {
             .iter_mut()
             .filter(|message| message.summary.mailbox == mailbox && !message.summary.flags.seen)
             .map(|message| {
+                let before = message.summary.flags;
                 message.summary.flags.seen = true;
+                message
+                    .edits
+                    .change_flags(before, message.summary.flags, false);
                 message.summary.clone()
             })
             .collect();
@@ -1672,13 +1743,11 @@ impl Storage for MemoryStorage {
                 continue;
             };
             let keywords = sorted(keywords.clone());
-            if message.summary.keywords != keywords || message.dirty != dirty {
+            if message.summary.keywords != keywords {
+                message
+                    .edits
+                    .change_keywords(&message.summary.keywords, &keywords, dirty);
                 message.summary.keywords = keywords;
-                message.dirty = dirty;
-                written = true;
-            }
-            if !dirty && !message.removed_keywords.is_empty() {
-                message.removed_keywords.clear();
                 written = true;
             }
             found.push(message.summary.clone());
@@ -1687,6 +1756,61 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(found)
+    }
+
+    fn merge_flags(
+        &mut self,
+        server: &[(MessageId, MessageFlags, Vec<String>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut changed = Vec::new();
+        let mut written = false;
+        for (id, flags, keywords) in server {
+            let Some(message) = data.message_mut(*id) else {
+                continue;
+            };
+            let before = message.edits.clone();
+            let (flags, keywords) = message.edits.merge(message.summary.flags, *flags, keywords);
+            written |= message.edits != before;
+            if (message.summary.flags, &message.summary.keywords) != (flags, &keywords) {
+                message.summary.flags = flags;
+                message.summary.keywords = keywords;
+                changed.push(message.summary.clone());
+            }
+        }
+        if written || !changed.is_empty() {
+            data.writes += 1;
+        }
+        Ok(changed)
+    }
+
+    fn rename_keywords(
+        &mut self,
+        account: AccountId,
+        renamed: &[(String, String)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut changed = Vec::new();
+        let mut written = false;
+        for message in &mut data.messages {
+            if message.summary.account != account {
+                continue;
+            }
+            let before = message.edits.clone();
+            let keywords = message
+                .edits
+                .rename_keywords(&message.summary.keywords, renamed);
+            written |= message.edits != before;
+            if message.summary.keywords != keywords {
+                message.summary.keywords = keywords;
+                changed.push(message.summary.clone());
+            }
+        }
+        if written || !changed.is_empty() {
+            data.writes += 1;
+        }
+        changed.sort_by_key(|summary| summary.id);
+        Ok(changed)
     }
 
     fn set_snoozed(
@@ -1805,14 +1929,15 @@ impl Storage for MemoryStorage {
         let mut data = locked(&self.0);
         let mut written = false;
         for sent in sent {
-            if let Some(message) = data.message_mut(sent.id)
-                && message.dirty
-                && message.summary.flags == sent.flags
-                && message.summary.keywords == sent.keywords
-            {
-                message.dirty = false;
-                message.removed_keywords.clear();
-                written = true;
+            if let Some(message) = data.message_mut(sent.id) {
+                let before = message.edits.clone();
+                message.edits.settle(
+                    &sent.edits,
+                    sent.flags,
+                    message.summary.flags,
+                    &message.summary.keywords,
+                );
+                written |= message.edits != before;
             }
         }
         if written {
@@ -1838,7 +1963,7 @@ impl Storage for MemoryStorage {
             .messages
             .iter()
             .filter(|message| {
-                message.dirty && !message.pending && message.summary.account == account
+                !message.edits.is_empty() && !message.pending && message.summary.account == account
             })
             .filter_map(|message| {
                 let mailbox = data.mailbox(message.summary.mailbox)?;
@@ -1850,7 +1975,7 @@ impl Storage for MemoryStorage {
                     remote_id: message.remote_id.clone(),
                     flags: message.summary.flags,
                     keywords: message.summary.keywords.clone(),
-                    removed_keywords: message.removed_keywords.clone(),
+                    edits: message.edits.clone(),
                 })
             })
             .collect();
@@ -1878,9 +2003,11 @@ impl Storage for MemoryStorage {
                 remote: mailbox.remote.clone(),
                 local: mailbox.local,
                 uid: message.uid,
+                uid_validity: mailbox.uid_validity,
                 remote_id: message.remote_id.clone(),
                 flags: message.summary.flags,
                 keywords: message.summary.keywords.clone(),
+                edits: message.edits.clone(),
                 has_attachments: message.summary.has_attachments,
             }))
     }
@@ -1973,7 +2100,7 @@ impl Storage for MemoryStorage {
                 email_id: source.email_id.clone(),
                 links: source.links.clone(),
                 bcc: source.bcc.clone(),
-                dirty: false,
+                edits: FlagEdits::default(),
                 pending,
                 saved: source.saved,
                 raw: source.raw.clone(),
@@ -1982,9 +2109,9 @@ impl Storage for MemoryStorage {
                 structure: None,
                 parts: Vec::new(),
                 trained: None,
-                removed_keywords: Vec::new(),
             };
             data.last_message += 1;
+            copy.summary.snoozed_until = None;
             copy.summary.id = MessageId::new(data.last_message);
             copy.summary.mailbox = to;
             copies.push((id, copy.summary.clone()));
@@ -2788,34 +2915,6 @@ impl Storage for MemoryStorage {
         Ok(copies)
     }
 
-    fn record_keyword_removals(
-        &mut self,
-        changes: &[(MessageId, Vec<String>)],
-    ) -> Result<(), StorageError> {
-        let mut data = locked(&self.0);
-        let mut written = false;
-        for (id, removed) in changes {
-            let Some(message) = data.message_mut(*id) else {
-                continue;
-            };
-            for name in removed {
-                if !message
-                    .removed_keywords
-                    .iter()
-                    .any(|held| held.eq_ignore_ascii_case(name))
-                {
-                    message.removed_keywords.push(name.clone());
-                    written = true;
-                }
-            }
-            message.removed_keywords.sort_unstable();
-        }
-        if written {
-            data.writes += 1;
-        }
-        Ok(())
-    }
-
     fn keyword_messages(&self, keyword: &str) -> Result<Vec<MessageSummary>, StorageError> {
         let data = locked(&self.0);
         let mut found: Vec<MessageSummary> = data
@@ -2977,6 +3076,46 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn move_maildrop(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+        rename: &MaildropRename,
+    ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
+        let Some(stored) = self.set_account_settings(id, settings)? else {
+            return Ok(None);
+        };
+        let renamed = |name: &str| {
+            name.strip_prefix(rename.from.as_str())
+                .map(|rest| format!("{}{rest}", rename.to))
+        };
+        let mut data = locked(&self.0);
+        let data = &mut *data;
+        for (uidl, at) in data.uidls.remove(&id).unwrap_or_default() {
+            let uidl = renamed(&uidl).unwrap_or(uidl);
+            let first = data.uidls.entry(id).or_default().entry(uidl).or_insert(at);
+            *first = at.min(*first);
+        }
+        for message in &mut data.messages {
+            let ours = data
+                .mailboxes
+                .iter()
+                .any(|row| row.mailbox.id == message.summary.mailbox && row.mailbox.account == id);
+            if ours && let Some(remote) = message.remote_id.as_deref().and_then(renamed) {
+                message.remote_id = Some(remote);
+            }
+        }
+        if let Some((mailbox, state)) = &rename.sync_state
+            && let Some(row) = data
+                .mailboxes
+                .iter_mut()
+                .find(|row| row.mailbox.id == *mailbox)
+        {
+            row.sync_state = Some(state.clone());
+        }
+        Ok(Some(stored))
+    }
+
     fn enqueue_op(
         &mut self,
         account: AccountId,
@@ -3034,12 +3173,27 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn set_op_mark(&mut self, id: OpId, mark: Vec<u8>) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.ops.iter().any(|op| op.id == id) {
+            return Ok(false);
+        }
+        data.op_marks.insert(id.0, mark);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn op_mark(&self, id: OpId) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(locked(&self.0).op_marks.get(&id.0).cloned())
+    }
+
     fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
         let before = data.ops.len();
         data.ops.retain(|op| op.id != id);
         let finished = data.ops.len() != before;
         if finished {
+            data.op_marks.remove(&id.0);
             data.writes += 1;
         }
         Ok(finished)
@@ -3255,13 +3409,27 @@ impl Storage for MemoryStorage {
         Ok(deleted)
     }
 
-    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError> {
+    fn enqueue_outbox_copies(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+    ) -> Result<OutboxEntry, StorageError> {
         let mut data = locked(&self.0);
         if !data.account_exists(new.account) {
             return Err(failure("no such account"));
         }
         data.last_outbox += 1;
         let (undo, scheduled) = new.phase.show(new.schedule);
+        let (copies, texts): (Vec<HiddenCopy>, Vec<Vec<u8>>) = copies
+            .into_iter()
+            .map(|copy| {
+                let hidden = HiddenCopy {
+                    recipient: copy.recipient,
+                    state: CopyState::Waiting,
+                };
+                (hidden, copy.raw)
+            })
+            .unzip();
         let entry = OutboxEntry {
             item: OutboxItem {
                 id: OutboxId::new(data.last_outbox),
@@ -3274,6 +3442,8 @@ impl Storage for MemoryStorage {
                 state: OutboxState::Queued,
                 undo,
                 scheduled,
+                accepted: accepted(new.kind, &new.phase, &copies),
+                undelivered: undelivered(&copies, &OutboxState::Queued),
             },
             envelope: new.envelope,
             replaces: new.replaces,
@@ -3283,10 +3453,14 @@ impl Storage for MemoryStorage {
             phase: new.phase,
             schedule: new.schedule,
             attempts: 0,
+            copies,
+            filing: None,
+            uncertain: false,
         };
         data.outbox.push(OutboxRow {
             entry: entry.clone(),
             raw: new.raw,
+            copies: texts,
         });
         data.writes += 1;
         Ok(entry)
@@ -3320,6 +3494,50 @@ impl Storage for MemoryStorage {
             .map(|row| row.raw.clone()))
     }
 
+    fn outbox_copy_raw(
+        &self,
+        id: OutboxId,
+        recipient: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(locked(&self.0)
+            .outbox
+            .iter()
+            .find(|row| row.entry.item.id == id)
+            .and_then(|row| {
+                row.entry
+                    .copies
+                    .iter()
+                    .zip(&row.copies)
+                    .find(|(copy, _)| copy.recipient == recipient)
+                    .map(|(_, raw)| raw.clone())
+            }))
+    }
+
+    fn set_outbox_copy(
+        &mut self,
+        id: OutboxId,
+        recipient: &str,
+        state: &CopyState,
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
+            return Ok(None);
+        };
+        let entry = &mut row.entry;
+        let mut changed = false;
+        for copy in &mut entry.copies {
+            if copy.recipient == recipient && copy.state != *state {
+                copy.state = state.clone();
+                changed = true;
+            }
+        }
+        entry.item.undelivered = undelivered(&entry.copies, &entry.item.state);
+        entry.item.accepted = accepted(entry.item.kind, &entry.phase, &entry.copies);
+        let entry = entry.clone();
+        data.writes += usize::from(changed);
+        Ok(Some(entry))
+    }
+
     fn set_outbox_progress(
         &mut self,
         id: OutboxId,
@@ -3336,11 +3554,13 @@ impl Storage for MemoryStorage {
             if *state == OutboxState::Working {
                 row.entry.attempts += 1;
             }
+            row.entry.item.undelivered = undelivered(&row.entry.copies, state);
             changed = true;
         }
         if let Some(phase) = phase.filter(|phase| **phase != row.entry.phase) {
             row.entry.phase = phase.clone();
             (row.entry.item.undo, row.entry.item.scheduled) = phase.show(row.entry.schedule);
+            row.entry.item.accepted = accepted(row.entry.item.kind, phase, &row.entry.copies);
             changed = true;
         }
         let entry = row.entry.clone();
@@ -3364,6 +3584,34 @@ impl Storage for MemoryStorage {
         let entry = row.entry.clone();
         data.writes += usize::from(changed);
         Ok(Some(entry))
+    }
+
+    fn set_outbox_filing(
+        &mut self,
+        id: OutboxId,
+        filing: Option<crate::Filing>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
+            return Ok(false);
+        };
+        let changed = row.entry.filing != filing;
+        row.entry.filing = filing;
+        data.writes += usize::from(changed);
+        Ok(true)
+    }
+
+    fn set_outbox_uncertain(&mut self, id: OutboxId) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if let Some(row) = data
+            .outbox
+            .iter_mut()
+            .find(|row| row.entry.item.id == id && !row.entry.uncertain)
+        {
+            row.entry.uncertain = true;
+            data.writes += 1;
+        }
+        Ok(())
     }
 
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {

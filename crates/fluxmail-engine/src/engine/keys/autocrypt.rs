@@ -8,10 +8,13 @@ use fluxmail_proto::{
     NewAttachment,
 };
 
-use super::{active, announce_keys, new_key, own_key, require_secret};
+use super::{
+    active, announce_keys, new_key, own_key, own_key_for, renew_key, require_secret, serves,
+    vouched_for,
+};
 use crate::engine::Engine;
 use crate::shared::Shared;
-use crate::{AutocryptPeer, CryptoError, Error, Storage, parse};
+use crate::{AutocryptPeer, CryptoError, Error, parse};
 
 /// A key whose latest `Autocrypt` header is older than this, measured from
 /// the newest message seen from the peer, may be out of date.
@@ -57,14 +60,16 @@ impl Engine {
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
         let own = storage.keys_for_address(row.address.as_str(), None)?;
-        if own_key(&own, account, now).is_none() {
+        let mutual = storage.autocrypt_prefer_encrypt(account)?;
+        // Whether a recipient's certificate is trusted may ask the network.
+        drop(storage);
+        if own_key_for(&self.shared, &own, account, now, |usage| usage.encrypt)?.is_none() {
             return Ok(EncryptionRecommendation::Disable);
         }
-        let mutual = storage.autocrypt_prefer_encrypt(account)?;
         let mut states = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             states.push(recommend(
-                &*storage,
+                &self.shared,
                 account,
                 recipient.as_str(),
                 mutual,
@@ -168,22 +173,33 @@ impl Engine {
 
 /// The recommendation for one recipient (section 3.2).
 ///
-/// A key the person imported, or a certificate, is as good as one the
-/// recipient advertises, but not better: only Autocrypt headers say the
-/// recipient wants mutual encryption. A key that came with an `Autocrypt`
+/// A key the person imported, or a certificate mail may be encrypted to, is
+/// as good as one the recipient advertises, but not better: only Autocrypt
+/// headers say the recipient wants mutual encryption. A key that came with an `Autocrypt`
 /// header is current while no more than [`AUTOCRYPT_FRESHNESS`] separates
 /// its header from the newest message seen from the peer; a key only a third
 /// party's gossip gave is never more than a discouraged one.
 fn recommend(
-    storage: &dyn Storage,
+    shared: &Shared,
     account: AccountId,
     address: &str,
     own_mutual: bool,
     now: i64,
 ) -> Result<EncryptionRecommendation, Error> {
-    let chosen = storage.keys_for_address(address, None)?.iter().any(|key| {
-        key.info.origin != KeyOrigin::Autocrypt && !key.info.pending && active(&key.info, now)
-    });
+    let held = shared.lock()?.keys_for_address(address, None)?;
+    let mut chosen = false;
+    for key in &held {
+        if key.info.origin != KeyOrigin::Autocrypt
+            && !key.info.pending
+            && active(&key.info, now)
+            && serves(shared, key, |usage| usage.encrypt)?
+            && vouched_for(shared, account, key, address)?
+        {
+            chosen = true;
+            break;
+        }
+    }
+    let storage = shared.lock()?;
     let usable = |id: Option<KeyId>| -> Result<bool, Error> {
         Ok(match id {
             Some(id) => storage
@@ -293,7 +309,7 @@ pub(super) fn learn_gossip(
         .account(account)?
         .ok_or(Error::AccountNotFound(account))?
         .address;
-    let mut added = false;
+    let mut changed = false;
     for value in values {
         let Ok(header) = shared.crypto.autocrypt_parse(&value) else {
             continue;
@@ -311,9 +327,12 @@ pub(super) fn learn_gossip(
             continue;
         }
         let key = match storage.key_by_fingerprint(header.key.scheme, &header.key.fingerprint)? {
-            Some(held) => held,
+            Some(held) => {
+                changed |= renew_key(shared, &mut *storage, &held, &header.key)?;
+                held
+            }
             None => {
-                added = true;
+                changed = true;
                 storage.put_key(new_key(header.key, None, KeyOrigin::Autocrypt).0)?
             }
         };
@@ -331,7 +350,7 @@ pub(super) fn learn_gossip(
         peer.gossip_timestamp = date;
         storage.put_autocrypt_peer(&peer)?;
     }
-    if added {
+    if changed {
         announce_keys(&shared.lock()?)?;
     }
     Ok(())

@@ -45,6 +45,47 @@ fn folders_carry_roles_counts_parents_and_subscriptions() {
 }
 
 #[test]
+fn messages_are_looked_up_where_the_folder_lists_them() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    let elsewhere = fake.with(|model| model.add_email(&["Archive"], Mail::new("elsewhere")));
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    let listed = session.changes(&folder, None, 50).unwrap().upserted;
+    fake.with(|model| model.remove(&ids[1]));
+    fake.clear_log();
+    let asked = [ids[1].as_str(), &ids[0], &elsewhere];
+    let answers = session.items(&folder, &asked).unwrap();
+    assert_eq!(fake.api_requests().len(), 1);
+    let [Ok(None), Ok(Some(found)), Ok(None)] = answers.as_slice() else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(Some(found), listed.last());
+}
+
+#[test]
+fn a_look_up_that_fails_does_not_say_the_message_is_gone() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    for (kind, expected) in [
+        ("serverUnavailable", RemoteErrorKind::Deferred),
+        ("rateLimit", RemoteErrorKind::RateLimited),
+    ] {
+        fake.with(|model| model.config.fail_method = Some(("Email/get", kind)));
+        let error = session.items(&folder, &[&ids[0]]).unwrap_err();
+        assert_eq!(error.kind, expected, "{error}");
+    }
+    fake.with(|model| {
+        model.config.fail_method = None;
+        model.config.garble = Some(("Email/get", super::fake::Garble::Empty));
+    });
+    let answers = session.items(&folder, &[&ids[0]]);
+    assert!(!matches!(answers.as_deref(), Ok([Ok(_)])), "{answers:?}");
+}
+
+#[test]
 fn the_first_listing_is_the_newest_few_in_one_request() {
     let fake = Fake::start();
     let ids = seed(&fake, 5);

@@ -1,24 +1,29 @@
 //! Runs queued work. Checkpoint every operation that can succeed despite a lost reply.
 
+use std::time::Duration;
+
 use fluxmail_proto::{
     Account, EmailAddress, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags,
     MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
 };
 
+use super::invitation::remember_sent_invitation;
 use super::relay::{Failed, Relay, Route};
-use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
+use super::{
+    MDN_SENT, announce_outbox, cannot_hide_recipients, configured, delivers_copies, finish_cancel,
+};
 use crate::compose::{self, receipt_note};
 use crate::driver::imap::structure;
 use crate::driver::{self, credentials};
-use crate::engine::contacts;
 use crate::engine::place::announce_mailboxes;
+use crate::engine::{contacts, moves, notify};
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked};
 use crate::{
-    AuthErrorKind, CatenatePart, Envelope, Error, Login, MailSession, MailboxRecord, MessageUrl,
-    NewMessage, OutboxCopy, OutboxEntry, OutboxPhase, PartEncoding, RemoteError, RemoteErrorKind,
-    RemoteReceipt, StoreSession, StoredMailbox, SubmissionStatus, ThreadLinks, TokenPurpose, Uid,
-    UrlAccess, parse,
+    AuthErrorKind, CatenatePart, CopyState, Envelope, Error, HiddenCopy, Login, MailSession,
+    MailboxRecord, MessageUrl, NewMessage, OutboxCopy, OutboxEntry, OutboxPhase, PartEncoding,
+    RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession, StoredMailbox, SubmissionStatus,
+    ThreadLinks, TokenPurpose, Uid, UrlAccess, parse,
 };
 
 struct Delivery {
@@ -65,12 +70,23 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
             // Polling does not clear a failed cancellation or exclude a new cancel request.
             return Ok(Some(Delivery { entry, account }));
         }
-        OutboxPhase::LocalHold { until } | OutboxPhase::ServerHeld { until } if *until > now => {
+        OutboxPhase::LocalHold { until, .. } | OutboxPhase::ServerHeld { until }
+            if *until > now =>
+        {
             return Ok(None);
         }
         _ => {}
     }
-    if matches!(&entry.item.state, OutboxState::Failed(failure) if failure.kind != FailureKind::Unavailable)
+    // One copy that ran into a rate limit holds the others back too.
+    if entry
+        .copies
+        .iter()
+        .any(|copy| matches!(copy.state, CopyState::Held { until, .. } if until > now))
+    {
+        return Ok(None);
+    }
+    if matches!(&entry.item.state, OutboxState::Failed(failure)
+        if !matches!(failure.kind, FailureKind::Unavailable | FailureKind::RateLimited))
     {
         return Ok(None);
     }
@@ -90,6 +106,10 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
 enum DeliveryAction<'a> {
     Hold(i64),
     Reconcile(&'a String, i64, bool),
+    /// Ask the server what became of a hold before submitting again: until
+    /// when it was to hold the message, and whether the person knows that it
+    /// had no record of it.
+    Recheck(i64, bool),
     Complete,
     File,
     Submit(Option<&'a OutboxCopy>),
@@ -130,7 +150,14 @@ fn delivery_action(phase: &OutboxPhase, sending: bool, smtp: bool) -> DeliveryAc
             DeliveryAction::FindCopy(copy)
         }
         OutboxPhase::Appending(_) => DeliveryAction::UnconfirmedCopy,
-        OutboxPhase::Submitting => DeliveryAction::UnconfirmedSend,
+        OutboxPhase::HoldSubmitting {
+            until,
+            retry: true,
+            unknown,
+        } => DeliveryAction::Recheck(*until, *unknown),
+        OutboxPhase::Submitting | OutboxPhase::HoldSubmitting { .. } => {
+            DeliveryAction::UnconfirmedSend
+        }
         OutboxPhase::Staged { copy, submitting } => {
             if *submitting {
                 DeliveryAction::UnconfirmedSend
@@ -170,6 +197,21 @@ fn deliver(
         let mailbox = destination(ctx, account, settings, role)?;
         append(ctx, account, entry, raw, settings, &mailbox, flags)
     };
+    let waiting = entry
+        .copies
+        .iter()
+        .any(|copy| matches!(copy.state, CopyState::Waiting | CopyState::Held { .. }));
+    // The account may have moved to another server since the send.
+    if waiting && !delivers_copies(settings) {
+        return Err(cannot_hide_recipients());
+    }
+    // The copies go out once the server has the message, whatever becomes of
+    // the sent copy; the entry is done when none is left.
+    let mut copies = if sending && entry.phase.accepted() {
+        send_copies(ctx, account, entry, settings, relay)
+    } else {
+        Ok(())
+    };
     let (raw, copy) = match delivery_action(&entry.phase, sending, settings.smtp().is_some()) {
         DeliveryAction::Hold(until) => {
             return start_hold(ctx, account, entry, settings, until, relay);
@@ -177,7 +219,11 @@ fn deliver(
         DeliveryAction::Reconcile(submission, until, cancel) => {
             return reconcile_submission(ctx, account, entry, settings, submission, until, cancel);
         }
+        DeliveryAction::Recheck(until, unknown) => {
+            return recheck_hold(ctx, account, entry, settings, until, unknown, relay);
+        }
         DeliveryAction::Complete => {
+            copies?;
             complete(ctx, account, entry, settings, None)?;
             return Ok(true);
         }
@@ -188,7 +234,23 @@ fn deliver(
         }
         DeliveryAction::Submit(staged) => {
             let raw = read_raw()?;
-            let copy = match submit(ctx, account, entry, &raw, settings, relay, staged)? {
+            let submitted = if only_copies(entry) {
+                copies = send_copies(ctx, account, entry, settings, relay);
+                let sent = ctx
+                    .lock()?
+                    .outbox_entry(id)?
+                    .is_some_and(|current| current.phase.accepted());
+                if !sent {
+                    // Nobody is known to have it: there is nothing to keep.
+                    return copies.map(|()| false);
+                }
+                Submit::File
+            } else {
+                let submitted = submit(ctx, account, entry, &raw, settings, relay, staged)?;
+                copies = send_copies(ctx, account, entry, settings, relay);
+                submitted
+            };
+            let copy = match submitted {
                 Submit::File => Some(file_copy(&raw)?),
                 Submit::Done => None,
                 Submit::Filed(copy) => Some(copy),
@@ -198,7 +260,18 @@ fn deliver(
         DeliveryAction::Cache(copy) => (read_raw()?, Some(copy.clone())),
         DeliveryAction::FindCopy(copy) => {
             let raw = read_raw()?;
-            let copy = resolve_imap(ctx, account, &raw, settings, copy.clone())?;
+            let Some(copy) = resolve_imap(ctx, account, &raw, settings, copy.clone())? else {
+                // The server answered that it has no such message: the
+                // connection was lost before the copy was stored. The next
+                // round looks once more, for a server that lists a message
+                // late, and stores the copy when it is still missing.
+                set_phase(ctx, id, &before_copy(entry))?;
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Deferred,
+                    "the server did not store the copy",
+                )
+                .into());
+            };
             set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
             (raw, Some(copy))
         }
@@ -224,7 +297,9 @@ fn deliver(
                 .and_then(|stored| stored.uid_validity)
                 .is_some_and(|current| current != validity) =>
         {
-            let copy = resolve_imap(ctx, account, &raw, settings, copy)?;
+            let copy = resolve_imap(ctx, account, &raw, settings, copy)?.ok_or_else(|| {
+                protocol("the appended message could not be identified by its Message-ID")
+            })?;
             // A swap the server already made stays recorded across the fix-up.
             let replacing = ctx
                 .lock()?
@@ -235,6 +310,7 @@ fn deliver(
         }
         copy => copy,
     };
+    copies?;
     complete(
         ctx,
         account,
@@ -245,6 +321,177 @@ fn deliver(
     Ok(true)
 }
 
+/// Whether every recipient gets a copy of their own: the message itself is
+/// only kept among the sent ones, and is sent once a copy is.
+fn only_copies(entry: &OutboxEntry) -> bool {
+    entry.envelope.recipients.is_empty() && !entry.copies.is_empty()
+}
+
+/// Sends the copies still waiting, each to its recipient alone. Fails while
+/// any has not arrived; the ones that did are not sent again.
+fn send_copies(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    relay: &mut Relay,
+) -> Result<(), Error> {
+    let mut deferred = None;
+    let mut missing = false;
+    let mut unsent = only_copies(entry) && !entry.phase.accepted();
+    for copy in &entry.copies {
+        let delivered = match copy.state {
+            CopyState::Delivered => true,
+            CopyState::Discarded => false,
+            CopyState::Submitting | CopyState::Refused(_) => {
+                missing = true;
+                false
+            }
+            CopyState::Waiting | CopyState::Held { .. } => {
+                match send_copy(ctx, account, entry, settings, relay, &copy.recipient) {
+                    Ok(delivered) => {
+                        missing |= !delivered;
+                        delivered
+                    }
+                    // Put off for this recipient; the others may get theirs.
+                    Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred => {
+                        deferred = Some(error);
+                        false
+                    }
+                    Err(error) => {
+                        hold_copy(ctx, entry.item.id, copy, &error)?;
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        // At once: from here on the message can no longer be taken back.
+        if delivered && unsent {
+            mark_submitted(ctx, entry, &OutboxPhase::Submitted, None)?;
+            unsent = false;
+        }
+    }
+    if let Some(error) = deferred {
+        return Err(error.into());
+    }
+    if missing {
+        // Who they are is on the entry, for the sender alone.
+        return Err(protocol("not every Bcc recipient got the message"));
+    }
+    Ok(())
+}
+
+/// Holds `copy` for as long as a rate limit asks; any other `error` leaves it
+/// to the next round.
+fn hold_copy(ctx: &Ctx<'_>, id: OutboxId, copy: &HiddenCopy, error: &Error) -> Result<(), Error> {
+    let limited = match copy.state {
+        CopyState::Held { limited, .. } => limited.saturating_add(1),
+        _ => 1,
+    };
+    if let Some(wait) = rate_limit_wait(error, limited) {
+        let until = wake_at(ctx.shared.clock.now(), wait);
+        ctx.lock()?
+            .set_outbox_copy(id, &copy.recipient, &CopyState::Held { until, limited })?;
+    }
+    Ok(())
+}
+
+/// Sends `recipient` the copy of their own. Whether it arrived: one that was
+/// refused, or whose answer was lost, waits for the person. An error leaves
+/// the copy to be sent by a later round.
+fn send_copy(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    relay: &mut Relay,
+    recipient: &str,
+) -> Result<bool, Error> {
+    let id = entry.item.id;
+    let raw = ctx
+        .lock()?
+        .outbox_copy_raw(id, recipient)?
+        .ok_or(Error::OutboxNotFound(id))?;
+    let mut envelope = entry.envelope.clone();
+    envelope.recipients = vec![recipient.to_owned()];
+    envelope.stored_parts.clear();
+    let record = |state: CopyState| -> Result<(), Error> {
+        ctx.lock()?.set_outbox_copy(id, recipient, &state)?;
+        Ok(())
+    };
+    let sent = if let Some(endpoint) = settings.smtp() {
+        let route = Route {
+            ctx,
+            account,
+            settings,
+            endpoint,
+        };
+        let limit = relay.features(&route)?.max_size;
+        match within_limit(&raw, limit) {
+            Ok(()) => {
+                record(CopyState::Submitting)?;
+                relay.send(&route, id, &envelope, &raw)
+            }
+            Err(error) => Err(Failed {
+                error,
+                safe_to_retry: true,
+            }),
+        }
+    } else {
+        let mut session = store_session(ctx, account, settings)?;
+        let staging = sent_folder(ctx, session.as_mut())?;
+        let sent = match within_limit(&raw, session.features().max_upload) {
+            Ok(()) => {
+                record(CopyState::Submitting)?;
+                // The sender keeps the message, not the copies.
+                session
+                    .submit_unfiled(&raw, &envelope, &staging)
+                    .map_err(|error| Failed {
+                        safe_to_retry: error.kind != RemoteErrorKind::Unreachable,
+                        error: error.into(),
+                    })
+            }
+            Err(error) => Err(Failed {
+                error,
+                safe_to_retry: true,
+            }),
+        };
+        session.close();
+        sent
+    };
+    match sent {
+        Ok(()) => {
+            record(CopyState::Delivered)?;
+            Ok(true)
+        }
+        Err(failed) if !failed.safe_to_retry => Ok(false),
+        Err(failed) if refused(&failed.error) => {
+            record(CopyState::Refused(Failure::from(failed.error)))?;
+            Ok(false)
+        }
+        Err(failed) => {
+            record(CopyState::Waiting)?;
+            Err(failed.error)
+        }
+    }
+}
+
+/// Whether the server will not take the message as it is, now or later.
+fn refused(error: &Error) -> bool {
+    match error {
+        Error::TooLarge { .. } => true,
+        Error::Remote(error) => matches!(
+            error.kind,
+            RemoteErrorKind::Protocol
+                | RemoteErrorKind::Unsupported
+                | RemoteErrorKind::InvalidInput
+                | RemoteErrorKind::Denied
+                | RemoteErrorKind::OverQuota
+        ),
+        _ => false,
+    }
+}
+
 fn complete(
     ctx: &Ctx<'_>,
     account: &Account,
@@ -253,9 +500,10 @@ fn complete(
     copy: Option<(OutboxCopy, Vec<u8>, MessageFlags)>,
 ) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
-    let saved = copy
-        .map(|(copy, raw, flags)| cache(&mut storage, account, entry, copy, raw, flags))
-        .transpose()?;
+    let saved = match copy {
+        Some((copy, raw, flags)) => cache(&mut storage, account, entry, copy, raw, flags)?,
+        None => None,
+    };
     if entry.item.kind == OutboxKind::Send
         && settings.smtp().is_none()
         && let Some(sent) = listed_destination(&storage, ctx.account, MailboxRole::Sent)?
@@ -269,6 +517,9 @@ fn complete(
             ctx.shared
                 .send(location.account, crate::shared::Control::PushFlags);
         }
+    }
+    if entry.item.kind == OutboxKind::Send {
+        file_forwarded(ctx, &mut storage, entry)?;
     }
     finish(&mut storage, account, entry, saved, ctx.shared.clock.now())
 }
@@ -289,7 +540,9 @@ fn start_hold(
     relay: &mut Relay,
 ) -> Result<bool, Error> {
     let remaining = until.saturating_sub(ctx.shared.clock.now());
-    if remaining <= 0 {
+    // A server would hold the message apart from its copies: they are taken
+    // back, and leave, together.
+    if remaining <= 0 || !entry.copies.is_empty() {
         return hold_locally(ctx, account, entry, until, relay);
     }
     if !takes_back(settings) {
@@ -341,11 +594,20 @@ fn start_hold(
             session.close();
             return Err(error);
         }
-        checkpoint(&mut storage, id, &OutboxPhase::Submitting)?;
+        let phase = if seconds == 0 {
+            OutboxPhase::Submitting
+        } else {
+            hold_submitting(until)
+        };
+        checkpoint(&mut storage, id, &phase)?;
         (raw, seconds)
     };
     if seconds == 0 {
-        session.submit(&raw, &entry.envelope, Some(&sent))?;
+        if let Err(error) = session.submit(&raw, &entry.envelope, Some(&sent)) {
+            session.close();
+            release(ctx, id, &OutboxPhase::Ready, &error)?;
+            return Err(error.into());
+        }
         let result = settle_submission(ctx, account, entry, settings, SubmissionStatus::Final);
         session.close();
         return result;
@@ -358,7 +620,11 @@ fn start_hold(
     } else {
         &entry.envelope
     };
-    let (submission, status) = session.submit_delayed(&raw, envelope, Some(&sent), seconds)?;
+    let taken = session.submit_delayed(&raw, envelope, Some(&sent), seconds);
+    let Some((submission, status)) = handed(ctx, id, until, taken)? else {
+        session.close();
+        return hold_locally(ctx, account, entry, until, relay);
+    };
     let result = if status == SubmissionStatus::Pending {
         let mut storage = ctx.lock()?;
         storage.set_outbox_progress(
@@ -415,19 +681,22 @@ fn hold_on_server(
         None => hand_to_store(ctx, account, entry, settings, &envelope, until)?,
     };
     match handoff {
-        Handoff::Held => {
-            mark_submitted(
-                ctx,
-                entry,
-                &OutboxPhase::ServerHeld { until },
-                Some(&OutboxState::Queued),
-            )?;
-            announce_outbox(&ctx.lock()?)?;
-            Ok(false)
-        }
+        Handoff::Held => mark_held(ctx, entry, until),
         Handoff::Declined => hold_locally(ctx, account, entry, until, relay),
         Handoff::Canceled => Ok(false),
     }
+}
+
+/// Records that the server has the message and releases it at `until`.
+fn mark_held(ctx: &Ctx<'_>, entry: &OutboxEntry, until: i64) -> Result<bool, Error> {
+    mark_submitted(
+        ctx,
+        entry,
+        &OutboxPhase::ServerHeld { until },
+        Some(&OutboxState::Queued),
+    )?;
+    announce_outbox(&ctx.lock()?)?;
+    Ok(false)
 }
 
 fn hand_to_smtp(
@@ -461,13 +730,19 @@ fn hand_to_smtp(
     set_phase(ctx, id, &OutboxPhase::Submitting)?;
     let sent = match relay.send(route, id, envelope, &raw) {
         Ok(()) => Ok(()),
+        // The refusal showed that the server takes fewer recipients at once
+        // than the message has.
+        Err(_) if relay.splits(&envelope.recipients) => return Ok(Handoff::Declined),
         Err(Failed {
             error: Error::Remote(remote),
             ..
         }) => Err(remote),
         Err(failed) => return Err(failed.error),
     };
-    handed(ctx, id, until, sent)
+    Ok(match handed(ctx, id, until, sent)? {
+        Some(()) => Handoff::Held,
+        None => Handoff::Declined,
+    })
 }
 
 fn hand_to_store(
@@ -514,32 +789,68 @@ fn hand_to_store(
     } else {
         None
     };
-    set_phase(ctx, id, &OutboxPhase::Submitting)?;
+    set_phase(ctx, id, &hold_submitting(until))?;
     let sent = session.submit(&raw, envelope, filed_in.as_deref());
     session.close();
-    handed(ctx, id, until, sent)
+    Ok(match handed(ctx, id, until, sent)? {
+        Some(()) => Handoff::Held,
+        None => Handoff::Declined,
+    })
 }
 
-/// The outcome of asking a server to hold a message.
-fn handed(
+/// The answer of a server asked to hold a message until `until`; `None`
+/// when it took nothing and the message is to be held on this device.
+fn handed<T>(
     ctx: &Ctx<'_>,
     id: OutboxId,
     until: i64,
-    sent: Result<(), RemoteError>,
-) -> Result<Handoff, Error> {
-    let error = match sent {
-        Ok(()) => return Ok(Handoff::Held),
-        Err(error) => error,
-    };
-    match error.kind {
-        // The connection broke: whether the server has the message is not
-        // known, so the checkpoint stays.
-        RemoteErrorKind::Unreachable => {}
-        // The server refused to hold it and took nothing.
-        RemoteErrorKind::Unsupported => return Ok(Handoff::Declined),
-        _ => set_phase(ctx, id, &OutboxPhase::UndoWindow { until })?,
+    taken: Result<T, RemoteError>,
+) -> Result<Option<T>, Error> {
+    match taken {
+        Ok(taken) => Ok(Some(taken)),
+        // The server cannot hold it, or takes no requests now. This device
+        // can hold it without asking anyone.
+        Err(error)
+            if matches!(
+                error.kind,
+                RemoteErrorKind::Unsupported
+                    | RemoteErrorKind::RateLimited
+                    | RemoteErrorKind::Paced
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => {
+            release(ctx, id, &OutboxPhase::UndoWindow { until }, &error)?;
+            Err(error.into())
+        }
     }
-    Err(error.into())
+}
+
+/// After a failed request to a store: puts the entry back to `phase`, from
+/// which the request may be made again. Only
+/// [`Unreachable`](RemoteErrorKind::Unreachable) leaves it open whether the
+/// server has the message; the checkpoint stays then, and the person decides
+/// whether to risk a duplicate.
+fn release(
+    ctx: &Ctx<'_>,
+    id: OutboxId,
+    phase: &OutboxPhase,
+    error: &RemoteError,
+) -> Result<(), Error> {
+    if error.kind == RemoteErrorKind::Unreachable {
+        return Ok(());
+    }
+    set_phase(ctx, id, phase)
+}
+
+/// Where an entry stands whose copy is not stored yet: a sent message must
+/// not be submitted again for want of it.
+fn before_copy(entry: &OutboxEntry) -> OutboxPhase {
+    match entry.item.kind {
+        OutboxKind::Send => OutboxPhase::Submitted,
+        OutboxKind::SaveDraft => OutboxPhase::Ready,
+    }
 }
 
 fn hold_locally(
@@ -553,7 +864,7 @@ fn hold_locally(
     let waiting = until > ctx.shared.clock.now();
     let state = waiting.then_some(OutboxState::Queued);
     let phase = if waiting {
-        OutboxPhase::LocalHold { until }
+        OutboxPhase::LocalHold { until, limited: 0 }
     } else {
         OutboxPhase::Ready
     };
@@ -574,6 +885,153 @@ fn hold_locally(
 fn cancel_after_poll(status: SubmissionStatus, claimed: bool, pending: Option<bool>) -> bool {
     matches!(status, SubmissionStatus::Pending) && (claimed || matches!(pending, Some(true)))
 }
+
+/// The phase of an entry a server is being asked to hold until `until`.
+fn hold_submitting(until: i64) -> OutboxPhase {
+    OutboxPhase::HoldSubmitting {
+        until,
+        retry: false,
+        unknown: false,
+    }
+}
+
+/// Whether the server refused to take a held message back.
+fn cannot_unsend(error: &RemoteError) -> bool {
+    error.kind == RemoteErrorKind::Protocol && error.message == "cannotUnsend"
+}
+
+/// Every submission of the message the server knows of, and what became of
+/// it.
+fn submissions_of(
+    session: &mut dyn StoreSession,
+    message_id: Option<&str>,
+) -> Result<Vec<(String, SubmissionStatus)>, RemoteError> {
+    let Some(message_id) = message_id else {
+        return Ok(Vec::new());
+    };
+    let ids = match session.find_submissions(message_id) {
+        // This server can never tell, as SMTP cannot: the person decides.
+        Err(error) if error.kind == RemoteErrorKind::Unsupported => Vec::new(),
+        found => found?,
+    };
+    ids.into_iter()
+        .map(|id| {
+            let status = session.submission_status(&id)?;
+            Ok((id, status))
+        })
+        .collect()
+}
+
+/// Sends a message again that a server was asked to hold and may have, its
+/// answer having been lost: only once the server has given back all that it
+/// holds. One it has sent is done. `unknown`: the person was told that the
+/// server has no record of the message, and wants it sent all the same.
+/// While the server cannot be asked, nothing is sent.
+fn recheck_hold(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    until: i64,
+    unknown: bool,
+    relay: &mut Relay,
+) -> Result<bool, Error> {
+    let id = entry.item.id;
+    let Some(raw) = ctx.lock()?.outbox_raw(id)? else {
+        return Ok(false);
+    };
+    let message_id = parse::listing(&raw).message_id;
+    let mut session = store_session(ctx, account, settings)?;
+    let mut found = submissions_of(session.as_mut(), message_id.as_deref())?;
+    let (mut taken_back, mut refused) = (Vec::new(), Vec::new());
+    let mut insists = unknown;
+    if found
+        .iter()
+        .any(|(_, status)| *status == SubmissionStatus::Pending)
+    {
+        // The server does have a record: should it have none after it was
+        // asked to give the message back, that is news to the person.
+        insists = false;
+        let asked = OutboxPhase::HoldSubmitting {
+            until,
+            retry: true,
+            unknown: false,
+        };
+        set_phase(ctx, id, &asked)?;
+        for (submission, status) in found {
+            if status != SubmissionStatus::Pending {
+                continue;
+            }
+            match session.cancel_submission(&submission) {
+                Ok(()) => taken_back.push(submission),
+                Err(error) if cannot_unsend(&error) => refused.push(submission),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // One may have gone out meanwhile.
+        found = submissions_of(session.as_mut(), message_id.as_deref())?;
+    }
+    session.close();
+    if found.iter().any(|(submission, status)| {
+        *status == SubmissionStatus::Pending && !refused.contains(submission)
+    }) {
+        return Err(RemoteError::new(
+            RemoteErrorKind::Deferred,
+            "the server still holds the message",
+        )
+        .into());
+    }
+    let sent = !refused.is_empty()
+        || found
+            .iter()
+            .any(|(_, status)| *status == SubmissionStatus::Final);
+    if sent {
+        // A server that gives no hold back calls it final at once.
+        let held = until > ctx.shared.clock.now()
+            && entry.schedule.is_some_and(|schedule| schedule.server_hold);
+        return if held {
+            mark_held(ctx, entry, until)
+        } else {
+            settle_submission(ctx, account, entry, settings, SubmissionStatus::Final)
+        };
+    }
+    // A server may forget a submission as soon as it gave it back.
+    let canceled = !(found.is_empty() && taken_back.is_empty())
+        && found.iter().all(|(submission, status)| {
+            *status == SubmissionStatus::Canceled || taken_back.contains(submission)
+        });
+    if !canceled && !insists {
+        let told = OutboxPhase::HoldSubmitting {
+            until,
+            retry: false,
+            unknown: true,
+        };
+        set_phase(ctx, id, &told)?;
+        return Err(protocol("the server has no record of the message"));
+    }
+    let phase = match entry.schedule {
+        Some(schedule) => OutboxPhase::UndoWindow { until: schedule.at },
+        None => OutboxPhase::Ready,
+    };
+    let current = {
+        let mut storage = ctx.lock()?;
+        if !canceled {
+            // The person insists, and the server cannot tell what became of
+            // the first submission.
+            storage.set_outbox_uncertain(id)?;
+        }
+        storage.set_outbox_progress(id, None, Some(&phase))?
+    };
+    let Some(current) = current else {
+        return Ok(false);
+    };
+    deliver(ctx, account, &current, relay)
+}
+
+/// Seconds a held message may be missing on the server, after it was queued
+/// or released, before the engine stops looking: it can be between two
+/// folders, or not indexed yet.
+const LOST_SUBMISSION_GRACE: i64 = 600;
 
 fn reconcile_submission(
     ctx: &Ctx<'_>,
@@ -606,9 +1064,7 @@ fn reconcile_submission(
     if cancel_after_poll(status, cancel, latest) {
         match session.cancel_submission(submission) {
             Ok(()) => status = SubmissionStatus::Canceled,
-            Err(error)
-                if error.kind == RemoteErrorKind::Protocol && error.message == "cannotUnsend" =>
-            {
+            Err(error) if cannot_unsend(&error) => {
                 let mut storage = ctx.lock()?;
                 // The server can still report Pending after it refuses to unsend.
                 storage.set_outbox_progress(
@@ -628,6 +1084,29 @@ fn reconcile_submission(
             Err(error) => return Err(error.into()),
         }
     }
+    let now = ctx.shared.clock.now();
+    // One missing long before its release was not merely sent: the person who
+    // wants it back is told now, not when a far release time has passed.
+    let moved_at = if cancel && now < until {
+        entry.item.queued_at
+    } else {
+        until
+    };
+    if status == SubmissionStatus::Unknown && now >= moved_at.saturating_add(LOST_SUBMISSION_GRACE)
+    {
+        if cancel {
+            // Sent or taken back: the server no longer tells. The entry is
+            // left for the user to discard or to send again.
+            session.close();
+            set_phase(ctx, entry.item.id, &OutboxPhase::Submitting)?;
+            return Err(protocol(
+                "the server no longer knows the message it was asked to take back",
+            ));
+        }
+        // Nobody asked for it back, and its time has passed: a server
+        // forgets a submission once it has sent it (RFC 8621 section 7).
+        status = SubmissionStatus::Final;
+    }
     let result = settle_submission(ctx, account, entry, settings, status);
     session.close();
     result
@@ -641,14 +1120,14 @@ fn settle_submission(
     status: SubmissionStatus,
 ) -> Result<bool, Error> {
     match status {
-        SubmissionStatus::Pending => Ok(false),
+        SubmissionStatus::Pending | SubmissionStatus::Unknown => Ok(false),
         SubmissionStatus::Final => {
             mark_submitted(ctx, entry, &OutboxPhase::Filed(None), None)?;
             complete(ctx, account, entry, settings, None)?;
             Ok(true)
         }
         SubmissionStatus::Canceled => {
-            finish_cancel(&mut ctx.lock()?, entry.item.id, account.id)?;
+            finish_cancel(&mut ctx.lock()?, entry)?;
             Ok(true)
         }
     }
@@ -740,11 +1219,7 @@ fn submit(
         Ok(removed) => removed,
         Err(error) => {
             session.close();
-            // A driver that cannot do what the envelope asks refuses before it
-            // sends anything.
-            if error.kind == RemoteErrorKind::Unsupported {
-                set_phase(ctx, id, &OutboxPhase::Ready)?;
-            }
+            release(ctx, id, &OutboxPhase::Ready, &error)?;
             return Err(error.into());
         }
     };
@@ -947,7 +1422,7 @@ fn stage(
     let url = match session.authorize_urls(&[(name, UrlAccess::Submit)]) {
         Ok(urls) => urls.into_iter().next(),
         // The server will not authorize it: nothing to fetch by.
-        Err(error) if error.is_refusal() => None,
+        Err(error) if not_done(&error) => None,
         Err(error) => return Err(error.into()),
     };
     Ok(match url {
@@ -981,7 +1456,7 @@ fn append_staged(
                 Ok(appended) => return Ok(appended),
                 // The server will not build it from those parts: it takes
                 // the text instead.
-                Err(refused) if refused.is_refusal() => {}
+                Err(refused) if not_done(&refused) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1208,13 +1683,16 @@ fn send_receipt(
     };
     let note = receipt_note(ReceiptKind::Displayed, &subject, &entry.envelope.from);
     set_phase(ctx, entry.item.id, &OutboxPhase::Submitting)?;
-    session.send_receipt(&RemoteReceipt {
+    if let Err(error) = session.send_receipt(&RemoteReceipt {
         message: &remote,
         from: &entry.envelope.from,
         subject: &entry.item.subject,
         text: &note,
         reporting_ua: Some("FluxMail"),
-    })?;
+    }) {
+        release(ctx, entry.item.id, &OutboxPhase::Ready, &error)?;
+        return Err(error.into());
+    }
     mark_submitted(ctx, entry, &OutboxPhase::Filed(None), None)?;
     Ok(true)
 }
@@ -1282,6 +1760,40 @@ fn append(
         ServerSettings::Pop3(_) => OutboxCopy::Local(target),
         ServerSettings::Imap(_) => {
             let mut imap = imap_session(ctx, account, settings)?;
+            // Some servers file what goes out through their SMTP service
+            // themselves, and an earlier attempt may have stored the copy
+            // after all. A server that cannot tell gets the copy.
+            if (entry.item.kind == OutboxKind::Send || entry.attempts > 1)
+                && let Some(message_id) = parse::listing(raw).message_id
+            {
+                let found = stored_copy(imap.as_mut(), &mailbox.remote, &message_id);
+                match found {
+                    Ok(Some((validity, uid))) => {
+                        let copy = OutboxCopy::Imap {
+                            mailbox: target,
+                            validity,
+                            first: uid,
+                            uid: Some(uid),
+                        };
+                        set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
+                        imap.logout();
+                        return Ok(copy);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        log::info!(
+                            "account {}: cannot look for a stored copy: {error}",
+                            account.id
+                        );
+                        // A search that takes a large mailbox too long ends
+                        // the connection, and would again in every round:
+                        // the copy is stored without it.
+                        if error.kind == RemoteErrorKind::Unreachable {
+                            imap = imap_session(ctx, account, settings)?;
+                        }
+                    }
+                }
+            }
             if let Err(error) = within_limit(raw, imap.append_limit(&mailbox.remote)?) {
                 imap.logout();
                 return Err(error);
@@ -1298,7 +1810,7 @@ fn append(
                     uid: None,
                 })),
             )?;
-            let (appended, replaced) = store_imap(
+            let stored = store_imap(
                 ctx,
                 account,
                 entry,
@@ -1306,7 +1818,14 @@ fn append(
                 &mailbox.remote,
                 raw,
                 flags,
-            )?;
+            );
+            // The server said that it stored nothing for now: there is no
+            // copy to look for, and a later round stores it.
+            if matches!(&stored, Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred)
+            {
+                set_phase(ctx, id, &before_copy(entry))?;
+            }
+            let (appended, replaced) = stored?;
             let copy = OutboxCopy::Imap {
                 mailbox: target,
                 validity: appended.map_or(status.uid_validity, |(validity, _)| validity),
@@ -1324,12 +1843,22 @@ fn append(
                 return Err(error);
             }
             set_phase(ctx, id, &OutboxPhase::Appending(None))?;
-            let (remote_id, removed) = if flags.draft
+            let stored = if flags.draft
                 && let Some(replaces) = replacement_id(ctx, entry)?
             {
-                session.append_replacing(&mailbox.remote, raw, flags, None, &replaces)?
+                session.append_replacing(&mailbox.remote, raw, flags, None, &replaces)
             } else {
-                (session.append(&mailbox.remote, raw, flags, None)?, false)
+                session
+                    .append(&mailbox.remote, raw, flags, None)
+                    .map(|remote_id| (remote_id, false))
+            };
+            let (remote_id, removed) = match stored {
+                Ok(stored) => stored,
+                Err(error) => {
+                    session.close();
+                    release(ctx, id, &before_copy(entry), &error)?;
+                    return Err(error.into());
+                }
             };
             let copy = OutboxCopy::Store {
                 mailbox: target,
@@ -1342,6 +1871,12 @@ fn append(
     };
     set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
     Ok(copy)
+}
+
+/// Whether the server answered that it did not carry the command out, for
+/// good or for now: a plainer command may be used instead.
+fn not_done(error: &RemoteError) -> bool {
+    error.is_refusal() || error.kind == RemoteErrorKind::Deferred
 }
 
 /// Stores the message in `remote` with an IMAP server: in place of the
@@ -1370,7 +1905,7 @@ fn store_imap(
             Ok(appended) => return Ok((appended, true)),
             // The draft is gone from the server, or the server will not
             // swap it: the message is stored as a new one.
-            Err(refused) if refused.is_refusal() => {}
+            Err(refused) if not_done(&refused) => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -1428,14 +1963,35 @@ fn locate_imap(
     Ok((current, first, found))
 }
 
-/// Find the result of an APPEND that returned no UID or lost its tagged reply.
+/// Asks the server for the message with `message_id` in the whole of
+/// mailbox `remote`: its UIDVALIDITY and uid.
+fn stored_copy(
+    session: &mut dyn MailSession,
+    remote: &str,
+    message_id: &str,
+) -> Result<Option<(u32, Uid)>, RemoteError> {
+    let validity = session.enter(remote)?;
+    let found = session.search_message_id(message_id)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    // A header search matches parts of a value too.
+    Ok(session
+        .fetch_uids(&found)?
+        .into_iter()
+        .find(|message| parse::listing(&message.header).message_id.as_deref() == Some(message_id))
+        .map(|message| (validity, message.uid)))
+}
+
+/// Find the result of an APPEND that returned no UID or lost its tagged reply;
+/// `None` when the server does not have the message.
 fn resolve_imap(
     ctx: &Ctx<'_>,
     account: &Account,
     raw: &[u8],
     settings: &ServerSettings,
     copy: OutboxCopy,
-) -> Result<OutboxCopy, Error> {
+) -> Result<Option<OutboxCopy>, Error> {
     let OutboxCopy::Imap {
         mailbox,
         validity,
@@ -1462,17 +2018,12 @@ fn resolve_imap(
     );
     session.logout();
     let (current, first, found) = located?;
-    let Some(uid) = found else {
-        return Err(protocol(
-            "the appended message could not be identified by its Message-ID",
-        ));
-    };
-    Ok(OutboxCopy::Imap {
+    Ok(found.map(|uid| OutboxCopy::Imap {
         mailbox,
         validity: current,
         first,
         uid: Some(uid),
-    })
+    }))
 }
 
 fn destination(
@@ -1631,11 +2182,75 @@ fn mark_submitted(
         .ok_or(Error::OutboxNotFound(entry.item.id))?;
     mark_receipt(&mut storage, entry)?;
     mark_originals(&mut storage, entry)?;
+    file_forwarded(ctx, &mut storage, entry)?;
     if entry.reply_of.is_some() || entry.forward_of.is_some() || entry.receipt_for.is_some() {
         ctx.shared
             .send(ctx.account, crate::shared::Control::PushFlags);
     }
-    Ok(())
+    drop(storage);
+    remember_sent_invitation(ctx, entry)
+}
+
+/// The wait after a rate limit that does not say how long it lasts.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest wait that grows by itself; a server may ask for a longer one.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// The longest wait that is not worth telling the person about: the message
+/// stays queued and leaves a moment later.
+const SILENT_WAIT: Duration = Duration::from_secs(15);
+
+/// How many rate limits in a row may pass in silence. A server that goes on
+/// refusing, as one whose daily quota is used up, is no short delay, however
+/// soon it says to come back.
+const SILENT_RATE_LIMITS: u32 = 2;
+
+/// How long to wait after the rate was limited for the `limited`th time in a
+/// row: as long as the server, or the pace kept for its sake, asks, and once
+/// that has not helped at least a time that doubles, since each attempt
+/// uploads the whole message.
+fn rate_limit_wait(error: &Error, limited: u32) -> Option<Duration> {
+    match error {
+        Error::Remote(remote)
+            if matches!(
+                remote.kind,
+                RemoteErrorKind::RateLimited | RemoteErrorKind::Paced
+            ) =>
+        {
+            let asked = remote.retry_after;
+            let Some(doublings) = limited.checked_sub(SILENT_RATE_LIMITS + 1) else {
+                return Some(asked.unwrap_or(RATE_LIMIT_WAIT));
+            };
+            let least = RATE_LIMIT_WAIT
+                .saturating_mul(2_u32.saturating_pow(doublings))
+                .min(MAX_RATE_LIMIT_WAIT);
+            Some(asked.map_or(least, |asked| asked.max(least)))
+        }
+        _ => None,
+    }
+}
+
+/// The phase that keeps an entry nothing has taken yet here for `wait`: the
+/// worker wakes at its end. A hold that lasts longer is not cut short.
+fn wait_here(phase: &OutboxPhase, now: i64, wait: Duration, limited: u32) -> Option<OutboxPhase> {
+    let held = match phase {
+        OutboxPhase::Ready => now,
+        OutboxPhase::LocalHold { until, .. } | OutboxPhase::UndoWindow { until } => *until,
+        _ => return None,
+    };
+    Some(OutboxPhase::LocalHold {
+        until: wake_at(now, wait).max(held),
+        limited,
+    })
+}
+
+/// The end of `wait`: the next whole second, so that the retry is never early.
+fn wake_at(now: i64, wait: Duration) -> i64 {
+    let seconds = i64::try_from(wait.as_secs())
+        .unwrap_or(i64::MAX)
+        .saturating_add(1);
+    now.saturating_add(seconds)
 }
 
 fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), Error> {
@@ -1644,12 +2259,34 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
     let Some(current) = storage.outbox_entry(id)? else {
         return Ok(()); // Concurrent cancellation or account removal.
     };
+    let now = ctx.shared.clock.now();
+    // A copy that ran into the limit was just held, with its own count.
+    let copy_limited = current.copies.iter().find_map(|copy| match copy.state {
+        CopyState::Held { until, limited } if until > now => Some(limited),
+        _ => None,
+    });
+    // The claimed entry still has the count: an attempt replaces the hold in
+    // the stored one.
+    let limited = copy_limited.unwrap_or_else(|| match &entry.phase {
+        OutboxPhase::LocalHold { limited, .. } => limited.saturating_add(1),
+        _ => 1,
+    });
+    let wait = rate_limit_wait(&error, limited);
+    let hold = wait.and_then(|wait| wait_here(&current.phase, now, wait, limited));
+    if (hold.is_some() || copy_limited.is_some())
+        && limited <= SILENT_RATE_LIMITS
+        && wait.is_some_and(|wait| wait <= SILENT_WAIT)
+    {
+        storage.set_outbox_progress(id, Some(&OutboxState::Queued), hold.as_ref())?;
+        return announce_outbox(&storage);
+    }
     let status = match &error {
         Error::Remote(remote) => remote.status.clone(),
         _ => None,
     };
     let failure = match current.phase {
         OutboxPhase::Submitting
+        | OutboxPhase::HoldSubmitting { retry: false, .. }
         | OutboxPhase::Staged {
             submitting: true, ..
         } => Failure::new(
@@ -1686,10 +2323,13 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
         Some(status) if failure.status.is_none() => failure.with_status(status),
         _ => failure,
     };
-    storage.set_outbox_state(id, &OutboxState::Failed(failure))?;
+    storage.set_outbox_progress(id, Some(&OutboxState::Failed(failure)), hold.as_ref())?;
     announce_outbox(&storage)
 }
 
+/// Lists the stored copy here without waiting for a sync. `None` when the
+/// mailbox of a sent copy is gone: there is nowhere to list it, and the
+/// message is sent all the same.
 fn cache(
     storage: &mut Locked<'_>,
     account: &Account,
@@ -1697,7 +2337,17 @@ fn cache(
     copy: OutboxCopy,
     raw: Vec<u8>,
     flags: MessageFlags,
-) -> Result<MessageId, Error> {
+) -> Result<Option<MessageId>, Error> {
+    let (OutboxCopy::Local(target)
+    | OutboxCopy::Store {
+        mailbox: target, ..
+    }
+    | OutboxCopy::Imap {
+        mailbox: target, ..
+    }) = &copy;
+    if entry.item.kind == OutboxKind::Send && storage.mailbox(*target)?.is_none() {
+        return Ok(None);
+    }
     let listing = parse::listing(&raw);
     let (mailbox, uid, remote_id) = match copy {
         OutboxCopy::Local(mailbox) => (mailbox, 0, Some(format!("local-outbox:{}", entry.item.id))),
@@ -1722,7 +2372,7 @@ fn cache(
         OutboxCopy::Imap { .. } => return Err(protocol("the saved IMAP message has no UID")),
     };
     if let Some(id) = cached_id(&**storage, mailbox, uid, remote_id.as_deref())? {
-        return Ok(id);
+        return Ok(Some(id));
     }
     let size = u32::try_from(raw.len()).unwrap_or(u32::MAX);
     let body = parse::body(MessageId::new(0), &raw);
@@ -1769,7 +2419,7 @@ fn cache(
     ops::shift_counts(&mut **storage, mailbox, 1, 0)?;
     storage.publish(Event::MessagesUpserted(messages));
     announce_mailboxes(storage, account.id)?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 fn cached_id(
@@ -1853,6 +2503,52 @@ fn collect_contacts(storage: &mut Locked<'_>, entry: &OutboxEntry, now: i64) {
         Ok(false) => {}
         Err(error) => log::warn!("cannot record the recipients as contacts: {error}"),
     }
+}
+
+/// Files the message `entry` forwarded for a rule, unless other entries
+/// that forward it are still to be sent. The entry is sent whether or not
+/// that works: a message that cannot be filed stays where it is.
+fn file_forwarded(
+    ctx: &Ctx<'_>,
+    storage: &mut Locked<'_>,
+    entry: &OutboxEntry,
+) -> Result<(), Error> {
+    if entry.filing.is_none() {
+        return Ok(());
+    }
+    let id = entry.item.id;
+    // It may have been carried out or given up since the entry was read.
+    let entries = storage.outbox(Some(ctx.account))?;
+    let Some(filing) = entries
+        .iter()
+        .find(|entry| entry.item.id == id)
+        .and_then(|entry| entry.filing)
+    else {
+        return Ok(());
+    };
+    let awaited = entries.iter().any(|other| {
+        other.item.id != id
+            && other
+                .filing
+                .is_some_and(|other| other.message == filing.message)
+    });
+    if !awaited {
+        let push = |account| {
+            ctx.shared.request_push(account);
+        };
+        let filed = moves::carry_out(ctx.shared, &push, storage, filing).and_then(|()| {
+            notify::announce_filed(storage, ctx.account, &[(filing.message, filing.from)])
+        });
+        if let Err(error) = filed {
+            log::warn!(
+                "account {}: cannot file message {} that was forwarded: {error}",
+                ctx.account,
+                filing.message
+            );
+        }
+    }
+    storage.set_outbox_filing(id, None)?;
+    Ok(())
 }
 
 fn mark_originals(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {

@@ -4,13 +4,15 @@
 use fluxmail_proto::MailboxRole;
 
 /// The role a mailbox's own name (the last element of its `path`) suggests:
-/// the usual English and Chinese names, compared without regard to case.
+/// the usual English and Chinese names, compared without regard to case. An
+/// account has one inbox, at the top: a folder of that name below another
+/// (an imported old account's) is an ordinary one.
 pub(crate) fn by_name(path: &[String]) -> MailboxRole {
     let Some(name) = path.last() else {
         return MailboxRole::Other;
     };
     match name.trim().to_lowercase().as_str() {
-        "inbox" | "收件箱" => MailboxRole::Inbox,
+        "inbox" | "收件箱" if path.len() == 1 => MailboxRole::Inbox,
         "drafts" | "draft" | "草稿" | "草稿箱" => MailboxRole::Drafts,
         "sent" | "sent items" | "sent messages" | "sent mail" | "已发送" => MailboxRole::Sent,
         "trash" | "deleted" | "deleted items" | "deleted messages" | "已删除" => {
@@ -56,6 +58,19 @@ mod tests {
     fn only_the_last_path_element_counts() {
         assert_eq!(by_name(&path(&["INBOX", "Sent"])), MailboxRole::Sent);
         assert_eq!(by_name(&path(&["Sent", "Receipts"])), MailboxRole::Other);
+        assert_eq!(by_name(&path(&["Old", "Drafts"])), MailboxRole::Drafts);
         assert_eq!(by_name(&[]), MailboxRole::Other);
+    }
+
+    #[test]
+    fn an_inbox_below_another_folder_is_an_ordinary_folder() {
+        for name in ["Inbox", "收件箱"] {
+            assert_eq!(by_name(&path(&[name])), MailboxRole::Inbox, "{name}");
+            assert_eq!(
+                by_name(&path(&["Old Account", name])),
+                MailboxRole::Other,
+                "{name}"
+            );
+        }
     }
 }

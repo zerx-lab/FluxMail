@@ -163,35 +163,35 @@ const OPEN: &str = "role:button[Open]";
 const CLOSE: &str = "role:button[Close]";
 
 #[test]
-fn android_opens_attachments_but_offers_no_save_that_would_be_lost() -> Result<(), String> {
+fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     let dir = tempdir().unwrap();
     seed_files(dir.path());
     let mut app = android(dir.path(), 390.0, 844.0);
-    app.on_pick_paths(Vec::new())?;
-    app.wait_for(FILES)?;
-    app.press(FILES)?;
-    app.wait_for(PREVIEW)?;
-    assert_eq!(app.screen().count(SAVE_ALL)?, 0);
-    assert_eq!(app.screen().count(SAVE_ONE)?, 0);
+    app.on_pick_paths(Vec::new()).unwrap();
+    app.wait_for(FILES).unwrap();
+    app.press(FILES).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    assert_eq!(app.screen().count(SAVE_ALL).unwrap(), 0);
+    assert_eq!(app.screen().count(SAVE_ONE).unwrap(), 0);
 
-    app.press(PREVIEW)?;
-    app.wait_for(OPEN)?;
-    assert_eq!(app.screen().count(SAVE_AS)?, 0);
-    app.press(OPEN)?;
+    app.press(PREVIEW).unwrap();
+    app.wait_for(OPEN).unwrap();
+    assert_eq!(app.screen().count(SAVE_AS).unwrap(), 0);
+    app.press(OPEN).unwrap();
     app.wait_until("the file handed to another app", GONE, |screen| {
         matches!(screen.file_requests(), [FileRequest::OpenPath(_)])
-    })?;
-    app.press(CLOSE)?;
-    app.wait_for_gone(OPEN, GONE)?;
+    })
+    .unwrap();
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone(OPEN, GONE).unwrap();
 
-    app.press("role:button[View message source]")?;
-    app.wait_for("role:button[Copy source]")?;
-    assert_eq!(app.screen().count(EXPORT)?, 0);
-    Ok(())
+    app.press("role:button[View message source]").unwrap();
+    app.wait_for("role:button[Copy source]").unwrap();
+    assert_eq!(app.screen().count(EXPORT).unwrap(), 0);
 }
 
 #[test]
-fn ios_previews_attachments_and_says_which_it_cannot_open() -> Result<(), String> {
+fn ios_previews_attachments_and_says_which_it_cannot_open() {
     let dir = tempdir().unwrap();
     let mime = "Content-Type: multipart/mixed; boundary=files\r\n\r\n\
                 --files\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n\
@@ -205,22 +205,23 @@ fn ios_previews_attachments_and_says_which_it_cannot_open() -> Result<(), String
     // Headless draws iOS's split view with its columns over each other, so
     // the message is opened before the platform changes.
     let mut app = android(dir.path(), 390.0, 844.0);
-    app.wait_for(FILES)?;
-    app.press(FILES)?;
-    app.wait_for(PREVIEW)?;
-    app.set_environment("the platform is iOS", |env| env.os = Os::Ios)?;
+    app.wait_for(FILES).unwrap();
+    app.press(FILES).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    app.set_environment("the platform is iOS", |env| env.os = Os::Ios)
+        .unwrap();
 
-    app.press(PREVIEW)?;
-    app.wait_for("Calibration readings")?;
-    assert_eq!(app.screen().count(OPEN)?, 0);
-    app.press(CLOSE)?;
-    app.wait_for_gone("Calibration readings", GONE)?;
+    app.press(PREVIEW).unwrap();
+    app.wait_for("Calibration readings").unwrap();
+    assert_eq!(app.screen().count(OPEN).unwrap(), 0);
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone("Calibration readings", GONE).unwrap();
 
-    app.press("role:button[Preview readings.bin]")?;
-    app.wait_for("This file can’t be opened on this device.")?;
-    assert_eq!(app.screen().count(OPEN)?, 0);
+    app.press("role:button[Preview readings.bin]").unwrap();
+    app.wait_for("This file can’t be opened on this device.")
+        .unwrap();
+    assert_eq!(app.screen().count(OPEN).unwrap(), 0);
     assert!(app.screen().file_requests().is_empty());
-    Ok(())
 }
 
 #[test]
@@ -242,25 +243,24 @@ fn a_desktop_keeps_every_way_to_save_a_message_and_its_files() -> Result<(), Str
 }
 
 #[test]
-fn the_attachment_preview_keeps_its_buttons_on_a_short_screen() -> Result<(), String> {
+fn the_attachment_preview_keeps_its_buttons_on_a_short_screen() {
     let dir = tempdir().unwrap();
     seed_files(dir.path());
     let mut app = android(dir.path(), 844.0, 390.0);
-    app.wait_for(FILES)?;
-    app.press(FILES)?;
-    app.wait_for(PREVIEW)?;
-    app.press(PREVIEW)?;
-    app.wait_for("Calibration readings")?;
+    app.wait_for(FILES).unwrap();
+    app.press(FILES).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    app.press(PREVIEW).unwrap();
+    app.wait_for("Calibration readings").unwrap();
     for button in [CLOSE, OPEN] {
-        let bounds = app.screen().layout(button)?.unwrap().bounds;
+        let bounds = app.screen().layout(button).unwrap().unwrap().bounds;
         assert!(
             bounds.top().0 >= 0.0 && bounds.bottom().0 <= 390.0,
             "{button} is off the screen: {bounds:?}"
         );
     }
-    app.press(CLOSE)?;
-    app.wait_for_gone(OPEN, GONE)?;
-    Ok(())
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone(OPEN, GONE).unwrap();
 }
 
 fn outbox(data_dir: &Path) -> Vec<OutboxEntry> {

@@ -164,7 +164,7 @@ impl Engine {
     }
 
     /// The account the stored message belongs to.
-    fn message_account(&self, id: MessageId) -> Result<Account, Error> {
+    pub(super) fn message_account(&self, id: MessageId) -> Result<Account, Error> {
         let storage = self.shared.lock()?;
         let location = storage
             .message_location(id)?

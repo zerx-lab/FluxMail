@@ -16,7 +16,8 @@ use crate::error::{from_io, no_connection};
 /// end it.
 pub(crate) struct Link {
     socket: SocketLink,
-    /// Set when a read or write failed for good.
+    /// Set when a read or write failed for good, or what was read made no
+    /// sense.
     failed: AtomicBool,
 }
 
@@ -120,6 +121,11 @@ impl Wire {
     /// Whether a wait is in progress.
     pub(crate) fn waiting(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    /// Marks the connection as lost although the stream still works.
+    pub(crate) fn abandon(&self) {
+        self.link.fail();
     }
 
     /// Records `error` as a failure of the connection, unless it is only

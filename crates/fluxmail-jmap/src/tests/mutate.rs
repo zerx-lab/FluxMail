@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use fluxmail_engine::{RemoteErrorKind, StoreSession};
+use fluxmail_engine::{FlagEdits, RemoteEdit, RemoteErrorKind, StoreSession};
 use fluxmail_proto::MessageFlags;
 use serde_json::json;
 
@@ -21,13 +21,36 @@ fn mailboxes(fake: &Fake, id: &str) -> BTreeSet<String> {
     fake.with(|model| model.email(id).mailboxes.clone())
 }
 
+/// An edit of the flags set in `edited`, and of the keywords named.
+fn edit(
+    id: &str,
+    flags: MessageFlags,
+    edited: MessageFlags,
+    added: &[&str],
+    removed: &[&str],
+) -> RemoteEdit {
+    let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    RemoteEdit {
+        id: id.to_owned(),
+        flags,
+        edits: FlagEdits {
+            flags: edited,
+            added: names(added),
+            removed: names(removed),
+            unsure: false,
+        },
+    }
+}
+
 #[test]
 fn flags_become_keywords_in_one_request() {
     let fake = Fake::start();
     let ids = seed(&fake, 3);
     fake.with(|model| {
         model.edit(&ids[1], |email| {
-            email.keywords = ["$seen".to_owned(), "$draft".to_owned()].into();
+            email.keywords = ["$seen", "$draft", "theirs", "old/~"]
+                .map(str::to_owned)
+                .into();
         });
     });
     let mut session = connect(&fake);
@@ -39,8 +62,8 @@ fn flags_become_keywords_in_one_request() {
     };
     session
         .set_flags(&[
-            (ids[0].clone(), flagged, vec!["label-a".to_owned()]),
-            (ids[1].clone(), MessageFlags::default(), Vec::new()),
+            edit(&ids[0], flagged, flagged, &["label-a"], &[]),
+            edit(&ids[1], MessageFlags::default(), flagged, &[], &["old/~"]),
         ])
         .unwrap();
 
@@ -48,15 +71,15 @@ fn flags_become_keywords_in_one_request() {
         keywords(&fake, &ids[0]),
         set(&["$seen", "$flagged", "label-a"])
     );
-    // What the engine does not name is cleared: the set is exact.
-    assert_eq!(keywords(&fake, &ids[1]), set(&[]));
+    // What another client set and the edit does not name stays.
+    assert_eq!(keywords(&fake, &ids[1]), set(&["$draft", "theirs"]));
     assert_eq!(keywords(&fake, &ids[2]), set(&[]));
     let requests = fake.api_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].methods(), ["Email/set"]);
     assert_eq!(
         requests[0].calls()[0].1["update"][&ids[0]],
-        json!({"keywords": {"$seen": true, "$flagged": true, "label-a": true}})
+        json!({"keywords/$seen": true, "keywords/$flagged": true, "keywords/label-a": true})
     );
 }
 
@@ -73,7 +96,7 @@ fn every_system_flag_has_its_keyword() {
         forwarded: true,
     };
     session
-        .set_flags(&[(ids[0].clone(), all, Vec::new())])
+        .set_flags(&[edit(&ids[0], all, all, &[], &[])])
         .unwrap();
     assert_eq!(
         keywords(&fake, &ids[0]),
@@ -101,7 +124,7 @@ fn updates_are_chunked_by_the_servers_limits() {
         };
         let changes: Vec<_> = ids
             .iter()
-            .map(|id| (id.clone(), flags, Vec::new()))
+            .map(|id| edit(id, flags, flags, &[], &[]))
             .collect();
         session.set_flags(&changes).unwrap();
         assert!(ids.iter().all(|id| keywords(&fake, id) == set(&["$seen"])));
@@ -122,8 +145,8 @@ fn a_message_that_is_gone_does_not_stop_the_others() {
     };
     session
         .set_flags(&[
-            ("gone".to_owned(), flags, Vec::new()),
-            (ids[0].clone(), flags, Vec::new()),
+            edit("gone", flags, flags, &[], &[]),
+            edit(&ids[0], flags, flags, &[], &[]),
         ])
         .unwrap();
     assert_eq!(keywords(&fake, &ids[0]), set(&["$flagged"]));
@@ -193,13 +216,109 @@ fn destroying_forgives_what_is_gone_and_chunks() {
     fake.clear_log();
     let mut doomed = ids[..4].to_vec();
     doomed.push("gone".to_owned());
-    session.destroy(&doomed).unwrap();
+    assert!(session.destroy(&doomed, &inbox(&fake)).unwrap().is_empty());
     assert_eq!(
         fake.with(|model| model.emails.keys().cloned().collect::<Vec<_>>()),
         [ids[4].clone()]
     );
-    assert_eq!(fake.api_requests().len(), 1);
-    assert_eq!(fake.api_requests()[0].methods(), ["Email/set"; 3]);
+    // Where they are now is asked first.
+    assert_eq!(fake.api_requests().len(), 2);
+    assert_eq!(fake.api_requests()[1].methods(), ["Email/set"; 2]);
+}
+
+#[test]
+fn deleting_an_email_from_one_mailbox_leaves_it_in_the_others() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    let mut session = connect(&fake);
+    let (inbox_id, archive) = (inbox(&fake), fake.with(|m| m.mailbox("Archive")));
+    session.copy_items(&ids[..1], &archive).unwrap();
+    // Another client took this one out of the inbox.
+    session.move_items(&ids[1..2], &inbox_id, &archive).unwrap();
+
+    let stayed = session.destroy(&ids, &inbox_id).unwrap();
+    assert_eq!(stayed, ids[..2]);
+    assert_eq!(mailboxes(&fake, &ids[0]), set(&[&archive]));
+    assert_eq!(mailboxes(&fake, &ids[1]), set(&[&archive]));
+    assert!(!fake.with(|model| model.emails.contains_key(&ids[2])));
+
+    // The last mailbox that holds them: now they go.
+    assert!(session.destroy(&ids[..2], &archive).unwrap().is_empty());
+    assert!(fake.with(|model| model.emails.is_empty()));
+}
+
+#[test]
+fn a_failed_method_tells_a_passing_failure_from_a_refusal() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let archive = fake.with(|model| model.mailbox("Archive"));
+    let mut session = connect(&fake);
+    for (error_type, kind, refusal) in [
+        ("serverUnavailable", RemoteErrorKind::Deferred, false),
+        ("serverFail", RemoteErrorKind::Deferred, false),
+        ("serverPartialFail", RemoteErrorKind::Unreachable, false),
+        ("forbidden", RemoteErrorKind::Denied, true),
+        ("accountReadOnly", RemoteErrorKind::Denied, true),
+        ("invalidArguments", RemoteErrorKind::Protocol, true),
+    ] {
+        fake.with(|model| model.config.fail_method = Some(("Email/set", error_type)));
+        let error = session
+            .move_items(&ids, &inbox(&fake), &archive)
+            .unwrap_err();
+        assert_eq!(error.kind, kind, "{error_type}");
+        assert_eq!(error.is_refusal(), refusal, "{error_type}");
+        assert!(error.message.contains(error_type), "{}", error.message);
+    }
+}
+
+#[test]
+fn a_refused_email_tells_a_passing_failure_from_a_refusal() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let mut session = connect(&fake);
+    for (error_type, kind, refusal) in [
+        ("rateLimit", RemoteErrorKind::RateLimited, false),
+        ("serverFail", RemoteErrorKind::Deferred, false),
+        ("overQuota", RemoteErrorKind::OverQuota, true),
+        ("forbidden", RemoteErrorKind::Denied, true),
+        ("tooLarge", RemoteErrorKind::InvalidInput, true),
+        ("invalidProperties", RemoteErrorKind::Protocol, true),
+    ] {
+        fake.with(|model| {
+            model
+                .config
+                .refuse_emails
+                .insert(ids[0].clone(), error_type)
+        });
+        for error in [
+            session.mark_read(&ids).unwrap_err(),
+            session.destroy(&ids, &inbox(&fake)).unwrap_err(),
+        ] {
+            assert_eq!(error.kind, kind, "{error_type}");
+            assert_eq!(error.is_refusal(), refusal, "{error_type}");
+        }
+    }
+}
+
+#[test]
+fn a_failure_that_may_pass_is_reported_over_a_refusal() {
+    let fake = Fake::start();
+    // One request per email, so that the order of the answers is known.
+    let ids = seed(&fake, 3);
+    fake.with(|model| {
+        model.config.max_set = 1;
+        model.config.refuse_emails = [
+            (ids[0].clone(), "forbidden"),
+            (ids[1].clone(), "rateLimit"),
+            (ids[2].clone(), "forbidden"),
+        ]
+        .into();
+    });
+    let mut session = connect(&fake);
+    let error = session.mark_read(&ids).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
+    let error = session.destroy(&ids, &inbox(&fake)).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
 }
 
 #[test]
@@ -360,21 +479,13 @@ fn junk_keywords_of_imap_spelling_are_stored_as_jmap_spells_them() {
     let mut session = connect(&fake);
     let flags = MessageFlags::default();
     session
-        .set_flags(&[(
-            ids[0].clone(),
-            flags,
-            vec!["$Junk".to_owned(), "Work".to_owned()],
-        )])
+        .set_flags(&[edit(&ids[0], flags, flags, &["$Junk", "Work"], &[])])
         .unwrap();
     assert_eq!(keywords(&fake, &ids[0]), set(&["$junk", "work"]));
 
     // Marking it as not junk replaces the one with the other.
     session
-        .set_flags(&[(
-            ids[0].clone(),
-            flags,
-            vec!["$NotJunk".to_owned(), "Work".to_owned()],
-        )])
+        .set_flags(&[edit(&ids[0], flags, flags, &["$NotJunk"], &["$Junk"])])
         .unwrap();
     assert_eq!(keywords(&fake, &ids[0]), set(&["$notjunk", "work"]));
     // Listed again, the server's spelling is what the engine matches

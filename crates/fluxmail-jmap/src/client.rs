@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fluxmail_engine::{RemoteError, RemoteItem};
 
-use crate::api::{Batch, CallId, GetResult, Reply, protocol};
+use crate::api::{Batch, CallId, GetResult, Reply, protocol, unsent, unsettled};
 use crate::email::{EmailDoc, IdentityDoc, LIST_PROPERTIES};
 use crate::folders::Mailboxes;
 use crate::gate::Gates;
@@ -111,6 +111,33 @@ impl JmapSession {
 
     /// Sends `batch` as one request.
     pub(crate) fn run(&mut self, batch: &Batch) -> Result<Reply, RemoteError> {
+        let body = self.prepare(batch)?;
+        let bytes = {
+            let _place = self.gates.requests.enter(|| self.http.interrupted())?;
+            self.http.post_json(&self.session.api_url, &body)?
+        };
+        self.read_reply(&bytes)
+    }
+
+    /// Like [`run`](Self::run), for a request that sends a message: once it
+    /// is posted, a lost connection or an answer that cannot be read leaves
+    /// it open whether the message went out. A failure before that does not.
+    pub(crate) fn run_sending(&mut self, batch: &Batch) -> Result<Reply, RemoteError> {
+        let body = self.prepare(batch).map_err(unsent)?;
+        let bytes = {
+            let _place = self
+                .gates
+                .requests
+                .enter(|| self.http.interrupted())
+                .map_err(unsent)?;
+            self.http.post_json(&self.session.api_url, &body)?
+        };
+        self.read_reply(&bytes)
+            .map_err(|error| unsettled(error.message))
+    }
+
+    /// The body that posts `batch`, within the limits of the current session.
+    fn prepare(&mut self, batch: &Batch) -> Result<Vec<u8>, RemoteError> {
         self.refresh_session()?;
         let limit = self.session.limits.max_calls;
         if batch.len() > limit {
@@ -128,11 +155,11 @@ impl JmapSession {
                 body.len()
             )));
         }
-        let bytes = {
-            let _place = self.gates.requests.enter(|| self.http.interrupted())?;
-            self.http.post_json(&self.session.api_url, &body)?
-        };
-        let reply = Reply::parse(&bytes)?;
+        Ok(body)
+    }
+
+    fn read_reply(&mut self, bytes: &[u8]) -> Result<Reply, RemoteError> {
+        let reply = Reply::parse(bytes)?;
         if reply
             .session_state
             .as_ref()
@@ -146,6 +173,15 @@ impl JmapSession {
     /// The emails `ids`, in that order; ones the server does not have are
     /// left out. As few requests as the server's limits allow.
     pub(crate) fn fetch_docs(&mut self, ids: &[String]) -> Result<Vec<EmailDoc>, RemoteError> {
+        self.fetch_properties(ids, &LIST_PROPERTIES)
+    }
+
+    /// [`fetch_docs`](Self::fetch_docs) with only `properties` filled in.
+    pub(crate) fn fetch_properties(
+        &mut self,
+        ids: &[String],
+        properties: &[&str],
+    ) -> Result<Vec<EmailDoc>, RemoteError> {
         let account = self.account();
         let mut found: HashMap<String, EmailDoc> = HashMap::with_capacity(ids.len());
         let groups = crate::api::plan(
@@ -163,7 +199,7 @@ impl JmapSession {
                         &account,
                         serde_json::json!({
                             "ids": crate::api::strings(part),
-                            "properties": LIST_PROPERTIES,
+                            "properties": properties,
                         }),
                     )
                 })

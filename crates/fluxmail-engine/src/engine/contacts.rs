@@ -704,6 +704,68 @@ fn leave_groups(storage: &mut dyn Storage, contact: &Contact, now: i64) -> Resul
     Ok(())
 }
 
+/// Calls the contact `old` by its new UID `new` in the groups that list it:
+/// those of the address book `source`, and those of this device, which may
+/// list a contact of any book.
+fn rename_member(
+    storage: &mut dyn Storage,
+    source: &Option<ContactSource>,
+    old: &str,
+    new: &str,
+    now: i64,
+) -> Result<(), Error> {
+    let (old, new) = (vcard::member_key(old), vcard::member_key(new));
+    if old == new {
+        return Ok(());
+    }
+    for group in storage.contact_groups()? {
+        if group.contact.source.is_some() && group.contact.source != *source {
+            continue;
+        }
+        let renamed: Option<Vec<String>> = group
+            .members
+            .as_ref()
+            .filter(|keys| keys.contains(&old))
+            .map(|keys| {
+                keys.iter()
+                    .map(|key| if *key == old { &new } else { key })
+                    .cloned()
+                    .collect()
+            });
+        if let Some(keys) = renamed {
+            write_members(storage, group, keys, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives `stored` the UID its server knows it by, on its card and in the
+/// groups that list it. The caller saves `stored` itself.
+fn adopt_uid(
+    storage: &mut dyn Storage,
+    stored: &mut StoredContact,
+    uid: String,
+    now: i64,
+) -> Result<(), Error> {
+    if stored.contact.uid == uid {
+        return Ok(());
+    }
+    rename_member(
+        storage,
+        &stored.contact.source,
+        &stored.contact.uid,
+        &uid,
+        now,
+    )?;
+    if stored.vcard.is_some() {
+        let mut card = card_of(stored, now);
+        card.set_uid(&uid);
+        stored.vcard = Some(card.serialize());
+    }
+    stored.contact.uid = uid;
+    Ok(())
+}
+
 /// Marks an edited contact that a server holds as one to upload again.
 fn touched(stored: &mut StoredContact) {
     if stored.state == ContactState::Clean && stored.link.is_some() {
@@ -800,6 +862,8 @@ fn visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error>
 }
 
 /// Reads and compares the original under the same lock as the mutation.
+/// A UID that is the server's name for the card is no change: the first
+/// upload puts it there while the person edits, and they never see it.
 fn contact_for_mutation(
     storage: &dyn Storage,
     id: ContactId,
@@ -811,8 +875,12 @@ fn contact_for_mutation(
     match visible(storage, id) {
         Ok(stored)
             if stored.contact.fields == original.fields
+                && (stored.contact.uid == original.uid
+                    || stored
+                        .link
+                        .as_ref()
+                        .is_some_and(|link| link.href == stored.contact.uid))
                 && stored.contact.source == original.source
-                && stored.contact.uid == original.uid
                 && stored.contact.collected == original.collected =>
         {
             Ok(stored)
@@ -1565,7 +1633,12 @@ pub(crate) fn record_sent(
             people.push((address.to_owned(), name));
         }
     };
-    for address in &entry.envelope.recipients {
+    let copies = entry
+        .copies
+        .iter()
+        .filter(|copy| copy.state != crate::CopyState::Discarded)
+        .map(|copy| &copy.recipient);
+    for address in entry.envelope.recipients.iter().chain(copies) {
         let name = entry
             .item
             .to

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use fluxmail_proto::{Event, FailureKind, SyncState};
 
-use super::{Pending, Worker};
+use super::{Pending, Resend, Worker};
 use crate::driver::{Between, Driver, Listen, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Fixture, manual_sync};
@@ -15,6 +15,7 @@ use crate::{Error, RemoteError, RemoteErrorKind};
 struct Alerting {
     alerts: Vec<String>,
     next: Vec<String>,
+    incomplete: bool,
     sync_error: Option<RemoteError>,
 }
 
@@ -40,6 +41,10 @@ impl Driver for Alerting {
         mem::take(&mut self.alerts)
     }
 
+    fn take_incomplete(&mut self) -> bool {
+        mem::take(&mut self.incomplete)
+    }
+
     fn hang_up(&mut self) {}
 }
 
@@ -59,6 +64,34 @@ fn alerts(
         }
     }
     found
+}
+
+#[test]
+fn mail_the_server_fails_to_provide_is_announced_once() {
+    let fx = Fixture::new();
+    let account = fx.account("user@example.com").id;
+    let shared = Arc::new(Shared::new(fx.services(), manual_sync(10)));
+    let events = shared.subscribe();
+    let signals = Arc::new(Signals::default());
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    let mut driver = Alerting {
+        alerts: Vec::new(),
+        next: Vec::new(),
+        incomplete: true,
+        sync_error: None,
+    };
+
+    super::announce_alerts(&ctx, &mut driver);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::MailIncomplete { account }
+    );
+    super::announce_alerts(&ctx, &mut driver);
+    assert!(events.try_recv().is_err());
 }
 
 #[test]
@@ -84,6 +117,7 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
                 "Password expires".to_owned(),
             ],
             next: vec!["Over quota".to_owned()],
+            incomplete: false,
             sync_error: None,
         })),
         pending: Pending::default(),
@@ -95,7 +129,8 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         next_inbox_poll: None,
         quota_retry: None,
         next_outbox: None,
-        listening: false,
+        resend: Resend::default(),
+        listener: None,
         index_due: false,
     };
 
@@ -144,6 +179,7 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             driver: Some(Box::new(Alerting {
                 alerts: Vec::new(),
                 next: Vec::new(),
+                incomplete: false,
                 sync_error: Some(RemoteError::new(kind, "test quota delay").with_retry_after(wait)),
             })),
             pending: Pending::default(),
@@ -155,7 +191,8 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             next_inbox_poll: None,
             quota_retry: None,
             next_outbox: None,
-            listening: false,
+            resend: Resend::default(),
+            listener: None,
             index_due: false,
         };
 
@@ -236,7 +273,8 @@ fn brief_server_rate_limits_retry_silently_before_surfacing() {
         next_inbox_poll: None,
         quota_retry: None,
         next_outbox: None,
-        listening: false,
+        resend: Resend::default(),
+        listener: None,
         index_due: false,
     };
 

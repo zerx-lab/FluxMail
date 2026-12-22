@@ -2,6 +2,7 @@
 
 mod batch;
 mod contacts;
+mod failures;
 #[cfg(test)]
 mod fake;
 mod folders;
@@ -19,10 +20,11 @@ mod vacation;
 mod write;
 
 use contacts::ContactSession;
+use failures::Failures;
 use fluxmail_engine::{
     AddressBookSession, BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt, Login,
-    PubSub, RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector,
-    StoreFeatures, StoreSession, SystemClock,
+    Lookup, PubSub, RemoteEdit, RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule,
+    StoreConnector, StoreFeatures, StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::{
@@ -40,12 +42,12 @@ const MAX_UPLOAD: u64 = 35 * 1024 * 1024;
 
 /// Connects to the Gmail mailbox owned by the signed-in Google user.
 /// Connections go through the [`Network`] it is given: its proxy, trusted
-/// certificate authorities and pins. Push notifications are timed by the
-/// [`Clock`] it is given.
+/// certificate authorities and pins. Push notifications, and asking again
+/// for messages Gmail failed to give, are timed by the [`Clock`] it is given.
 pub struct GmailConnector {
     network: Network,
     clock: Arc<dyn Clock>,
-    budgets: Accounts,
+    accounts: Accounts,
 }
 
 impl std::fmt::Debug for GmailConnector {
@@ -61,19 +63,29 @@ impl GmailConnector {
         Self::with_clock(network, Arc::new(SystemClock))
     }
 
-    /// A connector whose sessions read the time from `clock`: when a watch
-    /// of Gmail's push is due for renewal is told by it.
+    /// A connector whose sessions read the time from `clock`: it tells when
+    /// a watch of Gmail's push is due for renewal, and when to ask again for
+    /// a message Gmail failed to give.
     pub fn with_clock(network: Network, clock: Arc<dyn Clock>) -> Self {
         Self {
             network,
             clock,
-            budgets: Accounts::default(),
+            accounts: Accounts::default(),
         }
     }
 
     fn http(&self, login: &Login<'_>) -> Result<Http, RemoteError> {
         let http = self.http_at(login, "https://gmail.googleapis.com/gmail/v1/users/me")?;
-        Ok(http.with_budget(self.budgets.budget(login.username)))
+        Ok(http.with_budget(self.accounts.budget(login.username)))
+    }
+
+    fn session(&self, login: &Login<'_>) -> Result<Session, RemoteError> {
+        Session::open(
+            self.http(login)?,
+            login.username,
+            Arc::clone(&self.clock),
+            self.accounts.failures(login.username),
+        )
     }
 
     /// A client for the Google API rooted at `api`, signed in as `login`.
@@ -94,7 +106,7 @@ impl StoreConnector for GmailConnector {
         _endpoint: &str,
         login: &Login<'_>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
-        Ok(Box::new(Session::open(self.http(login)?, login.username)?))
+        Ok(Box::new(self.session(login)?))
     }
 
     fn connect_pubsub(
@@ -110,9 +122,7 @@ impl StoreConnector for GmailConnector {
             login.username,
             Arc::clone(&self.clock),
         );
-        Ok(Box::new(
-            Session::open(self.http(login)?, login.username)?.pushing(push),
-        ))
+        Ok(Box::new(self.session(login)?.pushing(push)))
     }
 
     fn address_book(
@@ -250,7 +260,12 @@ impl Session {
         }
     }
 
-    fn open(http: Http, username: &str) -> Result<Self, RemoteError> {
+    fn open(
+        http: Http,
+        username: &str,
+        clock: Arc<dyn Clock>,
+        failures: Arc<Failures>,
+    ) -> Result<Self, RemoteError> {
         #[derive(Deserialize)]
         struct Profile {
             #[serde(rename = "emailAddress")]
@@ -260,7 +275,10 @@ impl Session {
         if !same_mailbox(&profile.address, username) {
             return Err(auth_error("Google authorized a different Gmail mailbox"));
         }
-        Ok(Self::new(http))
+        Ok(Self {
+            sync_cache: sync_cache::SyncCache::new(clock, failures),
+            ..Self::new(http)
+        })
     }
 
     fn pushing(mut self, push: Push) -> Self {
@@ -301,6 +319,9 @@ impl StoreSession for Session {
     fn end_sync_round(&mut self) {
         self.sync_cache.end();
     }
+    fn take_incomplete(&mut self) -> bool {
+        self.sync_cache.take_incomplete()
+    }
     fn take_sync_error(&mut self) -> Option<RemoteError> {
         self.sync_cache.take_sync_error()
     }
@@ -333,6 +354,18 @@ impl StoreSession for Session {
         self.http
             .background(|| sync::older(&self.http, &mut self.sync_cache, folder, boundary, count))
     }
+    fn items(&mut self, folder: &str, ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
+        self.http
+            .background(|| sync::items(&self.http, self.sync_cache.user_labels(), folder, ids))
+    }
+    fn find_message(
+        &mut self,
+        folder: &str,
+        message_id: &str,
+        _received: i64,
+    ) -> Result<Option<String>, RemoteError> {
+        sync::find_message(&self.http, folder, message_id)
+    }
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
         self.sync_cache.invalidate_messages();
         message::thread(&self.http, id, self.sync_cache.user_labels())
@@ -350,21 +383,7 @@ impl StoreSession for Session {
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         message::fetch_part(&self.http, id, part)
     }
-    fn set_flags(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>)],
-    ) -> Result<(), RemoteError> {
-        let plain: Vec<_> = changes
-            .iter()
-            .map(|(id, flags, keywords)| (id.clone(), *flags, keywords.clone(), Vec::new()))
-            .collect();
-        self.set_flags_with_removed(&plain)
-    }
-
-    fn set_flags_with_removed(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
-    ) -> Result<(), RemoteError> {
+    fn set_flags(&mut self, changes: &[RemoteEdit]) -> Result<(), RemoteError> {
         self.sync_cache.invalidate();
         if let Some(labels) = write::set_flags(&self.http, changes)? {
             self.sync_cache.set_user_labels(labels);
@@ -373,6 +392,14 @@ impl StoreSession for Session {
     }
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
         sync::unread_ids(&self.http, folder, before)
+    }
+    fn list_ids(
+        &mut self,
+        folder: &str,
+        before: i64,
+        page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        sync::list_ids(&self.http, folder, before, page)
     }
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         self.sync_cache.invalidate();
@@ -395,9 +422,9 @@ impl StoreSession for Session {
         self.sync_cache.invalidate();
         write::copy_items(&self.http, ids, to)
     }
-    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+    fn destroy(&mut self, ids: &[String], folder: &str) -> Result<Vec<String>, RemoteError> {
         self.sync_cache.invalidate();
-        write::destroy(&self.http, ids)
+        write::destroy(&self.http, ids, folder)
     }
     fn create_folder(
         &mut self,

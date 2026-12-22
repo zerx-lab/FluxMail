@@ -877,8 +877,12 @@ impl MailAlerts {
                     // second copy here could be sent twice. Without a
                     // connection it goes out later by itself.
                     if let OutboxState::Failed(failure) = &item.state {
-                        self.finish(IslandPhase::Kept {
-                            failed: failure.kind != FailureKind::Unavailable,
+                        self.finish(if item.accepted {
+                            IslandPhase::Sent
+                        } else {
+                            IslandPhase::Kept {
+                                failed: failure.kind != FailureKind::Unavailable,
+                            }
                         });
                     } else if outbox_id != Some(item.id) {
                         self.phase.set(IslandPhase::Sending {

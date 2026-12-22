@@ -220,7 +220,7 @@ impl Client {
                 _ => {
                     let Some(Response::Tagged { tag, completion }) = response::parse(&response)
                     else {
-                        return Err(unreadable());
+                        return Err(self.unreadable());
                     };
                     let slot = tags
                         .iter()
@@ -291,7 +291,7 @@ impl Client {
                         completion,
                     }) = response::parse(&answer)
                     else {
-                        return Err(unreadable());
+                        return Err(self.unreadable());
                     };
                     if got == tag.as_bytes() {
                         return Ok(Answer {
@@ -321,7 +321,7 @@ impl Client {
                         completion,
                     }) = response::parse(&answer)
                     else {
-                        return Err(unreadable());
+                        return Err(self.unreadable());
                     };
                     if got == tag.as_bytes() {
                         return Ok(IdleStart::Refused(Answer {
@@ -424,7 +424,7 @@ impl Client {
                         completion,
                     }) = response::parse(&answer)
                     else {
-                        return Err(unreadable());
+                        return Err(self.unreadable());
                     };
                     if got == tag.as_bytes() {
                         return Ok(Some(completion));
@@ -448,7 +448,7 @@ impl Client {
                         completion,
                     }) = response::parse(&answer)
                     else {
-                        return Err(unreadable());
+                        return Err(self.unreadable());
                     };
                     if got == tag.as_bytes() {
                         return Ok(Answer {
@@ -472,9 +472,9 @@ impl Client {
             let announced = literal_length(self.current.get(self.line_start..).unwrap_or_default());
             match announced {
                 Some(length) if length > MAX_LITERAL => {
-                    return Err(Fault::Failed(protocol(
-                        "the server announced a literal that is too large",
-                    )));
+                    return Err(Fault::Failed(
+                        self.out_of_step("the server announced a literal that is too large"),
+                    ));
                 }
                 Some(length) => {
                     self.literal_left = length;
@@ -504,9 +504,9 @@ impl Client {
             self.current.extend_from_slice(available);
             self.start = self.input.len();
             if self.current.len() - self.line_start > MAX_LINE {
-                return Err(Fault::Failed(protocol(
-                    "the server sent a line that is too long",
-                )));
+                return Err(Fault::Failed(
+                    self.out_of_step("the server sent a line that is too long"),
+                ));
             }
             self.fill()?;
         }
@@ -585,6 +585,19 @@ impl Client {
         }
     }
 
+    /// The error of an answer that was not read to its end or makes no
+    /// sense. What follows on the wire may be the rest of it, and a message
+    /// could then pass for the completion of a later command, so the
+    /// connection counts as lost.
+    fn out_of_step(&self, message: &str) -> RemoteError {
+        self.wire.abandon();
+        no_connection(message)
+    }
+
+    fn unreadable(&self) -> RemoteError {
+        self.out_of_step("the server sent an answer that cannot be read")
+    }
+
     /// The error of a connection the server closed, with the reason of the
     /// `BYE` it sent first, when it sent one.
     fn closed(&self) -> RemoteError {
@@ -632,10 +645,6 @@ impl Client {
     pub(crate) fn take_alerts(&mut self) -> Vec<String> {
         std::mem::take(&mut self.alerts)
     }
-}
-
-fn unreadable() -> RemoteError {
-    protocol("the server sent an answer that cannot be read")
 }
 
 /// The base64 data of a continuation request (`+ data`), decoded; empty for

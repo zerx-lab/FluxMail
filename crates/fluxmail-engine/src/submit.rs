@@ -193,7 +193,8 @@ pub fn smtp_final_reply<R, E>(
     }
 }
 
-/// Whether the SMTP session's failure leaves acceptance known to be absent.
+/// Whether the SMTP session's failure leaves acceptance known to be absent:
+/// every one does but an unconfirmed final handoff (see [`Submission::send`]).
 /// This does not override recipient checkpoints or decide when to retry.
 pub(crate) fn smtp_retry_safe(kind: RemoteErrorKind) -> bool {
     !matches!(kind, RemoteErrorKind::Unreachable)
@@ -211,7 +212,8 @@ pub(crate) fn smtp_retry_safe(kind: RemoteErrorKind) -> bool {
 /// [`OverQuota`](crate::RemoteErrorKind::OverQuota) leaves it ready
 /// for the next message.
 pub trait Submission: Send {
-    /// What the server accepts, as it announced after sign-in.
+    /// What the server accepts, as it announced after sign-in, and the limit
+    /// on recipients a failed [`send`](Self::send) has shown.
     fn features(&self) -> SubmissionFeatures;
 
     /// Sends `message` to `envelope`'s recipients. `message` is the whole
@@ -232,11 +234,25 @@ pub trait Submission: Send {
     /// sender or recipient it will not serve this login, [`Deferred`](crate::RemoteErrorKind::Deferred)
     /// for a temporary refusal, [`Protocol`](crate::RemoteErrorKind::Protocol)
     /// for any other final one. All of these mean the server did not take
-    /// the message, so sending it again is safe once the cause is gone.
-    /// [`Unreachable`](crate::RemoteErrorKind::Unreachable) covers a lost
-    /// connection or an unconfirmed final handoff. The caller must preserve
-    /// its in-flight checkpoint, since the server may have taken the message.
+    /// the message, so sending it again is safe once the cause is gone. A
+    /// connection lost before the server had the whole message is
+    /// [`Deferred`](crate::RemoteErrorKind::Deferred) too, and so is a 421
+    /// at any step: the server drops what it did not take.
+    /// [`Unreachable`](crate::RemoteErrorKind::Unreachable) is an unconfirmed
+    /// final handoff alone: the whole message went out and no complete reply
+    /// came back. The caller must preserve its in-flight checkpoint, since
+    /// the server may have taken the message.
     /// A successful call confirms the server's positive reply to the handoff.
+    ///
+    /// A server can take the first recipients and refuse all the others for
+    /// their number alone (452, RFC 5321 section 4.5.3.1.10) without having
+    /// announced a limit. The call fails with
+    /// [`Deferred`](crate::RemoteErrorKind::Deferred), nothing was sent, and
+    /// from then on this session's [`features`](Self::features) give the
+    /// number it took as
+    /// [`max_recipients`](SubmissionFeatures::max_recipients): the caller
+    /// connects again and sends groups of that size.
+    ///
     /// [`OverQuota`](crate::RemoteErrorKind::OverQuota) is a server whose
     /// storage is full, and [`Denied`](crate::RemoteErrorKind::Denied) one
     /// whose policy forbids this sender or message. A message over the
@@ -270,8 +286,8 @@ pub trait Submission: Send {
     }
 
     /// Ends the session from another thread: a call blocked on the network,
-    /// and every later one, fails with
-    /// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable) at once.
+    /// and every later one, fails at once as for a lost connection (see
+    /// [`send`](Self::send)).
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>>;
 
     /// Ends the session politely. Later calls to [`send`](Self::send) fail.
@@ -314,8 +330,10 @@ pub struct SubmissionFeatures {
     /// ENHANCEDSTATUSCODES (RFC 2034): the server's replies lead with an
     /// enhanced status code.
     pub enhanced_status_codes: bool,
-    /// LIMITS `RCPTMAX` (RFC 9422): the most recipients in one transaction;
-    /// `None` when the server states no limit. See [`group_len`](Self::group_len).
+    /// The most recipients in one transaction: LIMITS `RCPTMAX` (RFC 9422),
+    /// or how many the server took before it refused more (see
+    /// [`Submission::send`]); `None` when neither is known. See
+    /// [`group_len`](Self::group_len).
     pub max_recipients: Option<u32>,
     /// LIMITS `MAILMAX` (RFC 9422): the most transactions in one session;
     /// `None` when the server states no limit. A client that has reached it

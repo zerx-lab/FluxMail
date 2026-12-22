@@ -14,6 +14,7 @@
 //! for encrypting but trusts nothing by being held.
 
 mod agree;
+mod ber;
 pub(crate) mod cert;
 mod chain;
 mod enveloped;
@@ -27,15 +28,16 @@ mod signed;
 use cms::content_info::ContentInfo;
 use der::Decode;
 use fluxmail_engine::{
-    Authority, CryptoError, Fetch, KeyLookup, KeyMaterial, KeyQuery, Protect, Revocation,
-    StoredKey, Unprotected,
+    Authority, CertificateUsage, CryptoError, Fetch, KeyLookup, KeyMaterial, KeyQuery, Protect,
+    Revocation, StoredKey, Unprotected,
 };
 use fluxmail_proto::{CertificateInfo, CryptoScheme, MessageSecurity, Signature, SignatureStatus};
 
 use self::cert::{
-    Cert, Usage, certificates_in, chain_of, check_usable, material, parse_chain, parse_private,
+    Cert, Usage, allows, certificates_in, chain_of, check_usable, material, parse_chain,
+    parse_private,
 };
-use self::chain::{Anchor, Validation};
+use self::chain::{Anchor, Link, Validation};
 use self::enveloped::Recipient;
 use self::keys::{ID_AUTH_ENVELOPED_DATA, ID_ENVELOPED_DATA, ID_SIGNED_DATA};
 use self::signed::{Check, Signed, Signer};
@@ -74,6 +76,11 @@ pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, Crypto
             "inline protection is an OpenPGP convention: S/MIME wraps the entity".into(),
         ));
     }
+    if !request.hidden_to.is_empty() {
+        return Err(CryptoError::Unsupported(
+            "hiding a recipient: S/MIME names every certificate a message is encrypted to".into(),
+        ));
+    }
     let signer = request.sign.map(|key| load_signer(key, now)).transpose()?;
     let mut recipients: Vec<Cert> = Vec::new();
     for public in request.encrypt_to {
@@ -84,14 +91,6 @@ pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, Crypto
         if !recipients.iter().any(|known| known.der == leaf.der) {
             recipients.push(leaf);
         }
-    }
-    // The sent copy stays readable to its sender: her certificate is a
-    // recipient too, and must be able to receive like any other.
-    if let Some(leaf) = signer.as_ref().and_then(|signer| signer.chain.first())
-        && !recipients.is_empty()
-        && !recipients.iter().any(|known| known.der == leaf.der)
-    {
-        recipients.push(leaf.clone());
     }
     for recipient in &recipients {
         check_usable(recipient, Usage::Encrypt, now)?;
@@ -191,17 +190,31 @@ pub(crate) fn unprotect(
                 signature.body,
                 signature.header("content-transfer-encoding").as_deref(),
             );
-            let data = signed::parse(&der)?;
-            // What was signed, to the byte, or with the line endings or the
-            // trailing blanks a relay changed put back.
-            let mut candidates: Vec<Vec<u8>> = vec![(*content).to_vec()];
-            for variant in [mime::crlf(content), mime::canonicalize(content)] {
-                if !candidates.contains(&variant) {
-                    candidates.push(variant);
+            let (signature, learned) = match signed::parse(&der) {
+                Ok(data) => {
+                    // What was signed, to the byte, or with the line endings
+                    // or the trailing blanks a relay changed put back.
+                    let mut candidates: Vec<Vec<u8>> = vec![(*content).to_vec()];
+                    for variant in [mime::crlf(content), mime::canonicalize(content)] {
+                        if !candidates.contains(&variant) {
+                            candidates.push(variant);
+                        }
+                    }
+                    let candidates: Vec<&[u8]> = candidates.iter().map(Vec::as_slice).collect();
+                    judge(&data, &candidates, sender, keys, now, cache)?
                 }
-            }
-            let candidates: Vec<&[u8]> = candidates.iter().map(Vec::as_slice).collect();
-            let (signature, learned) = judge(&data, &candidates, sender, keys, now, cache)?;
+                // The content is there to read whatever became of its
+                // signature.
+                Err(error) => (
+                    Signature {
+                        status: SignatureStatus::Invalid,
+                        signer: None,
+                        fingerprint: None,
+                        note: Some(format!("the signature is unreadable: {error}")),
+                    },
+                    None,
+                ),
+            };
             Ok(Some(Unprotected {
                 security: MessageSecurity {
                     scheme: CryptoScheme::Smime,
@@ -218,6 +231,7 @@ pub(crate) fn unprotect(
                 entity.body,
                 entity.header("content-transfer-encoding").as_deref(),
             );
+            let der = ber::to_der(&der)?;
             let kind = ContentInfo::from_der(&der)
                 .map_err(|error| CryptoError::Malformed(error.to_string()))?
                 .content_type;
@@ -225,7 +239,7 @@ pub(crate) fn unprotect(
                 return decrypt(&der, keys).map(Some);
             }
             if kind == ID_SIGNED_DATA {
-                let data = signed::parse(&der)?;
+                let data = signed::decode(&der)?;
                 let Some(content) = signed::content(&data) else {
                     // Certificates only (RFC 8551 section 3.7): no message.
                     return Ok(None);
@@ -371,7 +385,14 @@ fn judge(
             status
         }
     };
+    // Only a certificate for the sender is of use to write back to them.
     let learned = if verified
+        && sender.is_some_and(|sender| {
+            summary
+                .addresses
+                .iter()
+                .any(|address| address.eq_ignore_ascii_case(sender))
+        })
         && !held.iter().any(|known| known.der == cert.der)
         && keys
             .find(
@@ -411,6 +432,91 @@ struct Signing<'a> {
     now: i64,
 }
 
+/// Why a certificate is trusted for an address, or that it is not.
+enum Trust {
+    /// The person trusted that very certificate for the address.
+    Person,
+    /// It chains to an authority through these; none was asked whether it
+    /// revoked the one below.
+    Authority(Vec<Link>),
+    /// Nothing vouches for it: why.
+    Nobody(String),
+}
+
+/// Whether `cert` is trusted for `address` (lowercase) at `at`. `pool` holds
+/// what may stand between it and an authority. Revocation is not asked for.
+fn trust_of(
+    cert: &Cert,
+    pool: &[Cert],
+    address: &str,
+    at: i64,
+    keys: &dyn KeyLookup,
+    cache: &Cache,
+    now: i64,
+) -> Result<Trust, CryptoError> {
+    let trust = keys.trust()?;
+    let fingerprint = cert.fingerprint();
+    if trust.certificates.iter().any(|trusted| {
+        trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)
+            && trusted.address.eq_ignore_ascii_case(address)
+    }) {
+        return Ok(Trust::Person);
+    }
+    let added = added_authorities(&trust.authorities);
+    let validation = Validation {
+        pool,
+        anchors: [&added, roots::system()],
+        at,
+        address,
+    };
+    let links = validation.chain(cert, &mut |cert| issuers_of(cert, keys, cache, now));
+    Ok(links.map_or_else(Trust::Nobody, Trust::Authority))
+}
+
+/// Whether the certificate at the head of `public` is trusted for `address`
+/// now.
+pub(crate) fn certificate_trusted(
+    public: &[u8],
+    address: &str,
+    keys: &dyn KeyLookup,
+    now: i64,
+    cache: &Cache,
+) -> Result<bool, CryptoError> {
+    let chain = parse_chain(public)?;
+    let (leaf, issuers) = chain
+        .split_first()
+        .ok_or_else(|| CryptoError::Malformed("no certificate".into()))?;
+    let address = address.to_lowercase();
+    Ok(
+        match trust_of(leaf, issuers, &address, now, keys, cache, now)? {
+            Trust::Person | Trust::Authority(_) => true,
+            Trust::Nobody(why) => {
+                // Without the address: it may be a `Bcc` recipient's.
+                log::info!("a certificate held for an address is not trusted: {why}");
+                false
+            }
+        },
+    )
+}
+
+/// What the certificate at the head of `public` may be used for.
+pub(crate) fn certificate_usage(public: &[u8]) -> Result<CertificateUsage, CryptoError> {
+    let chain = parse_chain(public)?;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| CryptoError::Malformed("no certificate".into()))?;
+    let key = match leaf.public_key() {
+        Ok(key) => key,
+        // A key of a kind this build does not use serves no purpose here.
+        Err(CryptoError::Unsupported(_)) => return Ok(CertificateUsage::default()),
+        Err(error) => return Err(error),
+    };
+    Ok(CertificateUsage {
+        sign: allows(leaf, &key, Usage::Sign),
+        encrypt: allows(leaf, &key, Usage::Encrypt),
+    })
+}
+
 /// What a signature that verifies is worth, and why when it is not valid
 /// (or what could not be checked when it is). Holding the certificate does
 /// not trust it: it is valid when the person trusted that certificate for
@@ -427,29 +533,24 @@ fn trust_in(
             Some("the message names no sender to check the certificate against".into()),
         ));
     };
-    let trust = keys.trust()?;
-    let fingerprint = signing.cert.fingerprint();
-    if trust.certificates.iter().any(|trusted| {
-        trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)
-            && trusted.address.eq_ignore_ascii_case(&address)
-    }) {
-        return Ok((
-            SignatureStatus::Valid,
-            Some(format!("you trust this certificate for {address}")),
-        ));
-    }
-    let added = added_authorities(&trust.authorities);
-    let validation = Validation {
-        pool: signing.pool,
-        anchors: [&added, roots::system()],
-        at: signing.at,
-        address: &address,
-    };
     let now = signing.now;
-    let links = validation.chain(signing.cert, &mut |cert| issuers_of(cert, keys, cache, now));
-    let links = match links {
-        Ok(links) => links,
-        Err(reason) => return Ok((SignatureStatus::Untrusted, Some(reason))),
+    let links = match trust_of(
+        signing.cert,
+        signing.pool,
+        &address,
+        signing.at,
+        keys,
+        cache,
+        now,
+    )? {
+        Trust::Person => {
+            return Ok((
+                SignatureStatus::Valid,
+                Some(format!("you trust this certificate for {address}")),
+            ));
+        }
+        Trust::Authority(links) => links,
+        Trust::Nobody(reason) => return Ok((SignatureStatus::Untrusted, Some(reason))),
     };
     Ok(match revocation::check(&links, keys, cache, now) {
         Revocation::Good => (SignatureStatus::Valid, None),

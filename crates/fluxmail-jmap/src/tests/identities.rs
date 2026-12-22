@@ -292,7 +292,7 @@ fn a_refused_or_vanished_identity_reports_what_the_server_said() {
 
     fake.with(|model| model.config.refuse_identity_set = Some("forbidden"));
     let refused = session.update_identity(&edited(Some("i1"))).unwrap_err();
-    assert_eq!(refused.kind, RemoteErrorKind::Protocol);
+    assert_eq!(refused.kind, RemoteErrorKind::Denied);
     assert!(refused.message.contains("forbidden"), "{}", refused.message);
     fake.with(|model| assert_eq!(model.identities["i1"].name, "Ada"));
 }
@@ -370,7 +370,7 @@ fn an_identity_made_here_is_deleted_and_one_the_server_keeps_is_not() {
     session.destroy_identity(&id).unwrap();
 
     let kept = session.destroy_identity("i1").unwrap_err();
-    assert_eq!(kept.kind, RemoteErrorKind::Protocol);
+    assert_eq!(kept.kind, RemoteErrorKind::Denied);
     assert!(kept.message.contains("forbidden"), "{}", kept.message);
     assert_eq!(fake.with(|model| model.identities.len()), 1);
 }

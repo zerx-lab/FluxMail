@@ -16,7 +16,7 @@ use crate::driver::credentials;
 use crate::idle::IdleStop;
 use crate::shared::Ctx;
 use crate::worker::publish_alerts;
-use crate::{Error, IdleOutcome, Login, MailSession, RemoteError};
+use crate::{Credential, Error, IdleOutcome, Login, MailSession, RemoteError};
 
 /// One connection's worth of listening: from login until it fails or the
 /// listener is stopped. `Ok` also when there is no inbox to listen on yet.
@@ -34,17 +34,17 @@ pub(crate) fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
         log::debug!("account {id}: no inbox to listen on yet");
         return Ok(());
     };
-    let secret = credentials::resolve(ctx.shared, id, &imap.auth, None)?;
-    let connect = || {
+    let login = |credential: Credential<'_>| {
         ctx.shared.connector.connect(
             &imap.incoming,
             &Login {
                 username: &imap.username,
-                credential: secret.credential(),
+                credential,
             },
         )
     };
-    let mut session = connect()?;
+    let (mut session, secret) = credentials::sign_in(ctx.shared, id, &imap.auth, login)?;
+    let connect = || login(secret.credential());
     publish_alerts(ctx, session.take_alerts());
     if !stop.attach(session.interrupter()) {
         session.logout();
@@ -82,6 +82,18 @@ fn inbox(ctx: &Ctx<'_>) -> Result<Option<Inbox>, Error> {
 /// Opens a logged-in session, again and again.
 type Connect<'a> = &'a (dyn Fn() -> Result<Box<dyn MailSession>, RemoteError> + Sync);
 
+/// Notes on `stop` that a wait begun at `since` held: the server ended it
+/// in order, or the connection was lost only after the first retry wait's
+/// worth of time. One that drops the connection as soon as it is asked to
+/// wait does so every time, however well the login went.
+fn note_wait(ctx: &Ctx<'_>, stop: &IdleStop, since: i64, answered: bool) {
+    let lasted = ctx.shared.clock.now().saturating_sub(since);
+    let lasted = Duration::from_secs(u64::try_from(lasted).unwrap_or(0));
+    if answered || lasted >= ctx.shared.options.retry_base {
+        stop.wait_held();
+    }
+}
+
 /// Waits in IDLE on the inbox; the other mailboxes wait for the worker's
 /// rounds, or for the listeners of [`idled_on_all`].
 fn idled(
@@ -95,7 +107,9 @@ fn idled(
     // announced by nobody: have the worker look once more.
     ctx.shared.request_mailbox(ctx.account, inbox.id);
     while !stop.is_stopped() {
+        let since = ctx.shared.clock.now();
         let outcome = session.idle(ctx.shared.options.idle_timeout);
+        note_wait(ctx, stop, since, outcome.is_ok());
         publish_alerts(ctx, session.take_alerts());
         if outcome? == IdleOutcome::Changed {
             ctx.shared.request_mailbox(ctx.account, inbox.id);
@@ -248,7 +262,9 @@ fn notified(
         } else {
             ctx.shared.options.idle_timeout
         };
+        let since = ctx.shared.clock.now();
         let news = session.wait_changes(timeout);
+        note_wait(ctx, stop, since, news.is_ok());
         publish_alerts(ctx, session.take_alerts());
         let news = news?;
         let quiet = news.is_empty();

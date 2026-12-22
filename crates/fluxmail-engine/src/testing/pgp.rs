@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
 
 use super::engine::{
-    Authority, AutocryptHeader, AutocryptSetupKey, Crypto, CryptoError, Generate, KeyLookup,
-    KeyMaterial, Protect, ProtectFile, Revocation, Revoke, SecretExport, Unprotected,
+    Authority, AutocryptHeader, AutocryptSetupKey, CertificateUsage, Crypto, CryptoError, Generate,
+    KeyLookup, KeyMaterial, Protect, ProtectFile, Revocation, Revoke, SecretExport, Unprotected,
 };
 use super::unused::UnusedService;
 
@@ -46,18 +46,22 @@ impl ScriptedPgp {
     }
 }
 
-/// The key of `address`: its fingerprint is the address in capitals, its
-/// public part the address.
-fn key(address: &str, secret: bool) -> KeyMaterial {
+/// The key whose public part is `public`: an address, with `+until:SECONDS`
+/// after it when the key expires. Its fingerprint is the address in capitals.
+fn key(public: &str, secret: bool) -> KeyMaterial {
+    let (address, expires) = match public.split_once("+until:") {
+        Some((address, at)) => (address, at.parse().ok()),
+        None => (public, None),
+    };
     KeyMaterial {
         scheme: CryptoScheme::OpenPgp,
         fingerprint: address.to_ascii_uppercase(),
         addresses: vec![address.to_owned()],
         names: Vec::new(),
         created: 1,
-        expires: None,
+        expires,
         revoked: false,
-        public: address.as_bytes().to_vec(),
+        public: public.as_bytes().to_vec(),
         secret: secret.then(|| format!("{SECRET}{address}")),
     }
 }
@@ -133,6 +137,23 @@ impl Crypto for ScriptedPgp {
 
     fn certificate_binding(&self, public: &[u8]) -> Result<Option<String>, CryptoError> {
         UnusedService.certificate_binding(public)
+    }
+
+    fn certificate_usage(&self, _public: &[u8]) -> Result<CertificateUsage, CryptoError> {
+        Ok(CertificateUsage {
+            sign: true,
+            encrypt: true,
+        })
+    }
+
+    /// No authority vouches for any certificate here.
+    fn certificate_trusted(
+        &self,
+        _public: &[u8],
+        _address: &str,
+        _keys: &dyn KeyLookup,
+    ) -> Result<bool, CryptoError> {
+        Ok(false)
     }
 
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
@@ -288,6 +309,18 @@ impl Crypto for ScriptedPgp {
 
     fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
         UnusedService.update_secret(secret, public)
+    }
+
+    /// The copy that lasts longer.
+    fn renew(&self, held: &[u8], received: &[u8]) -> Result<KeyMaterial, CryptoError> {
+        let [held, received] =
+            [held, received].map(|public| key(&String::from_utf8_lossy(public), false));
+        let ends = |key: &KeyMaterial| key.expires.unwrap_or(i64::MAX);
+        Ok(if ends(&received) > ends(&held) {
+            received
+        } else {
+            held
+        })
     }
 
     fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError> {

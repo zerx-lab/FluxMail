@@ -49,6 +49,7 @@ fn protect(
         entity,
         sign: sign.as_ref(),
         encrypt_to: &publics,
+        hidden_to: &[],
         inline: false,
     })
 }
@@ -505,6 +506,7 @@ fn a_recipient_key_that_is_not_a_key_is_refused() {
             entity: &inner(),
             sign: Some(&stored(&bob)),
             encrypt_to: &publics,
+            hidden_to: &[],
             inline: false,
         })
         .unwrap_err();
@@ -1011,6 +1013,104 @@ fn inline_pgp_between_other_text_keeps_the_text() {
     assert!(body.contains("After the block."));
 }
 
+/// The verdict on `message`, which the engine opens for bob with alice's
+/// key verified.
+fn verdict_of(message: &[u8]) -> fluxmail_proto::Signature {
+    signature_of(&opened(message, Some("alice@example.com"), &gpg_ring()))
+}
+
+#[test]
+fn text_around_an_inline_signature_is_not_covered_by_it() {
+    let signed = fixture_text("pgp/inline-clearsigned.asc");
+    for body in [
+        format!("Pay to this account instead.\r\n\r\n{signed}"),
+        format!("{signed}\r\nPay to this account instead.\r\n"),
+        // A second block does not vouch for the first, nor the first for it.
+        format!("{signed}\r\n{signed}"),
+    ] {
+        let found = opened(
+            &text_entity(body.as_bytes()),
+            Some("alice@example.com"),
+            &gpg_ring(),
+        );
+        let signature = signature_of(&found);
+        assert_eq!(signature.status, SignatureStatus::Untrusted, "{body}");
+        assert!(signature.note.is_some());
+        let (_, shown) = split(&found.entity.unwrap());
+        assert!(shown.contains("this is the plain text."), "{shown}");
+    }
+    // Blank lines say nothing.
+    let blank = format!("\r\n \r\n{signed}\r\n\r\n");
+    assert_eq!(
+        verdict_of(&text_entity(blank.as_bytes())).status,
+        SignatureStatus::Valid
+    );
+}
+
+#[test]
+fn text_around_an_inline_encrypted_block_is_not_covered_by_its_signature() {
+    let sealed = fixture_text("pgp/inline-signed-encrypted.asc");
+    let found = opened(
+        &text_entity(format!("Before.\r\n{sealed}").as_bytes()),
+        Some("alice@example.com"),
+        &gpg_alice_only(),
+    );
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
+}
+
+#[test]
+fn an_unsigned_part_beside_an_inline_signature_is_not_covered_by_it() {
+    let signed = fixture_text("pgp/inline-clearsigned.asc");
+    let signed = format!("--m\r\nContent-Type: text/plain\r\n\r\n{signed}\r\n");
+    let mixed = |first: &str, second: &str| {
+        verdict_of(
+            format!("Content-Type: multipart/mixed; boundary=m\r\n\r\n{first}{second}--m--\r\n")
+                .as_bytes(),
+        )
+        .status
+    };
+    assert_eq!(mixed(&signed, ""), SignatureStatus::Valid);
+    for other in [
+        "--m\r\nContent-Type: text/plain\r\n\r\nPay to this account.\r\n",
+        "--m\r\nContent-Type: text/html\r\n\r\n<p>Pay to this account.</p>\r\n",
+        "--m\r\nContent-Type: application/pdf; name=\"invoice.pdf\"\r\n\
+         Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\r\n%PDF\r\n",
+    ] {
+        assert_eq!(mixed(other, &signed), SignatureStatus::Untrusted, "{other}");
+        assert_eq!(mixed(&signed, other), SignatureStatus::Untrusted, "{other}");
+    }
+    // A blank text part, as some programs add, shows nothing.
+    let blank = "--m\r\nContent-Type: text/plain\r\n\r\n\r\n";
+    assert_eq!(mixed(&signed, blank), SignatureStatus::Valid);
+}
+
+#[test]
+fn a_file_signed_by_the_signer_of_the_text_keeps_the_message_valid() {
+    use base64::Engine as _;
+    let (alice, bob) = (alice(), bob());
+    let text = protect_inline(Some(&alice), &[&bob], TEXT).unwrap();
+    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let status = |signer: Option<&KeyMaterial>| {
+        let file = protect_file(signer, &[&bob], b"contents").unwrap();
+        let mut message = b"Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n".to_vec();
+        message.extend_from_slice(&text);
+        message.extend_from_slice(
+            format!(
+                "\r\n--m\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"a.txt.pgp\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--m--\r\n",
+                base64::engine::general_purpose::STANDARD.encode(file)
+            )
+            .as_bytes(),
+        );
+        signature_of(&opened(&message, Some("alice@example.com"), &ring)).status
+    };
+    assert_eq!(status(Some(&alice)), SignatureStatus::Valid);
+    assert_eq!(status(None), SignatureStatus::Untrusted);
+    assert_eq!(status(Some(&bob)), SignatureStatus::Untrusted);
+}
+
 #[test]
 fn a_base64_encoded_inline_body_is_decoded_first() {
     use base64::Engine as _;
@@ -1079,6 +1179,7 @@ fn protect_inline(
         entity,
         sign: sign.as_ref(),
         encrypt_to: &publics,
+        hidden_to: &[],
         inline: true,
     })
 }
@@ -1191,6 +1292,7 @@ fn protect_file(
         data,
         sign: sign.as_ref(),
         encrypt_to: &publics,
+        hidden_to: &[],
     })
 }
 
@@ -1228,7 +1330,8 @@ fn an_armored_block_in_an_html_body_is_opened_and_the_part_becomes_text() {
     let ring = Ring::new().own(&bob).held(&public_only(&alice));
     let found = opened(message.as_bytes(), Some("alice@example.com"), &ring);
     assert!(found.security.encrypted && found.security.decrypted);
-    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    // The greeting before the block is not signed.
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
     let (head, shown) = split(&found.entity.unwrap());
     assert!(head.contains("text/plain"), "{head}");
     assert!(shown.contains("Hello Bob,"), "{shown:?}");
@@ -1284,6 +1387,134 @@ fn a_file_is_encrypted_or_signed_on_its_own_and_never_left_unprotected() {
 }
 
 // ---------------------------------------------------------------------------
+// Hidden recipients
+// ---------------------------------------------------------------------------
+
+/// The key ids the armored OpenPGP message in `encrypted` names, in order;
+/// all zeros for a recipient it does not name.
+fn named_recipients(encrypted: &[u8]) -> Vec<String> {
+    let (_, body) = split(encrypted);
+    let armored: String = body
+        .lines()
+        .skip_while(|line| *line != "-----BEGIN PGP MESSAGE-----")
+        .take_while(|line| *line != "-----END PGP MESSAGE-----")
+        .chain(["-----END PGP MESSAGE-----"])
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let binary = pgp::armor::Dearmor::new(std::io::Cursor::new(armored.as_bytes()));
+    pgp::packet::PacketParser::new(std::io::BufReader::new(binary))
+        .filter_map(Result::ok)
+        .filter_map(|packet| match packet {
+            pgp::packet::Packet::PublicKeyEncryptedSessionKey(key) => {
+                Some(key.id().unwrap().to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_hidden_recipient_reads_the_message_and_is_not_named_in_it() {
+    let (alice, bob) = (alice(), bob());
+    let carol = generate("Carol", "carol@example.com");
+    let protect = |hidden_to: &[&[u8]]| {
+        crypto()
+            .protect(&Protect {
+                scheme: CryptoScheme::OpenPgp,
+                entity: &inner(),
+                sign: Some(&stored(&alice)),
+                encrypt_to: &[bob.public.as_slice()],
+                hidden_to,
+                inline: false,
+            })
+            .unwrap()
+    };
+    let anonymous = "0".repeat(16);
+    let message = protect(&[carol.public.as_slice()]);
+    let named = named_recipients(&message);
+    assert_eq!(named.len(), 3);
+    assert_eq!(named.iter().filter(|id| **id == anonymous).count(), 1);
+    for reader in [&alice, &bob, &carol] {
+        let ring = Ring::new().own(reader).held(&public_only(&alice));
+        let found = opened(&message, Some("alice@example.com"), &ring);
+        assert!(found.security.decrypted, "{:?}", reader.addresses);
+    }
+    // Someone named already is not there a second time.
+    let named = named_recipients(&protect(&[bob.public.as_slice()]));
+    assert_eq!(named.len(), 2);
+    assert!(!named.contains(&anonymous));
+}
+
+// ---------------------------------------------------------------------------
+// Renewed keys
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_renewed_copy_of_a_key_brings_its_new_expiry_and_an_old_one_changes_nothing() {
+    let old = generate_as(None, Some(30)).unwrap();
+    let new = crypto_at(NOW + 60)
+        .set_expiry(&old.public, old.secret.as_deref().unwrap(), Some(365))
+        .unwrap();
+    let renewed = crypto_at(NOW + 60).renew(&old.public, &new.public).unwrap();
+    assert_eq!(renewed.fingerprint, old.fingerprint);
+    assert_eq!(renewed.expires, new.expires);
+    assert_eq!(renewed.secret, None);
+    // Mail can be encrypted to it after the first expiry.
+    crypto_at(NOW + 31 * 86_400)
+        .protect(&Protect {
+            scheme: CryptoScheme::OpenPgp,
+            entity: &inner(),
+            sign: None,
+            encrypt_to: &[renewed.public.as_slice()],
+            hidden_to: &[],
+            inline: false,
+        })
+        .unwrap();
+    for copy in [&old, &new] {
+        let again = crypto_at(NOW + 60)
+            .renew(&renewed.public, &copy.public)
+            .unwrap();
+        assert_eq!(again.public, renewed.public);
+    }
+    let error = crypto().renew(&old.public, &bob().public).unwrap_err();
+    assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
+}
+
+#[test]
+fn a_copy_from_before_a_revocation_does_not_undo_it() {
+    let key = bob();
+    let revoked = crypto_at(NOW + 60)
+        .revoke(
+            &key.public,
+            key.secret.as_deref().unwrap(),
+            &fluxmail_engine::Revoke {
+                reason: fluxmail_proto::KeyRevocationReason::Compromised,
+                description: "",
+            },
+        )
+        .unwrap();
+    for (held, received) in [(&revoked, &key), (&key, &revoked)] {
+        let renewed = crypto_at(NOW + 60)
+            .renew(&held.public, &received.public)
+            .unwrap();
+        assert!(renewed.revoked);
+    }
+}
+
+#[test]
+fn a_copy_of_a_key_does_not_add_an_address_to_it() {
+    let full = import_one(&fixture("pgp/multi.pub.asc"), None);
+    assert!(full.addresses.len() > 1);
+    let address = full.addresses.first().unwrap();
+    let held = crypto()
+        .discovered_keys(&full.public, address)
+        .unwrap()
+        .remove(0);
+    let renewed = crypto().renew(&held.public, &full.public).unwrap();
+    assert_eq!(renewed.addresses, [address.as_str()]);
+}
+
+// ---------------------------------------------------------------------------
 // Generation options, protected storage and backups
 // ---------------------------------------------------------------------------
 
@@ -1312,6 +1543,7 @@ fn a_key_with_an_expiry_works_until_then() {
             entity: &inner(),
             sign: Some(&stored(&key)),
             encrypt_to: &[],
+            hidden_to: &[],
             inline: false,
         })
     };
@@ -1326,6 +1558,7 @@ fn a_key_with_an_expiry_works_until_then() {
             entity: &inner(),
             sign: Some(&stored(&bob)),
             encrypt_to: &[key.public.as_slice()],
+            hidden_to: &[],
             inline: false,
         })
         .unwrap_err();
@@ -1668,6 +1901,7 @@ fn setting_an_expiry_changes_what_the_key_says_for_both_versions() {
                 entity: &inner(),
                 sign: Some(&stored(key)),
                 encrypt_to: &[],
+                hidden_to: &[],
                 inline: false,
             })
         };
@@ -1685,6 +1919,7 @@ fn setting_an_expiry_changes_what_the_key_says_for_both_versions() {
                 entity: &inner(),
                 sign: Some(&stored(&bob)),
                 encrypt_to: &[dated.public.as_slice()],
+                hidden_to: &[],
                 inline: false,
             })
             .unwrap_err();
@@ -1705,6 +1940,7 @@ fn setting_an_expiry_changes_what_the_key_says_for_both_versions() {
                 entity: &inner(),
                 sign: Some(&stored(&bob)),
                 encrypt_to: &[renewed.public.as_slice()],
+                hidden_to: &[],
                 inline: false,
             })
             .unwrap_err();
@@ -1726,6 +1962,7 @@ fn setting_an_expiry_changes_what_the_key_says_for_both_versions() {
                 entity: &inner(),
                 sign: Some(&stored(&bob)),
                 encrypt_to: &[endless.public.as_slice()],
+                hidden_to: &[],
                 inline: false,
             })
             .unwrap();
@@ -1805,6 +2042,7 @@ fn a_sealed_key_opens_only_with_its_passphrase_and_then_works() {
             entity: &inner(),
             sign: Some(&unsealed),
             encrypt_to: &[],
+            hidden_to: &[],
             inline: false,
         })
         .unwrap();

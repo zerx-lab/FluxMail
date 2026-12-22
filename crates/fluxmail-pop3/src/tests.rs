@@ -718,6 +718,16 @@ fn refusals_map_to_the_kind_that_says_what_helps() {
         ),
         ("-ERR sorry\r\n", RemoteErrorKind::Rejected, None),
         (
+            "-ERR maildrop already locked\r\n",
+            RemoteErrorKind::Unreachable,
+            minute,
+        ),
+        (
+            "-ERR unable to lock maildrop\r\n",
+            RemoteErrorKind::Unreachable,
+            minute,
+        ),
+        (
             "-ERR [IN-USE] mailbox locked\r\n",
             RemoteErrorKind::Unreachable,
             minute,
@@ -750,6 +760,28 @@ fn refusals_map_to_the_kind_that_says_what_helps() {
         let error = failure(result);
         assert_eq!(error.kind, kind, "{reply}");
         assert_eq!(error.retry_after, retry_after, "{reply}");
+        server.finish();
+    }
+}
+
+#[test]
+fn with_auth_resp_code_only_the_auth_code_blames_the_credentials() {
+    for (reply, kind) in [
+        (
+            "-ERR [AUTH] invalid password\r\n",
+            RemoteErrorKind::Rejected,
+        ),
+        ("-ERR internal error\r\n", RemoteErrorKind::Protocol),
+    ] {
+        let steps = join(vec![
+            vec![send(READY)],
+            capa("USER\r\nAUTH-RESP-CODE\r\n"),
+            talk(&format!("USER {USER}"), "+OK\r\n"),
+            talk(&format!("PASS {PASSWORD}"), reply),
+            vec![expect("QUIT")],
+        ]);
+        let (server, result) = connect_with(|_| steps, &password_login());
+        assert_eq!(failure(result).kind, kind, "{reply}");
         server.finish();
     }
 }
@@ -864,6 +896,24 @@ fn list_merges_uidl_and_list_after_one_pipelined_write() {
         session.list().unwrap(),
         [entry(1, "aaa", 100), entry(2, "bbb", 2048)]
     );
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn list_skips_what_follows_the_size_but_a_uidl_line_has_nothing_more() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n1 aaa\r\n.\r\n+OK\r\n1 120 extra words\r\n.\r\n"),
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n1 aaa extra\r\n.\r\n+OK\r\n1 120\r\n.\r\n"),
+    ]);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.list().unwrap(), [entry(1, "aaa", 120)]);
+    assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
     drop(session);
     server.finish();
 }

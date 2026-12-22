@@ -10,7 +10,7 @@ use fluxmail_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::Engine;
+use super::{Engine, outgoing};
 use crate::shared::Shared;
 use crate::{
     AuthError, AuthErrorKind, ClientRegistration, DevicePoll, Error, Grant, Interrupt,
@@ -72,6 +72,30 @@ struct AccessTokens {
     /// secret) it was issued by, so a token never outlives a change of
     /// provider.
     tokens: HashMap<TokenPurpose, (OAuthProvider, Token)>,
+    /// A grant whose refresh token was rotated, in the form the secret store
+    /// keeps it, while the store does not take it. The provider no longer
+    /// honours the one in the store, so this one counts.
+    unsaved: Option<String>,
+}
+
+impl AccessTokens {
+    /// Hands the secret store the rotated grant it did not take yet. When it
+    /// refuses again (it is locked, say) the grant stays here for the next
+    /// call: the tokens are good either way.
+    fn save_rotated(&mut self, shared: &Shared, account: AccountId) {
+        let Some(secret) = &self.unsaved else {
+            return;
+        };
+        match shared
+            .secrets
+            .set(SecretSlot::OAuthRefresh(account), secret)
+        {
+            Ok(()) => self.unsaved = None,
+            Err(error) => {
+                log::warn!("cannot save the renewed OAuth grant of account {account} yet: {error}");
+            }
+        }
+    }
 }
 
 struct Attempt {
@@ -162,21 +186,15 @@ impl Engine {
         &self,
         account: AccountId,
         provider: OAuthProvider,
+        settings: Option<&ServerSettings>,
     ) -> Result<(), Error> {
-        let (address, purpose) = self.sign_in_target(account, &provider)?;
-        let (provider, begin) = match self.with_client(account, provider.clone()) {
-            Ok(registered) => {
-                let begin = self
-                    .shared
-                    .authorizer
-                    .begin(&registered, purpose, Some(address.as_str()))
-                    .map(Flow::Browser)
-                    .map_err(Error::from);
-                (registered, begin)
-            }
-            Err(error) => (provider, Err(error)),
-        };
-        self.sign_in(account, provider, purpose, begin)
+        let (address, purpose) = self.sign_in_target(account, &provider, settings)?;
+        self.sign_in(account, provider, purpose, |provider| {
+            self.shared
+                .authorizer
+                .begin(provider, purpose, Some(address.as_str()))
+                .map(Flow::Browser)
+        })
     }
 
     /// [`Command::AuthorizeWithDeviceCode`](fluxmail_proto::Command::AuthorizeWithDeviceCode).
@@ -184,21 +202,15 @@ impl Engine {
         &self,
         account: AccountId,
         provider: OAuthProvider,
+        settings: Option<&ServerSettings>,
     ) -> Result<(), Error> {
-        let (_, purpose) = self.sign_in_target(account, &provider)?;
-        let (provider, begin) = match self.with_client(account, provider.clone()) {
-            Ok(registered) => {
-                let begin = self
-                    .shared
-                    .authorizer
-                    .begin_device(&registered, purpose)
-                    .map(Flow::Device)
-                    .map_err(Error::from);
-                (registered, begin)
-            }
-            Err(error) => (provider, Err(error)),
-        };
-        self.sign_in(account, provider, purpose, begin)
+        let (_, purpose) = self.sign_in_target(account, &provider, settings)?;
+        self.sign_in(account, provider, purpose, |provider| {
+            self.shared
+                .authorizer
+                .begin_device(provider, purpose)
+                .map(Flow::Device)
+        })
     }
 
     /// [`Query::DiscoverOAuth`](fluxmail_proto::Query::DiscoverOAuth).
@@ -325,18 +337,20 @@ impl Engine {
         Ok(())
     }
 
-    /// The account's address and what its new access tokens are for.
+    /// The account's address and what its new access tokens are for: the
+    /// `settings` it is about to get, else those it has.
     fn sign_in_target(
         &self,
         account: AccountId,
         provider: &OAuthProvider,
+        settings: Option<&ServerSettings>,
     ) -> Result<(String, TokenPurpose), Error> {
         let row = self
             .shared
             .lock()?
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
-        let purpose = match (provider, row.settings.as_ref()) {
+        let purpose = match (provider, settings.or(row.settings.as_ref())) {
             (OAuthProvider::Microsoft, None | Some(ServerSettings::Graph(_))) => {
                 TokenPurpose::Graph
             }
@@ -352,16 +366,41 @@ impl Engine {
         Ok((row.address.as_str().to_owned(), purpose))
     }
 
-    /// Runs a sign-in `begin` started (without the storage lock, as it may
-    /// reach the network) on a thread of its own, and announces it. The
-    /// result is an event either way.
+    /// Ends the sign-in of `account` that is under way, if any.
+    fn supersede(&self, account: AccountId) -> Result<(), Error> {
+        let previous = self
+            .shared
+            .oauth_state
+            .pending
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .remove(&account);
+        if let Some(previous) = previous {
+            previous.stop.interrupt();
+        }
+        Ok(())
+    }
+
+    /// Starts a sign-in with `begin` (without the storage lock, as it may
+    /// reach the network), runs it on a thread of its own, and announces it.
+    /// The result is an event either way.
     fn sign_in(
         &self,
         account: AccountId,
         provider: OAuthProvider,
         purpose: TokenPurpose,
-        begin: Result<Flow, Error>,
+        begin: impl FnOnce(&OAuthProvider) -> Result<Flow, AuthError>,
     ) -> Result<(), Error> {
+        let (provider, begin) = match self.with_client(account, provider.clone()) {
+            Ok(registered) => {
+                // The sign-in this one replaces may listen on the one port
+                // the provider redirects to: interrupting it frees the port.
+                self.supersede(account)?;
+                let begin = begin(&registered).map_err(Error::from);
+                (registered, begin)
+            }
+            Err(error) => (provider, Err(error)),
+        };
         let tokens = self.shared.oauth_state.tokens(account)?;
         let _serial = tokens.lock().map_err(|_| Error::Poisoned)?;
         let mut pending = self
@@ -494,7 +533,15 @@ fn await_browser(
     let mut remaining = BROWSER_TIMEOUT;
     loop {
         if let Ok(callback) = incoming.try_recv() {
-            return (grant.complete(&callback.url), Some(callback.reply));
+            match grant.complete(&callback.url) {
+                // Not this sign-in's answer: only the one who sent it hears
+                // of it, and the right one may still come.
+                Err(error) if grant.is_open() => {
+                    callback.reply.send(Err(error.into())).ok();
+                    continue;
+                }
+                result => return (result, Some(callback.reply)),
+            }
         }
         let interval = remaining.min(CALLBACK_INTERVAL);
         let result = grant.wait(interval);
@@ -555,21 +602,26 @@ fn finish(
         .ok_or(Error::AccountNotFound(account))?;
     let result = result.map_err(Error::from).and_then(|grant| {
         require_account_identity(provider, grant.email.as_deref(), row.address.as_str())?;
-        keep_refresh(&shared, account, provider, &grant.refresh_token)?;
-        tokens.tokens.clear();
+        let secret = grant_secret(provider, &grant.refresh_token)?;
+        shared
+            .secrets
+            .set(SecretSlot::OAuthRefresh(account), &secret)?;
+        // Nothing of the grant this one replaces may outlive it.
+        *tokens = AccessTokens::default();
         tokens.tokens.insert(
             purpose,
             (provider.without_secret().into_owned(), grant.token),
         );
         Ok(())
     });
-    let storage = shared.lock()?;
+    let mut storage = shared.lock()?;
     let reconnect = result.is_ok()
         && row.settings.is_some_and(|settings| {
             matches!(settings.auth(), Auth::OAuth2(current) if same_grant(&current, provider))
         });
     authorization_result(&storage, account, provider, result)?;
     if reconnect {
+        outgoing::resume_accepted(&mut storage, account)?;
         shared.reconnect(account);
     }
     Ok(())
@@ -602,7 +654,8 @@ fn authorization_result(
     result
 }
 
-/// Gets a valid access token, saving a rotated refresh token before returning it.
+/// Gets a valid access token. A refresh token rotated on the way is saved, or
+/// kept in memory until the secret store takes it.
 pub(crate) fn resolve_token(
     shared: &Shared,
     account: AccountId,
@@ -614,14 +667,17 @@ pub(crate) fn resolve_token(
     if shared.lock()?.account(account)?.is_none() {
         return Err(Error::AccountNotFound(account));
     }
+    tokens.save_rotated(shared, account);
     let valid_until = shared.clock.now().saturating_add(EXPIRY_MARGIN);
     if let Some((_, token)) = tokens.tokens.get(&purpose).filter(|(issued_by, token)| {
         same_grant(issued_by, provider) && token.expires_at > valid_until
     }) {
         return Ok(token.access_token.clone());
     }
-    let slot = SecretSlot::OAuthRefresh(account);
-    let saved = shared.secrets.get(slot)?;
+    let saved = match &tokens.unsaved {
+        Some(rotated) => Some(rotated.clone()),
+        None => shared.secrets.get(SecretSlot::OAuthRefresh(account))?,
+    };
     // The grant names the provider it was made with, with the secret of a
     // custom provider's client that the settings never hold. It is used only
     // for the provider the account is set up with now.
@@ -636,7 +692,8 @@ pub(crate) fn resolve_token(
         .authorizer
         .refresh(&saved.provider, purpose, saved.refresh)?;
     if let Some(rotated) = refreshed.refresh_token.as_deref() {
-        keep_refresh(shared, account, &saved.provider, rotated)?;
+        tokens.unsaved = Some(grant_secret(&saved.provider, rotated)?);
+        tokens.save_rotated(shared, account);
     }
     let access_token = refreshed.token.access_token.clone();
     tokens.tokens.insert(
@@ -649,30 +706,24 @@ pub(crate) fn resolve_token(
     Ok(access_token)
 }
 
-fn keep_refresh(
-    shared: &Shared,
-    account: AccountId,
-    provider: &OAuthProvider,
-    secret: &str,
-) -> Result<(), Error> {
-    if secret.is_empty() {
+/// A grant as the secret store keeps it; see [`parse_saved`].
+fn grant_secret(provider: &OAuthProvider, refresh_token: &str) -> Result<String, AuthError> {
+    if refresh_token.is_empty() {
         return Err(AuthError::new(
             AuthErrorKind::Invalid,
             "the provider did not return a refresh token",
-        )
-        .into());
+        ));
     }
-    if secret.contains('\n') {
+    if refresh_token.contains('\n') {
         return Err(AuthError::new(
             AuthErrorKind::Invalid,
             "the provider returned a refresh token with a line break",
-        )
-        .into());
+        ));
     }
     // Keep the provider and token in one keychain value so they rotate together.
     // A custom provider is kept whole, with its client secret, which the
     // account settings never hold.
-    let secret = match provider {
+    Ok(match provider {
         OAuthProvider::Custom(custom) => {
             let descriptor = serde_json::to_string(custom.as_ref()).map_err(|error| {
                 AuthError::new(
@@ -680,13 +731,10 @@ fn keep_refresh(
                     format!("cannot keep the provider's description: {error}"),
                 )
             })?;
-            format!("{CUSTOM_GRANT}\n{secret}\n{descriptor}")
+            format!("{CUSTOM_GRANT}\n{refresh_token}\n{descriptor}")
         }
-        _ => format!("{}\n{secret}", provider_name(provider)),
-    };
-    Ok(shared
-        .secrets
-        .set(SecretSlot::OAuthRefresh(account), &secret)?)
+        _ => format!("{}\n{refresh_token}", provider_name(provider)),
+    })
 }
 
 fn provider_name(provider: &OAuthProvider) -> &'static str {
@@ -701,7 +749,7 @@ fn provider_name(provider: &OAuthProvider) -> &'static str {
     }
 }
 
-/// A grant as [`keep_refresh`] saved it.
+/// A grant as [`grant_secret`] wrote it.
 struct Saved<'a> {
     provider: OAuthProvider,
     refresh: &'a str,
@@ -753,17 +801,25 @@ fn same_grant(left: &OAuthProvider, right: &OAuthProvider) -> bool {
 /// Tells the provider to drop the grant kept for `account`, before the engine
 /// forgets it. Best effort: whatever goes wrong is logged, never returned,
 /// because a removed account must not stay behind for want of the network.
-/// Callers hold no storage lock: the provider may take its time.
-pub(super) fn revoke_grant(shared: &Shared, account: AccountId) {
-    let saved = match shared.secrets.get(SecretSlot::OAuthRefresh(account)) {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return,
-        Err(error) => {
-            log::warn!("cannot look up the OAuth grant of removed account {account}: {error}");
-            return;
-        }
+/// Callers hold no storage lock: the provider may take its time. `unsaved` is
+/// the grant [`remove_with_grant`] passed on, which goes before the stored one.
+pub(super) fn revoke_grant(shared: &Shared, account: AccountId, unsaved: Option<&str>) {
+    let stored;
+    let saved = match unsaved {
+        Some(unsaved) => unsaved,
+        None => match shared.secrets.get(SecretSlot::OAuthRefresh(account)) {
+            Ok(Some(saved)) => {
+                stored = saved;
+                &stored
+            }
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("cannot look up the OAuth grant of removed account {account}: {error}");
+                return;
+            }
+        },
     };
-    let Some(saved) = parse_saved(&saved).filter(|saved| !saved.refresh.is_empty()) else {
+    let Some(saved) = parse_saved(saved).filter(|saved| !saved.refresh.is_empty()) else {
         log::warn!("the OAuth grant of removed account {account} is not in a known format");
         return;
     };
@@ -844,15 +900,17 @@ fn no_attempt(account: AccountId) -> Error {
     .into()
 }
 
-/// Runs account removal against the same lock as credential refresh and completion.
+/// Runs account removal against the same lock as credential refresh and
+/// completion. `remove` gets the rotated grant the secret store did not take,
+/// if there is one.
 pub(super) fn remove_with_grant<T>(
     shared: &Shared,
     account: AccountId,
-    remove: impl FnOnce() -> Result<T, Error>,
+    remove: impl FnOnce(Option<&str>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let tokens = shared.oauth_state.tokens(account)?;
-    let _serial = tokens.lock().map_err(|_| Error::Poisoned)?;
-    let result = remove()?;
+    let tokens = tokens.lock().map_err(|_| Error::Poisoned)?;
+    let result = remove(tokens.unsaved.as_deref())?;
     let mut pending = shared
         .oauth_state
         .pending
@@ -871,7 +929,45 @@ pub(super) fn remove_with_grant<T>(
     Ok(result)
 }
 
+/// The access token kept for `purpose`, whether or not it is still valid.
+pub(crate) fn kept_token(
+    shared: &Shared,
+    account: AccountId,
+    purpose: TokenPurpose,
+) -> Result<Option<String>, Error> {
+    let tokens = shared.oauth_state.tokens(account)?;
+    let tokens = tokens.lock().map_err(|_| Error::Poisoned)?;
+    Ok(tokens
+        .tokens
+        .get(&purpose)
+        .map(|(_, token)| token.access_token.clone()))
+}
+
+/// Forgets the access token a server rejected, unless another connection
+/// has renewed it meanwhile.
+pub(crate) fn forget_token(
+    shared: &Shared,
+    account: AccountId,
+    purpose: TokenPurpose,
+    rejected: &str,
+) -> Result<(), Error> {
+    let tokens = shared.oauth_state.tokens(account)?;
+    let mut tokens = tokens.lock().map_err(|_| Error::Poisoned)?;
+    if tokens
+        .tokens
+        .get(&purpose)
+        .is_some_and(|(_, token)| token.access_token == rejected)
+    {
+        tokens.tokens.remove(&purpose);
+    }
+    Ok(())
+}
+
 /// Invalidates only the access token used by the live account connection.
+/// `false` when no such token can be at fault: a POP3 account keeps no
+/// connection but signs in for each operation, which has already tried a new
+/// token when the server rejects it (see
+/// [`sign_in`](crate::driver::credentials::sign_in)).
 pub(crate) fn forget_access(ctx: &crate::shared::Ctx<'_>) -> Result<bool, Error> {
     let Some(settings) = ctx
         .lock()?
@@ -880,7 +976,7 @@ pub(crate) fn forget_access(ctx: &crate::shared::Ctx<'_>) -> Result<bool, Error>
     else {
         return Ok(false);
     };
-    if !matches!(settings.auth(), Auth::OAuth2(_)) {
+    if matches!(settings, ServerSettings::Pop3(_)) || !matches!(settings.auth(), Auth::OAuth2(_)) {
         return Ok(false);
     }
     let purpose = if matches!(settings, ServerSettings::Graph(_)) {

@@ -114,6 +114,11 @@ pub trait MailSession: Send {
     /// The uids in `uids` the selected mailbox still holds, ascending.
     fn search_uids(&mut self, uids: RangeInclusive<Uid>) -> Result<Vec<Uid>, RemoteError>;
 
+    /// The uids of the messages of the selected mailbox whose `Message-ID`
+    /// header has this id (without angle brackets), ascending. One plain
+    /// header search, unlike [`search_thread`](Self::search_thread).
+    fn search_message_id(&mut self, message_id: &str) -> Result<Vec<Uid>, RemoteError>;
+
     /// The uids of the messages of the selected mailbox that are one of the
     /// messages with these `Message-ID`s (without angle brackets) or name
     /// one in their `References` or `In-Reply-To`, ascending.
@@ -187,11 +192,10 @@ pub trait MailSession: Send {
     ) -> Result<Option<Vec<u8>>, RemoteError>;
 
     /// Changes flags and keywords of messages of the selected mailbox.
-    /// Messages needing the same change share one command. Returns the uids
-    /// the server refused to change because they changed after their
-    /// [`FlagUpdate::unchanged_since`] (CONDSTORE servers only; others
-    /// ignore it).
-    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError>;
+    /// Messages needing the same change share one command, and a command the
+    /// server refuses or puts off does not keep the others from going out.
+    /// Returns what was not changed; an error is one that ends them all.
+    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<FlagsLeft, RemoteError>;
 
     /// Marks every message of the selected mailbox whose uid lies in `uids`
     /// read, in one command. It only adds the flag, so no `UNCHANGEDSINCE`
@@ -713,6 +717,20 @@ pub struct FlagState {
     pub keywords: Vec<String>,
     /// The message's MODSEQ, when the answer carried it (CONDSTORE).
     pub mod_seq: Option<u64>,
+}
+
+/// What [`MailSession::store_flags`] did not change.
+#[derive(Debug, Default)]
+pub struct FlagsLeft {
+    /// The messages that changed after their
+    /// [`FlagUpdate::unchanged_since`] (CONDSTORE servers only; others
+    /// ignore it).
+    pub changed: Vec<Uid>,
+    /// The messages of each command the server refused
+    /// ([`RemoteError::is_refusal`]) or put off
+    /// ([`RemoteErrorKind::Deferred`]), with its answer. Part of their
+    /// change may have been made.
+    pub failed: Vec<(Vec<Uid>, RemoteError)>,
 }
 
 /// A change to the flags and keywords of one message. `None` leaves a flag

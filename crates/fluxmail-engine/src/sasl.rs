@@ -414,12 +414,16 @@ fn binding_for(
     mechanism: Mechanism,
     binding: Option<ChannelBinding>,
 ) -> Result<Option<ChannelBinding>, SaslError> {
-    match (mechanism, binding) {
-        (Mechanism::ScramSha256Plus | Mechanism::ScramSha1Plus, None) => Err(SaslError::Unusable(
+    let bound = matches!(
+        mechanism,
+        Mechanism::ScramSha512Plus | Mechanism::ScramSha256Plus | Mechanism::ScramSha1Plus
+    );
+    match (bound, binding) {
+        (true, None) => Err(SaslError::Unusable(
             "a -PLUS mechanism needs a TLS channel binding",
         )),
-        (Mechanism::ScramSha256Plus | Mechanism::ScramSha1Plus, binding) => Ok(binding),
-        _ => Ok(None),
+        (true, binding) => Ok(binding),
+        (false, _) => Ok(None),
     }
 }
 
@@ -990,37 +994,44 @@ mod tests {
 
     #[test]
     fn plus_mechanisms_bind_to_the_channel() {
-        assert_eq!(
-            Client::password(Mechanism::ScramSha256Plus, "u", "p", None, Nonce::Random)
-                .unwrap_err(),
-            SaslError::Unusable("a -PLUS mechanism needs a TLS channel binding")
-        );
-        let binding = ChannelBinding {
-            kind: "tls-exporter",
-            data: vec![1, 2, 3],
-        };
-        let mut client = Client::password(
+        for mechanism in [
+            Mechanism::ScramSha512Plus,
             Mechanism::ScramSha256Plus,
-            "user",
-            "pencil",
-            Some(binding),
-            Nonce::Fixed("abc"),
-        )
-        .unwrap();
-        assert_eq!(
-            client.respond(b"").unwrap(),
-            b"p=tls-exporter,,n=user,r=abc"
-        );
-        let answer = client
-            .respond(b"r=abcdef,s=QSXCR+Q6sek8bf92,i=4096")
+            Mechanism::ScramSha1Plus,
+        ] {
+            assert_eq!(
+                Client::password(mechanism, "u", "p", None, Nonce::Random).unwrap_err(),
+                SaslError::Unusable("a -PLUS mechanism needs a TLS channel binding"),
+                "{mechanism:?}"
+            );
+            let binding = ChannelBinding {
+                kind: "tls-exporter",
+                data: vec![1, 2, 3],
+            };
+            let mut client = Client::password(
+                mechanism,
+                "user",
+                "pencil",
+                Some(binding),
+                Nonce::Fixed("abc"),
+            )
             .unwrap();
-        let answer = String::from_utf8(answer).unwrap();
-        // The channel data is the GS2 header followed by the binding.
-        let expected = BASE64.encode([b"p=tls-exporter,,".as_slice(), &[1, 2, 3]].concat());
-        assert!(
-            answer.starts_with(&format!("c={expected},r=abcdef,p=")),
-            "{answer}"
-        );
+            assert_eq!(
+                client.respond(b"").unwrap(),
+                b"p=tls-exporter,,n=user,r=abc",
+                "{mechanism:?}"
+            );
+            let answer = client
+                .respond(b"r=abcdef,s=QSXCR+Q6sek8bf92,i=4096")
+                .unwrap();
+            let answer = String::from_utf8(answer).unwrap();
+            // The channel data is the GS2 header followed by the binding.
+            let expected = BASE64.encode([b"p=tls-exporter,,".as_slice(), &[1, 2, 3]].concat());
+            assert!(
+                answer.starts_with(&format!("c={expected},r=abcdef,p=")),
+                "{mechanism:?}: {answer}"
+            );
+        }
     }
 
     #[test]

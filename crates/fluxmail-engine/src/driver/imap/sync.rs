@@ -12,17 +12,27 @@
 //! messages that arrived and what changed since the last sync: with QRESYNC
 //! the expunged uids and the changed flags in the `SELECT` itself, with
 //! CONDSTORE only the flags that changed.
+//!
+//! Two bounds of a mailbox say what was read of it, whatever single messages
+//! a search, a conversation or an answered move stored besides: everything
+//! below the `uid_next` of its recorded status, down to its
+//! [`history_from`](StoredMailbox::history_from). Arrivals are read from the
+//! first on and older mail from the second down, never from the uid of a
+//! stored message alone; what is stored already is skipped.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, RangeInclusive};
 
-use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary};
+use fluxmail_proto::{
+    AccountId, Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary,
+};
 
 use crate::driver::{Scope, text_of, unread};
 use crate::engine::{junk, notify};
+use crate::ops::{self, Fingerprint, Op};
 use crate::shared::{Ctx, Locked};
 use crate::{
-    BodyState, DirtyMessage, Error, FlagState, FlagUpdate, MailSession, MailboxAccess,
+    BodyState, DirtyMessage, Error, FlagState, FlagUpdate, FlagsLeft, MailSession, MailboxAccess,
     MailboxRecord, MailboxStatus, MessageRef, NewMessage, QresyncState, RemoteError,
     RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, StoredMailbox,
     Uid, parse, roles,
@@ -31,6 +41,26 @@ use crate::{
 /// The most the bodies of messages expunged from a mailbox are kept for, in
 /// case the mailbox they moved to syncs after it.
 const MOVED_STASH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The rounds in a row in which a message the server lists has to be missing
+/// from its `FETCH` answers before the mailbox's status moves on without it.
+const UNANSWERED_ROUNDS: u32 = 3;
+
+/// What the rounds over one connection hand on: to the next round, and to
+/// the caller besides their result.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// The first request the server refused in the last round, which went on
+    /// after it.
+    pub(crate) refusal: Option<RemoteError>,
+    /// By mailbox, the arrived messages that the server lists but whose
+    /// `FETCH` answer never came or could not be read, each with the rounds
+    /// in a row that found it so.
+    unanswered: HashMap<MailboxId, HashMap<Uid, u32>>,
+    /// By mailbox, the messages this account put there itself and that are
+    /// not stored until a sync reads them: no news then.
+    placed: HashMap<MailboxId, Vec<Fingerprint>>,
+}
 
 /// What a sync of a mailbox treats as news.
 struct Arrivals {
@@ -45,6 +75,14 @@ mod replay;
 /// What a round calls between its steps, with its session. Breaking ends
 /// the round there, successfully.
 pub(crate) type Between<'a> = dyn FnMut(&mut dyn MailSession) -> ControlFlow<()> + 'a;
+
+/// Where the arrivals since the last sync start: at the next uid it
+/// recorded, even when a message above that is stored already, since those
+/// between the two were never read. A sync that recorded no next uid saw an
+/// empty mailbox.
+fn arrivals_from(newest: Uid, uid_next: Option<Uid>) -> Uid {
+    uid_next.unwrap_or(1).min(newest.saturating_add(1))
+}
 
 /// UIDs and incremental state belong to the epoch that assigned them.
 fn same_uid_epoch(previous: Option<u32>, selected: u32) -> bool {
@@ -153,8 +191,8 @@ const FLAG_RUN_GAP: Uid = 128;
 ///    stops there when it is the status stored. Otherwise stores the
 ///    messages that arrived (the newest `sync_window` the first time), then
 ///    follows what changed: expunged messages are deleted, changed server
-///    flags and keywords replace stored ones that have no change of their
-///    own pending;
+///    flags and keywords replace the stored ones, except those changed here
+///    that have yet to reach the server;
 /// 5. announces the account's mailboxes when any of them, or their counts,
 ///    changed.
 ///
@@ -162,21 +200,23 @@ const FLAG_RUN_GAP: Uid = 128;
 /// so the caller can use the session in between.
 ///
 /// A request the server refuses (see [`RemoteError::is_refusal`]) fails
-/// only its mailbox: the round goes on and returns the first such error at
-/// its end. Any other error ends the round at once.
+/// only its mailbox: the round goes on, succeeds, and leaves the first such
+/// error in [`Progress::refusal`]. Any other error ends the round at once.
 pub(crate) fn sync_account(
     ctx: &Ctx<'_>,
     session: &mut dyn MailSession,
+    progress: &mut Progress,
     scope: &Scope,
     between: &mut Between<'_>,
 ) -> Result<(), Error> {
     let features = session.features();
+    progress.refusal = None;
     let mut round = Round {
         ctx,
         session,
         between,
         features,
-        tolerated: None,
+        progress,
         touched: false,
         ended: false,
         transfer_refetch: HashSet::new(),
@@ -200,8 +240,7 @@ pub(crate) fn sync_account(
             );
         }
     }
-    outcome?;
-    round.tolerated.map_or(Ok(()), Err)
+    outcome
 }
 
 struct Round<'r> {
@@ -209,8 +248,7 @@ struct Round<'r> {
     session: &'r mut dyn MailSession,
     between: &'r mut Between<'r>,
     features: SessionFeatures,
-    /// The first refused request the round went on after.
-    tolerated: Option<Error>,
+    progress: &'r mut Progress,
     /// The stored mailboxes may differ from what subscribers last heard.
     touched: bool,
     /// `between` ended the round.
@@ -225,7 +263,8 @@ struct Round<'r> {
 
 /// What a listing says of a mailbox besides its name.
 struct Listed {
-    selectable: bool,
+    /// It holds messages, and the account may read them.
+    readable: bool,
     status: Option<MailboxStatus>,
 }
 
@@ -239,10 +278,9 @@ struct Window {
     presence: Presence,
 }
 
-/// How a [`Window`] tells which messages the server still has.
+/// How a [`Window`] tells which messages the server still has. That one is
+/// missing from `flags` does not tell: its answer may have been lost.
 enum Presence {
-    /// Those in `flags`.
-    Flagged,
     /// Those in this list, uid ascending.
     Listed(Vec<Uid>),
     /// Those outside these ranges of expunged uids (QRESYNC).
@@ -251,12 +289,23 @@ enum Presence {
     Unchecked,
 }
 
+/// What is stored of a mailbox before a sync of it.
+struct Known {
+    /// The newest `sync_window` messages, uid ascending.
+    messages: Vec<MessageRef>,
+    /// The status recorded with them.
+    before: Option<MailboxStatus>,
+    /// See [`StoredMailbox::history_from`].
+    history_from: Option<Uid>,
+}
+
 /// What a window changes of the stored messages.
 #[derive(Default)]
 struct Changes {
     expunged: Vec<MessageId>,
-    flags: Vec<(MessageId, MessageFlags)>,
-    keywords: Vec<(MessageId, Vec<String>)>,
+    /// The server's flags and keywords of messages, for
+    /// [`Storage::merge_flags`](crate::Storage::merge_flags).
+    states: Vec<(MessageId, MessageFlags, Vec<String>)>,
 }
 
 /// What QRESYNC reported of a mailbox besides its selection.
@@ -268,6 +317,9 @@ struct Resync {
 
 impl Round<'_> {
     fn run(&mut self, scope: &Scope) -> Result<(), Error> {
+        // An operation queued or a flag changed from here on asks for
+        // another push: this round may have read past it already.
+        self.ctx.signals.push_started();
         self.replay()?;
         self.push_flags()?;
         match scope {
@@ -295,15 +347,19 @@ impl Round<'_> {
         self.ended
     }
 
-    /// Passes a refused request on as success, remembering the first one.
+    /// Passes a request the server refused, or put off
+    /// ([`RemoteErrorKind::Deferred`]), on as success, remembering the first
+    /// one: the other mailboxes can be synced all the same.
     fn tolerate(&mut self, result: Result<(), Error>) -> Result<(), Error> {
         match result {
-            Err(Error::Remote(refused)) if refused.is_refusal() => {
+            Err(Error::Remote(refused))
+                if refused.is_refusal() || refused.kind == RemoteErrorKind::Deferred =>
+            {
                 log::warn!(
                     "account {}: the server refused a request: {refused}",
                     self.ctx.account
                 );
-                self.tolerated.get_or_insert(Error::Remote(refused));
+                self.progress.refusal.get_or_insert(refused);
                 Ok(())
             }
             other => other,
@@ -317,7 +373,7 @@ impl Round<'_> {
         let listing = self.session.list()?;
         let mailboxes = self.reconcile_mailboxes(listing)?;
         for (stored, listed) in &mailboxes {
-            if !listed.selectable {
+            if !listed.readable {
                 continue;
             }
             if self.pause() {
@@ -325,8 +381,94 @@ impl Round<'_> {
             }
             let synced = self.sync_mailbox(stored, listed.status, flag_check, force_fetch);
             self.tolerate(synced)?;
+            if flag_check {
+                let checked = self.check_history(stored.mailbox.id);
+                self.tolerate(checked)?;
+            }
         }
         Ok(())
+    }
+
+    /// Follows the messages stored below the newest `sync_window` of a
+    /// mailbox without mod-sequences, down to where its history starts:
+    /// nothing but their flags tells there that one was changed or expunged.
+    /// They are asked for `sync_window` messages at a time, and the caller
+    /// can use the session in between.
+    fn check_history(&mut self, mailbox: MailboxId) -> Result<(), Error> {
+        let window = self.ctx.shared.options.sync_window;
+        let (stored, uids) = {
+            let storage = self.ctx.lock()?;
+            let Some(stored) = storage.mailbox(mailbox)? else {
+                return Ok(());
+            };
+            if stored
+                .status
+                .is_none_or(|status| status.highest_mod_seq.is_some())
+            {
+                return Ok(());
+            }
+            let newest = storage.newest_refs(mailbox, window)?;
+            let (Some(from), Some(oldest)) = (stored.history_from, newest.first()) else {
+                return Ok(());
+            };
+            if oldest.uid <= from {
+                return Ok(());
+            }
+            let uids: Vec<Uid> = storage
+                .refs_in(mailbox, from..=oldest.uid.saturating_sub(1))?
+                .into_iter()
+                .map(|message| message.uid)
+                .collect();
+            (stored, uids)
+        };
+        for segment in uids.rchunks(usize::try_from(window).unwrap_or(usize::MAX).max(1)) {
+            let (Some(&first), Some(&last)) = (segment.first(), segment.last()) else {
+                continue;
+            };
+            if self.pause() {
+                break;
+            }
+            if stored.uid_validity != Some(self.session.enter(&stored.remote)?) {
+                break;
+            }
+            let range = first..=last;
+            let flags = self.session.fetch_flags(range.clone(), None)?;
+            let presence = self.presence(&range, &flags, segment.iter().copied())?;
+            let window = Window {
+                range,
+                flags: flags.into_iter().map(|state| (state.uid, state)).collect(),
+                presence,
+            }
+            .ascending();
+            self.apply(
+                mailbox,
+                Vec::new(),
+                Some(window),
+                None,
+                None,
+                Arrivals {
+                    new_from: None,
+                    announces: false,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Which messages of `range` the server still has, given its answer
+    /// about the flags of them all. When one of the `stored` is missing from
+    /// it, the server is asked what it lists.
+    fn presence(
+        &mut self,
+        range: &RangeInclusive<Uid>,
+        flags: &[FlagState],
+        mut stored: impl Iterator<Item = Uid>,
+    ) -> Result<Presence, Error> {
+        let answered: HashSet<Uid> = flags.iter().map(|state| state.uid).collect();
+        if stored.all(|uid| answered.contains(&uid)) {
+            return Ok(Presence::Unchecked);
+        }
+        Ok(Presence::Listed(self.session.search_uids(range.clone())?))
     }
 
     fn sync_some(&mut self, mailboxes: &[MailboxId]) -> Result<(), Error> {
@@ -347,8 +489,6 @@ impl Round<'_> {
     }
 
     fn push_flags(&mut self) -> Result<(), Error> {
-        // A change from here on asks for another push.
-        self.ctx.signals.push_started();
         let dirty = self.ctx.lock()?.dirty_messages(self.ctx.account)?;
         for mailbox in dirty.chunk_by(|a, b| a.mailbox == b.mailbox) {
             if self.pause() {
@@ -360,14 +500,20 @@ impl Round<'_> {
         Ok(())
     }
 
-    /// Sends the flags and keywords of `messages` (all of one mailbox) to
-    /// the server in one go, then marks them as sent. What the server has
-    /// is read first and only the difference is sent, so a keyword the
-    /// person removed is removed and one the server added meanwhile is not
-    /// undone by a stale copy. A message changed on the server since that
-    /// read is refused (CONDSTORE) and stays marked for the next round; one
-    /// changed again here meanwhile stays marked: its newer flags go out
-    /// next round.
+    /// Sends the flags and keywords changed here of `messages` (all of one
+    /// mailbox) to the server in one go, then marks them as sent. What the
+    /// server has is read first and only the edits it lacks are sent, so
+    /// what another client changed is left alone. A message changed on the
+    /// server since that read is refused (CONDSTORE) and stays marked for
+    /// the next round; one changed again here meanwhile stays marked with
+    /// what changed since. So does one missing from the answer, which was
+    /// compared with nothing: when it is gone, the mailbox's sync deletes it.
+    ///
+    /// Whether a message is read waits for a queued operation that is still
+    /// to mark it read: sent now, that operation would undo it.
+    ///
+    /// What the server refuses to change is taken back here, so it is told
+    /// once and not sent again every round; what it put off stays marked.
     ///
     /// Nothing goes to a mailbox whose UIDVALIDITY is not the one stored: the
     /// server recreated it, and `UID STORE` would hit unrelated messages.
@@ -377,8 +523,13 @@ impl Round<'_> {
         let Some(first) = messages.first() else {
             return Ok(());
         };
-        let Some(stored) = self.ctx.lock()?.mailbox(first.mailbox)? else {
-            return Ok(());
+        let (stored, read_up_to) = {
+            let mut storage = self.ctx.lock()?;
+            let Some(stored) = storage.mailbox(first.mailbox)? else {
+                return Ok(());
+            };
+            let up_to = read_up_to(&mut storage, self.ctx.account, first.mailbox)?;
+            (stored, up_to)
         };
         let uid_validity = self.session.enter(&first.remote)?;
         if !same_uid_epoch(stored.uid_validity, uid_validity) {
@@ -386,27 +537,88 @@ impl Round<'_> {
         }
         let server = self.server_states(messages)?;
         let mut updates = Vec::new();
+        let mut compared: Vec<DirtyMessage> = Vec::with_capacity(messages.len());
         for message in messages {
-            // A message the server no longer has needs nothing sent; the
-            // mailbox's sync deletes it.
-            let Ok(at) = server.binary_search_by_key(&message.uid, |state| state.uid) else {
+            if message.edits.flags.seen && message.uid <= read_up_to {
+                continue;
+            }
+            let Some(state) = server
+                .binary_search_by_key(&message.uid, |state| state.uid)
+                .ok()
+                .and_then(|at| server.get(at))
+            else {
                 continue;
             };
-            if let Some(update) = server.get(at).and_then(|state| self.update(message, state)) {
-                updates.push(update);
-            }
+            updates.extend(update(message, state));
+            compared.push(message.clone());
         }
-        let refused = if updates.is_empty() {
-            Vec::new()
+        let left = if updates.is_empty() {
+            FlagsLeft::default()
         } else {
             self.session.store_flags(&updates)?
         };
-        let sent: Vec<DirtyMessage> = messages
-            .iter()
-            .filter(|message| !refused.contains(&message.uid))
-            .cloned()
-            .collect();
+        let mut unsent: HashSet<Uid> = left.changed.into_iter().collect();
+        let mut refused: HashSet<Uid> = HashSet::new();
+        for (uids, error) in left.failed {
+            if error.is_refusal() {
+                refused.extend(uids);
+            } else {
+                unsent.extend(uids);
+            }
+            self.tolerate(Err(error.into()))?;
+        }
+        compared.retain(|message| !unsent.contains(&message.uid));
+        let (refused, sent): (Vec<DirtyMessage>, Vec<DirtyMessage>) = compared
+            .into_iter()
+            .partition(|message| refused.contains(&message.uid));
         self.ctx.lock()?.clear_dirty(&sent)?;
+        self.take_back_flags(&refused)
+    }
+
+    /// Drops the changes made here to `refused` (one mailbox, the selected
+    /// one), which the server will not make, for what it has: it may have
+    /// made part of them. The unread count follows: nothing changed on the
+    /// server, so the mailbox's sync may well skip it.
+    fn take_back_flags(&mut self, refused: &[DirtyMessage]) -> Result<(), Error> {
+        let Some(first) = refused.first() else {
+            return Ok(());
+        };
+        let server = self.server_states(refused)?;
+        let gmail = self.features.gmail;
+        let mut storage = self.ctx.lock()?;
+        let read_up_to = read_up_to(&mut storage, self.ctx.account, first.mailbox)?;
+        let states = refused
+            .iter()
+            .filter_map(|message| {
+                let at = server
+                    .binary_search_by_key(&message.uid, |state| state.uid)
+                    .ok()?;
+                let state = server.get(at)?;
+                let keywords = if gmail {
+                    message.keywords.clone()
+                } else {
+                    state.keywords.clone()
+                };
+                let mut flags = state.flags;
+                flags.seen |= message.uid <= read_up_to;
+                Some((message.id, flags, keywords))
+            })
+            .collect();
+        let mut changes = Changes {
+            expunged: Vec::new(),
+            states,
+        };
+        if gmail {
+            changes.keep_keywords(&storage, self.ctx.account)?;
+        }
+        // A message changed again here meanwhile keeps that change, so what
+        // is stored tells the difference, not what the server has.
+        let ids: Vec<MessageId> = refused.iter().map(|message| message.id).collect();
+        let before = unread_of(&storage, &ids)?;
+        storage.clear_dirty(refused)?;
+        take_over(&mut storage, changes)?;
+        let after = unread_of(&storage, &ids)?;
+        self.touched |= ops::shift_counts(&mut *storage, first.mailbox, 0, after - before)?;
         Ok(())
     }
 
@@ -436,35 +648,11 @@ impl Round<'_> {
         Ok(states)
     }
 
-    /// What has to change on the server for it to hold the flags and
-    /// keywords `message` has here; `None` when it does already.
-    fn update(&self, message: &DirtyMessage, server: &FlagState) -> Option<FlagUpdate> {
-        let differs = |mine: bool, theirs: bool| (mine != theirs).then_some(mine);
-        let mut update = FlagUpdate {
-            uid: message.uid,
-            seen: differs(message.flags.seen, server.flags.seen),
-            flagged: differs(message.flags.flagged, server.flags.flagged),
-            answered: differs(message.flags.answered, server.flags.answered),
-            forwarded: differs(message.flags.forwarded, server.flags.forwarded),
-            unchanged_since: server.mod_seq,
-            ..FlagUpdate::default()
-        };
-        // Gmail's keywords here include its labels, which the session
-        // writes with `X-GM-LABELS` (and reads back with the flags).
-        update.add_keywords = missing_from(&message.keywords, &server.keywords);
-        update.remove_keywords = missing_from(&server.keywords, &message.keywords);
-        let changes = update.seen.is_some()
-            || update.flagged.is_some()
-            || update.answered.is_some()
-            || update.forwarded.is_some()
-            || !update.add_keywords.is_empty()
-            || !update.remove_keywords.is_empty();
-        changes.then_some(update)
-    }
-
     /// Stores the server's mailbox list and deletes the stored mailboxes it
     /// no longer has. Returns the stored mailboxes in listing order, each
     /// with what the listing said of it; a name listed twice counts once.
+    /// What queued operations are still to change on the server stays as it
+    /// is here: a mailbox deleted, made, renamed or (un)subscribed.
     fn reconcile_mailboxes(
         &mut self,
         listing: Vec<RemoteMailbox>,
@@ -478,6 +666,21 @@ impl Round<'_> {
             )));
         }
         let account = self.ctx.account;
+        let mut storage = self.ctx.lock()?;
+        let queued = ops::queued(&mut *storage, account)?;
+        let known = storage.mailboxes(Some(account))?;
+        // A deletion that was given up no longer hides its mailbox.
+        let deleted: HashSet<&str> = queued
+            .iter()
+            .filter(|(entry, _)| !entry.discarded)
+            .filter_map(|(_, op)| match op {
+                Op::DeleteMailbox { remote, .. } => Some(remote.as_str()),
+                _ => None,
+            })
+            .collect();
+        let renaming = queued
+            .iter()
+            .any(|(_, op)| matches!(op, Op::RenameMailbox { .. }));
         // The store keeps a name listed twice once, so its answer pairs with
         // the listing only when the repeats are left out here.
         let firsts: Vec<bool> = {
@@ -492,11 +695,11 @@ impl Round<'_> {
         let mut access = Vec::new();
         let mut colors = Vec::with_capacity(listing.len());
         for (remote, first) in listing.into_iter().zip(firsts) {
-            if !first {
+            if !first || deleted.contains(remote.remote.as_str()) {
                 continue;
             }
             listed.push(Listed {
-                selectable: remote.selectable,
+                readable: remote.selectable && remote.rights.is_none_or(|rights| rights.read),
                 status: remote.status,
             });
             colors.push((remote.remote.clone(), remote.color.clone()));
@@ -507,16 +710,45 @@ impl Round<'_> {
                     rights: remote.rights,
                 });
             }
-            records.push(MailboxRecord {
+            let mut record = MailboxRecord {
                 role: remote.role.unwrap_or_else(|| roles::by_name(&remote.path)),
                 remote: remote.remote,
                 path: remote.path,
                 subscribed: remote.subscribed,
                 selectable: remote.selectable,
                 parent_remote: None,
+            };
+            if let Some(stored) = known.iter().find(|stored| stored.remote == record.remote) {
+                let id = stored.mailbox.id;
+                if renaming {
+                    record.path.clone_from(&stored.mailbox.path);
+                }
+                if queued
+                    .iter()
+                    .any(|(_, op)| matches!(op, Op::Subscribe { mailbox, .. } if *mailbox == id))
+                {
+                    record.subscribed = stored.mailbox.subscribed;
+                }
+            }
+            records.push(record);
+        }
+        // Last, as `listed` knows nothing of them.
+        for stored in known.iter().filter(|stored| {
+            ops::is_placeholder(&stored.remote)
+                && queued.iter().any(|(_, op)| {
+                    matches!(op, Op::CreateMailbox { mailbox, .. } if *mailbox == stored.mailbox.id)
+                })
+        }) {
+            records.push(MailboxRecord {
+                remote: stored.remote.clone(),
+                path: stored.mailbox.path.clone(),
+                role: stored.mailbox.role,
+                subscribed: stored.mailbox.subscribed,
+                selectable: stored.mailbox.selectable,
+                parent_remote: None,
             });
         }
-        let mut storage = self.ctx.lock()?;
+        self.touched |= ops::restore_folders(&mut *storage, account, &queued, &records)?;
         let replaced = storage.replace_mailboxes(account, &records)?;
         self.touched |= replaced.changed;
         // Which folders are other users' or shared, and what the account may
@@ -525,10 +757,10 @@ impl Round<'_> {
         if self.features.metadata {
             // The annotation is the server's word on a folder's color,
             // unless a change of it waits in the queue.
-            let pending: Vec<MailboxId> = crate::ops::queued(&mut *storage, account)?
-                .into_iter()
+            let pending: Vec<MailboxId> = queued
+                .iter()
                 .filter_map(|(_, op)| match op {
-                    crate::ops::Op::SetColor { mailbox, .. } => Some(mailbox),
+                    Op::SetColor { mailbox, .. } => Some(*mailbox),
                     _ => None,
                 })
                 .collect();
@@ -604,7 +836,8 @@ impl Round<'_> {
         force_fetch: bool,
     ) -> Result<(), Error> {
         let (selected, resync) = self.select(stored)?;
-        let (known, before) = self.known(stored, &selected)?;
+        let known = self.known(stored, &selected)?;
+        let before = known.before;
         // The mailbox can be recreated between STATUS and SELECT. Use the
         // selected epoch for messages, and defer its snapshot if STATUS
         // cannot supply counters belonging to it.
@@ -613,15 +846,15 @@ impl Round<'_> {
         // Mail is news when it came after what the last sync of the mailbox
         // saw, and only a mailbox synced before has such a last sync.
         let announces = notify::announces(&*self.ctx.lock()?, &stored.mailbox)?;
-        let new_from = ((stored.mailbox.role == MailboxRole::Inbox || announces)
-            && before.is_some())
-        .then(|| {
-            before
-                .and_then(|before| before.uid_next)
-                .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
-        })
-        .flatten();
-        let mut arrived = self.fetch_arrived(&known, before, status, &selected, force_fetch)?;
+        let new_from = before
+            .filter(|_| stored.mailbox.role == MailboxRole::Inbox || announces)
+            .map(|before| before.uid_next.unwrap_or(1));
+        // Messages stored before the first complete sync, by an answered
+        // move, do not establish the mailbox's initial window.
+        let from = before
+            .zip(known.messages.last())
+            .map(|(before, newest)| arrivals_from(newest.uid, before.uid_next));
+        let mut arrived = self.fetch_arrived(from, before, status, &selected, force_fetch)?;
         // Sessions return envelopes in UID order. Repeated UIDs are not
         // distinct evidence of arrivals.
         arrived.dedup_by_key(|message| message.uid);
@@ -637,7 +870,7 @@ impl Round<'_> {
             selected.highest_mod_seq,
         );
         let incremental = matches!(mod_seq, Some(Some(_)));
-        let window = match resync.filter(|_| incremental && !known.is_empty()) {
+        let window = match resync.filter(|_| incremental && !known.messages.is_empty()) {
             Some(resync) => Some(Window {
                 range: resync.range,
                 flags: resync
@@ -647,7 +880,7 @@ impl Round<'_> {
                     .collect(),
                 presence: Presence::Vanished(resync.vanished),
             }),
-            None => self.fetch_window(&known, before, &selected, counted, incremental)?,
+            None => self.fetch_window(&known, &selected, counted, incremental)?,
         };
         let select_lagged = status.is_some_and(|status| {
             status.exists > selected.exists
@@ -659,7 +892,7 @@ impl Round<'_> {
         let fetched = u32::try_from(arrived.len()).unwrap_or(u32::MAX);
         let reported_exists =
             status.map_or(selected.exists, |status| selected.exists.max(status.exists));
-        let first_window = known.is_empty() || before.is_none();
+        let first_window = from.is_none();
         let missing_arrivals = if first_window {
             let expected = reported_exists.min(self.ctx.shared.options.sync_window);
             !arrivals_cover_growth(0, expected, fetched)
@@ -668,20 +901,40 @@ impl Round<'_> {
                 !arrivals_cover_growth(before.exists, reported_exists, fetched)
             })
         } || (fetched == 0 && select_lagged);
-        if missing_arrivals {
+        // The messages that did arrive are stored either way. Without a new
+        // status the next round reads from the same uid again, so a missing
+        // one below them is not passed over.
+        let deferred = if missing_arrivals {
+            let lasting = self.lasting_gap(stored.mailbox.id, from, &arrived)?;
             log::warn!(
-                "account {}: mailbox {:?} reported more arrivals than FETCH accounted for (status={status:?}; select={selected:?}; fetched={fetched}); deferring arrivals and status",
+                "account {}: mailbox {:?} reported more arrivals than FETCH accounted for (status={status:?}; select={selected:?}; fetched={fetched}); {}",
                 self.ctx.account,
                 stored.remote,
+                if lasting {
+                    "going on without them"
+                } else {
+                    "deferring status"
+                },
             );
-            // Keeping even the returned envelopes could advance the next
-            // FETCH past missing lower UIDs. Flag and expunge evidence
-            // about previously stored messages remains usable.
-            arrived.clear();
-        }
-        // A mailbox read from its start has older messages exactly when it
-        // holds more than were fetched; later syncs add newer messages only.
-        let has_older = (first_window && !missing_arrivals).then_some(selected.exists > fetched);
+            !lasting
+        } else {
+            self.progress.unanswered.remove(&stored.mailbox.id);
+            false
+        };
+        // The first window reaches back to its oldest message, or to the
+        // start of a mailbox that holds no more than was fetched; later
+        // syncs add newer messages only.
+        let history_from = (first_window && !deferred).then(|| {
+            if usize::try_from(selected.exists).is_ok_and(|exists| exists <= counted) {
+                1
+            } else {
+                arrived
+                    .first()
+                    .map(|oldest| oldest.uid)
+                    .or(selected.uid_next)
+                    .unwrap_or(Uid::MAX)
+            }
+        });
         for item in &arrived {
             crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
         }
@@ -692,7 +945,7 @@ impl Round<'_> {
             .max()
             .and_then(|newest| newest.checked_add(1));
         let uid_next = recorded_uid_next(
-            status.is_some() && mod_seq.is_some() && !missing_arrivals,
+            status.is_some() && mod_seq.is_some() && !deferred,
             before.and_then(|before| before.uid_next),
             selected
                 .uid_next
@@ -734,12 +987,57 @@ impl Round<'_> {
             messages,
             window,
             recorded.as_ref(),
-            has_older,
+            history_from,
             Arrivals {
                 new_from,
                 announces,
             },
         )
+    }
+
+    /// Whether every arrival the server lists but did not answer for has
+    /// been missing for [`UNANSWERED_ROUNDS`]: waiting longer brings none of
+    /// them. Arrivals the server does not list either are its own lag, which
+    /// a later round catches up with.
+    ///
+    /// `from` is where the arrivals were read from; `None` for the newest
+    /// `sync_window` of the mailbox.
+    fn lasting_gap(
+        &mut self,
+        mailbox: MailboxId,
+        from: Option<Uid>,
+        arrived: &[RemoteMessage],
+    ) -> Result<bool, Error> {
+        let mut listed = self.session.search_uids(from.unwrap_or(1)..=Uid::MAX)?;
+        if from.is_none() {
+            let window = usize::try_from(self.ctx.shared.options.sync_window).unwrap_or(usize::MAX);
+            listed.drain(..listed.len().saturating_sub(window));
+        }
+        let answered: HashSet<Uid> = arrived.iter().map(|message| message.uid).collect();
+        let earlier = self
+            .progress
+            .unanswered
+            .remove(&mailbox)
+            .unwrap_or_default();
+        let unanswered: HashMap<Uid, u32> = listed
+            .into_iter()
+            .filter(|uid| !answered.contains(uid))
+            .map(|uid| {
+                let rounds = earlier.get(&uid).copied().unwrap_or(0);
+                (uid, rounds.saturating_add(1))
+            })
+            .collect();
+        if unanswered.is_empty() {
+            return Ok(false);
+        }
+        if unanswered
+            .values()
+            .all(|rounds| *rounds >= UNANSWERED_ROUNDS)
+        {
+            return Ok(true);
+        }
+        self.progress.unanswered.insert(mailbox, unanswered);
+        Ok(false)
     }
 
     /// Selects the mailbox, asking the server what changed since the last
@@ -800,15 +1098,19 @@ impl Round<'_> {
         Ok(Some((state, range)))
     }
 
-    /// The newest `sync_window` messages stored of the mailbox, with the
-    /// status recorded with them. A server that renumbered the mailbox (or
-    /// the first sync) leaves nothing known: what is stored refers to uids
-    /// that mean other messages now.
+    /// What is stored of the mailbox. A server that renumbered the mailbox
+    /// (or the first sync) leaves nothing known: what is stored refers to
+    /// uids that mean other messages now.
     fn known(
         &mut self,
         stored: &StoredMailbox,
         selected: &SelectedMailbox,
-    ) -> Result<(Vec<MessageRef>, Option<MailboxStatus>), Error> {
+    ) -> Result<Known, Error> {
+        let nothing = Known {
+            messages: Vec::new(),
+            before: None,
+            history_from: None,
+        };
         let id = stored.mailbox.id;
         let mut storage = self.ctx.lock()?;
         if same_uid_epoch(stored.uid_validity, selected.uid_validity) {
@@ -816,91 +1118,98 @@ impl Round<'_> {
             let before = stored
                 .status
                 .filter(|status| same_uid_epoch(Some(status.uid_validity), selected.uid_validity));
-            return Ok((storage.newest_refs(id, window)?, before));
+            return Ok(Known {
+                messages: storage.newest_refs(id, window)?,
+                before,
+                // Older mail read since the round listed the mailboxes
+                // moved it.
+                history_from: storage.mailbox(id)?.and_then(|stored| stored.history_from),
+            });
         }
         self.touched = true;
+        self.progress.unanswered.remove(&id);
         if stored.uid_validity.is_none()
             && storage.lowest_uid(id)?.is_none()
             && storage.initialize_mailbox_uid_validity(id, selected.uid_validity)?
         {
-            return Ok((Vec::new(), None));
+            return Ok(nothing);
         }
         let removed = storage.reset_mailbox(id, selected.uid_validity)?;
         if !removed.is_empty() {
             storage.publish(Event::MessagesRemoved { ids: removed });
         }
-        Ok((Vec::new(), None))
+        Ok(nothing)
     }
 
-    /// The messages that arrived since the newest of the `known` ones (the
-    /// newest `sync_window` the first time).
+    /// The messages from uid `from` on (the newest `sync_window` without
+    /// one), when the counters leave room for any.
     fn fetch_arrived(
         &mut self,
-        known: &[MessageRef],
+        from: Option<Uid>,
         before: Option<MailboxStatus>,
         status: Option<MailboxStatus>,
         selected: &SelectedMailbox,
         force_fetch: bool,
     ) -> Result<Vec<RemoteMessage>, Error> {
         let nonempty = selected.exists > 0 || status.is_some_and(|status| status.exists > 0);
-        let arrived = match known.last().filter(|_| before.is_some()) {
+        let arrived = match from {
             None if !nonempty => Vec::new(),
-            // COPYUID may already have settled some rows in this epoch.
-            // They do not establish the mailbox's initial window.
             None => self
                 .session
                 .fetch_newest(self.ctx.shared.options.sync_window)?,
-            Some(newest) => match newest.uid.checked_add(1) {
-                Some(from)
-                    if nonempty
-                        && (force_fetch
-                            || selected.uid_next.is_none_or(|next| next > from)
-                            || status
-                                .and_then(|status| status.uid_next)
-                                .is_some_and(|next| next > from)
-                            || before.is_some_and(|before| {
-                                selected.exists > before.exists
-                                    || status.is_some_and(|status| {
-                                        status.exists > before.exists
-                                            || status.unseen > before.unseen
-                                    })
-                            })) =>
-                {
-                    self.session.fetch_from(from)?
-                }
-                _ => Vec::new(),
-            },
+            Some(from)
+                if nonempty
+                    && (force_fetch
+                        || selected.uid_next.is_none_or(|next| next > from)
+                        || status
+                            .and_then(|status| status.uid_next)
+                            .is_some_and(|next| next > from)
+                        || before.is_some_and(|before| {
+                            selected.exists > before.exists
+                                || status.is_some_and(|status| {
+                                    status.exists > before.exists || status.unseen > before.unseen
+                                })
+                        })) =>
+            {
+                self.session.fetch_from(from)?
+            }
+            Some(_) => Vec::new(),
         };
         Ok(arrived)
     }
 
-    /// What the server says of the `known` messages (uid ascending, the
-    /// newest `sync_window` stored before this round): their flags, and
-    /// which of them it no longer has.
+    /// What the server says of the messages stored before this round: their
+    /// flags, and which of them it no longer has.
     ///
     /// A server with CONDSTORE lists only the flags that changed since the
-    /// recorded mod-sequence, and does not list the expunged: those are
+    /// recorded mod-sequence, so it is asked about all of the mailbox's
+    /// history that was read. It does not list the expunged: those are
     /// looked up only when the message count went another way than the
     /// arrivals alone move it (`counted` of them were in the count the
-    /// selection reported). Otherwise every message's flags are asked, and
-    /// a message missing from the answer was expunged.
+    /// selection reported). Otherwise the flags of the newest `sync_window`
+    /// messages are asked, and one missing from the answer has the expunged
+    /// looked up; the older ones wait for
+    /// [`check_history`](Self::check_history).
     fn fetch_window(
         &mut self,
-        known: &[MessageRef],
-        before: Option<MailboxStatus>,
+        known: &Known,
         selected: &SelectedMailbox,
         counted: usize,
         incremental: bool,
     ) -> Result<Option<Window>, Error> {
-        let (Some(oldest), Some(newest)) = (known.first(), known.last()) else {
+        let (Some(oldest), Some(newest)) = (known.messages.first(), known.messages.last()) else {
             return Ok(None);
         };
-        let range = oldest.uid..=newest.uid;
-        let since = before
+        let mut range = oldest.uid..=newest.uid;
+        let since = known
+            .before
             .and_then(|before| before.highest_mod_seq)
             .filter(|_| self.features.condstore && incremental);
-        let (flags, presence) = match (since, before) {
+        let (flags, presence) = match (since, known.before) {
             (Some(since), Some(before)) => {
+                if let Some(from) = known.history_from {
+                    range = from.min(oldest.uid)..=newest.uid;
+                }
                 let flags = self.session.fetch_flags(range.clone(), Some(since))?;
                 let expected = u64::from(before.exists)
                     .saturating_add(u64::try_from(counted).unwrap_or(u64::MAX));
@@ -911,10 +1220,12 @@ impl Round<'_> {
                 };
                 (flags, presence)
             }
-            _ => (
-                self.session.fetch_flags(range.clone(), None)?,
-                Presence::Flagged,
-            ),
+            _ => {
+                let flags = self.session.fetch_flags(range.clone(), None)?;
+                let stored = known.messages.iter().map(|message| message.uid);
+                let presence = self.presence(&range, &flags, stored)?;
+                (flags, presence)
+            }
         };
         let flags = flags.into_iter().map(|state| (state.uid, state)).collect();
         Ok(Some(
@@ -932,14 +1243,17 @@ impl Round<'_> {
     /// ones deleted and the changed flags and keywords taken over from
     /// those without a change of their own pending. Messages stored now are
     /// current already. Unread arrivals from `new_from` on are noted for the
-    /// rules and, when the mailbox `announces` its new mail, announced.
+    /// rules and, when the mailbox `announces` its new mail, announced: only
+    /// those not stored before, so a message read again is not news again,
+    /// nor is one this account moved, copied or imported there itself.
+    /// `history_from` is where a first window starts.
     fn apply(
         &mut self,
         mailbox: MailboxId,
-        arrived: Vec<NewMessage>,
-        window: Option<Window>,
+        mut arrived: Vec<NewMessage>,
+        mut window: Option<Window>,
         recorded: Option<&MailboxStatus>,
-        has_older: Option<bool>,
+        history_from: Option<Uid>,
         news: Arrivals,
     ) -> Result<(), Error> {
         let Arrivals {
@@ -951,13 +1265,19 @@ impl Round<'_> {
             .filter_map(|message| message.email_id.clone())
             .collect();
         let mut storage = self.ctx.lock()?;
+        keep_changes(&mut storage, self.ctx.account, mailbox, &mut arrived)?;
+        if let Some(window) = &mut window {
+            window.keep_read(read_up_to(&mut storage, self.ctx.account, mailbox)?);
+        }
         if !arrived.is_empty() {
+            let own = self.placed_here(&storage, mailbox, &arrived)?;
             let inserted = storage.insert_messages(mailbox, arrived)?;
             let news = match new_from {
                 Some(from) if !inserted.added.is_empty() => {
                     let landed: HashSet<MessageId> = storage
                         .refs_in(mailbox, from..=Uid::MAX)?
                         .into_iter()
+                        .filter(|stored| !own.contains(&stored.uid))
                         .map(|stored| stored.id)
                         .collect();
                     unread(
@@ -992,7 +1312,11 @@ impl Round<'_> {
                 // The user may have changed flags while the server answered:
                 // decide on what is stored now.
                 let local = storage.refs_in(mailbox, window.range.clone())?;
-                let changes = window.compare(&local, !self.features.gmail);
+                let keywords = !self.features.gmail;
+                let mut changes = window.compare(&local, keywords);
+                if !keywords {
+                    changes.keep_keywords(&storage, self.ctx.account)?;
+                }
                 let gone: HashSet<MessageId> = changes.expunged.iter().copied().collect();
                 let departing: Vec<(MessageId, String)> = local
                     .iter()
@@ -1008,35 +1332,47 @@ impl Round<'_> {
             .map_or(&[][..], |(_, departing)| departing.as_slice());
         self.carry_bodies(&mut storage, &wanted, departing)?;
         if let Some((changes, _)) = compared {
-            if !changes.expunged.is_empty() {
-                storage.delete_messages(&changes.expunged)?;
-                storage.publish(Event::MessagesRemoved {
-                    ids: changes.expunged,
-                });
-            }
-            let mut updated: Vec<MessageSummary> = Vec::new();
-            if !changes.flags.is_empty() {
-                updated = storage.set_flags(&changes.flags, false)?;
-            }
-            if !changes.keywords.is_empty() {
-                for summary in storage.set_keywords(&changes.keywords, false)? {
-                    match updated.iter_mut().find(|known| known.id == summary.id) {
-                        Some(slot) => *slot = summary,
-                        None => updated.push(summary),
-                    }
-                }
-            }
-            if !updated.is_empty() {
-                storage.publish(Event::MessagesUpserted(updated));
-            }
+            take_over(&mut storage, changes)?;
         }
-        if let Some(has_older) = has_older {
-            storage.set_mailbox_has_older(mailbox, has_older)?;
+        if let Some(from) = history_from {
+            storage.set_mailbox_history_from(mailbox, from)?;
+            storage.set_mailbox_has_older(mailbox, from > 1)?;
         }
         if let Some(recorded) = recorded {
             self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
+            ops::recount(&mut *storage, self.ctx.account, mailbox)?;
         }
         Ok(())
+    }
+
+    /// The uids of those of `arrived` that this account put in `mailbox`
+    /// itself: by an operation the server carried out without saying where
+    /// they went, or by one still queued whose answer is not in yet.
+    fn placed_here(
+        &mut self,
+        storage: &Locked<'_>,
+        mailbox: MailboxId,
+        arrived: &[NewMessage],
+    ) -> Result<HashSet<Uid>, Error> {
+        let mut own = HashSet::new();
+        for id in ops::arriving(&**storage, self.ctx.account, mailbox)? {
+            if let Some(placed) = Fingerprint::of(&**storage, id)? {
+                let found = arrived
+                    .iter()
+                    .find(|message| !own.contains(&message.uid) && placed.matches(message))
+                    .map(|message| message.uid);
+                own.extend(found);
+            }
+        }
+        if let Some(placed) = self.progress.placed.get_mut(&mailbox) {
+            for message in arrived {
+                if let Some(at) = placed.iter().position(|placed| placed.matches(message)) {
+                    placed.swap_remove(at);
+                    own.insert(message.uid);
+                }
+            }
+        }
+        Ok(own)
     }
 
     /// Gives the messages that arrived with the object ids `wanted` the body
@@ -1131,6 +1467,213 @@ impl Round<'_> {
     }
 }
 
+/// Brings `arrived` in step with what queued operations are still to change
+/// of the mailbox on the server. The messages one takes out of it are
+/// dropped: they are gone from it here. Those one marks read are read. What
+/// the server then refuses to do is undone by the replay.
+pub(super) fn keep_changes(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    mailbox: MailboxId,
+    arrived: &mut Vec<NewMessage>,
+) -> Result<(), Error> {
+    if arrived.is_empty() {
+        return Ok(());
+    }
+    // Uids queued before the server renumbered the mailbox name none of
+    // these messages.
+    let stored = storage
+        .mailbox(mailbox)?
+        .and_then(|stored| stored.uid_validity);
+    for (_, op) in ops::queued(&mut **storage, account)? {
+        match op {
+            Op::Move { items, .. } | Op::Delete { items } => {
+                let leaving: HashSet<Uid> = items
+                    .iter()
+                    .filter(|origin| {
+                        origin.mailbox == mailbox && ops::current(origin.uid_validity, stored)
+                    })
+                    .map(|origin| origin.uid)
+                    .collect();
+                arrived.retain(|message| !leaving.contains(&message.uid));
+            }
+            Op::MarkRead {
+                mailbox: read,
+                up_to,
+                uid_validity,
+            } if read == mailbox && ops::current(uid_validity, stored) => {
+                for message in arrived.iter_mut().filter(|message| message.uid <= up_to) {
+                    message.flags.seen = true;
+                }
+            }
+            Op::Expunge {
+                mailbox: emptied,
+                up_to,
+                uid_validity,
+                arriving,
+                keep,
+            } if emptied == mailbox && ops::current(uid_validity, stored) => {
+                let gone = ops::told_apart(&arriving, arrived);
+                arrived.retain(|message| {
+                    keep.contains(&message.uid)
+                        || (message.uid > up_to && !gone.contains(&message.uid))
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What has to change on the server for it to have the edits of `message`;
+/// `None` when it has them already.
+fn update(message: &DirtyMessage, server: &FlagState) -> Option<FlagUpdate> {
+    let edits = &message.edits;
+    let differs =
+        |edited: bool, mine: bool, theirs: bool| (edited && mine != theirs).then_some(mine);
+    let (mine, theirs) = (message.flags, server.flags);
+    let update = FlagUpdate {
+        uid: message.uid,
+        seen: differs(edits.flags.seen, mine.seen, theirs.seen),
+        flagged: differs(edits.flags.flagged, mine.flagged, theirs.flagged),
+        answered: differs(edits.flags.answered, mine.answered, theirs.answered),
+        forwarded: differs(edits.flags.forwarded, mine.forwarded, theirs.forwarded),
+        // Gmail's keywords here include its labels, which the session
+        // writes with `X-GM-LABELS` (and reads back with the flags).
+        add_keywords: missing_from(&edits.added, &server.keywords),
+        remove_keywords: server
+            .keywords
+            .iter()
+            .filter(|keyword| has_keyword(&edits.removed, keyword))
+            .cloned()
+            .collect(),
+        unchanged_since: server.mod_seq,
+        ..FlagUpdate::default()
+    };
+    let changes = update.seen.is_some()
+        || update.flagged.is_some()
+        || update.answered.is_some()
+        || update.forwarded.is_some()
+        || !update.add_keywords.is_empty()
+        || !update.remove_keywords.is_empty();
+    changes.then_some(update)
+}
+
+/// How many of the messages are stored as unread.
+fn unread_of(storage: &Locked<'_>, ids: &[MessageId]) -> Result<i64, Error> {
+    let messages = storage.summaries(ids)?;
+    Ok(ops::count(
+        messages
+            .iter()
+            .filter(|message| !message.flags.seen)
+            .count(),
+    ))
+}
+
+/// The highest uid of `mailbox` that a queued operation is still to mark
+/// read on the server; 0 without one.
+fn read_up_to(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    mailbox: MailboxId,
+) -> Result<Uid, Error> {
+    let stored = storage
+        .mailbox(mailbox)?
+        .and_then(|stored| stored.uid_validity);
+    Ok(ops::queued(&mut **storage, account)?
+        .into_iter()
+        .filter_map(|(_, op)| match op {
+            Op::MarkRead {
+                mailbox: read,
+                up_to,
+                uid_validity,
+            } if read == mailbox && ops::current(uid_validity, stored) => Some(up_to),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0))
+}
+
+/// Brings the messages stored of `range` in step with the server, which
+/// lists `listed` there (uid ascending) and answered with `page` when asked
+/// for those. Keywords are compared only with `keywords`.
+pub(super) fn follow_page(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    mailbox: MailboxId,
+    range: RangeInclusive<Uid>,
+    listed: Vec<Uid>,
+    page: &[RemoteMessage],
+    keywords: bool,
+) -> Result<(), Error> {
+    let local = storage.refs_in(mailbox, range.clone())?;
+    let mut window = Window {
+        range,
+        flags: page
+            .iter()
+            .map(|message| {
+                let state = FlagState {
+                    uid: message.uid,
+                    flags: message.flags,
+                    keywords: message.keywords.clone(),
+                    mod_seq: None,
+                };
+                (message.uid, state)
+            })
+            .collect(),
+        presence: Presence::Listed(listed),
+    }
+    .ascending();
+    window.keep_read(read_up_to(storage, account, mailbox)?);
+    let mut changes = window.compare(&local, keywords);
+    if !keywords {
+        changes.keep_keywords(storage, account)?;
+    }
+    take_over(storage, changes)
+}
+
+/// Deletes the expunged messages and takes the server's flags and keywords
+/// over, except where changes made here have yet to reach it.
+fn take_over(storage: &mut Locked<'_>, changes: Changes) -> Result<(), Error> {
+    if !changes.expunged.is_empty() {
+        storage.delete_messages(&changes.expunged)?;
+        storage.publish(Event::MessagesRemoved {
+            ids: changes.expunged,
+        });
+    }
+    if !changes.states.is_empty() {
+        let updated = storage.merge_flags(&changes.states)?;
+        if !updated.is_empty() {
+            storage.publish(Event::MessagesUpserted(updated));
+        }
+    }
+    Ok(())
+}
+
+impl Changes {
+    /// Leaves the keywords of every message as they are, for a server whose
+    /// answers do not always have them. `states` carry the stored ones;
+    /// taken for the server's, those would settle the edits among them, so
+    /// the edits are taken out again.
+    fn keep_keywords(&mut self, storage: &Locked<'_>, account: AccountId) -> Result<(), Error> {
+        if self.states.is_empty() {
+            return Ok(());
+        }
+        let edited: HashMap<MessageId, DirtyMessage> = storage
+            .dirty_messages(account)?
+            .into_iter()
+            .map(|message| (message.id, message))
+            .collect();
+        for (id, _, keywords) in &mut self.states {
+            if let Some(DirtyMessage { edits, .. }) = edited.get(id) {
+                keywords.retain(|keyword| !has_keyword(&edits.added, keyword));
+                keywords.extend(edits.removed.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Window {
     /// Sorts what the session returned, should it not be ascending.
     fn ascending(mut self) -> Self {
@@ -1145,10 +1688,18 @@ impl Window {
         self
     }
 
+    /// Counts the messages with a uid up to `up_to` as read: they are here,
+    /// and the server has yet to hear of it.
+    fn keep_read(&mut self, up_to: Uid) {
+        for (_, state) in self.flags.iter_mut().filter(|(uid, _)| *uid <= up_to) {
+            state.flags.seen = true;
+        }
+    }
+
     /// Of the `local` messages (uid ascending), the ones the server no
-    /// longer has, and the flags and keywords to take over: those the
-    /// server changed, on messages without a change of their own pending.
-    /// Keywords are compared only with `keywords`.
+    /// longer has, and the server's state of those that differ from it or
+    /// have changes it lacks. Keywords are compared only with `keywords`,
+    /// and are the stored ones otherwise.
     fn compare(&self, local: &[MessageRef], keywords: bool) -> Changes {
         let mut changes = Changes::default();
         for message in local {
@@ -1159,7 +1710,6 @@ impl Window {
                 .and_then(|at| self.flags.get(at))
                 .map(|(_, state)| state);
             let gone = match &self.presence {
-                Presence::Flagged => state.is_none(),
                 Presence::Listed(present) => present.binary_search(&message.uid).is_err(),
                 Presence::Vanished(vanished) => {
                     vanished.iter().any(|range| range.contains(&message.uid))
@@ -1173,17 +1723,16 @@ impl Window {
             let Some(state) = state else {
                 continue;
             };
-            if message.dirty {
+            let same = !keywords || same_keywords(&message.keywords, &state.keywords);
+            if same && state.flags == message.flags && !message.dirty {
                 continue;
             }
-            if state.flags != message.flags {
-                changes.flags.push((message.id, state.flags));
-            }
-            if keywords && !same_keywords(&message.keywords, &state.keywords) {
-                changes
-                    .keywords
-                    .push((message.id, parse::imap_keywords(&state.keywords)));
-            }
+            let theirs = if same {
+                message.keywords.clone()
+            } else {
+                parse::imap_keywords(&state.keywords)
+            };
+            changes.states.push((message.id, state.flags, theirs));
         }
         changes
     }

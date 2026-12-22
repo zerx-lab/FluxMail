@@ -134,6 +134,22 @@ pub(crate) fn statuses(answers: &[Answer]) -> HashMap<String, MailboxStatus> {
     statuses
 }
 
+/// The untagged answers to a `SELECT` that speak of the mailbox it opened.
+/// What a server still had to say about the one selected before comes first
+/// and ends with `* OK [CLOSED]` (RFC 7162 section 3.2.11).
+pub(crate) fn of_selected(answer: &Answer) -> &[Vec<u8>] {
+    const CLOSED: &[u8] = b"* OK [CLOSED]";
+    let start = answer
+        .untagged
+        .iter()
+        .rposition(|line| {
+            line.get(..CLOSED.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(CLOSED))
+        })
+        .map_or(0, |closed| closed + 1);
+    answer.untagged.get(start..).unwrap_or_default()
+}
+
 /// What a successful `SELECT` told: everything but the mailbox's flags.
 /// `UIDVALIDITY` and the rest arrive as `* OK [code]` lines; some servers
 /// repeat them in the tagged answer.
@@ -143,7 +159,7 @@ pub(crate) fn parse_select(answer: &Answer) -> Result<SelectedMailbox, RemoteErr
     let mut highest_mod_seq = None;
     let mut exists = 0;
     let mut codes: Vec<Code> = Vec::new();
-    for line in &answer.untagged {
+    for line in of_selected(answer) {
         match response::parse(line) {
             Some(Response::State(completion)) => codes.extend(completion.code),
             Some(Response::Exists(count)) => exists = count,
@@ -192,7 +208,7 @@ pub(crate) fn select_qresync_command<'a>(
 pub(crate) fn parse_resync(answer: &Answer) -> (Vec<RangeInclusive<Uid>>, Vec<FlagState>) {
     let mut vanished = Vec::new();
     let mut changed = Vec::new();
-    for line in &answer.untagged {
+    for line in of_selected(answer) {
         match response::parse(line) {
             Some(Response::Vanished { uids, .. }) => vanished.extend(uids),
             Some(Response::Fetch(fetch)) => {
@@ -232,7 +248,9 @@ fn status_of(data: &StatusData) -> Result<MailboxStatus, &'static str> {
             .get("UNSEEN")
             .and_then(|value| u32::try_from(value).ok())
             .ok_or("UNSEEN")?,
-        highest_mod_seq: data.get("HIGHESTMODSEQ"),
+        // RFC 7162 section 3.1.2.2: 0 stands for a mailbox that keeps no
+        // mod-sequences, which a `SELECT` reports as `NOMODSEQ`.
+        highest_mod_seq: data.get("HIGHESTMODSEQ").filter(|value| *value != 0),
         size: data.get("SIZE"),
     })
 }

@@ -31,6 +31,9 @@ pub(crate) struct Capabilities {
     pub(crate) login_delay: Option<Duration>,
     /// `EXPIRE NEVER|days [USER]` (RFC 2449)
     pub(crate) expire: Option<PopExpire>,
+    /// `AUTH-RESP-CODE` (RFC 3206): a refusal of the credentials always
+    /// carries the code `[AUTH]`.
+    pub(crate) auth_codes: bool,
 }
 
 impl Capabilities {
@@ -62,6 +65,7 @@ impl Capabilities {
                 "USER" => capabilities.user = true,
                 "SASL" => capabilities.sasl.extend(words.map(str::to_ascii_uppercase)),
                 "UTF8" => capabilities.utf8 = true,
+                "AUTH-RESP-CODE" => capabilities.auth_codes = true,
                 // A value that is not a number says nothing: the capability
                 // is skipped rather than guessed at.
                 "LOGIN-DELAY" => {

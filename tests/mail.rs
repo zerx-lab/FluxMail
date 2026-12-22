@@ -912,6 +912,77 @@ fn the_titlebar_task_bell_opens_the_task_panel() {
 }
 
 #[test]
+fn the_task_panel_names_the_bcc_recipient_who_was_refused_and_why() {
+    use fluxmail_engine::{CopyState, Envelope, NewCopy, NewOutbox, OutboxPhase, Storage};
+    use fluxmail_proto::{ComposeId, Correspondent, Failure, FailureKind, OutboxKind, OutboxState};
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let account = storage.accounts().unwrap().first().unwrap().id;
+        let copy = |who: &str| NewCopy {
+            recipient: who.to_owned(),
+            raw: b"Subject: Plans\r\n\r\nbody".to_vec(),
+        };
+        let entry = storage
+            .enqueue_outbox_copies(
+                NewOutbox {
+                    compose: ComposeId(1),
+                    account,
+                    kind: OutboxKind::Send,
+                    raw: b"Subject: Plans\r\n\r\nbody".to_vec(),
+                    envelope: Envelope::new(
+                        "grace@example.org",
+                        vec!["bob@example.org".to_owned()],
+                    ),
+                    subject: "Plans".to_owned(),
+                    to: vec![Correspondent {
+                        address: "bob@example.org".to_owned(),
+                        name: None,
+                    }],
+                    replaces: None,
+                    reply_of: None,
+                    forward_of: None,
+                    receipt_for: None,
+                    queued_at: 1_800_000_000,
+                    phase: OutboxPhase::Filed(None),
+                    schedule: None,
+                },
+                vec![copy("carol@example.net"), copy("dave@example.net")],
+            )
+            .unwrap();
+        let id = entry.item.id;
+        storage
+            .set_outbox_copy(id, "carol@example.net", &CopyState::Delivered)
+            .unwrap();
+        storage
+            .set_outbox_copy(
+                id,
+                "dave@example.net",
+                &CopyState::Refused(Failure::new(FailureKind::Unavailable, "no such user")),
+            )
+            .unwrap();
+        storage
+            .set_outbox_state(
+                id,
+                &OutboxState::Failed(Failure::new(FailureKind::Conflict, "not everyone got it")),
+            )
+            .unwrap();
+    }
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+
+    app.press("role:button[Tasks & notifications]").unwrap();
+    app.wait_for("Sent, but not to every Bcc").unwrap();
+    app.wait_for("Bcc dave@example.net: not delivered (no such user)")
+        .unwrap();
+    assert!(!app.screen().shows("carol@example.net"));
+    assert_eq!(app.screen().count("role:button[Try again]").unwrap(), 1);
+}
+
+#[test]
 fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
     use nsh_core::MountItem;
     use std::sync::{Arc, Mutex};
@@ -1144,21 +1215,20 @@ mod over_page_regressions {
     }
 
     #[test]
-    fn android_back_goes_through_the_columns_before_leaving() -> Result<(), String> {
+    fn android_back_goes_through_the_columns_before_leaving() {
         let dir = tempdir().unwrap();
-        let mut app = phone_with_mail(dir.path())?;
-        app.press(FIRST)?;
-        app.wait_for(READER)?;
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        app.press(FIRST).unwrap();
+        app.wait_for(READER).unwrap();
 
-        app.back()?;
-        app.wait_for(LIST)?;
-        app.wait_for_gone(READER, GONE)?;
-        app.back()?;
-        app.wait_for(INBOX)?;
-        app.wait_for_gone(LIST, GONE)?;
+        app.back().unwrap();
+        app.wait_for(LIST).unwrap();
+        app.wait_for_gone(READER, GONE).unwrap();
+        app.back().unwrap();
+        app.wait_for(INBOX).unwrap();
+        app.wait_for_gone(LIST, GONE).unwrap();
         // Nothing listens on the sidebar: the system leaves the app.
         assert!(app.back().is_err());
-        Ok(())
     }
 
     #[test]
@@ -1226,44 +1296,42 @@ mod over_page_regressions {
     }
 
     #[test]
-    fn a_sync_notice_leaves_the_phone_sidebars_footer_in_reach() -> Result<(), String> {
+    fn a_sync_notice_leaves_the_phone_sidebars_footer_in_reach() {
         let dir = tempdir().unwrap();
-        let mut app = phone_with_mail(dir.path())?;
-        to_sidebar(&mut app)?;
-        app.wait_for("role:button[Dismiss notification]")?;
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        to_sidebar(&mut app).unwrap();
+        app.wait_for("role:button[Dismiss notification]").unwrap();
         let notice = bounds(app.screen(), "role:button[Dismiss notification]");
         let contacts = bounds(app.screen(), "role:button[Contacts]");
         assert!(notice.bottom() <= contacts.top(), "{notice:?} {contacts:?}");
         // A covered button refuses the press.
-        app.press(SETTINGS)?;
-        app.wait_for("role:button[Accounts]")?;
-        Ok(())
+        app.press(SETTINGS).unwrap();
+        app.wait_for("role:button[Accounts]").unwrap();
     }
 
     #[test]
-    fn tag_colors_are_large_enough_to_press_on_a_phone() -> Result<(), String> {
+    fn tag_colors_are_large_enough_to_press_on_a_phone() {
         let dir = tempdir().unwrap();
-        let mut app = phone_with_mail(dir.path())?;
-        to_sidebar(&mut app)?;
-        app.press("role:button[New tag]")?;
-        app.wait_for("role:radio[Red]")?;
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        to_sidebar(&mut app).unwrap();
+        app.press("role:button[New tag]").unwrap();
+        app.wait_for("role:radio[Red]").unwrap();
         let swatch = bounds(app.screen(), "role:radio[Red]").size;
         assert!(swatch.width >= px(48.0) && swatch.height >= px(48.0));
-        Ok(())
     }
 
     #[test]
-    fn declining_to_discard_leaves_a_phones_settings_where_they_were() -> Result<(), String> {
+    fn declining_to_discard_leaves_a_phones_settings_where_they_were() {
         use nsh_testing::DialogAnswer;
 
         const REPLY: &str = "label:Reply message";
         let dir = tempdir().unwrap();
-        let mut app = phone_with_mail(dir.path())?;
-        to_sidebar(&mut app)?;
-        app.press(SETTINGS)?;
-        app.press("role:button[Mail rules]")?;
-        app.wait_for(REPLY)?;
-        app.type_text(REPLY, "Back Friday.")?;
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        to_sidebar(&mut app).unwrap();
+        app.press(SETTINGS).unwrap();
+        app.press("role:button[Mail rules]").unwrap();
+        app.wait_for(REPLY).unwrap();
+        app.type_text(REPLY, "Back Friday.").unwrap();
 
         let run = |app: &mut Headless, command: &str| -> Result<(), String> {
             app.press_key("Control+k")?;
@@ -1274,19 +1342,21 @@ mod over_page_regressions {
         };
         app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
         for (asked, command) in ["Sent", "Contacts", "New contact…"].into_iter().enumerate() {
-            run(&mut app, command)?;
+            run(&mut app, command).unwrap();
             assert_eq!(app.screen().dialogs().len(), asked + 1, "{command}");
-            assert_eq!(app.screen().input_text(REPLY)?, Some("Back Friday."));
-            assert_eq!(app.screen().count("No contacts yet")?, 0);
-            assert_eq!(app.screen().count("role:button[Cancel]")?, 0);
+            assert_eq!(
+                app.screen().input_text(REPLY).unwrap(),
+                Some("Back Friday.")
+            );
+            assert_eq!(app.screen().count("No contacts yet").unwrap(), 0);
+            assert_eq!(app.screen().count("role:button[Cancel]").unwrap(), 0);
         }
 
         app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
-        run(&mut app, "Sent")?;
-        app.wait_for_gone(REPLY, GONE)?;
-        app.wait_for(LIST)?;
-        app.wait_for_gone(FIRST, GONE)?;
-        Ok(())
+        run(&mut app, "Sent").unwrap();
+        app.wait_for_gone(REPLY, GONE).unwrap();
+        app.wait_for(LIST).unwrap();
+        app.wait_for_gone(FIRST, GONE).unwrap();
     }
 
     #[test]

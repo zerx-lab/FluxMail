@@ -11,9 +11,11 @@ use fluxmail_proto::{AccountId, Event, MailboxId, MailboxRole, MessageId};
 use super::Engine;
 use super::place::{account_settings, announce_mailboxes};
 use crate::driver::{self, Capability, Placement, Request};
-use crate::ops::{self, Op};
+use crate::ops::{self, Fingerprint, Op};
 use crate::shared::Locked;
-use crate::{Error, MailboxRecord, MailboxUpdate, StorageError, StoredMailbox};
+use crate::{
+    Error, MailboxRecord, MailboxUpdate, MessageLocation, Storage, StorageError, StoredMailbox,
+};
 
 /// The longest folder name accepted, counted in Unicode scalar values.
 const MAX_NAME_CHARS: usize = 255;
@@ -31,6 +33,49 @@ fn folder_name(raw: &str) -> Result<&str, Error> {
         return Err(Error::InvalidMailboxName);
     }
     Ok(name)
+}
+
+/// The messages in `mailbox` that are moving to another account: until that
+/// account's server holds the copy, the original is all there is of one.
+fn leaving(
+    storage: &dyn Storage,
+    mailbox: MailboxId,
+) -> Result<Vec<(MessageId, MessageLocation)>, Error> {
+    let mut leaving = Vec::new();
+    for id in ops::in_flight(storage)? {
+        if let Some(location) = storage.message_location(id)?
+            && location.mailbox == mailbox
+        {
+            leaving.push((id, location));
+        }
+    }
+    Ok(leaving)
+}
+
+/// [`Storage::clear_mailbox`] for all messages but `staying`.
+fn clear_except(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    mailbox: MailboxId,
+    staying: &[(MessageId, MessageLocation)],
+) -> Result<Vec<MessageId>, Error> {
+    let arriving = ops::arriving(&**storage, account, mailbox)?;
+    let removed: Vec<MessageId> = storage
+        .refs_in(mailbox, 1..=crate::Uid::MAX)?
+        .into_iter()
+        .map(|message| message.id)
+        .chain(
+            storage
+                .summaries(&arriving)?
+                .into_iter()
+                .filter(|message| message.mailbox == mailbox)
+                .map(|message| message.id),
+        )
+        .filter(|id| !staying.iter().any(|(staying, _)| staying == id))
+        .collect();
+    storage.delete_messages(&removed)?;
+    storage.set_mailbox_sync_state(mailbox, None)?;
+    Ok(removed)
 }
 
 impl Engine {
@@ -185,13 +230,11 @@ impl Engine {
             .ok_or(Error::AccountNotConfigured(account))?;
         let placement = driver::placement(&settings);
         if placement != Placement::Local {
-            Op::RenameMailbox {
-                mailbox: id,
-                parent,
-                name: name.to_owned(),
-                was: was.clone(),
-            }
-            .enqueue(&mut storage, account, self.shared.clock.now())?;
+            ops::renaming(&mut *storage, &stored, parent, name)?.enqueue(
+                &mut storage,
+                account,
+                self.shared.clock.now(),
+            )?;
         }
         for below in &all {
             let Some(tail) = below
@@ -235,15 +278,19 @@ impl Engine {
         if stored.mailbox.role == MailboxRole::Inbox {
             return Err(Error::MailboxUnusable(id));
         }
+        if let Some((busy, _)) = leaving(&*storage, id)?.first() {
+            return Err(Error::MessageBusy(*busy));
+        }
         let settings = account_settings(&*storage, account)?;
         let placement = driver::placement(&settings);
         // A folder its server never made has nothing to delete there.
         let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
         if queued {
-            Op::DeleteMailbox {
-                remote: stored.remote,
-            }
-            .enqueue(&mut storage, account, self.shared.clock.now())?;
+            ops::deletion(&mut *storage, &stored)?.enqueue(
+                &mut storage,
+                account,
+                self.shared.clock.now(),
+            )?;
         }
         let mut removed = Vec::new();
         if driver::folders_are_labels(&settings) && stored.mailbox.role == MailboxRole::Other {
@@ -260,7 +307,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Deletes every message of the folder, here and on the server.
+    /// Deletes every message of the folder, here and on the server, except
+    /// those that are moving to another account.
     pub(super) fn empty_mailbox(&self, id: MailboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
@@ -268,13 +316,15 @@ impl Engine {
         if !stored.mailbox.selectable {
             return Err(Error::MailboxUnusable(id));
         }
+        let staying = leaving(&*storage, id)?;
         let settings = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?
             .settings
             .ok_or(Error::AccountNotConfigured(account))?;
         let placement = driver::placement(&settings);
-        let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
+        let made = !ops::is_placeholder(&stored.remote);
+        let mut queued = placement != Placement::Local && made;
         if queued && driver::parent_by_id(&settings) {
             let known: Vec<_> = storage
                 .refs_in(id, 1..=crate::Uid::MAX)?
@@ -293,30 +343,48 @@ impl Engine {
                 mailbox: id,
                 known,
                 snapshot,
+                keep: staying
+                    .iter()
+                    .filter_map(|(_, location)| location.remote_id.clone())
+                    .collect(),
             }
             .enqueue(&mut storage, account, self.shared.clock.now())?;
-        } else if queued {
-            // What the server holds now: the newest message stored, or what
-            // the last status said it would number next.
-            let newest = storage
-                .newest_refs(id, 1)?
-                .first()
-                .map(|message| message.uid);
-            let announced = stored
-                .status
-                .and_then(|status| status.uid_next)
-                .map(|next| next.saturating_sub(1));
-            let up_to = newest.max(announced).unwrap_or(0);
-            if up_to > 0 {
-                Op::Expunge { mailbox: id, up_to }.enqueue(
-                    &mut storage,
-                    account,
-                    self.shared.clock.now(),
-                )?;
+        } else if placement != Placement::Local && !driver::parent_by_id(&settings) {
+            // What the server holds now.
+            let numbered = ops::numbered(&*storage, &stored)?;
+            let up_to = numbered.map_or(0, |(_, up_to)| up_to);
+            // Messages on their way here get uids above that, or go to a
+            // folder that is itself still to be made.
+            let mut arriving = Vec::new();
+            for message in ops::arriving(&*storage, account, id)? {
+                arriving.extend(Fingerprint::of(&*storage, message)?);
+            }
+            queued = up_to > 0 || !arriving.is_empty();
+            if queued {
+                Op::Expunge {
+                    mailbox: id,
+                    up_to,
+                    uid_validity: numbered.map(|(uid_validity, _)| uid_validity),
+                    arriving,
+                    keep: staying.iter().map(|(_, location)| location.uid).collect(),
+                }
+                .enqueue(&mut storage, account, self.shared.clock.now())?;
             }
         }
-        let removed = storage.clear_mailbox(id)?;
-        storage.set_mailbox_counts(id, 0, 0)?;
+        let removed = if staying.is_empty() {
+            storage.clear_mailbox(id)?
+        } else {
+            clear_except(&mut storage, account, id, &staying)?
+        };
+        let unread = staying
+            .iter()
+            .filter(|(_, location)| !location.flags.seen)
+            .count();
+        storage.set_mailbox_counts(
+            id,
+            u32::try_from(staying.len()).unwrap_or(u32::MAX),
+            u32::try_from(unread).unwrap_or(u32::MAX),
+        )?;
         if !removed.is_empty() {
             storage.publish(Event::MessagesRemoved { ids: removed });
         }

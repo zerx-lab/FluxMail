@@ -99,7 +99,9 @@ impl LocalBackend {
             // the settings it keeps, and every connector and HTTP client
             // reads it when it connects.
             let network = Network::new();
-            let dns: Arc<dyn Dns> = Arc::new(DohResolver::new(&network));
+            // The resolvers discovery asks, in its order.
+            let dns: Arc<dyn Dns> =
+                Arc::new(DohResolver::new(&network, Autoconfig::DEFAULT_RESOLVERS));
             Ok(Engine::new(
                 Services {
                     storage: Box::new(storage),

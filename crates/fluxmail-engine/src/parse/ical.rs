@@ -71,29 +71,28 @@ impl Component {
     }
 }
 
-/// The lines of `raw` with the folding undone (RFC 5545 section 3.1): a line
-/// that starts with a space or tab continues the one before, and the space or
-/// tab goes. Line ends may be CRLF or LF; blank lines vanish. Unfolding comes
-/// before decoding: a producer may fold in the middle of a UTF-8 sequence.
-fn unfold(raw: &[u8]) -> Vec<String> {
+/// `raw` with the folding undone (RFC 5545 section 3.1): a line that starts
+/// with a space or tab continues the one before, and the space or tab goes.
+/// Line ends may be CRLF or LF and become LF; blank lines vanish. Unfolding
+/// comes before decoding: a producer may fold in the middle of a character of
+/// several bytes.
+pub(super) fn unfold(raw: &[u8]) -> Vec<u8> {
     let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
-    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut lines = Vec::with_capacity(raw.len());
     for line in raw.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some((b' ' | b'\t', rest)) = line.split_first()
-            && let Some(last) = lines.last_mut()
-        {
-            last.extend_from_slice(rest);
-            continue;
-        }
-        if !line.is_empty() {
-            lines.push(line.to_vec());
+        match line.split_first() {
+            Some((b' ' | b'\t', rest)) if !lines.is_empty() => lines.extend_from_slice(rest),
+            Some(_) => {
+                if !lines.is_empty() {
+                    lines.push(b'\n');
+                }
+                lines.extend_from_slice(line);
+            }
+            None => {}
         }
     }
     lines
-        .into_iter()
-        .map(|line| String::from_utf8_lossy(&line).into_owned())
-        .collect()
 }
 
 /// `text` up to the first of `stops` and the rest from that character; the
@@ -212,8 +211,8 @@ pub(crate) fn components(raw: &[u8]) -> Option<Vec<Component>> {
             None => roots.push(done),
         }
     }
-    for text in unfold(raw) {
-        let Some(line) = parse_line(&text) else {
+    for text in String::from_utf8_lossy(&unfold(raw)).split('\n') {
+        let Some(line) = parse_line(text) else {
             continue;
         };
         match line.name.as_str() {
@@ -355,6 +354,7 @@ struct Rule {
     count: Option<i64>,
     months: Vec<i8>,
     days: Vec<(i8, Weekday)>,
+    /// Days of the month; a negative one counts from the end.
     month_days: Vec<i8>,
 }
 
@@ -511,6 +511,17 @@ impl Observance {
             let Ok(first) = civil::Date::new(year, month, 1) else {
                 continue;
             };
+            let month_days: Vec<i8> = rule
+                .month_days
+                .iter()
+                .map(|day| {
+                    if *day < 0 {
+                        day.saturating_add(first.days_in_month()).saturating_add(1)
+                    } else {
+                        *day
+                    }
+                })
+                .collect();
             let mut dates = Vec::new();
             if !rule.days.is_empty() {
                 for (ordinal, day) in &rule.days {
@@ -522,10 +533,15 @@ impl Observance {
                         dates.extend(first.nth_weekday_of_month(*ordinal, *day).ok());
                     }
                 }
-                dates.retain(|date| date.month() == month);
-            } else if !rule.month_days.is_empty() {
+                // With both, the days that satisfy both (RFC 5545 section
+                // 3.3.10): "the Sunday from the 25th to the 31st".
+                dates.retain(|date| {
+                    date.month() == month
+                        && (month_days.is_empty() || month_days.contains(&date.day()))
+                });
+            } else if !month_days.is_empty() {
                 dates.extend(
-                    rule.month_days
+                    month_days
                         .iter()
                         .filter_map(|day| civil::Date::new(year, month, *day).ok()),
                 );

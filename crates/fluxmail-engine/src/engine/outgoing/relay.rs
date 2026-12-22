@@ -3,14 +3,16 @@
 //!
 //! A message with more recipients than the server takes in one transaction
 //! (`LIMITS`, RFC 9422) goes in several, and a session that has used up its
-//! `MAILMAX` is replaced by a new one.
+//! `MAILMAX` is replaced by a new one. A server that states no limit may
+//! still refuse the recipients past one (RFC 5321 section 4.5.3.1.10): the
+//! drain remembers how many it took and sends in groups of that size.
 
 use fluxmail_proto::{Account, Endpoint, OutboxId, ServerSettings};
 
 use crate::driver::credentials;
 use crate::shared::Ctx;
 use crate::submit::smtp_retry_safe;
-use crate::{Envelope, Error, Login, RemoteError, Submission, SubmissionFeatures};
+use crate::{Envelope, Error, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures};
 
 /// How long a kept session may sit unused, in seconds, and still be trusted
 /// to be open: servers hang up on idle clients after a few minutes, and a
@@ -39,6 +41,9 @@ pub(super) struct Failed {
 #[derive(Default)]
 pub(super) struct Relay {
     kept: Option<Kept>,
+    /// The most recipients the server took in one transaction before it
+    /// refused the rest for their number. A new session does not state it.
+    learned: Option<u32>,
 }
 
 struct Kept {
@@ -142,11 +147,25 @@ impl Relay {
                     }
                 }
                 Err(error) => {
+                    let told = kept.session.features();
+                    // The server took nothing, but showed how many
+                    // recipients it takes at once: fewer than were asked
+                    // for, so each new try is smaller than the last.
+                    let fewer = error.kind == RemoteErrorKind::Deferred
+                        && told.group_len(rest) < group.len();
                     // A definitive refusal can still leave the connection
                     // unusable (e.g. pipelined DATA accepted despite a
                     // refused recipient, or a failed RSET). The error kind
                     // describes the delivery, not the connection's state.
                     self.close();
+                    if fewer {
+                        self.learned = told.max_recipients;
+                        // A server holds one transaction: the caller keeps a
+                        // held message on this device instead.
+                        if envelope.hold_until.is_none() {
+                            continue;
+                        }
+                    }
                     return Err(Failed {
                         safe_to_retry: smtp_retry_safe(error.kind),
                         error: error.into(),
@@ -162,6 +181,14 @@ impl Relay {
             })?;
             rest = later;
         }
+    }
+
+    /// Whether the server has shown that it takes `recipients` only in
+    /// several transactions.
+    pub(super) fn splits(&self, recipients: &[String]) -> bool {
+        self.learned
+            .and_then(|most| usize::try_from(most).ok())
+            .is_some_and(|most| recipients.len() > most)
     }
 
     /// Ends the session, if there is one.
@@ -184,7 +211,12 @@ impl Relay {
             Some(kept) => kept,
             None => {
                 let session = connect(route)?;
-                let features = session.features();
+                let mut features = session.features();
+                features.max_recipients = features
+                    .max_recipients
+                    .into_iter()
+                    .chain(self.learned)
+                    .min();
                 Kept {
                     session,
                     settings: route.settings.clone(),

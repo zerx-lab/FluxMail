@@ -50,13 +50,13 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    Authority, AutocryptPeer, BodyState, ContactCandidate, DirectoryFields, DirtyMessage,
-    DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules,
-    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation,
-    MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
-    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, SenderLogoRecord,
-    SiteIconRecord, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox,
-    StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, ContactCandidate, CopyState, DirectoryFields,
+    DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining,
+    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
+    MaildropRename, MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey,
+    NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
+    Relocation, SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredAddressBook,
+    StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
@@ -298,6 +298,18 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::insert(db, account, &record))
     }
 
+    fn restore_mailbox(
+        &mut self,
+        id: MailboxId,
+        account: AccountId,
+        record: &MailboxRecord,
+        uid_validity: Option<u32>,
+    ) -> Result<bool, StorageError> {
+        let record = record.clone();
+        self.worker
+            .run(move |db| mailboxes::restore(db, id, account, &record, uid_validity))
+    }
+
     fn create_local_mailbox(
         &mut self,
         account: AccountId,
@@ -397,6 +409,11 @@ impl Storage for SqliteStorage {
     ) -> Result<bool, StorageError> {
         self.worker
             .run(move |db| mailboxes::set_has_older(db, id, has_older))
+    }
+
+    fn set_mailbox_history_from(&mut self, id: MailboxId, from: Uid) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| mailboxes::set_history_from(db, id, from))
     }
 
     fn set_mailbox_access(
@@ -513,6 +530,25 @@ impl Storage for SqliteStorage {
         let changes = changes.to_vec();
         self.worker
             .run(move |db| messages::set_keywords(db, &changes, dirty))
+    }
+
+    fn merge_flags(
+        &mut self,
+        server: &[(MessageId, MessageFlags, Vec<String>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let server = server.to_vec();
+        self.worker
+            .run(move |db| messages::merge_flags(db, &server))
+    }
+
+    fn rename_keywords(
+        &mut self,
+        account: AccountId,
+        renamed: &[(String, String)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let renamed = renamed.to_vec();
+        self.worker
+            .run(move |db| messages::rename_keywords(db, account, &renamed))
     }
 
     fn set_snoozed(
@@ -863,15 +899,6 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::copies_of(db, id))
     }
 
-    fn record_keyword_removals(
-        &mut self,
-        changes: &[(MessageId, Vec<String>)],
-    ) -> Result<(), StorageError> {
-        let changes = changes.to_vec();
-        self.worker
-            .run(move |db| messages::record_keyword_removals(db, &changes))
-    }
-
     // Junk filter
 
     fn junk_filter(
@@ -934,6 +961,17 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| pop::outside_trash(db, account))
     }
 
+    fn move_maildrop(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+        rename: &MaildropRename,
+    ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
+        let (settings, rename) = (settings.clone(), rename.clone());
+        self.worker
+            .run(move |db| pop::move_maildrop(db, id, &settings, &rename))
+    }
+
     // Pending operations
 
     fn enqueue_op(
@@ -959,6 +997,14 @@ impl Storage for SqliteStorage {
     fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError> {
         let failure = failure.to_owned();
         self.worker.run(move |db| queue::fail(db, id, &failure))
+    }
+
+    fn set_op_mark(&mut self, id: OpId, mark: Vec<u8>) -> Result<bool, StorageError> {
+        self.worker.run(move |db| queue::set_mark(db, id, mark))
+    }
+
+    fn op_mark(&self, id: OpId) -> Result<Option<Vec<u8>>, StorageError> {
+        self.worker.run(move |db| queue::mark(db, id))
     }
 
     fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError> {
@@ -1038,8 +1084,34 @@ impl Storage for SqliteStorage {
 
     // Outbox
 
-    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError> {
-        self.worker.run(move |db| outbox::enqueue(db, new))
+    fn enqueue_outbox_copies(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+    ) -> Result<OutboxEntry, StorageError> {
+        self.worker.run(move |db| outbox::enqueue(db, new, copies))
+    }
+
+    fn outbox_copy_raw(
+        &self,
+        id: OutboxId,
+        recipient: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let recipient = recipient.to_owned();
+        self.worker
+            .run(move |db| outbox::copy_raw(db, id, &recipient))
+    }
+
+    fn set_outbox_copy(
+        &mut self,
+        id: OutboxId,
+        recipient: &str,
+        state: &CopyState,
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let recipient = recipient.to_owned();
+        let state = state.clone();
+        self.worker
+            .run(move |db| outbox::set_copy(db, id, &recipient, &state))
     }
 
     fn outbox(&self, account: Option<AccountId>) -> Result<Vec<OutboxEntry>, StorageError> {
@@ -1074,6 +1146,19 @@ impl Storage for SqliteStorage {
         let recipients = recipients.to_vec();
         self.worker
             .run(move |db| outbox::set_recipients(db, id, &recipients))
+    }
+
+    fn set_outbox_filing(
+        &mut self,
+        id: OutboxId,
+        filing: Option<fluxmail_engine::Filing>,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| outbox::set_filing(db, id, filing))
+    }
+
+    fn set_outbox_uncertain(&mut self, id: OutboxId) -> Result<(), StorageError> {
+        self.worker.run(move |db| outbox::set_uncertain(db, id))
     }
 
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {

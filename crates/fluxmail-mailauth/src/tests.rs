@@ -906,6 +906,166 @@ fn a_forged_report_above_the_receiving_block_cannot_beat_the_servers_own() {
     );
 }
 
+/// What an attacker who connects to the border server directly puts at the
+/// top of the message, where the next field above is the server's own.
+fn forged_report(authserv_id: &str) -> String {
+    format!(
+        "Authentication-Results: {authserv_id}; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass\r\n"
+    )
+}
+
+#[test]
+fn nothing_the_sender_writes_below_the_border_becomes_a_pass() {
+    let own_pass = "Received: from mail.example.test (mail.example.test [198.51.100.9])\r\n\tby mx.recv.test with ESMTP id 1; Tue, 01 Dec 2026 09:00:00 +0000\r\n";
+    // The client says the name of a host of the infrastructure.
+    let posing = "Received: from mx2.recv.test (unknown [192.0.2.5])\r\n\tby mx.recv.test with ESMTP id 7; Tue, 01 Dec 2026 10:00:01 +0000\r\n";
+    let servers_fail =
+        "Authentication-Results: mx.recv.test; spf=fail smtp.mailfrom=example.test\r\n";
+    for id in ["mx.recv.test", "other.recv.test", "recv.test"] {
+        let forged = forged_report(id);
+        for headers in [
+            format!("{OWN_HOP}{forged}"),
+            format!("{OWN_HOP}{forged}{own_pass}"),
+            format!("{RETURN_PATH}{BORDER_HOP}{forged}"),
+            format!("{RETURN_PATH}{BORDER_HOP}{forged}{own_pass}"),
+            format!("{RETURN_PATH}{posing}{forged}{own_pass}"),
+            format!("{servers_fail}{RETURN_PATH}{BORDER_HOP}{forged}{own_pass}"),
+            // No field of the infrastructure at all.
+            forged.clone(),
+            format!("{forged}{UPSTREAM_HOP}"),
+        ] {
+            // Only 198.51.100.9 may send for the domain.
+            let w = spf_world("v=spf1 ip4:198.51.100.9 -all");
+            let raw = mail(&headers, "ada@example.test", BODY);
+            let result = check(&w, &raw);
+            assert_eq!(result.dmarc.result, AuthVerdict::Fail, "{headers}");
+            let seen: Vec<_> = result
+                .reported
+                .iter()
+                .filter_map(|report| report.spf.as_ref())
+                .map(|spf| spf.result)
+                .collect();
+            assert!(!seen.contains(&SpfVerdict::Pass), "{headers}");
+            assert_eq!(
+                w.auth.reported_authentication(&raw, &receiving()),
+                result.reported,
+                "{headers}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_topmost_report_with_an_spf_result_decides() {
+    let w = spf_world("v=spf1 +all");
+    let border_fail =
+        "Authentication-Results: mx.recv.test; spf=fail smtp.mailfrom=example.test\r\n";
+    let raw = mail(
+        &format!(
+            "Authentication-Results: filter.recv.test; dkim=none\r\n{border_fail}{}{RETURN_PATH}{BORDER_HOP}",
+            forged_report("other.recv.test")
+        ),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.reported.len(), 3);
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+}
+
+/// The header block each provider writes on a message that `192.0.2.5` sent
+/// for `bounce@example.test`, down to its border server's last field.
+const GMAIL: &str = "Delivered-To: ann@gmail.com\r\nReceived: by 2002:a05:6402:1a4f:b0:5d0:1234:5678 with SMTP id s15csp1;\r\n        Tue, 01 Dec 2026 02:00:02 -0800 (PST)\r\nX-Received: by 2002:a17:906:4c1:b0:a9a:1:2 with SMTP id v1;\r\n        Tue, 01 Dec 2026 02:00:01 -0800 (PST)\r\nReturn-Path: <bounce@example.test>\r\nReceived: from relay.example.test (relay.example.test. [192.0.2.5])\r\n        by mx.google.com with ESMTPS id a1si1.1.2026.12.01.02.00.01\r\n        for <ann@gmail.com>;\r\n        Tue, 01 Dec 2026 02:00:01 -0800 (PST)\r\nReceived-SPF: pass (google.com: domain of bounce@example.test designates 192.0.2.5 as permitted sender) client-ip=192.0.2.5;\r\nAuthentication-Results: mx.google.com;\r\n       spf=pass (google.com: domain of bounce@example.test designates 192.0.2.5 as permitted sender) smtp.mailfrom=bounce@example.test;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.test\r\n";
+const FASTMAIL: &str = "Return-Path: <bounce@example.test>\r\nReceived: from compute1.internal (compute1.nyi.internal [10.202.2.41])\r\n\t by sloti1n01 (Cyrus 3.9.0-alpha0) with LMTPA;\r\n\t Tue, 01 Dec 2026 05:00:03 -0500\r\nReceived: from mx1 ([10.202.2.200])\r\n  by compute1.internal (MEProxy); Tue, 01 Dec 2026 05:00:02 -0500\r\nReceived: from mx1.messagingengine.com (localhost [127.0.0.1])\r\n    by mx1.messagingengine.com (Authentication Milter) with ESMTP\r\n    id 1.2; Tue, 01 Dec 2026 05:00:02 -0500\r\nAuthentication-Results: mx1.messagingengine.com;\r\n    dkim=none (no signatures found);\r\n    dmarc=pass policy.published-domain-policy=reject header.from=example.test;\r\n    spf=pass smtp.mailfrom=bounce@example.test smtp.helo=relay.example.test\r\nReceived: from relay.example.test (relay.example.test [192.0.2.5])\r\n\tby mx1.messagingengine.com (Postfix) with ESMTPS id 3\r\n\tfor <ann@fastmail.com>; Tue, 01 Dec 2026 05:00:01 -0500 (EST)\r\n";
+/// Exchange Online writes a report without an `authserv-id`, which names
+/// nobody: only a check made here, from its border hop, can tell.
+const OUTLOOK: &str = "Received: from AM0PR05MB1111.eurprd05.prod.outlook.com (::1) by\r\n VI1PR05MB2222.eurprd05.prod.outlook.com with HTTPS; Tue, 1 Dec 2026 10:00:03 +0000\r\nReceived: from DB8PR04CA0011.eurprd04.prod.outlook.com (2603:10a6:10:110::21)\r\n by AM0PR05MB1111.eurprd05.prod.outlook.com (2603:10a6:208:fb::14) with\r\n Microsoft SMTP Server (version=TLS1_2) id 15.20.1; Tue, 1 Dec 2026 10:00:02 +0000\r\nReceived: from DB5EUR02FT011.eop-EUR02.prod.protection.outlook.com\r\n (2603:10a6:10:110:cafe::3a) by DB8PR04CA0011.outlook.office365.com\r\n (2603:10a6:10:110::21) with Microsoft SMTP Server id 15.20.1 via Frontend\r\n Transport; Tue, 1 Dec 2026 10:00:02 +0000\r\nAuthentication-Results: spf=pass (sender IP is 192.0.2.5)\r\n smtp.mailfrom=example.test; dkim=none; dmarc=pass header.from=example.test\r\nReceived: from relay.example.test (192.0.2.5) by\r\n DB5EUR02FT011.mail.protection.outlook.com (10.13.58.70) with Microsoft SMTP\r\n Server id 15.20.1 via Frontend Transport; Tue, 1 Dec 2026 10:00:01 +0000\r\n";
+
+fn hosts(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn the_reports_gmail_and_fastmail_write_are_read_where_they_write_them() {
+    for (block, receiving, id) in [
+        (GMAIL, hosts(&["gmail.com", "google.com"]), "mx.google.com"),
+        (
+            FASTMAIL,
+            hosts(&["fastmail.com", "messagingengine.com"]),
+            "mx1.messagingengine.com",
+        ),
+    ] {
+        // Neither the zone nor the sender's own fields matter: the server's
+        // report does.
+        let w = spf_world("v=spf1 -all");
+        let raw = mail(
+            &format!("{block}{}", forged_report("a.google.com")),
+            "ada@example.test",
+            BODY,
+        );
+        let result = w.auth.authenticate(&raw, &receiving);
+        let ids: Vec<_> = result
+            .reported
+            .iter()
+            .map(|report| report.authserv_id.as_str())
+            .collect();
+        assert_eq!(ids, [id]);
+        assert_eq!(result.dmarc.result, AuthVerdict::Pass, "{id}");
+        assert_eq!(result.spf, None);
+        // When the server says fail, no field below it says otherwise.
+        let failed = text(&raw).replacen("spf=pass", "spf=fail", 1);
+        let result = w.auth.authenticate(failed.as_bytes(), &receiving);
+        assert_eq!(result.dmarc.result, AuthVerdict::Fail, "{id}");
+    }
+}
+
+#[test]
+fn only_gmails_border_server_reports_below_its_own_hop() {
+    let w = spf_world("v=spf1 -all");
+    let receiving = hosts(&["gmail.com", "google.com"]);
+    for block in [
+        // Gmail's own report was taken away, and the sender's names another
+        // host of Google.
+        format!(
+            "{}{}",
+            GMAIL.split("Received-SPF").next().unwrap(),
+            forged_report("smtp.google.com")
+        ),
+        // Another server of Google took the message.
+        GMAIL.replace("by mx.google.com with", "by smtp.google.com with"),
+    ] {
+        let raw = mail(&block, "ada@example.test", BODY);
+        let result = w.auth.authenticate(&raw, &receiving);
+        assert!(result.reported.is_empty(), "{:?}", result.reported);
+        assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+    }
+}
+
+#[test]
+fn exchange_online_mail_is_checked_from_the_hop_that_took_it_in() {
+    let receiving = hosts(&["outlook.com", "office365.com", "microsoft.com"]);
+    let block = format!("{RETURN_PATH}{OUTLOOK}");
+    let forged = "Received: from mail.example.test (198.51.100.9) by\r\n DB5EUR02FT011.mail.protection.outlook.com (10.13.58.70) with Microsoft SMTP\r\n Server id 15.20.1; Tue, 1 Dec 2026 09:00:00 +0000\r\n";
+    let raw = mail(
+        &format!("{block}{}{forged}", forged_report("mx.outlook.com")),
+        "ada@example.test",
+        BODY,
+    );
+    for (record, verdict) in [
+        ("v=spf1 ip4:192.0.2.5 -all", AuthVerdict::Pass),
+        ("v=spf1 ip4:198.51.100.9 -all", AuthVerdict::Fail),
+    ] {
+        let w = spf_world(record);
+        let result = w.auth.authenticate(&raw, &receiving);
+        assert!(result.reported.is_empty(), "{:?}", result.reported);
+        assert_eq!(
+            result.spf.unwrap().client_ip,
+            "192.0.2.5".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(result.dmarc.result, verdict, "{record}");
+    }
+}
+
 // --------------------------------------------------------------- DMARC
 
 #[test]
@@ -1442,8 +1602,95 @@ const LIST_VALUES: &[(&str, &str)] = &[
     ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
 ];
 
-fn verifier(zone: &Arc<Zone>) -> DkimListVerifier {
-    DkimListVerifier::new(Arc::new(At(NOW)), zone.clone())
+fn permits(zone: &Arc<Zone>, raw: &[u8]) -> Result<bool, RemoteError> {
+    DkimListVerifier::new(Arc::new(At(NOW)), zone.clone()).permits_one_click(raw, &receiving())
+}
+
+#[test]
+fn a_signature_counts_as_of_the_time_the_message_was_received() {
+    // Signed a week before NOW and valid for that week only.
+    let signed = NOW - 604_800;
+    let h = ["from", "list-unsubscribe", "list-unsubscribe-post"];
+    let covered: String = h
+        .iter()
+        .zip(LIST_VALUES)
+        .map(|(name, (_, value))| canon(&format!("{name}:{value}")))
+        .collect();
+    let bh = body_hash(BODY);
+    let signature = sign_field(
+        "DKIM-Signature",
+        &format!(
+            "v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.test; s=fixed; t={signed}; x={}; h={}; bh={bh}; ",
+            NOW - 1,
+            h.join(":"),
+        ),
+        &covered,
+    );
+    let arc_signature = sign_field(
+        "ARC-Message-Signature",
+        &format!(
+            "i=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.test; s=fixed; t={signed}; x={}; h=from; bh={bh}; ",
+            NOW - 1,
+        ),
+        &canon("From: sender@example.test"),
+    );
+    let arc_results = "ARC-Authentication-Results: i=1; mx.relay.test; spf=pass\r\n";
+    let seal = sign_field(
+        "ARC-Seal",
+        "i=1; a=ed25519-sha256; cv=none; d=example.test; s=fixed; ",
+        &format!("{}{}", canon(arc_results), canon(&arc_signature)),
+    );
+    let headers: String = LIST_VALUES
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let w = world();
+    w.zone.put("fixed._domainkey.example.test.", &ed_record());
+    let hop = |by: &str, date: &str| {
+        format!(
+            "Received: from relay.example.test (relay.example.test [192.0.2.5])\r\n\tby {by} with ESMTP; {date}\r\n"
+        )
+    };
+    // NOW is Fri, 15 Jan 2027 08:00:00 UTC.
+    let (in_time, late) = (
+        "Sat, 09 Jan 2027 08:00:00 +0000",
+        "Fri, 15 Jan 2027 08:00:00 +0000",
+    );
+    for (received, valid) in [
+        (hop("mx.recv.test", in_time), true),
+        (hop("mx.recv.test", late), false),
+        // What the sender claims about the time does not count.
+        (
+            format!(
+                "{}{}",
+                hop("mx.recv.test", late),
+                hop("mx.recv.test", in_time)
+            ),
+            false,
+        ),
+        (hop("mx.upstream.test", in_time), false),
+        (String::new(), false),
+    ] {
+        let raw =
+            format!("{received}{seal}{arc_signature}{arc_results}{signature}{headers}\r\n{BODY}");
+        let expected = if valid {
+            AuthVerdict::Pass
+        } else {
+            AuthVerdict::Fail
+        };
+        let result = check(&w, raw.as_bytes());
+        assert_eq!(
+            result.dkim[0].result, expected,
+            "{received}: {:?}",
+            result.dkim
+        );
+        assert_eq!(result.arc.result, expected, "{received}: {:?}", result.arc);
+        assert_eq!(
+            permits(&w.zone, raw.as_bytes()).unwrap(),
+            valid,
+            "{received}"
+        );
+    }
 }
 
 #[test]
@@ -1458,13 +1705,13 @@ fn one_click_needs_one_signature_over_from_and_both_list_headers() {
         LIST_VALUES,
         BODY,
     );
-    assert!(verifier(&zone).permits_one_click(&covering).unwrap());
+    assert!(permits(&zone, &covering).unwrap());
     for missing in [
         &["from", "list-unsubscribe"][..],
         &["list-unsubscribe", "list-unsubscribe-post"][..],
     ] {
         let partial = dkim_signed("", "example.test", "", missing, LIST_VALUES, BODY);
-        assert!(!verifier(&zone).permits_one_click(&partial).unwrap());
+        assert!(!permits(&zone, &partial).unwrap());
     }
 }
 
@@ -1479,11 +1726,7 @@ fn one_click_is_not_granted_by_a_forged_authentication_results_field() {
         "Subject: Hello\r\n",
         "Subject: Hello\r\nList-Unsubscribe: <https://example.test/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
     );
-    assert!(
-        !verifier(&zone)
-            .permits_one_click(unsigned.as_bytes())
-            .unwrap()
-    );
+    assert!(!permits(&zone, unsigned.as_bytes()).unwrap());
 }
 
 #[test]
@@ -1498,7 +1741,7 @@ fn one_click_cannot_be_decided_while_the_key_lookup_fails() {
         LIST_VALUES,
         BODY,
     );
-    let error = verifier(&zone).permits_one_click(&raw).unwrap_err();
+    let error = permits(&zone, &raw).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Unreachable);
 }
 
@@ -1514,7 +1757,7 @@ fn a_duplicate_list_header_cannot_stand_in_for_the_signed_one() {
         LIST_VALUES,
         BODY,
     );
-    assert!(!verifier(&zone).permits_one_click(&raw).unwrap());
+    assert!(!permits(&zone, &raw).unwrap());
 }
 
 // ---------------------------------------------------------------- BIMI

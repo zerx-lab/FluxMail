@@ -238,6 +238,31 @@ fn renaming_a_contact_rewrites_fn_and_n_and_removing_a_value_removes_the_propert
 }
 
 #[test]
+fn changing_the_company_or_the_nickname_keeps_the_parts_that_are_not_shown() {
+    let mut card = VCard::parse_all(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nORG:Acme;R&D\\; Labs;Team A\r\nNICKNAME:Ann,Annie\\, dear\r\nEND:VCARD\r\n",
+    )
+    .unwrap()
+    .remove(0);
+    let mut fields = card.fields();
+    fields.organization = "Acme, Inc".to_owned();
+    fields.nickname = "Nan".to_owned();
+    card.apply(&fields, 0);
+    let text = card.serialize();
+    assert!(
+        text.contains("ORG:Acme\\, Inc;R&D\\; Labs;Team A\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("NICKNAME:Nan,Annie\\, dear\r\n"), "{text}");
+
+    // Without a nickname none is shown, the second one included.
+    fields.nickname.clear();
+    card.apply(&fields, 0);
+    assert_eq!(card.fields().nickname, "");
+    assert_eq!(card.fields().organization, "Acme, Inc");
+}
+
+#[test]
 fn a_contact_without_a_name_is_shown_by_its_address() {
     let fields = ContactFields {
         emails: vec![email("only@example.com", None)],

@@ -2,7 +2,7 @@
 //! (draft-koch-openpgp-webkey-service, section 4.3): the part of the mail
 //! that carries it, and the fields of what that part holds once decrypted.
 
-use super::{PARSER, entities, mime_type, number, text_in_charset};
+use super::{PARSER, charset_of, decode_charset, entities, mime_type, number};
 
 /// The longest and shortest nonce the draft allows, in octets.
 const NONCE_LENGTH: std::ops::RangeInclusive<usize> = 16..=64;
@@ -30,7 +30,7 @@ pub(crate) fn text(entity: &[u8]) -> Option<String> {
     let message = PARSER.parse(entity)?;
     let parts = entities(message.root());
     let part = parts.first()?;
-    Some(text_in_charset(part, &part.decoded()))
+    Some(decode_charset(charset_of(part), &part.decoded()))
 }
 
 /// A confirmation request: the provider asks the owner of a published key to

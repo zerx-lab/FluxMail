@@ -8,12 +8,12 @@ use std::sync::Mutex;
 
 use fluxmail_engine as engine;
 use fluxmail_engine::{
-    AutocryptPeer, BodyState, BookState, ContactLink, ContactState, DirtyMessage, DsnNotify,
-    DsnRequest, DsnReturn, Engine, EngineOptions, Envelope, InvitationAttendee, InvitationRecord,
-    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage,
-    NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule, SecretSlot, Secrets, SecretsError,
-    Services, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredPart,
-    SystemClock, ThreadLinks,
+    AutocryptPeer, BodyState, BookState, ContactLink, ContactState, DsnNotify, DsnRequest,
+    DsnReturn, Engine, EngineOptions, Envelope, InvitationAttendee, InvitationRecord,
+    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MaildropRename, MessageText,
+    NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule, SecretSlot,
+    Secrets, SecretsError, Services, Storage, StorageError, StoredAddressBook, StoredContact,
+    StoredMailbox, StoredPart, SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
     Account, AccountId, Auth, CardDavSettings, CertificateInfo, CertificatePin, Command, ComposeId,
@@ -690,6 +690,67 @@ fn replacing_mailboxes_inserts_updates_and_deletes_with_the_messages() {
 }
 
 #[test]
+fn a_deleted_mailbox_is_stored_again_under_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let owner = store
+        .insert_account(&new_account("", "owner@example.com"))
+        .unwrap()
+        .id;
+    let other = store
+        .insert_account(&new_account("", "other@example.com"))
+        .unwrap()
+        .id;
+    let record = |remote: &str| record(remote, MailboxRole::Other);
+    let old = store.insert_mailbox(owner, &record("Old")).unwrap();
+    let id = old.mailbox.id;
+    let last = store.insert_mailbox(owner, &record("Last")).unwrap();
+    store.set_mailbox_counts(id, 4, 2).unwrap();
+
+    // Its id is taken, then its name.
+    assert!(
+        !store
+            .restore_mailbox(id, owner, &record("New"), Some(7))
+            .unwrap()
+    );
+    store.delete_mailbox(id).unwrap();
+    assert!(
+        !store
+            .restore_mailbox(id, owner, &record("Last"), Some(7))
+            .unwrap()
+    );
+    assert_eq!(
+        store.mailboxes(Some(owner)).unwrap(),
+        std::slice::from_ref(&last)
+    );
+
+    // Another account may have the name.
+    store.insert_mailbox(other, &record("Old")).unwrap();
+    assert!(
+        store
+            .restore_mailbox(id, owner, &record("Old"), Some(7))
+            .unwrap()
+    );
+    let restored = fluxmail_engine::StoredMailbox {
+        uid_validity: Some(7),
+        ..old
+    };
+    assert_eq!(store.mailboxes(Some(owner)).unwrap(), [restored, last]);
+    let next = store.insert_mailbox(owner, &record("Next")).unwrap();
+    assert!(next.mailbox.id > id);
+    assert!(
+        store
+            .restore_mailbox(
+                fluxmail_proto::MailboxId::new(99),
+                fluxmail_proto::AccountId::new(99),
+                &record("Old"),
+                None
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn replacing_mailboxes_with_what_is_stored_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (mut storage, observer, account, inbox) = with_inbox_on_disk(&dir);
@@ -1204,11 +1265,11 @@ fn flag_changes_mark_messages_dirty_until_cleared() {
     assert_eq!(refs[1].flags, read());
     assert_eq!(storage.dirty_messages(bob.id).unwrap().len(), 1);
 
-    // Clearing keeps the flags and drops the message from the dirty list.
+    // Changing the flag back leaves the server nothing to be told.
     let cleared = storage
-        .set_flags(&[(inbox_messages[1].id, read())], false)
+        .set_flags(&[(inbox_messages[1].id, MessageFlags::default())], true)
         .unwrap();
-    assert_eq!(cleared[0].flags, read());
+    assert_eq!(cleared[0].flags, MessageFlags::default());
     assert_eq!(storage.dirty_messages(ada.id).unwrap().len(), 1);
     assert!(!storage.newest_refs(inbox, 10).unwrap()[1].dirty);
 
@@ -1268,13 +1329,11 @@ fn setting_flags_a_message_already_has_writes_nothing() {
     storage.set_flags(&changes, false).unwrap();
 
     let before = observer.version();
-    let again = storage.set_flags(&changes, false).unwrap();
-    assert_eq!(again.len(), 2, "unchanged messages are still answered");
+    for dirty in [false, true] {
+        let again = storage.set_flags(&changes, dirty).unwrap();
+        assert_eq!(again.len(), 2, "unchanged messages are still answered");
+    }
     assert_eq!(observer.version(), before);
-
-    // Only the dirty mark differs: that is a change.
-    storage.set_flags(&changes, true).unwrap();
-    assert_ne!(observer.version(), before);
 }
 
 #[test]
@@ -1298,21 +1357,6 @@ fn a_large_flag_batch_is_answered_whole() {
     );
 }
 
-/// A message as sync sent it to the server: storage compares the id, flags and
-/// keywords with what is stored.
-fn sent(id: MessageId, flags: MessageFlags) -> DirtyMessage {
-    DirtyMessage {
-        id,
-        mailbox: MailboxId::new(1),
-        remote: "INBOX".to_owned(),
-        uid: 0,
-        remote_id: None,
-        flags,
-        keywords: Vec::new(),
-        removed_keywords: Vec::new(),
-    }
-}
-
 #[test]
 fn clearing_dirty_marks_keeps_messages_changed_since_they_were_sent() {
     let (mut storage, account, inbox) = with_inbox();
@@ -1325,34 +1369,148 @@ fn clearing_dirty_marks_keeps_messages_changed_since_they_were_sent() {
         flagged: true,
         ..MessageFlags::default()
     };
+    let seen = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    let both = MessageFlags {
+        seen: true,
+        ..starred
+    };
     storage
-        .set_flags(&[(id(1), read()), (id(2), read()), (id(3), read())], true)
+        .set_flags(&[(id(1), seen), (id(2), seen), (id(3), seen)], true)
         .unwrap();
-    // Message 2 changes again while its first change is in flight.
-    storage.set_flags(&[(id(2), starred)], true).unwrap();
+    let sent = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(sent.len(), 3);
+    // While these are in flight message 2 is starred instead, and message 3
+    // goes back to unread.
+    storage
+        .set_flags(&[(id(2), starred), (id(3), MessageFlags::default())], true)
+        .unwrap();
+    storage.delete_messages(&[id(1)]).unwrap();
 
-    storage
-        .clear_dirty(&[
-            sent(id(1), read()),
-            sent(id(2), read()),
-            sent(id(3), starred),
-            sent(MessageId::new(9_999), read()),
-        ])
-        .unwrap();
+    storage.clear_dirty(&sent).unwrap();
     let left = storage.dirty_messages(account.id).unwrap();
     assert_eq!(
-        left.iter().map(|d| (d.id, d.flags)).collect::<Vec<_>>(),
-        [(id(2), starred), (id(3), read())],
-        "message 1 was sent as stored; 2 changed since; 3 was sent other flags"
+        left.iter()
+            .map(|d| (d.id, d.flags, d.edits.flags))
+            .collect::<Vec<_>>(),
+        [
+            (id(2), starred, both),
+            (id(3), MessageFlags::default(), seen)
+        ],
+        "both were sent as read, so unread is what the server has to learn"
     );
 
     storage.clear_dirty(&[]).unwrap();
-    storage
-        .clear_dirty(&[sent(id(2), starred), sent(id(3), read())])
-        .unwrap();
+    storage.clear_dirty(&left).unwrap();
     assert!(storage.dirty_messages(account.id).unwrap().is_empty());
     // The flags themselves stay.
-    assert_eq!(storage.newest_refs(inbox, 10).unwrap()[1].flags, starred);
+    assert_eq!(storage.newest_refs(inbox, 10).unwrap()[0].flags, starred);
+}
+
+#[test]
+fn the_servers_flags_are_merged_around_local_edits() {
+    let (mut storage, account, inbox) = with_inbox();
+    let stored = storage
+        .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
+        .unwrap()
+        .added;
+    let (edited, clean) = (stored[0].id, stored[1].id);
+    let starred = MessageFlags {
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    let seen = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    storage.set_flags(&[(edited, starred)], true).unwrap();
+    storage
+        .set_keywords(&[(edited, strings(&["mine"]))], true)
+        .unwrap();
+
+    let server = [
+        (edited, seen, strings(&["theirs"])),
+        (clean, seen, strings(&["theirs"])),
+        (MessageId::new(9_999), seen, Vec::new()),
+    ];
+    let merged = storage.merge_flags(&server).unwrap();
+
+    assert_eq!(ids(&merged), [edited, clean]);
+    assert!(merged[0].flags.seen && merged[0].flags.flagged);
+    assert_eq!(merged[0].keywords, ["mine", "theirs"]);
+    assert_eq!((merged[1].flags, &merged[1].keywords), (seen, &server[1].2));
+    let dirty = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!(dirty[0].edits.flags, starred);
+    assert_eq!(dirty[0].edits.added, ["mine"]);
+    // Nothing new: nothing is reported again.
+    assert!(storage.merge_flags(&server).unwrap().is_empty());
+    assert_eq!(storage.dirty_messages(account.id).unwrap(), dirty);
+    // The server has the edits by now.
+    let both = MessageFlags {
+        seen: true,
+        ..starred
+    };
+    let caught_up = [(edited, both, strings(&["mine", "theirs"]))];
+    assert!(storage.merge_flags(&caught_up).unwrap().is_empty());
+    assert!(storage.dirty_messages(account.id).unwrap().is_empty());
+}
+
+#[test]
+fn keywords_removed_one_after_the_other_all_wait_to_be_sent() {
+    let (mut storage, account, inbox) = with_inbox();
+    let id = storage
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    storage
+        .set_keywords(&[(id, strings(&["a", "b"]))], false)
+        .unwrap();
+    let edits = |storage: &mut SqliteStorage, keywords: &[&str]| {
+        storage
+            .set_keywords(&[(id, strings(keywords))], true)
+            .unwrap();
+        storage
+            .dirty_messages(account.id)
+            .unwrap()
+            .pop()
+            .map(|dirty| (dirty.edits.added, dirty.edits.removed))
+    };
+
+    assert_eq!(edits(&mut storage, &["b"]), Some((vec![], strings(&["a"]))));
+    assert_eq!(
+        edits(&mut storage, &[]),
+        Some((vec![], strings(&["a", "b"])))
+    );
+    assert_eq!(
+        edits(&mut storage, &["c"]),
+        Some((strings(&["c"]), strings(&["a", "b"])))
+    );
+    assert_eq!(edits(&mut storage, &["a", "b"]), None);
+}
+
+#[test]
+fn renaming_a_keyword_renames_it_in_unsent_edits_too() {
+    let (mut storage, account, inbox) = with_inbox();
+    let id = storage
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    storage
+        .set_keywords(&[(id, strings(&["Old", "kept"]))], true)
+        .unwrap();
+
+    let renamed = storage
+        .rename_keywords(account.id, &[("old".to_owned(), "New".to_owned())])
+        .unwrap();
+
+    assert_eq!(renamed[0].keywords, ["New", "kept"]);
+    let dirty = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(dirty[0].edits.added, ["New", "kept"]);
 }
 
 #[test]
@@ -1480,6 +1638,11 @@ fn message_location_names_the_server_side_address_and_flags() {
     )
     .mailbox
     .id;
+    assert!(
+        storage
+            .initialize_mailbox_uid_validity(archive, 77)
+            .unwrap()
+    );
     let in_inbox = storage
         .insert_messages(inbox, vec![message(9, 10)])
         .unwrap()
@@ -1497,9 +1660,15 @@ fn message_location_names_the_server_side_address_and_flags() {
     assert_eq!(location.mailbox, archive);
     assert_eq!(location.remote, "Arch&AOQ-");
     assert_eq!(location.uid, 4);
+    assert_eq!(location.uid_validity, Some(77));
     assert_eq!(location.flags, read());
+    let dirty = storage.dirty_messages(account.id).unwrap();
+    assert!(location.edits.flags.seen);
+    assert_eq!(location.edits, dirty[0].edits);
     let other = storage.message_location(in_inbox[0].id).unwrap().unwrap();
+    assert_eq!(other.edits, engine::FlagEdits::default());
     assert_eq!(other.uid, 9);
+    assert_eq!(other.uid_validity, None);
     assert_eq!(other.flags, MessageFlags::default());
     assert_eq!(
         storage.message_location(MessageId::new(9_999)).unwrap(),
@@ -2075,12 +2244,13 @@ fn keyword_changes_are_dirty_state_like_flags() {
         ["$label1", "$work"]
     );
 
-    // Sent keywords that are no longer the stored ones leave the mark.
+    // A keyword that was not among those sent leaves the mark.
     let mut stale = dirty[0].clone();
-    stale.keywords = strings(&["$label1"]);
+    stale.edits.added = strings(&["$label1"]);
     storage.clear_dirty(&[stale]).unwrap();
-    assert_eq!(storage.dirty_messages(account.id).unwrap().len(), 1);
-    storage.clear_dirty(&dirty).unwrap();
+    let left = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(left[0].edits.added, ["$work"]);
+    storage.clear_dirty(&left).unwrap();
     assert!(storage.dirty_messages(account.id).unwrap().is_empty());
 
     // Setting what is stored writes nothing; ids that do not exist are
@@ -2497,6 +2667,24 @@ fn mailbox_state_strings_and_the_older_marker_are_kept_and_forgotten() {
             .unwrap()
     );
 
+    assert_eq!(
+        storage.mailbox(inbox).unwrap().unwrap().history_from,
+        None,
+        "nothing was read yet"
+    );
+    assert!(storage.set_mailbox_history_from(inbox, 40).unwrap());
+    assert!(!storage.set_mailbox_history_from(inbox, 40).unwrap());
+    assert!(storage.set_mailbox_history_from(inbox, 12).unwrap());
+    assert_eq!(
+        storage.mailbox(inbox).unwrap().unwrap().history_from,
+        Some(12)
+    );
+    assert!(
+        !storage
+            .set_mailbox_history_from(MailboxId::new(99), 1)
+            .unwrap()
+    );
+
     // A reset forgets the state with the messages; clearing does too but
     // keeps what the server reported.
     storage
@@ -2531,6 +2719,7 @@ fn mailbox_state_strings_and_the_older_marker_are_kept_and_forgotten() {
     let reset = storage.mailbox(inbox).unwrap().unwrap();
     assert_eq!(reset.sync_state, None);
     assert_eq!(reset.status, None);
+    assert_eq!(reset.history_from, None);
     assert_eq!(reset.uid_validity, Some(8));
 }
 
@@ -2666,6 +2855,83 @@ fn downloaded_uidls_outlive_their_messages_and_belong_to_one_account() {
 
     assert!(storage.delete_account(bob.id).unwrap());
     assert!(storage.downloaded_uidls(bob.id).unwrap().is_empty());
+}
+
+#[test]
+fn moving_a_maildrop_renames_what_is_stored_of_it_with_the_settings() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let inbox = add_mailbox(&mut storage, ada.id, "INBOX", MailboxRole::Inbox);
+    let trash = add_mailbox(&mut storage, ada.id, "Trash", MailboxRole::Trash);
+    let bobs = add_mailbox(&mut storage, bob.id, "INBOX", MailboxRole::Inbox);
+    // Prefixes count in characters, not bytes, and `%` and `_` are no
+    // wildcards in them.
+    let (from, to) = ("h:110:\u{fc}_%:", "h:995:\u{fc}_%:");
+    let old = |uid: &str| format!("{from}{uid}");
+    let new = |uid: &str| format!("{to}{uid}");
+    let other = "h:110:\u{fc}xx:a".to_owned();
+
+    storage
+        .mark_downloaded(ada.id, &[old("a"), old("b"), other.clone()], 100)
+        .unwrap();
+    // Recorded under both names: the first time counts, whichever has it.
+    storage.mark_downloaded(ada.id, &[new("a")], 50).unwrap();
+    storage.mark_downloaded(ada.id, &[new("b")], 300).unwrap();
+    storage.mark_downloaded(bob.id, &[old("a")], 100).unwrap();
+    storage
+        .insert_messages(inbox, vec![remote_message(&old("a 1"), 10)])
+        .unwrap();
+    storage
+        .insert_messages(trash, vec![remote_message(&old("b 2"), 20)])
+        .unwrap();
+    storage
+        .insert_messages(bobs, vec![remote_message(&old("a 1"), 30)])
+        .unwrap();
+
+    let next = settings("example.com", Security::Tls, Security::StartTls);
+    let rename = MaildropRename {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        sync_state: Some((inbox, "renamed".to_owned())),
+    };
+    let missing = AccountId::new(99);
+    assert_eq!(
+        storage.move_maildrop(missing, &next, &rename).unwrap(),
+        None
+    );
+    let (account, _) = storage
+        .move_maildrop(ada.id, &next, &rename)
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.settings, Some(next));
+    assert_eq!(
+        storage.downloaded_uidls(ada.id).unwrap(),
+        HashMap::from([(new("a"), 50), (new("b"), 100), (other, 100)])
+    );
+    assert_eq!(
+        storage.refs_by_remote(inbox, &[new("a 1")]).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        storage.refs_by_remote(trash, &[new("b 2")]).unwrap().len(),
+        1
+    );
+    let row = storage.mailbox(inbox).unwrap().unwrap();
+    assert_eq!(row.sync_state.as_deref(), Some("renamed"));
+
+    assert_eq!(
+        storage.downloaded_uidls(bob.id).unwrap(),
+        HashMap::from([(old("a"), 100)])
+    );
+    assert_eq!(
+        storage.remote_ids_outside_trash(bob.id).unwrap(),
+        [old("a 1")]
+    );
 }
 
 #[test]
@@ -2972,6 +3238,11 @@ fn a_pending_move_shows_in_lists_but_not_to_sync_until_the_server_answers() {
         location.uid > 1_000_000,
         "a placeholder from the top of the range"
     );
+    // What is changed while the move waits is kept for later as well.
+    storage
+        .set_keywords(&[(added[1].id, strings(&["$work"]))], true)
+        .unwrap();
+    assert!(storage.dirty_messages(account.id).unwrap().is_empty());
 
     // The first COPYUID establishes the epoch without dropping pending rows.
     assert!(storage.initialize_mailbox_uid_validity(archive, 7).unwrap());
@@ -3003,9 +3274,30 @@ fn a_pending_move_shows_in_lists_but_not_to_sync_until_the_server_answers() {
         [50, 51]
     );
     assert_eq!(storage.lowest_uid(archive).unwrap(), Some(50));
-    // The flag change that was waiting travels with the message again.
-    assert_eq!(storage.dirty_messages(account.id).unwrap().len(), 1);
-    assert_eq!(storage.dirty_messages(account.id).unwrap()[0].uid, 50);
+    // The changes that were waiting travel with the messages again.
+    let dirty = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(
+        dirty
+            .iter()
+            .map(|message| (message.uid, message.edits.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                50,
+                engine::FlagEdits {
+                    flags: read(),
+                    ..engine::FlagEdits::default()
+                }
+            ),
+            (
+                51,
+                engine::FlagEdits {
+                    added: strings(&["$work"]),
+                    ..engine::FlagEdits::default()
+                }
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -3073,6 +3365,52 @@ fn a_move_settled_without_a_uid_takes_the_next_free_one() {
         uids_of(&storage.refs_in(archive, 0..=u32::MAX).unwrap()),
         [40, 41, 42]
     );
+}
+
+#[test]
+fn a_message_put_back_without_its_old_uid_stays_beside_the_one_that_has_it_now() {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = storage
+        .insert_mailbox(
+            account.id,
+            &MailboxRecord {
+                remote: "Archive".to_owned(),
+                path: vec!["Archive".to_owned()],
+                role: MailboxRole::Archive,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox
+        .id;
+    let moved = storage
+        .insert_messages(inbox, vec![remote_message("moved", 1)])
+        .unwrap()
+        .added
+        .remove(0);
+    let old = storage.message_location(moved.id).unwrap().unwrap().uid;
+    storage.move_messages(&[moved.id], archive, true).unwrap();
+    let new = storage
+        .insert_messages(inbox, vec![remote_message("new", 2)])
+        .unwrap()
+        .added
+        .remove(0);
+    assert_eq!(storage.message_location(new.id).unwrap().unwrap().uid, old);
+
+    let settled = storage
+        .relocate_messages(&[Relocation {
+            id: moved.id,
+            mailbox: inbox,
+            uid: None,
+            remote_id: Some("moved".to_owned()),
+        }])
+        .unwrap();
+
+    assert!(settled.dropped.is_empty());
+    let uid = |id| storage.message_location(id).unwrap().unwrap().uid;
+    assert_eq!((uid(new.id), uid(moved.id)), (old, old + 1));
 }
 
 #[test]
@@ -3284,6 +3622,11 @@ fn a_copy_carries_flags_keywords_thread_body_and_text_but_is_not_dirty() {
                     message_id: Some("orig@x".to_owned()),
                     ..ThreadLinks::default()
                 },
+                priority: Some(fluxmail_proto::Priority::High),
+                sensitivity: Some(fluxmail_proto::Sensitivity::CompanyConfidential),
+                list_id: Some("dev.lists.example.org".to_owned()),
+                unsubscribe_hint: Some(fluxmail_proto::UnsubscribeHint::OneClick),
+                saved: Some(500),
                 ..remote_message("orig", 10)
             }],
         )
@@ -3321,6 +3664,22 @@ fn a_copy_carries_flags_keywords_thread_body_and_text_but_is_not_dirty() {
     assert_eq!(copy.flags, read());
     assert_eq!(copy.keywords, ["$work"]);
     assert_eq!(copy.thread, original.thread);
+    assert_eq!(copy.priority, original.priority);
+    assert_eq!(copy.sensitivity, original.sensitivity);
+    assert_eq!(copy.list_id, original.list_id);
+    assert_eq!(copy.unsubscribe_hint, original.unsubscribe_hint);
+    let saved = storage
+        .search(
+            SearchScope::Mailbox(archive),
+            &SearchCriteria {
+                saved_since: Some(500),
+                ..SearchCriteria::default()
+            },
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(ids(&saved), [copy.id], "the save date is kept");
     assert_eq!(copy.has_attachments, Some(true));
     assert_eq!(
         storage.message_body(copy.id).unwrap().as_deref(),
@@ -3409,9 +3768,14 @@ fn queued_operations_keep_their_order_payload_and_failures_across_restarts() {
                 .unwrap()
         );
         assert!(!storage.replace_op_payload(OpId(9_999), Vec::new()).unwrap());
+        assert_eq!(storage.op_mark(first.id).unwrap(), None);
+        assert!(storage.set_op_mark(first.id, vec![1, 0, 2]).unwrap());
+        assert!(!storage.set_op_mark(OpId(9_999), vec![1]).unwrap());
     }
 
     let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.op_mark(first.id).unwrap(), Some(vec![1, 0, 2]));
+    assert_eq!(storage.op_mark(second.id).unwrap(), None);
     let queue = storage.queued_ops(ada).unwrap();
     assert_eq!(
         queue.iter().map(|op| op.id).collect::<Vec<_>>(),
@@ -3429,6 +3793,7 @@ fn queued_operations_keep_their_order_payload_and_failures_across_restarts() {
 
     assert!(storage.finish_op(first.id).unwrap());
     assert!(!storage.finish_op(first.id).unwrap());
+    assert_eq!(storage.op_mark(first.id).unwrap(), None);
     assert_eq!(storage.queued_ops(ada).unwrap().len(), 1);
     // An operation queued after a finished one still goes last.
     let third = storage
@@ -5006,6 +5371,20 @@ fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
     );
     assert_eq!(late.attempts, 0);
 
+    // The mark stays, whatever phase the entry goes through afterwards.
+    assert!(!late.uncertain);
+    storage.set_outbox_uncertain(late.item.id).unwrap();
+    storage.set_outbox_uncertain(OutboxId::new(99)).unwrap();
+    storage
+        .set_outbox_progress(late.item.id, None, Some(&OutboxPhase::Submitting))
+        .unwrap();
+    let late = storage
+        .set_outbox_progress(late.item.id, None, Some(&late.phase))
+        .unwrap()
+        .unwrap();
+    assert!(late.uncertain);
+    assert_eq!(late.envelope, dsn);
+
     let early = storage
         .enqueue_outbox(queued(ada.id, 2, "Earlier", 100))
         .unwrap();
@@ -5061,6 +5440,155 @@ fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
         [tie.item.id, theirs.item.id, late.item.id]
     );
     assert_eq!(storage.outbox_raw(early.item.id).unwrap(), None);
+}
+
+#[test]
+fn an_outbox_entry_keeps_what_becomes_of_the_message_it_forwards() {
+    use fluxmail_engine::Filing;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let entry = storage
+        .enqueue_outbox(queued(ada.id, 1, "Forwarded", 10))
+        .unwrap();
+    assert_eq!(entry.filing, None);
+    let filing = Filing {
+        message: MessageId::new(5),
+        from: MailboxId::new(1),
+        to: None,
+    };
+    assert!(
+        storage
+            .set_outbox_filing(entry.item.id, Some(filing))
+            .unwrap()
+    );
+    storage
+        .set_outbox_progress(
+            entry.item.id,
+            Some(&OutboxState::Working),
+            Some(&OutboxPhase::Submitting),
+        )
+        .unwrap();
+    drop(storage);
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let kept = storage.outbox_entry(entry.item.id).unwrap().unwrap();
+    assert_eq!(kept.filing, Some(filing));
+    assert_eq!(kept.phase, OutboxPhase::Submitting);
+    assert!(storage.set_outbox_filing(entry.item.id, None).unwrap());
+    let cleared = storage.outbox_entry(entry.item.id).unwrap().unwrap();
+    assert_eq!(cleared.filing, None);
+    assert_eq!(cleared.phase, OutboxPhase::Submitting);
+    assert!(!storage.set_outbox_filing(OutboxId::new(99), None).unwrap());
+}
+
+#[test]
+fn outbox_copies_keep_their_text_and_state_and_go_with_the_entry() {
+    use fluxmail_engine::{CopyState, NewCopy};
+    use fluxmail_proto::{BlindCopy, BlindCopyState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let copy = |who: &str| NewCopy {
+        recipient: who.to_owned(),
+        raw: format!("for {who}").into_bytes(),
+    };
+    let entry = storage
+        .enqueue_outbox_copies(
+            queued(ada.id, 1, "Hi", 10),
+            vec![copy("dave@example.net"), copy("carol@example.net")],
+        )
+        .unwrap();
+    let id = entry.item.id;
+    let other = storage.enqueue_outbox(queued(ada.id, 2, "Yo", 20)).unwrap();
+    assert!(other.copies.is_empty() && other.item.undelivered.is_empty());
+
+    let refusal = Failure::new(FailureKind::Unavailable, "no such user").with_status("5.1.1");
+    storage
+        .set_outbox_copy(id, "dave@example.net", &CopyState::Refused(refusal.clone()))
+        .unwrap();
+    storage
+        .set_outbox_copy(id, "carol@example.net", &CopyState::Submitting)
+        .unwrap();
+    // While the entry is worked on, an answer is awaited; after that, it is
+    // lost.
+    let shown = |storage: &SqliteStorage| -> Vec<BlindCopy> {
+        let listed = storage.outbox(None).unwrap();
+        assert_eq!(listed.first(), storage.outbox_entry(id).unwrap().as_ref());
+        listed.first().unwrap().item.undelivered.clone()
+    };
+    let expected = |carol| {
+        [
+            BlindCopy {
+                address: "dave@example.net".to_owned(),
+                state: BlindCopyState::Refused(refusal.clone()),
+            },
+            BlindCopy {
+                address: "carol@example.net".to_owned(),
+                state: carol,
+            },
+        ]
+    };
+    storage.set_outbox_state(id, &OutboxState::Working).unwrap();
+    assert_eq!(shown(&storage), expected(BlindCopyState::Waiting));
+    storage.set_outbox_state(id, &OutboxState::Queued).unwrap();
+    drop(storage);
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(shown(&storage), expected(BlindCopyState::Unconfirmed));
+    assert_eq!(
+        storage.outbox_copy_raw(id, "dave@example.net").unwrap(),
+        Some(b"for dave@example.net".to_vec())
+    );
+    assert_eq!(
+        storage.outbox_copy_raw(id, "bob@example.org").unwrap(),
+        None
+    );
+
+    let held = CopyState::Held {
+        until: 1_800_000_000,
+        limited: 2,
+    };
+    let entry = storage
+        .set_outbox_copy(id, "carol@example.net", &held)
+        .unwrap()
+        .unwrap();
+    assert!(entry.copies.iter().any(|copy| copy.state == held));
+    assert_eq!(shown(&storage), expected(BlindCopyState::Waiting));
+    // The server has the message as soon as one copy arrived.
+    assert!(!entry.item.accepted);
+    let entry = storage
+        .set_outbox_copy(id, "carol@example.net", &CopyState::Delivered)
+        .unwrap()
+        .unwrap();
+    assert!(entry.item.accepted);
+
+    for (who, state) in [
+        ("dave@example.net", CopyState::Discarded),
+        ("carol@example.net", CopyState::Delivered),
+    ] {
+        storage.set_outbox_copy(id, who, &state).unwrap();
+    }
+    assert!(shown(&storage).is_empty());
+    assert!(storage.delete_outbox(id).unwrap());
+    assert_eq!(
+        storage.outbox_copy_raw(id, "dave@example.net").unwrap(),
+        None
+    );
+    assert_eq!(
+        storage
+            .set_outbox_copy(id, "dave@example.net", &CopyState::Waiting)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -5211,7 +5739,10 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
             },
         ),
         (
-            OutboxPhase::LocalHold { until: 21 },
+            OutboxPhase::LocalHold {
+                until: 21,
+                limited: 0,
+            },
             SendUndo {
                 until: 21,
                 cancellation_requested: false,
@@ -9835,4 +10366,51 @@ fn tag_view_matches_the_full_label_path_not_only_its_last_segment() {
         .unwrap();
     assert!(view_ids(&storage, MailView::Tag(work.id)).is_empty());
     assert_eq!(view_ids(&storage, MailView::Tag(full.id)), [id]);
+}
+
+/// The in-memory storage has the same cases in the engine's `threading`
+/// tests.
+#[test]
+fn the_subject_rule_threads_do_not_depend_on_the_order_of_arrival() {
+    const DAY: i64 = 24 * 60 * 60;
+    // The days of the plain messages the reply of day 8 is filed with.
+    let threads = |days: &[i64], batched: bool| -> Vec<i64> {
+        let (mut storage, _, inbox) = with_inbox();
+        let messages: Vec<NewMessage> = days
+            .iter()
+            .map(|day| {
+                let subject = if *day == 8 { "Re: Weekly" } else { "Weekly" };
+                subjected(&format!("{day}@x"), subject, day * DAY, &[])
+            })
+            .collect();
+        let batches = if batched {
+            vec![messages]
+        } else {
+            messages.into_iter().map(|message| vec![message]).collect()
+        };
+        let mut ids = Vec::new();
+        for batch in batches {
+            let added = storage.insert_messages(inbox, batch).unwrap().added;
+            ids.extend(added.iter().map(|summary| summary.id));
+        }
+        let mut stored = storage.summaries(&ids).unwrap();
+        stored.sort_by_key(|summary| summary.date);
+        let reply = stored.pop().unwrap();
+        assert_ne!(stored[0].thread, stored[1].thread, "{days:?}");
+        stored
+            .iter()
+            .filter(|plain| plain.thread == reply.thread)
+            .map(|plain| plain.date / DAY)
+            .collect()
+    };
+    for days in [[0, 7, 8], [8, 7, 0], [7, 8, 0], [8, 0, 7], [0, 8, 7]] {
+        assert_eq!(threads(&days, true), [7], "{days:?}");
+    }
+    for days in [[0, 7, 8], [8, 7, 0], [7, 8, 0]] {
+        assert_eq!(threads(&days, false), [7], "{days:?}");
+    }
+    // The reply was filed before the nearer message came.
+    for days in [[8, 0, 7], [0, 8, 7]] {
+        assert_eq!(threads(&days, false), [0], "{days:?}");
+    }
 }

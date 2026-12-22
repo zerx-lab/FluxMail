@@ -21,6 +21,62 @@ fn inbox(storage: &MemoryStorage, account: AccountId) -> MailboxId {
 }
 
 #[test]
+fn a_deleted_mailbox_is_stored_again_under_its_id() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let other = account(&mut store, "other@example.com");
+    let record = |remote: &str| crate::MailboxRecord {
+        remote: remote.to_owned(),
+        path: vec![remote.to_owned()],
+        role: MailboxRole::Other,
+        subscribed: true,
+        selectable: true,
+        parent_remote: None,
+    };
+    let old = store.insert_mailbox(owner, &record("Old")).unwrap();
+    let id = old.mailbox.id;
+    let last = store.insert_mailbox(owner, &record("Last")).unwrap();
+    store.set_mailbox_counts(id, 4, 2).unwrap();
+
+    // Its id is taken, then its name.
+    assert!(
+        !store
+            .restore_mailbox(id, owner, &record("New"), Some(7))
+            .unwrap()
+    );
+    store.delete_mailbox(id).unwrap();
+    assert!(
+        !store
+            .restore_mailbox(id, owner, &record("Last"), Some(7))
+            .unwrap()
+    );
+    assert_eq!(
+        store.mailboxes(Some(owner)).unwrap(),
+        std::slice::from_ref(&last)
+    );
+
+    // Another account may have the name.
+    store.insert_mailbox(other, &record("Old")).unwrap();
+    assert!(
+        store
+            .restore_mailbox(id, owner, &record("Old"), Some(7))
+            .unwrap()
+    );
+    let restored = crate::StoredMailbox {
+        uid_validity: Some(7),
+        ..old
+    };
+    assert_eq!(store.mailboxes(Some(owner)).unwrap(), [restored, last]);
+    let next = store.insert_mailbox(owner, &record("Next")).unwrap();
+    assert!(next.mailbox.id > id);
+    assert!(
+        store
+            .restore_mailbox(MailboxId::new(99), AccountId::new(99), &record("Old"), None)
+            .is_err()
+    );
+}
+
+#[test]
 fn bridging_threads_merges_across_folders_but_keeps_accounts_separate() {
     let mut store = MemoryStorage::default();
     let owner = account(&mut store, "owner@example.com");
@@ -279,6 +335,46 @@ fn settling_a_move_preserves_content_and_drops_the_pending_row_on_uid_collision(
         Some(vec![0, 42])
     );
     assert!(store.listing(incoming).is_empty());
+}
+
+#[test]
+fn a_message_put_back_without_its_old_uid_stays_beside_the_one_that_has_it_now() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let incoming = inbox(&store, owner);
+    let archive = store.seed_mailbox(owner, "Archive", MailboxRole::Archive, 1);
+    let named = |remote: &str| {
+        vec![NewMessage {
+            remote_id: Some(remote.into()),
+            ..NewMessage::default()
+        }]
+    };
+    let moved = store
+        .insert_messages(incoming, named("moved"))
+        .unwrap()
+        .added
+        .remove(0);
+    let old = store.message_location(moved.id).unwrap().unwrap().uid;
+    store.move_messages(&[moved.id], archive, true).unwrap();
+    let new = store
+        .insert_messages(incoming, named("new"))
+        .unwrap()
+        .added
+        .remove(0);
+    assert_eq!(store.message_location(new.id).unwrap().unwrap().uid, old);
+
+    let settled = store
+        .relocate_messages(&[Relocation {
+            id: moved.id,
+            mailbox: incoming,
+            uid: None,
+            remote_id: Some("moved".into()),
+        }])
+        .unwrap();
+
+    assert!(settled.dropped.is_empty());
+    let uid = |id| store.message_location(id).unwrap().unwrap().uid;
+    assert_eq!((uid(new.id), uid(moved.id)), (old, old + 1));
 }
 
 #[test]

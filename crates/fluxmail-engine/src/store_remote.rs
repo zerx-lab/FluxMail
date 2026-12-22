@@ -11,8 +11,8 @@ use fluxmail_proto::{
 };
 
 use crate::{
-    AddressBookSession, Envelope, FutureRelease, IdleOutcome, Interrupt, Login, RemoteError,
-    SieveSession,
+    AddressBookSession, Envelope, FlagEdits, FutureRelease, IdleOutcome, Interrupt, Login,
+    RemoteError, SieveSession,
 };
 
 /// A filter rule as the server keeps it: folders by the server's id.
@@ -206,11 +206,30 @@ pub struct RemoteItem {
     pub follow_up: Option<fluxmail_proto::FollowUp>,
 }
 
+/// A change to the flags and keywords of one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEdit {
+    pub id: String,
+    /// The new values of the flags in `edits`; the others say nothing.
+    pub flags: MessageFlags,
+    /// Which flags and keywords change.
+    pub edits: FlagEdits,
+}
+
+/// What the server says of a message of a folder asked for by id: `None` when
+/// it is not there.
+pub type Lookup = Result<Option<RemoteItem>, RemoteError>;
+
 /// What changed in a folder since a state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delta {
     /// New or changed in the folder.
     pub upserted: Vec<RemoteItem>,
+    /// The ids in `upserted` of the messages that came to the folder since
+    /// the state, whether the engine holds them by now or not. Any other one
+    /// that is not stored yet is older mail that changed, and no news.
+    /// Without meaning when there was no state, or with `reset`.
+    pub arrived: Vec<String>,
     /// Ids gone from the folder.
     pub removed: Vec<String>,
     /// Pass back next time.
@@ -235,7 +254,11 @@ pub struct BackfillPage {
 pub enum SubmissionStatus {
     Pending,
     Final,
+    /// The server confirmed that the message was taken back.
     Canceled,
+    /// The server has no record of the submission. It says nothing about
+    /// whether the message went out: a server may forget one it has sent.
+    Unknown,
 }
 
 /// What a server search found: the items, and the excerpts the server marked
@@ -274,10 +297,16 @@ pub trait StoreSession: Send {
     /// What the server offers.
     fn features(&self) -> StoreFeatures;
 
-    /// Takes the texts the server said must be shown to the person since the
-    /// last call, in the order received.
+    /// Takes the texts the server said must be shown to the person since
+    /// the last call, in order.
     fn take_alerts(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Whether, since the last call, the sync began to go on without
+    /// messages the server keeps failing to provide.
+    fn take_incomplete(&mut self) -> bool {
+        false
     }
 
     /// Opens the scope in which reads can be shared across a sync round's
@@ -320,6 +349,38 @@ pub trait StoreSession: Send {
         boundary: &str,
         count: u32,
     ) -> Result<BackfillPage, RemoteError>;
+
+    /// Each of the messages `ids` as `folder` lists it now, in their order;
+    /// `None` for one that is not there. A failure that concerns one message
+    /// is its answer; one that would meet the others as well fails the call.
+    /// A session that cannot look messages up refuses with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind), and the
+    /// engine lists the whole folder anew instead.
+    fn items(&mut self, _folder: &str, _ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
+        Err(unsupported("the server cannot list single messages"))
+    }
+
+    /// The id of a message of `folder` whose `Message-ID` header is
+    /// `message_id` (without angle brackets), stored there by
+    /// [`append`](Self::append) with the date `received`; `None` when there
+    /// is none.
+    fn find_message(
+        &mut self,
+        folder: &str,
+        message_id: &str,
+        received: i64,
+    ) -> Result<Option<String>, RemoteError> {
+        let criteria = SearchCriteria {
+            since: Some(received),
+            before: Some(received.saturating_add(1)),
+            ..SearchCriteria::default()
+        };
+        let found = self.search(Some(folder), &criteria, u32::MAX)?;
+        Ok(found
+            .into_iter()
+            .find(|item| item.message_id.as_deref() == Some(message_id))
+            .map(|item| item.id))
+    }
 
     /// Every message of the conversation the server calls `id` (a message's
     /// [`RemoteItem::thread`]), with the folders each is in. A server that
@@ -364,27 +425,10 @@ pub trait StoreSession: Send {
         Err(unsupported("the server cannot cut a range of a part"))
     }
 
-    /// Sets each message's flags and keywords to those given (the system
-    /// flags and the other keywords, as the server names them).
-    fn set_flags(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>)],
-    ) -> Result<(), RemoteError>;
-
-    /// [`set_flags`](Self::set_flags), with the keywords a local change
-    /// explicitly removed from each message since the last push. Drivers
-    /// that can remove labels by name use the removals instead of guessing
-    /// from a possibly stale keyword list; the default ignores them.
-    fn set_flags_with_removed(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
-    ) -> Result<(), RemoteError> {
-        let plain: Vec<(String, MessageFlags, Vec<String>)> = changes
-            .iter()
-            .map(|(id, flags, keywords, _)| (id.clone(), *flags, keywords.clone()))
-            .collect();
-        self.set_flags(&plain)
-    }
+    /// Makes each message's edits on the server. Flags and keywords that
+    /// are not edited stay as the server has them: another client may have
+    /// changed them since they were last read.
+    fn set_flags(&mut self, changes: &[RemoteEdit]) -> Result<(), RemoteError>;
 
     /// Moves messages from folder `from` to folder `to`. Returns (old id,
     /// new id) per moved item; equal ids where the server keeps them.
@@ -402,13 +446,35 @@ pub trait StoreSession: Send {
         to: &str,
     ) -> Result<Vec<(String, String)>, RemoteError>;
 
-    /// Deletes messages for good.
-    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError>;
+    /// Deletes messages from `folder` for good. Where a message is one
+    /// object in any number of folders, the server is asked where each is
+    /// now: one that another folder shows as well only leaves `folder`, and
+    /// one that is no longer in `folder` is left alone. Returns the ids of
+    /// both; the others are gone. A message that cannot leave `folder` is
+    /// refused once the rest is done.
+    fn destroy(&mut self, ids: &[String], folder: &str) -> Result<Vec<String>, RemoteError>;
 
     /// The ids of the unread messages of `folder` that the server received
     /// before `before` (Unix seconds), without their content: the cheapest
     /// listing the server has, paged as its limits ask.
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError>;
+
+    /// The ids of the messages of `folder` that the server received before
+    /// `before` (Unix seconds), and the token of the page after these, if
+    /// any; `page` is the token of the page to list, `None` for the first.
+    fn list_ids(
+        &mut self,
+        folder: &str,
+        before: i64,
+        _page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        let criteria = SearchCriteria {
+            before: Some(before),
+            ..SearchCriteria::default()
+        };
+        let found = self.search(Some(folder), &criteria, u32::MAX)?;
+        Ok((found.into_iter().map(|item| item.id).collect(), None))
+    }
 
     /// Marks these messages read, as few requests as the server's limits
     /// allow. A message that is gone is skipped; any other refusal fails the
@@ -452,6 +518,37 @@ pub trait StoreSession: Send {
         received: Option<i64>,
     ) -> Result<String, RemoteError>;
 
+    /// [`append`](Self::append) for an import, which is gone on with when it
+    /// is interrupted. A session that stores a message in several steps tells
+    /// `created` its id as soon as the server gives it; what is there by then
+    /// is for [`finish_import`](Self::finish_import) to complete. Comes right
+    /// after a [`find_message`](Self::find_message) that found nothing when
+    /// an earlier upload ended without an id.
+    fn import(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: i64,
+        _created: &mut dyn FnMut(&str),
+    ) -> Result<String, RemoteError> {
+        self.append(folder, raw, flags, Some(received))
+    }
+
+    /// Completes the message `id` of an [`import`](Self::import) that was
+    /// interrupted, with the same arguments; `false` when `folder` does not
+    /// hold it any more.
+    fn finish_import(
+        &mut self,
+        _folder: &str,
+        _id: &str,
+        _raw: &[u8],
+        _flags: MessageFlags,
+        _received: i64,
+    ) -> Result<bool, RemoteError> {
+        Ok(false)
+    }
+
     /// Stores a replacement for `replaces`, with `received` as in
     /// [`append`](Self::append). The boolean is true if the server already
     /// removed the old message.
@@ -478,6 +575,18 @@ pub trait StoreSession: Send {
         envelope: &Envelope,
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError>;
+
+    /// Sends `raw` to `envelope` and keeps no copy. A server that sends only
+    /// what it stores (JMAP) may keep the message in `_staging` until it is
+    /// sent.
+    fn submit_unfiled(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        _staging: &str,
+    ) -> Result<(), RemoteError> {
+        self.submit(raw, envelope, None)
+    }
 
     /// Submits a replacement for `replaces`. Returns true if the server
     /// already removed the old message.
@@ -669,7 +778,25 @@ pub trait StoreSession: Send {
         Err(unsupported_undo())
     }
 
+    /// The ids of every submission of a message with this `Message-ID`
+    /// (without angle brackets), as
+    /// [`submission_status`](Self::submission_status) takes them: what
+    /// became of a message handed over to be held whose answer was lost.
+    ///
+    /// None means only that no record was found, as
+    /// [`Unknown`](SubmissionStatus::Unknown) does: never that the message
+    /// was not sent, so it may not be sent again unasked. An id may be
+    /// derived from the `Message-ID` alone; its status tells whether there
+    /// is a record. A search that fails is an error, and
+    /// [`Unsupported`](RemoteErrorKind::Unsupported) one the server can
+    /// never do.
+    fn find_submissions(&mut self, _message_id: &str) -> Result<Vec<String>, RemoteError> {
+        Ok(Vec::new())
+    }
+
     /// Reads the authoritative state after a hold or an uncertain cancellation.
+    /// A submission the server cannot find is
+    /// [`Unknown`](SubmissionStatus::Unknown), never canceled.
     fn submission_status(&mut self, _id: &str) -> Result<SubmissionStatus, RemoteError> {
         Err(unsupported_undo())
     }

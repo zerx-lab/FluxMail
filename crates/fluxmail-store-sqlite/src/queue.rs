@@ -48,6 +48,7 @@ pub(crate) fn enqueue(
             attempts: Set(0),
             failure: Set(None),
             discarded: Set(false),
+            mark: Set(None),
             ..Default::default()
         }
         .insert(txn)
@@ -94,6 +95,26 @@ pub(crate) fn fail(
         vec![failure.into(), id.0.into()],
     )?;
     Ok(changed > 0)
+}
+
+pub(crate) fn set_mark(
+    db: &impl ConnectionTrait,
+    id: OpId,
+    mark: Vec<u8>,
+) -> Result<bool, StorageError> {
+    let changed = exec(
+        db,
+        "UPDATE queued_ops SET mark = ? WHERE id = ?",
+        vec![mark.into(), id.0.into()],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn mark(db: &impl ConnectionTrait, id: OpId) -> Result<Option<Vec<u8>>, StorageError> {
+    Ok(queued_op::Entity::find_by_id(id.0)
+        .one(db)
+        .map_err(backend)?
+        .and_then(|row| row.mark))
 }
 
 pub(crate) fn finish(db: &impl ConnectionTrait, id: OpId) -> Result<bool, StorageError> {

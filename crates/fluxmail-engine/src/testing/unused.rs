@@ -11,12 +11,12 @@ use fluxmail_proto::{
 
 use super::engine::{
     AddressBookConnector, AddressBookSession, AuthError, Authority, Authorizer, AutocryptHeader,
-    AutocryptSetupKey, CertificateFetcher, Connector, Crypto, CryptoError, DirectoryAuth,
-    DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError, DkimSigner,
-    Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession, Network,
-    NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect, ProtectFile,
-    Refreshed, RemoteError, Revocation, Revoke, SecretExport, SieveConnector, SieveSession,
-    StoreConnector, StoreSession, Submission, Submitter, TokenPurpose, Unprotected,
+    AutocryptSetupKey, CertificateFetcher, CertificateUsage, Connector, Crypto, CryptoError,
+    DirectoryAuth, DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError,
+    DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession,
+    Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect,
+    ProtectFile, Refreshed, RemoteError, Revocation, Revoke, SecretExport, SieveConnector,
+    SieveSession, StoreConnector, StoreSession, Submission, Submitter, TokenPurpose, Unprotected,
     UnsubscribeHttp,
 };
 
@@ -203,6 +203,19 @@ impl Crypto for UnusedService {
         unexpected("Crypto::certificate_binding")
     }
 
+    fn certificate_usage(&self, _public: &[u8]) -> Result<CertificateUsage, CryptoError> {
+        unexpected("Crypto::certificate_usage")
+    }
+
+    fn certificate_trusted(
+        &self,
+        _public: &[u8],
+        _address: &str,
+        _keys: &dyn KeyLookup,
+    ) -> Result<bool, CryptoError> {
+        unexpected("Crypto::certificate_trusted")
+    }
+
     fn protect(&self, _request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
         unexpected("Crypto::protect")
     }
@@ -296,6 +309,10 @@ impl Crypto for UnusedService {
         unexpected("Crypto::update_secret")
     }
 
+    fn renew(&self, _held: &[u8], _received: &[u8]) -> Result<KeyMaterial, CryptoError> {
+        unexpected("Crypto::renew")
+    }
+
     fn revocation_certificate(&self, _public: &[u8]) -> Result<String, CryptoError> {
         unexpected("Crypto::revocation_certificate")
     }
@@ -343,7 +360,7 @@ impl UnsubscribeHttp for UnusedService {
 }
 
 impl super::engine::ListVerifier for UnusedService {
-    fn permits_one_click(&self, _raw: &[u8]) -> Result<bool, RemoteError> {
+    fn permits_one_click(&self, _raw: &[u8], _receiving: &[String]) -> Result<bool, RemoteError> {
         unexpected("ListVerifier::permits_one_click")
     }
 }

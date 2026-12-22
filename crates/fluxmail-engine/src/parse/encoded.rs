@@ -47,12 +47,19 @@ pub(super) fn extract(body: &[u8]) -> Option<Extracted> {
         return None;
     }
     let lines: Vec<&[u8]> = body.split_inclusive(|byte| *byte == b'\n').collect();
+    // Any line may be yEnc data, so a block without its end line reads to the
+    // end of the text. After the last end line none is tried: each would read
+    // it all again.
+    let yenc_end = lines
+        .iter()
+        .rposition(|line| line.starts_with(YENC_END))
+        .unwrap_or(0);
     let mut rest = Vec::with_capacity(body.len());
     let mut files = Vec::new();
     let mut at = 0;
     while let Some(line) = lines.get(at) {
         let block = uu(&lines, at)
-            .or_else(|| yenc(&lines, at))
+            .or_else(|| (at < yenc_end).then(|| yenc(&lines, at)).flatten())
             .or_else(|| binhex(&lines, at));
         match block {
             Some((file, used)) => {
@@ -117,7 +124,14 @@ fn uu(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
                     .ok()?;
                 break;
             }
-            base64_text.push_str(std::str::from_utf8(line).ok()?.trim());
+            // A line that is no base64 ends the attempt here, not at the
+            // end mark: the next `begin` line is such a line, so no line is
+            // read for two blocks.
+            let line = std::str::from_utf8(line).ok()?.trim();
+            if !line.bytes().all(is_base64) {
+                return None;
+            }
+            base64_text.push_str(line);
             continue;
         }
         if line == b"end" {
@@ -132,6 +146,10 @@ fn uu(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
         }
     }
     Some((Found { name, data }, used))
+}
+
+fn is_base64(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
 }
 
 /// Decodes one data line of a uuencoded block into `out`; `false` when the
@@ -170,6 +188,9 @@ fn uu_line(line: &[u8], out: &mut Vec<u8>) -> bool {
 
 // yEnc
 
+/// What the line that ends a block starts with.
+const YENC_END: &[u8] = b"=yend";
+
 /// A yEnc block starting at line `at`.
 fn yenc(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
     let head = trimmed(lines.get(at)?);
@@ -192,7 +213,7 @@ fn yenc(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
     loop {
         let line = trimmed(lines.get(at + used)?);
         used += 1;
-        if line.starts_with(b"=yend") {
+        if line.starts_with(YENC_END) {
             break;
         }
         for &byte in line {
@@ -529,6 +550,38 @@ mod tests {
         let mut body = yencode("a.bin", b"abc", None, 3);
         body.truncate(body.len() - b"=yend size=3\r\n".len());
         assert_eq!(extract(&body), None);
+    }
+
+    /// Quadratic scanning would take hours: the test runner's time limit
+    /// fails it.
+    #[test]
+    fn blocks_that_never_end_take_linear_time() {
+        for line in [
+            "=ybegin size=1 name=a\n",
+            "begin-base64 644 a\n",
+            "begin 644 a\n",
+        ] {
+            let unended = line.repeat(1_000_000 / line.len());
+            assert_eq!(extract(unended.as_bytes()), None, "{line}");
+        }
+
+        // An end mark after them all belongs to the last block only.
+        let mut body = "begin-base64 644 a\n".repeat(50_000);
+        body.push_str("aGk=\n====\n");
+        let extracted = extract(body.as_bytes()).unwrap();
+        assert_eq!(extracted.files.len(), 1);
+        assert_eq!(extracted.files[0].data, b"hi");
+        assert_eq!(
+            extracted.rest,
+            "begin-base64 644 a\n".repeat(49_999).into_bytes()
+        );
+
+        // A whole yEnc block is found ahead of the ones without an end.
+        let mut body = yencode("a.bin", b"data", None, 4);
+        body.extend_from_slice("\n=ybegin size=1 name=a".repeat(45_000).as_bytes());
+        let extracted = extract(&body).unwrap();
+        assert_eq!(extracted.files.len(), 1);
+        assert_eq!(extracted.files[0].data, b"data");
     }
 
     #[test]

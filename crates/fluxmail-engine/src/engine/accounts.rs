@@ -7,6 +7,7 @@ use fluxmail_proto::{
 };
 
 use super::{Engine, authorize, keys, outgoing};
+use crate::pop::maildrop_rename;
 use crate::{AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver};
 
 impl Engine {
@@ -186,19 +187,30 @@ impl Engine {
         let settings = without_oauth_secret(settings);
         let settings = settings.as_ref();
         let mut storage = self.shared.lock()?;
+        let previous = storage.account(id)?.and_then(|account| account.settings);
         // Submission ids belong to the server and account that accepted the message.
-        if let Some(previous) = storage.account(id)?.and_then(|account| account.settings)
-            && !same_submission_server(&previous, settings)
+        if let Some(previous) = &previous
+            && !same_submission_server(previous, settings)
             && storage.outbox(Some(id))?.iter().any(|entry| {
                 matches!(
                     entry.phase,
-                    crate::OutboxPhase::Submitting | crate::OutboxPhase::ServerPending { .. }
+                    crate::OutboxPhase::Submitting
+                        | crate::OutboxPhase::HoldSubmitting { .. }
+                        | crate::OutboxPhase::ServerPending { .. }
                 )
             })
         {
             return Err(Error::PendingSubmission);
         }
-        let Some((account, identity)) = storage.set_account_settings(id, settings)? else {
+        let rename = match &previous {
+            Some(previous) => maildrop_rename(&*storage, id, previous, settings)?,
+            None => None,
+        };
+        let stored = match &rename {
+            Some(rename) => storage.move_maildrop(id, settings, rename)?,
+            None => storage.set_account_settings(id, settings)?,
+        };
+        let Some((account, identity)) = stored else {
             return Ok(false);
         };
         if let Some(identity) = identity {
@@ -208,6 +220,7 @@ impl Engine {
             });
         }
         storage.publish(Event::AccountUpdated(account));
+        outgoing::resume_accepted(&mut storage, id)?;
         self.shared.submissions.forget(id);
         self.shared.sieve_sessions.forget(id);
         self.shared.reconnect(id);
@@ -217,7 +230,7 @@ impl Engine {
     pub(super) fn remove_account(&self, id: AccountId) -> Result<(), Error> {
         let shared = &self.shared;
         let key_changes = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
-        authorize::remove_with_grant(shared, id, move || {
+        authorize::remove_with_grant(shared, id, move |unsaved| {
             let mut storage = shared.lock()?;
             let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
             let private: Vec<_> = storage
@@ -276,15 +289,10 @@ impl Engine {
             }
             // The key changes are done; the provider may now take its time.
             drop(key_changes);
-            // A grant the app holds is given back before it is forgotten.
-            // Only an OAuth account (or one still being signed in) has one.
-            if account
-                .settings
-                .as_ref()
-                .is_none_or(|settings| matches!(settings.auth(), Auth::OAuth2(_)))
-            {
-                authorize::revoke_grant(shared, id);
-            }
+            // A grant the app holds is given back before it is forgotten,
+            // however the account signs in now: one that went over to a
+            // password still has the grant from before.
+            authorize::revoke_grant(shared, id, unsaved);
             if account.settings.is_some() {
                 keys::forget_secret(shared, SecretSlot::Password(id));
                 keys::forget_secret(shared, SecretSlot::OAuthRefresh(id));

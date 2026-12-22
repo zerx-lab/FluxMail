@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use fluxmail_engine::{
     MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, StorageError,
-    StoredMailbox,
+    StoredMailbox, Uid,
 };
 use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
@@ -207,6 +207,45 @@ pub(crate) fn insert(
     })
 }
 
+pub(crate) fn restore(
+    db: &DatabaseConnection,
+    id: MailboxId,
+    account: AccountId,
+    record: &MailboxRecord,
+    uid_validity: Option<u32>,
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        account_exists(txn, account)?;
+        let taken = mailbox::Entity::find()
+            .select_only()
+            .column(mailbox::Column::Id)
+            .filter(
+                Condition::any().add(mailbox::Column::Id.eq(id.get())).add(
+                    Condition::all()
+                        .add(mailbox::Column::AccountId.eq(account.get()))
+                        .add(mailbox::Column::Remote.eq(record.remote.as_str())),
+                ),
+            )
+            .into_tuple::<i64>()
+            .one(txn)
+            .map_err(backend)?
+            .is_some();
+        if taken {
+            return Ok(false);
+        }
+        ActiveModelTrait::insert(
+            mailbox::ActiveModel {
+                id: Set(id.get()),
+                uid_validity: Set(uid_validity),
+                ..new_row(account, record, &encode(&record.path)?)
+            },
+            txn,
+        )
+        .map_err(backend)?;
+        Ok(true)
+    })
+}
+
 pub(crate) fn create_local(
     db: &DatabaseConnection,
     account: AccountId,
@@ -401,6 +440,7 @@ pub(crate) fn reset(
                 status_mod_seq: Set(None),
                 status_size: Set(None),
                 sync_state: Set(None),
+                history_from: Set(None),
                 ..Default::default()
             })
             .filter(Column::Id.eq(id.get()))
@@ -408,6 +448,7 @@ pub(crate) fn reset(
                 Condition::any()
                     .add(Expr::col(Column::UidValidity).is_not(uid_validity))
                     .add(Expr::col(Column::StatusUidValidity).is_not_null())
+                    .add(Expr::col(Column::HistoryFrom).is_not_null())
                     .add(Expr::col(Column::SyncState).is_not_null()),
             )
             .exec(txn)
@@ -449,6 +490,23 @@ pub(crate) fn set_sync_state(
         })
         .filter(mailbox::Column::Id.eq(id.get()))
         .filter(Expr::col(mailbox::Column::SyncState).is_not(state))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(updated.rows_affected > 0)
+}
+
+pub(crate) fn set_history_from(
+    db: &impl ConnectionTrait,
+    id: MailboxId,
+    from: Uid,
+) -> Result<bool, StorageError> {
+    let updated = mailbox::Entity::update_many()
+        .set(mailbox::ActiveModel {
+            history_from: Set(Some(from)),
+            ..Default::default()
+        })
+        .filter(mailbox::Column::Id.eq(id.get()))
+        .filter(Expr::col(mailbox::Column::HistoryFrom).is_not(from))
         .exec(db)
         .map_err(backend)?;
     Ok(updated.rows_affected > 0)

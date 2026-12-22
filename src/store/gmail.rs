@@ -175,7 +175,16 @@ impl Store {
         self.run_operation(async move {
             let result = if let Some(backend) = self.backend.get() {
                 let events = backend.subscribe();
-                authorize(&*backend, &events, id, provider, open_url, Some(&again)).await
+                authorize(
+                    &*backend,
+                    &events,
+                    id,
+                    provider,
+                    None,
+                    open_url,
+                    Some(&again),
+                )
+                .await
             } else {
                 Err(Message::NotReady)
             };
@@ -415,6 +424,7 @@ async fn sign_in<F: Future<Output = bool>>(
         events,
         account,
         OAuthProvider::Google,
+        None,
         open_browser,
         None,
     )
@@ -444,6 +454,7 @@ async fn configure<F: Future<Output = bool>>(
             events,
             account,
             provider.clone(),
+            Some(&settings),
             open_browser,
             None,
         )
@@ -459,13 +470,15 @@ async fn configure<F: Future<Output = bool>>(
         .map_err(|failure| describe(&failure).refused(&auth))
 }
 
-/// Signs the account in in the browser. Each `again` replaces the page with
-/// a new one; the engine drops the earlier sign-in without a word.
+/// Signs the account in in the browser, for the `settings` it is about to get
+/// or else those it has. Each `again` replaces the page with a new one; the
+/// engine drops the earlier sign-in without a word.
 async fn authorize<F: Future<Output = bool>>(
     backend: &dyn Backend,
     events: &Receiver<Event>,
     account: AccountId,
     provider: OAuthProvider,
+    settings: Option<&ServerSettings>,
     open_browser: impl Fn(String) -> F,
     again: Option<&Receiver<()>>,
 ) -> Result<(), Message> {
@@ -482,6 +495,7 @@ async fn authorize<F: Future<Output = bool>>(
         backend.send(Command::Authorize {
             account,
             provider: provider.clone(),
+            settings: settings.cloned(),
         })
     };
     let asked_again = || async move {
@@ -589,6 +603,8 @@ mod tests {
         events: Sender<Event>,
         incoming: Receiver<Event>,
         account: AccountId,
+        /// The settings each sign-in named.
+        asked_for: RefCell<Vec<Option<ServerSettings>>>,
         configured: RefCell<Vec<ServerSettings>>,
     }
 
@@ -601,9 +617,14 @@ mod tests {
 
         fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
             match command {
-                Command::Authorize { account, provider } => {
+                Command::Authorize {
+                    account,
+                    provider,
+                    settings,
+                } => {
                     assert_eq!(account, self.account);
                     assert_eq!(provider, OAuthProvider::Google);
+                    self.asked_for.borrow_mut().push(settings);
                     self.events
                         .try_send(Event::AuthorizationCompleted {
                             account: AccountId::new(-1),
@@ -645,6 +666,7 @@ mod tests {
                 events,
                 incoming,
                 account: AccountId::new(19),
+                asked_for: RefCell::default(),
                 configured: RefCell::default(),
             };
             let account = backend.account;
@@ -670,6 +692,7 @@ mod tests {
                 &backend.incoming,
                 account,
                 OAuthProvider::Google,
+                None,
                 open,
                 None
             ));
@@ -696,6 +719,7 @@ mod tests {
             events,
             incoming,
             account: AccountId::new(17),
+            asked_for: RefCell::default(),
             configured: RefCell::default(),
         };
         let open = |url| {
@@ -719,5 +743,53 @@ mod tests {
             *backend.configured.borrow(),
             [ServerSettings::Gmail(GmailSettings::default())]
         );
+    }
+
+    #[test]
+    fn a_sign_in_before_configuring_names_the_settings_it_is_for() {
+        let (events, incoming) = async_channel::unbounded();
+        let backend = SignIn {
+            events,
+            incoming,
+            account: AccountId::new(18),
+            asked_for: RefCell::default(),
+            configured: RefCell::default(),
+        };
+        let endpoint = |host: &str, port| fluxmail_proto::Endpoint {
+            host: host.to_owned(),
+            port,
+            security: fluxmail_proto::Security::Tls,
+        };
+        let settings = ServerSettings::Imap(fluxmail_proto::ImapSettings {
+            incoming: endpoint("imap.example.net", 993),
+            outgoing: endpoint("smtp.example.net", 465),
+            username: "ann@example.net".to_owned(),
+            auth: Auth::OAuth2(OAuthProvider::Google),
+            sieve: None,
+        });
+        let open = |_| {
+            backend
+                .events
+                .try_send(Event::AuthorizationCompleted {
+                    account: backend.account,
+                    provider: OAuthProvider::Google,
+                })
+                .unwrap();
+            ready(true)
+        };
+        let mut setup = pin!(configure(
+            &backend,
+            &backend.incoming,
+            backend.account,
+            settings.clone(),
+            None,
+            open
+        ));
+        assert_eq!(
+            setup.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        );
+        assert_eq!(*backend.asked_for.borrow(), [Some(settings.clone())]);
+        assert_eq!(*backend.configured.borrow(), [settings]);
     }
 }

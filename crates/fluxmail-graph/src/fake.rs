@@ -47,6 +47,10 @@ pub(crate) struct Msg {
     pub(crate) cc: Vec<String>,
     pub(crate) received: i64,
     pub(crate) sent: i64,
+    pub(crate) created: i64,
+    /// The fake has no clock: a `PATCH` moves this on by a second, an
+    /// attachment by the two minutes its upload is taken to last.
+    pub(crate) modified: i64,
     pub(crate) read: bool,
     pub(crate) flagged: bool,
     pub(crate) draft: bool,
@@ -60,6 +64,12 @@ pub(crate) struct Msg {
     pub(crate) references: Option<String>,
     pub(crate) preview: String,
     pub(crate) attachments: Vec<(String, Vec<u8>)>,
+    /// Inline attachments by `contentId`, which `hasAttachments` leaves out.
+    pub(crate) inline: Vec<(String, Vec<u8>)>,
+    /// The HTML body; `None` is a plain text one.
+    pub(crate) html: Option<String>,
+    /// The derived type of a meeting message (`eventMessageRequest`).
+    pub(crate) event: Option<&'static str>,
     pub(crate) raw: Vec<u8>,
     pub(crate) conversation: String,
     /// `inferenceClassification`: `focused` or `other`; `None` for a mailbox
@@ -93,12 +103,13 @@ pub(crate) struct PutFault {
     pub(crate) retry_after: Option<u32>,
 }
 
-/// How a request of a batch fails, once: the first not yet served whose
-/// `method` and `needle` (a part of its `url`) match.
+/// How a request fails, once: the first not yet served whose `method` and
+/// `needle` (a part of its URL) match.
 #[derive(Clone)]
 pub(crate) struct BatchFault {
     pub(crate) method: &'static str,
     pub(crate) needle: String,
+    /// 0 for a request outside a batch: the connection closes unanswered.
     pub(crate) status: u16,
     pub(crate) retry_after: Option<u32>,
     /// The server does the request, then answers with the failure anyway.
@@ -204,10 +215,18 @@ pub(crate) struct State {
     pub(crate) throttle_batched: Option<u32>,
     /// Failures for single requests of batches, first first.
     pub(crate) batch_faults: Vec<BatchFault>,
+    /// Failures for requests outside batches, first first.
+    pub(crate) faults: Vec<BatchFault>,
+    /// Take a send, but leave the message a draft, as Exchange does until it
+    /// gets to it.
+    pub(crate) send_lags: bool,
     /// Every `$batch` the server got, its requests in order.
     pub(crate) batches: Vec<Vec<BatchItem>>,
     /// Apply the next copy normally, then omit its subresponse.
     pub(crate) omit_copy_answer: bool,
+    /// Somebody files the next message that is deleted from its folder in
+    /// this one, just before Graph gets to the deletion.
+    pub(crate) moved_meanwhile: Option<String>,
     /// A move gives the message a new id, as Graph does without the
     /// stable-id preference.
     pub(crate) renumber_on_move: bool,
@@ -257,8 +276,11 @@ impl State {
             throttle: None,
             throttle_batched: None,
             batch_faults: Vec::new(),
+            faults: Vec::new(),
+            send_lags: false,
             batches: Vec::new(),
             omit_copy_answer: false,
+            moved_meanwhile: None,
             renumber_on_move: false,
             hold: None,
             sent_mail: Vec::new(),
@@ -330,6 +352,8 @@ impl State {
             cc: Vec::new(),
             received,
             sent: received - 5,
+            created: received,
+            modified: received,
             read: false,
             flagged: false,
             draft: false,
@@ -342,6 +366,9 @@ impl State {
             references: None,
             preview: format!("preview of {subject}"),
             attachments: Vec::new(),
+            inline: Vec::new(),
+            html: None,
+            event: None,
             raw: format!("Subject: {subject}\r\n\r\nbody of {id}\r\n").into_bytes(),
             conversation: format!("conv-{id}"),
             classification: None,
@@ -362,8 +389,8 @@ impl State {
         self.record(&folder, id, Event::Upsert);
     }
 
-    /// The Outbox, made when the first message is held (Exchange has it from
-    /// the start; the tests that list folders need not know of it).
+    /// The Outbox, made when it is first asked for or used (Exchange has it
+    /// from the start; the tests that list folders need not know of it).
     fn ensure_outbox(&mut self) {
         if self.folders.iter().all(|f| f.id != OUTBOX) {
             self.folder(OUTBOX, "Outbox", ROOT);
@@ -551,6 +578,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             gate.hold();
         }
         let response = handle_http(state, &request);
+        if response.status == 0 {
+            return;
+        }
         let mut head = format!(
             "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
             response.status,
@@ -578,6 +608,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         403 => "Forbidden",
         410 => "Gone",
+        411 => "Length Required",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
@@ -625,6 +656,9 @@ fn handle_http(state: &Mutex<State>, request: &Request) -> Response {
         method: request.method.clone(),
         target: request.target.clone(),
     });
+    if request.method == "POST" && !request.headers.contains_key("content-length") {
+        return Response::error(411, "LengthRequired", "a POST needs a Content-Length");
+    }
     if let Some((remaining, seconds)) = state.throttle {
         state.throttle = (remaining > 1).then_some((remaining - 1, seconds));
         let mut response = Response::error(429, "TooManyRequests", "slow down");
@@ -667,6 +701,14 @@ fn handle_http(state: &Mutex<State>, request: &Request) -> Response {
     if path == "/$batch" && request.method == "POST" {
         return batch(&mut state, &request.body);
     }
+    let fault = state
+        .faults
+        .iter()
+        .position(|fault| fault.method == request.method && request.target.contains(&fault.needle))
+        .map(|at| state.faults.remove(at));
+    if let Some(fault) = fault.as_ref().filter(|fault| !fault.committed) {
+        return fault_response(fault);
+    }
     let (_, response) = route(
         &mut state,
         &request.method,
@@ -676,6 +718,17 @@ fn handle_http(state: &Mutex<State>, request: &Request) -> Response {
         &content_type,
         &request.body,
     );
+    fault.map_or(response, |fault| fault_response(&fault))
+}
+
+/// The answer of a request outside a batch that `fault` fails.
+fn fault_response(fault: &BatchFault) -> Response {
+    let mut response = Response::error(fault.status, "Scripted", "a scripted failure");
+    if let Some(seconds) = fault.retry_after {
+        response
+            .headers
+            .push(("Retry-After".into(), seconds.to_string()));
+    }
     response
 }
 
@@ -898,6 +951,9 @@ fn route(
         ("POST", ["me", "mailFolders", id, "move"]) => move_folder(state, id, &json_body()),
         ("POST", ["me", "mailFolders", id, "permanentDelete"]) => delete_folder(state, id),
         ("GET", ["me", "mailFolders", id, "messages"]) => {
+            if *id == "outbox" {
+                state.ensure_outbox();
+            }
             message_list(state, Some(id), query, path)
         }
         ("POST", ["me", "mailFolders", id, "messages"]) => {
@@ -919,6 +975,26 @@ fn route(
         ("POST", ["me", "messages", id, "move"]) => move_message(state, id, &json_body()),
         ("POST", ["me", "messages", id, "copy"]) => copy_message(state, id, &json_body()),
         ("POST", ["me", "messages", id, "permanentDelete"]) => delete_message(state, id),
+        (
+            "POST",
+            [
+                "me",
+                "mailFolders",
+                folder,
+                "messages",
+                id,
+                "permanentDelete",
+            ],
+        ) => delete_from_folder(state, folder, id),
+        ("GET", ["me", "messages", id, "attachments"]) => {
+            match state.messages.iter().find(|m| m.id == *id) {
+                Some(message) => {
+                    let items = attachment_items(message);
+                    Response::json(200, &paged(items, query, path, state))
+                }
+                None => Response::not_found(),
+            }
+        }
         ("GET", ["me", "messages", id, "attachments", part, "$value"]) => {
             attachment(state, id, part)
         }
@@ -1101,6 +1177,8 @@ fn message_json(m: &Msg, query: &HashMap<String, String>) -> Value {
         "ccRecipients": m.cc.iter().map(address).collect::<Vec<_>>(),
         "receivedDateTime": stamp::format(m.received),
         "sentDateTime": stamp::format(m.sent),
+        "createdDateTime": stamp::format(m.created),
+        "lastModifiedDateTime": stamp::format(m.modified),
         "isRead": m.read,
         "isDraft": m.draft,
         "hasAttachments": !m.attachments.is_empty(),
@@ -1109,13 +1187,23 @@ fn message_json(m: &Msg, query: &HashMap<String, String>) -> Value {
         "categories": m.categories,
         "parentFolderId": m.folder,
         "inferenceClassification": m.classification,
+        "body": match &m.html {
+            Some(html) => json!({"contentType": "html", "content": html}),
+            None => json!({"contentType": "text", "content": m.preview}),
+        },
     });
     let mut out = select(all, query);
-    if query
+    if let Some(kind) = m.event {
+        out["@odata.type"] = json!(format!("#microsoft.graph.{kind}"));
+    }
+    if let Some(expand) = query
         .get("$expand")
-        .is_some_and(|expand| expand.contains("singleValueExtendedProperties"))
+        .filter(|expand| expand.contains("singleValueExtendedProperties"))
     {
         let mut properties = vec![json!({"id": "Integer 0x0E08", "value": m.size.to_string()})];
+        if let Some(time) = &m.deferred {
+            properties.push(json!({"id": "SystemTime 0x3FEF", "value": time}));
+        }
         if let Some(verb) = m.verb {
             properties.push(json!({"id": "Integer 0x1081", "value": verb.to_string()}));
         }
@@ -1125,9 +1213,36 @@ fn message_json(m: &Msg, query: &HashMap<String, String>) -> Value {
         if let Some(references) = &m.references {
             properties.push(json!({"id": "String 0x1039", "value": references}));
         }
-        out["singleValueExtendedProperties"] = json!(properties);
+        if expand.contains("$filter") {
+            properties.retain(|property| expand.contains(property["id"].as_str().unwrap()));
+        }
+        // Graph leaves the collection out when there is nothing in it.
+        if !properties.is_empty() {
+            out["singleValueExtendedProperties"] = json!(properties);
+        }
     }
     out
+}
+
+/// The attachments of `m` as a listing gives them; the id is the name.
+fn attachment_items(m: &Msg) -> Vec<Value> {
+    let item = |name: &str, bytes: &[u8], content_id: Option<&str>| {
+        json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "id": name,
+            "name": name,
+            "contentType": "application/octet-stream",
+            // Exchange counts the properties it keeps with the file too.
+            "size": bytes.len() + 200,
+            "isInline": content_id.is_some(),
+            "contentId": content_id,
+        })
+    };
+    let files = m.attachments.iter();
+    files
+        .map(|(name, bytes)| item(name, bytes, None))
+        .chain(m.inline.iter().map(|(id, bytes)| item(id, bytes, Some(id))))
+        .collect()
 }
 
 /// Evaluates the `$filter`s the client sends: clauses joined by ` and `.
@@ -1357,11 +1472,13 @@ fn patch_message(state: &mut State, id: &str, body: &Value) -> Response {
     let Some(message) = state.messages.iter_mut().find(|m| m.id == id) else {
         return Response::not_found();
     };
+    message.modified += 1;
     if let Some(read) = body["isRead"].as_bool() {
         message.read = read;
     }
     if let Some(status) = body["flag"]["flagStatus"].as_str() {
         message.flagged = status == "flagged";
+        message.flag_completed = None;
     }
     if let Some(class) = body["inferenceClassification"].as_str() {
         if !["focused", "other"].contains(&class) {
@@ -1437,6 +1554,25 @@ fn copy_message(state: &mut State, id: &str, body: &Value) -> Response {
     Response::json(201, &reply)
 }
 
+/// Graph does not document what it does with a message of another folder, so
+/// nothing may depend on it: that is a violation.
+fn delete_from_folder(state: &mut State, folder: &str, id: &str) -> Response {
+    if let Some(to) = state.moved_meanwhile.take() {
+        move_message(state, id, &json!({ "destinationId": to }));
+        return Response::not_found();
+    }
+    if state
+        .messages
+        .iter()
+        .any(|m| m.id == id && m.folder != folder)
+    {
+        state.violations.push(format!(
+            "deleted {id} from {folder}, which does not hold it"
+        ));
+    }
+    delete_message(state, id)
+}
+
 fn delete_message(state: &mut State, id: &str) -> Response {
     if state.messages.iter().all(|m| m.id != id) {
         return Response::not_found();
@@ -1487,6 +1623,7 @@ fn add_attachment(state: &mut State, id: &str, body: &Value) -> Response {
         );
     }
     message.attachments.push((name.to_owned(), bytes));
+    message.modified += 120;
     Response::json(
         201,
         &json!({"id": format!("att{}", message.attachments.len()), "name": name}),
@@ -1633,6 +1770,7 @@ fn upload(state: &mut State, request: &Request) -> Response {
     );
     if let Some(message) = state.messages.iter_mut().find(|m| m.id == message) {
         message.attachments.push((name.clone(), bytes));
+        message.modified += 120;
     }
     Response::json(201, &json!({"id": "uploaded", "name": name}))
 }
@@ -1646,6 +1784,10 @@ fn send_draft(state: &mut State, id: &str) -> Response {
     };
     if !state.messages[at].draft {
         return Response::error(400, "ErrorInvalidRequest", "only a draft can be sent");
+    }
+    if state.send_lags {
+        state.ensure_outbox();
+        return Response::empty(202);
     }
     let old_folder = state.messages[at].folder.clone();
     state.record(&old_folder, id, Event::Removed);

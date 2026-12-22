@@ -1,6 +1,6 @@
 use fluxmail_proto::{
-    Command, Event, Failure, FailureKind, MailboxRole, MessageId, MessageScope, Query, Response,
-    UnsubscribeMethod,
+    Command, EmailAddress, Event, Failure, FailureKind, IdentityFields, MailboxRole, MessageId,
+    MessageScope, Query, Response, SignaturePosition, UnsubscribeMethod,
 };
 
 use super::{Http, setup, start, start_with_verifier, until};
@@ -298,6 +298,43 @@ fn a_mailto_list_gets_the_subject_and_body_its_link_asks_for_decoded_as_rfc_6068
     assert_eq!(parse::listing(wire).subject, "Abmelden über a+b");
     let text = parse::body(message, wire).text.unwrap();
     assert_eq!(text.trim_end(), "Line one\r\nLine two?");
+}
+
+#[test]
+fn a_mailto_list_is_left_as_the_address_it_writes_to() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"To: Shop@example.com\r\nSubject: offers\r\nList-Unsubscribe: <mailto:leave@example.org>\r\n\r\nBody",
+        unseen(),
+    );
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    engine
+        .execute(Command::AddIdentity {
+            account,
+            fields: IdentityFields {
+                name: "Shop".into(),
+                address: EmailAddress::parse("shop@example.com").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: SignaturePosition::default(),
+            },
+        })
+        .unwrap();
+
+    let message = by_subject(&engine, "offers");
+    engine.execute(Command::Unsubscribe { message }).unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    let sends = smtp.0.lock().unwrap();
+    let (envelope, wire) = sends.sends.first().unwrap();
+    assert_eq!(envelope.from, "shop@example.com");
+    assert_eq!(
+        parse::listing(wire).from.unwrap().address,
+        "shop@example.com"
+    );
 }
 
 #[test]

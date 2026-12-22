@@ -4,13 +4,14 @@ use crate::shared::Shared;
 use crate::testing::{Fixture, imap_settings, manual_sync};
 use crate::{
     Authorizer, ClientRegistration, Clock, Credential, DeviceCode, DevicePoll, Engine, Interrupt,
-    PendingDevice, PendingGrant, Refreshed, SecretSlot, Secrets, Storage,
+    PendingDevice, PendingGrant, Refreshed, SecretSlot, Secrets, SecretsError, Storage,
 };
 use fluxmail_proto::{
     AccountId, Auth, Command, CustomOAuth, Event, Failure, FailureKind, OAuthClientAuth,
     OAuthProvider, OAuthSasl, Query, Response, ServerSettings,
 };
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -23,6 +24,8 @@ impl Interrupt for Stop {
 struct Browser {
     email: String,
     loopback: mpsc::Receiver<Grant>,
+    /// The provider's answer was taken.
+    answered: bool,
 }
 
 impl PendingGrant for Browser {
@@ -37,10 +40,15 @@ impl PendingGrant for Browser {
     }
 
     fn complete(&mut self, redirect_url: &str) -> Result<Grant, AuthError> {
+        self.answered = redirect_url.starts_with("app://callback?code=");
         if redirect_url != "app://callback?code=answer" {
             return Err(AuthError::new(AuthErrorKind::Invalid, "invalid redirect"));
         }
         Ok(grant(&self.email))
+    }
+
+    fn is_open(&self) -> bool {
+        !self.answered
     }
 
     fn interrupter(&self) -> Arc<dyn Interrupt> {
@@ -87,7 +95,11 @@ impl Authorizer for Provider {
         let loopback = self.browser.lock().unwrap().take().ok_or_else(|| {
             AuthError::new(AuthErrorKind::NotConfigured, "no scripted browser grant")
         })?;
-        Ok(Box::new(Browser { email, loopback }))
+        Ok(Box::new(Browser {
+            email,
+            loopback,
+            answered: false,
+        }))
     }
 
     fn refresh(
@@ -154,6 +166,7 @@ fn oauth_grant_is_bound_to_resource_and_rotation_survives_restart() {
         .execute(Command::Authorize {
             account: id,
             provider: provider.clone(),
+            settings: None,
         })
         .unwrap();
     assert!(
@@ -230,6 +243,7 @@ fn a_loopback_grant_must_identify_the_account_before_the_engine_keeps_it() {
             .execute(Command::Authorize {
                 account,
                 provider: provider.clone(),
+                settings: None,
             })
             .unwrap();
         assert!(matches!(
@@ -407,6 +421,7 @@ fn device_code_sign_in_is_announced_polled_and_kept() {
         .execute(Command::AuthorizeWithDeviceCode {
             account: id,
             provider: provider.clone(),
+            settings: None,
         })
         .unwrap();
     assert_eq!(
@@ -457,6 +472,7 @@ fn a_failed_poll_ends_the_device_sign_in_without_keeping_anything() {
             .execute(Command::AuthorizeWithDeviceCode {
                 account: id,
                 provider: OAuthProvider::Microsoft,
+                settings: None,
             })
             .unwrap();
         assert!(matches!(
@@ -486,6 +502,7 @@ fn an_authorizer_without_the_device_grant_is_unsupported() {
         .execute(Command::AuthorizeWithDeviceCode {
             account: id,
             provider: OAuthProvider::Google,
+            settings: None,
         })
         .unwrap_err();
     assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
@@ -512,6 +529,7 @@ fn a_device_sign_in_takes_no_redirect_and_ends_with_its_account() {
         .execute(Command::AuthorizeWithDeviceCode {
             account: id,
             provider: OAuthProvider::Microsoft,
+            settings: None,
         })
         .unwrap();
     assert!(matches!(
@@ -650,25 +668,478 @@ fn an_account_still_signing_in_gives_its_grant_back_too() {
 }
 
 #[test]
-fn only_a_readable_grant_of_an_oauth_account_is_revoked() {
-    // A password account asks nothing, whatever a stale grant says.
+fn an_account_that_went_over_to_a_password_gives_its_grant_back_too() {
+    let fx = Fixture::new();
+    let id = oauth_account(&fx, OAuthProvider::Yahoo, "yahoo\nrefresh-3");
+    fx.storage
+        .clone()
+        .set_account_settings(id, &ServerSettings::Imap(imap_settings()))
+        .unwrap();
+    assert_eq!(
+        remove(&fx, id, false),
+        [(OAuthProvider::Yahoo, "refresh-3".to_owned(), true)]
+    );
+}
+
+#[test]
+fn only_a_readable_grant_is_revoked() {
+    // A password account that never had a grant asks nothing.
     let fx = Fixture::new();
     let id = fx.account("ada@example.com").id;
     fx.storage
         .clone()
         .set_account_settings(id, &ServerSettings::Imap(imap_settings()))
         .unwrap();
-    fx.secrets
-        .set(SecretSlot::OAuthRefresh(id), "google\nstale")
-        .unwrap();
     assert!(remove(&fx, id, false).is_empty());
 
-    // So does a grant in no format the engine wrote.
+    // Neither does a grant in no format the engine wrote.
     for grant in ["no-provider-line", "unknown\nrefresh", "google\n"] {
         let fx = Fixture::new();
         let id = oauth_account(&fx, OAuthProvider::Google, grant);
         assert!(remove(&fx, id, false).is_empty(), "{grant:?}");
     }
+}
+
+/// A secret store that takes no secret while it is locked.
+struct Lockable {
+    kept: Box<dyn Secrets>,
+    locked: Arc<AtomicBool>,
+}
+
+impl Secrets for Lockable {
+    fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError> {
+        self.kept.get(slot)
+    }
+
+    fn set(&self, slot: SecretSlot, value: &str) -> Result<(), SecretsError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(SecretsError::new("the keychain is locked"));
+        }
+        self.kept.set(slot, value)
+    }
+
+    fn delete(&self, slot: SecretSlot) -> Result<(), SecretsError> {
+        self.kept.delete(slot)
+    }
+}
+
+/// A provider whose refresh tokens work once: `refresh-1` is good for
+/// `access-1` and `refresh-2`, and so on. Each access token lasts an hour.
+struct Rotating {
+    /// The number of the one refresh token that works.
+    good: Mutex<i64>,
+    revoked: Arc<Mutex<Vec<String>>>,
+    /// Keeps each browser's loopback open.
+    loopbacks: Mutex<Vec<mpsc::Sender<Grant>>>,
+}
+
+impl Authorizer for Rotating {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        login_hint: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        let (sender, loopback) = mpsc::channel();
+        self.loopbacks.lock().unwrap().push(sender);
+        Ok(Box::new(Browser {
+            email: login_hint.unwrap_or_default().to_owned(),
+            loopback,
+            answered: false,
+        }))
+    }
+
+    fn refresh(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        refresh_token: &str,
+    ) -> Result<Refreshed, AuthError> {
+        let mut good = self.good.lock().unwrap();
+        let number = *good;
+        if refresh_token != format!("refresh-{number}") {
+            return Err(AuthError::new(AuthErrorKind::Denied, "invalid_grant"));
+        }
+        *good += 1;
+        Ok(Refreshed {
+            token: Token {
+                access_token: format!("access-{number}"),
+                expires_at: 1_764_547_200 + 3600 * number,
+            },
+            refresh_token: Some(format!("refresh-{}", number + 1)),
+        })
+    }
+
+    fn revoke(&self, _: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+        self.revoked.lock().unwrap().push(refresh_token.to_owned());
+        Ok(())
+    }
+}
+
+/// An engine with a Google account that holds `refresh-1`, whose secret
+/// store is locked; the lock, and what is revoked, come with it. The account
+/// has no settings, so no worker asks for tokens besides the test.
+fn locked_engine(fx: &Fixture) -> (Engine, AccountId, Arc<AtomicBool>, Arc<Mutex<Vec<String>>>) {
+    let id = fx.account("ada@example.com").id;
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(id), "google\nrefresh-1")
+        .unwrap();
+    let locked = Arc::new(AtomicBool::new(true));
+    let revoked = Arc::default();
+    let mut services = fx.services();
+    services.secrets = Box::new(Lockable {
+        kept: services.secrets,
+        locked: Arc::clone(&locked),
+    });
+    services.authorizer = Box::new(Rotating {
+        good: Mutex::new(1),
+        revoked: Arc::clone(&revoked),
+        loopbacks: Mutex::default(),
+    });
+    let engine = Engine::new(services, manual_sync(10));
+    (engine, id, locked, revoked)
+}
+
+fn assert_google_access(engine: &Engine, id: AccountId, expected: &str) {
+    let auth = Auth::OAuth2(OAuthProvider::Google);
+    let resolved = credentials::resolve(&engine.shared, id, &auth, None).unwrap();
+    assert!(
+        matches!(resolved.credential(), Credential::Bearer(token) if token == expected),
+        "not {expected}"
+    );
+}
+
+#[test]
+fn a_rotated_grant_the_secret_store_refuses_is_used_and_saved_later() {
+    let fx = Fixture::new();
+    let (engine, id, locked, _) = locked_engine(&fx);
+    let stored = || {
+        fx.secrets
+            .get(SecretSlot::OAuthRefresh(id))
+            .unwrap()
+            .unwrap()
+    };
+    assert_google_access(&engine, id, "access-1");
+    assert_eq!(stored(), "google\nrefresh-1");
+    // The next refresh uses the token the store does not have.
+    fx.clock.set(fx.clock.now() + 3600);
+    assert_google_access(&engine, id, "access-2");
+    assert_eq!(stored(), "google\nrefresh-1");
+    // Unlocked, the store gets it with the next token asked for, though that
+    // one needs no refresh.
+    locked.store(false, Ordering::SeqCst);
+    assert_google_access(&engine, id, "access-2");
+    assert_eq!(stored(), "google\nrefresh-3");
+}
+
+#[test]
+fn removing_an_account_revokes_the_grant_the_secret_store_refused() {
+    let fx = Fixture::new();
+    let (engine, id, _locked, revoked) = locked_engine(&fx);
+    assert_google_access(&engine, id, "access-1");
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+    assert_eq!(*revoked.lock().unwrap(), ["refresh-2"]);
+    assert_eq!(fx.secrets.get(SecretSlot::OAuthRefresh(id)).unwrap(), None);
+}
+
+#[test]
+fn a_new_sign_in_replaces_the_grant_the_secret_store_refused() {
+    let fx = Fixture::new();
+    let (engine, id, locked, _) = locked_engine(&fx);
+    assert_google_access(&engine, id, "access-1");
+    locked.store(false, Ordering::SeqCst);
+    engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: OAuthProvider::Google,
+            settings: None,
+        })
+        .unwrap();
+    engine
+        .execute(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: "app://callback?code=answer".into(),
+        })
+        .unwrap();
+    assert_google_access(&engine, id, "initial-access");
+    assert_eq!(
+        fx.secrets
+            .get(SecretSlot::OAuthRefresh(id))
+            .unwrap()
+            .as_deref(),
+        Some("google\ninitial-refresh")
+    );
+}
+
+#[test]
+fn a_new_sign_in_finishes_the_sends_the_server_had_taken() {
+    use crate::{Envelope, NewOutbox, OutboxPhase};
+    use fluxmail_proto::{ComposeId, OutboxKind, OutboxState};
+
+    let fx = Fixture::new();
+    let id = oauth_account(&fx, OAuthProvider::Google, "google\nrefresh-1");
+    let mut storage = fx.storage.clone();
+    let mut stopped = |compose, phase| {
+        let entry = storage
+            .enqueue_outbox(NewOutbox {
+                compose: ComposeId(compose),
+                account: id,
+                kind: OutboxKind::Send,
+                phase,
+                raw: b"Subject: Plans\r\n\r\nbody".to_vec(),
+                envelope: Envelope::new("ada@example.com", vec!["bob@example.org".into()]),
+                subject: "Plans".into(),
+                to: Vec::new(),
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 0,
+                schedule: None,
+            })
+            .unwrap();
+        let failure = Failure::new(FailureKind::Unauthenticated, "sign in again");
+        storage
+            .set_outbox_state(entry.item.id, &OutboxState::Failed(failure))
+            .unwrap();
+        entry.item.id
+    };
+    let taken = stopped(1, OutboxPhase::Submitted);
+    let unsent = stopped(2, OutboxPhase::Ready);
+    let mut services = fx.services();
+    services.authorizer = Box::new(Rotating {
+        good: Mutex::new(1),
+        revoked: Arc::default(),
+        loopbacks: Mutex::default(),
+    });
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: OAuthProvider::Google,
+            settings: None,
+        })
+        .unwrap();
+    engine
+        .execute(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: "app://callback?code=answer".into(),
+        })
+        .unwrap();
+
+    let items = loop {
+        if let Event::OutboxChanged(items) = events.recv_blocking().unwrap() {
+            break items;
+        }
+    };
+    let state = |id| &items.iter().find(|item| item.id == id).unwrap().state;
+    assert_eq!(*state(taken), OutboxState::Queued);
+    // Nobody has this one: the person may have sent it some other way.
+    assert!(matches!(state(unsent), OutboxState::Failed(_)));
+}
+
+#[test]
+fn an_address_that_is_not_the_answer_leaves_the_sign_in_waiting() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let mut services = fx.services();
+    services.authorizer = Box::new(CustomServer::default());
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+    let authorize = || {
+        engine
+            .execute(Command::Authorize {
+                account,
+                provider: OAuthProvider::Google,
+                settings: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::AuthorizationRequested { .. }
+        ));
+    };
+    let complete = |redirect_url: &str| {
+        engine.execute(Command::CompleteAuthorization {
+            account,
+            redirect_url: redirect_url.to_owned(),
+        })
+    };
+    authorize();
+    let error = complete("app://callback?mangled").unwrap_err();
+    assert_eq!(error.to_string(), "invalid redirect");
+    assert!(events.try_recv().is_err());
+    complete("app://callback?code=answer").unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::AuthorizationCompleted { .. }
+    ));
+
+    // An answer the provider then does not honour is the end of it.
+    authorize();
+    complete("app://callback?code=spent").unwrap_err();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::AuthorizationFailed { .. }
+    ));
+    let error = complete("app://callback?code=answer").unwrap_err();
+    assert!(error.to_string().contains("no authorization is pending"));
+}
+
+/// A provider that redirects to one registered port, which one sign-in at a
+/// time can listen on.
+#[derive(Default)]
+struct OnePort {
+    taken: Arc<AtomicBool>,
+    /// What each sign-in was for.
+    purposes: Arc<Mutex<Vec<TokenPurpose>>>,
+}
+
+struct Listener {
+    port: Arc<AtomicBool>,
+    stopped: AtomicBool,
+    wake: mpsc::Sender<()>,
+}
+
+impl Interrupt for Listener {
+    fn interrupt(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.port.store(false, Ordering::SeqCst);
+        self.wake.send(()).ok();
+    }
+}
+
+struct Listening(Arc<Listener>, mpsc::Receiver<()>);
+
+impl PendingGrant for Listening {
+    fn url(&self) -> &str {
+        "https://accounts.example.test/authorize"
+    }
+
+    fn wait(&mut self, timeout: Duration) -> Result<Grant, AuthError> {
+        Err(match self.1.recv_timeout(timeout) {
+            Ok(()) => AuthError::new(AuthErrorKind::Denied, "cancelled"),
+            Err(_) => AuthError::new(AuthErrorKind::TimedOut, "waiting for browser"),
+        })
+    }
+
+    fn complete(&mut self, _: &str) -> Result<Grant, AuthError> {
+        Err(AuthError::new(AuthErrorKind::Invalid, "invalid redirect"))
+    }
+
+    fn is_open(&self) -> bool {
+        !self.0.stopped.load(Ordering::SeqCst)
+    }
+
+    fn interrupter(&self) -> Arc<dyn Interrupt> {
+        Arc::<Listener>::clone(&self.0)
+    }
+}
+
+impl Authorizer for OnePort {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        purpose: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        self.purposes.lock().unwrap().push(purpose);
+        if self.taken.swap(true, Ordering::SeqCst) {
+            return Err(AuthError::new(
+                AuthErrorKind::Unreachable,
+                "the port is in use",
+            ));
+        }
+        let (wake, woken) = mpsc::channel();
+        let listener = Arc::new(Listener {
+            port: Arc::clone(&self.taken),
+            stopped: AtomicBool::new(false),
+            wake,
+        });
+        Ok(Box::new(Listening(listener, woken)))
+    }
+
+    fn begin_device(
+        &self,
+        _: &OAuthProvider,
+        purpose: TokenPurpose,
+    ) -> Result<Box<dyn PendingDevice>, AuthError> {
+        self.purposes.lock().unwrap().push(purpose);
+        Err(AuthError::new(AuthErrorKind::Unsupported, "no device code"))
+    }
+
+    fn refresh(&self, _: &OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
+        Err(AuthError::new(AuthErrorKind::Denied, "nothing was granted"))
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_new_sign_in_ends_the_one_under_way_before_it_begins() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let mut services = fx.services();
+    services.authorizer = Box::new(OnePort::default());
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+    for _ in 0..2 {
+        engine
+            .execute(Command::Authorize {
+                account,
+                provider: OAuthProvider::Yandex,
+                settings: None,
+            })
+            .unwrap();
+        let event = events.try_recv().unwrap();
+        assert!(
+            matches!(event, Event::AuthorizationRequested { .. }),
+            "{event:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sign_in_asks_for_what_the_settings_it_is_for_need() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let authorizer = OnePort::default();
+    let purposes = Arc::clone(&authorizer.purposes);
+    let mut services = fx.services();
+    services.authorizer = Box::new(authorizer);
+    let engine = Engine::new(services, manual_sync(10));
+    let provider = OAuthProvider::Microsoft;
+    let mut imap = imap_settings();
+    imap.auth = Auth::OAuth2(provider.clone());
+    // The account has no settings yet: Graph, unless the client chose IMAP.
+    for settings in [None, Some(ServerSettings::Imap(imap))] {
+        engine
+            .execute(Command::Authorize {
+                account,
+                provider: provider.clone(),
+                settings: settings.clone(),
+            })
+            .unwrap();
+        engine
+            .execute(Command::AuthorizeWithDeviceCode {
+                account,
+                provider: provider.clone(),
+                settings,
+            })
+            .unwrap_err();
+    }
+    assert_eq!(
+        *purposes.lock().unwrap(),
+        [
+            TokenPurpose::Graph,
+            TokenPurpose::Graph,
+            TokenPurpose::Mail,
+            TokenPurpose::Mail
+        ]
+    );
 }
 
 #[test]
@@ -718,7 +1189,10 @@ fn a_gmail_account_asks_for_the_pubsub_permission_only_when_it_names_a_subscript
             .clone()
             .set_account_settings(id, settings)
             .unwrap();
-        engine.sign_in_target(id, &OAuthProvider::Google).unwrap().1
+        engine
+            .sign_in_target(id, &OAuthProvider::Google, None)
+            .unwrap()
+            .1
     };
     assert_eq!(
         purpose(&ServerSettings::Gmail(GmailSettings::default())),
@@ -789,6 +1263,7 @@ impl Authorizer for CustomServer {
         Ok(Box::new(Browser {
             email: login_hint.unwrap_or_default().to_owned(),
             loopback,
+            answered: false,
         }))
     }
 
@@ -858,6 +1333,7 @@ fn a_custom_providers_grant_keeps_its_client_secret_out_of_the_settings_and_even
         .execute(Command::Authorize {
             account: id,
             provider: provider.clone(),
+            settings: None,
         })
         .unwrap();
     // The sign-in got the secret, the event announcing it does not.
@@ -1132,6 +1608,7 @@ fn a_provider_without_a_client_is_registered_once_and_the_client_is_reused() {
         .execute(Command::Authorize {
             account: id,
             provider: provider.clone(),
+            settings: None,
         })
         .unwrap();
     // The server was asked once, with the registration token; the sign-in
@@ -1200,6 +1677,7 @@ fn a_provider_without_a_client_is_registered_once_and_the_client_is_reused() {
             .execute(Command::Authorize {
                 account: id,
                 provider,
+                settings: None,
             })
             .unwrap();
     }
@@ -1236,6 +1714,7 @@ fn a_failed_registration_fails_the_sign_in_and_keeps_nothing() {
         .execute(Command::Authorize {
             account: id,
             provider: OAuthProvider::Custom(Box::new(configured)),
+            settings: None,
         })
         .unwrap_err();
     let failure = Failure::from(error);
@@ -1277,6 +1756,7 @@ fn a_client_whose_secret_expired_is_registered_again() {
             .execute(Command::Authorize {
                 account: id,
                 provider: OAuthProvider::Custom(Box::new(provider)),
+                settings: None,
             })
             .unwrap();
     };
@@ -1319,6 +1799,7 @@ fn a_client_the_person_registered_is_never_replaced_by_a_dynamic_one() {
             .execute(Command::Authorize {
                 account: id,
                 provider: OAuthProvider::Custom(Box::new(provider)),
+                settings: None,
             })
             .unwrap();
     }
@@ -1350,6 +1831,7 @@ fn removing_an_account_forgets_its_registered_client() {
         .execute(Command::Authorize {
             account: id,
             provider: OAuthProvider::Custom(Box::new(configured)),
+            settings: None,
         })
         .unwrap();
     assert!(
@@ -1383,6 +1865,7 @@ fn a_private_key_stays_in_the_secret_store_with_the_grant_and_signs_the_refresh(
         .execute(Command::Authorize {
             account: id,
             provider: provider.clone(),
+            settings: None,
         })
         .unwrap();
     engine

@@ -16,7 +16,8 @@
 //! Folders are named by their path, not their id, so a backup restores on
 //! another device. A restore only adds: what the engine has is never
 //! replaced, except that an account the restore creates takes its
-//! identities as the backup has them.
+//! identities as the backup has them. A key is verified when it was in the
+//! backup or is here, and one held without its secret part gets it.
 
 use std::collections::HashMap;
 
@@ -607,7 +608,9 @@ impl Engine {
                     BackupIdentityAction::Add => self.add_identity(
                         id,
                         IdentityFields {
-                            is_default: false,
+                            // An account that was here keeps its default.
+                            is_default: fields.is_default
+                                && outcome == RestoredAccountOutcome::Added,
                             ..fields
                         },
                     ),
@@ -676,6 +679,10 @@ impl Engine {
 
     /// The rules and the automatic reply of a backup, for an account that
     /// has none: what an account already has is not replaced.
+    ///
+    /// The rules come back all or none. Without one of them the others would
+    /// see mail its `stop` kept from them, and an account that has some rules
+    /// could not get the missing one from a second restore.
     fn restore_rules(
         &self,
         id: AccountId,
@@ -704,17 +711,21 @@ impl Engine {
             && current.rules.is_empty()
         {
             let mut mapped = Vec::with_capacity(rules.len());
+            let mut unplaced = Vec::new();
             for rule in rules {
                 let name = rule.name.clone();
                 match map_rule(rule, &mut |path| ids.get(&path).copied()) {
                     Some(rule) => mapped.push(rule),
-                    None => notes.push(format!(
-                        "the rule \"{name}\" files mail in a folder this device does not have yet and is left out"
-                    )),
+                    None => unplaced.push(format!("\"{name}\"")),
                 }
             }
-            if !mapped.is_empty() {
+            if unplaced.is_empty() {
                 note(self.set_rules(id, mapped), notes, "the rules");
+            } else {
+                notes.push(format!(
+                    "the rules were not restored, because this device does not have the folders yet that these file mail in: {}; restore the backup again once the account has synced",
+                    unplaced.join(", ")
+                ));
             }
         }
         if let Some(backup) = vacation
@@ -892,46 +903,47 @@ impl Engine {
         report: &mut RestoreReport,
     ) -> Result<(), Error> {
         for key in keys {
-            let held = self.shared.lock()?.keys()?;
-            if held
-                .iter()
-                .any(|have| have.fingerprint.eq_ignore_ascii_case(&key.fingerprint))
-            {
-                continue;
-            }
-            if key.secret && passphrase.is_none() {
-                report.warnings.push(format!(
-                    "the secret key {} needs the passphrase of the backup and is not restored",
-                    key.fingerprint
-                ));
-                continue;
-            }
-            let account = match &key.account {
-                Some(address) => self
-                    .account_with_address(address)?
-                    .map(|account| account.id),
-                None => None,
-            };
-            if !backup_key_allowed(key.secret, key.account.is_some(), account.is_some()) {
-                report.warnings.push(format!(
-                    "the secret key {} is not restored because its account is missing",
-                    key.fingerprint
-                ));
-                continue;
-            }
-            let imported = self.import_key(KeyImport {
-                account,
-                data: key.data,
-                passphrase: if key.secret {
-                    passphrase.map(str::to_owned)
-                } else {
-                    None
-                },
+            // A public key that is here may still lack the secret part the
+            // backup has.
+            let complete = self.shared.lock()?.keys()?.iter().any(|have| {
+                have.fingerprint.eq_ignore_ascii_case(&key.fingerprint)
+                    && (have.secret || !key.secret)
             });
-            let Some(()) = note(imported, &mut report.warnings, "a key") else {
-                continue;
-            };
-            report.keys = report.keys.saturating_add(1);
+            if !complete {
+                if key.secret && passphrase.is_none() {
+                    report.warnings.push(format!(
+                        "the secret key {} needs the passphrase of the backup and is not restored",
+                        key.fingerprint
+                    ));
+                    continue;
+                }
+                let account = match &key.account {
+                    Some(address) => self
+                        .account_with_address(address)?
+                        .map(|account| account.id),
+                    None => None,
+                };
+                if !backup_key_allowed(key.secret, key.account.is_some(), account.is_some()) {
+                    report.warnings.push(format!(
+                        "the secret key {} is not restored because its account is missing",
+                        key.fingerprint
+                    ));
+                    continue;
+                }
+                let restored = self.restore_key(KeyImport {
+                    account,
+                    data: key.data,
+                    passphrase: if key.secret {
+                        passphrase.map(str::to_owned)
+                    } else {
+                        None
+                    },
+                });
+                let Some(()) = note(restored, &mut report.warnings, "a key") else {
+                    continue;
+                };
+                report.keys = report.keys.saturating_add(1);
+            }
             if key.verified {
                 note(
                     self.set_key_verified(&key.fingerprint, true),

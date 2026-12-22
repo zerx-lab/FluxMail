@@ -101,7 +101,7 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
         ]))
         .clean_content_tags(HashSet::from([
             "script", "style", "title", "head", "noscript", "template", "iframe", "object",
-            "embed", "textarea", "select", "option", "button",
+            "embed", "textarea", "select", "option",
         ]))
         .filter_style_properties(STYLE_PROPERTIES.iter().copied().collect())
         .attribute_filter(move |element, name, value| {
@@ -570,12 +570,13 @@ fn remote_link_stylesheets(html: &str) -> u32 {
     let mut rest = lower.as_str();
     while let Some(at) = rest.find("<link") {
         let tag = rest.get(at..).unwrap_or_default();
-        let end = tag.find('>').unwrap_or(tag.len());
-        let tag = tag.get(..end).unwrap_or_default();
+        // On from the end of the tag: a `<link` inside it is part of it, and
+        // reading the rest again for each would take quadratic time.
+        let (tag, after) = tag.split_once('>').unwrap_or((tag, ""));
         if tag.contains("stylesheet") && (tag.contains("http") || tag.contains("//")) {
             count = count.saturating_add(1);
         }
-        rest = rest.get(at + "<link".len()..).unwrap_or_default();
+        rest = after;
     }
     count
 }
@@ -743,12 +744,43 @@ mod tests {
             "object",
             "data:text",
             "onerror",
+            "<button",
         ] {
             assert!(!out.html.contains(gone), "{gone} in {}", out.html);
         }
         assert!(out.html.contains("Hi"));
+        assert!(out.html.contains("Go"));
         assert!(out.html.contains(r#"href="https://ok.example/""#));
         assert_eq!(out.blocked, 0);
+    }
+
+    #[test]
+    fn a_button_leaves_its_text_in_the_link_around_it() {
+        let out = block(
+            r#"<a href="https://ok.example/verify"><button type="submit" formaction="https://x.example/" onclick="evil()"><b>Confirm</b> address</button></a>"#,
+        );
+        assert!(
+            out.html.contains("><b>Confirm</b> address</a>"),
+            "{}",
+            out.html
+        );
+        assert!(out.html.contains(r#"href="https://ok.example/verify""#));
+        for gone in ["button", "formaction", "submit", "evil"] {
+            assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+    }
+
+    /// Quadratic scanning would take hours: the test runner's time limit
+    /// fails it.
+    #[test]
+    fn counting_link_tags_takes_linear_time() {
+        let tag = r#"<link rel="stylesheet" href="https://t.example/a.css""#;
+        assert_eq!(remote_link_stylesheets(&tag.repeat(20_000)), 1);
+        assert_eq!(remote_link_stylesheets(&"<link".repeat(200_000)), 0);
+        assert_eq!(
+            remote_link_stylesheets(&format!("{tag}>").repeat(20_000)),
+            20_000
+        );
     }
 
     #[test]

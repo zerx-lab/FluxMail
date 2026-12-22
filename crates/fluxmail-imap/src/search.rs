@@ -87,7 +87,7 @@ pub(crate) fn command<'a>(
     add_criteria(command, criteria, features)
 }
 
-/// `ESEARCH IN (mailboxes)` for `criteria` (MULTISEARCH, RFC 7377): every
+/// `ESEARCH IN (mailboxes (...))` for `criteria` (MULTISEARCH, RFC 7377): every
 /// hit, uid and mailbox, of each of the mailboxes named as the server takes
 /// them, none of them selected. The answer is one `ESEARCH` for each
 /// mailbox with hits.
@@ -96,7 +96,7 @@ pub(crate) fn command_in<'a>(
     features: SessionFeatures,
     mailboxes: &[String],
 ) -> Result<Search<'a>, RemoteError> {
-    let mut command = Command::new("ESEARCH").arg("IN (");
+    let mut command = Command::new("ESEARCH").arg("IN (mailboxes (");
     for (at, mailbox) in mailboxes.iter().enumerate() {
         command = if at == 0 {
             command.raw(&quote(mailbox)?)
@@ -104,7 +104,7 @@ pub(crate) fn command_in<'a>(
             command.mailbox(mailbox)?
         };
     }
-    command = command.raw(")").arg("RETURN (ALL)");
+    command = command.raw("))").arg("RETURN (ALL)");
     let wide = [
         &criteria.text,
         &criteria.from,
@@ -182,6 +182,10 @@ fn add_criteria<'a>(
         command = command.arg(&format!("{fuzzy}BODY")).string(body, utf8)?;
         any = true;
     }
+    // Date keys compare calendar days in a zone the client does not know, so
+    // each asks for every day the moment may fall on, and the engine leaves
+    // out what lies past the moment itself.
+    //
     // The save date (SAVEDATE, RFC 8514); a server without it knows only
     // the internal date, which is what the engine stores as the save date
     // of a message whose server says none.
@@ -191,7 +195,7 @@ fn add_criteria<'a>(
         } else {
             "SINCE"
         };
-        command = command.arg(&format!("{key} {}", date(since)));
+        command = command.arg(&format!("{key} {}", first_day(since)));
         any = true;
     }
     if let Some(before) = criteria.saved_before {
@@ -200,7 +204,7 @@ fn add_criteria<'a>(
         } else {
             "BEFORE"
         };
-        command = command.arg(&format!("{key} {}", date(before)));
+        command = command.arg(&format!("{key} {}", day_after(before)));
         any = true;
     }
     // Ages go to the server as they are (WITHIN, RFC 5032); the engine turns
@@ -221,11 +225,11 @@ fn add_criteria<'a>(
         }
     }
     if let Some(since) = criteria.since {
-        command = command.arg(&format!("SENTSINCE {}", date(since)));
+        command = command.arg(&format!("SENTSINCE {}", first_day(since)));
         any = true;
     }
     if let Some(before) = criteria.before {
-        command = command.arg(&format!("SENTBEFORE {}", date(before)));
+        command = command.arg(&format!("SENTBEFORE {}", day_after(before)));
         any = true;
     }
     if let Some(unread) = criteria.unread {
@@ -252,6 +256,23 @@ fn add_criteria<'a>(
         command,
         attachments,
     })
+}
+
+/// How far the clocks of the world are behind and ahead of UTC, in seconds.
+const FARTHEST_BEHIND: i64 = 12 * 60 * 60;
+const FARTHEST_AHEAD: i64 = 14 * 60 * 60;
+
+/// The earliest day it is anywhere at `since`: a `SINCE` key takes that day
+/// in.
+fn first_day(since: i64) -> String {
+    date(since.saturating_sub(FARTHEST_BEHIND))
+}
+
+/// The day after the latest one it is anywhere just ahead of `before`: a
+/// `BEFORE` key leaves the day it names out.
+fn day_after(before: i64) -> String {
+    const DAY: i64 = 24 * 60 * 60;
+    date(before.saturating_add(FARTHEST_AHEAD + DAY - 1))
 }
 
 /// The date of `seconds` as search keys take it (`7-Feb-2024`).
@@ -313,8 +334,24 @@ mod tests {
             line(&criteria, SessionFeatures::default()),
             "UID SEARCH TEXT \"invoice\" FROM \"ann@example.org\" \
 OR OR TO \"bob@example.org\" CC \"bob@example.org\" BCC \"bob@example.org\" \
-SUBJECT \"Q1\" BODY \"total\" SENTSINCE 07-Feb-2024 SENTBEFORE 05-Mar-2024 \
+SUBJECT \"Q1\" BODY \"total\" SENTSINCE 07-Feb-2024 SENTBEFORE 07-Mar-2024 \
 UNSEEN UNFLAGGED KEYWORD $label1"
+        );
+    }
+
+    #[test]
+    fn dates_take_in_every_day_the_moment_falls_on_somewhere() {
+        // Midnight UTC, 6 March 2024: still the 5th in the west, and the
+        // second before it already the 6th in the east.
+        let midnight = Some(1_709_683_200);
+        let criteria = SearchCriteria {
+            since: midnight,
+            before: midnight,
+            ..SearchCriteria::default()
+        };
+        assert_eq!(
+            line(&criteria, SessionFeatures::default()),
+            "UID SEARCH SENTSINCE 05-Mar-2024 SENTBEFORE 07-Mar-2024"
         );
     }
 
@@ -331,11 +368,11 @@ UNSEEN UNFLAGGED KEYWORD $label1"
         };
         assert_eq!(
             line(&criteria, savedate),
-            "UID SEARCH SAVEDSINCE 07-Feb-2024 SAVEDBEFORE 05-Mar-2024"
+            "UID SEARCH SAVEDSINCE 07-Feb-2024 SAVEDBEFORE 07-Mar-2024"
         );
         assert_eq!(
             line(&criteria, SessionFeatures::default()),
-            "UID SEARCH SINCE 07-Feb-2024 BEFORE 05-Mar-2024"
+            "UID SEARCH SINCE 07-Feb-2024 BEFORE 07-Mar-2024"
         );
     }
 

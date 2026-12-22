@@ -104,6 +104,13 @@ openssl cms -encrypt -noindef -in inner.txt -aes-256-cbc -crlfeol -recip carol.p
   -keyopt ecdh_cofactor_mode:1 -out enveloped-ec-cofactor.eml
 openssl cms -encrypt -noindef -in inner.txt -aes-256-cbc -crlfeol -out enveloped-mixed.eml alice.pem carol.pem dave.pem
 
+# The same with -stream: BER with indefinite lengths and the content in a
+# constructed OCTET STRING. OpenSSL never writes a detached one that way.
+openssl cms -sign -stream -in inner.txt -signer alice.pem -inkey alice.key -crlfeol -md sha256 \
+  -certfile ca.pem -nodetach -out signed-opaque-ber.eml
+openssl cms -encrypt -stream -in inner.txt -aes-256-cbc -crlfeol -out enveloped-cbc256-ber.eml alice.pem
+openssl cms -encrypt -stream -in inner.txt -aes-256-gcm -crlfeol -out enveloped-gcm256-ber.eml alice.pem
+
 # Signed first, then enveloped: the signed entity is the envelope's content.
 sign alice signed-inner.tmp -md sha256 -certfile ca.pem
 openssl cms -encrypt -noindef -in signed-inner.tmp -aes-256-cbc -crlfeol -out signed-enveloped.eml alice.pem bob.pem

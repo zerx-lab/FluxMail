@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, Event, FlagChange, MessageId};
+use fluxmail_proto::{AccountId, Event, FlagChange, MailboxRole, MessageId};
 
 use super::Engine;
 use super::flags::change_flags;
@@ -68,7 +68,8 @@ impl Engine {
 /// Brings back every message whose snooze has ended: it is unread again,
 /// which the server learns of like any flag change, and the subscribers hear
 /// of it with [`Event::MessagesUpserted`], then [`Event::NewMail`] per
-/// account.
+/// account. A message thrown away or marked as spam meanwhile only loses its
+/// snooze: the person is done with it.
 fn end_due(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<(), Error> {
     let due = storage.snoozed_until(shared.clock.now())?;
     if due.is_empty() {
@@ -78,17 +79,32 @@ fn end_due(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<(), Error> 
     // snoozes for the next round.
     let placed = place(&**storage, due)?;
     let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();
-    let back = storage.set_snoozed(&ids, None)?;
+    let mut returning = Vec::with_capacity(placed.len());
     let mut arrived: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
-    for summary in &back {
-        arrived.entry(summary.account).or_default().push(summary.id);
+    for message in placed {
+        let discarded = storage
+            .mailbox(message.location.mailbox)?
+            .is_some_and(|stored| {
+                matches!(stored.mailbox.role, MailboxRole::Trash | MailboxRole::Junk)
+            });
+        if !discarded {
+            arrived
+                .entry(message.location.account)
+                .or_default()
+                .push(message.id);
+            returning.push(message);
+        }
     }
+    let back = storage.set_snoozed(&ids, None)?;
     storage.publish(Event::MessagesUpserted(back));
+    if returning.is_empty() {
+        return Ok(());
+    }
     let unread = FlagChange {
         seen: Some(false),
         ..FlagChange::default()
     };
-    change_flags(shared, storage, placed, &unread)?;
+    change_flags(shared, storage, returning, &unread)?;
     for (account, messages) in arrived {
         storage.publish_new_mail(account, messages);
     }

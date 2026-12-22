@@ -278,11 +278,20 @@ pub trait PendingGrant: Send {
     fn wait(&mut self, timeout: Duration) -> Result<Grant, AuthError>;
 
     /// Finishes the sign-in from a redirect address the host caught itself
-    /// (or the person pasted), as an alternative to [`wait`](Self::wait).
+    /// (or the person pasted), as an alternative to [`wait`](Self::wait). An
+    /// address that is not the answer to this sign-in fails with
+    /// [`AuthErrorKind::Invalid`] and leaves it [open](Self::is_open).
     fn complete(&mut self, redirect_url: &str) -> Result<Grant, AuthError>;
+
+    /// Whether [`wait`](Self::wait) or [`complete`](Self::complete) may still
+    /// succeed: not once the provider's answer was taken, whatever came of
+    /// it, and not after a cancel.
+    fn is_open(&self) -> bool;
 
     /// A handle that cancels this sign-in from another thread: a `wait` in
     /// progress, and every later call, fails with [`AuthErrorKind::Denied`].
+    /// Interrupting also frees the port a local listener holds, so that the
+    /// next sign-in can listen on it.
     fn interrupter(&self) -> Arc<dyn Interrupt>;
 }
 

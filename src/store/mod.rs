@@ -40,8 +40,8 @@ use std::{
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
-    MessageBody, MessageId, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    PendingOperation, Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
+    MessageBody, MessageId, OperationId, OutboxId, OutboxItem, OutboxState, PendingOperation,
+    Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
 };
 use nsh_core::prelude::*;
 
@@ -56,7 +56,7 @@ pub(crate) use mail::text_search;
 pub(crate) use mail_alerts::{
     IncomingMailAlert, IslandPhase, MailAlerts, macos_mail_alerts_supported, try_use_mail_alerts,
 };
-pub(crate) use message::{Message, failure as describe};
+pub(crate) use message::{Message, failure as describe, outbox_failure};
 pub(crate) use notifications::{
     MoveKind, MoveReceipt, Moved, Notifications, provide_surface_shown,
 };
@@ -678,6 +678,11 @@ impl Store {
                 self.account_address(account),
                 Message::Server(message.into()),
             ),
+            Event::MailIncomplete { account } => self.notifications.push(
+                "notifications.incomplete",
+                self.account_address(account),
+                Message::Label("notifications.incomplete.detail"),
+            ),
             Event::MessageSent { id, .. } => self.record_task_outcome(id, TaskOutcome::Sent),
             Event::DraftSaved { id, .. } => self.record_task_outcome(id, TaskOutcome::DraftSaved),
             Event::OutgoingCanceled { id, .. } => {
@@ -806,10 +811,7 @@ impl Store {
                 {
                     self.outbox_failures
                         .with(|known| known.insert(item.id, message.clone()));
-                    let title = match item.kind {
-                        OutboxKind::Send => "compose.outbox.send_failed",
-                        OutboxKind::SaveDraft => "compose.outbox.save_failed",
-                    };
+                    let title = outbox_failure(item);
                     let subject =
                         (!item.subject.trim().is_empty()).then(|| item.subject.clone().into());
                     self.notifications.push(title, subject, message);

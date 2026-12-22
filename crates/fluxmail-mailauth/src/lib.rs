@@ -160,7 +160,10 @@ impl MailAuth for Authenticator {
         receiving: &[String],
     ) -> Vec<ReportedAuthentication> {
         Message::parse(raw)
-            .map(|message| results::trusted(&message, receiving))
+            .map(|message| {
+                let block = received::block(&message, receiving, &received::unconfirmed);
+                results::trusted(&block, receiving)
+            })
             .unwrap_or_default()
     }
 
@@ -169,13 +172,17 @@ impl MailAuth for Authenticator {
         let Some(message) = Message::parse(raw) else {
             return unreadable();
         };
+        let block = received::block(&message, receiving, &received::unconfirmed);
+        // A signature has to be valid when the message arrives, not when it
+        // is opened (RFC 6376 section 3.5).
+        let received = block.received_at().unwrap_or(now);
         let mut keys = Keys::new(&*self.dns, dkim::MAX_LOOKUPS);
-        let dkim: Vec<_> = dkim::verify(&message, now, &mut keys, |_| true)
+        let dkim: Vec<_> = dkim::verify(&message, received, &mut keys, |_| true)
             .into_iter()
             .map(|checked| checked.result)
             .collect();
-        let arc = arc::validate(&message, now, &mut keys);
-        let reported = results::trusted(&message, receiving);
+        let arc = arc::validate(&message, received, &mut keys);
+        let reported = results::trusted(&block, receiving);
         // The server's own SPF report outranks a check made from the
         // message, which only approximates the connection it saw.
         let spf = if reported.iter().any(|server| server.spf.is_some()) {
@@ -308,9 +315,10 @@ impl DkimListVerifier {
 }
 
 impl ListVerifier for DkimListVerifier {
-    fn permits_one_click(&self, raw: &[u8]) -> Result<bool, RemoteError> {
+    fn permits_one_click(&self, raw: &[u8], receiving: &[String]) -> Result<bool, RemoteError> {
         list::permits_one_click(
             raw,
+            receiving,
             u64::try_from(self.clock.now()).unwrap_or_default(),
             &*self.dns,
         )

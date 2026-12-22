@@ -1,25 +1,35 @@
 //! Reading messages: delta sync, paging back in time, search and downloads.
 //!
 //! A folder's checkpoint contains Graph's own `@odata.nextLink` or
-//! `@odata.deltaLink` without its origin, plus the history boundary. Graph
-//! builds the query options of the first delta request into those links.
+//! `@odata.deltaLink` without its origin, what that delta covers and the
+//! history boundary. Graph builds the query options of the first delta
+//! request into those links.
 //!
 //! A first sync cannot ask a delta for "the newest N": a delta walks the
 //! whole folder, which for a large one is thousands of pages. Instead the
 //! newest N are found by a plain listing of their timestamps, and the delta
 //! is then limited to messages received at or after the oldest of them
 //! (`$filter=receivedDateTime ge …`, which a delta supports). The delta link
-//! of that round only covers such messages: a message moved into the folder
-//! from elsewhere that arrived before the cutoff is not reported until the
-//! next reset. Small folders and cutoff groups larger than the filtered delta
-//! cap are synced whole, with no filter.
+//! of that round only covers such messages. Small folders and cutoff groups
+//! larger than the filtered delta cap are synced whole, with no filter.
+//!
+//! Paging back past the cutoff loads messages that delta says nothing about,
+//! and a delta's filter cannot be changed. So a second, wider delta is then
+//! started and listed page by page beside the first, which it replaces once
+//! it has been listed. It reaches back over twice as many messages as are
+//! loaded, so that paging on does not start another one each time. Whatever
+//! a delta says of a message beyond the history boundary is left out: that
+//! message comes with its page of history. A message moved into the folder
+//! that arrived before the boundary is thus not reported until then.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
-use fluxmail_engine::{BackfillPage, Delta, RemoteError, RemoteItem};
+use fluxmail_engine::{BackfillPage, Delta, Lookup, RemoteError, RemoteItem};
 use fluxmail_proto::{MessageBody, MessageId, SearchCriteria};
 use serde::{Deserialize, Serialize};
 
+use crate::batch::Call;
 use crate::http::{Reply, protocol, segment, value};
 use crate::search::{self, Plan};
 use crate::session::GraphSession;
@@ -45,6 +55,31 @@ const CHECKPOINT: &str = "graph:1:";
 struct Checkpoint {
     delta: String,
     older: Option<History>,
+    #[serde(default)]
+    reach: Reach,
+    /// The delta that is to replace `delta`, while it is being listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wider: Option<Wider>,
+}
+
+/// Which messages of the folder a delta covers.
+#[derive(Default, Deserialize, Serialize)]
+enum Reach {
+    /// The checkpoint is from before this was recorded, and history was
+    /// paged since: the delta covers less than what is loaded.
+    #[default]
+    Unrecorded,
+    /// Those received at or after this time.
+    Since(String),
+    All,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Wider {
+    delta: String,
+    reach: Reach,
+    /// Whether its first round is over, and `delta` a delta link.
+    listed: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,13 +90,47 @@ struct History {
     seen: BTreeSet<String>,
 }
 
+impl History {
+    /// Whether `message` is on the loaded side of the boundary. Graph writes
+    /// all receive times alike, so their text sorts as the times do.
+    fn has_loaded(&self, message: &WireMessage) -> bool {
+        message
+            .received()
+            .is_none_or(|received| match received.cmp(self.before.as_str()) {
+                Ordering::Greater => true,
+                Ordering::Equal => self.seen.is_empty() || self.seen.contains(&message.id),
+                Ordering::Less => false,
+            })
+    }
+}
+
 impl Checkpoint {
     fn decode(state: &str) -> Result<Option<Self>, RemoteError> {
-        state
-            .strip_prefix(CHECKPOINT)
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|error| protocol(format!("invalid Graph checkpoint: {error}")))
+        let Some(encoded) = state.strip_prefix(CHECKPOINT) else {
+            return Ok(None);
+        };
+        let mut checkpoint: Self = serde_json::from_str(encoded)
+            .map_err(|error| protocol(format!("invalid Graph checkpoint: {error}")))?;
+        if matches!(checkpoint.reach, Reach::Unrecorded) {
+            checkpoint.reach = match &checkpoint.older {
+                // Nothing was paged yet: the boundary is still the cutoff.
+                Some(history) if history.seen.is_empty() => Reach::Since(history.before.clone()),
+                Some(_) => Reach::Unrecorded,
+                // Synced whole, or paged to the end. The checkpoint does not
+                // tell, and most folders are the former.
+                None => Reach::All,
+            };
+        }
+        Ok(Some(checkpoint))
+    }
+
+    /// Whether the delta covers every message loaded so far.
+    fn covers_loaded(&self) -> bool {
+        match (&self.reach, &self.older) {
+            (Reach::All, _) => true,
+            (Reach::Since(cutoff), Some(history)) => history.before >= *cutoff,
+            (Reach::Since(_), None) | (Reach::Unrecorded, _) => false,
+        }
     }
 
     fn encode(&self) -> Result<String, RemoteError> {
@@ -87,6 +156,23 @@ fn page_size(limit: u32) -> u32 {
     limit.clamp(25, ITEM_PAGE)
 }
 
+/// The messages a filtered delta is to cover.
+#[derive(Clone, Copy)]
+enum Extent<'a> {
+    /// This many of the newest.
+    Newest(u32),
+    /// Those received at or after this time, and as many again.
+    Loaded(&'a str),
+}
+
+/// One page of a delta round.
+struct DeltaPage {
+    messages: Vec<WireMessage>,
+    /// Where the round goes on, or the next one starts.
+    state: String,
+    more: bool,
+}
+
 impl GraphSession {
     pub(crate) fn changes(
         &self,
@@ -98,64 +184,137 @@ impl GraphSession {
         let Some(state) = state else {
             return self.first_sync(folder, limit, false);
         };
-        let mut checkpoint = Checkpoint::decode(state)?;
-        let link = checkpoint
-            .as_ref()
-            .map_or(state, |saved| saved.delta.as_str());
-        let reply = self
-            .http
-            .get_url(&self.http.link_of(link)?, Some(page_size(limit)))?;
-        if reply.is_expired_delta() {
+        let Some(mut checkpoint) = Checkpoint::decode(state)? else {
+            // A pre-checkpoint mailbox: the state is the link itself.
+            return match self.next_page(state, limit)? {
+                Some(page) => self.delta(folder, page, None),
+                None => self.first_sync(folder, limit, true),
+            };
+        };
+        self.widen(folder, &mut checkpoint)?;
+
+        // The wider delta first: where both name a message, the page read
+        // last is the one that counts.
+        let mut messages = Vec::new();
+        if let Some(wider) = checkpoint.wider.as_mut().filter(|wider| !wider.listed) {
+            let Some(page) = self.next_page(&wider.delta, limit)? else {
+                return self.first_sync(folder, limit, true);
+            };
+            wider.delta = page.state;
+            wider.listed = !page.more;
+            messages = page.messages;
+        }
+        let Some(page) = self.next_page(&checkpoint.delta, limit)? else {
             return self.first_sync(folder, limit, true);
+        };
+        messages.extend(page.messages);
+        checkpoint.delta = page.state;
+        // The narrow delta has now told all there was up to the end of the
+        // wider one's listing, and is of no more use.
+        if !page.more
+            && let Some(wider) = checkpoint.wider.take_if(|wider| wider.listed)
+        {
+            checkpoint.delta = wider.delta;
+            checkpoint.reach = wider.reach;
         }
-        let mut delta = self.delta_page(folder, &reply.ok()?)?;
-        if let Some(saved) = checkpoint.as_mut() {
-            saved.delta = delta.state;
-            delta.state = saved.encode()?;
-        }
-        Ok(delta)
+        let page = DeltaPage {
+            messages,
+            more: page.more || checkpoint.wider.is_some() || !checkpoint.covers_loaded(),
+            state: checkpoint.encode()?,
+        };
+        self.delta(folder, page, checkpoint.older.as_ref())
     }
 
-    /// The newest `limit` messages and a delta link, as the first page of a
-    /// delta; `reset` tells the engine the state it held was no good.
-    fn first_sync(&self, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
+    /// Starts a wider delta when history was paged past what the current one
+    /// covers and none is under way. Its first page is left for the rounds
+    /// that follow, but for the newest message, which the current delta has
+    /// reported or will.
+    fn widen(&self, folder: &str, checkpoint: &mut Checkpoint) -> Result<(), RemoteError> {
+        if checkpoint.wider.is_some() || checkpoint.covers_loaded() {
+            return Ok(());
+        }
+        let cutoff = match &checkpoint.older {
+            Some(history) => self.cutoff(folder, Extent::Loaded(&history.before))?,
+            None => None,
+        };
+        let page = self.start_delta(folder, cutoff.as_deref(), 1)?;
+        checkpoint.wider = Some(Wider {
+            delta: page.state,
+            reach: cutoff.map_or(Reach::All, Reach::Since),
+            listed: !page.more,
+        });
+        Ok(())
+    }
+
+    /// The first page of a new delta of the messages received at or after
+    /// `cutoff`, or of the whole folder.
+    fn start_delta(
+        &self,
+        folder: &str,
+        cutoff: Option<&str>,
+        page: u32,
+    ) -> Result<DeltaPage, RemoteError> {
         let mut target = self.http.under(&format!(
             "/mailFolders/{}/messages/delta?{}&$orderby={}",
             segment(folder),
             message_options(),
             value("receivedDateTime desc"),
         ));
-        let cutoff = self.cutoff(folder, limit)?;
-        if let Some(cutoff) = &cutoff {
+        if let Some(cutoff) = cutoff {
             target.push_str("&$filter=");
             target.push_str(&value(&format!("receivedDateTime ge {cutoff}")));
         }
-        let reply = self.http.get(&target, Some(page_size(limit)))?.ok()?;
-        let mut delta = self.delta_page(folder, &reply)?;
-        delta.state = Checkpoint {
-            delta: delta.state,
+        self.read_page(&self.http.get(&target, Some(page))?.ok()?)
+    }
+
+    /// The page of a delta at the stored `link`; `None` when Graph no longer
+    /// knows it.
+    fn next_page(&self, link: &str, limit: u32) -> Result<Option<DeltaPage>, RemoteError> {
+        let reply = self
+            .http
+            .get_url(&self.http.link_of(link)?, Some(page_size(limit)))?;
+        if reply.is_expired_delta() {
+            return Ok(None);
+        }
+        self.read_page(&reply.ok()?).map(Some)
+    }
+
+    /// The newest `limit` messages and a delta link, as the first page of a
+    /// delta; `reset` tells the engine the state it held was no good.
+    fn first_sync(&self, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
+        let cutoff = self.cutoff(folder, Extent::Newest(limit))?;
+        let mut page = self.start_delta(folder, cutoff.as_deref(), page_size(limit))?;
+        page.state = Checkpoint {
+            delta: page.state,
+            reach: cutoff.clone().map_or(Reach::All, Reach::Since),
             older: cutoff.map(|before| History {
                 before,
                 seen: BTreeSet::new(),
             }),
+            wider: None,
         }
         .encode()?;
+        let mut delta = self.delta(folder, page, None)?;
         delta.reset = reset;
         Ok(delta)
     }
 
-    /// The receive time of the `limit`-th newest message. Probe past ties:
-    /// a filtered delta silently truncates at 5,000 messages, so a larger
-    /// group at the cutoff needs an unfiltered delta.
-    fn cutoff(&self, folder: &str, limit: u32) -> Result<Option<String>, RemoteError> {
+    /// The receive time a delta's filter needs to cover `extent`; `None` for
+    /// no filter. Probe past ties: a filtered delta silently truncates at
+    /// 5,000 messages, so a larger group at the cutoff needs an unfiltered
+    /// delta, and so do more loaded messages than that.
+    fn cutoff(&self, folder: &str, extent: Extent<'_>) -> Result<Option<String>, RemoteError> {
+        let (mut wanted, loaded, top) = match extent {
+            Extent::Newest(count) => (Some(count), None, (count + 1).clamp(ITEM_PAGE, PROBE_PAGE)),
+            Extent::Loaded(time) => (None, Some(time), PROBE_PAGE),
+        };
         let target = self.http.under(&format!(
-            "/mailFolders/{}/messages?$select=receivedDateTime&$orderby={}&$top={}",
+            "/mailFolders/{}/messages?$select=receivedDateTime&$orderby={}&$top={top}",
             segment(folder),
             value("receivedDateTime desc"),
-            (limit + 1).clamp(ITEM_PAGE, PROBE_PAGE),
         ));
         let mut reply = self.http.get(&target, None)?.ok()?;
-        let mut seen = 0;
+        let mut seen: u32 = 0;
         let mut cutoff = None;
         loop {
             let Page { value, next, .. } = reply.json::<Page<WireMessage>>()?;
@@ -163,16 +322,26 @@ impl GraphSession {
                 let received = message
                     .received()
                     .ok_or_else(|| protocol("Graph gave no receive time in the cutoff probe"))?;
+                if wanted.is_none()
+                    && let Some(time) = loaded.filter(|time| received < *time)
+                {
+                    if seen == FILTERED_DELTA_MAX {
+                        return Ok(Some(time.to_owned()));
+                    }
+                    wanted = Some(seen.saturating_mul(2).clamp(ITEM_PAGE, FILTERED_DELTA_MAX));
+                }
                 seen += 1;
-                if seen == limit {
+                if wanted == Some(seen) {
                     cutoff = Some(received.to_owned());
                 } else if let Some(time) = &cutoff {
                     if received != time.as_str() {
                         return Ok(cutoff);
                     }
                     if seen > FILTERED_DELTA_MAX {
-                        return Ok(None);
+                        return Ok(loaded.map(str::to_owned));
                     }
+                } else if wanted.is_none() && seen > FILTERED_DELTA_MAX {
+                    return Ok(None);
                 }
             }
             match next {
@@ -182,8 +351,7 @@ impl GraphSession {
         }
     }
 
-    /// One page of a delta round as a [`Delta`].
-    fn delta_page(&self, folder: &str, reply: &Reply) -> Result<Delta, RemoteError> {
+    fn read_page(&self, reply: &Reply) -> Result<DeltaPage, RemoteError> {
         let page: Page<WireMessage> = reply.json()?;
         let (state, more) = match (&page.next, &page.delta) {
             (Some(next), _) => (self.http.state_of(next)?, true),
@@ -194,31 +362,103 @@ impl GraphSession {
                 ));
             }
         };
+        Ok(DeltaPage {
+            messages: page.value,
+            state,
+            more,
+        })
+    }
+
+    /// `page` as a [`Delta`], without the messages beyond the boundary of
+    /// `history`.
+    fn delta(
+        &self,
+        folder: &str,
+        page: DeltaPage,
+        history: Option<&History>,
+    ) -> Result<Delta, RemoteError> {
         // An ID can occur more than once in a delta page, including as a
         // tombstone. Preserve only its last occurrence, since the engine
         // applies upserts before removals.
-        let mut seen = HashSet::with_capacity(page.value.len());
+        let mut seen = HashSet::with_capacity(page.messages.len());
         let mut upserted = Vec::new();
         let mut removed = Vec::new();
-        for message in page.value.into_iter().rev() {
+        for message in page.messages.into_iter().rev() {
             if !seen.insert(message.id.clone()) {
                 continue;
             }
             if message.is_removed() {
                 removed.push(message.id);
             } else {
-                upserted.push(message.into_item(folder));
+                upserted.push(message);
             }
         }
         upserted.reverse();
         removed.reverse();
+        // Graph names a message that came to the folder with all its
+        // properties, one that changed with those that did.
+        let changed: HashSet<String> = upserted
+            .iter()
+            .filter(|message| message.is_partial())
+            .map(|message| message.id.clone())
+            .collect();
+        self.complete(&mut upserted, &mut removed)?;
+        upserted.retain(|message| history.is_none_or(|history| history.has_loaded(message)));
         Ok(Delta {
-            upserted,
+            arrived: upserted
+                .iter()
+                .filter(|message| !changed.contains(&message.id))
+                .map(|message| message.id.clone())
+                .collect(),
+            upserted: upserted
+                .into_iter()
+                .map(|message| message.into_item(folder))
+                .collect(),
             removed,
-            state,
-            more,
+            state: page.state,
+            more: page.more,
             reset: false,
         })
+    }
+
+    /// Reads the messages a delta names with only the properties that
+    /// changed: what is missing there is unchanged, not empty. One that is
+    /// gone by now moves to `removed`.
+    fn complete(
+        &self,
+        messages: &mut Vec<WireMessage>,
+        removed: &mut Vec<String>,
+    ) -> Result<(), RemoteError> {
+        let options = message_options();
+        let calls: Vec<Call> = messages
+            .iter()
+            .filter(|message| message.is_partial())
+            .map(|message| {
+                Call::get(
+                    self.http
+                        .under(&format!("/messages/{}?{options}", segment(&message.id))),
+                )
+            })
+            .collect();
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let mut answers = self.http.batch(&calls)?.into_iter();
+        for message in std::mem::take(messages) {
+            if !message.is_partial() {
+                messages.push(message);
+                continue;
+            }
+            let answer = answers
+                .next()
+                .ok_or_else(|| protocol("Graph left a batch request unanswered"))?;
+            if answer.status == 404 {
+                removed.push(message.id);
+            } else {
+                messages.push(answer.ok()?.json()?);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn older(
@@ -232,6 +472,9 @@ impl GraphSession {
                 Some(mut history) if count != 0 => {
                     let (items, more) = self.older_history(folder, &mut history, count)?;
                     checkpoint.older = more.then_some(history);
+                    // At once, not in the next round: what happens to these
+                    // messages until then would go unreported.
+                    self.widen(folder, &mut checkpoint)?;
                     items
                 }
                 history => {
@@ -329,6 +572,33 @@ impl GraphSession {
                 None => return Ok((items, false)),
             }
         }
+    }
+
+    /// Each of the messages `ids`, in their order, when `folder` holds it,
+    /// as a listing gives it.
+    pub(crate) fn items(&self, folder: &str, ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
+        let options = message_options();
+        let calls: Vec<Call> = ids
+            .iter()
+            .map(|id| {
+                Call::get(
+                    self.http
+                        .under(&format!("/messages/{}?{options}", segment(id))),
+                )
+            })
+            .collect();
+        Ok(self
+            .http
+            .batch_settled(&calls)?
+            .into_iter()
+            .map(|answer| {
+                if answer.status == 404 {
+                    return Ok(None);
+                }
+                let item = answer.ok()?.json::<WireMessage>()?.into_item(folder);
+                Ok(item.folders.iter().any(|own| own == folder).then_some(item))
+            })
+            .collect())
     }
 
     /// Every message of conversation `id`, each with the folder it is in.
@@ -468,11 +738,13 @@ impl GraphSession {
         if !wire.id.is_empty() && wire.id != id {
             return Err(protocol("Graph returned body for a different message"));
         }
-        if wire.has_protected_header() {
+        // An invitation's calendar part is in none of the properties read
+        // here, only in the raw message.
+        if wire.has_protected_header() || wire.is_event() {
             return Ok(None);
         }
         let mut attachments = Vec::new();
-        if wire.has_attachments == Some(true) {
+        if wire.has_files() {
             let mut att_reply = self.http.get(
                 &self.http.under(&format!(
                     "/messages/{}/attachments?{}",

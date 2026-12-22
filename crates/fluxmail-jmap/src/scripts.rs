@@ -74,12 +74,12 @@ impl Scripts {
 
 /// Why a script was refused, as the kind the engine tells apart.
 fn refusal(error: &SetError, what: &str) -> RemoteError {
+    let described = error.describe(what);
     let kind = match error.kind.as_str() {
         "invalidSieve" => RemoteErrorKind::InvalidInput,
-        "overQuota" | "tooLarge" => RemoteErrorKind::OverQuota,
-        _ => RemoteErrorKind::Protocol,
+        "tooLarge" => RemoteErrorKind::OverQuota,
+        _ => return described,
     };
-    let described = error.describe(what);
     RemoteError::new(kind, described.message)
 }
 

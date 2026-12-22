@@ -1,8 +1,18 @@
-//! The two stateful Asian character sets `mail-parser` does not decode (it
-//! maps them to a replacement character): ISO-2022-KR (RFC 1557) and
-//! HZ-GB-2312 (RFC 1843). Both switch between ASCII and a double-byte set
-//! with in-band marks, so they are read here and the double-byte runs go to
-//! the EUC-KR and GB2312 tables that `mail-parser` already carries.
+//! What `mail-parser` leaves open about character sets: two it does not
+//! decode, text that declares none, and encoded words split inside a
+//! character.
+//!
+//! Text without a (known) charset that is not UTF-8 is read in the charset
+//! its HTML `<meta>` names, else in a multi-byte one the message declares
+//! elsewhere, else in the one its bytes look like. A single-byte charset fits
+//! nearly any bytes, so one declared elsewhere only settles which single-byte
+//! charset it is.
+//!
+//! The two stateful Asian character sets `mail-parser` maps to a replacement
+//! character are ISO-2022-KR (RFC 1557) and HZ-GB-2312 (RFC 1843). Both
+//! switch between ASCII and a double-byte set with in-band marks, so they are
+//! read here and the double-byte runs go to the EUC-KR and GB2312 tables that
+//! `mail-parser` already carries.
 //!
 //! - ISO-2022-KR: `ESC $ ) C` announces KS C 5601 (it is dropped); SO
 //!   (0x0E) starts a run of two-byte characters whose bytes lie in
@@ -12,7 +22,248 @@
 //!   0x21..=0x7E), `~}` ends it, `~~` is a `~`, and `~` at the end of a line
 //!   joins it with the next.
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use mail_parser::Charset;
+
+/// How much of an HTML text is searched for its `<meta>` charset.
+const META_PREFIX: usize = 4096;
+
+/// Gives the charsets a message declares, asked for only when some text of it
+/// declares none.
+pub(super) type Declared<'a> = &'a dyn Fn() -> Vec<Charset>;
+
+/// The charset `label` names, when it says how to read text that is not UTF-8.
+/// `us-ascii` does not: it is what a sender that knows of no charset writes.
+pub(super) fn legacy(label: &str) -> Option<Charset> {
+    let label = label.trim();
+    if label.eq_ignore_ascii_case("us-ascii") || label.eq_ignore_ascii_case("ascii") {
+        return None;
+    }
+    Charset::from_label(label.as_bytes()).filter(|charset| {
+        !matches!(
+            charset,
+            Charset::Utf8 | Charset::Utf7 | Charset::Utf16 | Charset::Utf16Le | Charset::Utf16Be
+        )
+    })
+}
+
+/// Whether every byte is a character of its own in `charset`.
+fn is_single_byte(charset: Charset) -> bool {
+    !matches!(
+        charset,
+        Charset::Utf8
+            | Charset::Utf7
+            | Charset::Utf16
+            | Charset::Utf16Le
+            | Charset::Utf16Be
+            | Charset::ShiftJis
+            | Charset::Big5
+            | Charset::EucJp
+            | Charset::EucKr
+            | Charset::Gb18030
+            | Charset::Gbk
+            | Charset::Iso2022Jp
+            // Among them ISO-2022-KR and HZ-GB-2312.
+            | Charset::Replacement
+    )
+}
+
+/// Whether `bytes` are UTF-8 although `label` names ASCII or a single-byte
+/// charset. A 7-bit charset such as ISO-2022-JP is valid UTF-8 as well, so its
+/// label counts.
+pub(super) fn is_mislabeled_utf8(label: &str, bytes: &[u8]) -> bool {
+    Charset::from_label(label.trim().as_bytes()).is_some_and(is_single_byte)
+        && std::str::from_utf8(bytes).is_ok()
+}
+
+/// The charsets the encoded words in a header block name.
+pub(super) fn in_words(block: &[u8]) -> Vec<Charset> {
+    String::from_utf8_lossy(block)
+        .split("=?")
+        .skip(1)
+        .filter_map(|word| word.split_once('?'))
+        .filter_map(|(label, _)| legacy(label))
+        .collect()
+}
+
+/// `bytes`, whose charset is not known, as text; `None` when they are best
+/// read as UTF-8.
+pub(super) fn undeclared(bytes: &[u8], declared: Declared<'_>) -> Option<String> {
+    guess(bytes, declared).map(|charset| charset.decode_checked(bytes).0.into_owned())
+}
+
+/// A header block in UTF-8; `None` when it is to be read as it is. Only the
+/// lines that are not UTF-8 change: they need not come from the same program
+/// as the others.
+pub(super) fn utf8_headers(block: &[u8], declared: Declared<'_>) -> Option<String> {
+    if std::str::from_utf8(block).is_ok() {
+        return None;
+    }
+    let lines = || block.split_inclusive(|byte| *byte == b'\n');
+    let foreign: Vec<u8> = lines()
+        .filter(|line| std::str::from_utf8(line).is_err())
+        .flatten()
+        .copied()
+        .collect();
+    let charset = guess(&foreign, declared)?;
+    let mut out = String::with_capacity(block.len());
+    for line in lines() {
+        match std::str::from_utf8(line) {
+            Ok(line) => out.push_str(line),
+            Err(_) => out.push_str(&charset.decode_checked(line).0),
+        }
+    }
+    Some(out)
+}
+
+/// The charset to read `bytes` in; `None` for UTF-8.
+fn guess(bytes: &[u8], declared: Declared<'_>) -> Option<Charset> {
+    if !is_foreign(bytes) {
+        return None;
+    }
+    if let Some(charset) = meta_charset(bytes) {
+        return Some(charset);
+    }
+    let declared = declared();
+    let fits = |charset: &Charset| !charset.decode_checked(bytes).1;
+    if let Some(charset) = declared
+        .iter()
+        .copied()
+        .filter(|charset| !is_single_byte(*charset))
+        .find(fits)
+    {
+        return Some(charset);
+    }
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    let detected = Charset::from_label(detector.guess(None, Utf8Detection::Deny).name().as_bytes());
+    if detected.is_some_and(|charset| !is_single_byte(charset)) {
+        return detected;
+    }
+    // Windows-1252 is what ISO-8859-1 reads as, the label programs put on
+    // anything: it says nothing against what was detected.
+    declared
+        .into_iter()
+        .filter(|charset| is_single_byte(*charset) && *charset != Charset::Windows1252)
+        .find(fits)
+        .or(detected)
+}
+
+/// Whether `bytes` are not UTF-8, damaged UTF-8 (text cut inside a character)
+/// not counted: that has more whole characters than broken ones, which text
+/// in another charset does not.
+fn is_foreign(bytes: &[u8]) -> bool {
+    let mut whole = 0_usize;
+    let mut broken = 0_usize;
+    for chunk in bytes.utf8_chunks() {
+        whole += chunk.valid().chars().filter(|ch| !ch.is_ascii()).count();
+        broken += usize::from(!chunk.invalid().is_empty());
+    }
+    broken > 0 && broken >= whole
+}
+
+/// The charset a `<meta>` tag near the start of `html` names, as
+/// `charset="gbk"` or in the `content` of an `http-equiv`.
+fn meta_charset(html: &[u8]) -> Option<Charset> {
+    let head = html.get(..META_PREFIX).unwrap_or(html);
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    head.split("<meta").skip(1).find_map(|tag| {
+        let (tag, _) = tag.split_once('>')?;
+        let (_, value) = tag.split_once("charset")?;
+        value
+            .trim_start()
+            .strip_prefix('=')?
+            .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | ';' | '/'))
+            .find(|label| !label.is_empty())
+            .and_then(legacy)
+    })
+}
+
+/// Text in a Windows code page; Windows-1252, the one of nearly all senders,
+/// when `page` is missing or unknown.
+pub(super) fn decode_code_page(page: Option<u32>, bytes: &[u8]) -> String {
+    let label = match page {
+        Some(932) => "shift_jis".to_owned(),
+        Some(936) => "gbk".to_owned(),
+        Some(949 | 51949) => "euc-kr".to_owned(),
+        Some(950) => "big5".to_owned(),
+        Some(10000) => "macintosh".to_owned(),
+        Some(20866) => "koi8-r".to_owned(),
+        Some(21866) => "koi8-u".to_owned(),
+        Some(20932 | 51932) => "euc-jp".to_owned(),
+        Some(50220..=50222) => "iso-2022-jp".to_owned(),
+        Some(50225) => "iso-2022-kr".to_owned(),
+        Some(52936) => "hz-gb-2312".to_owned(),
+        Some(54936) => "gb18030".to_owned(),
+        Some(65001) => "utf-8".to_owned(),
+        Some(page @ (874 | 1250..=1258)) => format!("windows-{page}"),
+        Some(page @ 28591..=28605) => format!("iso-8859-{}", page - 28590),
+        _ => "windows-1252".to_owned(),
+    };
+    decode_label(&label, bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// `bytes` in the charset `label` names, whoever reads it; `None` when it is
+/// unknown.
+pub(super) fn decode_label(label: &str, bytes: &[u8]) -> Option<String> {
+    decode(label, bytes).or_else(|| {
+        let charset = Charset::from_label(label.as_bytes())?;
+        Some(charset.decode_checked(bytes).0.into_owned())
+    })
+}
+
+/// A header block in which each run of encoded words in one charset is one
+/// word; `None` when it has no such run. `mail-parser` decodes the words of a
+/// parameter one by one, but senders split them inside a character.
+pub(super) fn join_words(block: &str) -> Option<String> {
+    use base64::Engine as _;
+    let mut out = String::new();
+    let mut rest = block;
+    let mut joined = false;
+    while let Some((before, words)) = rest.find("=?").and_then(|at| rest.split_at_checked(at)) {
+        out.push_str(before);
+        let Some((label, mut bytes, mut tail)) = split_word(words) else {
+            out.push_str("=?");
+            rest = words.get(2..).unwrap_or_default();
+            continue;
+        };
+        let mut run = false;
+        while let Some((_, more, after)) =
+            split_word(tail.trim_start()).filter(|(next, _, _)| next.eq_ignore_ascii_case(label))
+        {
+            bytes.extend(more);
+            tail = after;
+            run = true;
+        }
+        match run.then(|| decode_label(label, &bytes)).flatten() {
+            Some(text) => {
+                out.push_str("=?utf-8?B?");
+                base64::engine::general_purpose::STANDARD.encode_string(text, &mut out);
+                out.push_str("?=");
+                joined = true;
+            }
+            None => out.push_str(
+                words
+                    .get(..words.len().saturating_sub(tail.len()))
+                    .unwrap_or_default(),
+            ),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    joined.then_some(out)
+}
+
+/// The charset label (without its RFC 2231 language) and the bytes of the
+/// encoded word `text` starts with, and what follows it.
+fn split_word(text: &str) -> Option<(&str, Vec<u8>, &str)> {
+    let mut parts = text.strip_prefix("=?")?.splitn(4, '?');
+    let label = parts.next()?.split('*').next()?;
+    let encoding = parts.next()?;
+    let payload = parts.next()?;
+    let rest = parts.next()?.strip_prefix('=')?;
+    Some((label, word_bytes(encoding, payload)?, rest))
+}
 
 /// A stateful character set read here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,17 +481,15 @@ fn encoded_word(word: &str) -> Option<String> {
     let charset = parts.next()?;
     let encoding = parts.next()?;
     let payload = parts.next()?;
-    let bytes = match encoding {
-        "B" | "b" => base64_decode(payload)?,
-        "Q" | "q" => q_decode(payload)?,
-        _ => return None,
-    };
-    match decode(charset, &bytes) {
-        Some(text) => Some(text),
-        None => {
-            let charset = Charset::from_label(charset.split('*').next()?.as_bytes())?;
-            Some(charset.decode_checked(&bytes).0.into_owned())
-        }
+    decode_label(charset.split('*').next()?, &word_bytes(encoding, payload)?)
+}
+
+/// The bytes the payload of an encoded word stands for.
+fn word_bytes(encoding: &str, payload: &str) -> Option<Vec<u8>> {
+    match encoding {
+        "B" | "b" => base64_decode(payload),
+        "Q" | "q" => q_decode(payload),
+        _ => None,
     }
 }
 
@@ -288,6 +537,65 @@ mod tests {
         bytes.extend_from_slice(HANGUL_7BIT);
         bytes.extend_from_slice(b"\x0f world\r\nline two\r\n");
         bytes
+    }
+
+    #[test]
+    fn a_meta_tag_names_the_charset_in_either_form() {
+        for tag in [
+            "<meta charset=gbk>",
+            "<META CharSet = \"GB2312\" />",
+            "<meta name=a content=b><meta http-equiv=\"Content-Type\" content=\"text/html; charset=gb2312\">",
+        ] {
+            assert!(meta_charset(tag.as_bytes()).is_some(), "{tag}");
+        }
+        // UTF-8 is known to be wrong where this is asked.
+        for tag in ["<meta charset=utf-8>", "<meta name=charset>", "charset=gbk"] {
+            assert_eq!(meta_charset(tag.as_bytes()), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_single_byte_charset_declared_elsewhere_only_settles_a_single_byte_guess() {
+        // "会议通知" in GBK.
+        let chinese = b"\xBB\xE1\xD2\xE9\xCD\xA8\xD6\xAA";
+        for label in ["iso-8859-1", "windows-1251", "koi8-r"] {
+            let declared = || vec![legacy(label).unwrap()];
+            assert_eq!(
+                undeclared(chinese, &declared).as_deref(),
+                Some("会议通知"),
+                "{label}"
+            );
+        }
+        // "Привет" in Windows-1251 and KOI8-R.
+        for (label, bytes) in [
+            ("windows-1251", b"\xCF\xF0\xE8\xE2\xE5\xF2"),
+            ("koi8-r", b"\xF0\xD2\xC9\xD7\xC5\xD4"),
+        ] {
+            let declared = || vec![legacy("iso-8859-1").unwrap(), legacy(label).unwrap()];
+            assert_eq!(
+                undeclared(bytes, &declared).as_deref(),
+                Some("Привет"),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_cut_inside_a_character_stays_utf8() {
+        let cut = &"会议通知".as_bytes()[..11];
+        assert_eq!(undeclared(cut, &Vec::new), None);
+        assert_eq!(undeclared("会议".as_bytes(), &Vec::new), None);
+    }
+
+    #[test]
+    fn header_lines_in_utf8_stay_beside_lines_in_another_charset() {
+        let mut block = "X-A: é\r\nSubject: ".as_bytes().to_vec();
+        block.extend_from_slice(b"\xC4\xE3\xBA\xC3\r\n");
+        let gbk = || vec![legacy("gbk").unwrap()];
+        assert_eq!(
+            utf8_headers(&block, &gbk).as_deref(),
+            Some("X-A: é\r\nSubject: 你好\r\n")
+        );
     }
 
     #[test]

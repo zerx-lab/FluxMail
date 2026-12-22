@@ -21,7 +21,10 @@
 //! - **Writes**: `ContactCard/set` with `ifInState` of the state the card was
 //!   read at; a state that moved meanwhile reads the card again. A card the
 //!   server changed since the entity tag the engine knows is a conflict, and
-//!   so is one the server refuses to change (`forbidden`, `notFound`).
+//!   so is one the server refuses to change (`forbidden`, `notFound`). A
+//!   new card is looked for by its `uid` first: an upload whose answer was
+//!   lost made it already. If it says something else by now, that is a
+//!   conflict too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -333,19 +336,14 @@ impl ContactSession {
         })
     }
 
-    fn update(
-        &mut self,
-        id: &str,
-        wanted: &Card,
-        check: Option<&str>,
-    ) -> Result<Stored, RemoteError> {
+    fn update(&mut self, id: &str, wanted: &Card, expected: &str) -> Result<Stored, RemoteError> {
         let account = self.account()?;
         for _ in 0..ATTEMPTS {
             let Some((state, card)) = self.load(id)? else {
-                return Ok(Stored::Conflict);
+                return Ok(Stored::Conflict { href: None });
             };
-            if check.is_some_and(|tag| !tag.is_empty() && tag != jscontact::etag(&card)) {
-                return Ok(Stored::Conflict);
+            if !expected.is_empty() && expected != jscontact::etag(&card) {
+                return Ok(Stored::Conflict { href: None });
             }
             let patch = jscontact::patch(&card, wanted);
             if patch.is_empty() {
@@ -369,7 +367,7 @@ impl ContactSession {
             };
             if let Some(error) = result.not_updated.get(id) {
                 if gone(&error.kind) {
-                    return Ok(Stored::Conflict);
+                    return Ok(Stored::Conflict { href: None });
                 }
                 return Err(error.describe(&format!("cannot change the contact {id}")));
             }
@@ -380,7 +378,7 @@ impl ContactSession {
                 .map(|card| jscontact::etag(&card));
             return Ok(Stored::Saved { href: None, etag });
         }
-        Ok(Stored::Conflict)
+        Ok(Stored::Conflict { href: None })
     }
 }
 
@@ -483,19 +481,25 @@ impl AddressBookSession for ContactSession {
         let wanted = jscontact::from_vcard(vcard)
             .map_err(|message| RemoteError::new(RemoteErrorKind::InvalidInput, message))?;
         match condition {
-            Condition::Match(etag) => self.update(href, &wanted, Some(etag)),
+            Condition::Match(etag) => self.update(href, &wanted, etag),
             Condition::Create => {
                 let book = book_id(href)?;
-                match self.find(book, &wanted.uid)? {
-                    Some(id) => match self.update(&id, &wanted, None)? {
-                        Stored::Saved { etag, .. } => Ok(Stored::Saved {
-                            href: Some(id),
-                            etag,
-                        }),
-                        Stored::Conflict => Ok(Stored::Conflict),
+                let Some(id) = self.find(book, &wanted.uid)? else {
+                    return self.create(book, &wanted);
+                };
+                // An earlier upload whose answer was lost made it. Somebody
+                // may have changed it since, so it is only taken as saved
+                // when it says what this upload does.
+                let same = self
+                    .load(&id)?
+                    .filter(|(_, card)| jscontact::patch(card, &wanted).is_empty());
+                Ok(match same {
+                    Some((_, card)) => Stored::Saved {
+                        href: Some(id),
+                        etag: Some(jscontact::etag(&card)),
                     },
-                    None => self.create(book, &wanted),
-                }
+                    None => Stored::Conflict { href: Some(id) },
+                })
             }
         }
     }

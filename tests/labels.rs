@@ -187,7 +187,7 @@ fn unified_sidebar_shows_the_new_sections_and_rows() -> Result<(), String> {
 }
 
 #[test]
-fn phone_tag_editor_keeps_create_above_the_keyboard() -> Result<(), String> {
+fn phone_tag_editor_keeps_create_above_the_keyboard() {
     let dir = tempdir().unwrap();
     seed(dir.path());
     let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
@@ -196,21 +196,21 @@ fn phone_tag_editor_keeps_create_above_the_keyboard() -> Result<(), String> {
     config.environment.idiom = Idiom::Phone;
     config.data_dir = Some(dir.path().to_owned());
     let mut app = Headless::start(config).unwrap();
-    app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
-    app.wait_for(INBOX)?;
-    app.press("role:button[New tag]")?;
-    app.type_text("label:Name", "Work")?;
-    app.set_environment("keyboard opens", |env| env.keyboard_height = px(300.0))?;
+    app.wait_for("label:Search mail").unwrap();
+    app.press("role:button[Back] >> nth=0").unwrap();
+    app.wait_for(INBOX).unwrap();
+    app.press("role:button[New tag]").unwrap();
+    app.type_text("label:Name", "Work").unwrap();
+    app.set_environment("keyboard opens", |env| env.keyboard_height = px(300.0))
+        .unwrap();
     let create = "role:button[Create tag]";
-    app.wait_for(create)?;
-    let button = app.screen().layout(create)?.unwrap();
+    app.wait_for(create).unwrap();
+    let button = app.screen().layout(create).unwrap().unwrap();
     assert!(!button.hidden && !button.clipped);
     assert!(button.bounds.size.height > px(0.0));
     assert!(button.bounds.top() >= px(0.0) && button.bounds.bottom() <= px(340.0));
-    app.press(create)?;
-    app.wait_for_gone(create, GONE)?;
-    Ok(())
+    app.press(create).unwrap();
+    app.wait_for_gone(create, GONE).unwrap();
 }
 
 #[test]

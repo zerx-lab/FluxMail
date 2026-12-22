@@ -1,6 +1,6 @@
 use fluxmail_proto::{
-    Command, Event, FlagChange, MailboxRole, MessageId, Query, ReceiptPolicy, Report, ReportKind,
-    Response,
+    Command, EmailAddress, Event, FlagChange, IdentityFields, MailboxRole, MessageId, Query,
+    ReceiptPolicy, Report, ReportKind, Response, SignaturePosition,
 };
 
 use crate::engine::rig::{self, Rig, Sent};
@@ -97,6 +97,38 @@ fn a_policy_of_always_sends_the_receipt_when_the_person_opens_the_message_once()
     mark(&rig, &ids, false);
     mark(&rig, &ids, true);
     assert_eq!(sent_after_a_round(&rig, &sent).len(), 1, "once per message");
+}
+
+#[test]
+fn a_receipt_comes_from_the_address_the_message_was_written_to() {
+    let raw = String::from_utf8(asking(""))
+        .unwrap()
+        .replace("To: ada@example.com", "To: shop@example.com");
+    let (rig, sent, ids) = start(None, &[raw.into_bytes()], &[]);
+    rig.engine
+        .execute(Command::AddIdentity {
+            account: rig.account,
+            fields: IdentityFields {
+                name: "Shop".into(),
+                address: EmailAddress::parse("shop@example.com").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: SignaturePosition::default(),
+            },
+        })
+        .unwrap();
+
+    rig.engine
+        .execute(Command::SendReceipt { message: ids[0] })
+        .unwrap();
+    rig.until(|event| matches!(event, Event::MessageSent { .. }));
+
+    let all = sent.all();
+    let (envelope, raw) = &all[0];
+    assert_eq!(envelope.from, "shop@example.com");
+    assert!(!raw.contains("ada@example.com"), "{raw}");
 }
 
 #[test]

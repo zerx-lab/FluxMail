@@ -14,6 +14,7 @@ use fluxmail_engine::CryptoError;
 use spki::AlgorithmIdentifierOwned;
 use x509_cert::attr::Attribute;
 
+use super::ber;
 use super::cert::Cert;
 use super::keys::{
     AES128_CBC, AES256_CBC, Hash, ID_CONTENT_TYPE, ID_DATA, ID_MESSAGE_DIGEST, ID_SIGNED_DATA,
@@ -135,8 +136,13 @@ pub(crate) fn sign_detached(
     })
 }
 
-/// Reads a `ContentInfo` holding `SignedData`.
-pub(crate) fn parse(der: &[u8]) -> Result<SignedData, CryptoError> {
+/// Reads a `ContentInfo` holding `SignedData`, in BER.
+pub(crate) fn parse(data: &[u8]) -> Result<SignedData, CryptoError> {
+    decode(&ber::to_der(data)?)
+}
+
+/// [`parse`] for what is DER already.
+pub(crate) fn decode(der: &[u8]) -> Result<SignedData, CryptoError> {
     let info = ContentInfo::from_der(der).map_err(malformed)?;
     if info.content_type != ID_SIGNED_DATA {
         return Err(CryptoError::Malformed("not CMS signed data".into()));
@@ -280,6 +286,8 @@ fn check(data: &SignedData, info: &SignerInfo, cert: &Cert, candidates: &[&[u8]]
     let digest_matches = candidates
         .iter()
         .any(|content| hash.hash(content) == declared.as_bytes());
+    // Signed is the DER of the attributes, however they were sent (RFC 5652
+    // section 5.4): reading them sorted the set, writing them gives DER.
     let Ok(signed) = attributes.to_der() else {
         return Check::Failed;
     };

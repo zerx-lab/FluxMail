@@ -189,10 +189,12 @@ pub(crate) fn copy_messages(
                 "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
+                     priority, sensitivity, list_id, unsubscribe_hint, saved_at,
                      remote_id, email_id, pending, dirty)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
-                     has_attachments, preview, focused, follow_up_due, follow_up_done, thread, ?,
+                     has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
+                     priority, sensitivity, list_id, unsubscribe_hint, saved_at, ?,
                      email_id, ?, 0
                  FROM messages WHERE id = ?
                  RETURNING id",

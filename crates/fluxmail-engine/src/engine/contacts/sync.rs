@@ -3,7 +3,8 @@
 //!
 //! A round uploads local changes, then pulls server changes. On a conflict
 //! the account keeps the server's version, and local edits are kept in a
-//! separate recovery card.
+//! separate recovery card. A change the server refuses for good ends the
+//! same way, so it neither holds up the other cards nor is sent again.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -14,13 +15,15 @@ use fluxmail_proto::{
     AccountId, CardDavSettings, Contact, ContactId, ContactSource, Event, ServerSettings,
 };
 
-use super::{MAX_TEXT, absorb_collected, card_of, leave_groups, new_uid, normalize};
+use super::{
+    MAX_TEXT, absorb_collected, adopt_uid, card_of, leave_groups, new_uid, normalize, rename_member,
+};
 use crate::driver::{self, credentials};
 use crate::shared::Shared;
 use crate::{
     AddressBookSession, BookChanges, BookState, Condition, ContactLink, ContactState, Credential,
-    Error, Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteErrorKind, Removed, SecretSlot,
-    Storage, Stored, StoredAddressBook, StoredContact, vcard::VCard,
+    Error, Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind,
+    Removed, SecretSlot, Storage, Stored, StoredAddressBook, StoredContact, vcard::VCard,
 };
 
 /// How many cards one request asks for.
@@ -206,9 +209,11 @@ fn sync_books(
             account,
             book,
             outcome: &mut *outcome,
+            refused: Vec::new(),
         };
         pass.push_changes(index == 0)?;
         pass.pull()?;
+        pass.keep_refused()?;
     }
     Ok(())
 }
@@ -220,6 +225,8 @@ struct Pass<'a> {
     account: AccountId,
     book: &'a RemoteAddressBook,
     outcome: &'a mut Outcome,
+    /// The contacts made here that the server refused to take.
+    refused: Vec<ContactId>,
 }
 
 impl Pass<'_> {
@@ -251,36 +258,90 @@ impl Pass<'_> {
     /// Uploads what changed here. A contact made for the account without an
     /// address book goes to the first one (`first`).
     fn push_changes(&mut self, first: bool) -> Result<(), Error> {
-        let pending = {
-            let storage = self.shared.lock()?;
-            let mut pending: Vec<ContactId> = storage
-                .book_contacts(self.account, &self.book.href)?
-                .into_iter()
-                .filter(|stored| {
-                    matches!(stored.state, ContactState::Modified | ContactState::Deleted)
-                })
-                .map(|stored| stored.contact.id)
-                .collect();
+        let mut people = Vec::new();
+        let mut groups = Vec::new();
+        {
+            let mut storage = self.shared.lock()?;
+            for stored in self.book_contacts(&mut *storage)? {
+                match (stored.state, stored.members.is_some()) {
+                    (ContactState::Modified | ContactState::Deleted, false) => {
+                        people.push(stored.contact.id);
+                    }
+                    (ContactState::Deleted, true) => groups.push(stored.contact.id),
+                    _ => {}
+                }
+            }
             if first {
-                pending.extend(
+                people.extend(
                     storage
                         .contacts(&[])?
                         .into_iter()
-                        .chain(storage.contact_groups()?)
-                        .filter(|stored| {
-                            stored.state == ContactState::Created
-                                && stored.link.is_none()
-                                && stored
-                                    .contact
-                                    .source
-                                    .as_ref()
-                                    .is_some_and(|source| source.account == self.account)
-                        })
+                        .filter(|stored| self.made_here(stored))
                         .map(|stored| stored.contact.id),
                 );
             }
-            pending
-        };
+        }
+        self.push_each(people)?;
+        // Listed only now: a server may have named the contacts uploaded
+        // above, which changes the groups that list them.
+        groups.extend(
+            self.shared
+                .lock()?
+                .contact_groups()?
+                .into_iter()
+                .filter(|stored| match &stored.link {
+                    Some(link) => {
+                        stored.state == ContactState::Modified
+                            && link.book == self.book.href
+                            && self.of_account(stored)
+                    }
+                    None => first && self.made_here(stored),
+                })
+                .map(|stored| stored.contact.id),
+        );
+        self.push_each(groups)
+    }
+
+    /// What is held of the book. A card whose server names it carries that
+    /// name as its UID, which is how the server's groups list it; one
+    /// uploaded with a UID made here is brought to it first.
+    fn book_contacts(&mut self, storage: &mut dyn Storage) -> Result<Vec<StoredContact>, Error> {
+        let held = storage.book_contacts(self.account, &self.book.href)?;
+        let renames: Vec<(ContactId, String)> = held
+            .iter()
+            .filter_map(|stored| {
+                let uid = self.session.uid_of(&stored.link.as_ref()?.href)?;
+                (uid != stored.contact.uid).then_some((stored.contact.id, uid))
+            })
+            .collect();
+        if renames.is_empty() {
+            return Ok(held);
+        }
+        for (id, uid) in renames {
+            // Read again: an earlier rename may have changed this group.
+            if let Some(mut stored) = storage.contact(id)? {
+                adopt_uid(storage, &mut stored, uid, self.shared.clock.now())?;
+                storage.update_contact(&stored)?;
+            }
+        }
+        self.outcome.changed = true;
+        Ok(storage.book_contacts(self.account, &self.book.href)?)
+    }
+
+    fn of_account(&self, stored: &StoredContact) -> bool {
+        stored
+            .contact
+            .source
+            .as_ref()
+            .is_some_and(|source| source.account == self.account)
+    }
+
+    /// Whether `stored` was made here for the account and not uploaded yet.
+    fn made_here(&self, stored: &StoredContact) -> bool {
+        stored.state == ContactState::Created && stored.link.is_none() && self.of_account(stored)
+    }
+
+    fn push_each(&mut self, pending: Vec<ContactId>) -> Result<(), Error> {
         for id in pending {
             // Group memberships and pending edits may have changed since the
             // start of the pass, including as a result of an earlier upload.
@@ -292,69 +353,127 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn push(&mut self, mut stored: StoredContact) -> Result<(), Error> {
-        let now = self.shared.clock.now();
+    fn push(&mut self, stored: StoredContact) -> Result<(), Error> {
         match stored.state {
             ContactState::Clean => Ok(()),
-            ContactState::Created => {
-                let text = card_text(&stored, now);
-                let href = card_href(&self.book.href, &stored.contact.uid);
-                match self.session.put(&href, &text, &Condition::Create)? {
-                    Stored::Saved { href: placed, etag } => {
-                        let href = placed.unwrap_or(href);
-                        self.saved(&stored, &text, &href, etag)
-                    }
-                    // A lost response can leave our own card at this URL.
-                    // Read it back without replacing an intervening edit.
-                    Stored::Conflict => self.server_wins(stored.contact.id, &href),
-                }
-            }
-            ContactState::Modified => {
+            ContactState::Created | ContactState::Modified => self.upload(&stored),
+            ContactState::Deleted => {
                 let Some(link) = &stored.link else {
-                    stored.state = ContactState::Created;
-                    return self.push(stored);
+                    return self.forget(stored.contact.id);
                 };
                 let Some(etag) = link.etag.as_ref().filter(|etag| !etag.is_empty()) else {
                     return self.server_wins(stored.contact.id, &link.href);
                 };
-                let text = card_text(&stored, now);
-                match self
-                    .session
-                    .put(&link.href, &text, &Condition::Match(etag.clone()))?
-                {
-                    Stored::Saved { etag, .. } => self.saved(&stored, &text, &link.href, etag),
-                    Stored::Conflict => self.server_wins(stored.contact.id, &link.href),
-                }
-            }
-            ContactState::Deleted => {
-                let Some(link) = stored.link else {
-                    return self.forget(stored.contact.id);
-                };
-                let Some(etag) = link.etag.filter(|etag| !etag.is_empty()) else {
-                    return self.server_wins(stored.contact.id, &link.href);
-                };
-                match self.session.delete(&link.href, &etag)? {
-                    Removed::Removed | Removed::Missing => self.forget(stored.contact.id),
-                    Removed::Conflict => self.server_wins(stored.contact.id, &link.href),
+                match self.session.delete(&link.href, etag) {
+                    Ok(Removed::Removed | Removed::Missing) => self.forget(stored.contact.id),
+                    Ok(Removed::Conflict) => self.server_wins(stored.contact.id, &link.href),
+                    Err(error) => self.refused(&stored, error),
                 }
             }
         }
     }
 
-    /// The server keeps `text` of `uploaded` at `href` as version `etag`.
+    fn upload(&mut self, stored: &StoredContact) -> Result<(), Error> {
+        let id = stored.contact.id;
+        let (href, condition) = match &stored.link {
+            None => (
+                card_href(&self.book.href, &stored.contact.uid),
+                Condition::Create,
+            ),
+            Some(link) => match link.etag.as_ref().filter(|etag| !etag.is_empty()) {
+                Some(etag) => (link.href.clone(), Condition::Match(etag.clone())),
+                None => return self.server_wins(id, &link.href),
+            },
+        };
+        let text = card_text(stored, self.shared.clock.now());
+        match self.session.put(&href, &text, &condition) {
+            Ok(Stored::Saved { href: placed, etag }) => {
+                self.saved(stored, &text, &placed.unwrap_or(href), etag, true)
+            }
+            Ok(Stored::Partial {
+                href: placed,
+                etag,
+                error,
+            }) => {
+                self.saved(stored, &text, &placed.unwrap_or(href), etag, false)?;
+                if !error.is_refusal() {
+                    return Err(error.into());
+                }
+                // The next sync uploads the rest alone. Refused again, it
+                // ends in `refused`.
+                log::warn!(
+                    "account {}: contact {id} was uploaded in part: {error}",
+                    self.account
+                );
+                Ok(())
+            }
+            // A lost response can leave our own card on the server. Read it
+            // back without replacing an intervening edit.
+            Ok(Stored::Conflict { href: held }) => self.server_wins(id, &held.unwrap_or(href)),
+            Err(error) => self.refused(stored, error),
+        }
+    }
+
+    /// `error` ended the upload or the removal of `stored`. The connection,
+    /// the login or a rate limit failing ends the sync. A refusal is about
+    /// this card alone, and sending it again would not help: the server's
+    /// version comes back and an edit made here is kept beside it.
+    fn refused(&mut self, stored: &StoredContact, error: RemoteError) -> Result<(), Error> {
+        if !error.is_refusal() {
+            return Err(error.into());
+        }
+        let id = stored.contact.id;
+        log::warn!(
+            "account {}: the server refused the change to contact {id}: {error}",
+            self.account
+        );
+        match &stored.link {
+            Some(link) => self.server_wins(id, &link.href),
+            None => {
+                self.refused.push(id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Keeps the contacts the server refused to take as recovery copies on
+    /// this device. Runs once the book was read: a server that refuses
+    /// everything (a login without the right to contacts) fails there, and
+    /// what was made here then keeps waiting for it.
+    fn keep_refused(&mut self) -> Result<(), Error> {
+        for id in std::mem::take(&mut self.refused) {
+            let now = self.shared.clock.now();
+            let mut storage = self.shared.lock()?;
+            let Some(stored) = storage.contact(id)? else {
+                continue;
+            };
+            let uid = stored.contact.uid.clone();
+            let local = recovery_copy(stored, now)?;
+            storage.update_contact(&local)?;
+            // Only this device's groups can list a contact of this device.
+            rename_member(&mut *storage, &None, &uid, &local.contact.uid, now)?;
+            self.outcome.changed = true;
+            self.outcome.conflicted = true;
+        }
+        Ok(())
+    }
+
+    /// The server keeps `text` of `uploaded` at `href` as version `etag`;
+    /// all of it when `complete`, else the rest is still to upload.
     fn saved(
         &mut self,
         uploaded: &StoredContact,
         text: &str,
         href: &str,
         etag: Option<String>,
+        complete: bool,
     ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let Some(mut current) = storage.contact(uploaded.contact.id)? else {
             drop(storage);
             // A newly created card was removed here while its first upload
             // was in flight. Clean up only the exact version we wrote.
-            if uploaded.state == ContactState::Created
+            if uploaded.link.is_none()
                 && let Some(etag) = etag.filter(|etag| !etag.is_empty())
                 && let Err(error) = self.session.delete(href, &etag)
             {
@@ -363,18 +482,21 @@ impl Pass<'_> {
             return Ok(());
         };
         current.link = Some(self.link(href, etag));
-        current.contact.source = Some(self.source());
         if current.vcard.is_none() {
             current.vcard = Some(text.to_owned());
         }
         if current.state != ContactState::Deleted {
             // Edited again while it went up: that edit goes next time.
-            current.state = if current.vcard.as_deref() == Some(text) {
+            current.state = if complete && current.vcard.as_deref() == Some(text) {
                 ContactState::Clean
             } else {
                 ContactState::Modified
             };
         }
+        if let Some(uid) = self.session.uid_of(href) {
+            adopt_uid(&mut *storage, &mut current, uid, self.shared.clock.now())?;
+        }
+        current.contact.source = Some(self.source());
         storage.update_contact(&current)?;
         self.outcome.changed = true;
         Ok(())
@@ -597,6 +719,17 @@ impl Pass<'_> {
             state: ContactState::Clean,
         };
         absorb_collected(storage, &mut stored)?;
+        // The server's own groups come with its names for their members;
+        // the groups of this device have to follow.
+        if let Some(old) = &existing {
+            rename_member(
+                storage,
+                &None,
+                &old.contact.uid,
+                &stored.contact.uid,
+                self.shared.clock.now(),
+            )?;
+        }
         match existing {
             Some(old) if conflicted && old.state != ContactState::Deleted => {
                 let mut copy = recovery_copy(old, self.shared.clock.now())?;

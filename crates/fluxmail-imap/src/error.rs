@@ -59,7 +59,8 @@ pub(crate) fn from_connect(error: ConnectError) -> RemoteError {
 /// The error of a command the server did not answer `OK`; `None` for `OK`.
 /// `NO` and `BAD` leave the session usable. The response code of a `NO`
 /// (RFC 5530) says why: a missing permission and a full quota are errors of
-/// their own kind, and the other codes get a message that names the cause.
+/// their own kind, a server that cannot do it just now did nothing and may be
+/// asked again later, and the other codes get a message that names the cause.
 pub(crate) fn refusal(completion: &Completion) -> Option<RemoteError> {
     let text = &completion.text;
     match completion.status {
@@ -74,6 +75,10 @@ pub(crate) fn refusal(completion: &Completion) -> Option<RemoteError> {
                 Some("OVERQUOTA" | "LIMIT") => RemoteError::new(
                     RemoteErrorKind::OverQuota,
                     format!("the account's quota or a limit of the server is reached: {text}"),
+                ),
+                Some(name) if TEMPORARY_CODES.contains(&name) => RemoteError::new(
+                    RemoteErrorKind::Deferred,
+                    format!("the server cannot do this right now: {text}"),
                 ),
                 _ => match code.and_then(cause) {
                     Some(cause) => protocol(format!("{cause}: {text}")),
@@ -126,13 +131,34 @@ pub(crate) fn needs_mailbox(completion: &Completion) -> bool {
     completion.status == Status::No && code_name(completion) == Some("TRYCREATE")
 }
 
-/// The RFC 5530 response codes that say the server cannot log anyone in
-/// right now, whoever they are.
-const TEMPORARY_LOGIN_CODES: [&str; 4] = ["UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG"];
+/// The RFC 5530 response codes that blame the server's state of the moment
+/// (a backend that is down, a locked mailbox, a bug), not the command.
+const TEMPORARY_CODES: [&str; 3] = ["UNAVAILABLE", "INUSE", "SERVERBUG"];
+
+/// What servers say, in lowercase, when a login fails only because the
+/// account has too many connections open. Gmail sends it as an `ALERT` and
+/// others without any code, just like a wrong password, so only the words
+/// tell the two apart.
+const CONNECTION_LIMIT_TEXTS: [&str; 4] = [
+    "too many simultaneous connections",
+    "too many connections",
+    "too many open connections",
+    "maximum number of connections",
+];
+
+/// Whether a refused login names the limit of open connections as its cause.
+fn too_many_connections(completion: &Completion) -> bool {
+    let text = completion.text.to_ascii_lowercase();
+    matches!(code_name(completion), None | Some("ALERT"))
+        && CONNECTION_LIMIT_TEXTS
+            .iter()
+            .any(|limit| text.contains(limit))
+}
 
 /// A failure of `LOGIN` or `AUTHENTICATE`: a `NO` or `BAD` answer means the
-/// server did not take the credentials, unless its code says otherwise: the
-/// server cannot take any login now (a connection problem), or it will not
+/// server did not take the credentials, unless its code or text says
+/// otherwise: the server cannot take any login now, or not one more
+/// connection of this account (a connection problem), or it will not
 /// let this account in whatever it types (`AUTHORIZATIONFAILED`, an expired
 /// account, an administrator's block, a connection that is not private):
 /// new credentials do not help, so that is [`RemoteErrorKind::Denied`]
@@ -140,8 +166,11 @@ const TEMPORARY_LOGIN_CODES: [&str; 4] = ["UNAVAILABLE", "INUSE", "LIMIT", "SERV
 pub(crate) fn refused_login(completion: &Completion) -> RemoteError {
     let text = &completion.text;
     match code_name(completion) {
-        Some(name) if TEMPORARY_LOGIN_CODES.contains(&name) => {
+        Some(name) if name == "LIMIT" || TEMPORARY_CODES.contains(&name) => {
             no_connection(format!("the server cannot log anyone in right now: {text}"))
+        }
+        _ if too_many_connections(completion) => {
+            no_connection(format!("the account has too many connections open: {text}"))
         }
         Some("AUTHORIZATIONFAILED") => RemoteError::new(
             RemoteErrorKind::Denied,
@@ -208,6 +237,16 @@ mod code_tests {
         for code in ["OVERQUOTA", "LIMIT"] {
             let full = refusal(&no(code, "Mailbox full")).unwrap();
             assert_eq!(full.kind, RemoteErrorKind::OverQuota, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_cannot_do_it_now_is_asked_again_later() {
+        for code in ["UNAVAILABLE", "INUSE", "SERVERBUG"] {
+            let error = refusal(&no(code, "Mailbox locked")).unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Deferred, "{code}");
+            assert!(!error.is_refusal(), "{code}");
+            assert!(error.message.contains("Mailbox locked"), "{code}");
         }
     }
 
@@ -289,5 +328,32 @@ mod code_tests {
             .kind,
             RemoteErrorKind::Rejected
         );
+    }
+
+    #[test]
+    fn only_a_named_connection_limit_excuses_a_refused_login() {
+        let gmail = "Too many simultaneous connections. (Failure)";
+        let coded = no("ALERT", gmail);
+        let bare = Completion {
+            code: None,
+            ..no("", "Maximum number of connections from user+IP exceeded")
+        };
+        for limited in [coded, bare] {
+            let error = refused_login(&limited);
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{limited:?}");
+            assert!(error.message.contains(&limited.text), "{}", error.message);
+        }
+        for (code, text) in [
+            ("ALERT", "Invalid credentials (Failure)"),
+            ("ALERT", "Application-specific password required"),
+            ("ALERT", "Too many login failures"),
+            ("AUTHENTICATIONFAILED", gmail),
+        ] {
+            assert_eq!(
+                refused_login(&no(code, text)).kind,
+                RemoteErrorKind::Rejected,
+                "{code} {text}"
+            );
+        }
     }
 }

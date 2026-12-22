@@ -62,17 +62,34 @@ const IN_USE_WAIT: Duration = Duration::from_secs(60);
 /// server that did not announce its delay.
 const TEMPORARY_WAIT: Duration = Duration::from_secs(5 * 60);
 
+/// How RFC 1939 words the refusal of a sign-in whose credentials are right,
+/// but whose maildrop another session holds. Servers without response codes
+/// say it this way, often after a session that broke off.
+const LOCKED: [&str; 2] = ["unable to lock maildrop", "maildrop already locked"];
+
+/// What the server announced that tells how to read its refusals.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Announced {
+    /// `LOGIN-DELAY` (RFC 2449): the wait `[LOGIN-DELAY]` asks for.
+    pub(crate) login_delay: Option<Duration>,
+    /// `AUTH-RESP-CODE` (RFC 3206): every refusal that is about the
+    /// credentials carries `[AUTH]`.
+    pub(crate) auth_codes: bool,
+}
+
 /// The text of an `-ERR` answer as an error. `login` says the command was
 /// one of the sign-in: a refusal then means the credentials, unless a
-/// response code (RFC 3206) says otherwise. `login_delay` is what the
-/// server announced with `LOGIN-DELAY` (RFC 2449).
+/// response code (RFC 3206), the words of RFC 1939 for a locked maildrop or
+/// what the server `announced` say otherwise.
 ///
-/// - `[IN-USE]`, `[LOGIN-DELAY]` and `[SYS/TEMP]`: the server cannot serve
-///   anyone now, so retrying later may help (`Unreachable`, with the wait
-///   the code suggests: a minute, the announced delay, five minutes).
-/// - `[AUTH]` and any refusal of a sign-in command: `Rejected`.
+/// - `[IN-USE]` or a locked maildrop, `[LOGIN-DELAY]` and `[SYS/TEMP]`: the
+///   server cannot serve anyone now, so retrying later may help
+///   (`Unreachable`, with the wait that suggests: a minute, the announced
+///   delay, five minutes).
+/// - `[AUTH]`, and any other refusal of a sign-in command by a server that
+///   does not promise that code: `Rejected`.
 /// - Anything else, `[SYS/PERM]` included: `Protocol`.
-pub(crate) fn from_err(text: &str, login: bool, login_delay: Option<Duration>) -> RemoteError {
+pub(crate) fn from_err(text: &str, login: bool, announced: Announced) -> RemoteError {
     let message = if text.is_empty() {
         "the server answered -ERR".to_owned()
     } else {
@@ -82,17 +99,24 @@ pub(crate) fn from_err(text: &str, login: bool, login_delay: Option<Duration>) -
     let is = |name: &str| code.is_some_and(|code| code.eq_ignore_ascii_case(name));
     if is("SYS/PERM") {
         protocol(message)
-    } else if is("IN-USE") {
-        no_connection(message).with_retry_after(IN_USE_WAIT)
     } else if is("LOGIN-DELAY") {
-        no_connection(message).with_retry_after(login_delay.unwrap_or(TEMPORARY_WAIT))
+        no_connection(message).with_retry_after(announced.login_delay.unwrap_or(TEMPORARY_WAIT))
     } else if is("SYS/TEMP") {
         no_connection(message).with_retry_after(TEMPORARY_WAIT)
-    } else if is("AUTH") || login {
+    } else if is("AUTH") {
+        rejected(message)
+    } else if is("IN-USE") || (login && says_locked(text)) {
+        no_connection(message).with_retry_after(IN_USE_WAIT)
+    } else if login && !announced.auth_codes {
         rejected(message)
     } else {
         protocol(message)
     }
+}
+
+fn says_locked(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    LOCKED.iter().any(|words| text.contains(words))
 }
 
 /// The `[CODE]` an answer starts with, without the brackets.
@@ -106,7 +130,7 @@ mod tests {
     use super::*;
 
     fn kind(text: &str, login: bool) -> RemoteErrorKind {
-        from_err(text, login, None).kind
+        from_err(text, login, Announced::default()).kind
     }
 
     #[test]
@@ -133,7 +157,13 @@ mod tests {
 
     #[test]
     fn temporary_codes_say_how_long_to_wait() {
-        let wait = |text, delay| from_err(text, true, delay).retry_after;
+        let wait = |text, login_delay| {
+            let announced = Announced {
+                login_delay,
+                ..Announced::default()
+            };
+            from_err(text, true, announced).retry_after
+        };
         assert_eq!(wait("[IN-USE] locked", None), Some(IN_USE_WAIT));
         assert_eq!(wait("[SYS/TEMP] later", None), Some(TEMPORARY_WAIT));
         assert_eq!(wait("[LOGIN-DELAY] soon", None), Some(TEMPORARY_WAIT));
@@ -143,6 +173,41 @@ mod tests {
         assert_eq!(wait("[IN-USE] locked", announced), Some(IN_USE_WAIT));
         assert_eq!(wait("[AUTH] no", announced), None);
         assert_eq!(wait("[SYS/PERM] broken", announced), None);
+    }
+
+    #[test]
+    fn a_locked_maildrop_is_no_refusal_of_the_credentials() {
+        for text in [
+            "maildrop already locked",
+            "unable to lock maildrop",
+            "Unable to lock maildrop, try again",
+        ] {
+            let error = from_err(text, true, Announced::default());
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{text}");
+            assert_eq!(error.retry_after, Some(IN_USE_WAIT), "{text}");
+        }
+        // Other words about locks can be about the account.
+        assert_eq!(kind("account locked", true), RemoteErrorKind::Rejected);
+        // The code says what the refusal is about, whatever the words.
+        assert_eq!(
+            kind("[AUTH] unable to lock maildrop", true),
+            RemoteErrorKind::Rejected
+        );
+    }
+
+    #[test]
+    fn a_server_that_promises_auth_codes_means_the_credentials_only_with_one() {
+        let announced = Announced {
+            auth_codes: true,
+            ..Announced::default()
+        };
+        let kind = |text| from_err(text, true, announced).kind;
+        assert_eq!(kind("[AUTH] bad password"), RemoteErrorKind::Rejected);
+        assert_eq!(kind("internal error"), RemoteErrorKind::Protocol);
+        assert_eq!(
+            kind("maildrop already locked"),
+            RemoteErrorKind::Unreachable
+        );
     }
 
     #[test]

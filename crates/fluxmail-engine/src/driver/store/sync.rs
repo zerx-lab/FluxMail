@@ -1,13 +1,14 @@
 //! Folder discovery and checkpointed object deltas.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::ControlFlow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::{Bound, ControlFlow};
 
 use fluxmail_proto::{MailboxId, MailboxRole, MessageId, MessageSummary};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Protected, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
+    Protected, Round, Step, announce_mailboxes, announce_removals, announce_upserts, holds_labels,
+    label, protocol, rename_labels, throttled,
 };
 use crate::driver::unread;
 use crate::engine::{junk, notify};
@@ -21,10 +22,33 @@ use crate::{
 // Distinguish a locally wrapped reset checkpoint from an opaque server state.
 const RESET: &str = "\u{1}reset:";
 
+/// How many messages a folder's round asks for by id, at most, and how many
+/// of them at once.
+const CHECKS_PER_ROUND: usize = 500;
+const CHECKS_AT_ONCE: usize = 50;
+
+/// A folder that is being listed anew, or whose listing left messages out.
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Reset {
     pub(super) state: String,
+    /// The stored messages the listing did not name. That alone does not
+    /// make them deleted: it may have stopped before the end of the folder,
+    /// or passed over a message the server failed to give. Also those whose
+    /// state the server did not tell after it refused a change to them.
     stale: BTreeSet<MessageId>,
+    /// `state` is still an ordinary checkpoint. The folder is listed anew
+    /// once the changes since then are in, so that the mail among them
+    /// counts as new.
+    #[serde(default)]
+    catching_up: bool,
+    /// The listing is over and `state` is an ordinary checkpoint; what is
+    /// left of `stale` is asked for by id.
+    #[serde(default)]
+    listed: bool,
+    /// The last of `stale` asked for. The next question starts after it, so
+    /// that messages the server cannot answer for do not hold back the rest.
+    #[serde(default)]
+    asked: Option<MessageId>,
 }
 
 impl Reset {
@@ -42,7 +66,84 @@ impl Reset {
         }
     }
 
+    /// Has the next sync of `mailbox` list it anew: what is stored may
+    /// differ from the server in ways that no delta reports.
+    pub(super) fn relist(storage: &mut Locked<'_>, mailbox: MailboxId) -> Result<(), Error> {
+        let Some(state) = storage
+            .mailbox(mailbox)?
+            .and_then(|stored| stored.sync_state)
+        else {
+            return Ok(());
+        };
+        match Self::decode(Some(&state))? {
+            None => Self {
+                state,
+                catching_up: true,
+                ..Self::default()
+            }
+            .save(storage, mailbox),
+            Some(reset) if reset.catching_up => Ok(()),
+            // The new listing starts from every stored message again.
+            Some(reset) if reset.listed => Self {
+                state: reset.state,
+                catching_up: true,
+                ..Self::default()
+            }
+            .save(storage, mailbox),
+            Some(_) => {
+                storage.set_mailbox_sync_state(mailbox, None)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Has message `id` of `mailbox` asked for by id once the folder is next
+    /// synced, as those that a listing left out are.
+    pub(super) fn check(
+        storage: &mut Locked<'_>,
+        mailbox: MailboxId,
+        id: MessageId,
+    ) -> Result<(), Error> {
+        let Some(state) = storage
+            .mailbox(mailbox)?
+            .and_then(|stored| stored.sync_state)
+        else {
+            return Ok(());
+        };
+        let mut reset = match Self::decode(Some(&state))? {
+            None => Self {
+                state,
+                listed: true,
+                ..Self::default()
+            },
+            // The listing to come accounts for every message.
+            Some(reset) if reset.catching_up => return Ok(()),
+            Some(reset) => reset,
+        };
+        reset.stale.insert(id);
+        reset.save(storage, mailbox)
+    }
+
+    /// The next `limit` messages to ask for by id.
+    fn waiting(&self, limit: usize) -> Vec<MessageId> {
+        let after = self.asked.map_or(Bound::Unbounded, Bound::Excluded);
+        let before = self
+            .asked
+            .into_iter()
+            .flat_map(|asked| self.stale.range(..=asked));
+        self.stale
+            .range((after, Bound::Unbounded))
+            .chain(before)
+            .take(limit)
+            .copied()
+            .collect()
+    }
+
     pub(super) fn save(&self, storage: &mut Locked<'_>, mailbox: MailboxId) -> Result<(), Error> {
+        if self.listed && self.stale.is_empty() {
+            storage.set_mailbox_sync_state(mailbox, Some(&self.state))?;
+            return Ok(());
+        }
         let encoded = serde_json::to_string(self).map_err(StorageError::backend)?;
         storage.set_mailbox_sync_state(mailbox, Some(&format!("{RESET}{encoded}")))?;
         Ok(())
@@ -61,10 +162,11 @@ impl Round<'_, '_, '_> {
             .collect();
         let mut records = Vec::with_capacity(folders.len());
         for folder in &folders {
-            if queued
-                .iter()
-                .any(|(_, op)| matches!(op, Op::DeleteMailbox { remote } if remote == &folder.id))
-            {
+            // A deletion that was given up no longer hides its folder.
+            if queued.iter().any(|(entry, op)| {
+                !entry.discarded
+                    && matches!(op, Op::DeleteMailbox { remote, .. } if remote == &folder.id)
+            }) {
                 continue;
             }
             let parent = folder.parent.clone();
@@ -107,6 +209,22 @@ impl Round<'_, '_, '_> {
             }
             records.push(record);
         }
+        if holds_labels(&*storage, account)? {
+            // Messages name their labels in their keywords, and a label
+            // renamed elsewhere changes none of them on the server.
+            let renamed: Vec<_> = records
+                .iter()
+                .filter(|record| record.role == MailboxRole::Other)
+                .filter_map(|record| {
+                    let stored = existing
+                        .iter()
+                        .find(|stored| stored.remote == record.remote)?;
+                    let (was, now) = (label(&stored.mailbox.path), label(&record.path));
+                    (was != now).then_some((was, now))
+                })
+                .collect();
+            rename_labels(&mut storage, account, &renamed)?;
+        }
         records.extend(
             existing
                 .into_iter()
@@ -120,9 +238,10 @@ impl Round<'_, '_, '_> {
                     parent_remote: stored.parent_remote,
                 }),
         );
+        let mut changed = ops::restore_folders(&mut *storage, account, &queued, &records)?;
         let replaced = storage.replace_mailboxes(account, &records)?;
         announce_removals(&storage, replaced.removed);
-        let mut changed = replaced.changed;
+        changed |= replaced.changed;
         // Which folders belong to other users, and what the account may do
         // in them, as the server's listing says.
         let access: Vec<MailboxAccess> = folders
@@ -135,6 +254,14 @@ impl Round<'_, '_, '_> {
             })
             .collect();
         changed |= storage.set_mailbox_access(account, &access)?;
+        // The server counts a message in every folder it is in, whichever
+        // of them it was marked read or unread in here.
+        let unsent: HashMap<String, i64> = ops::unsent_reads(&*storage, account)?
+            .into_iter()
+            .filter_map(|(message, unread)| Some((message.remote_id?, unread)))
+            .collect();
+        let marked: Vec<String> = unsent.keys().cloned().collect();
+        let unsettled = ops::Unsettled::of(&*storage, &unsent, &queued)?;
         for stored in replaced.stored {
             let Some(folder) = by_remote.get(stored.remote.as_str()) else {
                 continue;
@@ -147,24 +274,20 @@ impl Round<'_, '_, '_> {
             {
                 changed |= storage.set_mailbox_color(id, folder.color.clone())?;
             }
-            let unread = folder.unread.min(folder.total);
-            if (stored.mailbox.total, stored.mailbox.unread) == (folder.total, unread) {
+            let Some((total_by, mut unread_by)) = unsettled.in_mailbox(id) else {
                 continue;
+            };
+            if !marked.is_empty() {
+                unread_by += storage
+                    .refs_by_remote(id, &marked)?
+                    .iter()
+                    .filter_map(|message| unsent.get(message.remote_id.as_deref()?))
+                    .sum::<i64>();
             }
-            let optimistic = queued.iter().any(|(_, op)| match op {
-                Op::Move { items, to, .. } => {
-                    *to == id || items.iter().any(|item| item.mailbox == id)
-                }
-                Op::Copy { to, .. } => *to == id,
-                Op::Delete { items } => items.iter().any(|item| item.mailbox == id),
-                Op::Expunge { mailbox, .. }
-                | Op::StoreExpunge { mailbox, .. }
-                | Op::MarkRead { mailbox, .. }
-                | Op::StoreMarkRead { mailbox, .. } => *mailbox == id,
-                _ => false,
-            });
-            if !optimistic {
-                changed |= storage.set_mailbox_counts(id, folder.total, unread)?;
+            let total = ops::shifted(folder.total, total_by);
+            let unread = ops::shifted(folder.unread.min(folder.total), unread_by).min(total);
+            if (stored.mailbox.total, stored.mailbox.unread) != (total, unread) {
+                changed |= storage.set_mailbox_counts(id, total, unread)?;
             }
         }
         if changed {
@@ -192,6 +315,7 @@ impl Round<'_, '_, '_> {
                 .map(|reset| reset.state.as_str())
                 .or(current.sync_state.as_deref());
             let fresh = state.is_none();
+            let catching_up = reset.as_ref().is_some_and(|reset| reset.catching_up);
             let response = self.driver.session.changes(&stored.remote, state, limit);
             let Some(delta) = self.accept(response)? else {
                 return Ok(ControlFlow::Continue(()));
@@ -218,16 +342,23 @@ impl Round<'_, '_, '_> {
                     })
                 })
                 .filter(|&older| older != current.has_older);
-            let baseline = fresh || delta.reset || reset.is_some();
+            let listing = reset
+                .as_ref()
+                .is_some_and(|reset| !reset.catching_up && !reset.listed);
+            let baseline = fresh || delta.reset || listing;
             // An unchanged poll needs neither a queue scan nor a write.
             if !baseline
+                && !catching_up
                 && !delta.more
                 && delta.upserted.is_empty()
                 && delta.removed.is_empty()
                 && state == Some(&delta.state)
                 && has_older.is_none()
             {
-                return page_error.map_or(Ok(ControlFlow::Continue(())), |error| Err(error.into()));
+                if let Some(error) = page_error {
+                    self.accept::<()>(Err(error))?;
+                }
+                return Ok(ControlFlow::Continue(()));
             }
             let mut storage = self.ctx.lock()?;
             let Some(latest) = storage.mailbox(mailbox)? else {
@@ -237,24 +368,22 @@ impl Round<'_, '_, '_> {
             if protected.emptying {
                 return Ok(ControlFlow::Continue(()));
             }
-            let reset = if delta.reset {
+            let reset = if fresh || delta.reset {
+                // Any page can be the last one before a disconnect: the
+                // listing resumes without announcing old mail as arrivals.
                 Some(Reset {
-                    state: String::new(),
                     stale: storage
                         .refs_in(mailbox, 1..=Uid::MAX)?
                         .into_iter()
-                        .filter(|item| !item.dirty && !protected.busy.contains(&item.id))
+                        .filter(|item| item.remote_id.is_some())
                         .map(|item| item.id)
                         .collect(),
+                    ..Reset::default()
                 })
-            } else if fresh && delta.more {
-                // A normal page can also be the last one before a disconnect.
-                // Resume the listing without announcing old mail as arrivals.
-                Some(Reset::default())
             } else {
                 reset
             };
-            let more = delta.more;
+            let more = delta.more || reset.as_ref().is_some_and(|reset| reset.catching_up);
             apply_delta(
                 &mut storage,
                 &latest,
@@ -265,13 +394,144 @@ impl Round<'_, '_, '_> {
                 (!baseline).then_some((self.ctx.shared, self.ctx.signals)),
             )?;
             if let Some(error) = page_error {
-                return Err(error.into());
+                // The state keeps what is left to read for the next round.
+                drop(storage);
+                self.accept::<()>(Err(error))?;
+                return Ok(ControlFlow::Continue(()));
             }
             if !more {
                 return Ok(ControlFlow::Continue(()));
             }
         }
     }
+
+    /// Asks the server for messages of `mailbox` that its last listing did
+    /// not name: those still there are updated, those that are not are
+    /// removed. The ones it gives no answer for wait for a later round.
+    pub(super) fn check_unlisted(&mut self, mailbox: MailboxId) -> Step {
+        let waiting = {
+            let storage = self.ctx.lock()?;
+            let state = storage
+                .mailbox(mailbox)?
+                .and_then(|stored| stored.sync_state);
+            Reset::decode(state.as_deref())?
+                .filter(|reset| reset.listed)
+                .map(|reset| reset.waiting(CHECKS_PER_ROUND))
+                .unwrap_or_default()
+        };
+        for ids in waiting.chunks(CHECKS_AT_ONCE) {
+            if self.pause() {
+                return Ok(ControlFlow::Break(()));
+            }
+            if self.check_by_id(mailbox, ids)?.is_break() {
+                break;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Settles those of `ids` the server answers for. Breaks when asking for
+    /// more is of no use in this round.
+    fn check_by_id(&mut self, mailbox: MailboxId, ids: &[MessageId]) -> Step {
+        let (folder, rows) = {
+            let storage = self.ctx.lock()?;
+            let Some(stored) = storage.mailbox(mailbox)? else {
+                return Ok(ControlFlow::Break(()));
+            };
+            let mut rows = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if let Some(remote) = remote_in(&storage, mailbox, id)? {
+                    rows.push((id, remote));
+                }
+            }
+            (stored.remote, rows)
+        };
+        let answers = if rows.is_empty() {
+            Vec::new()
+        } else {
+            let remote: Vec<_> = rows.iter().map(|(_, remote)| remote.as_str()).collect();
+            match self.driver.session.items(&folder, &remote) {
+                Ok(answers) => answers,
+                Err(error)
+                    if error.is_refusal()
+                        || throttled(&error)
+                        || error.kind == RemoteErrorKind::Deferred =>
+                {
+                    log::debug!(
+                        "account {}: messages left out of a listing stay unchecked: {error}",
+                        self.ctx.account
+                    );
+                    return Ok(ControlFlow::Break(()));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let mut storage = self.ctx.lock()?;
+        let Some(stored) = storage.mailbox(mailbox)? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        // Served requests may have changed the folder in the meantime.
+        let Some(mut reset) =
+            Reset::decode(stored.sync_state.as_deref())?.filter(|reset| reset.listed)
+        else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let protected = Protected::of(&*storage, &stored)?;
+        if protected.emptying {
+            return Ok(ControlFlow::Break(()));
+        }
+        let asked: HashSet<_> = rows.iter().map(|(id, _)| *id).collect();
+        reset.keep(ids.iter().copied().filter(|id| !asked.contains(id)));
+        let mut next = ControlFlow::Continue(());
+        let mut found = Vec::new();
+        let mut removed = Vec::new();
+        for ((id, remote), answer) in rows.into_iter().zip(answers) {
+            match answer {
+                Ok(Some(item)) => {
+                    reset.keep([id]);
+                    found.push(item);
+                }
+                // A queued operation still needs the row.
+                Ok(None) if protected.busy.contains(&id) => {}
+                Ok(None) => {
+                    reset.keep([id]);
+                    if remote_in(&storage, mailbox, id)?.as_ref() == Some(&remote) {
+                        removed.push(id);
+                    }
+                }
+                Err(error) => {
+                    log::debug!(
+                        "account {}: message {id} stays unchecked: {error}",
+                        self.ctx.account
+                    );
+                    if !error.is_refusal() && error.kind != RemoteErrorKind::Deferred {
+                        next = ControlFlow::Break(());
+                    }
+                }
+            }
+        }
+        reset.asked = ids.last().copied();
+        let updated = store_items(&mut storage, &stored, &protected, found)?;
+        announce_upserts(&storage, updated.changed);
+        if !removed.is_empty() {
+            storage.delete_messages(&removed)?;
+            announce_removals(&storage, removed);
+        }
+        reset.save(&mut storage, mailbox)?;
+        Ok(next)
+    }
+}
+
+/// The server's id of message `id` while it is in `mailbox`.
+fn remote_in(
+    storage: &Locked<'_>,
+    mailbox: MailboxId,
+    id: MessageId,
+) -> Result<Option<String>, StorageError> {
+    Ok(storage
+        .message_location(id)?
+        .filter(|location| location.mailbox == mailbox)
+        .and_then(|location| location.remote_id))
 }
 
 fn folder_path(
@@ -296,10 +556,10 @@ fn folder_path(
 }
 
 /// Applies a delta of `stored`'s folder; `news`: the shared state when the
-/// unread mail in it that is new here is news (the folder was synced
-/// before), which, for an inbox, is screened for junk and noted for the
-/// rules the engine runs itself, and, for a folder that announces its new
-/// mail, announced.
+/// unread mail that arrived in it is news (the folder was synced before),
+/// which, for an inbox, is screened for junk and noted for the rules the
+/// engine runs itself, and, for a folder that announces its new mail,
+/// announced.
 fn apply_delta(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
@@ -327,19 +587,6 @@ fn apply_delta(
         .collect();
     if let Some(rebuilding) = &mut reset {
         rebuilding.keep(hits.into_iter().chain(removed.iter().copied()));
-        if !delta.more && !rebuilding.stale.is_empty() {
-            removed.extend(
-                storage
-                    .refs_in(mailbox, 1..=Uid::MAX)?
-                    .into_iter()
-                    .filter(|item| {
-                        rebuilding.stale.contains(&item.id)
-                            && !item.dirty
-                            && !protected.busy.contains(&item.id)
-                    })
-                    .map(|item| item.id),
-            );
-        }
     }
     if !removed.is_empty() {
         storage.delete_messages(&removed)?;
@@ -354,8 +601,14 @@ fn apply_delta(
     }
     announce_upserts(storage, updated);
     if let Some((shared, signals)) = news.filter(|_| !fresh.is_empty()) {
+        let arrived: HashSet<MessageId> = storage
+            .refs_by_remote(mailbox, &delta.arrived)?
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        fresh.retain(|id| arrived.contains(id));
         let announces = notify::announces(&**storage, &stored.mailbox)?;
-        if announces || stored.mailbox.role == MailboxRole::Inbox {
+        if !fresh.is_empty() && (announces || stored.mailbox.role == MailboxRole::Inbox) {
             let fresh = junk::screen(shared, storage, stored.mailbox.account, fresh);
             signals.note_arrivals(&fresh);
             if announces {
@@ -366,11 +619,19 @@ fn apply_delta(
     if let Some(has_older) = has_older {
         storage.set_mailbox_has_older(mailbox, has_older)?;
     }
-    if let Some(mut rebuilding) = reset.filter(|_| delta.more) {
-        rebuilding.state = delta.state;
-        rebuilding.save(storage, mailbox)?;
-    } else if stored.sync_state.as_deref() != Some(&delta.state) {
-        storage.set_mailbox_sync_state(mailbox, Some(&delta.state))?;
+    match reset {
+        Some(reset) if reset.catching_up && !delta.more => {
+            storage.set_mailbox_sync_state(mailbox, None)?;
+        }
+        Some(mut reset) => {
+            reset.state = delta.state;
+            reset.listed |= !delta.more;
+            reset.save(storage, mailbox)?;
+        }
+        None if stored.sync_state.as_ref() != Some(&delta.state) => {
+            storage.set_mailbox_sync_state(mailbox, Some(&delta.state))?;
+        }
+        None => {}
     }
     Ok(())
 }
@@ -387,7 +648,8 @@ pub(super) struct Stored {
     pub(super) fresh: Vec<MessageId>,
 }
 
-/// Stores new items and keeps local flag changes.
+/// Stores new items and updates known ones, except where local edits have
+/// yet to reach the server or a queued operation is about to change them.
 pub(super) fn store_items(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
@@ -407,7 +669,6 @@ pub(super) fn store_items(
         .collect();
     let mut hits = Vec::with_capacity(items.len());
     let mut statuses = Vec::new();
-    let mut keywords = Vec::new();
     let mut focus = Vec::new();
     let mut attachments = Vec::new();
     let mut follow = Vec::new();
@@ -423,16 +684,23 @@ pub(super) fn store_items(
         {
             attachments.push((entry.id, has_files));
         }
-        if entry.dirty || protected.busy.contains(&entry.id) {
+        if protected.busy.contains(&entry.id) {
             continue;
         }
-        if entry.flags != item.flags {
-            statuses.push((entry.id, item.flags));
+        if protected.marking_read {
+            // What was changed after the folder was marked read has to be
+            // sent after it as well: until then the server's state, whatever
+            // it is, does not settle that change.
+            item.flags.seen = if protected.remarked.contains(&entry.id) {
+                !entry.flags.seen
+            } else {
+                item.flags.seen || entry.flags.seen
+            };
         }
         item.keywords.sort_unstable();
         item.keywords.dedup();
-        if entry.keywords != item.keywords {
-            keywords.push((entry.id, item.keywords));
+        if entry.dirty || entry.flags != item.flags || entry.keywords != item.keywords {
+            statuses.push((entry.id, item.flags, item.keywords));
         }
         if item.focused.is_some() && entry.focused != item.focused {
             focus.push((entry.id, item.focused));
@@ -448,10 +716,7 @@ pub(super) fn store_items(
         updated.extend(rows.into_iter().map(|row| (row.id, row)));
     };
     if !statuses.is_empty() {
-        record(storage.set_flags(&statuses, false)?);
-    }
-    if !keywords.is_empty() {
-        record(storage.set_keywords(&keywords, false)?);
+        record(storage.merge_flags(&statuses)?);
     }
     if !focus.is_empty() {
         record(storage.set_focused(&focus)?);

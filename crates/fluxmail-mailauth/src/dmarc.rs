@@ -3,9 +3,10 @@
 //! a public suffix domain's), and whether a passing DKIM signature or SPF
 //! result aligns with the `From` domain.
 //!
-//! SPF counts as the trusted `Authentication-Results` field of the account's
-//! own server reports it; when it reports none, as the check this crate made
-//! from the message's `Received` chain (see [`crate::spf`]).
+//! SPF counts as the topmost trusted `Authentication-Results` field with an
+//! SPF result reports it: a pass further down does not outvote it. When there
+//! is none, the check this crate made from the message's `Received` chain
+//! counts (see [`crate::spf`]).
 
 use std::collections::HashMap;
 
@@ -462,21 +463,16 @@ pub(crate) fn evaluate(
             }
         }
     }
-    let passed = reported
-        .iter()
-        .filter_map(|server| server.spf.as_ref())
-        .filter(|spf| spf.result == SpfVerdict::Pass)
-        .filter_map(|spf| spf.domain.as_deref())
-        .chain(
-            spf.filter(|check| check.result == SpfVerdict::Pass)
-                .map(|check| check.domain.as_str()),
-        );
-    for domain in passed {
+    let passed = match reported.iter().find_map(|server| server.spf.as_ref()) {
+        Some(spf) if spf.result == SpfVerdict::Pass => spf.domain.as_deref(),
+        Some(_) => None,
+        None => spf
+            .filter(|check| check.result == SpfVerdict::Pass)
+            .map(|check| check.domain.as_str()),
+    };
+    if let Some(domain) = passed {
         let outcome = aligned(&mut lookups, domain, &from, record.spf_alignment);
-        if remember(outcome) {
-            result.spf_aligned = true;
-            break;
-        }
+        result.spf_aligned = remember(outcome);
     }
     if result.dkim_aligned || result.spf_aligned {
         result.result = AuthVerdict::Pass;

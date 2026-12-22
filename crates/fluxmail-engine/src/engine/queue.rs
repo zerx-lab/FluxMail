@@ -4,7 +4,7 @@
 use fluxmail_proto::{OperationId, PendingOperation};
 
 use super::Engine;
-use crate::ops;
+use crate::ops::{self, Op};
 use crate::{Error, OpId};
 
 impl Engine {
@@ -24,7 +24,9 @@ impl Engine {
     /// what it did here the next time it replays the queue, instead of
     /// sending it. A change that is not queued (gone already, or given up
     /// before) is not found, and one that has not failed yet is still being
-    /// sent and stays.
+    /// sent and stays. A move to another account can be given up before
+    /// that: it holds messages of an account that may work while its own
+    /// cannot even log in, and then it is never attempted.
     pub(super) fn discard_operation(&self, id: OperationId) -> Result<(), Error> {
         let op = OpId(id.get());
         let mut storage = self.shared.lock()?;
@@ -39,7 +41,11 @@ impl Engine {
             if queued.discarded {
                 break;
             }
-            if queued.attempts == 0 {
+            let holds_originals = matches!(
+                Op::decode(&queued),
+                Some(Op::Append { sources, .. }) if !sources.is_empty()
+            );
+            if queued.attempts == 0 && !holds_originals {
                 return Err(Error::OperationNotFailed(id));
             }
             storage.discard_op(op)?;

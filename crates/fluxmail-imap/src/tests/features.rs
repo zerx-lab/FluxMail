@@ -330,6 +330,33 @@ mod qresync {
     }
 
     #[test]
+    fn news_of_the_mailbox_left_does_not_count_for_the_one_entered() {
+        let command = "SELECT \"INBOX\" (QRESYNC (3857529045 5))";
+        let reply = format!(
+            "* VANISHED 5\r\n* 9 EXISTS\r\n* 2 FETCH (UID 7 FLAGS (\\Seen))\r\n\
+* OK [CLOSED] Previous mailbox is now closed\r\n\
+* VANISHED (EARLIER) 11\r\n{}",
+            select_reply(2)
+        );
+        after_login_with(
+            "QRESYNC",
+            vec![enabled(), expect(command, &reply)],
+            |session| {
+                let known = QresyncState {
+                    uid_validity: 3_857_529_045,
+                    mod_seq: 5,
+                    known_uids: None,
+                };
+                let resync = session.select_qresync("INBOX", &known).unwrap();
+                let vanished: Vec<_> = resync.vanished.iter().cloned().flatten().collect();
+                assert_eq!(vanished, [11]);
+                assert!(resync.changed.is_empty(), "{:?}", resync.changed);
+                assert_eq!(resync.mailbox.exists, 2);
+            },
+        );
+    }
+
+    #[test]
     fn a_server_that_forgot_the_validity_answers_like_a_plain_select() {
         let command = "SELECT \"INBOX\" (QRESYNC (1 5))";
         after_login_with(
@@ -672,7 +699,8 @@ mod flags {
                 unchanged_since: Some(9000),
                 ..FlagUpdate::default()
             };
-            assert_eq!(session.store_flags(&[junk(5), junk(6)]).unwrap(), [6]);
+            let left = session.store_flags(&[junk(5), junk(6)]).unwrap();
+            assert_eq!(left.changed, [6]);
         });
     }
 
@@ -696,7 +724,8 @@ mod flags {
                 unchanged_since: Some(9000),
                 ..FlagUpdate::default()
             };
-            assert_eq!(session.store_flags(&[retag(5), retag(6)]).unwrap(), [6]);
+            let left = session.store_flags(&[retag(5), retag(6)]).unwrap();
+            assert_eq!(left.changed, [6]);
         });
     }
 
@@ -713,7 +742,7 @@ mod flags {
                 unchanged_since: Some(9000),
                 ..FlagUpdate::default()
             };
-            assert!(session.store_flags(&[update]).unwrap().is_empty());
+            assert!(session.store_flags(&[update]).unwrap().changed.is_empty());
         });
     }
 
@@ -906,6 +935,23 @@ mod bodies {
     }
 
     #[test]
+    fn a_flag_change_beside_the_content_does_not_replace_it() {
+        let flags = "* 1 FETCH (UID 104 FLAGS (\\Seen))\r\n";
+        let content = format!("* 1 FETCH (UID 104 BODY[1] {})\r\n", literal("aGVsbG8="));
+        for lines in [format!("{flags}{content}"), format!("{content}{flags}")] {
+            let steps = vec![expect(
+                "UID FETCH 104 (BODY.PEEK[1])",
+                &format!("{lines}<TAG> OK Fetch completed\r\n"),
+            )];
+            after_login(steps, |session| {
+                let text = part("1", "text/plain", PartEncoding::Base64);
+                let contents = session.fetch_sections(104, &[&text]).unwrap();
+                assert_eq!(contents, [Some(b"hello".to_vec())], "{lines}");
+            });
+        }
+    }
+
+    #[test]
     fn without_binary_the_content_is_decoded_here() {
         let steps = vec![expect(
             "UID FETCH 104 (BODY.PEEK[1] BODY.PEEK[2.1])",
@@ -1009,12 +1055,8 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
                 remove_keywords: vec!["Old".to_owned()],
                 ..FlagUpdate::default()
             };
-            assert!(
-                session
-                    .store_flags(&[update(101), update(102)])
-                    .unwrap()
-                    .is_empty()
-            );
+            let left = session.store_flags(&[update(101), update(102)]).unwrap();
+            assert!(left.changed.is_empty() && left.failed.is_empty());
         });
     }
 
@@ -2061,6 +2103,25 @@ mod part_ranges {
     }
 
     #[test]
+    fn a_flag_change_beside_a_range_is_not_its_end() {
+        let flags = "* 1 FETCH (UID 104 FLAGS (\\Seen))\r\n";
+        let range = "UID FETCH 104 (BINARY.PEEK[2]<6.5>)";
+        let steps = vec![
+            expect(range, &format!("{flags}{}", fetched("2", 6, "world"))),
+            // Only the flags: the message went before its content was read.
+            expect(range, &format!("{flags}<TAG> OK Fetch completed\r\n")),
+        ];
+        after_login_with("BINARY", steps, |session| {
+            let pdf = part("2", "application/pdf", PartEncoding::Base64);
+            assert_eq!(
+                session.fetch_section_range(104, &pdf, 6, 5).unwrap(),
+                Some(b"world".to_vec())
+            );
+            assert_eq!(session.fetch_section_range(104, &pdf, 6, 5).unwrap(), None);
+        });
+    }
+
+    #[test]
     fn a_part_in_no_encoding_is_cut_by_body_peek_even_with_binary() {
         let steps = vec![expect(
             "UID FETCH 104 (BODY.PEEK[1]<2.3>)",
@@ -2338,6 +2399,51 @@ mod shared_mailboxes {
     }
 
     #[test]
+    fn what_the_list_carries_finds_mailboxes_by_the_name_the_server_sent() {
+        let sent = "Shared/&XfJT0ZAB-";
+        let listing = format!(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+* METADATA \"Inbox\" (/private/vendor/fluxmail/color \"ink,paper\")\r\n\
+* LIST (\\HasNoChildren) \"/\" \"{sent}\"\r\n\
+* MYRIGHTS \"{sent}\" lr\r\n\
+* METADATA \"{sent}\" (/private/vendor/fluxmail/color \"ink,sand\")\r\n\
+<TAG> OK List completed\r\n"
+        );
+        let steps = vec![
+            expect(
+                "LIST \"\" \"*\" RETURN (SUBSCRIBED METADATA (/private/vendor/fluxmail/color \
+/private/color) MYRIGHTS)",
+                &listing,
+            ),
+            refused_status("\"INBOX\""),
+            refused_status(&format!("\"{sent}\"")),
+            expect("NAMESPACE", NAMESPACES),
+        ];
+        after_login_with(
+            "LIST-EXTENDED NAMESPACE ACL METADATA LIST-METADATA LIST-MYRIGHTS",
+            steps,
+            |session| {
+                let mailboxes = session.list().unwrap();
+                let background = |remote| {
+                    let color = named(&mailboxes, remote).color.as_ref();
+                    color.map(|color| color.background.as_str())
+                };
+                assert_eq!(background("INBOX"), Some("paper"));
+                assert_eq!(background(sent), Some("sand"));
+                let sent = named(&mailboxes, sent);
+                assert_eq!(sent.path, ["Shared", "已发送"]);
+                assert_eq!(
+                    sent.rights,
+                    Some(MailboxRights {
+                        read: true,
+                        ..MailboxRights::default()
+                    })
+                );
+            },
+        );
+    }
+
+    #[test]
     fn the_list_itself_carries_colors_and_rights_where_the_server_can() {
         let listing = "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
 * METADATA \"INBOX\" (/private/vendor/fluxmail/color \"#ffffff,#336699\")\r\n\
@@ -2532,14 +2638,15 @@ mod multisearch {
     #[test]
     fn one_command_searches_every_mailbox_and_names_the_hits_by_mailbox() {
         let steps = vec![expect(
-            "ESEARCH IN (\"INBOX\" \"Archive\" \"Empty\") RETURN (ALL) SUBJECT \"invoice\"",
+            "ESEARCH IN (mailboxes (\"INBOX\" \"&XfJT0ZAB-\" \"Empty\")) RETURN (ALL) \
+SUBJECT \"invoice\"",
             "* ESEARCH (TAG \"a1\" MAILBOX \"INBOX\" UIDVALIDITY 7) UID ALL 4,6:8\r\n\
-* ESEARCH (TAG \"a1\" MAILBOX \"Archive\" UIDVALIDITY 9) UID ALL 3:4\r\n\
+* ESEARCH (TAG \"a1\" MAILBOX \"&XfJT0ZAB-\" UIDVALIDITY 9) UID ALL 3:4\r\n\
 * ESEARCH (TAG \"a1\" MAILBOX \"Empty\" UIDVALIDITY 2) UID\r\n\
 <TAG> OK Search completed\r\n",
         )];
         after_login_with("ESEARCH MULTISEARCH", steps, |session| {
-            let names: Vec<String> = ["INBOX", "Archive", "Empty"].map(str::to_owned).into();
+            let names: Vec<String> = ["INBOX", "&XfJT0ZAB-", "Empty"].map(str::to_owned).into();
             let hits = session
                 .search_mailboxes(&names, &criteria(), 3)
                 .unwrap()
@@ -2561,7 +2668,7 @@ mod multisearch {
                     hits[1].uid_validity,
                     hits[1].uids.clone()
                 ),
-                ("Archive", 9, vec![3, 4])
+                ("&XfJT0ZAB-", 9, vec![3, 4])
             );
         });
     }

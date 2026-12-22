@@ -241,6 +241,35 @@ fn a_snooze_follows_the_message_to_another_folder() {
 }
 
 #[test]
+fn a_snooze_that_ends_in_the_trash_or_junk_folder_brings_no_news() {
+    for (folder, role) in [("Trash", MailboxRole::Trash), ("Junk", MailboxRole::Junk)] {
+        let fx = server();
+        fx.server.add_mailbox(folder, Some(role));
+        fx.server.deliver("INBOX", "Newsletter", seen());
+        let rig = Rig::new(fx);
+        let newsletter = rig.id_of(rig.mailbox("INBOX").id, "Newsletter");
+        let until = rig.fx.clock.now() + 600;
+        snooze(&rig, &[newsletter], Some(until));
+        rig.engine
+            .execute(Command::MoveMessages {
+                messages: vec![newsletter],
+                to: rig.mailbox(folder).id,
+            })
+            .unwrap();
+        rig.sync();
+
+        rig.drain();
+        rig.fx.clock.set(until);
+        assert_eq!(round(&rig.engine.shared).unwrap(), None);
+
+        assert!(new_mail(&rig.drain()).is_empty(), "{folder}");
+        let stored = rig.stored(newsletter);
+        assert_eq!(stored.snoozed_until, None, "{folder}");
+        assert!(stored.flags.seen, "{folder}");
+    }
+}
+
+#[test]
 fn a_snooze_goes_with_the_message_when_it_is_deleted() {
     let (rig, [_, invoice, _]) = inbox_of_three();
     snooze(&rig, &[invoice], Some(rig.fx.clock.now() + 3600));

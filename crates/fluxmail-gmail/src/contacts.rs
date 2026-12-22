@@ -24,7 +24,8 @@
 //!   just before, so a contact somebody else changed meanwhile is a
 //!   conflict, Google's `FAILED_PRECONDITION`), `deleteContact`; a picture
 //!   goes through `updateContactPhoto`. A group's members change through
-//!   `members:modify`.
+//!   `members:modify`. When only the later request fails, what the first
+//!   one wrote is reported as a partial save.
 //! - **Permission**: a Google grant made before FluxMail asked for contacts
 //!   has no `contacts` scope. Google refuses it (403
 //!   `ACCESS_TOKEN_SCOPE_INSUFFICIENT`); the session reports that as
@@ -549,18 +550,24 @@ impl ContactSession {
                 )?;
                 let name = resource_name(&created)
                     .ok_or_else(|| protocol("Google created a contact without a name"))?;
-                let photo = self.write_photo(name, None, wanted.photo.as_ref())?;
-                Ok(Stored::Saved {
-                    href: Some(name.to_owned()),
-                    etag: photo.or_else(|| etag_of(&created)),
+                let href = Some(name.to_owned());
+                let etag = etag_of(&created);
+                // The contact exists from here on. An error alone would hide
+                // its name from the engine, which would then create it again.
+                Ok(match self.write_photo(name, None, wanted.photo.as_ref()) {
+                    Ok(photo) => Stored::Saved {
+                        href,
+                        etag: photo.or(etag),
+                    },
+                    Err(error) => Stored::Partial { href, etag, error },
                 })
             }
             Condition::Match(expected) => {
                 let Some(current) = self.person(href)? else {
-                    return Ok(Stored::Conflict);
+                    return Ok(Stored::Conflict { href: None });
                 };
                 if etag_of(&current).as_deref() != Some(expected.as_str()) {
-                    return Ok(Stored::Conflict);
+                    return Ok(Stored::Conflict { href: None });
                 }
                 let mut etag = etag_of(&current);
                 let patch = person::patch(&current, wanted);
@@ -588,16 +595,25 @@ impl ContactSession {
                         self.http
                             .exchange(Method::PATCH, &path, Some(&Value::Object(body)))?;
                     if conflicting(&answer) {
-                        return Ok(Stored::Conflict);
+                        return Ok(Stored::Conflict { href: None });
                     }
                     let written: Value = checked(answer)?.json()?;
                     etag = etag_of(&written).or(etag);
                 }
-                let photo = self.write_photo(href, photo_url(&current), wanted.photo.as_ref())?;
-                Ok(Stored::Saved {
-                    href: None,
-                    etag: photo.or(etag),
-                })
+                match self.write_photo(href, photo_url(&current), wanted.photo.as_ref()) {
+                    Ok(photo) => Ok(Stored::Saved {
+                        href: None,
+                        etag: photo.or(etag),
+                    }),
+                    // The fields went up and changed the tag. Without the
+                    // new one the next upload would conflict with this one.
+                    Err(error) if !patch.mask.is_empty() => Ok(Stored::Partial {
+                        href: None,
+                        etag,
+                        error,
+                    }),
+                    Err(error) => Err(error),
+                }
             }
         }
     }
@@ -641,7 +657,8 @@ impl ContactSession {
         condition: &Condition,
     ) -> Result<Stored, RemoteError> {
         // A member that is not a contact of this account (one made here and
-        // not uploaded yet) joins once it has a name.
+        // not uploaded yet) joins once it has a name: the engine then puts
+        // the name in the group and uploads it again.
         let wanted: Vec<&String> = members
             .iter()
             .filter(|key| key.starts_with("people/"))
@@ -654,19 +671,31 @@ impl ContactSession {
                     Some(&json!({ "contactGroup": { "name": name } })),
                 )?;
                 let add: Vec<String> = wanted.into_iter().cloned().collect();
-                self.modify_members(&created.resource_name, &add, &[])?;
-                let group = self.group(&created.resource_name)?;
-                Ok(Stored::Saved {
-                    etag: group.map(|group| group.tag()),
-                    href: Some(created.resource_name),
+                // The group exists from here on. An error alone would hide
+                // its name from the engine, which would then create it again.
+                let joined = self.modify_members(&created.resource_name, &add, &[]);
+                // Read even when that failed: some members may have joined,
+                // and the next upload has to name the tag they made.
+                let group = self.group(&created.resource_name).unwrap_or_else(|error| {
+                    log::warn!(
+                        "Google contacts: cannot read {} after creating it: {error}",
+                        created.resource_name
+                    );
+                    None
+                });
+                let etag = Some(group.as_ref().unwrap_or(&created).tag());
+                let href = Some(created.resource_name);
+                Ok(match joined {
+                    Ok(()) => Stored::Saved { href, etag },
+                    Err(error) => Stored::Partial { href, etag, error },
                 })
             }
             Condition::Match(expected) => {
-                let Some(current) = self.group(href)? else {
-                    return Ok(Stored::Conflict);
+                let Some(mut current) = self.group(href)? else {
+                    return Ok(Stored::Conflict { href: None });
                 };
                 if current.tag() != *expected {
-                    return Ok(Stored::Conflict);
+                    return Ok(Stored::Conflict { href: None });
                 }
                 if current.name != name {
                     let answer = self.http.exchange(
@@ -678,9 +707,10 @@ impl ContactSession {
                         })),
                     )?;
                     if conflicting(&answer) {
-                        return Ok(Stored::Conflict);
+                        return Ok(Stored::Conflict { href: None });
                     }
-                    checked(answer)?;
+                    let renamed: Group = checked(answer)?.json()?;
+                    current.etag = renamed.etag;
                 }
                 let add: Vec<String> = wanted
                     .iter()
@@ -698,11 +728,30 @@ impl ContactSession {
                     .filter(|member| !wanted.contains(&&member_key(member)))
                     .cloned()
                     .collect();
-                self.modify_members(href, &add, &remove)?;
-                Ok(Stored::Saved {
-                    href: None,
-                    etag: self.group(href)?.map(|group| group.tag()),
-                })
+                let modified = self.modify_members(href, &add, &remove);
+                let group = self.group(href);
+                match (modified, group) {
+                    // The write went through. Without its tag the engine
+                    // reads the group again.
+                    (Ok(()), group) => Ok(Stored::Saved {
+                        href: None,
+                        etag: group.ok().flatten().map(|group| group.tag()),
+                    }),
+                    (Err(error), group) => {
+                        // The name, or some of the members, may have been
+                        // written: the tag tells.
+                        let tag = group.ok().flatten().unwrap_or(current).tag();
+                        if tag == *expected {
+                            Err(error)
+                        } else {
+                            Ok(Stored::Partial {
+                                href: None,
+                                etag: Some(tag),
+                                error,
+                            })
+                        }
+                    }
+                }
             }
         }
     }
@@ -815,6 +864,11 @@ impl AddressBookSession for ContactSession {
             cards.extend(self.card(&Held::Group(group))?);
         }
         Ok(cards)
+    }
+
+    /// A resource's name is its card's `UID` (see [`ContactSession::card`]).
+    fn uid_of(&self, href: &str) -> Option<String> {
+        Some(href.to_owned())
     }
 
     fn put(

@@ -355,7 +355,9 @@ pub(crate) trait Driver: Serve + Send {
     /// then brings the stored mailboxes and messages in step with the
     /// server, announcing each step. Calls `between` before each step that
     /// talks to the server. A request the server refuses fails only the
-    /// step; the round goes on and returns the first such error at its end.
+    /// step; the round goes on. A driver with
+    /// [`take_refusal`](Self::take_refusal) then succeeds and keeps the
+    /// first such error there, any other returns it at the round's end.
     fn sync(
         &mut self,
         ctx: &Ctx<'_>,
@@ -392,6 +394,20 @@ pub(crate) trait Driver: Serve + Send {
     /// and request.
     fn take_alerts(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Whether, since the last call, the sync began to go on without
+    /// messages the server keeps failing to provide. The worker announces
+    /// it as [`Event::MailIncomplete`].
+    fn take_incomplete(&mut self) -> bool {
+        false
+    }
+
+    /// Takes the first request the server refused in the last round, when
+    /// the round completed all the same: everything else is in step, so the
+    /// worker goes on as after any success and only shows the refusal.
+    fn take_refusal(&mut self) -> Option<RemoteError> {
+        None
     }
 
     /// Ends the connection politely.

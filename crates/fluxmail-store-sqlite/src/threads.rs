@@ -8,9 +8,9 @@
 //!
 //! The subject links file a reply that lost its headers: a reply (a subject
 //! with a marker) joins the nearest earlier message of its base subject
-//! within [`SUBJECT_WINDOW`], and every later reply of that subject within
-//! the window joins it. Two plain messages of one title are never joined by
-//! it.
+//! within [`SUBJECT_WINDOW`], also when that one is stored after it. Two
+//! plain messages of one title are never joined by it, so a reply stays with
+//! the message it joined when a nearer one is stored later.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -121,15 +121,19 @@ pub(crate) fn linked(
                 threads.insert(column::<i64>(row, "thread")?);
             }
         }
-        // ...and the replies that came before it was stored, within the
-        // window after it, join it.
-        let rows = query(
+        // ...and the first reply after it, stored before it, joins it, if that
+        // one had nothing else to join. The replies after that one are linked
+        // to it already. Replies are asked for alone: of the many messages an
+        // automatic sender gives one title none is a reply, and then no other
+        // row is read.
+        let next = query(
             db,
             &format!(
-                "SELECT DISTINCT m.thread AS thread
+                "SELECT m.thread AS thread, m.date AS date
                  FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
                  WHERE l.account_id = ? AND l.message_id IS NOT ? AND l.kind = {}
-                   AND l.link = ? AND m.date >= ? AND m.date <= ?",
+                   AND l.link = ? AND m.date >= ? AND m.date <= ?
+                 ORDER BY m.date, m.id LIMIT 1",
                 message_link::SUBJECT_REPLY
             ),
             vec![
@@ -140,8 +144,34 @@ pub(crate) fn linked(
                 date.saturating_add(SUBJECT_WINDOW).into(),
             ],
         )?;
-        for row in &rows {
-            threads.insert(column::<i64>(row, "thread")?);
+        for row in &next {
+            let replied = column::<i64>(row, "date")?;
+            // What the reply could join: any message of the subject before it
+            // in its window, or a plain one of the same date.
+            let joined = query(
+                db,
+                &format!(
+                    "SELECT m.id AS id
+                     FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
+                     WHERE l.account_id = ? AND l.message_id IS NOT ? AND l.kind IN ({plain}, {reply})
+                       AND l.link = ? AND m.date >= ?
+                       AND (m.date < ? OR (m.date = ? AND l.kind = {plain}))
+                     LIMIT 1",
+                    plain = message_link::SUBJECT_PLAIN,
+                    reply = message_link::SUBJECT_REPLY
+                ),
+                vec![
+                    account.into(),
+                    except.into(),
+                    key.base.as_str().into(),
+                    replied.saturating_sub(SUBJECT_WINDOW).into(),
+                    replied.into(),
+                    replied.into(),
+                ],
+            )?;
+            if joined.is_empty() {
+                threads.insert(column::<i64>(row, "thread")?);
+            }
         }
     }
     Ok(threads)
@@ -381,4 +411,90 @@ pub(crate) fn thread(
         .all(db)
         .map_err(backend)?;
     rows.into_iter().map(SummaryRow::into_summary).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_engine::{MailboxRecord, NewMessage, Storage as _};
+    use fluxmail_proto::{EmailAddress, NewAccount};
+
+    use super::*;
+    use crate::SqliteStorage;
+
+    /// For each message, stored one by one, the first of them in its thread.
+    fn threads(messages: &[(&str, i64)]) -> Vec<usize> {
+        let mut storage = SqliteStorage::open_in_memory().unwrap();
+        let account = storage
+            .insert_account(&NewAccount {
+                display_name: String::new(),
+                address: EmailAddress::parse("ada@example.com").unwrap(),
+            })
+            .unwrap()
+            .id;
+        let inbox = storage
+            .replace_mailboxes(
+                account,
+                &[MailboxRecord {
+                    remote: "INBOX".to_owned(),
+                    path: vec!["INBOX".to_owned()],
+                    role: MailboxRole::Inbox,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                }],
+            )
+            .unwrap()
+            .stored[0]
+            .mailbox
+            .id;
+        let mut ids = Vec::new();
+        for (uid, (subject, day)) in (1..).zip(messages) {
+            let new = NewMessage {
+                uid,
+                subject: (*subject).to_owned(),
+                date: day * 24 * 60 * 60,
+                ..NewMessage::default()
+            };
+            ids.push(storage.insert_messages(inbox, vec![new]).unwrap().added[0].id);
+        }
+        let stored = storage.summaries(&ids).unwrap();
+        let thread_of = |id: &MessageId| {
+            stored
+                .iter()
+                .find(|summary| summary.id == *id)
+                .unwrap()
+                .thread
+        };
+        ids.iter()
+            .map(|id| {
+                ids.iter()
+                    .position(|first| thread_of(first) == thread_of(id))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_threads_with_a_message_stored_after_it_only_if_it_had_none() {
+        const PLAIN: &str = "Build failed";
+        const REPLY: &str = "Re: Build failed";
+        for (messages, expected) in [
+            // No reply at all.
+            (&[(PLAIN, 5), (PLAIN, 4), (PLAIN, 6)][..], &[0, 1, 2][..]),
+            // The first plain message before the reply takes it.
+            (&[(REPLY, 8), (PLAIN, 7), (PLAIN, 6)], &[0, 0, 2]),
+            // Of the same date too.
+            (&[(REPLY, 8), (PLAIN, 8), (PLAIN, 8)], &[0, 0, 2]),
+            (&[(PLAIN, 8), (REPLY, 8), (PLAIN, 8)], &[0, 0, 2]),
+            // A later one does not.
+            (&[(REPLY, 8), (PLAIN, 9)], &[0, 1]),
+            // The replies after the first are its already.
+            (&[(REPLY, 8), (REPLY, 9), (PLAIN, 7)], &[0, 0, 0]),
+            (&[(REPLY, 8), (PLAIN, 3), (REPLY, 5)], &[0, 0, 0]),
+            // Outside the window, and just inside it.
+            (&[(REPLY, 31), (PLAIN, 0), (PLAIN, 1)], &[0, 1, 0]),
+        ] {
+            assert_eq!(threads(messages), expected, "{messages:?}");
+        }
+    }
 }

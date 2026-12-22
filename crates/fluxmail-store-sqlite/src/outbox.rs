@@ -1,9 +1,11 @@
 //! The outbox: messages waiting to be sent or stored as drafts, with the raw
 //! MIME they go out as.
 
+use std::collections::HashMap;
+
 use fluxmail_engine::{
-    DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, OutboxPhase, Schedule,
-    StorageError, StoredPart,
+    CopyState, DsnNotify, DsnRequest, DsnReturn, Envelope, Filing, HiddenCopy, NewCopy, NewOutbox,
+    OutboxEntry, OutboxPhase, Schedule, StorageError, StoredPart, accepted, undelivered,
 };
 use fluxmail_proto::{
     AccountId, ComposeId, DeliverBy, MessageId, OutboxId, OutboxItem, OutboxState, Priority,
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::convert::{Refused, decode, encode};
 use crate::db::{backend, write};
-use crate::entity::{account, outbox};
+use crate::entity::{account, outbox, outbox_copy};
 
 /// The envelope and engine-only checkpoints, kept together in one JSON value.
 #[derive(Serialize, Deserialize)]
@@ -40,6 +42,10 @@ struct EnvelopeRow {
     schedule: Option<Schedule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stored_parts: Vec<StoredPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filing: Option<Filing>,
+    #[serde(default)]
+    uncertain: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +90,8 @@ fn envelope_text(
         receipt_for,
         phase,
         schedule,
+        filing: None,
+        uncertain: false,
         dsn: envelope.dsn.map(|dsn| DsnRow {
             notify: match dsn.notify {
                 DsnNotify::Never => NotifyRow::Never,
@@ -169,8 +177,16 @@ struct Row {
 }
 
 impl Row {
-    fn into_entry(self) -> Result<OutboxEntry, StorageError> {
+    /// The entry with its copies read from the database.
+    fn load(self, db: &impl ConnectionTrait) -> Result<OutboxEntry, StorageError> {
+        let copies = copies(db, Some(self.id))?.remove(&self.id);
+        self.into_entry(copies.unwrap_or_default())
+    }
+
+    fn into_entry(self, copies: Vec<HiddenCopy>) -> Result<OutboxEntry, StorageError> {
         let mut envelope: EnvelopeRow = decode(&self.envelope)?;
+        let state = decode(&self.state)?;
+        let kind = decode(&self.kind)?;
         Ok(OutboxEntry {
             item: {
                 let (undo, scheduled) = envelope.phase.show(envelope.schedule);
@@ -178,25 +194,61 @@ impl Row {
                     id: OutboxId::new(self.id),
                     compose: compose_from_db(self.compose),
                     account: AccountId::new(self.account_id),
-                    kind: decode(&self.kind)?,
+                    kind,
                     subject: self.subject,
                     to: decode(&self.recipients)?,
                     queued_at: self.queued_at,
-                    state: decode(&self.state)?,
+                    accepted: accepted(kind, &envelope.phase, &copies),
+                    undelivered: undelivered(&copies, &state),
+                    state,
                     undo,
                     scheduled,
                 }
             },
             receipt_for: envelope.receipt_for,
             schedule: envelope.schedule,
+            filing: envelope.filing,
+            uncertain: envelope.uncertain,
             phase: std::mem::take(&mut envelope.phase),
             envelope: envelope.into_envelope(),
             replaces: self.replaces.map(MessageId::new),
             reply_of: self.reply_of.map(MessageId::new),
             forward_of: self.forward_of.map(MessageId::new),
             attempts: self.attempts,
+            copies,
         })
     }
+}
+
+/// The copies of the entry `id`, or of every entry, by entry and in the
+/// order they were queued in, without their raw bytes.
+fn copies(
+    db: &impl ConnectionTrait,
+    id: Option<i64>,
+) -> Result<HashMap<i64, Vec<HiddenCopy>>, StorageError> {
+    use outbox_copy::Column;
+
+    let mut query = outbox_copy::Entity::find().select_only().columns([
+        Column::OutboxId,
+        Column::Recipient,
+        Column::State,
+    ]);
+    if let Some(id) = id {
+        query = query.filter(Column::OutboxId.eq(id));
+    }
+    let mut found: HashMap<i64, Vec<HiddenCopy>> = HashMap::new();
+    for (entry, recipient, state) in query
+        .order_by_asc(Column::Id)
+        .into_tuple::<(i64, String, String)>()
+        .all(db)
+        .map_err(backend)?
+    {
+        found.entry(entry).or_default().push(HiddenCopy {
+            recipient,
+            state: decode(&state)?,
+        });
+    }
+    Ok(found)
 }
 
 fn select() -> Select<outbox::Entity> {
@@ -222,6 +274,7 @@ fn select() -> Select<outbox::Entity> {
 pub(crate) fn enqueue(
     db: &DatabaseConnection,
     new: NewOutbox,
+    copies: Vec<NewCopy>,
 ) -> Result<OutboxEntry, StorageError> {
     write(db, |txn| {
         let known = account::Entity::find_by_id(new.account.get())
@@ -249,6 +302,22 @@ pub(crate) fn enqueue(
         }
         .insert(txn)
         .map_err(backend)?;
+        let mut hidden = Vec::with_capacity(copies.len());
+        for copy in copies {
+            outbox_copy::Entity::insert(outbox_copy::ActiveModel {
+                outbox_id: Set(row.id),
+                recipient: Set(copy.recipient.clone()),
+                state: Set(encode(&CopyState::Waiting)?),
+                raw: Set(copy.raw),
+                ..Default::default()
+            })
+            .exec(txn)
+            .map_err(backend)?;
+            hidden.push(HiddenCopy {
+                recipient: copy.recipient,
+                state: CopyState::Waiting,
+            });
+        }
         Row {
             id: row.id,
             compose: row.compose,
@@ -264,7 +333,7 @@ pub(crate) fn enqueue(
             state: row.state,
             attempts: row.attempts,
         }
-        .into_entry()
+        .into_entry(hidden)
     })
 }
 
@@ -276,14 +345,21 @@ pub(crate) fn list(
     if let Some(account) = account {
         query = query.filter(outbox::Column::AccountId.eq(account.get()));
     }
-    query
+    let rows = query
         .order_by_asc(outbox::Column::QueuedAt)
         .order_by_asc(outbox::Column::Id)
         .into_model::<Row>()
         .all(db)
-        .map_err(backend)?
-        .into_iter()
-        .map(Row::into_entry)
+        .map_err(backend)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut copies = copies(db, None)?;
+    rows.into_iter()
+        .map(|row| {
+            let copies = copies.remove(&row.id).unwrap_or_default();
+            row.into_entry(copies)
+        })
         .collect()
 }
 
@@ -296,8 +372,49 @@ pub(crate) fn get(
         .into_model::<Row>()
         .one(db)
         .map_err(backend)?
-        .map(Row::into_entry)
+        .map(|row| row.load(db))
         .transpose()
+}
+
+pub(crate) fn copy_raw(
+    db: &impl ConnectionTrait,
+    id: OutboxId,
+    recipient: &str,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    use outbox_copy::Column;
+
+    outbox_copy::Entity::find()
+        .select_only()
+        .column(Column::Raw)
+        .filter(Column::OutboxId.eq(id.get()))
+        .filter(Column::Recipient.eq(recipient))
+        .into_tuple::<Vec<u8>>()
+        .one(db)
+        .map_err(backend)
+}
+
+pub(crate) fn set_copy(
+    db: &DatabaseConnection,
+    id: OutboxId,
+    recipient: &str,
+    state: &CopyState,
+) -> Result<Option<OutboxEntry>, StorageError> {
+    use outbox_copy::Column;
+
+    write(db, |txn| {
+        let text = encode(state)?;
+        outbox_copy::Entity::update_many()
+            .set(outbox_copy::ActiveModel {
+                state: Set(text.clone()),
+                ..Default::default()
+            })
+            .filter(Column::OutboxId.eq(id.get()))
+            .filter(Column::Recipient.eq(recipient))
+            .filter(Column::State.ne(text))
+            .exec(txn)
+            .map_err(backend)?;
+        get(txn, id)
+    })
 }
 
 pub(crate) fn raw(
@@ -341,7 +458,7 @@ pub(crate) fn set_progress(
             }
         }
         if state_text.is_none() && envelope_text.is_none() {
-            return row.into_entry().map(Some);
+            return row.load(txn).map(Some);
         }
         let attempted = state_text.is_some() && state == Some(&OutboxState::Working);
         let attempts = row.attempts + u32::from(attempted);
@@ -363,7 +480,7 @@ pub(crate) fn set_progress(
             attempts,
             ..row
         }
-        .into_entry()
+        .load(txn)
         .map(Some)
     })
 }
@@ -384,7 +501,7 @@ pub(crate) fn set_recipients(
         };
         let mut envelope: EnvelopeRow = decode(&row.envelope)?;
         if envelope.recipients == recipients {
-            return row.into_entry().map(Some);
+            return row.load(txn).map(Some);
         }
         recipients.clone_into(&mut envelope.recipients);
         let text = encode(&envelope)?;
@@ -400,8 +517,65 @@ pub(crate) fn set_recipients(
             envelope: text,
             ..row
         }
-        .into_entry()
+        .load(txn)
         .map(Some)
+    })
+}
+
+pub(crate) fn set_filing(
+    db: &DatabaseConnection,
+    id: OutboxId,
+    filing: Option<Filing>,
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        let Some(row) = select()
+            .filter(outbox::Column::Id.eq(id.get()))
+            .into_model::<Row>()
+            .one(txn)
+            .map_err(backend)?
+        else {
+            return Ok(false);
+        };
+        let mut envelope: EnvelopeRow = decode(&row.envelope)?;
+        if envelope.filing != filing {
+            envelope.filing = filing;
+            outbox::Entity::update_many()
+                .set(outbox::ActiveModel {
+                    envelope: Set(encode(&envelope)?),
+                    ..Default::default()
+                })
+                .filter(outbox::Column::Id.eq(id.get()))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        Ok(true)
+    })
+}
+
+pub(crate) fn set_uncertain(db: &DatabaseConnection, id: OutboxId) -> Result<(), StorageError> {
+    write(db, |txn| {
+        let Some(row) = select()
+            .filter(outbox::Column::Id.eq(id.get()))
+            .into_model::<Row>()
+            .one(txn)
+            .map_err(backend)?
+        else {
+            return Ok(());
+        };
+        let mut envelope: EnvelopeRow = decode(&row.envelope)?;
+        if envelope.uncertain {
+            return Ok(());
+        }
+        envelope.uncertain = true;
+        outbox::Entity::update_many()
+            .set(outbox::ActiveModel {
+                envelope: Set(encode(&envelope)?),
+                ..Default::default()
+            })
+            .filter(outbox::Column::Id.eq(id.get()))
+            .exec(txn)
+            .map_err(backend)?;
+        Ok(())
     })
 }
 

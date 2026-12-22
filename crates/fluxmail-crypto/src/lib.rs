@@ -15,8 +15,9 @@ mod smime;
 use std::sync::Arc;
 
 use fluxmail_engine::{
-    Authority, AutocryptHeader, AutocryptSetupKey, Clock, Crypto, CryptoError, Generate, KeyLookup,
-    KeyMaterial, Protect, ProtectFile, Revocation, Revoke, SecretExport, SystemClock, Unprotected,
+    Authority, AutocryptHeader, AutocryptSetupKey, CertificateUsage, Clock, Crypto, CryptoError,
+    Generate, KeyLookup, KeyMaterial, Protect, ProtectFile, Revocation, Revoke, SecretExport,
+    SystemClock, Unprotected,
 };
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
 
@@ -172,6 +173,19 @@ impl Crypto for Cryptography {
         smime::binding(public)
     }
 
+    fn certificate_usage(&self, public: &[u8]) -> Result<CertificateUsage, CryptoError> {
+        smime::certificate_usage(public)
+    }
+
+    fn certificate_trusted(
+        &self,
+        public: &[u8],
+        address: &str,
+        keys: &dyn KeyLookup,
+    ) -> Result<bool, CryptoError> {
+        smime::certificate_trusted(public, address, keys, self.clock.now(), &self.revocations)
+    }
+
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
         let now = self.clock.now();
         match request.scheme {
@@ -271,6 +285,10 @@ impl Crypto for Cryptography {
 
     fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
         pgp::lifecycle::update_secret(secret, public)
+    }
+
+    fn renew(&self, held: &[u8], received: &[u8]) -> Result<KeyMaterial, CryptoError> {
+        pgp::keys::renew(held, received)
     }
 
     fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError> {

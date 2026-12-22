@@ -12,7 +12,9 @@
 //!   engine in [`PopFeatures`](fluxmail_engine::PopFeatures).
 //! - RFC 3206: response codes decide whether a refusal means the credentials
 //!   (`Rejected`) or a server that is busy (`Unreachable`, with the wait to
-//!   retry after: `[IN-USE]`, `[LOGIN-DELAY]`, `[SYS/TEMP]`).
+//!   retry after: `[IN-USE]`, `[LOGIN-DELAY]`, `[SYS/TEMP]`). The words of
+//!   RFC 1939 for a locked maildrop count as `[IN-USE]`, and a server that
+//!   announces `AUTH-RESP-CODE` means the credentials only with `[AUTH]`.
 //! - RFC 5034: `AUTH` with `PLAIN`, `XOAUTH2` and `OAUTHBEARER`.
 //! - RFC 6856: `UTF8` before `USER`, `PASS` or `APOP` carry more than ASCII.
 //! - A failed `DELE` batch is followed by `RSET`, so a `QUIT` after it

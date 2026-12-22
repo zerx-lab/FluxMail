@@ -62,9 +62,9 @@ pub use contacts::{
     StoredAddressBook, StoredContact, contact_search_text, saved_vcard_details,
 };
 pub use crypto::{
-    AutocryptHeader, AutocryptSetupKey, CertificateTrust, Crypto, CryptoError, Fetch, Generate,
-    KeyLookup, KeyMaterial, KeyQuery, Protect, ProtectFile, Revocation, Revoke, SecretExport,
-    StoredKey, Unprotected,
+    AutocryptHeader, AutocryptSetupKey, CertificateTrust, CertificateUsage, Crypto, CryptoError,
+    Fetch, Generate, KeyLookup, KeyMaterial, KeyQuery, Protect, ProtectFile, Revocation, Revoke,
+    SecretExport, StoredKey, Unprotected,
 };
 pub use directory::{DirectoryAuth, DirectoryConnector, DirectoryQuery, DirectoryRecord};
 pub use discovery::{Discovery, DiscoveryError};
@@ -85,13 +85,13 @@ pub use oauth::{
     Token, TokenPurpose, is_https_endpoint, metadata_urls, normalize_issuer, parse_metadata,
     select_identity_claim, select_yandex_identity,
 };
-pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
+pub use pop::{MaildropRename, PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
     AppendMessage, Appended, BodyPart, CatenatePart, Connector, CopyUid, Disposition, FlagState,
-    FlagUpdate, IdleOutcome, Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl,
-    Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError,
-    RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid,
-    UrlAccess, cut,
+    FlagUpdate, FlagsLeft, IdleOutcome, Interrupt, MailSession, MailboxHits, MailboxStatus,
+    MessageUrl, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState,
+    RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures,
+    Uid, UrlAccess, cut,
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
@@ -100,17 +100,18 @@ pub use services::{
 };
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
-    AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted,
-    InvitationAttendee, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
-    MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy,
-    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, SenderLogoRecord,
-    SiteIconRecord, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
-    ThreadLinks, TokenCounts,
+    AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage, DkimSetup, Filing,
+    FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee, InvitationRecord, JunkModel,
+    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced,
+    MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey, NewMessage,
+    NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
+    Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredMailbox,
+    StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, undelivered,
 };
 pub use store_remote::{
-    BackfillPage, Delta, PubSub, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits,
-    ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
+    BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem, RemoteReceipt,
+    SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession,
+    SubmissionStatus,
 };
 pub use submit::{
     Envelope, FutureRelease, SmtpFinalReply, SmtpTransfer, StoredPart, Submission,

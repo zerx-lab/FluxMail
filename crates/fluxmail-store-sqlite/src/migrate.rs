@@ -601,7 +601,43 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     FORGOTTEN_ADDRESS_STEP,
     TAGS_STEP,
     KEYWORD_REMOVALS_STEP,
+    IMAP_CONTINUITY_STEP,
+    FLAG_EDITS_STEP,
+    "CREATE TABLE outbox_copies (
+        id INTEGER PRIMARY KEY,
+        outbox_id INTEGER NOT NULL REFERENCES outbox (id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL,
+        state TEXT NOT NULL,
+        raw BLOB NOT NULL
+    ) STRICT;",
 ];
+
+/// Schema step of flag edits: `messages.edited_flags` and
+/// `messages.added_keywords`, with `removed_keywords`, say what of a dirty
+/// message the server has to be told.
+///
+/// What was changed of a message that is dirty already is not known: all of
+/// it is sent, as before the step.
+const FLAG_EDITS_STEP: &str =
+    "ALTER TABLE messages ADD COLUMN edited_flags INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN added_keywords TEXT NOT NULL DEFAULT '[]';
+    UPDATE messages SET edited_flags = 63, added_keywords = keywords WHERE dirty = 1;
+    UPDATE messages SET removed_keywords = '[]' WHERE dirty = 0 AND removed_keywords <> '[]';";
+
+/// Schema step of gapless IMAP mailboxes: `mailboxes.history_from` (from
+/// which uid on every message was read) and `queued_ops.mark` (what tells
+/// whether an unanswered attempt at an operation was carried out).
+///
+/// Before the step a message stored by a search could pass for the oldest
+/// one read, and `has_older` for exhausted, so neither can be trusted: only
+/// what arrives after the last sync is known to be without gaps. Paging back
+/// reads the older messages once more and skips those stored. A status
+/// without a next uid is that of an empty mailbox.
+const IMAP_CONTINUITY_STEP: &str = "ALTER TABLE mailboxes ADD COLUMN history_from INTEGER;
+    UPDATE mailboxes
+    SET history_from = COALESCE(status_uid_next, 1), has_older = status_exists > 0
+    WHERE status_uid_validity IS NOT NULL;
+    ALTER TABLE queued_ops ADD COLUMN mark BLOB;";
 
 /// Schema step of explicit keyword removals: `messages.removed_keywords`
 /// (a JSON array, default `[]`) carries the keywords a local change removed

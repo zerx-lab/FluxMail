@@ -5,7 +5,10 @@
 //! it inside a closure ([`Message::text`]), so a message that stays on screen
 //! follows a change of language.
 
-use fluxmail_proto::{AddressError, Auth, Failure, FailureKind, UnsubscribeError};
+use fluxmail_proto::{
+    AddressError, Auth, BlindCopyState, Failure, FailureKind, OutboxItem, OutboxKind,
+    UnsubscribeError,
+};
 use nsh_core::prelude::SharedString;
 
 /// Why a request failed, in what the screen needs to word it.
@@ -107,6 +110,27 @@ impl Message {
             Some(detail) => nsh_core::t!(self.key(), detail = detail),
             None => nsh_core::t!(self.key()),
         }
+    }
+}
+
+/// The locale key that says what of a failed outbox entry has failed. A
+/// message the server has taken is never called unsent: the person would
+/// write it again.
+pub(crate) fn outbox_failure(item: &OutboxItem) -> &'static str {
+    if item.kind == OutboxKind::SaveDraft {
+        "compose.outbox.save_failed"
+    } else if !item.accepted {
+        "compose.outbox.send_failed"
+    } else if item.undelivered.is_empty() {
+        "compose.outbox.filing_failed"
+    } else if item
+        .undelivered
+        .iter()
+        .all(|copy| copy.state == BlindCopyState::Waiting)
+    {
+        "compose.outbox.bcc_pending"
+    } else {
+        "compose.outbox.bcc_missing"
     }
 }
 

@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Auth, Command, Endpoint, Event, FlagChange, MailboxId, MailboxRole, MessageId, MessageScope,
-    PartId, Query, Response, SearchCriteria, ServerSettings, SyncState,
+    Auth, Command, Endpoint, Event, FailureKind, FlagChange, MailboxId, MailboxRole, MessageId,
+    MessageScope, OAuthProvider, PartId, Query, Response, SearchCriteria, Security, ServerSettings,
+    SyncState,
 };
 
 use super::*;
 use crate::Clock;
 use crate::testing::{FakeClock, Fixture, PASSWORD, imap_settings, manual_sync};
-use crate::{Credential, Engine, Interrupt, PopConnector, PopFeatures, Storage};
+use crate::{
+    AuthError, AuthErrorKind, Authorizer, Credential, Engine, Interrupt, PendingGrant,
+    PopConnector, PopFeatures, Refreshed, SecretSlot, Secrets, Storage, Token, TokenPurpose,
+};
 
 const ATTACHMENT: &[u8] = b"From: sender@example.test\r\nSubject: retained\r\n\
 MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n\
@@ -44,6 +48,46 @@ struct FakeState {
     expire: Option<PopExpire>,
     login_delay: Option<Duration>,
     interrupt: Option<Arc<Stopped>>,
+    /// The one access token it takes.
+    bearer: Option<String>,
+    /// The access tokens it was offered.
+    offered: Vec<String>,
+}
+
+/// Issues `token-1`, `token-2` and so on.
+#[derive(Default)]
+struct Issuer(AtomicU32);
+
+impl Authorizer for Issuer {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::NotConfigured,
+            "no interactive sign-in",
+        ))
+    }
+
+    fn refresh(&self, _: &OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
+        let issued = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Refreshed {
+            token: Token {
+                access_token: format!("token-{issued}"),
+                expires_at: i64::MAX,
+            },
+            refresh_token: None,
+        })
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "no account is removed here",
+        ))
+    }
 }
 
 impl Fake {
@@ -79,13 +123,21 @@ impl PopConnector for Fake {
         _endpoint: &Endpoint,
         login: &Login<'_>,
     ) -> Result<Box<dyn PopSession>, RemoteError> {
-        if !matches!(login.credential, Credential::Password(PASSWORD)) {
+        let mut state = self.0.lock().unwrap();
+        let taken = match login.credential {
+            Credential::Password(password) => password == PASSWORD,
+            Credential::Bearer(token) => {
+                state.offered.push(token.to_owned());
+                state.bearer.as_deref() == Some(token)
+            }
+            _ => false,
+        };
+        if !taken {
             return Err(RemoteError::new(
                 RemoteErrorKind::Rejected,
                 "credentials refused",
             ));
         }
-        let mut state = self.0.lock().unwrap();
         state.calls.push(Call::Connect(login.username.to_owned()));
         let stop = Arc::new(Stopped::default());
         state.interrupt = Some(Arc::clone(&stop));
@@ -269,9 +321,10 @@ impl Rig {
         let fake = Fake::default();
         let mut services = fixture.services();
         services.pop3 = Box::new(fake.clone());
+        services.authorizer = Box::new(Issuer::default());
         let shared = Shared::new(services, manual_sync(window));
         let clock = fixture.clock.clone();
-        Self {
+        let mut rig = Self {
             driver: PopDriver {
                 settings: settings(retention),
                 login_delay: None,
@@ -281,7 +334,22 @@ impl Rig {
             signals: Signals::default(),
             account,
             clock,
-        }
+        };
+        rig.configure(|_| {});
+        rig
+    }
+
+    /// Changes the settings the account has and the driver works with.
+    fn configure(&mut self, change: impl FnOnce(&mut Pop3Settings)) {
+        change(&mut self.driver.settings);
+        self.shared
+            .lock()
+            .unwrap()
+            .set_account_settings(
+                self.account,
+                &ServerSettings::Pop3(self.driver.settings.clone()),
+            )
+            .unwrap();
     }
 
     fn inbox(&self) -> MailboxId {
@@ -653,8 +721,10 @@ fn reconfiguration_never_applies_a_different_maildrops_uidl() {
     drop(rig.fake.calls());
     rig.fake.0.lock().unwrap().mail.clear();
     rig.fake.deliver("same", "second account");
-    rig.driver.settings.username = "second@example.test".to_owned();
-    rig.driver.settings.retention = Pop3Retention::DeleteAfterDownload;
+    rig.configure(|settings| {
+        settings.username = "second@example.test".to_owned();
+        settings.retention = Pop3Retention::DeleteAfterDownload;
+    });
     rig.sync().unwrap();
     assert_eq!(
         rig.fake.calls(),
@@ -678,6 +748,270 @@ fn reconfiguration_never_applies_a_different_maildrops_uidl() {
             .collect::<Vec<_>>(),
         ["second account", "first account"]
     );
+}
+
+#[test]
+fn another_port_of_the_same_server_keeps_what_was_downloaded() {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@example.com").id;
+    let fake = Fake::default();
+    for uid in ["a", "b", "c"] {
+        fake.deliver(uid, uid);
+    }
+    let mut services = fixture.services();
+    services.pop3 = Box::new(fake.clone());
+    let engine = Engine::new(services, manual_sync(2));
+    let events = engine.subscribe();
+    let configure = |port, security| {
+        let mut settings = settings(Pop3Retention::Keep);
+        settings.incoming.port = port;
+        settings.incoming.security = security;
+        let prefix = maildrop_prefix(&settings);
+        engine
+            .execute(Command::ConfigureAccount {
+                id: account,
+                settings: ServerSettings::Pop3(settings),
+                secret: Some(PASSWORD.to_owned()),
+            })
+            .unwrap();
+        wait_idle(&events);
+        prefix
+    };
+    let inbox = || {
+        fixture
+            .storage
+            .mailboxes(Some(account))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.mailbox.role == MailboxRole::Inbox)
+            .unwrap()
+    };
+    let subjects = || {
+        fixture
+            .storage
+            .messages(MessageScope::Mailbox(inbox().mailbox.id), None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|message| (message.id, message.subject))
+            .collect::<Vec<_>>()
+    };
+
+    configure(110, Security::StartTls);
+    let first = subjects();
+    let [(_, newest), (deleted, _)] = first.as_slice() else {
+        panic!("{first:?}")
+    };
+    assert_eq!(newest, "c");
+    engine
+        .execute(Command::DeleteMessages {
+            messages: vec![*deleted],
+            permanently: true,
+        })
+        .unwrap();
+    let before = subjects();
+    let ledger = fixture.storage.downloaded_uidls(account).unwrap();
+    drop(fake.calls());
+
+    let prefix = configure(995, Security::Tls);
+    let calls = fake.calls();
+    assert!(calls.contains(&Call::List));
+    assert!(
+        !calls.iter().any(|call| matches!(call, Call::Retr(_))),
+        "{calls:?}"
+    );
+    assert_eq!(subjects(), before);
+    let moved = fixture.storage.downloaded_uidls(account).unwrap();
+    assert_eq!(moved.len(), ledger.len());
+    assert!(moved.keys().all(|key| key.starts_with(&prefix)));
+    assert!(
+        fixture
+            .storage
+            .remote_ids_outside_trash(account)
+            .unwrap()
+            .iter()
+            .all(|id| id.starts_with(&prefix))
+    );
+    let row = inbox();
+    assert!(row.has_older);
+    let history = History::read(row.sync_state.as_deref()).unwrap().unwrap();
+    assert_eq!(history.maildrop, prefix);
+    assert_eq!(history.deferred, HashSet::from(["a".to_owned()]));
+
+    // Another user's maildrop is not this one, whatever the port.
+    let mut other = settings(Pop3Retention::Keep);
+    other.username = "second@example.test".to_owned();
+    let previous = fixture.storage.account(account).unwrap().unwrap().settings;
+    assert_eq!(
+        crate::pop::maildrop_rename(
+            &fixture.storage,
+            account,
+            &previous.unwrap(),
+            &ServerSettings::Pop3(other)
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_message_that_arrives_while_the_port_changes_is_kept_once() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    rig.fake.deliver("a", "a");
+    let previous = rig.driver.settings.clone();
+    let mut next = previous.clone();
+    next.incoming.port += 1;
+    let (previous, moved) = (
+        ServerSettings::Pop3(previous),
+        ServerSettings::Pop3(next.clone()),
+    );
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    let fake = rig.fake.clone();
+    // The settings change after the last look at the queue before RETR.
+    rig.driver
+        .sync(
+            &ctx,
+            &Scope::Full {
+                flag_check: false,
+                force_fetch: false,
+            },
+            &mut |_| {
+                let listed = fake.0.lock().unwrap().calls.contains(&Call::List);
+                if listed {
+                    let mut storage = rig.shared.lock().unwrap();
+                    let rename =
+                        crate::pop::maildrop_rename(&*storage, rig.account, &previous, &moved)
+                            .unwrap()
+                            .unwrap();
+                    storage
+                        .move_maildrop(rig.account, &moved, &rename)
+                        .unwrap()
+                        .unwrap();
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+    let calls = rig.fake.calls();
+    assert!(calls.contains(&Call::Retr(1)));
+    assert!(!calls.contains(&Call::Quit));
+    assert!(rig.downloaded().is_empty());
+
+    rig.driver.settings = next;
+    rig.sync().unwrap();
+    rig.sync().unwrap();
+    assert_eq!(ledger(&rig), ["a"]);
+    assert_eq!(local_messages(&rig, MailboxRole::Inbox).len(), 1);
+}
+
+#[test]
+fn a_message_without_a_readable_date_counts_from_when_it_was_received() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    let relayed = "Received: from b.test by c.test; Mon, 1 Dec 2025 10:00:00 +0000\r\n\
+        Received: from a.test by b.test; Mon, 1 Dec 2025 09:00:00 +0000\r\n";
+    let topmost = 1_764_583_200;
+    let written = topmost - 2 * 60 * 60;
+    for (uid, headers) in [
+        (
+            "dated",
+            format!("{relayed}Date: Mon, 1 Dec 2025 08:00:00 +0000\r\n"),
+        ),
+        ("relayed", relayed.to_owned()),
+        ("garbled", format!("{relayed}Date: yesterday\r\n")),
+        ("bare", String::new()),
+    ] {
+        rig.fake.0.lock().unwrap().mail.push((
+            uid.to_owned(),
+            format!("{headers}From: a@example.test\r\nSubject: {uid}\r\n\r\nx\r\n").into_bytes(),
+        ));
+    }
+    let now = topmost + 24 * 60 * 60;
+    rig.clock.set(now);
+    rig.sync().unwrap();
+    let inbox = rig.inbox();
+    let dates: HashMap<String, i64> = rig
+        .shared
+        .lock()
+        .unwrap()
+        .messages(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|message| (message.subject, message.date))
+        .collect();
+    assert_eq!(
+        dates,
+        HashMap::from([
+            ("dated".to_owned(), written),
+            ("relayed".to_owned(), topmost),
+            ("garbled".to_owned(), topmost),
+            ("bare".to_owned(), now),
+        ])
+    );
+}
+
+#[test]
+fn a_search_by_date_finds_older_mail_without_a_date() {
+    for top in [true, false] {
+        let mut rig = Rig::new(Pop3Retention::Keep, 1);
+        rig.fake.deliver("a", "undated");
+        rig.fake.deliver("b", "new");
+        rig.fake.0.lock().unwrap().top = top;
+        rig.sync().unwrap();
+        let inbox = rig.inbox();
+        let since = rig.clock.now() - 60;
+        let found = rig
+            .serve(&Request::Search {
+                mailboxes: vec![inbox],
+                criteria: SearchCriteria {
+                    since: Some(since),
+                    subject: Some("undated".to_owned()),
+                    ..SearchCriteria::default()
+                },
+                limit: 10,
+            })
+            .unwrap()
+            .hits()
+            .map(|(found, _)| found)
+            .unwrap();
+        assert_eq!(found.len(), 1, "TOP: {top}");
+    }
+}
+
+#[test]
+fn a_search_goes_on_past_a_message_the_server_does_not_hand_out() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    for uid in ["a", "b", "c"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.sync().unwrap();
+    rig.fake
+        .0
+        .lock()
+        .unwrap()
+        .retr_refused
+        .insert("a".to_owned());
+    let inbox = rig.inbox();
+    let request = Request::Search {
+        mailboxes: vec![inbox],
+        criteria: SearchCriteria {
+            body: Some("Body for".to_owned()),
+            ..SearchCriteria::default()
+        },
+        limit: 10,
+    };
+    let found = rig
+        .serve(&request)
+        .unwrap()
+        .hits()
+        .map(|(found, _)| found)
+        .unwrap();
+    let mut subjects: Vec<&str> = found.iter().map(|hit| hit.subject.as_str()).collect();
+    subjects.sort_unstable();
+    assert_eq!(subjects, ["b", "c"]);
+    assert!(rig.fake.calls().contains(&Call::Quit));
 }
 
 #[test]
@@ -725,7 +1059,7 @@ fn uidl_reuse_after_removal_keeps_both_local_copies() {
     assert!(rig.downloaded().is_empty());
 
     rig.fake.deliver("reused", "another message");
-    rig.driver.settings.retention = Pop3Retention::DeleteAfterDownload;
+    rig.configure(|settings| settings.retention = Pop3Retention::DeleteAfterDownload);
     rig.sync().unwrap();
     assert!(rig.fake.remaining().is_empty());
     let inbox = rig.inbox();
@@ -981,6 +1315,73 @@ fn wait_idle(events: &async_channel::Receiver<Event>) {
 }
 
 #[test]
+fn a_token_kept_from_earlier_is_renewed_once_when_the_server_rejects_it() {
+    for (taken, succeeds) in [("token-2", true), ("token-3", false)] {
+        let mut rig = Rig::new(Pop3Retention::Keep, 10);
+        rig.configure(|settings| settings.auth = Auth::OAuth2(OAuthProvider::Google));
+        rig.shared
+            .secrets
+            .set(SecretSlot::OAuthRefresh(rig.account), "google\nrefresh")
+            .unwrap();
+        rig.fake.0.lock().unwrap().bearer = Some("token-1".to_owned());
+        rig.sync().unwrap();
+        // The provider revokes the token before it expires.
+        rig.fake.0.lock().unwrap().bearer = Some(taken.to_owned());
+        rig.fake.0.lock().unwrap().offered.clear();
+
+        let outcome = rig.sync();
+
+        if succeeds {
+            outcome.unwrap();
+        } else {
+            let error = outcome.unwrap_err();
+            assert!(
+                matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Rejected),
+                "{error:?}"
+            );
+        }
+        assert_eq!(rig.fake.0.lock().unwrap().offered, ["token-1", "token-2"]);
+    }
+}
+
+#[test]
+fn a_server_that_rejects_even_a_new_token_is_reported_as_refusing_the_login() {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@example.com").id;
+    let mut oauth = settings(Pop3Retention::Keep);
+    oauth.auth = Auth::OAuth2(OAuthProvider::Google);
+    fixture
+        .storage
+        .clone()
+        .set_account_settings(account, &ServerSettings::Pop3(oauth))
+        .unwrap();
+    fixture
+        .secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    let fake = Fake::default();
+    let mut services = fixture.services();
+    services.pop3 = Box::new(fake.clone());
+    services.authorizer = Box::new(Issuer::default());
+    // The engine syncs the account as it starts: the login waits for the lock.
+    let held = fake.0.lock().unwrap();
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+    drop(held);
+
+    let failure = loop {
+        if let Event::SyncStateChanged(state) = events.recv_blocking().unwrap()
+            && let SyncState::Failed(failure) = state.state
+        {
+            break failure;
+        }
+    };
+
+    assert_eq!(failure.kind, FailureKind::Unauthenticated, "{failure}");
+    assert_eq!(fake.0.lock().unwrap().offered, ["token-1"]);
+}
+
+#[test]
 fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_only() {
     let mut rig = Rig::new(Pop3Retention::Keep, 1);
     let events = rig.shared.subscribe();
@@ -1148,7 +1549,7 @@ fn a_ledger_older_than_the_timestamps_does_not_make_mail_due_at_once() {
     let mut rig = Rig::new(Pop3Retention::Keep, 10);
     rig.fake.deliver("a", "a");
     rig.sync().unwrap();
-    rig.driver.settings.retention = Pop3Retention::DeleteAfterDays(30);
+    rig.configure(|settings| settings.retention = Pop3Retention::DeleteAfterDays(30));
     rig.sync().unwrap();
     assert!(deleted(&rig.fake.calls()).is_empty());
     rig.clock.set(rig.clock.now() + 30 * DAY_SECONDS);

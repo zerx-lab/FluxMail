@@ -4,12 +4,12 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
 
 use fluxmail_engine::{RemoteError, sasl};
 use fluxmail_net::{TlsConfig, Transport};
 
-use crate::error::{from_connect, from_err, from_io, no_connection, protocol};
+use crate::capa::Capabilities;
+use crate::error::{Announced, from_connect, from_err, from_io, no_connection, protocol};
 use crate::transport::Link;
 
 /// The longest status line accepted. RFC 1939 allows 512 octets; whoever
@@ -51,9 +51,8 @@ pub(crate) struct Conn {
     /// Set when the server broke the framing: replies can no longer be
     /// matched with commands, so the session is over.
     desynced: bool,
-    /// What the server announced with `LOGIN-DELAY`: the wait a refusal
-    /// with `[LOGIN-DELAY]` asks for.
-    login_delay: Option<Duration>,
+    /// What the server announced that its refusals are read by.
+    announced: Announced,
 }
 
 impl Conn {
@@ -63,18 +62,22 @@ impl Conn {
             link,
             line: Vec::new(),
             desynced: false,
-            login_delay: None,
+            announced: Announced::default(),
         }
     }
 
-    /// Remembers the server's `LOGIN-DELAY`, for the errors that follow.
-    pub(crate) fn set_login_delay(&mut self, delay: Option<Duration>) {
-        self.login_delay = delay;
+    /// Remembers what `capabilities` say about the errors that follow. A
+    /// `LOGIN-DELAY` stays known when a later answer leaves it out.
+    pub(crate) fn note_capabilities(&mut self, capabilities: &Capabilities) {
+        self.announced = Announced {
+            login_delay: capabilities.login_delay.or(self.announced.login_delay),
+            auth_codes: capabilities.auth_codes,
+        };
     }
 
     /// The `-ERR` text as the error `login` and its response code say.
     pub(crate) fn refusal(&self, text: &str, login: bool) -> RemoteError {
-        from_err(text, login, self.login_delay)
+        from_err(text, login, self.announced)
     }
 
     /// Whether the server broke the framing of its answers.

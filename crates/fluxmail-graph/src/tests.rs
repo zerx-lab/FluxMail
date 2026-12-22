@@ -1,5 +1,6 @@
 //! The Graph session against a fake server on loopback HTTP.
 
+use std::slice;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -8,10 +9,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use fluxmail_engine::{
-    ClientCertificate, Credential, DsnNotify, DsnRequest, Envelope, Login, RemoteError,
-    RemoteErrorKind, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
+    ClientCertificate, Credential, DsnNotify, DsnRequest, Envelope, FlagEdits, Login, RemoteEdit,
+    RemoteError, RemoteErrorKind, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
 };
-use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, SearchCriteria};
+use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, MessageId, SearchCriteria};
 use mail_parser::MessageParser;
 use serde_json::json;
 
@@ -48,6 +49,28 @@ fn add(fake: &FakeGraph, folder: &str, subject: &str, at: i64) -> String {
 
 fn ids(items: &[RemoteItem]) -> Vec<&str> {
     items.iter().map(|item| item.id.as_str()).collect()
+}
+
+/// Runs `changes` until the round is over, as the engine does: what was
+/// upserted and removed, and the state it ends with.
+fn finish_round(
+    session: &mut dyn StoreSession,
+    state: &str,
+    limit: u32,
+) -> (Vec<RemoteItem>, Vec<String>, String) {
+    let (mut upserted, mut removed) = (Vec::new(), Vec::new());
+    let mut state = state.to_owned();
+    for _ in 0..200 {
+        let delta = session.changes(INBOX, Some(&state), limit).unwrap();
+        assert!(!delta.reset);
+        upserted.extend(delta.upserted);
+        removed.extend(delta.removed);
+        state = delta.state;
+        if !delta.more {
+            return (upserted, removed, state);
+        }
+    }
+    panic!("the round never ends");
 }
 
 /// How many requests the server has seen: a mark for [`calls_since`].
@@ -553,6 +576,47 @@ fn a_delta_page_keeps_only_the_last_entry_for_each_id() {
 }
 
 #[test]
+fn a_delta_entry_with_only_what_changed_is_read_whole() {
+    let fake = FakeGraph::start();
+    let changed = add(&fake, INBOX, "Budget", T0);
+    let whole = add(&fake, INBOX, "Whole", T0 + 60);
+    fake.state().update(&changed, |m| {
+        m.flagged = true;
+        m.categories = vec!["Red category".into()];
+        m.verb = Some(102);
+    });
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 10).unwrap();
+
+    fake.state().update(&changed, |m| m.read = true);
+    fake.state().delta_value = Some(vec![
+        json!({"id": changed, "parentFolderId": INBOX, "isRead": true}),
+        json!({"id": "gone", "parentFolderId": INBOX, "isRead": true}),
+        json!({"id": whole, "subject": "Whole", "isDraft": false, "isRead": true}),
+    ]);
+    let sub = sub_mark(&fake);
+    let round = session.changes(INBOX, Some(&first.state), 10).unwrap();
+
+    assert_eq!(ids(&round.upserted), [changed.as_str(), whole.as_str()]);
+    assert_eq!(round.arrived, [whole.as_str()]);
+    let item = &round.upserted[0];
+    assert_eq!(item.subject, "Budget");
+    assert!(item.flags.seen && item.flags.flagged && item.flags.answered);
+    assert_eq!(item.keywords, ["Red category"]);
+    assert_eq!(item.date, T0 - 5);
+    assert_eq!(round.removed, ["gone"]);
+    // One batch, and only for what was not whole.
+    assert_eq!(
+        sub_calls_since(&fake, sub),
+        [
+            format!("GET /me/messages/{changed}"),
+            "GET /me/messages/gone".to_owned()
+        ]
+    );
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_round_of_many_changes_arrives_in_pages() {
     let fake = FakeGraph::start();
     fake.state().page_cap = 2;
@@ -735,16 +799,21 @@ fn history_checkpoint_keeps_equal_receive_times_across_rounds_and_reopen() {
         // The old boundary message can disappear while history is paused.
         state.remove(&got[0]);
     }
-    let changed = session.changes(INBOX, Some(&checkpoint), 1).unwrap();
-    assert_eq!(ids(&changed.upserted), [newest.as_str()]);
-    assert_eq!(changed.removed, [got[0].clone()]);
-    assert!(changed.upserted[0].flags.seen);
-    assert_eq!(
-        session.checkpoint_has_older(Some(&changed.state)),
-        Some(true)
+    let (upserted, removed, state) = finish_round(session.as_mut(), &checkpoint, 1);
+    let changed = upserted.iter().find(|item| item.id == newest).unwrap();
+    assert!(changed.flags.seen);
+    assert_eq!(removed, [got[0].clone()]);
+    // Nothing of history that was not paged to yet.
+    assert!(
+        upserted
+            .iter()
+            .all(|item| item.id == newest || got.contains(&item.id)),
+        "{:?}",
+        ids(&upserted)
     );
+    assert_eq!(session.checkpoint_has_older(Some(&state)), Some(true));
 
-    let second = session.older(INBOX, &changed.state, 2).unwrap();
+    let second = session.older(INBOX, &state, 2).unwrap();
     assert_eq!(second.items.len(), 2);
     got.extend(second.items.into_iter().map(|item| item.id));
     let third = session.older(INBOX, &second.state.unwrap(), 2).unwrap();
@@ -758,6 +827,172 @@ fn history_checkpoint_keeps_equal_receive_times_across_rounds_and_reopen() {
         session.checkpoint_has_older(third.state.as_deref()),
         Some(false)
     );
+    assert_clean(&fake);
+}
+
+/// The `$filter` on messages of every delta started since `mark`.
+fn delta_filters(fake: &FakeGraph, mark: usize) -> Vec<Option<String>> {
+    fake.state().requests[mark..]
+        .iter()
+        .filter_map(|request| request.target.split_once("/messages/delta?"))
+        .filter(|(_, query)| query.starts_with("$select="))
+        .map(|(_, query)| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("$filter="))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+#[test]
+fn messages_paged_back_to_are_followed_from_then_on() {
+    let fake = FakeGraph::start();
+    let all: Vec<String> = (0..300)
+        .map(|n| add(&fake, INBOX, &format!("p{n}"), T0 + n * 60))
+        .collect();
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 3).unwrap();
+    let before = mark(&fake);
+    let page = session.older(INBOX, &first.state, 5).unwrap();
+    assert_eq!(page.items.len(), 5);
+    let filters = delta_filters(&fake, before);
+    assert!(matches!(filters.as_slice(), [Some(_)]), "{filters:?}");
+
+    // Even what happens before the next round is not lost.
+    {
+        let mut state = fake.state();
+        state.update(&all[293], |m| m.read = true);
+        state.remove(&all[294]);
+        // Not loaded: the first is within reach of the delta, the other not.
+        state.update(&all[280], |m| m.read = true);
+        state.update(&all[10], |m| m.read = true);
+    }
+    let (upserted, removed, state) = finish_round(session.as_mut(), &page.state.unwrap(), 3);
+    assert!(
+        upserted
+            .iter()
+            .any(|item| item.id == all[293] && item.flags.seen)
+    );
+    assert_eq!(removed, [all[294].clone()]);
+    assert!(
+        upserted.iter().all(|item| all[292..].contains(&item.id)),
+        "{:?}",
+        ids(&upserted)
+    );
+
+    // The wider delta tells once more what changed while it was listed. From
+    // then on a round is one request, and tells only what changed.
+    let state = session.changes(INBOX, Some(&state), 3).unwrap().state;
+    fake.state().update(&all[292], |m| m.flagged = true);
+    let before = mark(&fake);
+    let round = session.changes(INBOX, Some(&state), 3).unwrap();
+    assert_eq!(ids(&round.upserted), [all[292].as_str()]);
+    assert!(round.upserted[0].flags.flagged && !round.more);
+    assert_eq!(mark_diff(&fake, before), 1);
+
+    // The next page is within reach already: no other delta is started.
+    let before = mark(&fake);
+    let page = session.older(INBOX, &round.state, 5).unwrap();
+    assert_eq!(page.items.len(), 5);
+    assert_eq!(delta_filters(&fake, before), []);
+    fake.state().update(&all[288], |m| m.read = true);
+    let before = mark(&fake);
+    let round = session.changes(INBOX, page.state.as_deref(), 3).unwrap();
+    assert_eq!(ids(&round.upserted), [all[288].as_str()]);
+    assert!(!round.more);
+    assert_eq!(mark_diff(&fake, before), 1);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_folder_paged_to_its_end_is_followed_whole() {
+    let fake = FakeGraph::start();
+    let all: Vec<String> = (0..6)
+        .map(|n| add(&fake, INBOX, &format!("p{n}"), T0 + n * 60))
+        .collect();
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 2).unwrap();
+    let page = session.older(INBOX, &first.state, 10).unwrap();
+    assert_eq!(page.items.len(), 4);
+    let (_, _, state) = finish_round(session.as_mut(), &page.state.unwrap(), 2);
+    assert_eq!(session.checkpoint_has_older(Some(&state)), Some(false));
+
+    // A message that is older than all of them moves in from elsewhere.
+    let moved = add(&fake, INBOX, "moved in", T0 - 600);
+    fake.state().update(&all[0], |m| m.read = true);
+    let round = session.changes(INBOX, Some(&state), 2).unwrap();
+    assert_eq!(ids(&round.upserted), [moved.as_str(), all[0].as_str()]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn more_loaded_messages_than_a_filtered_delta_takes_are_followed_without_a_filter() {
+    let fake = FakeGraph::start();
+    let all: Vec<String> = (0..5_010)
+        .map(|n| add(&fake, INBOX, "many", T0 + n * 60))
+        .collect();
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 4_999).unwrap();
+    let before = mark(&fake);
+    let page = session.older(INBOX, &first.state, 5).unwrap();
+    assert_eq!(delta_filters(&fake, before), [None]);
+
+    let (upserted, _, state) = finish_round(session.as_mut(), &page.state.unwrap(), 4_999);
+    assert!(upserted.iter().all(|item| all[6..].contains(&item.id)));
+    {
+        let mut state = fake.state();
+        state.update(&all[6], |m| m.read = true);
+        state.update(&all[5], |m| m.read = true);
+    }
+    let round = session.changes(INBOX, Some(&state), 4_999).unwrap();
+    assert_eq!(ids(&round.upserted), [all[6].as_str()]);
+    assert!(!round.more);
+    assert_clean(&fake);
+}
+
+/// `state` as it was written before a checkpoint said what its delta covers.
+fn as_first_written(state: &str) -> String {
+    let encoded = state.strip_prefix("graph:1:").unwrap();
+    let mut checkpoint: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    let fields = checkpoint.as_object_mut().unwrap();
+    fields.retain(|name, _| ["delta", "older"].contains(&name.as_str()));
+    format!("graph:1:{checkpoint}")
+}
+
+#[test]
+fn a_checkpoint_from_before_the_reach_was_kept_goes_on() {
+    let fake = FakeGraph::start();
+    let all: Vec<String> = (0..6)
+        .map(|n| add(&fake, INBOX, &format!("p{n}"), T0 + n * 60))
+        .collect();
+    let mut session = open(&fake);
+
+    // Nothing paged, or synced whole: one request, and only what changed.
+    for limit in [2, 10] {
+        let first = session.changes(INBOX, None, limit).unwrap();
+        fake.state().update(&all[5], |m| m.read = !m.read);
+        let before = mark(&fake);
+        let round = session
+            .changes(INBOX, Some(&as_first_written(&first.state)), limit)
+            .unwrap();
+        assert_eq!(ids(&round.upserted), [all[5].as_str()]);
+        assert!(!round.more && !round.reset);
+        assert_eq!(mark_diff(&fake, before), 1);
+    }
+
+    // History was paged, and its messages went unfollowed: they no longer do.
+    let first = session.changes(INBOX, None, 2).unwrap();
+    let page = session.older(INBOX, &first.state, 2).unwrap();
+    let old = as_first_written(&page.state.unwrap());
+    fake.state().update(&all[2], |m| m.flagged = true);
+    let (upserted, _, state) = finish_round(session.as_mut(), &old, 2);
+    assert!(
+        upserted
+            .iter()
+            .any(|item| item.id == all[2] && item.flags.flagged)
+    );
+    assert_eq!(session.checkpoint_has_older(Some(&state)), Some(true));
     assert_clean(&fake);
 }
 
@@ -881,7 +1116,141 @@ fn raw_messages_and_attachments_download_and_missing_ones_are_none() {
     assert_clean(&fake);
 }
 
+#[test]
+fn inline_images_are_listed_though_graph_counts_no_attachments() {
+    let fake = FakeGraph::start();
+    let id = add(&fake, INBOX, "screenshot", T0);
+    let plain = add(&fake, INBOX, "no images", T0);
+    {
+        let mut state = fake.state();
+        state.update(&id, |m| {
+            m.html = Some("<p>See <img src=\"cid:shot@example.com\"></p>".into());
+            m.inline = vec![("shot@example.com".into(), vec![1, 2, 3])];
+        });
+        state.update(&plain, |m| m.html = Some("<p>Nothing</p>".into()));
+    }
+    let mut session = open(&fake);
+
+    let body = session.fetch_body(&id, MessageId::new(1)).unwrap().unwrap();
+    assert_eq!(body.attachments.len(), 1);
+    let image = &body.attachments[0];
+    assert_eq!(image.content_id.as_deref(), Some("shot@example.com"));
+    assert!(image.inline);
+    assert_eq!(image.size, 203, "as Graph counts it");
+
+    // Without a reference there is nothing to ask for.
+    let mark = mark(&fake);
+    let body = session
+        .fetch_body(&plain, MessageId::new(2))
+        .unwrap()
+        .unwrap();
+    assert!(body.attachments.is_empty());
+    assert_eq!(mark_diff(&fake, mark), 1);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_meeting_message_is_left_to_its_raw_form() {
+    let fake = FakeGraph::start();
+    let id = add(&fake, INBOX, "Planning", T0);
+    let mut session = open(&fake);
+    assert!(
+        session
+            .fetch_body(&id, MessageId::new(1))
+            .unwrap()
+            .is_some()
+    );
+    for kind in [
+        "eventMessage",
+        "eventMessageRequest",
+        "eventMessageResponse",
+    ] {
+        fake.state().update(&id, |m| m.event = Some(kind));
+        assert!(
+            session
+                .fetch_body(&id, MessageId::new(1))
+                .unwrap()
+                .is_none(),
+            "{kind}"
+        );
+    }
+    assert_clean(&fake);
+}
+
 // ---- writes -----------------------------------------------------------
+
+/// An edit of every flag, and of the categories named.
+fn edit(id: &str, flags: MessageFlags, added: &[&str], removed: &[&str]) -> RemoteEdit {
+    let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    RemoteEdit {
+        id: id.to_owned(),
+        flags,
+        edits: FlagEdits {
+            flags: MessageFlags {
+                seen: true,
+                flagged: true,
+                answered: true,
+                draft: true,
+                forwarded: true,
+            },
+            added: names(added),
+            removed: names(removed),
+            unsure: false,
+        },
+    }
+}
+
+#[test]
+fn what_another_client_changed_survives_an_edit() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    for id in [&a, &b] {
+        fake.state().update(id, |m| {
+            m.read = true;
+            m.categories = vec!["Theirs".to_owned(), "Old".to_owned()];
+        });
+    }
+    let mut session = open(&fake);
+    let starred = flags(false, true);
+    let mut recategorized = edit(&a, flags(false, false), &["Mine"], &["Old"]);
+    recategorized.edits.flags = MessageFlags::default();
+    let mut flagged = edit(&b, starred, &[], &[]);
+    flagged.edits.flags = starred;
+
+    session.set_flags(&[recategorized, flagged]).unwrap();
+
+    let state = fake.state();
+    let (a, b) = (state.message_ref(&a), state.message_ref(&b));
+    assert_eq!((a.read, a.flagged), (true, false));
+    assert_eq!(a.categories, ["Theirs", "Mine"]);
+    assert_eq!((b.read, b.flagged), (true, true));
+    assert_eq!(b.categories, ["Theirs", "Old"]);
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn marking_read_leaves_a_completed_follow_up() {
+    let fake = FakeGraph::start();
+    let id = add(&fake, INBOX, "done", T0);
+    let done = Some(("2024-05-02T08:30:00.0000000".into(), "UTC".into()));
+    fake.state()
+        .update(&id, |m| m.flag_completed.clone_from(&done));
+    let mut session = open(&fake);
+    let mut seen = edit(&id, flags(true, false), &[], &[]);
+    seen.edits.flags = flags(true, false);
+
+    session.set_flags(&[seen]).unwrap();
+
+    {
+        let state = fake.state();
+        let message = state.message_ref(&id);
+        assert!(message.read);
+        assert_eq!(message.flag_completed, done);
+    }
+    assert_clean(&fake);
+}
 
 #[test]
 fn flags_are_set_in_batches_of_at_most_twenty() {
@@ -891,19 +1260,17 @@ fn flags_are_set_in_batches_of_at_most_twenty() {
         .collect();
     let mut session = open(&fake);
 
-    let changes: Vec<(String, MessageFlags, Vec<String>)> = all
+    let changes: Vec<RemoteEdit> = all
         .iter()
-        .map(|id| (id.clone(), flags(true, true), vec!["Red".to_owned()]))
+        .map(|id| edit(id, flags(true, true), &["Red"], &[]))
         .collect();
     let mark = mark(&fake);
     let sub = sub_mark(&fake);
     session.set_flags(&changes).unwrap();
 
-    assert_eq!(
-        calls_since(&fake, mark),
-        ["POST /v1.0/$batch", "POST /v1.0/$batch"]
-    );
-    assert_eq!(sub_calls_since(&fake, sub).len(), 25);
+    // The categories are read before they are written.
+    assert_eq!(calls_since(&fake, mark), ["POST /v1.0/$batch"; 4]);
+    assert_eq!(sub_calls_since(&fake, sub).len(), 50);
     {
         let state = fake.state();
         assert!(
@@ -914,10 +1281,10 @@ fn flags_are_set_in_batches_of_at_most_twenty() {
         );
     }
 
-    // And back: flags and categories are cleared, not merged.
-    let undo: Vec<(String, MessageFlags, Vec<String>)> = all
+    // And back.
+    let undo: Vec<RemoteEdit> = all
         .iter()
-        .map(|id| (id.clone(), flags(false, false), Vec::new()))
+        .map(|id| edit(id, flags(false, false), &[], &["Red"]))
         .collect();
     session.set_flags(&undo).unwrap();
     assert!(
@@ -953,9 +1320,9 @@ fn answered_and_forwarded_are_written_as_the_last_verb() {
     let sub = sub_mark(&fake);
     session
         .set_flags(&[
-            (a.clone(), answered, vec![]),
-            (b.clone(), forwarded, vec![]),
-            (c.clone(), both, vec![]),
+            edit(&a, answered, &[], &[]),
+            edit(&b, forwarded, &[], &[]),
+            edit(&c, both, &[], &[]),
         ])
         .unwrap();
 
@@ -978,8 +1345,8 @@ fn flags_of_a_message_that_is_gone_are_not_an_error() {
     let mut session = open(&fake);
     session
         .set_flags(&[
-            ("gone".into(), flags(true, false), vec![]),
-            (here.clone(), flags(true, false), vec![]),
+            edit("gone", flags(true, false), &["Red"], &[]),
+            edit(&here, flags(true, false), &[], &[]),
         ])
         .unwrap();
     assert!(fake.state().message_ref(&here).read);
@@ -1097,22 +1464,112 @@ fn destroying_removes_for_good_and_tolerates_what_is_gone() {
 
     let mark = mark(&fake);
     let sub = sub_mark(&fake);
-    session
-        .destroy(&[a.clone(), "gone".into(), b.clone()])
+    let stayed = session
+        .destroy(&[a.clone(), "gone".into(), b.clone()], INBOX)
         .unwrap();
-    assert_eq!(calls_since(&fake, mark), ["POST /v1.0/$batch"]);
+    assert!(stayed.is_empty());
+    assert_eq!(calls_since(&fake, mark), ["POST /v1.0/$batch"; 2]);
     assert_eq!(
         sub_calls_since(&fake, sub),
         [
-            format!("POST /me/messages/{a}/permanentDelete"),
-            "POST /me/messages/gone/permanentDelete".to_owned(),
-            format!("POST /me/messages/{b}/permanentDelete"),
+            format!("GET /me/messages/{a}"),
+            "GET /me/messages/gone".to_owned(),
+            format!("GET /me/messages/{b}"),
+            format!("POST /me/mailFolders/{INBOX}/messages/{a}/permanentDelete"),
+            format!("POST /me/mailFolders/{INBOX}/messages/{b}/permanentDelete"),
         ]
     );
     let state = fake.state();
     assert_eq!(state.messages.len(), 1);
     assert_eq!(state.messages[0].id, keep);
     drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_message_filed_elsewhere_since_is_not_destroyed() {
+    let fake = FakeGraph::start();
+    let id = add(&fake, INBOX, "kept by the person", T0);
+    let mut session = open(&fake);
+    session.changes(INBOX, None, 10).unwrap();
+    // On another device, before the queued deletion gets here.
+    fake.state().update(&id, |m| m.folder = SENT.into());
+
+    let stayed = session.destroy(slice::from_ref(&id), INBOX).unwrap();
+
+    assert_eq!(stayed, slice::from_ref(&id));
+    assert_eq!(fake.state().message_ref(&id).folder, SENT);
+    assert_clean(&fake);
+}
+
+#[test]
+fn each_message_of_a_deletion_is_judged_by_itself() {
+    let fake = FakeGraph::start();
+    let unread = add(&fake, INBOX, "cannot be looked up for now", T0);
+    let moved = add(&fake, INBOX, "moved", T0 + 1);
+    let refused = add(&fake, INBOX, "cannot be deleted for now", T0 + 2);
+    let held = add(&fake, INBOX, "held", T0 + 3);
+    let ids = [
+        refused.clone(),
+        moved.clone(),
+        "gone".to_owned(),
+        unread.clone(),
+        held.clone(),
+    ];
+    let mut session = open(&fake);
+    {
+        let mut state = fake.state();
+        state.update(&moved, |m| m.folder = SENT.into());
+        for _ in 0..3 {
+            state
+                .batch_faults
+                .push(fault("GET", &format!("/messages/{unread}?"), 503, None));
+        }
+        state
+            .batch_faults
+            .push(fault("POST", &format!("/messages/{refused}/"), 403, None));
+    }
+
+    // The error that passes is told, so that the engine tries again.
+    let error = session.destroy(&ids, INBOX).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    let left = |fake: &FakeGraph| -> Vec<String> {
+        let state = fake.state();
+        state.messages.iter().map(|m| m.id.clone()).collect()
+    };
+    assert_eq!(left(&fake), [unread, moved.clone(), refused]);
+
+    let stayed = session.destroy(&ids, INBOX).unwrap();
+    assert_eq!(stayed, slice::from_ref(&moved));
+    assert_eq!(left(&fake), [moved]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_message_missing_when_it_is_deleted_is_looked_for_again() {
+    let fake = FakeGraph::start();
+    let moved = add(&fake, INBOX, "moved meanwhile", T0);
+    let mut session = open(&fake);
+    fake.state().moved_meanwhile = Some(SENT.into());
+    let stayed = session.destroy(slice::from_ref(&moved), INBOX).unwrap();
+    assert_eq!(stayed, slice::from_ref(&moved));
+    assert_eq!(fake.state().message_ref(&moved).folder, SENT);
+
+    // (whether it is gone by then)
+    for gone in [true, false] {
+        let id = add(&fake, INBOX, "missing", T0);
+        fake.state().batch_faults.push(BatchFault {
+            committed: gone,
+            ..fault("POST", "permanentDelete", 404, None)
+        });
+        let result = session.destroy(slice::from_ref(&id), INBOX);
+        if gone {
+            assert_eq!(result.unwrap(), Vec::<String>::new());
+        } else {
+            assert!(result.unwrap_err().is_refusal());
+            assert_eq!(fake.state().message_ref(&id).folder, INBOX);
+        }
+    }
     assert_clean(&fake);
 }
 
@@ -1538,7 +1995,7 @@ fn throttling_inside_a_batch_fails_the_call_with_the_wait() {
     let mut session = open(&fake);
     fake.state().throttle_batched = Some(3);
     let error = session
-        .set_flags(&[(a, flags(true, false), vec![])])
+        .set_flags(&[edit(&a, flags(true, false), &[], &[])])
         .unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::RateLimited);
     assert!(
@@ -1710,7 +2167,7 @@ fn a_shared_mailbox_is_read_and_written_under_users() {
     assert!(folders.iter().all(|folder| folder.shared));
     session.changes(INBOX, None, 50).unwrap();
     session
-        .set_flags(&[(id.clone(), flags(true, false), vec![])])
+        .set_flags(&[edit(&id, flags(true, false), &[], &[])])
         .unwrap();
     assert!(session.fetch_raw(&id).unwrap().is_some());
     assert_eq!(
@@ -1986,10 +2443,6 @@ fn a_throttled_range_fails_the_send_with_the_wait_and_removes_the_draft() {
         calls.iter().all(|call| call != "GET /upload/1"),
         "a throttled session is not asked again at once: {calls:?}"
     );
-    assert!(
-        calls.last().unwrap().ends_with("/permanentDelete"),
-        "{calls:?}"
-    );
     let state = fake.state();
     assert!(state.messages.is_empty(), "the draft is gone");
     assert!(state.sent_mail.is_empty());
@@ -2013,7 +2466,8 @@ fn a_range_that_keeps_failing_ends_the_upload_and_removes_the_draft() {
         .submit(&raw, &two_recipients(), Some(SENT))
         .unwrap_err();
 
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    // Nothing was sent, so there is nothing in doubt.
+    assert_eq!(error.kind, RemoteErrorKind::Deferred);
     let calls = calls_since(&fake, mark);
     assert_eq!(calls.iter().filter(|c| c.starts_with("PUT")).count(), 4);
     assert_eq!(calls.iter().filter(|c| c.starts_with("GET")).count(), 3);
@@ -2074,6 +2528,98 @@ fn a_message_that_is_too_large_without_attachments_is_refused_by_graph() {
     assert!(fake.state().messages.is_empty());
 }
 
+/// A message over the MIME limit whose top-level type is `content_type`,
+/// with a 4 MB file in it.
+fn large_protected(content_type: &str) -> Vec<u8> {
+    let raw = String::from_utf8(with_attachments(&[("big.bin", &pattern(4_000_000))])).unwrap();
+    raw.replacen("multipart/mixed", content_type, 1)
+        .into_bytes()
+}
+
+#[test]
+fn a_protected_message_too_large_for_one_request_is_refused_before_anything_is_made() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let mut messages: Vec<Vec<u8>> = ["multipart/signed", "multipart/encrypted"]
+        .into_iter()
+        .map(large_protected)
+        .collect();
+    let mut smime = b"From: me@example.com\r\nTo: to@example.com\r\nMIME-Version: 1.0\r\n\
+        Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\n\
+        Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n"
+        .to_vec();
+    smime.extend(STANDARD.encode(pattern(4_000_000)).into_bytes());
+    messages.push(smime);
+
+    let mark = mark(&fake);
+    for raw in messages {
+        for error in [
+            session
+                .submit(&raw, &two_recipients(), Some(SENT))
+                .unwrap_err(),
+            session
+                .append(DRAFTS, &raw, flags(true, false), None)
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            assert!(error.message.contains("3 MB"), "{}", error.message);
+        }
+    }
+    assert_eq!(calls_since(&fake, mark), Vec::<String>::new());
+}
+
+#[test]
+fn a_draft_graph_refuses_to_send_is_removed_and_one_in_doubt_stays() {
+    // (the answer to `/send`, what the error is, whether the draft stays)
+    for (status, kind, stays) in [
+        (429, RemoteErrorKind::RateLimited, false),
+        (400, RemoteErrorKind::Protocol, false),
+        (503, RemoteErrorKind::Unreachable, true),
+        (0, RemoteErrorKind::Unreachable, true),
+    ] {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        fake.state()
+            .faults
+            .push(fault("POST", "/send", status, Some(9)));
+
+        let error = session.submit(HELD, &held_until(), None).unwrap_err();
+
+        assert_eq!(error.kind, kind, "{status}");
+        if status == 429 {
+            assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
+        }
+        let state = fake.state();
+        assert_eq!(state.messages.len(), usize::from(stays), "{status}");
+        assert!(state.sent_mail.is_empty());
+    }
+}
+
+#[test]
+fn a_connection_lost_before_the_send_leaves_nothing_in_doubt() {
+    for (method, needle) in [("POST", "/me/messages"), ("PATCH", "/me/messages/")] {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        fake.state().faults.push(fault(method, needle, 0, None));
+
+        let error = session.submit(HELD, &held_until(), None).unwrap_err();
+
+        assert_eq!(error.kind, RemoteErrorKind::Deferred, "{method}");
+        assert!(fake.state().messages.is_empty(), "{method}");
+    }
+
+    // While it is sent, Graph may have it.
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    fake.state()
+        .faults
+        .push(fault("POST", "/sendMail", 0, None));
+    let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()]);
+    let error = session.submit(HELD, &envelope, None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+}
+
 // ---- batches that fail in part, drafts that replace, dates ---------------
 
 fn fault(method: &'static str, needle: &str, status: u16, retry_after: Option<u32>) -> BatchFault {
@@ -2116,8 +2662,8 @@ fn a_verb_waits_for_the_flags_of_its_message() {
 
     session
         .set_flags(&[
-            (a.clone(), answered, Vec::new()),
-            (b.clone(), flags(true, false), Vec::new()),
+            edit(&a, answered, &[], &[]),
+            edit(&b, flags(true, false), &[], &[]),
         ])
         .unwrap();
 
@@ -2150,9 +2696,9 @@ fn a_throttled_flag_change_is_repeated_alone_with_its_verb_and_the_rest_stand() 
 
     session
         .set_flags(&[
-            (a.clone(), answered, Vec::new()),
-            (b.clone(), flags(true, false), Vec::new()),
-            (c.clone(), flags(true, true), Vec::new()),
+            edit(&a, answered, &[], &[]),
+            edit(&b, flags(true, false), &[], &[]),
+            edit(&c, flags(true, true), &[], &[]),
         ])
         .unwrap();
 
@@ -2186,7 +2732,7 @@ fn a_message_that_is_gone_skips_its_flags_and_its_verb() {
     };
 
     session
-        .set_flags(&[("gone".to_owned(), answered, Vec::new())])
+        .set_flags(&[edit("gone", answered, &[], &[])])
         .unwrap();
     assert_clean(&fake);
 }
@@ -2273,6 +2819,405 @@ fn an_appended_message_keeps_the_date_it_was_received() {
 }
 
 #[test]
+fn an_appended_message_that_cannot_be_finished_is_removed_so_a_retry_makes_no_second() {
+    let raw = b"From: a@example.com\r\nSubject: Imported\r\n\r\nhello\r\n";
+    // A failure that outlasts the repetitions within the batch.
+    for (status, times, kind) in [
+        (429, 3, RemoteErrorKind::RateLimited),
+        (503, 3, RemoteErrorKind::Deferred),
+        (400, 1, RemoteErrorKind::Protocol),
+    ] {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        for _ in 0..times {
+            fake.state()
+                .batch_faults
+                .push(fault("PATCH", "/messages/", status, None));
+        }
+
+        let error = session
+            .append(INBOX, raw, flags(true, false), Some(1_600_000_000))
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert!(fake.state().messages.is_empty(), "{status}");
+
+        session
+            .append(INBOX, raw, flags(true, false), Some(1_600_000_000))
+            .unwrap();
+        assert_eq!(fake.state().messages.len(), 1, "{status}");
+        assert_clean(&fake);
+    }
+}
+
+const IMPORT_ID: &str = "o'neil+1@example.com";
+const IMPORT_DATE: i64 = 1_600_000_000;
+
+fn import() -> Vec<u8> {
+    format!("Message-ID: <{IMPORT_ID}>\r\nFrom: a@example.com\r\nSubject: Imported\r\n\r\nhi\r\n")
+        .into_bytes()
+}
+
+fn large_import(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut raw = format!("Message-ID: <{IMPORT_ID}>\r\n").into_bytes();
+    raw.extend(with_attachments(files));
+    raw
+}
+
+/// Stores `raw` the way the engine resumes an import: on a new connection,
+/// looking for it before it is uploaded again.
+fn resume_import(fake: &FakeGraph, raw: &[u8]) -> String {
+    let mut session = open(fake);
+    session
+        .find_message(INBOX, IMPORT_ID, IMPORT_DATE)
+        .unwrap()
+        .unwrap_or_else(|| {
+            session
+                .import(INBOX, raw, flags(false, true), IMPORT_DATE, &mut |_| {})
+                .unwrap()
+        })
+}
+
+/// Has the next import fail at `needle` and leave behind what it made.
+fn cut_import(fake: &FakeGraph, method: &'static str, needle: &str) {
+    refuse_deletion(fake);
+    let mut state = fake.state();
+    if method == "PATCH" {
+        // For as long as a batch repeats it.
+        for _ in 0..12 {
+            state.batch_faults.push(fault(method, needle, 503, None));
+        }
+    } else {
+        state.faults.push(fault(method, needle, 503, None));
+    }
+}
+
+fn assert_imported(fake: &FakeGraph, id: &str) {
+    let state = fake.state();
+    let stored = state.message_ref(id);
+    assert_eq!((stored.received, stored.sent), (IMPORT_DATE, IMPORT_DATE));
+    assert!(!stored.read && stored.flagged);
+    assert_eq!(stored.folder, INBOX);
+}
+
+/// Adds a message of the person's own that is named like the import.
+fn add_own(fake: &FakeGraph, change: impl FnOnce(&mut crate::fake::Msg)) -> String {
+    let id = add(fake, INBOX, "Mine", T0);
+    fake.state().update(&id, |m| {
+        m.message_id = format!("<{IMPORT_ID}>");
+        change(m);
+    });
+    id
+}
+
+#[test]
+fn an_import_whose_answers_were_lost_is_finished_and_not_made_twice() {
+    let big = pattern(4_000_000);
+    let small = import();
+    let large = large_import(&[("a.txt", b"one"), ("big.bin", &big)]);
+    // (the request that fails, whether Graph did it all the same)
+    for (raw, method, needle, status, committed) in [
+        (&small, "POST", "/messages", 0, true),
+        (&small, "POST", "/messages", 0, false),
+        (&large, "POST", "/messages", 0, true),
+        (&large, "POST", "/attachments", 0, true),
+        (&large, "POST", "/createUploadSession", 503, false),
+    ] {
+        let case = format!("{} {needle} {status} {committed}", raw.len());
+        let fake = FakeGraph::start();
+        fake.state().faults.push(BatchFault {
+            committed,
+            ..fault(method, needle, status, None)
+        });
+        refuse_deletion(&fake);
+        open(&fake)
+            .import(INBOX, raw, flags(false, true), IMPORT_DATE, &mut |_| {})
+            .unwrap_err();
+        let left = fake.state().messages.len();
+        assert_eq!(
+            left,
+            usize::from(committed || raw.len() > 100_000),
+            "{case}"
+        );
+        fake.state().batch_faults.clear();
+
+        let id = resume_import(&fake, raw);
+
+        assert_eq!(fake.state().messages.len(), 1, "{case}");
+        assert_imported(&fake, &id);
+        if raw.len() > 100_000 {
+            assert_eq!(
+                fake.state().message_ref(&id).attachments,
+                [
+                    ("a.txt".to_owned(), b"one".to_vec()),
+                    ("big.bin".to_owned(), big.clone())
+                ],
+                "{case}"
+            );
+        }
+        // Found as it is from then on.
+        let before = mark(&fake);
+        assert_eq!(resume_import(&fake, raw), id, "{case}");
+        let writes = calls_since(&fake, before)
+            .into_iter()
+            .filter(|call| call.contains("/messages") && !call.starts_with("GET"))
+            .count();
+        assert_eq!(writes, 0, "{case}");
+        assert_clean(&fake);
+    }
+}
+
+#[test]
+fn an_import_cut_short_again_and_again_ends_up_whole_and_once() {
+    let big = pattern(4_000_000);
+    let small = import();
+    let large = large_import(&[("a.txt", b"one"), ("big.bin", &big), ("c.txt", b"three")]);
+    let upload = ("POST", "/createUploadSession");
+    let fields = ("PATCH", "/messages/");
+    // (the message, where one attempt after the other ends)
+    for (raw, cuts) in [
+        (&small, &[fields][..]),
+        // All attachments are there, only the flags and the date are not.
+        (&large, &[fields]),
+        // Some are there, then all of them.
+        (&large, &[upload, fields]),
+        (&large, &[upload, upload, fields, fields]),
+    ] {
+        // Whether the engine could record the id.
+        for known in [true, false] {
+            let case = format!("{} {cuts:?} {known}", raw.len());
+            let fake = FakeGraph::start();
+            let mut id: Option<String> = None;
+            for (method, needle) in cuts {
+                cut_import(&fake, method, needle);
+                let mut session = open(&fake);
+                if let Some(id) = id.as_deref().filter(|_| known) {
+                    session
+                        .finish_import(INBOX, id, raw, flags(false, true), IMPORT_DATE)
+                        .unwrap_err();
+                } else {
+                    let found = session.find_message(INBOX, IMPORT_ID, IMPORT_DATE).unwrap();
+                    assert_eq!(found, None, "{case}");
+                    session
+                        .import(INBOX, raw, flags(false, true), IMPORT_DATE, &mut |made| {
+                            id = Some(made.to_owned());
+                        })
+                        .unwrap_err();
+                }
+                assert_eq!(fake.state().messages.len(), 1, "{case}");
+                fake.state().batch_faults.clear();
+            }
+            let id = id.unwrap();
+
+            if known {
+                let finished = open(&fake)
+                    .finish_import(INBOX, &id, raw, flags(false, true), IMPORT_DATE)
+                    .unwrap();
+                assert!(finished, "{case}");
+            } else {
+                assert_eq!(resume_import(&fake, raw), id, "{case}");
+            }
+
+            assert_eq!(fake.state().messages.len(), 1, "{case}");
+            assert_imported(&fake, &id);
+            if raw.len() > 100_000 {
+                assert_eq!(
+                    fake.state().message_ref(&id).attachments,
+                    [
+                        ("a.txt".to_owned(), b"one".to_vec()),
+                        ("big.bin".to_owned(), big.clone()),
+                        ("c.txt".to_owned(), b"three".to_vec())
+                    ],
+                    "{case}"
+                );
+            }
+            assert_clean(&fake);
+        }
+    }
+}
+
+#[test]
+fn an_import_that_is_not_in_its_folder_any_more_is_not_finished() {
+    let fake = FakeGraph::start();
+    let moved = add(&fake, SENT, "Moved", T0);
+    for id in [moved.as_str(), "gone"] {
+        let finished = open(&fake)
+            .finish_import(INBOX, id, &import(), flags(false, true), IMPORT_DATE)
+            .unwrap();
+        assert!(!finished, "{id}");
+    }
+    assert_eq!(fake.state().message_ref(&moved).received, T0);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_draft_with_other_attachments_is_not_taken_for_an_interrupted_import() {
+    let big = pattern(4_000_000);
+    let raw = large_import(&[("a.txt", b"one"), ("big.bin", &big)]);
+    let fake = FakeGraph::start();
+    // One has the name of the import's, but not its size.
+    let own = add_own(&fake, |m| {
+        m.draft = true;
+        m.attachments = vec![("a.txt".to_owned(), pattern(10_000))];
+    });
+
+    let id = resume_import(&fake, &raw);
+
+    assert_ne!(id, own);
+    assert_imported(&fake, &id);
+    let state = fake.state();
+    let own = state.message_ref(&own);
+    assert_eq!((own.received, own.attachments.len()), (T0, 1));
+}
+
+#[test]
+fn a_message_of_the_persons_own_is_not_taken_for_an_interrupted_import() {
+    let received = |m: &mut crate::fake::Msg| {
+        (m.received, m.sent) = (IMPORT_DATE, IMPORT_DATE);
+    };
+    let edited = |m: &mut crate::fake::Msg| {
+        m.draft = true;
+        m.modified = m.created + 3600;
+    };
+    for (case, change) in [
+        ("received", &received as &dyn Fn(&mut crate::fake::Msg)),
+        ("an edited draft", &edited),
+    ] {
+        let fake = FakeGraph::start();
+        let own = add_own(&fake, change);
+        let before = fake.state().message_ref(&own).clone();
+
+        let id = resume_import(&fake, &import());
+
+        assert_ne!(id, own, "{case}");
+        assert_imported(&fake, &id);
+        let state = fake.state();
+        let after = state.message_ref(&own);
+        assert_eq!(
+            (after.received, after.read, after.flagged, after.modified),
+            (
+                before.received,
+                before.read,
+                before.flagged,
+                before.modified
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_import_is_told_from_an_older_draft_of_the_same_name() {
+    let fake = FakeGraph::start();
+    let own = add_own(&fake, |m| {
+        m.draft = true;
+        (m.created, m.modified) = (T0 - 86_400, T0 - 86_400);
+    });
+    let received = fake.state().message_ref(&own).received;
+    fake.state().faults.push(BatchFault {
+        committed: true,
+        ..fault("POST", "/messages", 0, None)
+    });
+    open(&fake)
+        .import(
+            INBOX,
+            &import(),
+            flags(false, true),
+            IMPORT_DATE,
+            &mut |_| {},
+        )
+        .unwrap_err();
+
+    let id = resume_import(&fake, &import());
+
+    assert_ne!(id, own);
+    assert_imported(&fake, &id);
+    assert_eq!(fake.state().messages.len(), 2);
+    assert_eq!(fake.state().message_ref(&own).received, received);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_leftover_is_only_finished_with_the_message_it_was_looked_up_for() {
+    let fake = FakeGraph::start();
+    let own = add_own(&fake, |m| m.draft = true);
+    let mut session = open(&fake);
+    let looked_up = session.find_message(INBOX, IMPORT_ID, IMPORT_DATE).unwrap();
+    assert_eq!(looked_up, None);
+
+    let other = b"Message-ID: <other@example.com>\r\nSubject: Other\r\n\r\nhi\r\n";
+    for _ in 0..2 {
+        let id = session
+            .import(INBOX, other, flags(true, false), IMPORT_DATE, &mut |_| {})
+            .unwrap();
+        assert_ne!(id, own);
+    }
+    assert_eq!(fake.state().message_ref(&own).received, T0);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_lookup_that_fails_is_not_an_import_that_is_missing() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    for (status, kind) in [
+        (503, RemoteErrorKind::Unreachable),
+        (429, RemoteErrorKind::RateLimited),
+    ] {
+        fake.state()
+            .faults
+            .push(fault("GET", "internetMessageId", status, None));
+        let error = session
+            .find_message(INBOX, IMPORT_ID, IMPORT_DATE)
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+    }
+}
+
+#[test]
+fn a_message_that_cannot_be_read_for_now_is_not_said_to_be_gone() {
+    let fake = FakeGraph::start();
+    let id = add(&fake, INBOX, "One", T0);
+    let mut session = open(&fake);
+    for (status, kind) in [
+        (503, RemoteErrorKind::Unreachable),
+        (429, RemoteErrorKind::RateLimited),
+    ] {
+        // For as long as a batch repeats it.
+        fake.state().batch_faults = vec![fault("GET", &id, status, None); 12];
+        let answers = session.items(INBOX, &[&id]).unwrap();
+        let [Err(error)] = answers.as_slice() else {
+            panic!("{answers:?}");
+        };
+        assert_eq!(error.kind, kind);
+    }
+}
+
+#[test]
+fn messages_asked_for_by_id_each_have_their_own_answer() {
+    let fake = FakeGraph::start();
+    let here = add(&fake, INBOX, "Here", T0);
+    fake.state().update(&here, |m| {
+        m.flagged = true;
+        m.verb = Some(104);
+        m.categories = vec!["Blue".into()];
+        m.references = Some("<root@example.com>".into());
+    });
+    let elsewhere = add(&fake, SENT, "Elsewhere", T0);
+    let mut session = open(&fake);
+    let listed = session.changes(INBOX, None, 10).unwrap().upserted;
+
+    let before = mark(&fake);
+    let ids = ["gone", here.as_str(), elsewhere.as_str()];
+    let answers = session.items(INBOX, &ids).unwrap();
+    assert_eq!(calls_since(&fake, before).len(), 1);
+    let [Ok(None), Ok(Some(found)), Ok(None)] = answers.as_slice() else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(Some(found), listed.first());
+    assert_clean(&fake);
+}
+
+#[test]
 fn an_appended_message_without_a_date_is_left_as_graph_dated_it() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
@@ -2288,10 +3233,100 @@ fn an_appended_message_without_a_date_is_left_as_graph_dated_it() {
     assert_clean(&fake);
 }
 
+fn add_unsent(fake: &FakeGraph, subject: &str) -> String {
+    let id = add(fake, DRAFTS, subject, T0);
+    fake.state().update(&id, |m| m.draft = true);
+    id
+}
+
+/// Replaces `old` by a draft saved over it, or by the message it became:
+/// whether the session says that it is gone.
+fn replace_draft(session: &mut dyn StoreSession, old: &str, send: bool) -> bool {
+    let raw = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: New\r\n\r\nhello\r\n";
+    if send {
+        let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()]);
+        session
+            .submit_replacing(raw, &envelope, Some(SENT), old)
+            .unwrap()
+    } else {
+        let (_, removed) = session
+            .append_replacing(DRAFTS, raw, flags(true, false), None, old)
+            .unwrap();
+        removed
+    }
+}
+
+/// How many messages [`replace_draft`] stored: a sent one leaves its copy.
+fn replacements(fake: &FakeGraph) -> usize {
+    let state = fake.state();
+    state.messages.iter().filter(|m| m.subject == "New").count()
+}
+
+#[test]
+fn a_draft_sent_or_moved_on_another_device_is_not_deleted_when_it_is_replaced() {
+    for send in [false, true] {
+        // (where the draft is by then, whether it is one still)
+        for (folder, draft) in [(SENT, false), (TRASH, true), (DRAFTS, false)] {
+            let case = format!("{send} {folder} {draft}");
+            let fake = FakeGraph::start();
+            let old = add_unsent(&fake, "old");
+            let mut session = open(&fake);
+            // Its id stays the same.
+            fake.state().update(&old, |m| {
+                m.folder = folder.into();
+                m.draft = draft;
+            });
+
+            let removed = replace_draft(session.as_mut(), &old, send);
+
+            assert!(!removed, "{case}");
+            assert_eq!(fake.state().message_ref(&old).folder, folder, "{case}");
+            assert_eq!(replacements(&fake), 1, "{case}");
+            if folder != DRAFTS {
+                // The engine then deletes it from Drafts, where it is not.
+                let stayed = session.destroy(slice::from_ref(&old), DRAFTS).unwrap();
+                assert_eq!(stayed, slice::from_ref(&old), "{case}");
+            }
+            assert_clean(&fake);
+        }
+    }
+}
+
+#[test]
+fn a_replaced_draft_that_cannot_be_looked_up_is_left_to_the_engine() {
+    for (send, lookup) in [
+        (false, "/messages/"),
+        (true, "/messages/"),
+        (true, "/mailFolders/drafts"),
+    ] {
+        let case = format!("{send} {lookup}");
+        let fake = FakeGraph::start();
+        let old = add_unsent(&fake, "old");
+        let mut session = open(&fake);
+        if lookup == "/messages/" {
+            for _ in 0..3 {
+                fake.state()
+                    .batch_faults
+                    .push(fault("GET", lookup, 503, None));
+            }
+        } else {
+            fake.state().faults.push(fault("GET", lookup, 503, None));
+        }
+
+        let removed = replace_draft(session.as_mut(), &old, send);
+
+        // Stored or sent all the same, and once.
+        assert!(!removed, "{case}");
+        assert_eq!(replacements(&fake), 1, "{case}");
+        assert_eq!(fake.state().message_ref(&old).folder, DRAFTS, "{case}");
+        assert_clean(&fake);
+    }
+}
+
 #[test]
 fn a_replacing_append_removes_the_old_draft_after_the_new_one_is_complete() {
     let fake = FakeGraph::start();
-    let old = add(&fake, DRAFTS, "old", T0);
+    let old = add_unsent(&fake, "old");
     let mut session = open(&fake);
     let raw = b"From: a@example.com\r\nSubject: New\r\n\r\nhello\r\n";
     let wanted = MessageFlags {
@@ -2306,14 +3341,20 @@ fn a_replacing_append_removes_the_old_draft_after_the_new_one_is_complete() {
     assert!(removed);
     assert_eq!(
         batches(&fake),
-        [vec![
-            (format!("PATCH /me/messages/{id}"), vec![]),
-            (format!("PATCH /me/messages/{id}"), vec!["0".to_owned()]),
-            (
-                format!("POST /me/messages/{old}/permanentDelete"),
-                vec!["1".to_owned()]
-            ),
-        ]]
+        [
+            vec![
+                (format!("PATCH /me/messages/{id}"), vec![]),
+                (format!("PATCH /me/messages/{id}"), vec!["0".to_owned()]),
+            ],
+            vec![(
+                format!("GET /me/messages/{old}?$select=parentFolderId,isDraft"),
+                vec![]
+            )],
+            vec![(
+                format!("POST /me/mailFolders/{DRAFTS}/messages/{old}/permanentDelete"),
+                vec![]
+            )],
+        ]
     );
     let state = fake.state();
     assert!(state.messages.iter().all(|m| m.id != old));
@@ -2340,7 +3381,7 @@ fn a_replacing_append_over_a_draft_that_is_gone_still_stores_the_new_one() {
 #[test]
 fn a_replacing_append_that_cannot_finish_the_new_draft_keeps_the_old_and_leaves_no_new() {
     let fake = FakeGraph::start();
-    let old = add(&fake, DRAFTS, "old", T0);
+    let old = add_unsent(&fake, "old");
     fake.state()
         .batch_faults
         .push(fault("PATCH", "/messages/", 400, None));
@@ -2360,7 +3401,7 @@ fn a_replacing_append_that_cannot_finish_the_new_draft_keeps_the_old_and_leaves_
 #[test]
 fn a_replacing_append_reports_an_old_draft_that_would_not_go() {
     let fake = FakeGraph::start();
-    let old = add(&fake, DRAFTS, "old", T0);
+    let old = add_unsent(&fake, "old");
     fake.state()
         .batch_faults
         .push(fault("POST", "permanentDelete", 403, None));
@@ -2381,7 +3422,7 @@ fn a_replacing_append_reports_an_old_draft_that_would_not_go() {
 #[test]
 fn a_replacing_submit_sends_the_message_and_removes_the_draft_it_stands_for() {
     let fake = FakeGraph::start();
-    let draft = add(&fake, DRAFTS, "draft", T0);
+    let draft = add_unsent(&fake, "draft");
     let mut session = open(&fake);
     let raw = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Hi\r\n\r\nhello\r\n";
     let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()]);
@@ -2399,7 +3440,7 @@ fn a_replacing_submit_sends_the_message_and_removes_the_draft_it_stands_for() {
 #[test]
 fn a_replacing_submit_whose_draft_would_not_go_is_still_sent() {
     let fake = FakeGraph::start();
-    let draft = add(&fake, DRAFTS, "draft", T0);
+    let draft = add_unsent(&fake, "draft");
     fake.state()
         .batch_faults
         .push(fault("POST", "permanentDelete", 403, None));
@@ -2420,7 +3461,7 @@ fn a_replacing_submit_whose_draft_would_not_go_is_still_sent() {
 #[test]
 fn a_replacing_submit_that_fails_to_send_leaves_the_draft_alone() {
     let fake = FakeGraph::start();
-    let draft = add(&fake, DRAFTS, "draft", T0);
+    let draft = add_unsent(&fake, "draft");
     let mut session = open(&fake);
     // A recipient that cannot stand in a header is refused before sending.
     let envelope = Envelope::new("me@example.com", vec!["to example.com".into()]);
@@ -2670,16 +3711,193 @@ fn a_held_message_waits_in_the_outbox_and_deleting_it_there_takes_it_back() {
             .iter()
             .all(|m| m.message_id != submission)
     );
+    // Only the deletion itself tells that it was taken back.
     assert_eq!(
         session.submission_status(&submission).unwrap(),
-        SubmissionStatus::Canceled
+        SubmissionStatus::Unknown
     );
-    // A message the Outbox no longer holds cannot be taken back.
+    // Nor can a later attempt tell, with nothing there to delete.
     let error = session.cancel_submission(&submission).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_held_message_whose_answer_was_lost_is_found_by_its_message_id() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    // The name says nothing of whether Graph has the message.
+    let found = session.find_submissions("held-1@example.com").unwrap();
+    let [submission] = found.as_slice() else {
+        panic!("one name: {found:?}");
+    };
+    assert_eq!(
+        session.submission_status(submission).unwrap(),
+        SubmissionStatus::Unknown
+    );
+
+    // As if this answer had not arrived.
+    let _ = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+    assert_eq!(
+        session.submission_status(submission).unwrap(),
+        SubmissionStatus::Pending
+    );
+    session.cancel_submission(submission).unwrap();
+    assert_eq!(held_folders(&fake), Vec::<String>::new());
+    assert_clean(&fake);
+}
+
+/// Adds a message named like [`HELD`] to `folder`: with `draft`, one that an
+/// earlier attempt to send it left behind; else a sent copy.
+fn add_namesake(fake: &FakeGraph, folder: &str, draft: bool) -> String {
+    let id = add(fake, folder, "Later", T0);
+    fake.state().update(&id, |m| {
+        m.message_id = "<held-1@example.com>".into();
+        m.draft = draft;
+        m.deferred = draft.then(|| "2030-01-01T00:30:00Z".into());
+    });
+    id
+}
+
+/// The folders of the messages named like [`HELD`].
+fn held_folders(fake: &FakeGraph) -> Vec<String> {
+    fake.state()
+        .messages
+        .iter()
+        .filter(|m| m.message_id == "<held-1@example.com>")
+        .map(|m| m.folder.clone())
+        .collect()
+}
+
+#[test]
+fn taking_a_message_back_takes_the_draft_an_earlier_attempt_left_too() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+    add_namesake(&fake, DRAFTS, true);
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Pending
+    );
+
+    session.cancel_submission(&submission).unwrap();
+
+    assert_eq!(held_folders(&fake), Vec::<String>::new());
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_delivered_message_is_final_whatever_draft_an_earlier_attempt_left() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+    add_namesake(&fake, DRAFTS, true);
+    fake.state().deliver_outbox();
+
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Final
+    );
+    let error = session.cancel_submission(&submission).unwrap_err();
+    assert_eq!(error.message, "cannotUnsend");
+    assert_eq!(held_folders(&fake), [SENT], "the sent copy stays");
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_message_sent_once_is_not_taken_back_by_deleting_its_second_copy() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+    add_namesake(&fake, SENT, false);
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Pending
+    );
+
+    let error = session.cancel_submission(&submission).unwrap_err();
+
     assert_eq!(
         (error.kind, error.message.as_str()),
         (RemoteErrorKind::Protocol, "cannotUnsend")
     );
+    assert_eq!(held_folders(&fake), [SENT], "the second one is not sent");
+    assert_clean(&fake);
+}
+
+/// Makes the next deletion fail for as long as a batch repeats it.
+fn refuse_deletion(fake: &FakeGraph) {
+    for _ in 0..3 {
+        fake.state()
+            .batch_faults
+            .push(fault("POST", "permanentDelete", 503, None));
+    }
+}
+
+#[test]
+fn a_retry_after_a_lost_answer_leaves_one_message_to_send() {
+    // (the request that fails, how, whether Graph did it all the same)
+    for (method, needle, status, committed) in [
+        ("PATCH", "/me/messages/", 0, true),
+        ("POST", "/send", 503, false),
+        ("POST", "/send", 0, true),
+    ] {
+        let case = format!("{method} {needle} {status}");
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        fake.state().faults.push(BatchFault {
+            committed,
+            ..fault(method, needle, status, None)
+        });
+        if method == "PATCH" {
+            refuse_deletion(&fake);
+        }
+        session
+            .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+            .unwrap_err();
+        assert_eq!(held_folders(&fake).len(), 1, "{case}: one is left behind");
+
+        let (submission, _) = session
+            .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+            .unwrap();
+
+        assert_eq!(held_folders(&fake), [crate::fake::OUTBOX], "{case}");
+        session.cancel_submission(&submission).unwrap();
+        assert_eq!(held_folders(&fake), Vec::<String>::new(), "{case}");
+        assert_clean(&fake);
+    }
+}
+
+#[test]
+fn nothing_is_sent_beside_a_leftover_that_cannot_be_removed() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    add_namesake(&fake, DRAFTS, true);
+
+    refuse_deletion(&fake);
+    let undeleted = session.submit_delayed(HELD, &held_until(), Some(SENT), 3600);
+    fake.state()
+        .faults
+        .push(fault("GET", "/me/messages?", 503, None));
+    let unread = session.submit(HELD, &held_until(), None);
+
+    // Surely not sent: the engine may try again by itself.
+    assert_eq!(undeleted.unwrap_err().kind, RemoteErrorKind::Deferred);
+    assert_eq!(unread.unwrap_err().kind, RemoteErrorKind::Deferred);
+    assert_eq!(held_folders(&fake), [DRAFTS]);
+    assert!(fake.state().sent_mail.is_empty());
     assert_clean(&fake);
 }
 
@@ -2706,6 +3924,83 @@ fn a_held_message_that_left_the_outbox_is_sent_and_cannot_be_taken_back() {
             .iter()
             .any(|m| m.message_id == submission)
     );
+}
+
+#[test]
+fn a_held_message_exchange_has_not_got_to_yet_is_pending_and_can_be_taken_back() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    // The draft the person saved carries the same Message-ID.
+    let saved = add(&fake, DRAFTS, "Later", T0);
+    fake.state().update(&saved, |m| {
+        m.message_id = "<held-1@example.com>".into();
+        m.draft = true;
+    });
+    fake.state().send_lags = true;
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Pending
+    );
+    session.cancel_submission(&submission).unwrap();
+
+    let state = fake.state();
+    let left: Vec<&str> = state.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(left, [saved.as_str()], "only the held message goes");
+    drop(state);
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Unknown
+    );
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_sent_message_is_found_wherever_it_was_filed_and_a_lost_one_is_not_called_canceled() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    fake.state().folder("archive-id", "Archive", ROOT);
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+    fake.state().deliver_outbox();
+    let sent = fake.state().messages[0].id.clone();
+    fake.state()
+        .update(&sent, |m| m.folder = "archive-id".into());
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Final
+    );
+
+    fake.state().remove(&sent);
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Unknown
+    );
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_held_message_gone_before_it_could_be_deleted_is_not_called_taken_back() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+    fake.state().batch_faults.push(BatchFault {
+        committed: true,
+        ..fault("POST", "/permanentDelete", 404, None)
+    });
+
+    // In doubt, not refused: the engine keeps the wish to take it back.
+    let error = session.cancel_submission(&submission).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(held_folders(&fake), Vec::<String>::new());
 }
 
 #[test]

@@ -14,7 +14,7 @@ use fluxmail_proto::{MailboxId, MailboxRole, MessageId};
 use super::serve::prefetch_body;
 use super::sync::Between;
 use crate::shared::Ctx;
-use crate::{BodyState, Error, MailSession};
+use crate::{BodyState, Error, MailSession, RemoteErrorKind};
 
 /// How many messages one look at storage lists.
 pub(super) const BATCH: u32 = 25;
@@ -58,10 +58,14 @@ pub(super) fn run(
                 budget = budget.saturating_sub(1);
                 match download(session, ctx, id, below) {
                     Ok(()) | Err(Error::MessageGone(_)) => {}
-                    Err(Error::Remote(refused)) if refused.is_refusal() => log::warn!(
-                        "account {}: the server refused the body of message {id}: {refused}",
-                        ctx.account
-                    ),
+                    Err(Error::Remote(refused))
+                        if refused.is_refusal() || refused.kind == RemoteErrorKind::Deferred =>
+                    {
+                        log::warn!(
+                            "account {}: the server refused the body of message {id}: {refused}",
+                            ctx.account
+                        );
+                    }
                     Err(error) => return Err(error),
                 }
             }

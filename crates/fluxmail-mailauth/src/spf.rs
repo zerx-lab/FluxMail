@@ -890,7 +890,15 @@ pub(crate) fn message(
     dns: &dyn Dns,
     now: u64,
 ) -> Option<SpfCheck> {
-    let border = received::border(message, receiving)?;
+    let confirm = |name: &str, ip: IpAddr| {
+        let name = format!("{name}.");
+        match unmap(ip) {
+            IpAddr::V4(ip) => dns.a(&name).map(|found| found.contains(&ip)),
+            IpAddr::V6(ip) => dns.aaaa(&name).map(|found| found.contains(&ip)),
+        }
+        .ok()
+    };
+    let border = received::block(message, receiving, &confirm).border?;
     let (identity, sender, domain) = match border.return_path? {
         ReturnPath::Address(address) => {
             let (_, domain) = address.rsplit_once('@')?;

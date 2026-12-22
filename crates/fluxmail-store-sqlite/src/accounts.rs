@@ -5,8 +5,8 @@ use fluxmail_proto::{
     Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings, SignaturePosition,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, QueryOrder, Set,
 };
 
 use crate::convert::{self, Refused};
@@ -70,25 +70,32 @@ pub(crate) fn set_settings(
     id: AccountId,
     settings: &ServerSettings,
 ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
-    write(db, |txn| {
-        let updated = account::Entity::update_many()
-            .set(account::ActiveModel {
-                settings: Set(Some(convert::encode(settings)?)),
-                ..Default::default()
-            })
-            .filter(account::Column::Id.eq(id.get()))
-            .exec_with_returning(txn)
-            .map_err(backend)?
-            .into_iter()
-            .next()
-            .map(convert::account)
-            .transpose()?;
-        let Some(account) = updated else {
-            return Ok(None);
-        };
-        let identity = ensure_default_identity(txn, &account)?;
-        Ok(Some((account, identity)))
-    })
+    write(db, |txn| set_settings_in(txn, id, settings))
+}
+
+/// [`set_settings`], as a part of the transaction `txn`.
+pub(crate) fn set_settings_in(
+    txn: &DatabaseTransaction,
+    id: AccountId,
+    settings: &ServerSettings,
+) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
+    let updated = account::Entity::update_many()
+        .set(account::ActiveModel {
+            settings: Set(Some(convert::encode(settings)?)),
+            ..Default::default()
+        })
+        .filter(account::Column::Id.eq(id.get()))
+        .exec_with_returning(txn)
+        .map_err(backend)?
+        .into_iter()
+        .next()
+        .map(convert::account)
+        .transpose()?;
+    let Some(account) = updated else {
+        return Ok(None);
+    };
+    let identity = ensure_default_identity(txn, &account)?;
+    Ok(Some((account, identity)))
 }
 
 fn ensure_default_identity(

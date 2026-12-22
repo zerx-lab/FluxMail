@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn longest_code_and_copy_stay_together_in_a_narrow_reader() -> Result<(), String> {
+    fn longest_code_and_copy_stay_together_in_a_narrow_reader() {
         for (width, os, locale, name) in [
             (560.0, Os::MacOs, "zh-Hans-CN", "复制验证码"),
             (200.0, Os::Android, "en-US", "Copy verification code"),
@@ -193,16 +193,21 @@ mod tests {
             config.environment.locale_settings.languages = Languages::parse([locale]).unwrap();
             let mut app = Headless::start(config).unwrap();
             let copy = format!("role:button[{name}]");
-            app.wait_for(&copy)?;
+            app.wait_for(&copy).unwrap();
             let screen = app.screen();
             let strip = screen
-                .layout("id:reader-verification-code")?
+                .layout("id:reader-verification-code")
+                .unwrap()
                 .unwrap()
                 .bounds;
-            let code = screen.layout("text:01aB23X9")?.unwrap().bounds;
-            let button = screen.layout(&copy)?.unwrap().bounds;
+            let code = screen.layout("text:01aB23X9").unwrap().unwrap().bounds;
+            let button = screen.layout(&copy).unwrap().unwrap().bounds;
             assert_eq!(strip.origin.x + strip.size.width, px(width));
-            let privacy = screen.layout("id:reader-privacy-bar")?.unwrap().bounds;
+            let privacy = screen
+                .layout("id:reader-privacy-bar")
+                .unwrap()
+                .unwrap()
+                .bounds;
             assert!(privacy.origin.x + privacy.size.width <= strip.origin.x);
             assert_eq!(privacy.origin.y, strip.origin.y);
             assert_eq!(privacy.size.height, strip.size.height);
@@ -218,22 +223,21 @@ mod tests {
                     ("始终允许", "always"),
                 ] {
                     let selector = format!("role:button[{label}]");
-                    let action = app.screen().layout(&selector)?.unwrap().bounds;
+                    let action = app.screen().layout(&selector).unwrap().unwrap().bounds;
                     assert!(action.origin.x >= privacy.origin.x);
                     assert!(
                         action.origin.x + action.size.width
                             <= privacy.origin.x + privacy.size.width
                     );
-                    app.press(&selector)?;
-                    app.wait_for(result)?;
+                    app.press(&selector).unwrap();
+                    app.wait_for(result).unwrap();
                 }
-                app.press(&copy)?;
-                app.wait_for("role:button[已复制]")?;
+                app.press(&copy).unwrap();
+                app.wait_for("role:button[已复制]").unwrap();
                 assert_eq!(app.screen().clipboard(), Some("01aB23X9"));
             } else {
                 assert!(button.size.width >= px(48.0) && button.size.height >= px(48.0));
             }
         }
-        Ok(())
     }
 }

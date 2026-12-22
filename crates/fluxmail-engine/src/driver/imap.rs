@@ -17,7 +17,7 @@ use fluxmail_proto::ImapSettings;
 use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared};
-use crate::{Error, Login, MailSession};
+use crate::{Error, Login, MailSession, RemoteError};
 
 pub(crate) mod listen;
 mod prefetch;
@@ -28,19 +28,24 @@ pub(crate) mod sync;
 /// An account's IMAP connection.
 struct ImapDriver {
     session: Box<dyn MailSession>,
+    progress: sync::Progress,
 }
 
 /// Logs in to the account's IMAP server.
 pub(super) fn connect(ctx: &Ctx<'_>, imap: &ImapSettings) -> Result<Box<dyn Driver>, Error> {
-    let secret = credentials::resolve(ctx.shared, ctx.account, &imap.auth, None)?;
-    let session = ctx.shared.connector.connect(
-        &imap.incoming,
-        &Login {
-            username: &imap.username,
-            credential: secret.credential(),
-        },
-    )?;
-    Ok(Box::new(ImapDriver { session }))
+    let (session, _) = credentials::sign_in(ctx.shared, ctx.account, &imap.auth, |credential| {
+        ctx.shared.connector.connect(
+            &imap.incoming,
+            &Login {
+                username: &imap.username,
+                credential,
+            },
+        )
+    })?;
+    Ok(Box::new(ImapDriver {
+        session,
+        progress: sync::Progress::default(),
+    }))
 }
 
 /// See [`super::validate`].
@@ -102,9 +107,17 @@ impl Driver for ImapDriver {
         scope: &Scope,
         between: &mut Between<'_>,
     ) -> Result<(), Error> {
-        sync::sync_account(ctx, &mut *self.session, scope, &mut |session| {
-            between(&mut Served(session))
-        })
+        sync::sync_account(
+            ctx,
+            &mut *self.session,
+            &mut self.progress,
+            scope,
+            &mut |session| between(&mut Served(session)),
+        )
+    }
+
+    fn take_refusal(&mut self) -> Option<RemoteError> {
+        self.progress.refusal.take()
     }
 
     fn prefetch(&mut self, ctx: &Ctx<'_>, between: &mut Between<'_>) -> Result<(), Error> {

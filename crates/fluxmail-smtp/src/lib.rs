@@ -51,8 +51,10 @@
 //! A refusal is classified by the enhanced status code of RFC 3463 when the
 //! reply has one: an address the server finds wrong (`5.1.x`) is
 //! `InvalidInput`, a policy refusal of the login (`5.7.x`) is `Rejected`, and
-//! any 4xx reply is [`Deferred`](fluxmail_engine::RemoteErrorKind::Deferred),
-//! except 421, which is the server hanging up.
+//! any 4xx reply is [`Deferred`](fluxmail_engine::RemoteErrorKind::Deferred).
+//! So is a connection lost before the server had the whole message: only
+//! without a reply to the end of it may the server have taken it, which is
+//! [`Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable).
 //!
 //! A message is delivered to all of its recipients or to none: if the
 //! server refuses one, the transaction is reset and the error names every

@@ -3,16 +3,19 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use fluxmail_engine::{Envelope, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{Envelope, RemoteEdit, RemoteError};
 use fluxmail_proto::MessageFlags;
 use mail_parser::{Header, HeaderName, MessageParser};
 use serde::Deserialize;
 use serde_json::json;
 use ureq::http::Method;
 
-use crate::folders::{self, ALL};
+use crate::folders::{self, ALL, NewLabel};
 use crate::http::{Http, protocol, segment, unsupported};
-use crate::{batch, upload::upload};
+use crate::{
+    batch, sync,
+    upload::{nothing_sent, upload},
+};
 
 /// These mutable system labels round-trip as keywords, not as mailbox placements.
 pub(crate) const KEYWORD_LABELS: &[&str] = &[
@@ -31,6 +34,12 @@ const SENT: &str = "SENT";
 const TRASH: &str = "TRASH";
 const SPAM: &str = "SPAM";
 const BATCH_SIZE: usize = 1000;
+/// Up to this many messages are asked for their labels one by one before
+/// they are deleted; for more, listing the folder costs less quota.
+const FEW: usize = 10;
+/// How many messages have their labels read before those are acted on: few
+/// enough that a round that starts with the quota refilled gets further.
+const REMOVAL_CHUNK: usize = 50;
 
 /// Gmail's own label ids and system keywords: never mapped to a user label by
 /// their name.
@@ -69,15 +78,20 @@ struct UserLabels {
 
 impl UserLabels {
     fn load(http: &Http) -> Result<Self, RemoteError> {
+        Ok(Self::index(folders::user_labels(http)?))
+    }
+
+    /// The labels listed as `(id, name)`.
+    fn index(listed: Vec<(String, String)>) -> Self {
         let mut labels = Self {
             by_id: HashMap::new(),
             by_name: HashMap::new(),
         };
-        for (id, name) in folders::user_labels(http)? {
+        for (id, name) in listed {
             labels.by_name.insert(name.to_lowercase(), id.clone());
             labels.by_id.insert(id, name);
         }
-        Ok(labels)
+        labels
     }
 
     /// The id of the label named `name`, creating it when absent. Returns
@@ -88,27 +102,17 @@ impl UserLabels {
         if let Some(id) = self.by_name.get(&lower) {
             return Ok((id.clone(), false));
         }
-        #[derive(Deserialize)]
-        struct Created {
-            id: String,
-        }
-        match http.post::<Created>("/labels", &json!({"name": name})) {
-            Ok(created) => {
-                self.by_name.insert(lower, created.id.clone());
-                self.by_id.insert(created.id.clone(), name.to_owned());
-                Ok((created.id, true))
+        match folders::create_label(http, name)? {
+            NewLabel::Created(id) => {
+                self.by_name.insert(lower, id.clone());
+                self.by_id.insert(id.clone(), name.to_owned());
+                Ok((id, true))
             }
-            Err(error) => {
-                // Another client may have created the same label between
-                // the listing and the POST (409). Reload and reuse it.
-                if let Ok(fresh) = Self::load(http) {
-                    let found = fresh.by_name.get(&lower).cloned();
-                    if let Some(id) = found {
-                        *self = fresh;
-                        return Ok((id, true));
-                    }
-                }
-                Err(error)
+            // Another client created the label after the listing: reuse it.
+            NewLabel::Taken { labels, refusal } => {
+                *self = Self::index(labels);
+                let id = self.by_name.get(&lower).ok_or(refusal)?;
+                Ok((id.clone(), true))
             }
         }
     }
@@ -163,9 +167,11 @@ fn flag_labels(flags: MessageFlags) -> [(&'static str, bool); 2] {
     [(UNREAD, !flags.seen), (STARRED, flags.flagged)]
 }
 
+/// Makes the edits as label changes; labels of flags and keywords that are
+/// not edited stay as Gmail has them.
 pub(crate) fn set_flags(
     http: &Http,
-    changes: &[(String, MessageFlags, Vec<String>, Vec<String>)],
+    changes: &[RemoteEdit],
 ) -> Result<Option<HashMap<String, String>>, RemoteError> {
     let mut groups = Modifications::new();
     let mut user_labels: Option<UserLabels> = None;
@@ -174,8 +180,8 @@ pub(crate) fn set_flags(
         let size = http.batch_limit().min(rest.len());
         let (chunk, tail) = rest.split_at(size);
         rest = tail;
-        let ids: Vec<_> = chunk.iter().map(|(id, _, _, _)| id.as_str()).collect();
-        for ((id, flags, keywords, removed), current) in chunk.iter().zip(labels(http, &ids)?) {
+        let ids: Vec<_> = chunk.iter().map(|change| change.id.as_str()).collect();
+        for (RemoteEdit { id, flags, edits }, current) in chunk.iter().zip(labels(http, &ids)?) {
             let Some(current) = current else { continue };
             // Gmail drafts can have no label besides DRAFT. Answered and
             // forwarded also have no writable Gmail message label.
@@ -184,11 +190,18 @@ pub(crate) fn set_flags(
             }
             let mut add = Vec::new();
             let mut remove = Vec::new();
-            let desired = flag_labels(*flags).into_iter().chain(
-                KEYWORD_LABELS
-                    .iter()
-                    .map(|&label| (label, keywords.iter().any(|keyword| keyword == label))),
-            );
+            let desired = flag_labels(*flags)
+                .into_iter()
+                .zip([edits.flags.seen, edits.flags.flagged])
+                .filter_map(|(label, edited)| edited.then_some(label))
+                .chain(KEYWORD_LABELS.iter().filter_map(|&label| {
+                    let named = |keywords: &[String]| keywords.iter().any(|name| name == label);
+                    if named(&edits.added) {
+                        Some((label, true))
+                    } else {
+                        named(&edits.removed).then_some((label, false))
+                    }
+                }));
             for (label, enabled) in desired {
                 match (enabled, current.has(label)) {
                     (true, false) => add.push(label.to_owned()),
@@ -196,12 +209,14 @@ pub(crate) fn set_flags(
                     _ => {}
                 }
             }
-            let user_keywords: Vec<&str> = keywords
+            let user_keywords: Vec<&str> = edits
+                .added
                 .iter()
                 .map(String::as_str)
                 .filter(|keyword| is_user_keyword(keyword))
                 .collect();
-            let removed_user: Vec<&str> = removed
+            let removed_user: Vec<&str> = edits
+                .removed
                 .iter()
                 .map(String::as_str)
                 .filter(|keyword| is_user_keyword(keyword))
@@ -217,8 +232,6 @@ pub(crate) fn set_flags(
                     .iter()
                     .map(|name| name.to_lowercase())
                     .collect();
-                // Only labels the change explicitly cleared are removed:
-                // labels from a stale or pre-upgrade keyword cache stay.
                 for name in &removed_user {
                     let lower = name.to_lowercase();
                     if desired_lower.contains(&lower) {
@@ -386,11 +399,95 @@ fn relocate(
         .collect())
 }
 
-pub(crate) fn destroy(http: &Http, ids: &[String]) -> Result<(), RemoteError> {
-    let mut drafts = draft_index(http, ids.iter().map(String::as_str))?;
+/// Whether `label` shows its messages as a folder other than All Mail.
+fn is_folder(label: &str) -> bool {
+    matches!(label, "INBOX" | SENT | DRAFT | SPAM | TRASH) || label.starts_with("Label_")
+}
+
+/// Deletes messages from `folder`. One that other folders show too only
+/// loses the label; Gmail hides what is in Spam or Trash from the others, so
+/// from there it goes for good. Returns the ids of those that stay.
+pub(crate) fn destroy(
+    http: &Http,
+    ids: &[String],
+    folder: &str,
+) -> Result<Vec<String>, RemoteError> {
+    let mut stayed = Vec::new();
+    let mut present: Vec<&str> = ids.iter().map(String::as_str).collect();
+    if ids.len() > FEW {
+        let listed = sync::still_in(http, folder, ids)?;
+        present.retain(|&id| {
+            let here = listed.contains(id);
+            if !here {
+                stayed.push(id.to_owned());
+            }
+            here
+        });
+        if hidden(folder) {
+            erase(http, &present)?;
+            return Ok(stayed);
+        }
+    }
+    let mut stuck = false;
+    for chunk in present.chunks(http.batch_limit().clamp(1, REMOVAL_CHUNK)) {
+        stuck |= take_out(http, chunk, folder, &mut stayed)?;
+    }
+    if stuck {
+        return Err(protocol(
+            "Gmail cannot take a message out of All Mail, Sent or Drafts while another folder holds it",
+        ));
+    }
+    Ok(stayed)
+}
+
+/// [`destroy`] for a few messages, by the labels each has now. Says whether
+/// one of them cannot leave `folder`.
+fn take_out(
+    http: &Http,
+    ids: &[&str],
+    folder: &str,
+    stayed: &mut Vec<String>,
+) -> Result<bool, RemoteError> {
+    let mut stuck = false;
+    let mut doomed = Vec::new();
+    let mut groups = Modifications::new();
+    for (&id, current) in ids.iter().zip(labels(http, ids)?) {
+        let Some(current) = current else { continue };
+        let here = if folder == ALL {
+            !current.has(SPAM) && !current.has(TRASH)
+        } else {
+            current.has(folder)
+        };
+        if !here {
+            stayed.push(id.to_owned());
+            continue;
+        }
+        let elsewhere = !hidden(folder)
+            && current
+                .label_ids
+                .iter()
+                .any(|label| label != folder && is_folder(label));
+        if !elsewhere {
+            doomed.push(id);
+        } else if matches!(folder, ALL | SENT | DRAFT) {
+            stuck = true;
+        } else {
+            change(&mut groups, id, Vec::new(), vec![folder.to_owned()]);
+            stayed.push(id.to_owned());
+        }
+    }
+    modify(http, groups)?;
+    if !doomed.is_empty() {
+        erase(http, &doomed)?;
+    }
+    Ok(stuck)
+}
+
+fn erase(http: &Http, ids: &[&str]) -> Result<(), RemoteError> {
+    let mut drafts = draft_index(http, ids.iter().copied())?;
     let mut messages = Vec::new();
-    for id in ids {
-        if let Some(draft) = drafts.remove(id.as_str()) {
+    for &id in ids {
+        if let Some(draft) = drafts.remove(id) {
             http.delete_optional(&format!("/drafts/{}", segment(&draft.id)))?;
         } else {
             messages.push(id);
@@ -659,6 +756,9 @@ fn with_bcc<'a>(raw: &'a [u8], envelope: &Envelope) -> Result<Cow<'a, [u8]>, Rem
     Ok(Cow::Owned(result))
 }
 
+/// Sends `raw`; true when it replaced the draft `replaces`. Only
+/// [`RemoteErrorKind::Unreachable`] leaves it open whether Gmail has the
+/// message.
 pub(crate) fn submit(
     http: &Http,
     raw: &[u8],
@@ -671,37 +771,33 @@ pub(crate) fn submit(
         ));
     }
     let raw = with_bcc(raw, envelope)?;
-    let result = (|| {
-        if let Some(replaces) = replaces
-            && let Some(draft) = draft_index(http, [replaces])?.remove(replaces)
-            && upload::<MessageId>(
-                http,
-                Method::POST,
-                "/drafts/send",
-                &json!({"id":draft.id,"message":draft_message(&draft)}),
-                &raw,
-            )?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        upload::<MessageId>(http, Method::POST, "/messages/send", &json!({}), &raw)?
-            .ok_or_else(|| protocol("Gmail send upload endpoint was not found"))?;
-        Ok(false)
-    })();
-    result.map_err(|error: RemoteError| {
-        if error.kind == RemoteErrorKind::Unreachable {
-            protocol(format!(
-                "Gmail delivery could not be confirmed. Retrying may send a duplicate. {error}"
-            ))
-        } else {
-            error
-        }
-    })
+    let draft = match replaces {
+        Some(replaces) => draft_index(http, [replaces])
+            .map_err(nothing_sent)?
+            .remove(replaces),
+        None => None,
+    };
+    if let Some(draft) = draft
+        && upload::<MessageId>(
+            http,
+            Method::POST,
+            "/drafts/send",
+            &json!({"id":draft.id,"message":draft_message(&draft)}),
+            &raw,
+        )?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    upload::<MessageId>(http, Method::POST, "/messages/send", &json!({}), &raw)?
+        .ok_or_else(|| protocol("Gmail send upload endpoint was not found"))?;
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
+    use fluxmail_engine::RemoteErrorKind;
+
     use super::*;
     use crate::tests::{Wire, batch_wire, json_wire, serve, serve_checked, serve_wire, wire};
 
@@ -795,8 +891,59 @@ mod tests {
         )
         .unwrap_err();
         server.join().unwrap();
-        assert_eq!(error.kind, RemoteErrorKind::Protocol);
-        assert!(error.message.contains("Retrying may send a duplicate"));
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    }
+
+    #[test]
+    fn a_failed_draft_lookup_says_that_nothing_was_sent() {
+        // The script ends after the lookup: a send would find no server.
+        let (http, server) = serve_wire(vec![wire(
+            "GET",
+            "/drafts?maxResults=500",
+            503,
+            "Retry-After: 7\r\n",
+            String::new(),
+            |_, _| {},
+        )]);
+        let error = submit(
+            &http,
+            RAW,
+            &envelope(&["ann@example.org", "cc@example.org"]),
+            Some("m1"),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
+        assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn a_draft_send_without_a_clear_answer_stays_unconfirmed() {
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                "/drafts?maxResults=500",
+                200,
+                json!({"drafts":[{"id":"d1","message":{"id":"m1","threadId":"t1"}}]}),
+            ),
+            media(
+                "POST",
+                "/drafts/send",
+                json!({"id":"d1","message":{"threadId":"t1"}}),
+                RAW,
+                503,
+                json!({}),
+            ),
+        ]);
+        let error = submit(
+            &http,
+            RAW,
+            &envelope(&["ann@example.org", "cc@example.org"]),
+            Some("m1"),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
     }
 
     #[test]
@@ -889,17 +1036,70 @@ mod tests {
         let labels = set_flags(
             &http,
             &[
-                (
-                    "m1".into(),
+                edit(
+                    "m1",
                     flags,
-                    vec!["CATEGORY_PERSONAL".into(), "SENT".into()],
-                    Vec::new(),
+                    flags,
+                    &["CATEGORY_PERSONAL", "SENT"],
+                    &["IMPORTANT"],
                 ),
-                ("m2".into(), flags, Vec::new(), Vec::new()),
+                edit("m2", flags, flags, &[], &[]),
             ],
         )
         .unwrap();
         assert!(labels.is_none());
+        server.join().unwrap();
+    }
+
+    fn edit(
+        id: &str,
+        flags: MessageFlags,
+        edited: MessageFlags,
+        added: &[&str],
+        removed: &[&str],
+    ) -> RemoteEdit {
+        let words = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+        RemoteEdit {
+            id: id.to_owned(),
+            flags,
+            edits: fluxmail_engine::FlagEdits {
+                flags: edited,
+                added: words(added),
+                removed: words(removed),
+                unsure: false,
+            },
+        }
+    }
+
+    #[test]
+    fn labels_changed_elsewhere_survive_an_edit_of_another_flag() {
+        // Read and marked important in Gmail since the last sync; starred here.
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                "/messages/m1?format=minimal",
+                200,
+                json!({"labelIds":["INBOX","IMPORTANT","Label_1"]}),
+            ),
+            wire(
+                "POST",
+                "/messages/batchModify",
+                204,
+                "",
+                String::new(),
+                |_, body| {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                        json!({"ids":["m1"],"addLabelIds":["STARRED"],"removeLabelIds":[]})
+                    );
+                },
+            ),
+        ]);
+        let starred = MessageFlags {
+            flagged: true,
+            ..MessageFlags::default()
+        };
+        set_flags(&http, &[edit("m1", starred, starred, &[], &[])]).unwrap();
         server.join().unwrap();
     }
 
@@ -937,17 +1137,18 @@ mod tests {
         ]);
         let labels = set_flags(
             &http,
-            &[(
-                "m1".into(),
+            &[edit(
+                "m1",
                 MessageFlags::default(),
-                vec![
-                    "CATEGORY_PERSONAL".into(),
-                    "$Junk".into(),
-                    "$NotJunk".into(),
-                    "$MDNSent".into(),
-                    "IMPORTANT".into(),
+                MessageFlags::default(),
+                &[
+                    "CATEGORY_PERSONAL",
+                    "$Junk",
+                    "$NotJunk",
+                    "$MDNSent",
+                    "IMPORTANT",
                 ],
-                vec!["Work".into(), "$Phishing".into()],
+                &["Work", "$Phishing"],
             )],
         )
         .unwrap();
@@ -1001,11 +1202,12 @@ mod tests {
         ]);
         let labels = set_flags(
             &http,
-            &[(
-                "m1".into(),
+            &[edit(
+                "m1",
                 MessageFlags::default(),
-                vec!["CATEGORY_PERSONAL".into(), "Brand New".into()],
-                Vec::new(),
+                MessageFlags::default(),
+                &["CATEGORY_PERSONAL", "Brand New"],
+                &[],
             )],
         )
         .unwrap();
@@ -1057,6 +1259,12 @@ mod tests {
                 200,
                 json!({"id":"sent"}),
             ),
+            json_wire(
+                "GET",
+                "/messages/other?format=minimal",
+                200,
+                json!({"labelIds":["DRAFT"]}),
+            ),
             list("other"),
             json_wire("DELETE", "/drafts/d1", 204, json!(null)),
         ]);
@@ -1079,7 +1287,117 @@ mod tests {
             )
             .unwrap()
         );
-        destroy(&http, &["other".into()]).unwrap();
+        destroy(&http, &["other".into()], DRAFT).unwrap();
+        server.join().unwrap();
+    }
+
+    /// A request that sends `expected` and is answered without a body.
+    fn posts(path: &str, expected: serde_json::Value) -> crate::tests::Wire {
+        wire("POST", path, 204, "", String::new(), move |_, body| {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                expected
+            );
+        })
+    }
+
+    fn no_drafts() -> crate::tests::Wire {
+        json_wire("GET", "/drafts?maxResults=500", 200, json!({}))
+    }
+
+    #[test]
+    fn a_message_is_deleted_only_from_the_last_folder_that_shows_it() {
+        let labeled = |labels: serde_json::Value| {
+            json_wire(
+                "GET",
+                "/messages/m1?format=minimal",
+                200,
+                json!({ "labelIds": labels }),
+            )
+        };
+        let (http, server) = serve_wire(vec![
+            // Copied to Label_1: it only leaves the inbox.
+            labeled(json!(["INBOX", "UNREAD", "Label_1"])),
+            posts(
+                "/messages/batchModify",
+                json!({"ids":["m1"],"addLabelIds":[],"removeLabelIds":["INBOX"]}),
+            ),
+            // Another client took it out of the inbox already.
+            labeled(json!(["Label_1"])),
+            // Sent is no label to take off.
+            labeled(json!(["SENT", "Label_1"])),
+            // Trash hides it from Label_1.
+            labeled(json!(["TRASH", "Label_1"])),
+            no_drafts(),
+            posts("/messages/batchDelete", json!({"ids":["m1"]})),
+            // No other folder has it.
+            labeled(json!(["INBOX", "STARRED", "CATEGORY_UPDATES"])),
+            no_drafts(),
+            posts("/messages/batchDelete", json!({"ids":["m1"]})),
+        ]);
+        let ids = ["m1".to_owned()];
+        assert_eq!(destroy(&http, &ids, "INBOX").unwrap(), ids);
+        assert_eq!(destroy(&http, &ids, "INBOX").unwrap(), ids);
+        assert!(destroy(&http, &ids, SENT).unwrap_err().is_refusal());
+        assert!(destroy(&http, &ids, TRASH).unwrap().is_empty());
+        assert!(destroy(&http, &ids, "INBOX").unwrap().is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn emptying_a_folder_spares_what_left_it_or_is_in_another() {
+        let ids: Vec<String> = (0..=FEW).map(|n| format!("m{n:02}")).collect();
+        let (moved, held) = ids.split_first().unwrap();
+        let (shared, alone) = held.split_first().unwrap();
+        let listed: Vec<_> = held
+            .iter()
+            .map(|id| json!({"id":id,"threadId":id}))
+            .collect();
+        let list = |folder: &str, hidden: bool| {
+            json_wire(
+                "GET",
+                &format!("/messages?includeSpamTrash={hidden}&labelIds={folder}&maxResults=500"),
+                200,
+                json!({ "messages": listed }),
+            )
+        };
+        let paths: Vec<_> = held
+            .iter()
+            .map(|id| format!("/messages/{id}?format=minimal"))
+            .collect();
+        let parts: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let labels = if index == 0 {
+                    json!(["Label_1", "INBOX"])
+                } else {
+                    json!(["Label_1"])
+                };
+                (path.as_str(), 200, json!({ "labelIds": labels }))
+            })
+            .collect();
+        let (http, server) = serve_wire(vec![
+            list("TRASH", true),
+            no_drafts(),
+            posts("/messages/batchDelete", json!({ "ids": held })),
+            list("Label_1", false),
+            batch_wire("GET", &parts),
+            posts(
+                "/messages/batchModify",
+                json!({"ids":[shared],"addLabelIds":[],"removeLabelIds":["Label_1"]}),
+            ),
+            no_drafts(),
+            posts("/messages/batchDelete", json!({ "ids": alone })),
+        ]);
+        assert_eq!(
+            destroy(&http, &ids, TRASH).unwrap(),
+            std::slice::from_ref(moved)
+        );
+        assert_eq!(
+            destroy(&http, &ids, "Label_1").unwrap(),
+            [moved.clone(), shared.clone()]
+        );
         server.join().unwrap();
     }
 

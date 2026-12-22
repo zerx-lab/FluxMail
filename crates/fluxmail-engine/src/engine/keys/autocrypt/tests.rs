@@ -6,7 +6,7 @@ use fluxmail_proto::{
     MailboxRole, MessageId, Protection, Query, Response,
 };
 
-use super::super::render_outgoing;
+use super::super::tests::render_outgoing;
 use super::AUTOCRYPT_FRESHNESS;
 use crate::compose::{Calendar, File, Outgoing};
 use crate::testing::{Fixture, ScriptedPgp, manual_sync, person};
@@ -56,7 +56,7 @@ fn generate(engine: &Engine, account: AccountId) -> KeyInfo {
 }
 
 fn key_of(fx: &Fixture, address: &str, origin: KeyOrigin, expires: Option<i64>) -> KeyId {
-    let scheme = if origin == KeyOrigin::Directory {
+    let scheme = if matches!(origin, KeyOrigin::Directory | KeyOrigin::Signature) {
         CryptoScheme::Smime
     } else {
         CryptoScheme::OpenPgp
@@ -203,7 +203,7 @@ fn a_single_recipients_recommendation_follows_what_the_account_knows_of_the_key(
             .unwrap();
     };
     type Hold = fn(&Fixture, AccountId, &str);
-    let table: [(&str, Hold, bool, EncryptionRecommendation); 16] = [
+    let table: [(&str, Hold, bool, EncryptionRecommendation); 17] = [
         ("nothing", |_, _, _| {}, true, Disable),
         (
             "a current key without a preference",
@@ -271,6 +271,14 @@ fn a_single_recipients_recommendation_follows_what_the_account_knows_of_the_key(
             },
             true,
             Available,
+        ),
+        (
+            "a certificate that came with a signature and nobody trusts",
+            |fx, _, who| {
+                key_of(fx, who, KeyOrigin::Signature, None);
+            },
+            true,
+            Disable,
         ),
         (
             "a key found by Web Key Directory",
@@ -620,6 +628,84 @@ fn gossip_in_an_encrypted_message_teaches_the_keys_of_its_other_recipients() {
     let carol = peer_of(&fx, account, "carol@example.org").unwrap();
     assert_ne!(carol.gossip_key, Some(old_key));
     assert_eq!(carol.gossip_timestamp, 1_764_460_800);
+}
+
+/// Delivers a message with this date that carries a key ending then.
+type Teach<'a> = &'a dyn Fn(&str, i64);
+
+#[test]
+fn a_renewed_key_replaces_the_expired_copy_and_an_older_copy_does_not() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    let (soon, later) = (NOW - DAY, NOW + 365 * DAY);
+    let header = |date: &str, ends: i64| {
+        let raw = format!(
+            "From: bob@example.org\r\nDate: {date}\r\n\
+             Autocrypt: addr=bob@example.org; keydata=bob@example.org+until:{ends}\r\n\r\nhi\r\n"
+        );
+        super::super::received_headers(&engine.shared, account, raw.as_bytes()).unwrap();
+    };
+    let gossip = |date: &str, ends: i64| {
+        pgp.opens_as(
+            format!(
+                "Autocrypt-Gossip: addr=carol@example.org; keydata=carol@example.org+until:{ends}\r\n\
+                 Content-Type: text/plain\r\n\r\nhi\r\n"
+            )
+            .as_bytes(),
+        );
+        let raw = [
+            format!(
+                "From: bob@example.org\r\nTo: ada@example.com, carol@example.org\r\nDate: {date}\r\n"
+            )
+            .as_bytes(),
+            ENCRYPTED,
+        ]
+        .concat();
+        read(&engine, seed(&fx, account, &raw));
+    };
+    let learned = |peer: &str| {
+        let peer = peer_of(&fx, account, peer).unwrap();
+        let id = peer.key.or(peer.gossip_key).unwrap();
+        fx.storage.key(id).unwrap().unwrap().info
+    };
+    let teach: [(&str, Teach<'_>); 2] =
+        [("bob@example.org", &header), ("carol@example.org", &gossip)];
+    for (who, teach) in teach {
+        teach("1 Nov 2025 00:00:00 +0000", soon);
+        let first = learned(who);
+        assert_eq!(first.expires, Some(soon), "{who}");
+        assert_eq!(recommend(&engine, account, &[who], None), Disable, "{who}");
+
+        teach("10 Nov 2025 00:00:00 +0000", later);
+        let renewed = learned(who);
+        assert_eq!(renewed.id, first.id, "{who}");
+        assert_eq!(renewed.origin, KeyOrigin::Autocrypt, "{who}");
+        assert_eq!(renewed.expires, Some(later), "{who}");
+        assert_ne!(recommend(&engine, account, &[who], None), Disable, "{who}");
+
+        // A program that still sends the old copy takes nothing back.
+        teach("20 Nov 2025 00:00:00 +0000", soon);
+        assert_eq!(learned(who).expires, Some(later), "{who}");
+    }
+}
+
+#[test]
+fn a_received_copy_of_an_own_key_leaves_the_key_and_its_secret_alone() {
+    let fx = Fixture::new();
+    let ada = fx.account("ada@example.com").id;
+    let bob = fx.account("bob@example.org").id;
+    let (engine, _) = start(&fx);
+    let own = generate(&engine, bob);
+    let raw = b"From: bob@example.org\r\nDate: 1 Nov 2025 00:00:00 +0000\r\n\
+        Autocrypt: addr=bob@example.org; keydata=bob@example.org+until:9999999999\r\n\r\nhi\r\n";
+    super::super::received_headers(&engine.shared, ada, raw).unwrap();
+    assert_eq!(
+        peer_of(&fx, ada, "bob@example.org").unwrap().key,
+        Some(own.id)
+    );
+    assert_eq!(fx.storage.key(own.id).unwrap().unwrap().info, own);
 }
 
 #[test]

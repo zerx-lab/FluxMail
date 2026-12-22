@@ -184,8 +184,19 @@ pub enum Stored {
         href: Option<String>,
         etag: Option<String>,
     },
+    /// The server keeps the card, but `error` stopped a later step of the
+    /// same upload (its picture, a group's members). `href` and `etag` are
+    /// as for `Saved`. The engine keeps them, so the card is not made
+    /// twice, and uploads the rest at the next sync. An upload that wrote
+    /// nothing is an error instead: the engine would repeat it forever.
+    Partial {
+        href: Option<String>,
+        etag: Option<String>,
+        error: RemoteError,
+    },
     /// The condition did not hold: somebody else changed (or made) the card.
-    Conflict,
+    /// `href` is where that card is, when it is not where the upload asked.
+    Conflict { href: Option<String> },
 }
 
 /// How a removal ended.
@@ -210,6 +221,13 @@ pub trait AddressBookSession: Send {
 
     /// The cards at `hrefs`; one that does not exist is left out.
     fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError>;
+
+    /// The `UID` of the card at `href` on a server that names cards itself
+    /// and keeps no other `UID` (Google, Microsoft Graph); `None` when the
+    /// card keeps the one it was uploaded with. Answers without the network.
+    fn uid_of(&self, _href: &str) -> Option<String> {
+        None
+    }
 
     /// Writes `vcard` at `href` if `condition` holds.
     fn put(

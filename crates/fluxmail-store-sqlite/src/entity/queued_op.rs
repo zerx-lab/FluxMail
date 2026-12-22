@@ -26,6 +26,10 @@ pub struct Model {
     /// of sending it.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub discarded: bool,
+    /// What tells whether an unanswered attempt was carried out, in the
+    /// engine's own encoding.
+    #[sea_orm(column_type = "Blob")]
+    pub mark: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

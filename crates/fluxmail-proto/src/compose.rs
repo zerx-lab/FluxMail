@@ -436,4 +436,33 @@ pub struct OutboxItem {
     /// which only an undo window sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<Scheduled>,
+    /// The server has taken the message for at least one recipient. Whatever
+    /// is still to do, or has failed, the message counts as sent: writing it
+    /// anew would reach them twice.
+    #[serde(default)]
+    pub accepted: bool,
+    /// The `Bcc` recipients who are sent a copy of their own and have not
+    /// got it yet. This is for the sender alone: no recipient may learn of
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<BlindCopy>,
+}
+
+/// A `Bcc` recipient whose copy is sent apart from the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlindCopy {
+    pub address: String,
+    pub state: BlindCopyState,
+}
+
+/// Why a [`BlindCopy`] has not arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum BlindCopyState {
+    /// It has yet to be sent, or is sent again by itself.
+    Waiting,
+    /// The server did not take it.
+    Refused(Failure),
+    /// The server may have it: sending it again may make a duplicate.
+    Unconfirmed,
 }

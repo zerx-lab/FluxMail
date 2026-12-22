@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota};
 
-use super::structure;
+use super::{structure, sync};
 use crate::driver::{Reply, Request, text_of};
 use crate::engine::keys;
 use crate::shared::Ctx;
@@ -124,7 +124,8 @@ pub(super) fn enter_message(
 }
 
 /// The message's content: downloaded whole when it is light or its files
-/// are, else only its text, the files left on the server until asked for.
+/// are, or when text and files are inside a TNEF container, else only its
+/// text, the files left on the server until asked for.
 fn body(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
@@ -148,8 +149,9 @@ fn body(
     {
         return whole(session, ctx, id, location);
     }
-    let wanted = parse::body_sections(&structure::structure(&root, &|_| false));
-    if structure::weight(&root, &wanted) < limit {
+    let shape = structure::structure(&root, &|_| false);
+    let wanted = parse::body_sections(&shape);
+    if structure::weight(&root, &wanted) < limit || parse::holds_container(&shape) {
         return whole(session, ctx, id, location);
     }
     text_only(session, ctx, id, location, &root, &wanted)
@@ -365,24 +367,26 @@ fn fetch_part_range(
         .ok_or(Error::MessageGone(id))
 }
 
-/// Stores up to `count` messages older than the oldest stored one of the
-/// mailbox, and records whether still older ones may wait.
+/// Stores the next `count` messages below where the mailbox's history
+/// starts, and records where it starts then and whether still older ones may
+/// wait. Messages of the page that are stored already (found by a search, or
+/// for a conversation) are brought up to date instead; a page of nothing
+/// else brings the person no older mail, so a longer one follows it.
+///
+/// What the server lists decides where a page ends and which messages are
+/// gone. An answer to the `FETCH` can be missing, or unreadable, for a
+/// message that is still there.
 fn older(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     mailbox: MailboxId,
     count: u32,
 ) -> Result<(), Error> {
-    let (stored, lowest) = {
-        let storage = ctx.lock()?;
-        let Some(stored) = storage.mailbox(mailbox)? else {
-            return Err(Error::MailboxNotFound(mailbox));
-        };
-        let lowest = storage.lowest_uid(mailbox)?;
-        (stored, lowest)
+    let Some(stored) = ctx.lock()?.mailbox(mailbox)? else {
+        return Err(Error::MailboxNotFound(mailbox));
     };
-    let Some(lowest) = lowest else {
-        // Nothing stored to go back from: the first sync reads the newest.
+    let Some(before) = stored.history_from else {
+        // Nothing read to go back from: the first sync reads the newest.
         return Ok(());
     };
     let uid_validity = session.enter(&stored.remote)?;
@@ -390,12 +394,31 @@ fn older(
         // Renumbered: the next sync starts the mailbox over.
         return Ok(());
     }
-    let fetched = session.fetch_older(lowest, count)?;
-    let full_page = u32::try_from(fetched.len()).is_ok_and(|read| read >= count);
-    let messages: Vec<NewMessage> = fetched.iter().map(parse::envelope).collect();
-    let mut storage = ctx.lock()?;
-    if !messages.is_empty() {
+    let keywords = !session.features().gmail;
+    let mut count = usize::try_from(count.max(1)).unwrap_or(usize::MAX);
+    let mut last = before.saturating_sub(1);
+    let mut listed = session.search_uids(1..=last)?;
+    loop {
+        let page = listed.split_off(listed.len().saturating_sub(count));
+        let from = page
+            .first()
+            .filter(|_| !listed.is_empty())
+            .map_or(1, |oldest| *oldest);
+        let fetched = session.fetch_uids(&page)?;
+        let mut messages: Vec<NewMessage> = fetched.iter().map(parse::envelope).collect();
+        let mut storage = ctx.lock()?;
+        sync::follow_page(
+            &mut storage,
+            ctx.account,
+            mailbox,
+            from..=last,
+            page,
+            &fetched,
+            keywords,
+        )?;
+        sync::keep_changes(&mut storage, ctx.account, mailbox, &mut messages)?;
         let inserted = storage.insert_messages(mailbox, messages)?;
+        let grown = !inserted.added.is_empty();
         let announced: Vec<MessageSummary> = inserted
             .added
             .into_iter()
@@ -404,9 +427,14 @@ fn older(
         if !announced.is_empty() {
             storage.publish(Event::MessagesUpserted(announced));
         }
+        storage.set_mailbox_history_from(mailbox, from)?;
+        storage.set_mailbox_has_older(mailbox, from > 1)?;
+        if grown || from <= 1 {
+            return Ok(());
+        }
+        last = from.saturating_sub(1);
+        count = count.saturating_mul(2);
     }
-    storage.set_mailbox_has_older(mailbox, full_page)?;
-    Ok(())
 }
 
 /// Searches the mailboxes on the server and stores the hits not stored

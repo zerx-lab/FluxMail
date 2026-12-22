@@ -19,7 +19,10 @@ pub trait UnsubscribeHttp: Send + Sync {
 
 /// Checks whether a DKIM signature authenticates the one-click list headers.
 pub trait ListVerifier: Send + Sync {
-    fn permits_one_click(&self, raw: &[u8]) -> Result<bool, RemoteError>;
+    /// `receiving` is as for [`MailAuth::authenticate`](crate::MailAuth::authenticate):
+    /// the time these hosts received the message decides whether a signature
+    /// had expired.
+    fn permits_one_click(&self, raw: &[u8], receiving: &[String]) -> Result<bool, RemoteError>;
 }
 
 /// Fetches what a certificate points to (an issuer certificate, an OCSP

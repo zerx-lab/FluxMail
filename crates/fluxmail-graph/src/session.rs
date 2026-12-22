@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    ServerIdentity, ServerRule, StoreFeatures, StoreSession, SubmissionStatus,
+    BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, Lookup, RemoteEdit, RemoteError,
+    RemoteFolder, RemoteItem, ServerIdentity, ServerRule, StoreFeatures, StoreSession,
+    SubmissionStatus,
 };
 use fluxmail_proto::{
     KeywordColor, KeywordHue, MessageBody, MessageFlags, MessageId, Quota, SearchCriteria, Vacation,
@@ -13,6 +14,7 @@ use fluxmail_proto::{
 
 use crate::folders::{FolderTree, WellKnown};
 use crate::http::{Http, unsupported};
+use crate::leftover::Leftover;
 use crate::outbox::MAX_DELAYED_SEND;
 use crate::{categories, identities, rules, vacation};
 
@@ -27,6 +29,9 @@ pub(crate) struct GraphSession {
     /// The folders as the last `mailFolders/delta` round left them; `None`
     /// before the first round.
     pub(crate) folder_tree: Option<FolderTree>,
+    /// What the last lookup found of an interrupted import, for the import
+    /// that follows it.
+    pub(crate) leftover: Option<Leftover>,
 }
 
 impl GraphSession {
@@ -38,6 +43,7 @@ impl GraphSession {
             http,
             well_known,
             folder_tree: None,
+            leftover: None,
         })
     }
 }
@@ -83,6 +89,41 @@ impl StoreSession for GraphSession {
         GraphSession::older(self, folder, oldest, count)
     }
 
+    fn items(&mut self, folder: &str, ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
+        GraphSession::items(self, folder, ids)
+    }
+
+    fn find_message(
+        &mut self,
+        folder: &str,
+        message_id: &str,
+        received: i64,
+    ) -> Result<Option<String>, RemoteError> {
+        GraphSession::find_message(self, folder, message_id, received)
+    }
+
+    fn import(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: i64,
+        created: &mut dyn FnMut(&str),
+    ) -> Result<String, RemoteError> {
+        GraphSession::import(self, folder, raw, flags, received, created)
+    }
+
+    fn finish_import(
+        &mut self,
+        folder: &str,
+        id: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: i64,
+    ) -> Result<bool, RemoteError> {
+        GraphSession::finish_import(self, folder, id, raw, flags, received)
+    }
+
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
         GraphSession::thread(self, id)
     }
@@ -103,10 +144,7 @@ impl StoreSession for GraphSession {
         GraphSession::fetch_part(self, id, part)
     }
 
-    fn set_flags(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>)],
-    ) -> Result<(), RemoteError> {
+    fn set_flags(&mut self, changes: &[RemoteEdit]) -> Result<(), RemoteError> {
         GraphSession::set_flags(self, changes)
     }
 
@@ -137,8 +175,8 @@ impl StoreSession for GraphSession {
         self.relocate(ids, to, "copy")
     }
 
-    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
-        GraphSession::destroy(self, ids)
+    fn destroy(&mut self, ids: &[String], folder: &str) -> Result<Vec<String>, RemoteError> {
+        self.destroy_in(ids, folder)
     }
 
     fn create_folder(
@@ -223,6 +261,12 @@ impl StoreSession for GraphSession {
 
     fn max_delayed_send(&self) -> u32 {
         MAX_DELAYED_SEND
+    }
+
+    /// A held message is named by its `Message-ID`, in angle brackets,
+    /// whether or not Graph has it: its status tells.
+    fn find_submissions(&mut self, message_id: &str) -> Result<Vec<String>, RemoteError> {
+        Ok(vec![format!("<{message_id}>")])
     }
 
     fn submission_status(&mut self, id: &str) -> Result<SubmissionStatus, RemoteError> {

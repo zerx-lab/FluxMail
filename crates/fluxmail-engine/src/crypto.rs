@@ -99,6 +99,24 @@ pub trait Crypto: Send + Sync {
     /// for anything that is not a certificate.
     fn certificate_binding(&self, public: &[u8]) -> Result<Option<String>, CryptoError>;
 
+    /// What the S/MIME certificate in `public` may be used for, by its key
+    /// usage and the kind of its key; its validity period is not looked at.
+    /// People have two certificates for one address where each does one.
+    fn certificate_usage(&self, public: &[u8]) -> Result<CertificateUsage, CryptoError>;
+
+    /// Whether the S/MIME certificate in `public` is trusted for `address`
+    /// now, as a signature made with it would be: the person trusted it for
+    /// the address, or it names the address and chains to a trusted
+    /// authority. Asks [`KeyLookup::trust`], and [`KeyLookup::fetch`] for an
+    /// issuer that is missing. Whether it was revoked is for
+    /// [`Crypto::certificate_revocation`].
+    fn certificate_trusted(
+        &self,
+        public: &[u8],
+        address: &str,
+        keys: &dyn KeyLookup,
+    ) -> Result<bool, CryptoError>;
+
     /// Wraps an outgoing MIME entity in its protective outer entity. See
     /// [`Protect`] for what is produced.
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError>;
@@ -229,6 +247,14 @@ pub trait Crypto: Send + Sync {
     /// [`CryptoError::Malformed`].
     fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError>;
 
+    /// The OpenPGP key `held` with what `received`, a copy of the same key
+    /// its owner sent, says that it does not: newer self-signatures (a later
+    /// expiry), revocations and subkeys. Nothing `held` says is lost, so an
+    /// old copy changes nothing. A user id for an address `held` does not
+    /// name is left out: nobody vouched for that one. A `received` that is
+    /// another key is [`CryptoError::Malformed`].
+    fn renew(&self, held: &[u8], received: &[u8]) -> Result<KeyMaterial, CryptoError>;
+
     /// The armored revocation certificate of the OpenPGP key `public`: its
     /// primary key and the revocation signature, nothing else, so that it
     /// can be handed to whoever must learn of the revocation. A key that is
@@ -257,6 +283,13 @@ pub struct Generate<'a> {
     pub expires_in_days: Option<u32>,
     /// OpenPGP: the key format. S/MIME has no version 6.
     pub version: OpenPgpVersion,
+}
+
+/// What a certificate may be used for ([`Crypto::certificate_usage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CertificateUsage {
+    pub sign: bool,
+    pub encrypt: bool,
 }
 
 /// A secret key as a file.
@@ -341,12 +374,13 @@ impl fmt::Debug for StoredKey {
 /// | no | some | `multipart/encrypted` | `application/pkcs7-mime; smime-type=enveloped-data` |
 /// | yes | some | `multipart/encrypted` whose payload is signed too | the signed entity, enveloped |
 ///
-/// The signer's own key is among the recipients when both are set, so the
-/// sent copy stays readable; it must be able to receive like any other
-/// recipient's (a certificate whose key usage lacks encipherment or key
-/// agreement is refused as [`CryptoError::Unusable`]). With `sign` unset the
-/// caller adds the sender's own public key to `encrypt_to` for the same
-/// reason.
+/// The sender is among the recipients, so the sent copy stays readable. The
+/// signer of an OpenPGP message is added when there is anyone to encrypt to;
+/// with `sign` unset the caller adds the sender's own public key to
+/// `encrypt_to`. For S/MIME the caller always adds the sender's own
+/// certificate, because the one that signs may not be the one that receives.
+/// A recipient's certificate whose key usage lacks encipherment or key
+/// agreement is refused as [`CryptoError::Unusable`].
 ///
 /// Clear signing (`multipart/signed`) needs a 7-bit entity: quoted-printable
 /// or base64 for anything else, otherwise a mail server may rewrite it and
@@ -362,8 +396,14 @@ pub struct Protect<'a> {
     /// certificate chain rides along in the signature.
     pub sign: Option<&'a StoredKey>,
     /// The public parts of the keys to encrypt to: one per recipient.
-    /// Empty: do not encrypt.
+    /// Empty, with `hidden_to` empty too: do not encrypt.
     pub encrypt_to: &'a [&'a [u8]],
+    /// The keys of the recipients the others must not learn of (`Bcc`).
+    /// OpenPGP encrypts to them without naming them (RFC 9580 section
+    /// 5.1.8); the number of them still shows. S/MIME has no such thing
+    /// and refuses them as [`CryptoError::Unsupported`]: they need a message
+    /// of their own.
+    pub hidden_to: &'a [&'a [u8]],
     /// OpenPGP only: protect the plain-text body in place (inline PGP)
     /// instead of wrapping the entity. The entity must be a single
     /// `text/plain` part; anything else is [`CryptoError::Unsupported`].
@@ -394,8 +434,11 @@ pub struct ProtectFile<'a> {
     pub data: &'a [u8],
     /// Sign with this key: it needs both parts.
     pub sign: Option<&'a StoredKey>,
-    /// The public parts of the keys to encrypt to. Empty: do not encrypt.
+    /// The public parts of the keys to encrypt to. Empty, with `hidden_to`
+    /// empty too: do not encrypt.
     pub encrypt_to: &'a [&'a [u8]],
+    /// As [`Protect::hidden_to`].
+    pub hidden_to: &'a [&'a [u8]],
 }
 
 /// A message [`Crypto::unprotect`] found protected.
@@ -411,8 +454,8 @@ pub struct Unprotected {
     pub entity: Option<Vec<u8>>,
     /// The signer's certificate, for an S/MIME signature that verified and
     /// whose certificate the lookup did not hold: the engine keeps it with
-    /// `KeyOrigin::Signature` so mail can be encrypted to it. Keeping it
-    /// does not trust it: the signature is valid only when the certificate
+    /// `KeyOrigin::Signature`. Keeping it does not trust it: the signature
+    /// is valid, and mail is encrypted to it, only when the certificate
     /// chains to a trusted authority or the person trusted it.
     pub learned: Option<KeyMaterial>,
 }

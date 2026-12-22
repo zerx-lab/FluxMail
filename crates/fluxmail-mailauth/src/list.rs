@@ -7,13 +7,19 @@ use fluxmail_engine::RemoteError;
 use crate::canon::Message;
 use crate::dkim::{self, Keys};
 use crate::net::Dns;
+use crate::received;
 
 const LIST: &str = "List-Unsubscribe";
 const POST: &str = "List-Unsubscribe-Post";
 /// Bound DNS work on messages with many signatures.
 const MAX_LOOKUPS: usize = 4;
 
-pub(crate) fn permits_one_click(raw: &[u8], now: u64, dns: &dyn Dns) -> Result<bool, RemoteError> {
+pub(crate) fn permits_one_click(
+    raw: &[u8],
+    receiving: &[String],
+    now: u64,
+    dns: &dyn Dns,
+) -> Result<bool, RemoteError> {
     let Some(message) = Message::parse(raw) else {
         return Ok(false);
     };
@@ -29,8 +35,11 @@ pub(crate) fn permits_one_click(raw: &[u8], now: u64, dns: &dyn Dns) -> Result<b
     }) {
         return Ok(false);
     }
+    let received = received::block(&message, receiving, &received::unconfirmed)
+        .received_at()
+        .unwrap_or(now);
     let mut keys = Keys::new(dns, MAX_LOOKUPS);
-    let checked = dkim::verify(&message, now, &mut keys, |signature| {
+    let checked = dkim::verify(&message, received, &mut keys, |signature| {
         ["From", LIST, POST].iter().all(|needed| {
             signature
                 .signed

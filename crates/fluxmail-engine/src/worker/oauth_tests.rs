@@ -1,4 +1,4 @@
-use super::{Pending, Worker};
+use super::{Pending, Resend, Worker};
 use crate::driver::{Between, Driver, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Fixture, imap_settings, manual_sync};
@@ -6,7 +6,9 @@ use crate::{
     AuthError, AuthErrorKind, Authorizer, Error, PendingGrant, Refreshed, RemoteError,
     RemoteErrorKind, SecretSlot, Secrets, Storage, Token, TokenPurpose,
 };
-use fluxmail_proto::{Auth, MailboxRole, OAuthProvider, Quota, QuotaResource, ServerSettings};
+use fluxmail_proto::{
+    AccountId, Auth, MailboxRole, OAuthProvider, Quota, QuotaResource, ServerSettings,
+};
 use std::sync::{Arc, mpsc};
 
 struct Expired;
@@ -85,8 +87,9 @@ impl Authorizer for Provider {
     }
 }
 
-#[test]
-fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
+/// A Google account whose cached access token is `expired`, on a server
+/// that takes only `accepted`, and the quota it reports.
+fn with_a_cached_token(accepted: &str) -> (Fixture, AccountId, Arc<Shared>, Quota) {
     let fx = Fixture::new();
     let account = fx.account("user@example.com").id;
     let mut settings = imap_settings();
@@ -107,7 +110,7 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
         limit: Some(50),
     };
     fx.server.set_quotas(vec![quota.clone()]);
-    fx.server.set_bearer("fresh");
+    fx.server.set_bearer(accepted);
     let mut services = fx.services();
     services.authorizer = Box::new(Provider);
     let shared = Arc::new(Shared::new(services, manual_sync(10)));
@@ -118,18 +121,27 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
         TokenPurpose::Mail,
     )
     .unwrap();
+    (fx, account, shared, quota)
+}
+
+/// What a worker that has `driver` answers to a request for the quotas.
+fn ask_quota(
+    shared: &Arc<Shared>,
+    account: AccountId,
+    driver: Option<Box<dyn Driver>>,
+) -> Result<Vec<Quota>, Error> {
     let signals = Arc::new(Signals::default());
     let (_send, inbox) = mpsc::channel();
     let mut worker = Worker {
         ctx: Ctx {
-            shared: &shared,
+            shared,
             account,
             signals: &signals,
         },
-        shared: &shared,
+        shared,
         signals: &signals,
         inbox: &inbox,
-        driver: Some(Box::new(Expired)),
+        driver,
         pending: Pending::default(),
         rounds: 0,
         failed: false,
@@ -139,12 +151,42 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
         next_inbox_poll: None,
         quota_retry: None,
         next_outbox: None,
-        listening: false,
+        resend: Resend::default(),
+        listener: None,
         index_due: false,
     };
-    assert_eq!(
-        worker.answer(&Request::Quota).unwrap().quotas().unwrap(),
-        [quota]
-    );
+    worker.answer(&Request::Quota)?.quotas()
+}
+
+#[test]
+fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
+    let (fx, account, shared, quota) = with_a_cached_token("fresh");
+
+    let answer = ask_quota(&shared, account, Some(Box::new(Expired)));
+
+    assert_eq!(answer.unwrap(), [quota]);
     assert_eq!(fx.server.connects(), 1);
+}
+
+#[test]
+fn a_login_rejected_with_the_cached_token_is_tried_again_with_a_new_one() {
+    let (fx, account, shared, quota) = with_a_cached_token("fresh");
+
+    let answer = ask_quota(&shared, account, None);
+
+    assert_eq!(answer.unwrap(), [quota]);
+    assert_eq!(fx.server.connects(), 2);
+}
+
+#[test]
+fn a_login_rejected_with_a_new_token_as_well_is_not_tried_a_third_time() {
+    let (fx, account, shared, _) = with_a_cached_token("another");
+
+    let error = ask_quota(&shared, account, None).unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Rejected),
+        "{error:?}"
+    );
+    assert_eq!(fx.server.connects(), 2);
 }

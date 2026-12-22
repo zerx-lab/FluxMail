@@ -1,16 +1,17 @@
 use fluxmail_proto::{
-    AccountId, Command, Draft, Event, EventTime, EventZone, Failure, FailureKind, Invitation,
-    InvitationMethod, InvitationResponse, MailboxRole, MessageId, MessageScope, NewInvitation,
-    Participant, ParticipantRole, ParticipationStatus, Query, Response,
+    AccountId, Bytes, Command, CryptoScheme, Draft, Event, EventTime, EventZone, Failure,
+    FailureKind, Invitation, InvitationMethod, InvitationResponse, KeyImport, MailboxRole,
+    MessageId, MessageScope, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
+    Protection, Query, Response,
 };
 
-use super::{Http, draft, queue, setup, start, sync, until};
+use super::{Http, draft, outbox, queue, setup, start, sync, until};
 use crate::engine::Engine;
 use crate::parse::{
     self,
     ical::tests::{GOOGLE_REQUEST, OUTLOOK_REQUEST},
 };
-use crate::testing::unseen;
+use crate::testing::{ScriptedPgp, manual_sync, unseen};
 use crate::{Clock, Storage};
 
 /// A message from `from` carrying `ics` as the calendar alternative of a
@@ -473,6 +474,104 @@ fn a_sent_invitation_carries_the_identity_as_organizer_and_collects_the_answers_
         .unwrap()
         .unwrap();
     assert!(record.cancelled);
+}
+
+#[test]
+fn a_cancellation_taken_back_in_its_undo_window_leaves_the_event_standing() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(
+        &engine,
+        invitation_draft(
+            account,
+            new_event(Some("review@example.com"), 0, InvitationMethod::Request),
+        ),
+    );
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    engine
+        .execute(Command::SendWithUndo {
+            draft: invitation_draft(
+                account,
+                new_event(Some("review@example.com"), 1, InvitationMethod::Cancel),
+            ),
+            replaces: None,
+            seconds: 20,
+        })
+        .unwrap();
+    sync(&engine, &events, account);
+    let id = outbox(&engine).first().unwrap().id;
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    let record = fixture
+        .storage
+        .clone()
+        .invitation(account, "review@example.com", "")
+        .unwrap()
+        .unwrap();
+    assert!(!record.cancelled);
+    assert_eq!(record.sequence, 0);
+}
+
+#[test]
+fn an_encrypted_invitation_is_remembered_once_it_is_sent() {
+    let (fixture, account, smtp) = setup();
+    let pgp = ScriptedPgp::default();
+    let mut services = fixture.services();
+    services.submitter = Box::new(smtp.clone());
+    services.crypto = Box::new(pgp.clone());
+    let engine = Engine::new(services, manual_sync(50));
+    let events = engine.subscribe();
+    for (account, data) in [
+        (Some(account), "secret-key:ada@example.com"),
+        (None, "bob@example.org"),
+    ] {
+        engine
+            .execute(Command::ImportKey(KeyImport {
+                account,
+                data: Bytes(data.as_bytes().to_vec()),
+                passphrase: None,
+            }))
+            .unwrap();
+    }
+    engine
+        .execute(Command::SendWithUndo {
+            draft: Draft {
+                protection: Some(Protection {
+                    scheme: CryptoScheme::OpenPgp,
+                    sign: false,
+                    encrypt: true,
+                    inline: false,
+                }),
+                ..invitation_draft(
+                    account,
+                    new_event(Some("review@example.com"), 0, InvitationMethod::Request),
+                )
+            },
+            replaces: None,
+            seconds: 20,
+        })
+        .unwrap();
+    pgp.opens_as(pgp.protected().last().unwrap());
+    let remembered = || {
+        fixture
+            .storage
+            .clone()
+            .invitation(account, "review@example.com", "")
+            .unwrap()
+    };
+    assert!(remembered().is_none());
+
+    fixture.clock.set(fixture.clock.now() + 20);
+    sync(&engine, &events, account);
+
+    assert!(outbox(&engine).is_empty());
+    let state = smtp.0.lock().unwrap();
+    let (_, wire) = state.sends.first().unwrap();
+    assert!(!String::from_utf8_lossy(wire).contains("text/calendar"));
+    let record = remembered().expect("the sent event is remembered");
+    assert_eq!(record.organizer.as_deref(), Some("ada@example.com"));
 }
 
 #[test]

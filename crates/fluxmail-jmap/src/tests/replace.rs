@@ -27,7 +27,12 @@ fn folder(fake: &Fake, name: &str) -> String {
 }
 
 fn old_draft(fake: &Fake) -> String {
-    fake.with(|model| model.add_email(&["Drafts"], Mail::new("old")))
+    fake.with(|model| {
+        let id = model.add_email(&["Drafts"], Mail::new("old"));
+        let email = model.emails.get_mut(&id).unwrap();
+        email.keywords.insert("$draft".to_owned());
+        id
+    })
 }
 
 fn envelope() -> Envelope {
@@ -85,7 +90,10 @@ fn a_replacement_is_stored_before_the_old_message_is_removed() {
         .iter()
         .map(|request| request.methods())
         .collect();
-    assert_eq!(sets, [vec!["Email/import"], vec!["Email/set"]]);
+    assert_eq!(
+        sets,
+        [vec!["Email/import"], vec!["Email/get"], vec!["Email/set"]]
+    );
     fake.with(|model| {
         assert_eq!(model.ids_in("Drafts"), std::slice::from_ref(&id));
         assert!(!model.emails.contains_key(&old));
@@ -145,6 +153,84 @@ fn a_sent_draft_takes_the_old_draft_with_it() {
         assert_eq!(model.ids_in("Sent").len(), 1);
         assert!(model.ids_in("Drafts").is_empty());
     });
+}
+
+#[test]
+fn a_draft_sent_or_moved_on_another_device_is_not_destroyed_when_it_is_replaced() {
+    for send in [false, true] {
+        // (where the draft is by then, whether it is one still)
+        for (name, unsent) in [("Sent", false), ("Archive", true), ("Drafts", false)] {
+            let case = format!("{send} {name} {unsent}");
+            let fake = Fake::start();
+            let (drafts, sent) = (folder(&fake, "Drafts"), folder(&fake, "Sent"));
+            let target = folder(&fake, name);
+            let old = old_draft(&fake);
+            let mut session = connect(&fake);
+            // It is the same email all the while.
+            fake.with(|model| {
+                let email = model.emails.get_mut(&old).unwrap();
+                email.mailboxes = [target.clone()].into();
+                if !unsent {
+                    email.keywords.remove("$draft");
+                }
+            });
+
+            let removed = if send {
+                session
+                    .submit_replacing(FIRST, &envelope(), Some(&sent), &old)
+                    .unwrap()
+            } else {
+                let (_, removed) = session
+                    .append_replacing(&drafts, SECOND, draft(), None, &old)
+                    .unwrap();
+                removed
+            };
+
+            assert!(!removed, "{case}");
+            fake.with(|model| {
+                assert_eq!(model.email(&old).mailboxes, [target].into(), "{case}");
+                assert_eq!(model.emails.len(), 2, "{case}");
+                assert_eq!(model.sent.len(), usize::from(send), "{case}");
+            });
+            if name != "Drafts" {
+                // The engine then deletes it from Drafts, where it is not.
+                let stayed = session
+                    .destroy(std::slice::from_ref(&old), &drafts)
+                    .unwrap();
+                assert_eq!(stayed, std::slice::from_ref(&old), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_replaced_draft_that_cannot_be_looked_up_is_left_to_the_engine() {
+    for send in [false, true] {
+        let fake = Fake::start();
+        let (drafts, sent) = (folder(&fake, "Drafts"), folder(&fake, "Sent"));
+        let old = old_draft(&fake);
+        fake.with(|model| model.config.fail_method = Some(("Email/get", "serverUnavailable")));
+        let mut session = connect(&fake);
+
+        let removed = if send {
+            session
+                .submit_replacing(FIRST, &envelope(), Some(&sent), &old)
+                .unwrap()
+        } else {
+            let (_, removed) = session
+                .append_replacing(&drafts, SECOND, draft(), None, &old)
+                .unwrap();
+            removed
+        };
+
+        // Stored or sent all the same, and once.
+        assert!(!removed);
+        fake.with(|model| {
+            assert!(model.emails.contains_key(&old));
+            assert_eq!(model.emails.len(), 2);
+            assert_eq!(model.sent.len(), usize::from(send));
+        });
+    }
 }
 
 #[test]

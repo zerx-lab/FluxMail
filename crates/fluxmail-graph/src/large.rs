@@ -7,18 +7,21 @@
 //! through an upload session: its bytes are `PUT` in ranges to a URL Graph
 //! names, and a range that fails is not sent blind again but asked about
 //! first, so the upload picks up at the byte the server holds.
+//!
+//! A signed or encrypted message cannot be cut: the signature covers its
+//! attachments, and the encrypted part is one. Too large a one is refused.
 
 use std::ops::Range;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
-use mail_parser::{MessageParser, MessagePart};
+use mail_parser::{Message, MessageParser, MessagePart};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ureq::http::Method;
 
-use crate::http::{Body, Reply, protocol, segment};
+use crate::http::{Body, Reply, protocol, segment, unsupported};
 use crate::session::GraphSession;
 use crate::wire::Id;
 
@@ -57,23 +60,35 @@ impl GraphSession {
     /// the mailbox: a folder's `messages`, or `messages` for a draft) and
     /// returns its id. A `raw` over [`MIME_LIMIT`] is created without its
     /// attachments, which are then added one by one; if one of them fails
-    /// the half-made message is deleted again.
-    pub(crate) fn create_message(&self, target: &str, raw: &[u8]) -> Result<String, RemoteError> {
+    /// the half-made message is deleted again. `created` is told the id
+    /// before that.
+    pub(crate) fn create_message(
+        &self,
+        target: &str,
+        raw: &[u8],
+        created: &mut dyn FnMut(&str),
+    ) -> Result<String, RemoteError> {
         if raw.len() <= MIME_LIMIT {
-            return self.post_mime(target, raw);
+            let id = self.post_mime(target, raw)?;
+            created(&id);
+            return Ok(id);
         }
         let message = MessageParser::default().parse(raw).ok_or_else(|| {
             protocol("the message is too large to send in one piece and cannot be read")
         })?;
+        if is_protected(&message) {
+            return Err(unsupported(format!(
+                "Microsoft Graph takes a signed or encrypted message of at most {} MB",
+                MIME_LIMIT / 1_000_000
+            )));
+        }
         let attachments: Vec<MessagePart<'_>> = message.attachments().collect();
         let skeleton = without(raw, &attachments)?;
         let id = self.post_mime(target, &skeleton)?;
+        created(&id);
         match self.attach_all(&id, &attachments) {
             Ok(()) => Ok(id),
-            Err(error) => {
-                self.discard(&id);
-                Err(error)
-            }
+            Err(error) => Err(self.discard(&id, error)),
         }
     }
 
@@ -87,10 +102,14 @@ impl GraphSession {
         if reply.is_success() {
             return Ok(());
         }
-        if reply.status != 429 && reply.status < 500 {
-            self.discard(id);
-        }
-        Err(reply.error())
+        // Refused, throttling included: nothing was sent, and a retry makes
+        // a draft of its own.
+        let error = reply.error();
+        Err(if reply.status < 500 {
+            self.discard(id, error)
+        } else {
+            error
+        })
     }
 
     fn post_mime(&self, target: &str, raw: &[u8]) -> Result<String, RemoteError> {
@@ -108,16 +127,23 @@ impl GraphSession {
         Ok(created.id)
     }
 
-    /// Deletes the draft `id` for good, as far as that works: the error that
-    /// made the draft useless is the one worth reporting.
-    fn discard(&self, id: &str) {
-        let target = self
-            .http
-            .under(&format!("/messages/{}/permanentDelete", segment(id)));
-        self.http.send_empty(Method::POST, &target).ok();
+    /// Deletes the message `id`, which `error` left unfinished, for good
+    /// (after the wait a throttling Graph asks for), so that a retry does not
+    /// pile them up. Returns the error to report: `error`, which leaves
+    /// nothing in doubt once the message is gone.
+    pub(crate) fn discard(&self, id: &str, error: RemoteError) -> RemoteError {
+        match self.destroy(&[id.to_owned()]) {
+            Ok(()) => nothing_done(error),
+            Err(_) => error,
+        }
     }
 
-    fn attach_all(&self, id: &str, parts: &[MessagePart<'_>]) -> Result<(), RemoteError> {
+    /// Adds `parts` to the message `id`, in order.
+    pub(crate) fn attach_all(
+        &self,
+        id: &str,
+        parts: &[MessagePart<'_>],
+    ) -> Result<(), RemoteError> {
         let target = self
             .http
             .under(&format!("/messages/{}/attachments", segment(id)));
@@ -199,6 +225,45 @@ impl GraphSession {
     }
 }
 
+/// The error of a step ahead of a submission, or of one that was undone. A
+/// lost connection there leaves nothing in doubt, so it becomes
+/// [`RemoteErrorKind::Deferred`]: the same request may be tried again.
+pub(crate) fn nothing_done(error: RemoteError) -> RemoteError {
+    if error.kind != RemoteErrorKind::Unreachable {
+        return error;
+    }
+    RemoteError {
+        kind: RemoteErrorKind::Deferred,
+        message: format!("Graph did not get the whole message, so nothing was done. {error}"),
+        ..error
+    }
+}
+
+/// Whether taking attachments out of `message` would break what protects it:
+/// it is S/MIME, or a part of it is signed or encrypted.
+pub(crate) fn is_protected(message: &Message<'_>) -> bool {
+    let is = |part: &MessagePart<'_>, kind: &str, subtypes: &[&str]| {
+        part.content_type().is_some_and(|ctype| {
+            ctype.ctype().eq_ignore_ascii_case(kind)
+                && ctype
+                    .subtype()
+                    .is_some_and(|own| subtypes.iter().any(|known| own.eq_ignore_ascii_case(known)))
+        })
+    };
+    is(
+        &message.root_part(),
+        "application",
+        &["pkcs7-mime", "x-pkcs7-mime"],
+    ) || message
+        .parts()
+        .any(|part| is(&part, "multipart", &["signed", "encrypted"]))
+}
+
+/// The name `part` has as an attachment.
+pub(crate) fn file_name<'a>(part: &'a MessagePart<'_>) -> &'a str {
+    part.attachment_name().unwrap_or("attachment")
+}
+
 /// The fields of a file attachment that do not depend on how it is sent.
 fn attachment_item(part: &MessagePart<'_>) -> Map<String, Value> {
     let content_type = part.content_type().map_or_else(
@@ -212,10 +277,7 @@ fn attachment_item(part: &MessagePart<'_>) -> Map<String, Value> {
         },
     );
     let mut item = Map::new();
-    item.insert(
-        "name".to_owned(),
-        json!(part.attachment_name().unwrap_or("attachment")),
-    );
+    item.insert("name".to_owned(), json!(file_name(part)));
     item.insert("contentType".to_owned(), json!(content_type));
     item.insert("isInline".to_owned(), json!(part.is_inline()));
     if let Some(id) = part.content_id() {

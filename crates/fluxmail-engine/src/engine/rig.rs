@@ -244,9 +244,14 @@ type Submitted = (Envelope, Vec<u8>);
 
 /// A submission server that keeps what it is sent.
 #[derive(Clone, Default)]
-pub(super) struct Sent(Arc<Mutex<Vec<Submitted>>>);
+pub(super) struct Sent(Arc<Mutex<Vec<Submitted>>>, Arc<Mutex<Option<String>>>);
 
 impl Sent {
+    /// Refuses mail to `recipient` from now on; `None` takes all mail again.
+    pub(super) fn refuse(&self, recipient: Option<&str>) {
+        *self.1.lock().unwrap() = recipient.map(str::to_owned);
+    }
+
     /// What was sent, in order: the envelope and the message's text.
     pub(super) fn all(&self) -> Vec<(Envelope, String)> {
         self.0
@@ -270,6 +275,13 @@ impl Submission for Sent {
     }
 
     fn send(&mut self, envelope: &Envelope, raw: &[u8]) -> Result<(), RemoteError> {
+        let refused = self.1.lock().unwrap().clone();
+        if refused.is_some_and(|refused| envelope.recipients.contains(&refused)) {
+            return Err(RemoteError::new(
+                crate::RemoteErrorKind::Protocol,
+                "550 no such user",
+            ));
+        }
         self.0
             .lock()
             .unwrap()

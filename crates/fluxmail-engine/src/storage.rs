@@ -3,22 +3,27 @@ use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
-    Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ComposeId, ContactId,
-    Correspondent, CryptoScheme, Directory, DirectoryId, DirectorySearch, DkimAlgorithm, Identity,
-    IdentityFields, IdentityId, InvitationResponse, KeyId, KeyInfo, KeyOrigin, KeyPublication,
-    Keyserver, KeywordHue, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    PartId, Participant, Priority, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RemoteContentRule,
-    RevocationPolicy, Rule, SavedSearch, SavedSearchId, Scheduled, Search, SearchCriteria,
-    SearchScope, Security, SendUndo, Sensitivity, ServerSettings, Tag, TagId, ThreadId,
-    ThreadSummary, TrustedCertificate, Vacation,
+    Account, AccountId, AccountProxy, BlindCopy, BlindCopyState, CardDavSettings, CertificatePin,
+    ComposeId, ContactId, Correspondent, CryptoScheme, Directory, DirectoryId, DirectorySearch,
+    DkimAlgorithm, Failure, Identity, IdentityFields, IdentityId, InvitationResponse, KeyId,
+    KeyInfo, KeyOrigin, KeyPublication, Keyserver, KeywordHue, Mailbox, MailboxId, MailboxRights,
+    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, PartId, Participant, Priority, Proxy, ProxyMode,
+    ProxyRoute, ReceiptPolicy, RemoteContentRule, RevocationPolicy, Rule, SavedSearch,
+    SavedSearchId, Scheduled, Search, SearchCriteria, SearchScope, Security, SendUndo, Sensitivity,
+    ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate, Vacation,
 };
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Authority, ContactCandidate, Envelope, MailboxStatus, StoredAddressBook, StoredContact, Uid,
+    Authority, ContactCandidate, Envelope, MailboxStatus, MaildropRename, StoredAddressBook,
+    StoredContact, Uid,
 };
+
+mod edits;
+
+pub use edits::FlagEdits;
 
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
@@ -166,6 +171,18 @@ pub trait Storage: Send {
         record: &MailboxRecord,
     ) -> Result<StoredMailbox, StorageError>;
 
+    /// Stores a server mailbox again under the id it had here before it was
+    /// deleted, with the UIDVALIDITY known then and otherwise as a new one.
+    /// `id` is one this storage gave out. `Ok(false)`, changing nothing,
+    /// when a mailbox has that id, or the account one with that `remote`.
+    fn restore_mailbox(
+        &mut self,
+        id: MailboxId,
+        account: AccountId,
+        record: &MailboxRecord,
+        uid_validity: Option<u32>,
+    ) -> Result<bool, StorageError>;
+
     /// Makes a mailbox that exists on this device only (a POP3 account's
     /// Sent, Drafts, Trash and own folders). Storage names it for itself:
     /// its `remote` is `local:<id>`, unique and never sent anywhere. It is
@@ -224,8 +241,9 @@ pub trait Storage: Send {
         uid_validity: u32,
     ) -> Result<bool, StorageError>;
 
-    /// Deletes every message of the mailbox, forgets its status and its sync
-    /// state and records its new UIDVALIDITY. Returns the ids deleted.
+    /// Deletes every message of the mailbox, forgets its status, its sync
+    /// state and [where its history starts](StoredMailbox::history_from) and
+    /// records its new UIDVALIDITY. Returns the ids deleted.
     fn reset_mailbox(
         &mut self,
         id: MailboxId,
@@ -254,6 +272,10 @@ pub trait Storage: Send {
         id: MailboxId,
         has_older: bool,
     ) -> Result<bool, StorageError>;
+
+    /// Records [where the mailbox's history starts](StoredMailbox::history_from);
+    /// `Ok(false)` when it is the stored answer or the mailbox is gone.
+    fn set_mailbox_history_from(&mut self, id: MailboxId, from: Uid) -> Result<bool, StorageError>;
 
     /// Records which of the account's server mailboxes are other users'
     /// or shared ones, and what the account may do in them (see
@@ -318,8 +340,9 @@ pub trait Storage: Send {
         email_ids: &[String],
     ) -> Result<Vec<ObjectRef>, StorageError>;
 
-    /// The lowest uid the mailbox holds, pending messages aside: where an
-    /// IMAP fetch of older messages goes on.
+    /// The lowest uid the mailbox holds, pending messages aside. A search or
+    /// a conversation can have stored it alone: an IMAP fetch of older
+    /// messages goes on from [`StoredMailbox::history_from`] instead.
     fn lowest_uid(&self, mailbox: MailboxId) -> Result<Option<Uid>, StorageError>;
 
     /// The remote id of the mailbox's oldest message by date (ties: the
@@ -343,9 +366,14 @@ pub trait Storage: Send {
         messages: Vec<NewMessage>,
     ) -> Result<Inserted, StorageError>;
 
-    /// Sets each message's flags, and whether they still have to reach the
-    /// server, and returns the messages that exist as stored, in the order
-    /// given. Ids that do not exist are skipped.
+    /// Sets each message's flags and returns the messages that exist as
+    /// stored, in the order given. Ids that do not exist are skipped.
+    ///
+    /// With `dirty` the change has to reach the server: it joins the
+    /// message's [`FlagEdits`], and a flag set back to the server's value
+    /// leaves them. Without it the server knows of the change, or a queued
+    /// operation tells it. Either way the edits of the flags that do not
+    /// change stay, pending messages included.
     fn set_flags(
         &mut self,
         changes: &[(MessageId, MessageFlags)],
@@ -353,9 +381,9 @@ pub trait Storage: Send {
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
     /// Marks every unread message of the mailbox read, pending ones too,
-    /// in one update. The server has not been told (nothing is marked
-    /// dirty): a queued operation tells it. Returns the messages that
-    /// changed, as stored.
+    /// in one update, as [`set_flags`](Self::set_flags) does without
+    /// `dirty`: a queued operation tells the server. Returns the messages
+    /// that changed, as stored.
     fn mark_mailbox_read(
         &mut self,
         mailbox: MailboxId,
@@ -365,13 +393,31 @@ pub trait Storage: Send {
     /// would list, by id ascending.
     fn unread_messages(&self, scope: MessageScope) -> Result<Vec<MessageId>, StorageError>;
 
-    /// Sets each message's keywords (stored sorted, without duplicates), and
-    /// whether they still have to reach the server: the same mark as for
-    /// flags. Returns the messages that exist as stored, in the order given.
+    /// Sets each message's keywords (stored sorted, without duplicates), as
+    /// [`set_flags`](Self::set_flags) does its flags. Returns the messages
+    /// that exist as stored, in the order given.
     fn set_keywords(
         &mut self,
         changes: &[(MessageId, Vec<String>)],
         dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Takes over the flags and keywords the server has for each message,
+    /// except where [`FlagEdits`] have yet to reach it. Returns the messages
+    /// whose flags or keywords changed, as stored, in the order given.
+    fn merge_flags(
+        &mut self,
+        server: &[(MessageId, MessageFlags, Vec<String>)],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Follows keywords the server renamed on all the account's messages:
+    /// each first name of `renamed` becomes the second, all at once. An edit
+    /// of a renamed keyword becomes one of its new name. Returns the
+    /// messages whose keywords changed, as stored, by id.
+    fn rename_keywords(
+        &mut self,
+        account: AccountId,
+        renamed: &[(String, String)],
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
     /// Snoozes the messages until `until` (seconds since the Unix epoch), or
@@ -416,9 +462,8 @@ pub trait Storage: Send {
         changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// Records that the server has what `sent` carried: clears the dirty
-    /// mark of each message whose stored flags and keywords are still those
-    /// sent. A message changed again meanwhile stays dirty.
+    /// Records that the server has the edits `sent` carried. A message
+    /// changed again meanwhile stays dirty with what changed since.
     fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError>;
 
     /// Deletes the messages; ids that do not exist are ignored.
@@ -739,13 +784,6 @@ pub trait Storage: Send {
     /// its draft state, in id order. Empty when there is no such message.
     fn message_copies(&self, id: MessageId) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// Records keywords explicitly removed from each message, to reach the
-    /// server with its dirty flag.
-    fn record_keyword_removals(
-        &mut self,
-        changes: &[(MessageId, Vec<String>)],
-    ) -> Result<(), StorageError>;
-
     // Junk filter
 
     /// The account's junk filter: its switch, how many messages it learned
@@ -802,6 +840,18 @@ pub trait Storage: Send {
     /// a mailbox with the trash role: what POP3 still counts as kept here.
     fn remote_ids_outside_trash(&self, account: AccountId) -> Result<Vec<String>, StorageError>;
 
+    /// Like [`Self::set_account_settings`], for settings that reach the same
+    /// maildrop under another name. In the same write the UIDLs recorded and
+    /// the messages' remote ids that start with `rename.from` start with
+    /// `rename.to` instead, and the mailbox `rename.sync_state` names gets
+    /// its new state. A UIDL recorded under both names keeps its first time.
+    fn move_maildrop(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+        rename: &MaildropRename,
+    ) -> Result<Option<(Account, Option<Identity>)>, StorageError>;
+
     // Pending operations
 
     /// Appends an operation to the account's queue and returns it. The
@@ -824,6 +874,15 @@ pub trait Storage: Send {
     /// Records a failed attempt at the operation: one more attempt, and the
     /// reason. `Ok(false)` when there is no such operation.
     fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError>;
+
+    /// Keeps, with the operation, what the driver has to know to tell
+    /// whether an attempt whose answer never came was carried out, encoded
+    /// by the engine. It goes with the operation. `Ok(false)` when there is
+    /// no such operation.
+    fn set_op_mark(&mut self, id: OpId, mark: Vec<u8>) -> Result<bool, StorageError>;
+
+    /// What [`set_op_mark`](Self::set_op_mark) last kept with the operation.
+    fn op_mark(&self, id: OpId) -> Result<Option<Vec<u8>>, StorageError>;
 
     /// Removes the operation from the queue; `Ok(false)` when there is no
     /// such operation.
@@ -888,7 +947,35 @@ pub trait Storage: Send {
 
     /// Queues a message with its initial phase and [`OutboxState::Queued`],
     /// and returns the entry. The account must exist.
-    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError>;
+    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError> {
+        self.enqueue_outbox_copies(new, Vec::new())
+    }
+
+    /// Queues a message as [`enqueue_outbox`](Self::enqueue_outbox) does,
+    /// with the copies some of its recipients get instead of it, in one
+    /// write. Each has a recipient of its own, starts as
+    /// [`CopyState::Waiting`] and is gone with the entry.
+    fn enqueue_outbox_copies(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+    ) -> Result<OutboxEntry, StorageError>;
+
+    /// The raw bytes of the copy `recipient` gets of the entry's message.
+    fn outbox_copy_raw(
+        &self,
+        id: OutboxId,
+        recipient: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Sets how far the copy for `recipient` has come. Returns the entry;
+    /// `Ok(None)` when there is none with `id`.
+    fn set_outbox_copy(
+        &mut self,
+        id: OutboxId,
+        recipient: &str,
+        state: &CopyState,
+    ) -> Result<Option<OutboxEntry>, StorageError>;
 
     /// The outbox entries of `account`, or of every account when `None`,
     /// oldest first (by `queued_at`, then id), without their raw bytes.
@@ -930,6 +1017,18 @@ pub trait Storage: Send {
         id: OutboxId,
         recipients: &[String],
     ) -> Result<Option<OutboxEntry>, StorageError>;
+
+    /// Sets what becomes of a received message once the entry is sent;
+    /// `Ok(false)` when there is no entry with `id`.
+    fn set_outbox_filing(
+        &mut self,
+        id: OutboxId,
+        filing: Option<Filing>,
+    ) -> Result<bool, StorageError>;
+
+    /// Marks the entry [`uncertain`](OutboxEntry::uncertain), for as long as
+    /// it exists. Does nothing when there is none with `id`.
+    fn set_outbox_uncertain(&mut self, id: OutboxId) -> Result<(), StorageError>;
 
     /// Removes the entry; `Ok(false)` when there is none with `id`.
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError>;
@@ -1594,6 +1693,11 @@ pub struct StoredMailbox {
     /// The server holds messages older than the oldest stored one, as the
     /// engine last recorded.
     pub has_older: bool,
+    /// Every message the server had from this uid up to the status's next
+    /// uid was read (IMAP). Messages stored below it were found one by one,
+    /// by a search or for a conversation, and say nothing of those between
+    /// them. `None` before the first complete sync.
+    pub history_from: Option<Uid>,
 }
 
 /// The headers that link a message to others in a conversation.
@@ -1714,10 +1818,12 @@ pub struct DirtyMessage {
     pub remote: String,
     pub uid: Uid,
     pub remote_id: Option<String>,
+    /// Its flags as stored.
     pub flags: MessageFlags,
+    /// Its keywords as stored.
     pub keywords: Vec<String>,
-    /// Keywords removed here since the last push to the server.
-    pub removed_keywords: Vec<String>,
+    /// Which of them the server has to be told, never empty.
+    pub edits: FlagEdits,
 }
 
 /// Where a message lives on its server.
@@ -1730,11 +1836,15 @@ pub struct MessageLocation {
     /// The mailbox exists on this device only.
     pub local: bool,
     pub uid: Uid,
+    /// The UIDVALIDITY `uid` belongs to: the mailbox's, as stored.
+    pub uid_validity: Option<u32>,
     pub remote_id: Option<String>,
     /// Its flags as stored.
     pub flags: MessageFlags,
     /// Its keywords as stored.
     pub keywords: Vec<String>,
+    /// Which of them the server has yet to be told.
+    pub edits: FlagEdits,
     /// Whether attachments are already known.
     pub has_attachments: Option<bool>,
 }
@@ -1746,7 +1856,8 @@ pub struct Relocation {
     pub mailbox: MailboxId,
     /// The uid the server gave it (IMAP `COPYUID`), or the one it had before
     /// a move failed. `None`: storage numbers the message with the next free
-    /// uid of `mailbox`.
+    /// uid of `mailbox`, as always in an object store, where only
+    /// `remote_id` tells whether another message is the same one.
     pub uid: Option<Uid>,
     /// The id the server gave it, or the one it had. `None` for IMAP.
     pub remote_id: Option<String>,
@@ -1867,6 +1978,18 @@ pub struct Schedule {
     pub server_hold: bool,
 }
 
+/// Where a rule wants a message that it also forwards: it leaves its folder
+/// only once every entry that names it is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filing {
+    pub message: MessageId,
+    /// The folder the rule found it in. A message that is elsewhere by then
+    /// is left alone.
+    pub from: MailboxId,
+    /// `None` deletes it for good.
+    pub to: Option<MailboxId>,
+}
+
 /// An outbox entry, without its raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEntry {
@@ -1883,6 +2006,90 @@ pub struct OutboxEntry {
     pub schedule: Option<Schedule>,
     /// How many times it entered [`OutboxState::Working`].
     pub attempts: u32,
+    /// The copies of recipients the others must not learn of.
+    pub copies: Vec<HiddenCopy>,
+    /// What becomes of a received message once this is sent.
+    pub filing: Option<Filing>,
+    /// The person had the message sent again after a submission whose outcome
+    /// was never learned. Someone may have it, whatever becomes of the later
+    /// attempts, so it can no longer be called taken back.
+    pub uncertain: bool,
+}
+
+/// The text one recipient gets instead of the entry's message, to queue with
+/// it: they are not in its envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCopy {
+    pub recipient: String,
+    /// The finished RFC 5322 message.
+    pub raw: Vec<u8>,
+}
+
+/// A queued [`NewCopy`], without its raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenCopy {
+    pub recipient: String,
+    pub state: CopyState,
+}
+
+/// How far the copy of one recipient has come.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum CopyState {
+    /// The server does not have it.
+    Waiting,
+    /// The server does not have it and limited the rate, for the `limited`th
+    /// time in a row: no copy of the entry leaves before `until` (Unix
+    /// seconds).
+    Held {
+        until: i64,
+        limited: u32,
+    },
+    /// Submission was started and its outcome has not been recorded.
+    Submitting,
+    /// The server refused it for good.
+    Refused(Failure),
+    Delivered,
+    /// The person gave it up.
+    Discarded,
+}
+
+/// Whether the server has taken an entry's message for anyone. A copy that
+/// arrived counts before the phase says so: the two are separate writes.
+pub fn accepted(kind: OutboxKind, phase: &OutboxPhase, copies: &[HiddenCopy]) -> bool {
+    kind == OutboxKind::Send
+        && (phase.accepted() || copies.iter().any(|copy| copy.state == CopyState::Delivered))
+}
+
+/// What clients see of an entry's copies: those still to arrive.
+pub fn undelivered(copies: &[HiddenCopy], state: &OutboxState) -> Vec<BlindCopy> {
+    copies
+        .iter()
+        .filter_map(|copy| {
+            let state = match &copy.state {
+                CopyState::Delivered | CopyState::Discarded => return None,
+                // Its answer is still awaited, not lost.
+                CopyState::Submitting if *state == OutboxState::Working => BlindCopyState::Waiting,
+                CopyState::Waiting | CopyState::Held { .. } => BlindCopyState::Waiting,
+                CopyState::Submitting => BlindCopyState::Unconfirmed,
+                CopyState::Refused(failure) => BlindCopyState::Refused(failure.clone()),
+            };
+            Some(BlindCopy {
+                address: copy.recipient.clone(),
+                state,
+            })
+        })
+        .collect()
+}
+
+impl OutboxPhase {
+    /// Whether the server has taken the message of a send in this phase.
+    pub(crate) fn accepted(&self) -> bool {
+        matches!(
+            self,
+            Self::Submitted | Self::Appending(_) | Self::Filed(_) | Self::FiledReplacing(_)
+        )
+    }
 }
 
 /// Checkpoints separating submission, filing and local completion.
@@ -1894,6 +2101,20 @@ pub enum OutboxPhase {
     Ready,
     /// Submission was started and acceptance has not been recorded.
     Submitting,
+    /// As [`Submitting`](Self::Submitting), for a server asked to hold the
+    /// message until `until` and able to tell what became of it: it may
+    /// still send the message by itself, so it is asked before the message
+    /// is submitted again.
+    HoldSubmitting {
+        until: i64,
+        /// Whether the person asked to send the message again.
+        #[serde(default)]
+        retry: bool,
+        /// Whether the server had no record of the message when it was last
+        /// asked, and the person was told so.
+        #[serde(default)]
+        unknown: bool,
+    },
     /// SMTP accepted the message. Only the sent copy remains.
     Submitted,
     /// A remote append was started and acceptance has not been recorded.
@@ -1904,7 +2125,13 @@ pub enum OutboxPhase {
     /// Determine how to hold the send until `until`.
     UndoWindow { until: i64 },
     /// The message stays on the device until `until`.
-    LocalHold { until: i64 },
+    LocalHold {
+        until: i64,
+        /// How many times in a row the server limited the rate when the
+        /// message was to leave; 0 for a hold that has another reason.
+        #[serde(default)]
+        limited: u32,
+    },
     /// The server holds the submission. Its status determines the outcome.
     ServerPending {
         submission: String,
@@ -1935,7 +2162,9 @@ impl OutboxPhase {
     /// send. The schedule marks which of the two a hold is.
     pub fn show(&self, schedule: Option<Schedule>) -> (Option<SendUndo>, Option<Scheduled>) {
         let (until, on_server, cancelable, cancellation_requested) = match self {
-            Self::UndoWindow { until } | Self::LocalHold { until } => (*until, false, true, false),
+            Self::UndoWindow { until } | Self::LocalHold { until, .. } => {
+                (*until, false, true, false)
+            }
             Self::ServerPending { until, cancel, .. } => (*until, true, true, *cancel),
             Self::ServerHeld { until } => (*until, true, false, false),
             _ => return (None, None),

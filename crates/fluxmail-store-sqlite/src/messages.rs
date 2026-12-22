@@ -3,13 +3,13 @@
 //! List queries select message and mailbox columns only: raw bodies sit in
 //! `message_bodies` and are read by the `bodies` module alone.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use fluxmail_engine::threading::subject_key;
 use fluxmail_engine::{
-    DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, ObjectRef, StorageError,
-    ThreadLinks, Uid,
+    DirtyMessage, FlagEdits, Inserted, MessageLocation, MessageRef, NewMessage, ObjectRef,
+    StorageError, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     AccountId, FollowUp, GmailView, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
@@ -725,6 +725,8 @@ pub(crate) fn insert(
                         forwarded: Set(new.flags.forwarded),
                         keywords: Set(keywords_text(&new.keywords)?),
                         tags: Set(String::from("[]")),
+                        edited_flags: Set(0),
+                        added_keywords: Set(String::from("[]")),
                         removed_keywords: Set(String::from("[]")),
                         size: Set(new.size),
                         has_attachments: Set(new.has_attachments),
@@ -945,59 +947,185 @@ fn store_links(
     Ok(())
 }
 
-/// Sets each message's flags and dirty mark. A message that already has them
-/// is not written. Returns the messages that exist as stored, in the order
-/// given.
+/// The bit of [`message::Model::edited_flags`] for [`FlagEdits::unsure`].
+const UNSURE: i64 = 32;
+
+/// A message's flags and keywords, and which of them the server has to be
+/// told.
+#[derive(Clone, PartialEq)]
+struct Marks {
+    flags: MessageFlags,
+    keywords: Vec<String>,
+    edits: FlagEdits,
+}
+
+/// [`Marks`] as their columns hold them.
+#[derive(FromQueryResult)]
+struct MarksRow {
+    id: i64,
+    seen: bool,
+    flagged: bool,
+    answered: bool,
+    draft: bool,
+    forwarded: bool,
+    keywords: String,
+    edited_flags: i64,
+    added_keywords: String,
+    removed_keywords: String,
+}
+
+/// The bits of `edited_flags` for `edits`.
+fn edited_flags(edits: &FlagEdits) -> i64 {
+    let FlagEdits { flags, unsure, .. } = edits;
+    [
+        (flags.seen, 1),
+        (flags.flagged, 2),
+        (flags.answered, 4),
+        (flags.draft, 8),
+        (flags.forwarded, 16),
+        (*unsure, UNSURE),
+    ]
+    .into_iter()
+    .filter_map(|(set, bit)| set.then_some(bit))
+    .sum()
+}
+
+fn edits(edited_flags: i64, added: &str, removed: &str) -> Result<FlagEdits, StorageError> {
+    let has = |bit: i64| edited_flags & bit != 0;
+    Ok(FlagEdits {
+        flags: flags(has(1), has(2), has(4), has(8), has(16)),
+        added: decode(added)?,
+        removed: decode(removed)?,
+        unsure: has(UNSURE),
+    })
+}
+
+/// Has `change` alter the marks of the messages `ids`, by id, and writes
+/// those that differ after it.
+fn rewrite_marks(
+    txn: &impl ConnectionTrait,
+    ids: &[i64],
+    change: impl FnOnce(&mut HashMap<i64, Marks>),
+) -> Result<(), StorageError> {
+    use message::Column;
+
+    let mut before = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let rows = message::Entity::find()
+            .select_only()
+            .columns([
+                Column::Id,
+                Column::Seen,
+                Column::Flagged,
+                Column::Answered,
+                Column::Draft,
+                Column::Forwarded,
+                Column::Keywords,
+                Column::EditedFlags,
+                Column::AddedKeywords,
+                Column::RemovedKeywords,
+            ])
+            .filter(Column::Id.is_in(chunk.iter().copied()))
+            .into_model::<MarksRow>()
+            .all(txn)
+            .map_err(backend)?;
+        for row in rows {
+            let marks = Marks {
+                flags: flags(
+                    row.seen,
+                    row.flagged,
+                    row.answered,
+                    row.draft,
+                    row.forwarded,
+                ),
+                keywords: decode(&row.keywords)?,
+                edits: edits(row.edited_flags, &row.added_keywords, &row.removed_keywords)?,
+            };
+            before.insert(row.id, marks);
+        }
+    }
+    let mut after = before.clone();
+    change(&mut after);
+    // Messages that end up alike share an update.
+    let mut alike: BTreeMap<_, Vec<i64>> = BTreeMap::new();
+    for (id, marks) in after {
+        if before.get(&id) == Some(&marks) {
+            continue;
+        }
+        let Marks {
+            flags,
+            keywords,
+            edits,
+        } = marks;
+        let columns = (
+            [
+                flags.seen,
+                flags.flagged,
+                flags.answered,
+                flags.draft,
+                flags.forwarded,
+                !edits.is_empty(),
+            ],
+            edited_flags(&edits),
+            keywords_text(&keywords)?,
+            encode(&edits.added)?,
+            encode(&edits.removed)?,
+        );
+        alike.entry(columns).or_default().push(id);
+    }
+    for ((set, edited_flags, keywords, added, removed), ids) in alike {
+        let [seen, flagged, answered, draft, forwarded, dirty] = set;
+        for chunk in ids.chunks(CHUNK) {
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    seen: Set(seen),
+                    flagged: Set(flagged),
+                    answered: Set(answered),
+                    draft: Set(draft),
+                    forwarded: Set(forwarded),
+                    dirty: Set(dirty),
+                    edited_flags: Set(edited_flags),
+                    keywords: Set(keywords.clone()),
+                    added_keywords: Set(added.clone()),
+                    removed_keywords: Set(removed.clone()),
+                    ..Default::default()
+                })
+                .filter(Column::Id.is_in(chunk.iter().copied()))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets each message's flags, see
+/// [`Storage::set_flags`](fluxmail_engine::Storage::set_flags). A message
+/// that already has them is not written.
 pub(crate) fn set_flags(
     db: &DatabaseConnection,
     changes: &[(MessageId, MessageFlags)],
     dirty: bool,
 ) -> Result<Vec<MessageSummary>, StorageError> {
-    use message::Column;
-
     if changes.is_empty() {
         return Ok(Vec::new());
     }
+    let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
     write(db, |txn| {
-        // Only coalesce consecutive runs: if an id occurs more than once
-        // with different flags, the last change must win.
-        for group in changes
-            .chunks(CHUNK)
-            .flat_map(|chunk| chunk.chunk_by(|a, b| a.1 == b.1))
-        {
-            let [(_, flags), ..] = group else {
-                continue;
-            };
-            message::Entity::update_many()
-                .set(message::ActiveModel {
-                    seen: Set(flags.seen),
-                    flagged: Set(flags.flagged),
-                    answered: Set(flags.answered),
-                    draft: Set(flags.draft),
-                    forwarded: Set(flags.forwarded),
-                    dirty: Set(dirty),
-                    ..Default::default()
-                })
-                .filter(Column::Id.is_in(group.iter().map(|(id, _)| id.get())))
-                .filter(
-                    Condition::any()
-                        .add(Expr::col(Column::Seen).is_not(flags.seen))
-                        .add(Expr::col(Column::Flagged).is_not(flags.flagged))
-                        .add(Expr::col(Column::Answered).is_not(flags.answered))
-                        .add(Expr::col(Column::Draft).is_not(flags.draft))
-                        .add(Expr::col(Column::Forwarded).is_not(flags.forwarded))
-                        .add(Expr::col(Column::Dirty).is_not(dirty)),
-                )
-                .exec(txn)
-                .map_err(backend)?;
-        }
-        let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        rewrite_marks(txn, &ids, |marks| {
+            for (id, flags) in changes {
+                if let Some(marks) = marks.get_mut(&id.get()) {
+                    marks.edits.change_flags(marks.flags, *flags, dirty);
+                    marks.flags = *flags;
+                }
+            }
+        })?;
         summaries_in_order(txn, &ids)
     })
 }
 
-/// Marks every unread message of the mailbox read in one update, leaving the
-/// dirty mark alone, and returns the messages it changed, as stored.
+/// Marks every unread message of the mailbox read in one update, and
+/// returns the messages it changed, as stored. That they are read is no
+/// longer an edit of theirs.
 pub(crate) fn mark_mailbox_read(
     db: &DatabaseConnection,
     mailbox: MailboxId,
@@ -1017,6 +1145,15 @@ pub(crate) fn mark_mailbox_read(
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        exec(
+            txn,
+            "UPDATE messages
+             SET edited_flags = edited_flags & ~1,
+                 dirty = (edited_flags & ~1) <> 0 OR added_keywords <> '[]'
+                     OR removed_keywords <> '[]'
+             WHERE mailbox_id = ? AND dirty = 1 AND seen = 0",
+            vec![mailbox.get().into()],
+        )?;
         message::Entity::update_many()
             .set(message::ActiveModel {
                 seen: Set(true),
@@ -1030,40 +1167,107 @@ pub(crate) fn mark_mailbox_read(
     })
 }
 
-/// Sets each message's keywords and dirty mark, as [`set_flags`] does for
-/// flags.
+/// Sets each message's keywords, as [`set_flags`] does flags.
 pub(crate) fn set_keywords(
     db: &DatabaseConnection,
     changes: &[(MessageId, Vec<String>)],
     dirty: bool,
 ) -> Result<Vec<MessageSummary>, StorageError> {
-    use message::Column;
-
     if changes.is_empty() {
         return Ok(Vec::new());
     }
+    let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
     write(db, |txn| {
-        for (id, keywords) in changes {
-            let keywords = keywords_text(keywords)?;
-            message::Entity::update_many()
-                .set(message::ActiveModel {
-                    keywords: Set(keywords.clone()),
-                    dirty: Set(dirty),
-                    removed_keywords: Set(String::from("[]")),
-                    ..Default::default()
-                })
-                .filter(Column::Id.eq(id.get()))
-                .filter(
-                    Condition::any()
-                        .add(Expr::col(Column::Keywords).is_not(keywords))
-                        .add(Expr::col(Column::Dirty).is_not(dirty))
-                        .add(Expr::col(Column::RemovedKeywords).ne("[]")),
-                )
-                .exec(txn)
-                .map_err(backend)?;
-        }
-        let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        rewrite_marks(txn, &ids, |marks| {
+            for (id, keywords) in changes {
+                if let Some(marks) = marks.get_mut(&id.get()) {
+                    let mut keywords = keywords.clone();
+                    keywords.sort_unstable();
+                    keywords.dedup();
+                    marks
+                        .edits
+                        .change_keywords(&marks.keywords, &keywords, dirty);
+                    marks.keywords = keywords;
+                }
+            }
+        })?;
         summaries_in_order(txn, &ids)
+    })
+}
+
+/// Takes over the server's flags and keywords except where edits wait, and
+/// returns the messages whose flags or keywords changed, as stored.
+pub(crate) fn merge_flags(
+    db: &DatabaseConnection,
+    server: &[(MessageId, MessageFlags, Vec<String>)],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    if server.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = server.iter().map(|(id, ..)| id.get()).collect();
+    write(db, |txn| {
+        let mut changed = Vec::new();
+        rewrite_marks(txn, &ids, |marks| {
+            for (id, flags, keywords) in server {
+                if let Some(marks) = marks.get_mut(&id.get()) {
+                    let (flags, keywords) = marks.edits.merge(marks.flags, *flags, keywords);
+                    if (marks.flags, &marks.keywords) != (flags, &keywords) {
+                        marks.flags = flags;
+                        marks.keywords = keywords;
+                        changed.push(id.get());
+                    }
+                }
+            }
+        })?;
+        summaries_in_order(txn, &changed)
+    })
+}
+
+/// Renames keywords on the account's messages, and returns those that had
+/// one of them, as stored.
+pub(crate) fn rename_keywords(
+    db: &DatabaseConnection,
+    account: AccountId,
+    renamed: &[(String, String)],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    if renamed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = renamed
+        .iter()
+        .map(|(from, _)| from.to_ascii_lowercase())
+        .collect();
+    let listed = placeholders(names.len());
+    let sql = format!(
+        "SELECT m.id FROM messages AS m
+         WHERE m.mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?)
+           AND (EXISTS (SELECT 1 FROM json_each(m.keywords) AS k
+                        WHERE lower(k.value) IN ({listed}))
+             OR EXISTS (SELECT 1 FROM json_each(m.removed_keywords) AS k
+                        WHERE lower(k.value) IN ({listed})))
+         ORDER BY m.id"
+    );
+    let mut values = vec![account.get().into()];
+    for name in names.iter().chain(&names) {
+        values.push(name.as_str().into());
+    }
+    write(db, |txn| {
+        let ids: Vec<i64> = query(txn, &sql, values)?
+            .iter()
+            .map(|row| column(row, "id"))
+            .collect::<Result<_, StorageError>>()?;
+        let mut changed = Vec::new();
+        rewrite_marks(txn, &ids, |marks| {
+            for (id, marks) in marks {
+                let keywords = marks.edits.rename_keywords(&marks.keywords, renamed);
+                if marks.keywords != keywords {
+                    marks.keywords = keywords;
+                    changed.push(*id);
+                }
+            }
+        })?;
+        changed.sort_unstable();
+        summaries_in_order(txn, &changed)
     })
 }
 
@@ -1222,37 +1426,28 @@ pub(crate) fn set_follow_ups(
     })
 }
 
-/// Clears the dirty mark of each message whose stored flags and keywords are
-/// those sent.
+/// Takes the edits that were sent off those of each message.
 pub(crate) fn clear_dirty(
     db: &DatabaseConnection,
     sent: &[DirtyMessage],
 ) -> Result<(), StorageError> {
-    use message::Column;
-
     if sent.is_empty() {
         return Ok(());
     }
+    let ids: Vec<i64> = sent.iter().map(|message| message.id.get()).collect();
     write(db, |txn| {
-        for message in sent {
-            message::Entity::update_many()
-                .set(message::ActiveModel {
-                    dirty: Set(false),
-                    removed_keywords: Set(String::from("[]")),
-                    ..Default::default()
-                })
-                .filter(Column::Id.eq(message.id.get()))
-                .filter(Column::Dirty.eq(true))
-                .filter(Column::Seen.eq(message.flags.seen))
-                .filter(Column::Flagged.eq(message.flags.flagged))
-                .filter(Column::Answered.eq(message.flags.answered))
-                .filter(Column::Draft.eq(message.flags.draft))
-                .filter(Column::Forwarded.eq(message.flags.forwarded))
-                .filter(Column::Keywords.eq(encode(&message.keywords)?))
-                .exec(txn)
-                .map_err(backend)?;
-        }
-        Ok(())
+        rewrite_marks(txn, &ids, |marks| {
+            for sent in sent {
+                if let Some(Marks {
+                    flags,
+                    keywords,
+                    edits,
+                }) = marks.get_mut(&sent.id.get())
+                {
+                    edits.settle(&sent.edits, sent.flags, *flags, keywords);
+                }
+            }
+        })
     })
 }
 
@@ -1284,6 +1479,8 @@ struct DirtyRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    edited_flags: i64,
+    added_keywords: String,
     removed_keywords: String,
 }
 
@@ -1308,6 +1505,8 @@ pub(crate) fn dirty_query(account: AccountId) -> Select<message::Entity> {
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::EditedFlags,
+            Column::AddedKeywords,
             Column::RemovedKeywords,
         ])
         .column(mailbox::Column::Remote)
@@ -1343,52 +1542,10 @@ pub(crate) fn dirty(
                     row.forwarded,
                 ),
                 keywords: decode(&row.keywords)?,
-                removed_keywords: decode(&row.removed_keywords)?,
+                edits: edits(row.edited_flags, &row.added_keywords, &row.removed_keywords)?,
             })
         })
         .collect()
-}
-
-/// Records keywords explicitly removed from each message, merged with
-/// removals not yet pushed.
-pub(crate) fn record_keyword_removals(
-    db: &DatabaseConnection,
-    changes: &[(MessageId, Vec<String>)],
-) -> Result<(), StorageError> {
-    use message::Column;
-
-    if changes.is_empty() {
-        return Ok(());
-    }
-    write(db, |txn| {
-        for (id, removed) in changes {
-            let Some(current) = message::Entity::find_by_id(id.get())
-                .select_only()
-                .column(Column::RemovedKeywords)
-                .into_tuple::<String>()
-                .one(txn)
-                .map_err(backend)?
-            else {
-                continue;
-            };
-            let mut names: Vec<String> = decode(&current)?;
-            for name in removed {
-                if !names.iter().any(|held| held.eq_ignore_ascii_case(name)) {
-                    names.push(name.clone());
-                }
-            }
-            names.sort_unstable();
-            message::Entity::update_many()
-                .set(message::ActiveModel {
-                    removed_keywords: Set(encode(&names)?),
-                    ..Default::default()
-                })
-                .filter(Column::Id.eq(id.get()))
-                .exec(txn)
-                .map_err(backend)?;
-        }
-        Ok(())
-    })
 }
 
 /// Every copy of the message with `id` in its account, in id order.
@@ -1423,6 +1580,7 @@ struct LocationRow {
     remote: String,
     local: bool,
     uid: u32,
+    uid_validity: Option<u32>,
     remote_id: Option<String>,
     seen: bool,
     flagged: bool,
@@ -1430,6 +1588,9 @@ struct LocationRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    edited_flags: i64,
+    added_keywords: String,
+    removed_keywords: String,
     has_attachments: Option<bool>,
 }
 
@@ -1451,12 +1612,16 @@ pub(crate) fn location(
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::EditedFlags,
+            Column::AddedKeywords,
+            Column::RemovedKeywords,
             Column::HasAttachments,
         ])
         .columns([
             mailbox::Column::AccountId,
             mailbox::Column::Remote,
             mailbox::Column::Local,
+            mailbox::Column::UidValidity,
         ])
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
         .into_model::<LocationRow>()
@@ -1469,6 +1634,7 @@ pub(crate) fn location(
             remote: row.remote,
             local: row.local,
             uid: row.uid,
+            uid_validity: row.uid_validity,
             remote_id: row.remote_id,
             flags: flags(
                 row.seen,
@@ -1478,6 +1644,7 @@ pub(crate) fn location(
                 row.forwarded,
             ),
             keywords: decode(&row.keywords)?,
+            edits: edits(row.edited_flags, &row.added_keywords, &row.removed_keywords)?,
             has_attachments: row.has_attachments,
         })
     })

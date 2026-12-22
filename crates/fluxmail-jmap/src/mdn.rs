@@ -8,7 +8,7 @@ use fluxmail_engine::{RemoteError, RemoteReceipt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{Batch, SetError, nullable, protocol, unsupported};
+use crate::api::{Batch, SetError, nullable, unsent, unsettled, unsupported};
 use crate::client::JmapSession;
 
 /// The client id of the one receipt a call sends.
@@ -41,7 +41,7 @@ impl JmapSession {
     /// it is. A message whose receipt went out already counts as sent.
     pub(crate) fn send_receipt(&mut self, receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {
         self.require_mdn()?;
-        let (identity, _) = self.sender(receipt.from, None)?;
+        let (identity, _) = self.sender(receipt.from, None).map_err(unsent)?;
         let account = self.account();
         let mut batch = Batch::new();
         let send = batch.call(
@@ -66,15 +66,17 @@ impl JmapSession {
                 "onSuccessUpdateEmail": { format!("#{RECEIPT}"): { "keywords/$mdnsent": true } },
             }),
         );
-        let reply = self.run(&batch)?;
-        let result: SendResult = reply.require(&send)?;
+        let reply = self.run_sending(&batch)?;
+        let result: SendResult = reply.require_sending(&send)?;
         if result.sent.contains_key(RECEIPT) {
             return Ok(());
         }
         match result.not_sent.get(RECEIPT) {
             Some(error) if error.kind == "mdnAlreadySent" => Ok(()),
             Some(error) => Err(error.describe("the server refused to send the read receipt")),
-            None => Err(protocol("the server did not answer the read receipt")),
+            None => Err(unsettled(
+                "the server did not say whether it sent the read receipt",
+            )),
         }
     }
 }

@@ -26,7 +26,8 @@
 //!   written when the card's picture differs from the contact's. A picture
 //!   cannot be removed (the API has no such call), a type but JPEG and PNG
 //!   is not written, and one Graph refuses is left unwritten: the contact's
-//!   other changes are kept.
+//!   other changes are kept. One that could not be sent now (throttling, no
+//!   connection) makes the upload a partial save, and goes up later.
 //! - **Groups**: Outlook has no contact groups; a group card is refused as
 //!   unsupported.
 //!
@@ -54,6 +55,26 @@ use serde_json::{Value, json};
 use ureq::http::Method;
 
 use crate::http::{Body, Http, Reply, protocol, segment, unsupported};
+
+/// What came of writing a contact's picture.
+enum Photo {
+    /// Nothing was written: the contact has that picture already, or Graph
+    /// does not take it.
+    Kept,
+    /// The picture is up; with the contact's new tag, unless it could not
+    /// be read back.
+    Written(Option<String>),
+}
+
+/// How an upload ended whose contact is saved as version `etag`, and whose
+/// picture went as `photo` says.
+fn saved(href: Option<String>, etag: Option<String>, photo: Result<Photo, RemoteError>) -> Stored {
+    match photo {
+        Ok(Photo::Kept) => Stored::Saved { href, etag },
+        Ok(Photo::Written(etag)) => Stored::Saved { href, etag },
+        Err(error) => Stored::Partial { href, etag, error },
+    }
+}
 
 /// What Graph calls the default Contacts folder.
 const DEFAULT_FOLDER: &str = "contacts";
@@ -346,23 +367,23 @@ impl ContactSession {
     // ---------------------------------------------------------------- writing
 
     /// Makes the picture of contact `id` the one `wanted` is, when it is not
-    /// that already (`known`: the contact may have one). Returns the
-    /// contact's new tag when a picture was written.
+    /// that already (`known`: the contact may have one). An error means the
+    /// picture was not written.
     fn write_photo(
         &self,
         id: &str,
         wanted: Option<&ContactPhoto>,
         known: bool,
-    ) -> Result<Option<String>, RemoteError> {
+    ) -> Result<Photo, RemoteError> {
         // A picture cannot be removed, and only these types are taken.
         let Some(photo) = wanted.filter(|photo| {
             matches!(photo.media_type.as_str(), "image/jpeg" | "image/png")
                 && photo.data.len() <= MAX_PHOTO
         }) else {
-            return Ok(None);
+            return Ok(Photo::Kept);
         };
         if known && self.photo(id)?.is_some_and(|held| held.data == photo.data) {
-            return Ok(None);
+            return Ok(Photo::Kept);
         }
         let url = self.http.url(&format!("{}/photo/$value", self.target(id)));
         let reply = self.http.send(
@@ -373,13 +394,12 @@ impl ContactSession {
         )?;
         // Graph refusing the picture itself does not undo the contact.
         if matches!(reply.status, 400..=499) && !matches!(reply.status, 401 | 429) {
-            return Ok(None);
+            return Ok(Photo::Kept);
         }
         checked(reply)?;
-        Ok(self
-            .load(id, Some("changeKey"))?
-            .as_ref()
-            .and_then(contact::etag_of))
+        // Without the new tag the engine reads the contact again.
+        let contact = self.load(id, Some("changeKey")).ok().flatten();
+        Ok(Photo::Written(contact.as_ref().and_then(contact::etag_of)))
     }
 
     fn create(&self, folder: &str, wanted: &ContactFields) -> Result<Stored, RemoteError> {
@@ -392,11 +412,14 @@ impl ContactSession {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| protocol("Graph created a contact without an id"))?;
-        let photo = self.write_photo(id, wanted.photo.as_ref(), false)?;
-        Ok(Stored::Saved {
-            href: Some(id.to_owned()),
-            etag: photo.or_else(|| contact::etag_of(&created)),
-        })
+        // The contact exists from here on. An error alone would hide its id
+        // from the engine, which would then create it again.
+        let photo = self.write_photo(id, wanted.photo.as_ref(), false);
+        Ok(saved(
+            Some(id.to_owned()),
+            contact::etag_of(&created),
+            photo,
+        ))
     }
 
     fn update(
@@ -406,30 +429,31 @@ impl ContactSession {
         expected: &str,
     ) -> Result<Stored, RemoteError> {
         let Some(current) = self.load(id, None)? else {
-            return Ok(Stored::Conflict);
+            return Ok(Stored::Conflict { href: None });
         };
         let mut etag = contact::etag_of(&current);
         if !expected.is_empty() && etag.as_deref() != Some(expected) {
-            return Ok(Stored::Conflict);
+            return Ok(Stored::Conflict { href: None });
         }
         let patch = contact::patch(&current, wanted);
-        if !patch.is_empty() {
+        let edited = !patch.is_empty();
+        if edited {
             let reply =
                 self.http
                     .send_json(Method::PATCH, &self.target(id), &Value::Object(patch))?;
             // Gone, forbidden, or changed meanwhile: not the engine's to
             // change any more.
             if matches!(reply.status, 403 | 404 | 412) {
-                return Ok(Stored::Conflict);
+                return Ok(Stored::Conflict { href: None });
             }
             let written: Value = checked(reply)?.json()?;
             etag = contact::etag_of(&written).or(etag);
         }
-        let photo = self.write_photo(id, wanted.photo.as_ref(), true)?;
-        Ok(Stored::Saved {
-            href: None,
-            etag: photo.or(etag),
-        })
+        match self.write_photo(id, wanted.photo.as_ref(), true) {
+            // Nothing was written, so there is nothing to keep.
+            Err(error) if !edited => Err(error),
+            photo => Ok(saved(None, etag, photo)),
+        }
     }
 }
 
@@ -509,6 +533,11 @@ impl AddressBookSession for ContactSession {
             cards.extend(self.card(&contact)?);
         }
         Ok(cards)
+    }
+
+    /// A contact's id is its card's `UID`.
+    fn uid_of(&self, href: &str) -> Option<String> {
+        Some(href.to_owned())
     }
 
     fn put(

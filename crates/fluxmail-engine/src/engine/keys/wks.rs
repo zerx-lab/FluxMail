@@ -67,6 +67,7 @@ pub(super) fn submit(
             entity: &entity,
             sign: None,
             encrypt_to: &[provider.public.as_slice()],
+            hidden_to: &[],
             inline: false,
         })?,
         None => entity,
@@ -214,6 +215,7 @@ pub(super) fn answer(
         entity: plain.as_bytes(),
         sign: Some(&signer),
         encrypt_to: &[provider.public.as_slice()],
+        hidden_to: &[],
         inline: false,
     })?;
     if !claim(shared, target)? {
@@ -349,7 +351,7 @@ fn stored_provider_key(
 ) -> Result<Option<HeldKey>, Error> {
     let now = shared.clock.now();
     recipient_key(
-        &*shared.lock()?,
+        shared,
         account,
         &submission.as_str().to_lowercase(),
         CryptoScheme::OpenPgp,

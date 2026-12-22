@@ -2,35 +2,54 @@
 
 use std::collections::HashSet;
 
-use fluxmail_engine::{DsnNotify, DsnReturn, Envelope, RemoteError, SubmissionStatus};
+use fluxmail_engine::{
+    DsnNotify, DsnReturn, Envelope, RemoteEdit, RemoteError, RemoteErrorKind, SubmissionStatus,
+};
 use fluxmail_proto::{MailboxRole, MessageFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::api::{
-    Batch, CallId, GetResult, SetResult, plan, pointer_escape, protocol, single, strings,
-    unsupported,
+    Batch, CallId, GetResult, SetResult, nullable, plan, pointer_escape, protocol, single, strings,
+    unsent, unsettled, unsupported,
 };
 use crate::client::{JmapSession, SubmitContext};
-use crate::email::{DRAFT, IdentityDoc, MailboxDoc, format_utc, keyword_object, role_name};
+use crate::email::{
+    DRAFT, IdentityDoc, MailboxDoc, format_utc, keyword_object, keyword_patch, role_name,
+};
+use crate::filter::sort;
 use crate::session::expand;
 
 /// The creation id of the one message or submission a request creates.
 const MESSAGE: &str = "m";
 const SUBMISSION: &str = "s";
 
+/// An `EmailSubmission/get` response (RFC 8621 §7.1).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Submissions {
+    #[serde(default, deserialize_with = "nullable")]
+    list: Vec<SubmissionDoc>,
+    #[serde(default, deserialize_with = "nullable")]
+    not_found: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmissionDoc {
+    id: String,
+    #[serde(default)]
+    email_id: Option<String>,
+    #[serde(default)]
+    undo_status: Option<String>,
+}
+
 impl JmapSession {
-    /// Sets each message's keywords to exactly those given.
-    pub(crate) fn set_flags(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>)],
-    ) -> Result<(), RemoteError> {
+    /// Makes each message's edits; its other keywords stay.
+    pub(crate) fn set_flags(&mut self, changes: &[RemoteEdit]) -> Result<(), RemoteError> {
         let updates = changes
             .iter()
-            .map(|(id, flags, others)| {
-                let keywords = Value::Object(keyword_object(*flags, others));
-                (id.clone(), single("keywords", keywords))
-            })
+            .map(|change| (change.id.clone(), Value::Object(keyword_patch(change))))
             .collect();
         self.update_emails(updates).map(drop)
     }
@@ -91,7 +110,7 @@ impl JmapSession {
     }
 
     /// Updates emails, as few requests as the server's limits allow. Returns
-    /// the ids updated; an email that is gone is skipped, any other refusal
+    /// the ids updated; an email that is gone is skipped, any other failure
     /// fails the call after the rest has been sent.
     fn update_emails(&mut self, updates: Vec<(String, Value)>) -> Result<Vec<String>, RemoteError> {
         let account = self.account();
@@ -116,14 +135,48 @@ impl JmapSession {
             for call in &calls {
                 let set: SetResult = reply.require(call)?;
                 for (id, error) in &set.not_updated {
-                    if error.kind != "notFound" && failure.is_none() {
-                        failure = Some(error.describe(&format!("cannot update message {id}")));
+                    if error.kind != "notFound" {
+                        note_failure(
+                            &mut failure,
+                            error.describe(&format!("cannot update message {id}")),
+                        );
                     }
                 }
                 done.extend(set.updated.into_keys());
             }
         }
         failure.map_or(Ok(done), Err)
+    }
+
+    /// Deletes messages from mailbox `folder`: one that is in others too
+    /// only leaves it, as the email is the same object in all of them.
+    /// Returns the ids of the emails that stay on the server.
+    pub(crate) fn destroy_in(
+        &mut self,
+        ids: &[String],
+        folder: &str,
+    ) -> Result<Vec<String>, RemoteError> {
+        let mut doomed = Vec::new();
+        let mut leaving = Vec::new();
+        let mut stayed = Vec::new();
+        for doc in self.fetch_properties(ids, &["id", "mailboxIds"])? {
+            let here = doc.in_folder(folder);
+            if here && !doc.elsewhere(folder) {
+                doomed.push(doc.id);
+                continue;
+            }
+            if here {
+                leaving.push((doc.id.clone(), single(&mailbox_path(folder), Value::Null)));
+            }
+            stayed.push(doc.id);
+        }
+        if !leaving.is_empty() {
+            self.update_emails(leaving)?;
+        }
+        if !doomed.is_empty() {
+            self.destroy(&doomed)?;
+        }
+        Ok(stayed)
     }
 
     /// Deletes messages for good; ones already gone are no failure.
@@ -142,8 +195,11 @@ impl JmapSession {
             for call in &calls {
                 let set: SetResult = reply.require(call)?;
                 for (id, error) in &set.not_destroyed {
-                    if error.kind != "notFound" && failure.is_none() {
-                        failure = Some(error.describe(&format!("cannot delete message {id}")));
+                    if error.kind != "notFound" {
+                        note_failure(
+                            &mut failure,
+                            error.describe(&format!("cannot delete message {id}")),
+                        );
                     }
                 }
             }
@@ -306,7 +362,7 @@ impl JmapSession {
         let id = self.append(folder, raw, flags, received)?;
         // The server answered that the very message is stored already: it is
         // the replacement, and must stay.
-        let removed = id == replaces || self.remove_replaced(replaces);
+        let removed = id == replaces || self.remove_replaced(replaces, Some(folder));
         Ok((id, removed))
     }
 
@@ -320,20 +376,40 @@ impl JmapSession {
         replaces: &str,
     ) -> Result<bool, RemoteError> {
         self.submit(raw, envelope, sent_folder)?;
-        Ok(self.remove_replaced(replaces))
+        // Known from the submission.
+        let drafts = self
+            .submit
+            .as_ref()
+            .and_then(|context| context.drafts.clone());
+        Ok(self.remove_replaced(replaces, drafts.as_deref()))
     }
 
-    /// Destroys the email a stored replacement stands in for. A failure
-    /// leaves it to the engine, which removes it again and reports what
-    /// stops it: the message the replacement holds is stored or sent.
-    fn remove_replaced(&mut self, replaces: &str) -> bool {
-        match self.destroy(&[replaces.to_owned()]) {
-            Ok(()) => true,
-            Err(error) => {
-                log::warn!("JMAP: cannot remove the replaced message {replaces}: {error}");
-                false
-            }
+    /// Destroys the email a stored replacement stands in for, if it is a
+    /// draft in the mailbox `drafts` still. Whether it is gone: otherwise it
+    /// is left to the engine, which removes it again and reports what stops
+    /// it, as the message the replacement holds is stored or sent.
+    fn remove_replaced(&mut self, replaces: &str, drafts: Option<&str>) -> bool {
+        self.remove_draft(replaces, drafts).unwrap_or_else(|error| {
+            log::warn!("JMAP: cannot remove the replaced message {replaces}: {error}");
+            false
+        })
+    }
+
+    /// Destroys the email `id` if only the mailbox `drafts` holds it and it
+    /// is a draft still. A draft is the same email once it is moved or sent:
+    /// sending changes its mailbox and its keywords. Whether it is gone.
+    fn remove_draft(&mut self, id: &str, drafts: Option<&str>) -> Result<bool, RemoteError> {
+        let ids = [id.to_owned()];
+        let found = self.fetch_properties(&ids, &["id", "mailboxIds", "keywords"])?;
+        let Some(email) = found.first() else {
+            return Ok(true);
+        };
+        let unsent = email.is_draft()
+            && drafts.is_some_and(|drafts| email.in_folder(drafts) && !email.elsewhere(drafts));
+        if unsent {
+            self.destroy(&ids)?;
         }
+        Ok(unsent)
     }
 
     /// Sends `raw` to `envelope`, as the identity of the sender, and keeps
@@ -348,7 +424,20 @@ impl JmapSession {
         envelope: &Envelope,
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
-        self.submit_message(raw, envelope, sent_folder, None)
+        self.submit_message(raw, envelope, sent_folder, sent_folder, None)
+            .map(drop)
+    }
+
+    /// Sends `raw` like [`submit`](Self::submit) and keeps no copy: the
+    /// draft it is imported as, in `staging` when the account has no drafts
+    /// folder, is destroyed once it is sent.
+    pub(crate) fn submit_unfiled(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        staging: &str,
+    ) -> Result<(), RemoteError> {
+        self.submit_message(raw, envelope, Some(staging), None, None)
             .map(drop)
     }
 
@@ -359,7 +448,7 @@ impl JmapSession {
         sent_folder: Option<&str>,
         seconds: u32,
     ) -> Result<(String, SubmissionStatus), RemoteError> {
-        self.refresh_session()?;
+        self.refresh_session().map_err(unsent)?;
         let max = self.session.max_delayed_send;
         if max == 0 {
             return Err(unsupported(
@@ -372,12 +461,13 @@ impl JmapSession {
             )));
         }
 
-        let (account, created) = self.submit_message(raw, envelope, sent_folder, Some(seconds))?;
+        let (account, created) =
+            self.submit_message(raw, envelope, sent_folder, sent_folder, Some(seconds))?;
         let id = created
             .get("id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| protocol("the server did not return the delayed submission id"))?;
+            .ok_or_else(|| unsettled("the server did not return the delayed submission id"))?;
         // The server has accepted the send. Keep its id for reconciliation
         // even if it omitted undoStatus, as in the RFC 8621 §7.5.1 example.
         let status = undo_status(created.get("undoStatus").and_then(Value::as_str))
@@ -385,17 +475,58 @@ impl JmapSession {
         Ok((format!("{account}/{id}"), status))
     }
 
+    /// Every submission of a message with this `Message-ID`: the email is
+    /// what ties the two together, and each attempt to send makes another.
+    pub(crate) fn find_submissions(
+        &mut self,
+        message_id: &str,
+    ) -> Result<Vec<String>, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Named {
+            id: String,
+            #[serde(default, deserialize_with = "nullable")]
+            message_id: Vec<String>,
+        }
+        self.refresh_session()?;
+        let account = self.account();
+        let filter = json!({ "header": ["Message-ID", message_id] });
+        let similar = self.query_all("Email/query", &account, &filter, &sort())?;
+        // The filter finds the text anywhere in the header (RFC 8621
+        // section 4.4.1): the whole id is compared here.
+        let mut emails = Vec::new();
+        for ids in similar.chunks(self.chunk()) {
+            let mut batch = Batch::new();
+            let call = batch.call(
+                "Email/get",
+                &account,
+                json!({ "ids": ids, "properties": ["id", "messageId"] }),
+            );
+            let named: GetResult<Named> = self.run(&batch)?.require(&call)?;
+            emails.extend(
+                named
+                    .list
+                    .into_iter()
+                    .filter(|email| email.message_id.iter().any(|id| id == message_id))
+                    .map(|email| email.id),
+            );
+        }
+        if emails.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = json!({ "emailIds": emails });
+        let submissions =
+            self.query_all("EmailSubmission/query", &account, &filter, &Value::Null)?;
+        Ok(submissions
+            .into_iter()
+            .map(|id| format!("{account}/{id}"))
+            .collect())
+    }
+
     pub(crate) fn submission_status(
         &mut self,
         submission: &str,
     ) -> Result<SubmissionStatus, RemoteError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Submission {
-            id: String,
-            undo_status: String,
-        }
-
         let (account, id) = submission_ids(submission)?;
         self.require_submission_account(account)?;
         let mut batch = Batch::new();
@@ -405,20 +536,35 @@ impl JmapSession {
             json!({ "ids": [id], "properties": ["id", "undoStatus"] }),
         );
         let reply = self.run(&batch)?;
-        let result: GetResult<Submission> = reply.require(&call)?;
-        let submission = result
-            .list
-            .into_iter()
-            .find(|submission| submission.id == id)
-            .ok_or_else(|| protocol(format!("the server did not find JMAP submission {id}")))?;
-        undo_status(Some(&submission.undo_status))
-            .ok_or_else(|| protocol(format!("JMAP submission {id} has an invalid undoStatus")))
+        let result: Submissions = reply.require(&call)?;
+        if let Some(submission) = result.list.iter().find(|submission| submission.id == id) {
+            return undo_status(submission.undo_status.as_deref()).ok_or_else(|| {
+                protocol(format!("JMAP submission {id} has an invalid undoStatus"))
+            });
+        }
+        // A server may forget a submission at any time after sending it.
+        if result.not_found.iter().any(|gone| gone == id) {
+            return Ok(SubmissionStatus::Unknown);
+        }
+        Err(protocol(format!(
+            "the server left out JMAP submission {id}"
+        )))
     }
 
+    /// Takes a held message back. The server filed it as sent when it took
+    /// the submission, so once the server confirms that it will not go out,
+    /// that copy is removed.
     pub(crate) fn cancel_submission(&mut self, submission: &str) -> Result<(), RemoteError> {
         let (account, id) = submission_ids(submission)?;
         self.require_submission_account(account)?;
         let mut batch = Batch::new();
+        // Asked before the cancellation: a server may forget the submission
+        // right after it.
+        let held = batch.call(
+            "EmailSubmission/get",
+            account,
+            json!({ "ids": [id], "properties": ["id", "emailId"] }),
+        );
         let call = batch.call(
             "EmailSubmission/set",
             account,
@@ -438,6 +584,17 @@ impl JmapSession {
                 "the server did not confirm cancellation of JMAP submission {id}"
             )));
         }
+        let email = reply.require(&held).map(|held: Submissions| {
+            held.list
+                .into_iter()
+                .find(|submission| submission.id == id)
+                .and_then(|submission| submission.email_id)
+        });
+        match email {
+            Ok(Some(email)) => self.discard(account, &email),
+            Ok(None) => log::warn!("JMAP: the server names no message of submission {id}"),
+            Err(error) => log::warn!("JMAP: cannot find the message of submission {id}: {error}"),
+        }
         Ok(())
     }
 
@@ -451,10 +608,13 @@ impl JmapSession {
         Ok(())
     }
 
+    /// `staging` holds the message until it is sent when the account has no
+    /// drafts folder; `sent_folder` keeps the sent copy, if one is wanted.
     fn submit_message(
         &mut self,
         raw: &[u8],
         envelope: &Envelope,
+        staging: Option<&str>,
         sent_folder: Option<&str>,
         hold: Option<u32>,
     ) -> Result<(String, Value), RemoteError> {
@@ -488,17 +648,19 @@ impl JmapSession {
                 ));
             }
         }
-        let (identity, drafts) = self.sender(&envelope.from, envelope.identity.as_deref())?;
-        let Some(staging) = drafts.as_deref().or(sent_folder) else {
+        let (identity, drafts) = self
+            .sender(&envelope.from, envelope.identity.as_deref())
+            .map_err(unsent)?;
+        let Some(staging) = drafts.as_deref().or(staging) else {
             return Err(protocol(
                 "the account has no drafts folder and no sent folder to stage the message in",
             ));
         };
         let account = self.account();
         if hold.is_some() {
-            self.require_submission_account(&account)?;
+            self.require_submission_account(&account).map_err(unsent)?;
         }
-        let blob = self.upload(raw)?;
+        let blob = self.upload(raw).map_err(unsent)?;
 
         let mut batch = Batch::new();
         let import = batch.call(
@@ -521,21 +683,26 @@ impl JmapSession {
             map.insert(key.to_owned(), value);
         }
         let submit = batch.call("EmailSubmission/set", &account, args);
-        let reply = self.run(&batch).inspect_err(|_| self.submit = None)?;
+        let reply = self
+            .run_sending(&batch)
+            .inspect_err(|_| self.submit = None)?;
 
-        let imported: SetResult = reply.require(&import)?;
+        let imported: SetResult = reply.require_sending(&import)?;
         let Some(email_id) = imported.created_id(MESSAGE).map(str::to_owned) else {
             // A mailbox that is gone may be what the cached drafts folder was.
             self.submit = None;
             return Err(match imported.not_created.get(MESSAGE) {
                 Some(error) => error.describe("the server refused the message"),
-                None => protocol("the server did not store the message to send"),
+                None => unsettled("the server did not say whether it stored the message to send"),
             });
         };
-        let mut submitted: SetResult = match reply.require(&submit) {
+        let mut submitted: SetResult = match reply.require_sending(&submit) {
             Ok(set) => set,
             Err(error) => {
-                self.discard(&account, &email_id);
+                // With the outcome open, the email may be the sent copy.
+                if error.kind != RemoteErrorKind::Unreachable {
+                    self.discard(&account, &email_id);
+                }
                 return Err(error);
             }
         };
@@ -553,14 +720,16 @@ impl JmapSession {
             }
             return Ok((account, created));
         }
-        self.discard(&account, &email_id);
         // What the server says of the sender or the recipients may mean the
         // cached identities are out of date.
         self.submit = None;
-        Err(match submitted.not_created.get(SUBMISSION) {
-            Some(error) => error.describe("the server refused to send the message"),
-            None => protocol("the server did not accept the message for sending"),
-        })
+        let Some(error) = submitted.not_created.get(SUBMISSION) else {
+            return Err(unsettled(
+                "the server did not say whether it took the message for sending",
+            ));
+        };
+        self.discard(&account, &email_id);
+        Err(error.describe("the server refused to send the message"))
     }
 
     /// Removes a message staged for sending that was not sent. The failure
@@ -638,6 +807,18 @@ impl JmapSession {
             identities: identities.list,
             drafts,
         })
+    }
+}
+
+/// Keeps in `failure` the error a call over several emails reports. One that
+/// may pass outranks a refusal: the engine then repeats the call, which is
+/// harmless for the emails already done, instead of giving all of them up.
+fn note_failure(failure: &mut Option<RemoteError>, error: RemoteError) {
+    if failure
+        .as_ref()
+        .is_none_or(|known| known.is_refusal() && !error.is_refusal())
+    {
+        *failure = Some(error);
     }
 }
 

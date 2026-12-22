@@ -2,12 +2,12 @@
 //! what happens when the server says no.
 
 use fluxmail_engine::{
-    DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteErrorKind, SubmissionStatus,
+    DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteErrorKind, StoreSession, SubmissionStatus,
 };
 use serde_json::json;
 
 use super::connect;
-use super::fake::{ACCOUNT, Fake, USER};
+use super::fake::{ACCOUNT, Fake, Garble, USER};
 
 const RAW: &[u8] =
     b"From: Ada <ada@example.com>\r\nTo: bob@example.org\r\nSubject: Hi\r\nMessage-ID: <s1@client.test>\r\n\r\nHello Bob";
@@ -117,6 +117,21 @@ fn without_a_sent_folder_the_staged_copy_goes_away() {
 }
 
 #[test]
+fn a_message_to_keep_no_copy_of_goes_out_without_a_drafts_folder() {
+    let fake = Fake::start();
+    let (drafts, sent) = ids(&fake);
+    fake.with(|model| model.remove_mailbox(&drafts));
+    let mut session = connect(&fake);
+    session
+        .submit_unfiled(RAW, &envelope(USER, &["carol@example.net"]), &sent)
+        .unwrap();
+    fake.with(|model| {
+        assert_eq!(model.sent.len(), 1);
+        assert!(model.emails.is_empty());
+    });
+}
+
+#[test]
 fn a_sender_no_identity_covers_is_refused_before_anything_is_stored() {
     let fake = Fake::start();
     let (_, sent) = ids(&fake);
@@ -182,6 +197,130 @@ fn a_refusal_by_the_server_removes_the_staged_message() {
         error.message
     );
     fake.with(|model| assert!(model.sent.is_empty() && model.emails.is_empty()));
+}
+
+#[test]
+fn a_failure_before_the_send_leaves_nothing_open() {
+    // The lookup of the identities, then the upload of the message.
+    for path in ["/jmap/api", "/jmap/upload/"] {
+        let fake = Fake::start();
+        let (_, sent) = ids(&fake);
+        let envelope = envelope(USER, &["bob@example.org"]);
+        let mut session = connect(&fake);
+        fake.with(|model| model.config.fail_path = Some((path, 503)));
+        let error = session.submit(RAW, &envelope, Some(&sent)).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Deferred, "{path}: {error}");
+        fake.with(|model| {
+            assert!(model.sent.is_empty() && model.emails.is_empty());
+            model.config.fail_path = None;
+        });
+        session.submit(RAW, &envelope, Some(&sent)).unwrap();
+        assert_eq!(fake.with(|model| model.sent.len()), 1);
+    }
+}
+
+#[test]
+fn a_session_that_cannot_be_refreshed_before_the_send_leaves_nothing_open() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    fake.with(|model| model.config.max_delayed_send = 30);
+    let envelope = envelope(USER, &["bob@example.org"]);
+    let mut session = connect(&fake);
+    // The next answer tells the client to fetch the session again.
+    fake.with(|model| model.config.session_state = "s2".into());
+    session.folders().unwrap();
+    fake.with(|model| model.config.fail_path = Some(("/jmap/session", 503)));
+    let error = session
+        .submit_delayed(RAW, &envelope, Some(&sent), 30)
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Deferred, "{error}");
+
+    // With the identities known, the refresh comes right before the send.
+    fake.with(|model| model.config.fail_path = None);
+    session.submit(RAW, &envelope, Some(&sent)).unwrap();
+    fake.with(|model| model.config.session_state = "s3".into());
+    session.folders().unwrap();
+    fake.with(|model| model.config.fail_path = Some(("/jmap/session", 503)));
+    let error = session.submit(RAW, &envelope, Some(&sent)).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Deferred, "{error}");
+    assert_eq!(fake.with(|model| model.sent.len()), 1);
+}
+
+#[test]
+fn a_send_whose_own_request_fails_is_open() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    let envelope = envelope(USER, &["bob@example.org"]);
+    let mut session = connect(&fake);
+    // Leaves the identities known: the send is then the only API request.
+    session.submit(RAW, &envelope, Some(&sent)).unwrap();
+    fake.with(|model| model.config.fail_path = Some(("/jmap/api", 503)));
+    let error = session.submit(RAW, &envelope, Some(&sent)).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+}
+
+#[test]
+fn a_send_without_a_readable_answer_is_open_and_keeps_the_sent_copy() {
+    for method in ["Email/import", "EmailSubmission/set"] {
+        for garble in [
+            Garble::Unanswered,
+            Garble::Empty,
+            Garble::Malformed,
+            Garble::Truncated,
+        ] {
+            let fake = Fake::start();
+            let (_, sent) = ids(&fake);
+            fake.with(|model| model.config.garble = Some((method, garble)));
+            let mut session = connect(&fake);
+            let error = session
+                .submit(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent))
+                .unwrap_err();
+            assert_eq!(
+                error.kind,
+                RemoteErrorKind::Unreachable,
+                "{method} {garble:?}: {error}"
+            );
+            // The message did go out, so its copy must stay.
+            fake.with(|model| {
+                assert_eq!(model.sent.len(), 1, "{method} {garble:?}");
+                assert_eq!(model.ids_in("Sent").len(), 1, "{method} {garble:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_submission_method_that_fails_sends_nothing_and_says_whether_to_retry() {
+    for (error_type, kind) in [
+        ("serverUnavailable", RemoteErrorKind::Deferred),
+        ("forbidden", RemoteErrorKind::Denied),
+        ("invalidArguments", RemoteErrorKind::Protocol),
+    ] {
+        let fake = Fake::start();
+        let (_, sent) = ids(&fake);
+        fake.with(|model| model.config.fail_method = Some(("EmailSubmission/set", error_type)));
+        let mut session = connect(&fake);
+        let error = session
+            .submit(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent))
+            .unwrap_err();
+        assert_eq!(error.kind, kind, "{error_type}");
+        fake.with(|model| assert!(model.sent.is_empty() && model.emails.is_empty()));
+    }
+}
+
+#[test]
+fn a_send_the_server_did_in_part_is_open_and_keeps_the_message() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    fake.with(|model| {
+        model.config.fail_method = Some(("EmailSubmission/set", "serverPartialFail"));
+    });
+    let mut session = connect(&fake);
+    let error = session
+        .submit(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent))
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(fake.with(|model| model.emails.len()), 1);
 }
 
 #[test]
@@ -335,10 +474,171 @@ fn delayed_send_survives_reconnect_and_cancel_prevents_delivery() {
         session.submission_status(&reference).unwrap(),
         SubmissionStatus::Canceled
     );
+    // Nothing went out, so nothing stays filed as sent.
+    fake.with(|model| assert!(model.sent.is_empty() && model.emails.is_empty()));
+}
+
+/// A session with a message held by the server, and the submission.
+fn held(fake: &Fake) -> (Box<dyn StoreSession>, String) {
+    let (_, sent) = ids(fake);
+    fake.with(|model| model.config.max_delayed_send = 30);
+    let mut session = connect(fake);
+    let (reference, _) = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent), 30)
+        .unwrap();
+    (session, reference)
+}
+
+#[test]
+fn a_message_that_went_out_before_the_cancellation_keeps_its_sent_copy() {
+    let fake = Fake::start();
+    let (mut session, reference) = held(&fake);
+    let (_, id) = reference.split_once('/').unwrap();
+    fake.with(|model| model.release_submission(id));
+    let error = session.cancel_submission(&reference).unwrap_err();
+    assert_eq!(error.message, "cannotUnsend");
     fake.with(|model| {
-        assert!(model.sent.is_empty());
+        assert_eq!(model.sent.len(), 1);
         assert_eq!(model.ids_in("Sent").len(), 1);
     });
+}
+
+#[test]
+fn a_copy_that_cannot_be_removed_does_not_undo_the_cancellation() {
+    let fake = Fake::start();
+    let (mut session, reference) = held(&fake);
+    fake.with(|model| model.config.fail_method = Some(("Email/set", "serverFail")));
+    session.cancel_submission(&reference).unwrap();
+    assert_eq!(
+        session.submission_status(&reference).unwrap(),
+        SubmissionStatus::Canceled
+    );
+}
+
+#[test]
+fn a_submission_the_server_forgot_is_unknown() {
+    let fake = Fake::start();
+    let (mut session, reference) = held(&fake);
+    let (_, id) = reference.split_once('/').unwrap();
+    fake.with(|model| model.forget_submission(id));
+    assert_eq!(
+        session.submission_status(&reference).unwrap(),
+        SubmissionStatus::Unknown
+    );
+}
+
+#[test]
+fn a_delayed_send_answered_without_an_id_is_open() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    fake.with(|model| {
+        model.config.max_delayed_send = 30;
+        model.config.garble = Some(("EmailSubmission/set", Garble::Empty));
+    });
+    let mut session = connect(&fake);
+    let error = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent), 30)
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(fake.with(|model| model.ids_in("Sent").len()), 1);
+}
+
+#[test]
+fn a_delayed_send_whose_answer_was_lost_is_found_by_its_message_id() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    fake.with(|model| {
+        model.config.max_delayed_send = 30;
+        model.config.garble = Some(("EmailSubmission/set", Garble::Unanswered));
+    });
+    let mut session = connect(&fake);
+    let error = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent), 30)
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    fake.with(|model| model.config.garble = None);
+
+    let found = session.find_submissions("s1@client.test").unwrap();
+    let [submission] = found.as_slice() else {
+        panic!("one submission: {found:?}");
+    };
+    assert_eq!(
+        session.submission_status(submission).unwrap(),
+        SubmissionStatus::Pending
+    );
+    session.cancel_submission(submission).unwrap();
+    fake.with(|model| assert!(model.sent.is_empty()));
+}
+
+#[test]
+fn every_submission_of_a_message_is_found_whatever_the_page_size() {
+    let fake = Fake::start();
+    let (mut session, first) = held(&fake);
+    let (_, sent) = ids(&fake);
+    let (second, _) = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent), 30)
+        .unwrap();
+    let (_, id) = first.split_once('/').unwrap();
+    fake.with(|model| {
+        model.release_submission(id);
+        model.config.max_query_limit = Some(1);
+    });
+
+    let mut found = session.find_submissions("s1@client.test").unwrap();
+    found.sort_unstable();
+    let mut expected = [first.clone(), second.clone()];
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    assert_eq!(
+        session.submission_status(&first).unwrap(),
+        SubmissionStatus::Final
+    );
+    assert_eq!(
+        session.submission_status(&second).unwrap(),
+        SubmissionStatus::Pending
+    );
+}
+
+#[test]
+fn a_submission_of_a_message_with_a_longer_id_is_not_taken_for_this_one() {
+    let fake = Fake::start();
+    let (mut session, reference) = held(&fake);
+    // The server's filter finds it: the id it has contains this one.
+    let found = session.find_submissions("1@client.test").unwrap();
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(
+        session.find_submissions("s1@client.test").unwrap(),
+        [reference]
+    );
+}
+
+#[test]
+fn a_search_for_submissions_that_fails_is_an_error_and_not_an_empty_answer() {
+    let fake = Fake::start();
+    let (mut session, _) = held(&fake);
+    for (method, fault, kind) in [
+        ("Email/query", "serverFail", RemoteErrorKind::Deferred),
+        ("Email/get", "serverFail", RemoteErrorKind::Deferred),
+        (
+            "EmailSubmission/query",
+            "rateLimit",
+            RemoteErrorKind::RateLimited,
+        ),
+        (
+            "Email/query",
+            "unsupportedFilter",
+            RemoteErrorKind::Unsupported,
+        ),
+        (
+            "EmailSubmission/query",
+            "unknownMethod",
+            RemoteErrorKind::Unsupported,
+        ),
+    ] {
+        fake.with(|model| model.config.fail_method = Some((method, fault)));
+        let error = session.find_submissions("s1@client.test").unwrap_err();
+        assert_eq!(error.kind, kind, "{method}: {fault}");
+    }
 }
 
 #[test]
@@ -376,11 +676,6 @@ fn an_accepted_id_is_kept_when_initial_status_is_missing() {
         assert_eq!(model.sent.len(), 1);
         assert_eq!(model.sent[0].raw, RAW);
     });
-    assert!(
-        session
-            .submission_status(&format!("{ACCOUNT}/unknown"))
-            .is_err()
-    );
 }
 
 #[test]

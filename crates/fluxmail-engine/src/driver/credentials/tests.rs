@@ -1,6 +1,7 @@
+use async_channel::Receiver;
 use fluxmail_proto::{
-    Auth, Command, CryptoScheme, Failure, FailureKind, ImapSettings, KeyId, KeyOrigin,
-    ServerSettings,
+    Auth, Command, CryptoScheme, Event, Failure, FailureKind, ImapSettings, KeyId, KeyOrigin,
+    MailboxRole, ServerSettings, SyncState,
 };
 
 use crate::testing::{Fixture, imap_settings, manual_sync};
@@ -57,17 +58,34 @@ fn configure(
     })
 }
 
+/// Waits for the end of the worker's first round. The worker logs in on its
+/// own thread, so logins can only be counted after it.
+fn wait_for_first_sync(events: &Receiver<Event>) {
+    loop {
+        if let Event::SyncStateChanged(sync) = events.recv_blocking().unwrap()
+            && sync.state != SyncState::Syncing
+        {
+            assert_eq!(sync.state, SyncState::Idle);
+            return;
+        }
+    }
+}
+
 #[test]
 fn a_certificate_of_the_key_store_signs_an_account_in_and_keeps_no_password() {
     let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
     let id = fx.account("ada@example.com").id;
     let key = keep(&fx, key(CryptoScheme::Smime, true));
     fx.server.accept_certificate(CERTIFICATES);
     let engine = Engine::new(fx.services(), manual_sync(10));
+    let events = engine.subscribe();
 
     configure(&engine, id, certificate_settings(key)).unwrap();
+    wait_for_first_sync(&events);
 
-    assert_eq!(fx.server.connects(), 1);
+    // One login to verify, one by the worker.
+    assert_eq!(fx.server.connects(), 2);
     assert_eq!(fx.secrets.password(id), None);
 }
 
@@ -152,6 +170,7 @@ fn only_a_password_may_cross_an_unencrypted_connection() {
     use fluxmail_proto::{OAuthProvider, Security};
 
     let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
     let id = fx.account("ada@example.com").id;
     let key = keep(&fx, key(CryptoScheme::Smime, true));
     fx.server.accept_certificate(CERTIFICATES);
@@ -177,6 +196,7 @@ fn only_a_password_may_cross_an_unencrypted_connection() {
     assert_eq!(fx.server.connects(), 0);
 
     // The same endpoint takes a password: the person chose it by hand.
+    let events = engine.subscribe();
     engine
         .execute(Command::ConfigureAccount {
             id,
@@ -184,5 +204,7 @@ fn only_a_password_may_cross_an_unencrypted_connection() {
             secret: Some(crate::testing::PASSWORD.to_owned()),
         })
         .unwrap();
-    assert_eq!(fx.server.connects(), 1);
+    wait_for_first_sync(&events);
+    // One login to verify, one by the worker.
+    assert_eq!(fx.server.connects(), 2);
 }

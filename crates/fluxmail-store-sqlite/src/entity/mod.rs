@@ -42,6 +42,7 @@ pub mod message_part;
 pub mod message_structure;
 pub mod network_option;
 pub mod outbox;
+pub mod outbox_copy;
 pub mod pop_download;
 pub mod proxy;
 pub mod queued_op;

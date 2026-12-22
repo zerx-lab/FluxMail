@@ -1,7 +1,8 @@
 //! Raw messages, attachments by blob, and storing a message.
 
 use fluxmail_engine::RemoteErrorKind;
-use fluxmail_proto::MessageFlags;
+use fluxmail_proto::{InvitationMethod, MessageFlags, MessageId};
+use serde_json::json;
 
 use super::fake::Fake;
 use super::{connect, inbox, seed};
@@ -113,6 +114,119 @@ fn an_attachment_is_a_blob_named_by_its_part_id() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].path, "/jmap/download/A1/att1/attachment");
     assert_eq!(requests[0].query, "type=application%2Foctet-stream");
+}
+
+#[test]
+fn plain_text_in_the_html_body_is_text_and_makes_no_html_by_itself() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 2);
+    let leaf = |part: &str, mime: &str| json!({ "partId": part, "blobId": format!("b{part}"), "size": 9, "type": mime });
+    let (text, html, footer) = (
+        leaf("1", "text/plain"),
+        leaf("2", "text/html"),
+        leaf("3", "text/plain"),
+    );
+    fake.with(|model| {
+        model.bodies.insert(
+            ids[0].clone(),
+            json!({
+                "bodyStructure": { "type": "multipart/mixed", "subParts": [
+                    { "type": "multipart/alternative", "subParts": [text, html] }, footer,
+                ] },
+                "textBody": [text, footer],
+                "htmlBody": [html, footer],
+                "attachments": [],
+                "bodyValues": {
+                    "1": { "value": "Hello" },
+                    "2": { "value": "<p>Hello</p>" },
+                    "3": { "value": "List <l@x>" },
+                },
+            }),
+        );
+        model.bodies.insert(
+            ids[1].clone(),
+            json!({
+                "bodyStructure": text,
+                "textBody": [text],
+                "htmlBody": [text],
+                "attachments": [],
+                "bodyValues": { "1": { "value": "one\ntwo <three>" } },
+            }),
+        );
+    });
+    let mut session = connect(&fake);
+    let mut read = |id: &str| session.fetch_body(id, MessageId::new(1)).unwrap().unwrap();
+
+    assert_eq!(
+        read(&ids[0]).html.as_deref(),
+        Some("<p>Hello</p>\n\n<div style=\"white-space:pre-wrap\">List &lt;l@x&gt;</div>")
+    );
+    let plain = read(&ids[1]);
+    assert_eq!(plain.html, None);
+    assert_eq!(plain.text.as_deref(), Some("one\ntwo <three>"));
+}
+
+#[test]
+fn a_large_invitation_costs_its_calendar_and_not_the_message() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let leaf = |blob: &str, mime: &str, name: Option<&str>| {
+        json!({
+            "partId": null, "blobId": blob, "size": 9, "type": mime, "name": name,
+            "disposition": name.map(|_| "attachment"),
+        })
+    };
+    let text = json!({ "partId": "1", "blobId": "text1", "size": 9, "type": "text/plain" });
+    // The first calendar holds no event: the attached one is the invitation.
+    let empty = leaf("cal1", "Text/Calendar", None);
+    let attached = leaf("cal2", "application/ics", Some("invite.ics"));
+    let slides = leaf("pdf1", "application/pdf", Some("slides.pdf"));
+    fake.with(|model| {
+        model.bodies.insert(
+            ids[0].clone(),
+            json!({
+                "bodyStructure": { "type": "multipart/mixed", "subParts": [
+                    { "type": "multipart/alternative", "subParts": [text, empty] },
+                    attached, slides,
+                ] },
+                "textBody": [text],
+                "htmlBody": [text],
+                "attachments": [empty, attached, slides],
+                "bodyValues": { "1": { "value": "Join us" } },
+            }),
+        );
+        model.blobs.insert(
+            "cal1".into(),
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
+        );
+        model.blobs.insert(
+            "cal2".into(),
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+              UID:standup@example.org\r\nDTSTART:20270104T090000Z\r\nDTEND:20270104T093000Z\r\n\
+              SUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                .to_vec(),
+        );
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let body = session
+        .fetch_body(&ids[0], MessageId::new(1))
+        .unwrap()
+        .unwrap();
+
+    let invitation = body.invitation.unwrap();
+    assert_eq!(invitation.method, InvitationMethod::Request);
+    assert_eq!(invitation.uid, "standup@example.org");
+    assert_eq!(body.text.as_deref(), Some("Join us"));
+    assert_eq!(body.attachments.len(), 3);
+    let paths: Vec<String> = downloads(&fake).into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/jmap/download/A1/cal1/invite.ics",
+            "/jmap/download/A1/cal2/invite.ics"
+        ]
+    );
 }
 
 #[test]

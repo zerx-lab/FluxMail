@@ -7,7 +7,7 @@
 //! groups and the text outside `\htmlrtf` runs; otherwise it is the plain
 //! text of the document.
 
-use mail_parser::Charset;
+use super::charsets;
 
 /// What a rich text body shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,13 +294,13 @@ fn read(rtf: &[u8], html: bool) -> String {
                     }
                     "htmlrtf" if html => frame.html_rtf = param != Some(0),
                     "u" if shown => {
-                        let unit = param.unwrap_or(0);
-                        // Unicode escapes are signed 16-bit numbers.
-                        let code = u32::from(u16::from_ne_bytes(
-                            i16::try_from(unit).unwrap_or_default().to_ne_bytes(),
-                        ));
-                        out.flush();
-                        out.push_char(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                        // A UTF-16 unit, written as a signed 16-bit number;
+                        // some producers write it unsigned. The low 16 bits
+                        // are the same.
+                        if let Some(number) = param {
+                            let [low, high, ..] = number.to_le_bytes();
+                            out.push_unit(u16::from_le_bytes([low, high]));
+                        }
                         skip = frame.skip_count;
                     }
                     "par" | "line" | "sect" | "page" if shown => out.push_char('\n'),
@@ -338,46 +338,60 @@ fn read(rtf: &[u8], html: bool) -> String {
         }
     }
     out.flush();
+    out.end_pair();
     out.text
 }
 
 /// The text so far, with the bytes of a code page waiting for their
-/// decoding (a character may take several).
+/// decoding (a character may take several), or the first half of a surrogate
+/// pair waiting for the second. Only one of the two waits at a time.
 #[derive(Default)]
 struct Output {
     text: String,
     pending: Vec<u8>,
+    high: Option<u16>,
     codepage: Option<u32>,
 }
 
 impl Output {
     fn push_byte(&mut self, byte: u8) {
+        self.end_pair();
         self.pending.push(byte);
     }
 
     fn push_char(&mut self, ch: char) {
+        self.end_pair();
         self.flush();
         self.text.push(ch);
+    }
+
+    /// Adds a UTF-16 unit: a character outside the BMP comes as two.
+    fn push_unit(&mut self, unit: u16) {
+        self.flush();
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.end_pair();
+            self.high = Some(unit);
+            return;
+        }
+        let units = self.high.take().into_iter().chain([unit]);
+        self.text.extend(
+            char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)),
+        );
+    }
+
+    /// Gives up on the second half of a surrogate pair.
+    fn end_pair(&mut self) {
+        if self.high.take().is_some() {
+            self.text.push(char::REPLACEMENT_CHARACTER);
+        }
     }
 
     fn flush(&mut self) {
         if self.pending.is_empty() {
             return;
         }
-        let label = match self.codepage {
-            Some(932) => "shift_jis".to_owned(),
-            Some(936) => "gbk".to_owned(),
-            Some(949) => "euc-kr".to_owned(),
-            Some(950) => "big5".to_owned(),
-            Some(65001) => "utf-8".to_owned(),
-            Some(10000) => "macintosh".to_owned(),
-            Some(page @ (874 | 1250..=1258)) => format!("windows-{page}"),
-            _ => "windows-1252".to_owned(),
-        };
-        match Charset::from_label(label.as_bytes()) {
-            Some(charset) => self.text.push_str(&charset.decode_checked(&self.pending).0),
-            None => self.text.push_str(&String::from_utf8_lossy(&self.pending)),
-        }
+        self.text
+            .push_str(&charsets::decode_code_page(self.codepage, &self.pending));
         self.pending.clear();
     }
 }
@@ -510,6 +524,27 @@ mod tests {
             body(rtf),
             Some(Body::Text("First line\nCafé €  bold\tend".to_owned()))
         );
+    }
+
+    #[test]
+    fn unicode_escapes_are_utf16_units_signed_or_not() {
+        for (escapes, text) in [
+            (&br"\u-10179?\u-8704?"[..], "\u{1F600}"),
+            (br"\u55357?\u56832?", "\u{1F600}"),
+            (br"{\u-10179?}{\u-8704?}", "\u{1F600}"),
+            (br"\u38283?", "\u{958B}"),
+            (br"\u-27253?", "\u{958B}"),
+            // Halves without the other one.
+            (br"\u-10179?a", "\u{FFFD}a"),
+            (br"\u-10179?", "\u{FFFD}"),
+            (br"\u-8704?a", "\u{FFFD}a"),
+            (br"\u-10179?\u-10179?\u-8704?", "\u{FFFD}\u{1F600}"),
+        ] {
+            let mut rtf = br"{\rtf1\ansi\uc1 x".to_vec();
+            rtf.extend_from_slice(escapes);
+            rtf.push(b'}');
+            assert_eq!(body(&rtf), Some(Body::Text(format!("x{text}"))), "{text:?}");
+        }
     }
 
     #[test]

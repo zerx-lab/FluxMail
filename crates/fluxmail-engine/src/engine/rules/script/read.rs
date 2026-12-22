@@ -17,6 +17,9 @@
 //!   every branch but the last ends in `stop`, so that a later one only runs
 //!   where the earlier ones did not.
 //! * Commands outside any `if` are a rule without conditions.
+//! * `address :contains` has no reading: a `From` or `To` that must contain
+//!   a text is about the whole header, names included, and written back it
+//!   would match more mail than the script did.
 //! * An `if` with nothing but one `vacation`, whose test is `true` or about
 //!   `currentdate` in UTC, is the automatic reply (at most one, and before
 //!   any rule that stops).
@@ -644,10 +647,7 @@ fn condition(test: Test, negate: bool) -> Option<Group> {
             Some(Group::of(conditions, negate))
         }
         "address" => {
-            parts.only(
-                &["contains", "is", "matches", "regex", "all"],
-                &["comparator"],
-            )?;
+            parts.only(&["is", "matches", "regex", "all"], &["comparator"])?;
             if !parts.comparator_is_ours() {
                 return None;
             }

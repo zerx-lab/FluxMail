@@ -324,20 +324,44 @@ fn a_new_card_is_made_in_the_book_and_the_server_names_it() {
     assert_eq!(made["emails"].as_object().unwrap().len(), 1);
     assert_eq!(fetch_one(&mut *session, &href).etag, etag);
 
-    // The same upload again (its answer was lost) edits that card.
-    let again = session
-        .put(
-            "b1/ada.vcf",
-            &vcard("urn:uuid:AAA", "Ada Byron", "ada@example.org"),
-            &Condition::Create,
-        )
-        .unwrap();
-    assert!(matches!(&again, Stored::Saved { href: Some(h), .. } if *h == href));
+    // The same upload again (its answer was lost) finds that card.
+    let mut retry = || {
+        session
+            .put(
+                "b1/ada.vcf",
+                &vcard("urn:uuid:AAA", "Ada King", "ada@example.org"),
+                &Condition::Create,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        retry(),
+        Stored::Saved {
+            href: Some(href.clone()),
+            etag: Some(etag),
+        }
+    );
+    assert_eq!(sets(&fake), 1);
+
+    // Changed on another device before the retry, it is left alone.
+    fake.with(|model| {
+        model.contacts.put_card(
+            &href,
+            card("urn:uuid:AAA", "Ada Elsewhere", "ada@example.org"),
+        );
+    });
+    assert_eq!(
+        retry(),
+        Stored::Conflict {
+            href: Some(href.clone())
+        }
+    );
+    assert_eq!(sets(&fake), 1);
     assert_eq!(fake.with(|model| model.contacts.count()), 1);
     assert_eq!(
         fake.with(|model| model.contacts.card(&href).cloned())
             .unwrap()["name"]["full"],
-        "Ada Byron"
+        "Ada Elsewhere"
     );
 }
 
@@ -431,7 +455,7 @@ fn an_edit_of_a_card_somebody_else_changed_is_a_conflict() {
         session
             .put("c1", &edited, &Condition::Match(held.etag))
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     assert_eq!(
         fake.with(|model| model.contacts.card("c1").cloned())
@@ -460,7 +484,7 @@ fn an_edit_of_a_card_that_is_gone_is_a_conflict() {
                 &Condition::Match(held.etag)
             )
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
 }
 

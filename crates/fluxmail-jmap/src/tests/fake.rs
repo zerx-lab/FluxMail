@@ -315,20 +315,39 @@ struct Pushed {
     socket: Option<Message>,
 }
 
-enum Submission {
+struct Submission {
+    /// The email it sends (`emailId`).
+    email: String,
+    undo: Undo,
+}
+
+enum Undo {
     Pending(Sent),
     Final,
     Canceled,
 }
 
-impl Submission {
-    fn undo_status(&self) -> &'static str {
+impl Undo {
+    fn status(&self) -> &'static str {
         match self {
             Self::Pending(_) => "pending",
             Self::Final => "final",
             Self::Canceled => "canceled",
         }
     }
+}
+
+/// How the server spoils its answer to a method it has run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Garble {
+    /// The call has no response.
+    Unanswered,
+    /// The response names neither success nor failure of any object.
+    Empty,
+    /// The response does not have the shape the method promises.
+    Malformed,
+    /// The whole answer is cut short.
+    Truncated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +459,15 @@ pub(super) struct Config {
     pub(super) session_state: String,
     /// `EmailSubmission/set` refuses with this error type.
     pub(super) refuse_submission: Option<&'static str>,
+    /// Requests to paths that start like this are answered with this status,
+    /// doing nothing.
+    pub(super) fail_path: Option<(&'static str, u16)>,
+    /// This method fails with this method-level error type, doing nothing.
+    pub(super) fail_method: Option<(&'static str, &'static str)>,
+    /// `Email/set` refuses to change these emails, with these error types.
+    pub(super) refuse_emails: HashMap<String, &'static str>,
+    /// The answer to this method is spoiled after it has run.
+    pub(super) garble: Option<(&'static str, Garble)>,
     /// The submission capability lists the DSN extension.
     pub(super) dsn: bool,
     /// The `Authorization` value every request must carry.
@@ -532,6 +560,9 @@ pub(super) struct Model {
     pub(super) mailboxes: BTreeMap<String, Mailbox>,
     pub(super) emails: BTreeMap<String, Email>,
     pub(super) blobs: HashMap<String, Vec<u8>>,
+    /// The body properties (`bodyStructure`, `bodyValues`, …) of emails that
+    /// are read part by part.
+    pub(super) bodies: HashMap<String, Value>,
     pub(super) identities: BTreeMap<String, Identity>,
     /// The principals `Principal/get` lists, as JMAP objects.
     pub(super) principals: Vec<Value>,
@@ -594,6 +625,10 @@ impl Model {
                 push: true,
                 session_state: "s1".to_owned(),
                 refuse_submission: None,
+                fail_path: None,
+                fail_method: None,
+                refuse_emails: HashMap::new(),
+                garble: None,
                 dsn: true,
                 auth: None,
                 mdn: true,
@@ -625,6 +660,7 @@ impl Model {
             mailboxes: BTreeMap::new(),
             emails: BTreeMap::new(),
             blobs: HashMap::new(),
+            bodies: HashMap::new(),
             identities: BTreeMap::new(),
             principals: Vec::new(),
             contacts: contacts::Contacts::default(),
@@ -763,10 +799,16 @@ impl Model {
 
     pub(super) fn release_submission(&mut self, id: &str) {
         let submission = self.submissions.get_mut(id).unwrap();
-        let Submission::Pending(delivery) = std::mem::replace(submission, Submission::Final) else {
+        let Undo::Pending(delivery) = std::mem::replace(&mut submission.undo, Undo::Final) else {
             panic!("submission {id} was not pending");
         };
         self.sent.push(delivery);
+    }
+
+    /// Drops a submission from the records, as a server may once the message
+    /// is sent (RFC 8621 §7).
+    pub(super) fn forget_submission(&mut self, id: &str) {
+        self.submissions.remove(id).unwrap();
     }
 
     /// The ids of the emails in mailbox `name`, newest first.
@@ -872,6 +914,10 @@ impl Model {
                     email.received
                         >= crate::email::parse_date(value.as_str().unwrap_or_default()).unwrap_or(0)
                 }
+                // Text anywhere in the value of the named header.
+                "header" if value[0] == "Message-ID" => {
+                    contains(&format!("<{}>", email.message_id), &value[1])
+                }
                 "hasAttachment" => email.attachment == value.as_bool().unwrap_or(false),
                 other => return Err(fault("unsupportedFilter", other)),
             };
@@ -957,6 +1003,11 @@ impl Model {
         if args["accountId"] != self.config.served_account {
             return Err(fault("accountNotFound", "no such account"));
         }
+        if let Some((method, kind)) = self.config.fail_method
+            && method == name
+        {
+            return Err(fault(kind, "told to fail"));
+        }
         let one = |value: Value| Ok(vec![(name.to_owned(), value)]);
         match name {
             "Mailbox/get" => one(self.mailbox_get(args)?),
@@ -990,6 +1041,7 @@ impl Model {
             "SearchSnippet/get" => one(self.snippet_get(args)?),
             "MDN/send" => self.mdn_send(args),
             "EmailSubmission/get" => one(self.submission_get(args)),
+            "EmailSubmission/query" => one(self.submission_query(args)),
             "EmailSubmission/set" => self.submission_set(args, created),
             "Quota/get" => one(json!({
                 "accountId": ACCOUNT, "state": "q", "list": self.quotas, "notFound": [],
@@ -1201,7 +1253,20 @@ impl Model {
         let (mut list, mut not_found) = (Vec::new(), Vec::new());
         for id in ids {
             match self.emails.get(&id) {
-                Some(email) => list.push(email.json(&id, properties.as_deref())),
+                Some(email) => {
+                    let mut doc = email.json(&id, properties.as_deref());
+                    if let Some(body) = self.bodies.get(&id).and_then(Value::as_object) {
+                        for (key, value) in body {
+                            if properties
+                                .as_ref()
+                                .is_some_and(|wanted| wanted.contains(key))
+                            {
+                                doc[key.as_str()] = value.clone();
+                            }
+                        }
+                    }
+                    list.push(doc);
+                }
                 None => not_found.push(id),
             }
         }
@@ -1246,6 +1311,11 @@ impl Model {
             }
             None => usize::try_from(args["position"].as_u64().unwrap_or(0)).unwrap_or(0),
         };
+        Ok(self.query_page(args, &ids, start))
+    }
+
+    /// The page of `ids` from `start` on, as a `/query` answers.
+    fn query_page(&self, args: &Value, ids: &[String], start: usize) -> Value {
         let requested = args["limit"].as_u64().and_then(|l| usize::try_from(l).ok());
         let capped = match (requested, self.config.max_query_limit) {
             (Some(asked), Some(cap)) if cap < asked => Some(cap),
@@ -1261,7 +1331,7 @@ impl Model {
         if let (Some(cap), Some(map)) = (capped, result.as_object_mut()) {
             map.insert("limit".into(), json!(cap));
         }
-        Ok(result)
+        result
     }
 
     fn email_query_changes(&self, args: &Value) -> Result<Value, Fault> {
@@ -1585,6 +1655,10 @@ impl Model {
         }
         let (mut updated, mut not_updated) = (Map::new(), Map::new());
         for (id, patch) in &updates {
+            if let Some(kind) = self.config.refuse_emails.get(id) {
+                not_updated.insert(id.clone(), json!({ "type": kind }));
+                continue;
+            }
             let empty = Map::new();
             match self.patch(id, patch.as_object().unwrap_or(&empty)) {
                 Ok(()) => updated.insert(id.clone(), Value::Null),
@@ -1596,7 +1670,9 @@ impl Model {
         }
         let (mut destroyed, mut not_destroyed) = (Vec::new(), Map::new());
         for id in destroys {
-            if self.emails.remove(&id).is_some() {
+            if let Some(kind) = self.config.refuse_emails.get(&id) {
+                not_destroyed.insert(id, json!({ "type": kind }));
+            } else if self.emails.remove(&id).is_some() {
                 self.touch(&id, Kind::Destroyed);
                 destroyed.push(id);
             } else {
@@ -1688,12 +1764,39 @@ impl Model {
         }))
     }
 
+    fn submission_query(&self, args: &Value) -> Value {
+        let emails = strings(
+            args["filter"]["emailIds"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
+        );
+        let mut ids: Vec<String> = self
+            .submissions
+            .iter()
+            .filter(|(_, submission)| emails.contains(&submission.email))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        let start = usize::try_from(args["position"].as_u64().unwrap_or(0)).unwrap_or(0);
+        self.query_page(args, &ids, start)
+    }
+
     fn submission_get(&self, args: &Value) -> Value {
         let mut list = Vec::new();
         let mut not_found = Vec::new();
         for id in strings(args["ids"].as_array().map_or(&[], Vec::as_slice)) {
             match self.submissions.get(&id) {
-                Some(record) => list.push(json!({ "id": id, "undoStatus": record.undo_status() })),
+                Some(record) => {
+                    let mut doc = json!({
+                        "id": id, "emailId": record.email, "undoStatus": record.undo.status(),
+                    });
+                    if let (Some(wanted), Some(map)) =
+                        (args["properties"].as_array(), doc.as_object_mut())
+                    {
+                        map.retain(|key, _| key == "id" || wanted.iter().any(|name| name == key));
+                    }
+                    list.push(doc);
+                }
                 None => not_found.push(id),
             }
         }
@@ -1779,22 +1882,28 @@ impl Model {
                 raw,
                 email: email_id.clone(),
             };
-            let submission = if seconds > 0 {
-                Submission::Pending(delivery)
+            let undo = if seconds > 0 {
+                Undo::Pending(delivery)
             } else {
                 match hold_until {
                     Some(until) => self.held.push((delivery, until)),
                     None => self.sent.push(delivery),
                 }
-                Submission::Final
+                Undo::Final
             };
             let id = self.next_id("sub");
             let response = if self.config.omit_created_undo_status {
                 json!({ "id": id })
             } else {
-                json!({ "id": id, "undoStatus": submission.undo_status() })
+                json!({ "id": id, "undoStatus": undo.status() })
             };
-            self.submissions.insert(id, submission);
+            self.submissions.insert(
+                id,
+                Submission {
+                    email: email_id.clone(),
+                    undo,
+                },
+            );
             done.insert(key.clone(), response);
             submitted.insert(key, email_id);
         }
@@ -1806,9 +1915,9 @@ impl Model {
                     None => Some("notFound"),
                     Some(_) if patch["undoStatus"] != "canceled" => Some("invalidProperties"),
                     Some(submission) => {
-                        if let Submission::Pending(delivery) = submission {
+                        if let Undo::Pending(delivery) = &submission.undo {
                             submitted.insert(id.clone(), delivery.email.clone());
-                            *submission = Submission::Canceled;
+                            submission.undo = Undo::Canceled;
                             updated_submissions.insert(id.clone(), Value::Null);
                             None
                         } else {
@@ -1882,11 +1991,30 @@ impl Model {
         let using = strings(request["using"].as_array().map_or(&[], Vec::as_slice));
         let mut responses: Vec<(String, Value, String)> = Vec::new();
         let mut created = HashMap::new();
+        let mut truncated = false;
         for call in calls {
             let name = call[0].as_str().unwrap_or_default().to_owned();
             let id = call[2].as_str().unwrap_or_default().to_owned();
             let outcome = resolve(&call[1], &responses)
                 .and_then(|args| self.dispatch(&using, &name, &args, &mut created));
+            let garble = self
+                .config
+                .garble
+                .filter(|(method, _)| *method == name)
+                .map(|(_, garble)| garble);
+            match garble {
+                None => {}
+                Some(Garble::Unanswered) => continue,
+                Some(Garble::Empty) => {
+                    responses.push((name, json!({ "accountId": ACCOUNT }), id));
+                    continue;
+                }
+                Some(Garble::Malformed) => {
+                    responses.push((name, json!({ "created": 7, "sent": 7 }), id));
+                    continue;
+                }
+                Some(Garble::Truncated) => truncated = true,
+            }
             match outcome {
                 Ok(answers) => {
                     responses.extend(answers.into_iter().map(|(n, v)| (n, v, id.clone())));
@@ -1898,13 +2026,17 @@ impl Model {
                 )),
             }
         }
-        Response::json(
+        let mut response = Response::json(
             200,
             &json!({
                 "methodResponses": responses.into_iter().map(|(n, v, i)| json!([n, v, i])).collect::<Vec<_>>(),
                 "sessionState": self.config.session_state,
             }),
-        )
+        );
+        if truncated && let Response::Full { body, .. } = &mut response {
+            body.truncate(body.len() / 2);
+        }
+        response
     }
 
     fn session(&self) -> Value {
@@ -2621,6 +2753,11 @@ impl Handle {
                 headers.append(&mut model.script_headers);
             }
             return response;
+        }
+        if let Some((path, status)) = model.config.fail_path
+            && request.path.starts_with(path)
+        {
+            return Response::status(status);
         }
         if let Some(expected) = &model.config.auth
             && request.header("authorization") != Some(expected.as_str())

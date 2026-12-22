@@ -77,6 +77,8 @@ them.
 | `enveloped-ec-cofactor.eml` | `dhSinglePass-cofactorDH-sha1kdf-scheme` | `-recip carol.pem -keyopt ecdh_cofactor_mode:1` |
 | `enveloped-mixed.eml` | one envelope, RSA entry for alice and ECDH entries for carol and dave | `openssl cms -encrypt -aes-256-cbc alice.pem carol.pem dave.pem` |
 | `signed-enveloped.eml` | alice's signed entity, enveloped to alice and bob | `openssl cms -sign`, then `openssl cms -encrypt` |
+| `signed-opaque-ber.eml` | as `signed-opaque.eml`, in BER with indefinite lengths | `openssl cms -sign -stream -nodetach` |
+| `enveloped-cbc256-ber.eml`, `enveloped-gcm256-ber.eml` | to alice, in BER with indefinite lengths and the ciphertext in segments | `openssl cms -encrypt -stream` |
 | `henry.*` | Ed25519, `digitalSignature` only (CMS has no key agreement with Ed25519) | `-newkey ed25519` |
 | `ivy.*` | EC P-521, `digitalSignature` and `keyAgreement` | `-pkeyopt ec_paramgen_curve:P-521` |
 | `jules.*` | EC brainpoolP256r1, `digitalSignature` only: a curve this build does not check | `-newkey ec -pkeyopt ec_paramgen_curve:brainpoolP256r1` |

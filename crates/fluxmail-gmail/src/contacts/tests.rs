@@ -580,6 +580,92 @@ fn a_new_contacts_picture_is_uploaded_after_it_is_created() {
 }
 
 #[test]
+fn a_new_contact_whose_picture_is_refused_keeps_the_name_google_gave_it() {
+    let mut wanted = ada();
+    wanted.photo = Some(ContactPhoto {
+        media_type: "image/svg+xml".to_owned(),
+        data: Bytes(b"<svg/>".to_vec()),
+    });
+    let (mut session, server) = script(|_| {
+        vec![
+            call(
+                "POST",
+                "/v1/people:createContact",
+                200,
+                json!({"resourceName": "people/c9", "etag": "e9"}),
+            ),
+            call(
+                "PATCH",
+                "/v1/people/c9:updateContactPhoto",
+                400,
+                json!({"error": {"status": "INVALID_ARGUMENT", "message": "Invalid photo"}}),
+            ),
+        ]
+    });
+    let stored = session
+        .put("contacts/uid-1.vcf", &upload(&wanted), &Condition::Create)
+        .unwrap();
+    server.join().unwrap();
+    let Stored::Partial { href, etag, error } = stored else {
+        panic!("not saved in part: {stored:?}");
+    };
+    assert_eq!(href.as_deref(), Some("people/c9"));
+    assert_eq!(etag.as_deref(), Some("e9"));
+    assert!(error.is_refusal(), "{error:?}");
+}
+
+#[test]
+fn an_edit_whose_picture_fails_reports_the_tag_its_fields_got() {
+    let mut wanted = ada();
+    wanted.title = "Countess".to_owned();
+    wanted.photo = Some(ContactPhoto {
+        media_type: "image/png".to_owned(),
+        data: Bytes(PNG.to_vec()),
+    });
+    let refusal = || {
+        call(
+            "PATCH",
+            "/v1/people/c1:updateContactPhoto",
+            400,
+            json!({"error": {"status": "INVALID_ARGUMENT"}}),
+        )
+    };
+    let (mut session, server) = script(|_| {
+        let before = person("people/c1", "e1", "Ada", "Lovelace", "ada@example.org");
+        let mut after = person("people/c1", "e2", "Ada", "Lovelace", "ada@example.org");
+        after["organizations"] = json!([{"title": "Countess"}]);
+        vec![
+            call("GET", "/v1/people/c1", 200, before),
+            call("PATCH", "/v1/people/c1:updateContact", 200, after.clone()),
+            refusal(),
+            call("GET", "/v1/people/c1", 200, after),
+            refusal(),
+        ]
+    });
+    let stored = session
+        .put(
+            "people/c1",
+            &upload(&wanted),
+            &Condition::Match("e1".to_owned()),
+        )
+        .unwrap();
+    assert!(
+        matches!(&stored, Stored::Partial { href: None, etag: Some(etag), .. } if etag == "e2"),
+        "{stored:?}"
+    );
+    // Only the picture is left, so nothing is saved the second time.
+    let error = session
+        .put(
+            "people/c1",
+            &upload(&wanted),
+            &Condition::Match("e2".to_owned()),
+        )
+        .unwrap_err();
+    assert!(error.is_refusal(), "{error:?}");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_contacts_picture_is_downloaded_without_the_credential_and_a_default_one_is_not() {
     let (mut session, server) = script(|base| {
         let mut with = person("people/c1", "e1", "Ada", "Lovelace", "ada@example.org");
@@ -714,7 +800,7 @@ fn an_update_of_a_contact_somebody_else_changed_is_a_conflict() {
                 &Condition::Match("e1".to_owned())
             )
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     server.join().unwrap();
 
@@ -748,7 +834,7 @@ fn an_update_of_a_contact_somebody_else_changed_is_a_conflict() {
                 &Condition::Match("e1".to_owned())
             )
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     server.join().unwrap();
 }
@@ -771,7 +857,7 @@ fn an_update_of_a_contact_that_is_gone_is_a_conflict() {
                 &Condition::Match("e1".to_owned())
             )
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     server.join().unwrap();
 }
@@ -859,6 +945,94 @@ fn a_group_is_created_with_the_members_google_knows() {
     };
     assert_eq!(href.as_deref(), Some("contactGroups/g7"));
     assert!(etag.unwrap().starts_with("ge7-1."));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_new_group_whose_members_are_refused_keeps_its_name_and_current_tag() {
+    let card = VCard::new_group("uid-g", "Friends", &["people/c1".to_owned()], 0).serialize();
+    let created = group("contactGroups/g7", "Friends", "ge7", &[]);
+    let current = group("contactGroups/g7", "Friends", "ge8", &[]);
+    let tag = |value: &Value| {
+        serde_json::from_value::<Group>(value.clone())
+            .unwrap()
+            .tag()
+    };
+    // The group can be read after the refusal, or that fails as well.
+    for (status, expected) in [(200, tag(&current)), (503, tag(&created))] {
+        let (created, current) = (created.clone(), current.clone());
+        let (mut session, server) = script(|_| {
+            vec![
+                call("POST", "/v1/contactGroups", 200, created),
+                call(
+                    "POST",
+                    "/v1/contactGroups/g7/members:modify",
+                    400,
+                    json!({"error": {"status": "INVALID_ARGUMENT"}}),
+                ),
+                call("GET", "/v1/contactGroups/g7", status, current),
+            ]
+        });
+        let stored = session
+            .put("contacts/uid-g.vcf", &card, &Condition::Create)
+            .unwrap();
+        server.join().unwrap();
+        let Stored::Partial { href, etag, error } = stored else {
+            panic!("not saved in part: {stored:?}");
+        };
+        assert_eq!(href.as_deref(), Some("contactGroups/g7"));
+        assert_eq!(etag, Some(expected));
+        assert!(error.is_refusal(), "{error:?}");
+    }
+}
+
+#[test]
+fn a_renamed_group_whose_members_are_refused_is_saved_in_part_only_once() {
+    let tag = |value: &Value| {
+        serde_json::from_value::<Group>(value.clone())
+            .unwrap()
+            .tag()
+    };
+    let before = group("contactGroups/g1", "Friends", "ge1", &["people/c1"]);
+    let after = group("contactGroups/g1", "Besties", "ge2", &["people/c1"]);
+    let (known, renamed) = (tag(&before), tag(&after));
+    let card = VCard::new_group(
+        "contactGroups/g1",
+        "Besties",
+        &["people/c1".to_owned(), "people/c3".to_owned()],
+        0,
+    )
+    .serialize();
+    let refusal = || {
+        call(
+            "POST",
+            "/v1/contactGroups/g1/members:modify",
+            400,
+            json!({"error": {"status": "INVALID_ARGUMENT"}}),
+        )
+    };
+    let (mut session, server) = script(|_| {
+        vec![
+            call("GET", "/v1/contactGroups/g1", 200, before),
+            call("PUT", "/v1/contactGroups/g1", 200, after.clone()),
+            refusal(),
+            call("GET", "/v1/contactGroups/g1", 200, after.clone()),
+            call("GET", "/v1/contactGroups/g1", 200, after.clone()),
+            refusal(),
+            call("GET", "/v1/contactGroups/g1", 200, after),
+        ]
+    });
+    let stored = session
+        .put("contactGroups/g1", &card, &Condition::Match(known))
+        .unwrap();
+    assert!(
+        matches!(&stored, Stored::Partial { href: None, etag: Some(etag), .. } if *etag == renamed),
+        "{stored:?}"
+    );
+    let error = session
+        .put("contactGroups/g1", &card, &Condition::Match(renamed))
+        .unwrap_err();
+    assert!(error.is_refusal(), "{error:?}");
     server.join().unwrap();
 }
 
@@ -972,7 +1146,7 @@ fn a_group_whose_members_changed_elsewhere_is_a_conflict_and_a_deleted_group_goe
         session
             .put("contactGroups/g1", &card, &Condition::Match(known))
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     server.join().unwrap();
 

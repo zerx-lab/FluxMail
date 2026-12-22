@@ -1,15 +1,16 @@
 //! Queries on mail: lists, threads, message content, search and quotas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fluxmail_proto::{
     AccountId, AttachmentLocation, Bytes, Correspondence, CorrespondenceCursor, CorrespondencePage,
-    CorrespondenceStats, Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
-    SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
+    CorrespondenceStats, Event, MailboxId, MailboxRole, MessageBody, MessageId, MessageScope,
+    MessageSource, MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind,
+    Search, SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
     ThreadId, ThreadNode, ThreadSummary,
 };
 
+use super::authentication::receiving_hosts;
 use super::{Engine, keys, outgoing};
 use crate::driver::{self, Capability, Reply, Request};
 use crate::ops;
@@ -278,11 +279,16 @@ impl Engine {
                 .as_deref()
                 .is_some_and(|url| self.shared.unsubscribe_http.allows_url(url))
         {
+            let record = self
+                .shared
+                .lock()?
+                .account(account)?
+                .ok_or(Error::AccountNotFound(account))?;
             let _scope = self.shared.network.enter(account);
             options.one_click = self
                 .shared
                 .list_verifier
-                .permits_one_click(raw)
+                .permits_one_click(raw, &receiving_hosts(&record))
                 .unwrap_or(false);
         }
         keys::received_body(&self.shared, account, raw, body)
@@ -444,6 +450,8 @@ impl Engine {
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
+        // How far back every server that may hold more has been searched.
+        let mut reached: Option<(i64, MessageId)> = None;
         for (account, mailboxes) in servers {
             let asks_imap = self
                 .shared
@@ -451,31 +459,21 @@ impl Engine {
                 .account(account)?
                 .and_then(|row| row.settings)
                 .is_some_and(|settings| matches!(settings, ServerSettings::Imap(_)));
-            let request = Request::Search {
-                mailboxes,
-                criteria: before_cursor(
-                    if asks_imap {
-                        &search.criteria
-                    } else {
-                        &criteria
-                    },
-                    after,
-                ),
-                limit,
-            };
-            match self.shared.ask(account, request).and_then(Reply::hits) {
-                Ok((found, marked)) => {
-                    snippets.extend(marked);
-                    // A server that filled its page may hold more.
-                    more |= found.len() >= page;
-                    for summary in found {
-                        if hits.iter().any(|known| known.id == summary.id) {
-                            continue;
-                        }
-                        // A server's page reaches back to the cursor's date,
-                        // so it repeats messages already shown: drop what
-                        // the cursor has passed.
-                        if after.is_none_or(|(date, id)| (summary.date, summary.id) < (date, id)) {
+            let narrowed = before_cursor(
+                if asks_imap {
+                    &search.criteria
+                } else {
+                    &criteria
+                },
+                after,
+            );
+            match self.server_hits(account, &mailboxes, &narrowed, &criteria, after, limit) {
+                Ok(found) => {
+                    snippets.extend(found.snippets);
+                    more |= found.reached.is_some();
+                    reached = reached.max(found.reached);
+                    for summary in found.hits {
+                        if !hits.iter().any(|known| known.id == summary.id) {
                             hits.push(summary);
                         }
                     }
@@ -491,10 +489,55 @@ impl Engine {
                 Err(error) => return Err(error),
             }
         }
+        // Past the point a server was searched to, it may hold hits that
+        // belong before the ones known here: those wait for the next page.
+        if let Some(reached) = reached {
+            hits.retain(|hit| (hit.date, hit.id) >= reached);
+        }
         hits.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
         more |= hits.len() > page;
         hits.truncate(page);
         self.with_snippets(hits, more, remote, &criteria, snippets)
+    }
+
+    /// The newest hits of an account's server past the cursor `after`.
+    ///
+    /// A server may search by calendar day, so its page repeats messages of
+    /// the cursor's day already shown and holds some just outside the dates
+    /// of `criteria`; both are left out here. A full page of nothing else
+    /// would end the search early, so a larger one is asked for.
+    fn server_hits(
+        &self,
+        account: AccountId,
+        mailboxes: &[MailboxId],
+        narrowed: &SearchCriteria,
+        criteria: &SearchCriteria,
+        after: Option<(i64, MessageId)>,
+        limit: u32,
+    ) -> Result<ServerHits, Error> {
+        let mut limit = limit;
+        loop {
+            let request = Request::Search {
+                mailboxes: mailboxes.to_vec(),
+                criteria: narrowed.clone(),
+                limit,
+            };
+            let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
+            // A server that filled its page may hold more.
+            let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
+            let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
+            hits.retain(|hit| after.is_none_or(|after| (hit.date, hit.id) < after));
+            leave_out_other_dates(&*self.shared.lock()?, criteria, &mut hits)?;
+            if full && hits.is_empty() {
+                limit = limit.saturating_mul(2);
+                continue;
+            }
+            return Ok(ServerHits {
+                hits,
+                snippets,
+                reached: oldest.filter(|_| full),
+            });
+        }
     }
 
     /// The answer to a search: `hits` with an excerpt for each that has one,
@@ -582,12 +625,53 @@ impl Engine {
     }
 }
 
-/// The mailboxes of `scope` that have a server to search, by account.
+/// What the server of one account found for a page of a search.
+struct ServerHits {
+    hits: Vec<MessageSummary>,
+    snippets: Vec<SearchSnippet>,
+    /// The oldest message the server got to, when it may hold more.
+    reached: Option<(i64, MessageId)>,
+}
+
+/// Drops the `hits` outside the dates of `criteria`. Storage judges them, as
+/// it does its own hits: a summary does not tell the save date.
+fn leave_out_other_dates(
+    storage: &dyn crate::Storage,
+    criteria: &SearchCriteria,
+    hits: &mut Vec<MessageSummary>,
+) -> Result<(), Error> {
+    let dates = SearchCriteria {
+        since: criteria.since,
+        before: criteria.before,
+        saved_since: criteria.saved_since,
+        saved_before: criteria.saved_before,
+        ..SearchCriteria::default()
+    };
+    if dates == SearchCriteria::default() {
+        return Ok(());
+    }
+    let mut kept = Vec::with_capacity(hits.len());
+    for hit in hits.drain(..) {
+        // The first message from this one on is the message itself, unless
+        // its dates rule it out.
+        let from = (hit.date, MessageId::new(hit.id.get().saturating_add(1)));
+        let first = storage.search(SearchScope::Mailbox(hit.mailbox), &dates, Some(from), 1)?;
+        if first.first().is_some_and(|found| found.id == hit.id) {
+            kept.push(hit);
+        }
+    }
+    *hits = kept;
+    Ok(())
+}
+
+/// The mailboxes of `scope` that have a server to search, by account. Where
+/// folders are labels, all mail, junk and trash hold every message between
+/// them, so a search of the whole account leaves the other labels out.
 fn searchable(
     storage: &dyn crate::Storage,
     scope: SearchScope,
 ) -> Result<BTreeMap<AccountId, Vec<MailboxId>>, Error> {
-    let mailboxes = match scope {
+    let mut mailboxes = match scope {
         SearchScope::All => storage.mailboxes(None)?,
         SearchScope::Account(account) => storage.mailboxes(Some(account))?,
         SearchScope::Mailbox(id) => storage.mailbox(id)?.into_iter().collect(),
@@ -597,9 +681,31 @@ fn searchable(
             mailboxes
         }
     };
+    mailboxes.retain(|stored| {
+        stored.mailbox.selectable && !stored.local && !ops::is_placeholder(&stored.remote)
+    });
+    let mut labelled = BTreeSet::new();
+    if matches!(scope, SearchScope::All | SearchScope::Account(_)) {
+        for stored in &mailboxes {
+            let account = stored.mailbox.account;
+            if stored.mailbox.role == MailboxRole::All
+                && storage
+                    .account(account)?
+                    .and_then(|row| row.settings)
+                    .is_some_and(|settings| driver::folders_are_labels(&settings))
+            {
+                labelled.insert(account);
+            }
+        }
+    }
     let mut servers: BTreeMap<AccountId, Vec<MailboxId>> = BTreeMap::new();
     for stored in mailboxes {
-        if stored.mailbox.selectable && !stored.local && !ops::is_placeholder(&stored.remote) {
+        let covered = labelled.contains(&stored.mailbox.account)
+            && !matches!(
+                stored.mailbox.role,
+                MailboxRole::All | MailboxRole::Junk | MailboxRole::Trash
+            );
+        if !covered {
             servers
                 .entry(stored.mailbox.account)
                 .or_default()

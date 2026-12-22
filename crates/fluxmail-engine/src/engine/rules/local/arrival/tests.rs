@@ -1,12 +1,13 @@
 use fluxmail_proto::{
     Command, EmailAddress, Endpoint, IdentityFields, IdentityId, MailboxId, MailboxRole, MatchKind,
-    MessageSummary, Query, Response, Rule, RuleAction, RuleCondition, Security, ServerSettings,
-    TextMatch, Vacation,
+    MessageFlags, MessageSummary, OutboxItem, OutboxState, Query, Response, Rule, RuleAction,
+    RuleCondition, Security, ServerSettings, TextMatch, Vacation,
 };
 
 use crate::engine::rig::{self, Rig, Sent};
-use crate::testing::{imap_settings, unseen};
-use crate::{LocalRules, Storage};
+use crate::shared::Signals;
+use crate::testing::{Call, imap_settings, unseen};
+use crate::{Error, LocalRules, RemoteError, RemoteErrorKind, Storage, SubmissionFeatures, Uid};
 
 use super::automatic_sender;
 
@@ -62,6 +63,63 @@ impl Mail {
             .into_iter()
             .find(|message| message.subject == subject)
             .unwrap_or_else(|| panic!("no message {subject} in {name}"))
+    }
+
+    /// Delivers `raw` as mail that was read elsewhere: it is no arrival, so
+    /// that a sync lists it without storing its text.
+    fn deliver_without_text(&self, raw: &str) -> Uid {
+        self.rig.fx.server.deliver_raw(
+            "INBOX",
+            raw.as_bytes(),
+            MessageFlags {
+                seen: true,
+                ..MessageFlags::default()
+            },
+        )
+    }
+
+    /// Whether the text of the message of the inbox with `subject` is stored.
+    fn has_text(&self, subject: &str) -> bool {
+        let id = self.message("INBOX", subject).id;
+        self.rig.fx.storage.message_body(id).unwrap().is_some()
+    }
+
+    /// Runs the rules on the message of the inbox with `subject` while the
+    /// server cannot be reached for its text, then syncs what they did.
+    fn run_without_text(&self, subject: &str) -> Result<(), Error> {
+        let id = self.message("INBOX", subject).id;
+        let outcome = super::run(
+            &self.rig.engine.shared,
+            &Signals::default(),
+            self.rig.account,
+            vec![id],
+            &mut |_, _| {
+                Err(RemoteError::new(RemoteErrorKind::Unreachable, "the line is down").into())
+            },
+        );
+        self.sync();
+        outcome
+    }
+
+    /// [`sync`](Self::sync) for a round that tells the person of a failure,
+    /// and the round after it, which has nothing left to tell.
+    fn sync_failing(&self) {
+        self.rig.drain();
+        self.rig
+            .engine
+            .execute(Command::Sync {
+                account: Some(self.rig.account),
+            })
+            .unwrap();
+        self.rig.until_failed();
+        self.sync();
+    }
+
+    fn outbox(&self) -> Vec<OutboxItem> {
+        let Response::Outbox(items) = self.rig.engine.query(Query::Outbox).unwrap() else {
+            panic!("not the outbox");
+        };
+        items
     }
 
     fn set_rules(&self, rules: Vec<Rule>) {
@@ -210,6 +268,85 @@ fn rules_flag_file_and_stop_what_arrives() {
 }
 
 #[test]
+fn mail_the_person_puts_in_the_inbox_gets_no_rules_and_no_reply() {
+    // Found right after it was put there, or only by a later round.
+    for found_late in [false, true] {
+        let fx = rig::server();
+        fx.server.offer(|features| {
+            features.uidplus = false;
+            features.uid_move = true;
+        });
+        fx.server.deliver_raw(
+            "Archive",
+            message("Moved", "bob@example.org", "").as_bytes(),
+            unseen(),
+        );
+        let (rig, smtp) = Rig::sending(fx);
+        let mail = Mail { rig, smtp };
+        let mut every = when("", vec![RuleAction::AddKeyword("Ruled".to_owned())]);
+        every.conditions.clear();
+        mail.set_rules(vec![every]);
+        mail.set_vacation(away());
+        let inbox = mail.mailbox("INBOX");
+        if found_late {
+            for uid in [1, 2] {
+                mail.rig.fx.server.withhold("INBOX", uid);
+            }
+        }
+
+        mail.rig
+            .engine
+            .execute(Command::MoveMessages {
+                messages: vec![mail.message("Archive", "Moved").id],
+                to: inbox,
+            })
+            .unwrap();
+        mail.rig
+            .engine
+            .execute(Command::ImportMessages {
+                mailbox: inbox,
+                format: fluxmail_proto::MessageFormat::Eml,
+                data: fluxmail_proto::Bytes(
+                    message("Imported", "carol@example.org", "").into_bytes(),
+                ),
+            })
+            .unwrap();
+        mail.sync();
+        assert_eq!(mail.rig.fx.server.uids_of("INBOX"), [1, 2]);
+        mail.rig.fx.server.answer_for_all("INBOX");
+        mail.deliver(&message("Theirs", "dave@example.org", ""));
+        mail.sync();
+
+        assert_eq!(
+            mail.subjects("INBOX"),
+            ["Imported", "Moved", "Theirs"],
+            "found late: {found_late}"
+        );
+        for subject in ["Imported", "Moved"] {
+            let own = mail.message("INBOX", subject);
+            assert!(!own.flags.seen, "{subject} is unread, so it could be news");
+            assert!(
+                own.keywords.is_empty(),
+                "{subject}, found late: {found_late}"
+            );
+        }
+        assert_eq!(mail.message("INBOX", "Theirs").keywords, ["Ruled"]);
+        for (sender, reply) in [
+            ("bob@example.org", None),
+            ("carol@example.org", None),
+            ("dave@example.org", Some(NOW)),
+        ] {
+            assert_eq!(
+                mail.replied_to(sender),
+                reply,
+                "{sender}, found late: {found_late}"
+            );
+        }
+        assert_eq!(mail.smtp.all().len(), 1, "found late: {found_late}");
+    }
+}
+
+#[test]
 fn a_copy_stays_and_a_second_move_files_a_copy() {
     let mail = Mail::start();
     let archive = mail.mailbox("Archive");
@@ -229,6 +366,37 @@ fn a_copy_stays_and_a_second_move_files_a_copy() {
     assert_eq!(mail.subjects("INBOX"), ["Please copy me"]);
     assert_eq!(mail.subjects("Archive"), ["Please copy me", "Two homes"]);
     assert_eq!(mail.subjects("Trash"), ["Two homes"]);
+}
+
+#[test]
+fn a_folder_gets_a_message_once_however_many_rules_file_it_there() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    let trash = mail.mailbox("Trash");
+    mail.set_rules(vec![
+        when("two rules", vec![RuleAction::MoveTo(archive)]),
+        when("rules agree", vec![RuleAction::MoveTo(archive)]),
+        when(
+            "copy and move",
+            vec![RuleAction::CopyTo(archive), RuleAction::MoveTo(archive)],
+        ),
+        when(
+            "copy and delete",
+            vec![RuleAction::CopyTo(trash), RuleAction::Delete],
+        ),
+    ]);
+
+    mail.deliver(&message("Two rules agree", "bob@example.org", ""));
+    mail.deliver(&message("Copy and move", "bob@example.org", ""));
+    mail.deliver(&message("Copy and delete", "bob@example.org", ""));
+    mail.sync();
+
+    assert!(mail.subjects("INBOX").is_empty());
+    assert_eq!(
+        mail.subjects("Archive"),
+        ["Copy and move", "Two rules agree"]
+    );
+    assert_eq!(mail.subjects("Trash"), ["Copy and delete"]);
 }
 
 #[test]
@@ -538,6 +706,339 @@ fn redirect_sends_the_message_on_and_leaves_none_behind() {
     );
     assert_eq!(mail.subjects("INBOX"), ["Keep"]);
     assert!(mail.subjects("Trash").is_empty());
+}
+
+#[test]
+fn a_redirect_to_the_account_itself_keeps_the_message() {
+    let mail = Mail::start();
+    let own = || RuleAction::Redirect(address("ADA@example.com"));
+    mail.set_rules(vec![
+        when("round trip", vec![own()]),
+        when(
+            "one of two",
+            vec![RuleAction::Redirect(address("carol@example.net")), own()],
+        ),
+    ]);
+
+    mail.deliver(&message("Round trip", "bob@example.org", ""));
+    mail.deliver(&message("One of two", "bob@example.org", ""));
+    mail.sync();
+
+    let sent = mail.smtp.all();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0.recipients, ["carol@example.net"]);
+    assert_eq!(mail.subjects("INBOX"), ["One of two", "Round trip"]);
+}
+
+#[test]
+fn a_redirect_of_a_message_that_cannot_be_read_keeps_it() {
+    let mail = Mail::start();
+    mail.deliver_without_text(&message("Redirect me", "bob@example.org", ""));
+    mail.deliver_without_text(&message("Drop me", "bob@example.org", ""));
+    mail.sync();
+    mail.set_rules(vec![
+        when(
+            "redirect me",
+            vec![RuleAction::Redirect(address("carol@example.net"))],
+        ),
+        when("drop me", vec![RuleAction::Discard]),
+    ]);
+
+    let failure = mail.run_without_text("Redirect me");
+    assert!(
+        matches!(failure, Err(Error::OutgoingInvalid(_))),
+        "{failure:?}"
+    );
+    assert!(!mail.has_text("Drop me"));
+    mail.run_without_text("Drop me").unwrap();
+
+    assert!(mail.smtp.all().is_empty());
+    assert_eq!(
+        mail.subjects("INBOX"),
+        ["Redirect me"],
+        "a discard needs no text"
+    );
+}
+
+#[test]
+fn a_redirect_that_cannot_be_queued_keeps_the_message_and_the_other_actions() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    mail.rig.engine.shared.submissions.smtp(
+        mail.rig.account,
+        SubmissionFeatures {
+            max_size: Some(10),
+            ..SubmissionFeatures::default()
+        },
+        NOW,
+    );
+    let redirect = || RuleAction::Redirect(address("carol@example.net"));
+    mail.set_rules(vec![
+        when("too large", vec![redirect(), RuleAction::Flag]),
+        when("filed", vec![redirect(), RuleAction::MoveTo(archive)]),
+    ]);
+
+    mail.deliver(&message("Too large", "bob@example.org", ""));
+    mail.deliver(&message("Filed", "bob@example.org", ""));
+    mail.sync_failing();
+
+    assert!(mail.smtp.all().is_empty());
+    assert_eq!(mail.subjects("INBOX"), ["Filed", "Too large"]);
+    assert!(mail.message("INBOX", "Too large").flags.flagged);
+    assert!(mail.subjects("Archive").is_empty());
+}
+
+#[test]
+fn a_message_is_filed_only_once_every_forward_is_sent() {
+    // Deleted for good, or moved.
+    for moved in [false, true] {
+        let mail = Mail::start();
+        let archive = mail.mailbox("Archive");
+        let mut actions = vec![
+            RuleAction::Redirect(address("carol@example.net")),
+            RuleAction::Redirect(address("dave@example.net")),
+        ];
+        if moved {
+            actions.push(RuleAction::MoveTo(archive));
+        }
+        mail.set_rules(vec![when("pass on", actions)]);
+        mail.smtp.refuse(Some("dave@example.net"));
+
+        mail.deliver(&message("Pass on", "bob@example.org", ""));
+        mail.sync();
+        mail.sync();
+
+        assert_eq!(mail.smtp.all().len(), 1);
+        assert_eq!(mail.subjects("INBOX"), ["Pass on"], "moved: {moved}");
+        assert_eq!(mail.rig.fx.server.uids_of("INBOX"), [1]);
+        assert!(mail.subjects("Archive").is_empty());
+        let failed = mail.outbox();
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(failed[0].state, OutboxState::Failed(_)));
+
+        mail.smtp.refuse(None);
+        mail.rig
+            .engine
+            .execute(Command::RetryOutgoing { id: failed[0].id })
+            .unwrap();
+        mail.sync();
+        mail.sync();
+
+        assert_eq!(mail.smtp.all().len(), 2);
+        assert!(mail.outbox().is_empty());
+        assert!(mail.subjects("INBOX").is_empty(), "moved: {moved}");
+        assert!(mail.rig.fx.server.uids_of("INBOX").is_empty());
+        assert_eq!(mail.subjects("Archive").len(), usize::from(moved));
+        assert!(mail.subjects("Trash").is_empty());
+    }
+}
+
+#[test]
+fn a_forward_that_is_given_up_leaves_the_message_in_the_inbox() {
+    let mail = Mail::start();
+    mail.set_rules(vec![when(
+        "pass on",
+        vec![
+            RuleAction::Redirect(address("carol@example.net")),
+            RuleAction::Redirect(address("dave@example.net")),
+        ],
+    )]);
+    // The entry that is given up is the first, so that the other is sent
+    // after it.
+    mail.smtp.refuse(Some("carol@example.net"));
+    mail.deliver(&message("Pass on", "bob@example.org", ""));
+    mail.sync();
+    let failed = mail.outbox();
+    assert_eq!(failed.len(), 1);
+
+    mail.rig
+        .engine
+        .execute(Command::CancelOutgoing { id: failed[0].id })
+        .unwrap();
+    mail.sync();
+
+    assert!(mail.outbox().is_empty());
+    assert_eq!(mail.subjects("INBOX"), ["Pass on"]);
+    assert_eq!(mail.rig.fx.server.uids_of("INBOX"), [1]);
+}
+
+#[test]
+fn a_message_moved_by_hand_before_its_forward_is_sent_stays_there() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    mail.set_rules(vec![when(
+        "pass on",
+        vec![RuleAction::Redirect(address("carol@example.net"))],
+    )]);
+    mail.smtp.refuse(Some("carol@example.net"));
+    mail.deliver(&message("Pass on", "bob@example.org", ""));
+    mail.sync();
+    let failed = mail.outbox();
+
+    mail.rig
+        .engine
+        .execute(Command::MoveMessages {
+            messages: vec![mail.message("INBOX", "Pass on").id],
+            to: archive,
+        })
+        .unwrap();
+    mail.smtp.refuse(None);
+    mail.rig
+        .engine
+        .execute(Command::RetryOutgoing { id: failed[0].id })
+        .unwrap();
+    mail.sync();
+    mail.sync();
+
+    assert_eq!(mail.smtp.all().len(), 1);
+    assert_eq!(mail.subjects("Archive"), ["Pass on"]);
+    assert_eq!(mail.rig.fx.server.uids_of("Archive").len(), 1);
+}
+
+#[test]
+fn a_copy_the_server_refuses_keeps_the_message_in_the_inbox() {
+    // Moved on, dropped, or sent on and dropped.
+    let others = [
+        |mail: &Mail| RuleAction::MoveTo(mail.mailbox("Trash")),
+        |_: &Mail| RuleAction::Discard,
+        |_: &Mail| RuleAction::Redirect(address("carol@example.net")),
+    ];
+    for (case, other) in others.into_iter().enumerate() {
+        let mail = Mail::start();
+        let archive = mail.mailbox("Archive");
+        mail.set_rules(vec![when(
+            "file me",
+            vec![RuleAction::CopyTo(archive), other(&mail)],
+        )]);
+        mail.rig.fx.server.refuse(
+            |call| matches!(call, Call::Copy { to, .. } | Call::Move { to, .. } if to == "Archive"),
+        );
+
+        mail.deliver(&message("File me", "bob@example.org", ""));
+        mail.sync_failing();
+
+        assert_eq!(mail.subjects("INBOX"), ["File me"], "case {case}");
+        assert_eq!(mail.rig.fx.server.uids_of("INBOX"), [1], "case {case}");
+        assert!(mail.subjects("Archive").is_empty(), "case {case}");
+        assert!(mail.subjects("Trash").is_empty(), "case {case}");
+        assert!(
+            mail.rig
+                .fx
+                .storage
+                .queued_ops(mail.rig.account)
+                .unwrap()
+                .is_empty(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn a_rule_for_a_folder_that_is_gone_keeps_the_message_and_says_so() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    let trash = mail.mailbox("Trash");
+    mail.set_rules(vec![
+        when(
+            "copied",
+            vec![RuleAction::CopyTo(archive), RuleAction::MoveTo(trash)],
+        ),
+        when("moved", vec![RuleAction::MoveTo(archive)]),
+        when(
+            "sent on",
+            vec![
+                RuleAction::Redirect(address("carol@example.net")),
+                RuleAction::MoveTo(archive),
+            ],
+        ),
+    ]);
+    mail.rig.fx.server.remove_mailbox("Archive");
+
+    for subject in ["Copied", "Moved", "Sent on"] {
+        mail.deliver(&message(subject, "bob@example.org", ""));
+        mail.sync_failing();
+    }
+
+    assert_eq!(mail.subjects("INBOX"), ["Copied", "Moved", "Sent on"]);
+    assert!(mail.subjects("Trash").is_empty());
+    assert_eq!(mail.smtp.all().len(), 1, "it is sent on all the same");
+}
+
+#[test]
+fn a_rule_that_files_a_message_in_its_own_folder_keeps_it_there() {
+    let mail = Mail::start();
+    let inbox = mail.mailbox("INBOX");
+    let archive = mail.mailbox("Archive");
+    mail.set_rules(vec![
+        when("kept", vec![RuleAction::MoveTo(inbox), RuleAction::Discard]),
+        when(
+            "both",
+            vec![RuleAction::CopyTo(inbox), RuleAction::MoveTo(archive)],
+        ),
+        when(
+            "sent on",
+            vec![
+                RuleAction::Redirect(address("carol@example.net")),
+                RuleAction::CopyTo(inbox),
+            ],
+        ),
+    ]);
+
+    for subject in ["Kept", "Both", "Sent on"] {
+        mail.deliver(&message(subject, "bob@example.org", ""));
+    }
+    mail.sync();
+    mail.sync();
+
+    assert_eq!(mail.subjects("INBOX"), ["Both", "Kept", "Sent on"]);
+    assert_eq!(mail.rig.fx.server.uids_of("INBOX"), [1, 2, 3]);
+    assert_eq!(mail.subjects("Archive"), ["Both"]);
+    assert_eq!(mail.smtp.all().len(), 1);
+}
+
+#[test]
+fn a_text_that_cannot_be_read_is_never_a_reason_to_drop_a_message() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    mail.rig.fx.server.offer(|features| features.preview = true);
+    let uid = mail.deliver_without_text(&message("Long letter", "bob@example.org", ""));
+    mail.rig
+        .fx
+        .server
+        .set_preview("INBOX", uid, "Dear Ada, the start");
+    mail.sync();
+    let drops_when = |condition| Rule {
+        conditions: vec![condition],
+        ..when("", vec![RuleAction::Discard])
+    };
+    mail.set_rules(vec![
+        drops_when(RuleCondition::Duplicate {
+            header: None,
+            seconds: None,
+            negated: true,
+        }),
+        drops_when(RuleCondition::Body(text(
+            MatchKind::Contains,
+            "invoice",
+            true,
+        ))),
+        drops_when(RuleCondition::Body(text(
+            MatchKind::Is,
+            "Dear Ada, the start",
+            false,
+        ))),
+    ]);
+    assert!(!mail.has_text("Long letter"));
+    mail.run_without_text("Long letter").unwrap();
+    assert_eq!(mail.subjects("INBOX"), ["Long letter"]);
+
+    // What the preview does hold, the text holds too.
+    mail.set_rules(vec![files_when(
+        RuleCondition::Body(text(MatchKind::Contains, "dear ada", false)),
+        archive,
+    )]);
+    mail.run_without_text("Long letter").unwrap();
+    assert_eq!(mail.subjects("Archive"), ["Long letter"]);
 }
 
 #[test]

@@ -532,12 +532,22 @@ pub enum Command {
     /// own (a loopback redirect) or through
     /// [`Command::CompleteAuthorization`]; either ends in
     /// [`Event::AuthorizationCompleted`] or [`Event::AuthorizationFailed`].
+    /// It replaces a sign-in of the account that is still under way.
     Authorize {
         account: AccountId,
         provider: OAuthProvider,
+        /// The settings the account is to get with
+        /// [`Command::ConfigureAccount`] after the sign-in. What the person is
+        /// asked to permit depends on them: Microsoft grants IMAP and Graph
+        /// apart. `None` signs in for the settings the account has, or for
+        /// the provider's own API while it has none.
+        #[serde(default)]
+        settings: Option<ServerSettings>,
     },
     /// Hands the engine the redirect URL the provider sent the browser to,
-    /// when the client caught it (a custom-scheme redirect, a pasted URL).
+    /// when the client caught it (a custom-scheme redirect, a pasted URL). A
+    /// URL that does not belong to the sign-in fails the command and leaves
+    /// the sign-in waiting for the right one.
     CompleteAuthorization {
         account: AccountId,
         redirect_url: String,
@@ -553,6 +563,9 @@ pub enum Command {
     AuthorizeWithDeviceCode {
         account: AccountId,
         provider: OAuthProvider,
+        /// As for [`Command::Authorize`].
+        #[serde(default)]
+        settings: Option<ServerSettings>,
     },
     /// Syncs one account now, or every configured account.
     Sync {
@@ -1616,6 +1629,13 @@ pub enum Event {
         account: AccountId,
         message: String,
     },
+    /// The account's server keeps failing to provide some messages, so the
+    /// sync went on without them: they may be missing or out of date here
+    /// until a later attempt gets them. Sent once for each such message in
+    /// a session, together for those of one round.
+    MailIncomplete {
+        account: AccountId,
+    },
     /// The script's `WARNINGS` (RFC 5804), as the ManageSieve server gave
     /// them when it stored or checked `script`: it took the script, but
     /// something in it may not do what was meant. Sent after
@@ -1770,6 +1790,34 @@ mod tests {
         fields.remove("rights");
         let read: Mailbox = serde_json::from_value(json).unwrap();
         assert_eq!(read, mailbox());
+    }
+
+    /// A client that does not say what a sign-in is for gets the engine's
+    /// choice.
+    #[test]
+    fn older_json_of_a_sign_in_without_settings_still_reads() {
+        let account = AccountId::new(4);
+        let provider = OAuthProvider::Microsoft;
+        for (json, expected) in [
+            (
+                r#"{"type":"authorize","data":{"account":4,"provider":"microsoft"}}"#,
+                Command::Authorize {
+                    account,
+                    provider: provider.clone(),
+                    settings: None,
+                },
+            ),
+            (
+                r#"{"type":"authorize_with_device_code","data":{"account":4,"provider":"microsoft"}}"#,
+                Command::AuthorizeWithDeviceCode {
+                    account,
+                    provider,
+                    settings: None,
+                },
+            ),
+        ] {
+            assert_eq!(serde_json::from_str::<Command>(json).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -2075,6 +2123,23 @@ mod tests {
                 cancelable: false,
                 cancellation_requested: false,
             }),
+            accepted: true,
+            undelivered: vec![
+                crate::BlindCopy {
+                    address: "carol@example.org".to_owned(),
+                    state: crate::BlindCopyState::Waiting,
+                },
+                crate::BlindCopy {
+                    address: "dave@example.org".to_owned(),
+                    state: crate::BlindCopyState::Refused(
+                        Failure::new(FailureKind::Unavailable, "no such user").with_status("5.1.1"),
+                    ),
+                },
+                crate::BlindCopy {
+                    address: "erin@example.org".to_owned(),
+                    state: crate::BlindCopyState::Unconfirmed,
+                },
+            ],
         }
     }
 
@@ -2829,14 +2894,17 @@ mod tests {
             Command::Authorize {
                 account,
                 provider: OAuthProvider::Microsoft,
+                settings: Some(ServerSettings::Graph(GraphSettings::default())),
             },
             Command::Authorize {
                 account,
                 provider: OAuthProvider::Custom(Box::new(custom_oauth())),
+                settings: None,
             },
             Command::AuthorizeWithDeviceCode {
                 account,
                 provider: OAuthProvider::Microsoft,
+                settings: Some(ServerSettings::Graph(GraphSettings::default())),
             },
             Command::CompleteAuthorization {
                 account,
@@ -3178,6 +3246,7 @@ mod tests {
                 account,
                 message: "Your mailbox is over quota".to_owned(),
             },
+            Event::MailIncomplete { account },
             Event::SieveWarnings {
                 account,
                 script: "fluxmail".to_owned(),

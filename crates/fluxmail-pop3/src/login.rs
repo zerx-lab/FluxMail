@@ -20,9 +20,7 @@ pub(crate) fn capabilities(conn: &mut Conn) -> Result<Option<Capabilities>, Remo
         Reply::Ok(_) => {
             let body = conn.body(0, MAX_CAPA)?;
             let capabilities = Capabilities::parse(&body);
-            if capabilities.login_delay.is_some() {
-                conn.set_login_delay(capabilities.login_delay);
-            }
+            conn.note_capabilities(&capabilities);
             Ok(Some(capabilities))
         }
         Reply::Err(_) => Ok(None),

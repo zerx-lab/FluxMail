@@ -771,14 +771,14 @@ fn a_contact_somebody_else_changed_is_a_conflict() {
     let stored = session
         .put(&id, &card_of(&fields), &Condition::Match(card.etag))
         .unwrap();
-    assert_eq!(stored, Stored::Conflict);
+    assert_eq!(stored, Stored::Conflict { href: None });
     assert!(fake.state().contacts.patches.is_empty());
 
     // So is one that is gone.
     let stored = session
         .put("c9", &card_of(&fields), &Condition::Match("x".to_owned()))
         .unwrap();
-    assert_eq!(stored, Stored::Conflict);
+    assert_eq!(stored, Stored::Conflict { href: None });
 }
 
 #[test]
@@ -795,7 +795,7 @@ fn a_read_only_folder_refuses_the_edit_and_the_server_wins() {
         session
             .put(&id, &card_of(&fields), &Condition::Match(card.etag.clone()))
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     assert_eq!(session.delete(&id, &card.etag).unwrap(), Removed::Conflict);
     let error = session
@@ -925,6 +925,76 @@ fn a_picture_graph_refuses_does_not_undo_the_rest_of_the_edit() {
         "Countess"
     );
     assert!(fake.state().contacts.photos.is_empty());
+}
+
+#[test]
+fn a_new_contact_whose_picture_could_not_be_sent_is_not_made_twice() {
+    let fake = FakeGraph::start();
+    fake.state().contacts.photo_put_status = Some(503);
+    let mut session = open(&fake);
+    let fields = ContactFields {
+        name: "Ada".to_owned(),
+        photo: Some(jpeg(&[7, 7])),
+        ..ContactFields::default()
+    };
+    let stored = session
+        .put(
+            &format!("{}local.vcf", book()),
+            &card_of(&fields),
+            &Condition::Create,
+        )
+        .unwrap();
+    let Stored::Partial {
+        href: Some(id),
+        etag: Some(etag),
+        error,
+    } = stored
+    else {
+        panic!("not saved in part: {stored:?}");
+    };
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(etag, change_key(&fake, &id));
+
+    // The picture alone goes up once Graph takes it.
+    fake.state().contacts.photo_put_status = None;
+    let stored = session
+        .put(&id, &card_of(&fields), &Condition::Match(etag))
+        .unwrap();
+    assert!(
+        matches!(&stored, Stored::Saved { etag: Some(etag), .. } if *etag == change_key(&fake, &id)),
+        "{stored:?}"
+    );
+    let state = fake.state();
+    assert_eq!(state.contacts.posts.len(), 1);
+    assert!(state.contacts.patches.is_empty());
+    assert!(state.contacts.photos.contains_key(&id));
+}
+
+#[test]
+fn an_edit_whose_picture_could_not_be_sent_reports_the_tag_its_fields_got() {
+    let fake = FakeGraph::start();
+    let id = add(&fake, json!({ "displayName": "Ada" }));
+    let mut session = open(&fake);
+    let card = fetch_one(&mut *session, &id);
+    fake.state().contacts.photo_put_status = Some(503);
+    let mut fields = fields_of(&card.vcard);
+    fields.title = "Countess".to_owned();
+    fields.photo = Some(jpeg(&[1]));
+    let stored = session
+        .put(&id, &card_of(&fields), &Condition::Match(card.etag))
+        .unwrap();
+    let Stored::Partial {
+        etag: Some(etag), ..
+    } = stored
+    else {
+        panic!("not saved in part: {stored:?}");
+    };
+    assert_eq!(etag, change_key(&fake, &id));
+    // With only the picture left, nothing is saved.
+    let error = session
+        .put(&id, &card_of(&fields), &Condition::Match(etag))
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
 }
 
 // ---- shared mailboxes ----------------------------------------------------------

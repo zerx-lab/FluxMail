@@ -8,23 +8,26 @@ mod relay;
 
 use fluxmail_proto::{
     Account, AccountId, AttachmentContent, ComposeId, Correspondent, DeliverBy, DeliverByMode,
-    Draft, DraftHeader, EmailAddress, Event, Identity, IdentityFields, IdentityId, MailboxRole,
-    MessageId, OutboxId, OutboxItem, OutboxKind, OutboxState, Participant, ParticipantRole,
-    ParticipationStatus, ServerSettings, SignaturePosition, UnsubscribeError, UnsubscribeMethod,
+    Draft, DraftHeader, EmailAddress, Event, FailureKind, Identity, IdentityFields, IdentityId,
+    MailboxRole, MessageId, MessageSummary, OutboxId, OutboxItem, OutboxKind, OutboxState,
+    Participant, ParticipantRole, ParticipationStatus, ServerSettings, SignaturePosition,
+    UnsubscribeError, UnsubscribeMethod,
 };
 use mail_parser::html_to_text;
 
 use std::sync::Arc;
 
+use super::authentication::receiving_hosts;
 use super::dkim::dkim_sign;
 use super::{Engine, keys};
 use crate::compose::{self, Calendar, File, Outgoing, Reply};
 use crate::driver::{self, Request};
 use crate::invites;
+use crate::ops;
 use crate::shared::{Locked, Shared};
 use crate::{
-    Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
-    SubmissionFeatures, parse,
+    CopyState, CryptoError, Error, NewCopy, NewOutbox, OutboxEntry, OutboxPhase, RemoteError,
+    RemoteErrorKind, Schedule, SecretSlot, Storage, SubmissionFeatures, parse,
 };
 
 pub(crate) use deliver::drain;
@@ -100,6 +103,23 @@ enum Hold {
     Until(Schedule),
 }
 
+/// Whether the account's server delivers a message to its envelope alone, so
+/// that a copy can go to one recipient. Gmail and Graph deliver to whoever
+/// the headers name: each copy would go to the visible recipients again.
+fn delivers_copies(settings: &ServerSettings) -> bool {
+    settings.smtp().is_some() || matches!(settings, ServerSettings::Jmap(_))
+}
+
+fn cannot_hide_recipients() -> Error {
+    CryptoError::Unsupported(
+        "S/MIME would show the Bcc recipients to everyone who gets the message, and this \
+         account's server cannot send them a copy of their own: remove them from Bcc, or send \
+         them a message of their own"
+            .to_owned(),
+    )
+    .into()
+}
+
 enum RetryPlan {
     Reject,
     Requeue,
@@ -119,9 +139,18 @@ fn retry_plan(
         return RetryPlan::Reject;
     }
     let phase = match phase {
-        OutboxPhase::Submitting => match scheduled_at {
+        // One that waits for a rate limit to pass is tried now: the person
+        // asked for it.
+        OutboxPhase::Submitting | OutboxPhase::LocalHold { limited: 1.., .. } => match scheduled_at
+        {
             Some(until) => OutboxPhase::UndoWindow { until },
             None => OutboxPhase::Ready,
+        },
+        // The server may still hold the message: it is asked first.
+        OutboxPhase::HoldSubmitting { until, unknown, .. } => OutboxPhase::HoldSubmitting {
+            until,
+            retry: true,
+            unknown,
         },
         OutboxPhase::Staged {
             copy,
@@ -482,6 +511,15 @@ impl Engine {
             }
             _ => draft.text,
         };
+        // A draft with only HTML has its words as plain text too: signed
+        // without them, the plain text would be the signature alone.
+        let text = match (&text, &draft.html) {
+            (None, Some(html)) => Some(html_to_text(html).trim_end().to_owned()),
+            (Some(given), Some(html)) if given.trim().is_empty() => {
+                Some(html_to_text(html).trim_end().to_owned())
+            }
+            _ => text,
+        };
         let outgoing = Outgoing {
             from,
             reply_to: draft.reply_to.or_else(|| {
@@ -541,13 +579,27 @@ impl Engine {
             }
         }
         let protected = draft.protection.is_some();
-        let raw = keys::render_outgoing(
-            &self.shared,
-            draft.account,
-            &outgoing,
-            draft.protection,
-            !sending,
-        )?;
+        let mut copies = Vec::new();
+        let raw = if sending {
+            let rendered =
+                keys::render_copies(&self.shared, draft.account, &outgoing, draft.protection)?;
+            if !rendered.hidden.is_empty() {
+                let account = configured(&*self.shared.lock()?, draft.account)?;
+                if !account.settings.as_ref().is_some_and(delivers_copies) {
+                    return Err(cannot_hide_recipients());
+                }
+            }
+            envelope.recipients = rendered.main.recipients;
+            for copy in rendered.hidden {
+                copies.extend(copy.recipients.into_iter().map(|recipient| NewCopy {
+                    recipient,
+                    raw: copy.raw.clone(),
+                }));
+            }
+            rendered.main.raw
+        } else {
+            keys::render_draft(&self.shared, draft.account, &outgoing, draft.protection)?
+        };
         // A message that goes out in the clear carries the files of the one
         // it answers or forwards as they are on that message's server, which
         // can then store the sent copy from its own bytes of them.
@@ -563,7 +615,7 @@ impl Engine {
                 .collect();
             envelope.stored_parts = compose::stored_parts(&raw, &files);
         }
-        enqueue(
+        enqueue_copies(
             &self.shared,
             NewOutbox {
                 compose: draft.compose,
@@ -590,18 +642,26 @@ impl Engine {
                 receipt_for: None,
                 queued_at: date,
             },
-        )?;
-        match &prepared {
-            Some(prepared) if sending => {
-                self.remember_sent_invitation(draft.account, &prepared.invitation)
-            }
-            _ => Ok(()),
-        }
+            copies,
+        )
+        .map(|_| ())
     }
 
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        let copies =
+            |wanted: fn(&CopyState) -> bool| entry.copies.iter().any(|copy| wanted(&copy.state));
+        let undecided =
+            copies(|state| !matches!(state, CopyState::Delivered | CopyState::Discarded));
+        // Someone has the message: only the copies still to go can be given
+        // up, and the worker finishes the rest.
+        let finishes = entry.item.accepted
+            && match entry.phase {
+                OutboxPhase::Filed(_) | OutboxPhase::FiledReplacing(_) => undecided,
+                OutboxPhase::Ready | OutboxPhase::LocalHold { .. } => true,
+                _ => false,
+            };
         match cancellation(&entry.phase, entry.item.state == OutboxState::Working) {
             Cancellation::Irreversible => Err(invalid(
                 "the server holds this message and cannot give it back",
@@ -616,8 +676,24 @@ impl Engine {
                 self.shared.wake(entry.item.account);
                 Ok(())
             }
-            Cancellation::Undo => finish_cancel(&mut storage, id, entry.item.account),
-            Cancellation::Discard => {
+            Cancellation::Undo | Cancellation::Discard if finishes => {
+                for copy in &entry.copies {
+                    if copy.state != CopyState::Delivered {
+                        storage.set_outbox_copy(id, &copy.recipient, &CopyState::Discarded)?;
+                    }
+                }
+                storage.set_outbox_state(id, &OutboxState::Queued)?;
+                announce_outbox(&storage)?;
+                self.shared.wake(entry.item.account);
+                Ok(())
+            }
+            // A copy whose answer was lost may have arrived: the send cannot
+            // be called undone.
+            Cancellation::Undo if !copies(|state| *state == CopyState::Submitting) => {
+                finish_cancel(&mut storage, &entry)
+            }
+            Cancellation::Undo | Cancellation::Discard => {
+                give_up_filing(&mut storage, &entry)?;
                 storage.delete_outbox(id)?;
                 announce_outbox(&storage)
             }
@@ -627,6 +703,18 @@ impl Engine {
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        // The retry gives up the checkpoint that tells so.
+        let unanswered = matches!(
+            entry.phase,
+            OutboxPhase::Submitting
+                | OutboxPhase::Staged {
+                    submitting: true,
+                    ..
+                }
+        ) || entry
+            .copies
+            .iter()
+            .any(|copy| copy.state == CopyState::Submitting);
         let phase = match retry_plan(
             entry.phase,
             entry.schedule.map(|schedule| schedule.at),
@@ -639,6 +727,18 @@ impl Engine {
             RetryPlan::Requeue => None,
             RetryPlan::Reset(phase) => Some(phase),
         };
+        if unanswered {
+            storage.set_outbox_uncertain(id)?;
+        }
+        // Those that arrived are not sent again.
+        for copy in &entry.copies {
+            if matches!(
+                copy.state,
+                CopyState::Refused(_) | CopyState::Submitting | CopyState::Held { .. }
+            ) {
+                storage.set_outbox_copy(id, &copy.recipient, &CopyState::Waiting)?;
+            }
+        }
         storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
         announce_outbox(&storage)?;
         self.shared.wake(entry.item.account);
@@ -654,7 +754,7 @@ impl Engine {
         // fallback: re-read its exact fields without depending on DKIM DNS.
         let mail_only = matches!(approved, Some(UnsubscribeMethod::Mailto { .. }));
         let _scope = self.unsubscribe_scope(message)?;
-        let way = self.way_out(&self.message_source(message)?.raw, mail_only)?;
+        let way = self.way_out(message, &self.message_source(message)?.raw, mail_only)?;
         if let Some(method) = approved {
             let matches = match (&way, method) {
                 (WayOut::OneClick(_), UnsubscribeMethod::OneClick) => true,
@@ -720,7 +820,7 @@ impl Engine {
         mail_only: bool,
     ) -> Result<UnsubscribeMethod, Error> {
         let source = self.message_source(message)?;
-        Ok(match self.way_out(&source.raw, mail_only)? {
+        Ok(match self.way_out(message, &source.raw, mail_only)? {
             WayOut::OneClick(_) => UnsubscribeMethod::OneClick,
             WayOut::Mail(mail) => UnsubscribeMethod::Mailto {
                 address: mail.address,
@@ -737,7 +837,7 @@ impl Engine {
     /// engine can use: a one-click request only when the message's DKIM
     /// signature covers it (which asks DNS), else the list's address, else
     /// its page. A DNS failure that leaves no other way out is an error.
-    fn way_out(&self, raw: &[u8], mail_only: bool) -> Result<WayOut, Error> {
+    fn way_out(&self, message: MessageId, raw: &[u8], mail_only: bool) -> Result<WayOut, Error> {
         let Some(unsub) = parse::list_unsubscribe(raw) else {
             return Ok(WayOut::Nothing);
         };
@@ -752,9 +852,10 @@ impl Engine {
         let url = eligible_list_url(unsub.url, mail_only, allowed);
         let click = unsub.advertised_one_click && url.is_some();
         let verification = if click {
+            let receiving = receiving_hosts(&self.message_account(message)?);
             self.shared
                 .list_verifier
-                .permits_one_click(raw)
+                .permits_one_click(raw, &receiving)
                 .map_err(|_| UnsubscribeError::Verification)
         } else {
             Ok(false)
@@ -825,13 +926,23 @@ impl Engine {
         )
     }
 
+    /// The account that has the message, and the identity it was written to
+    /// as a sender; the default identity when it names none of them.
     fn received_sender(&self, message: MessageId) -> Result<(AccountId, Correspondent), Error> {
         let mut storage = self.shared.lock()?;
         let location = storage
             .message_location(message)?
             .ok_or(Error::MessageNotFound(message))?;
         let account = configured(&*storage, location.account)?;
-        let identity = choose_identity(&mut storage, &account, None)?;
+        let summary = storage
+            .summaries(&[message])?
+            .into_iter()
+            .next()
+            .ok_or(Error::MessageNotFound(message))?;
+        let identity = match addressed_identity(&storage, account.id, &summary)? {
+            Some(identity) => identity,
+            None => choose_identity(&mut storage, &account, None)?,
+        };
         let from = sender(&identity);
         validate_address(&from.address)?;
         Ok((account.id, from))
@@ -876,7 +987,22 @@ pub(super) fn receipt_pending(storage: &dyn Storage, id: MessageId) -> Result<bo
 /// that goes out ([`OutboxKind::Send`]) is signed with its sender's DKIM key
 /// first, when it has one, and refused when it exceeds the size the account's
 /// SMTP server has announced. Takes the storage lock itself.
-pub(super) fn enqueue(shared: &Arc<Shared>, mut new: NewOutbox) -> Result<(), Error> {
+pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error> {
+    enqueue_entry(shared, new).map(|_| ())
+}
+
+/// [`enqueue`], for a caller that has more to do with the entry.
+pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
+    enqueue_copies(shared, new, Vec::new())
+}
+
+/// As [`enqueue_entry`], with the copies of the recipients the others must
+/// not learn of. They are signed and limited in size as the message is.
+fn enqueue_copies(
+    shared: &Arc<Shared>,
+    mut new: NewOutbox,
+    mut copies: Vec<NewCopy>,
+) -> Result<OutboxId, Error> {
     let account = new.account;
     // The message is final here, protection included: sign last.
     if new.kind == OutboxKind::Send {
@@ -887,13 +1013,21 @@ pub(super) fn enqueue(shared: &Arc<Shared>, mut new: NewOutbox) -> Result<(), Er
         if new.raw.len() != unsigned {
             new.envelope.stored_parts.clear();
         }
+        for copy in &mut copies {
+            let raw = std::mem::take(&mut copy.raw);
+            copy.raw = dkim_sign(shared, account, &new.envelope.from, raw)?;
+        }
         // A message the server has said it will not take is refused now,
         // not after a round in the outbox.
         let known = shared
             .submissions
             .smtp_features(account, shared.clock.now());
         if let Some(limit) = known.and_then(|features| features.max_size) {
-            let size = u64::try_from(new.raw.len()).unwrap_or(u64::MAX);
+            let largest = copies
+                .iter()
+                .map(|copy| copy.raw.len())
+                .fold(new.raw.len(), usize::max);
+            let size = u64::try_from(largest).unwrap_or(u64::MAX);
             if size > limit {
                 return Err(Error::TooLarge { size, limit });
             }
@@ -907,10 +1041,10 @@ pub(super) fn enqueue(shared: &Arc<Shared>, mut new: NewOutbox) -> Result<(), Er
     {
         return Err(invalid("a read receipt has already been queued or sent"));
     }
-    storage.enqueue_outbox(new)?;
+    let entry = storage.enqueue_outbox_copies(new, copies)?;
     announce_outbox(&storage)?;
     shared.wake(account);
-    Ok(())
+    Ok(entry.item.id)
 }
 
 pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {
@@ -918,10 +1052,49 @@ pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn finish_cancel(storage: &mut Locked<'_>, id: OutboxId, account: AccountId) -> Result<(), Error> {
+/// Leaves the message that was to be filed once `entry` is sent where it is:
+/// the entry is given up.
+fn give_up_filing(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    if let Some(filing) = entry.filing {
+        ops::forget_filings(&mut **storage, entry.item.account, &[filing.message])?;
+    }
+    Ok(())
+}
+
+/// Queues again what a refused login stopped after the server had taken the
+/// message, once the account has new credentials. Nobody is sent it twice:
+/// only copies still to go, and the sent copy, are left. A message nobody has
+/// got waits for the person, who may have sent it some other way.
+pub(super) fn resume_accepted(storage: &mut Locked<'_>, account: AccountId) -> Result<(), Error> {
+    let mut resumed = false;
+    for entry in storage.outbox(Some(account))? {
+        if entry.item.accepted
+            && matches!(&entry.item.state, OutboxState::Failed(failure)
+                if failure.kind == FailureKind::Unauthenticated)
+        {
+            storage.set_outbox_state(entry.item.id, &OutboxState::Queued)?;
+            resumed = true;
+        }
+    }
+    if resumed {
+        announce_outbox(storage)?;
+    }
+    Ok(())
+}
+
+/// Removes an entry whose last attempt reached nobody. It is announced as
+/// taken back unless an earlier one may have reached someone.
+fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    let id = entry.item.id;
+    give_up_filing(storage, entry)?;
     if storage.delete_outbox(id)? {
         announce_outbox(storage)?;
-        storage.publish(Event::OutgoingCanceled { id, account });
+        if !entry.uncertain {
+            storage.publish(Event::OutgoingCanceled {
+                id,
+                account: entry.item.account,
+            });
+        }
     }
     Ok(())
 }
@@ -960,6 +1133,29 @@ pub(super) fn choose_identity(
         .into_iter()
         .find(|identity| identity.is_default)
         .ok_or_else(|| invalid("the account has no default identity"))
+}
+
+/// The identity of `account` that one of the message's recipients is: what
+/// answers the message goes out as the address it was written to.
+pub(super) fn addressed_identity(
+    storage: &Locked<'_>,
+    account: AccountId,
+    summary: &MessageSummary,
+) -> Result<Option<Identity>, Error> {
+    let identities = storage.identities(Some(account))?;
+    Ok(summary
+        .to
+        .iter()
+        .chain(&summary.cc)
+        .find_map(|recipient| {
+            identities.iter().find(|identity| {
+                identity
+                    .address
+                    .as_str()
+                    .eq_ignore_ascii_case(recipient.address.trim())
+            })
+        })
+        .cloned())
 }
 
 fn identity_fields(mut fields: IdentityFields) -> Result<IdentityFields, Error> {

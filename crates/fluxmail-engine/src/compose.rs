@@ -860,14 +860,19 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
             Cow::Borrowed(calendar.ics.as_str()),
         )
     });
-    let has_html = html.is_some();
+    // A file is part of the HTML only when the HTML shows it: one that merely
+    // has a content id would be hidden from the reader as an inline part.
+    let shown = match &outgoing.html {
+        Some(html) if outgoing.files.iter().any(|file| file.content_id.is_some()) => {
+            crate::parse::cid_references(html)
+        }
+        _ => Vec::new(),
+    };
     let (inline, attached): (Vec<&File<'_>>, Vec<&File<'_>>) =
         outgoing.files.iter().partition(|file| {
-            has_html
-                && file
-                    .content_id
-                    .as_deref()
-                    .is_some_and(|id| !clean_id(id).is_empty())
+            file.content_id.as_deref().map(clean_id).is_some_and(|id| {
+                !id.is_empty() && shown.iter().any(|name| name.eq_ignore_ascii_case(&id))
+            })
         });
 
     let mut alternatives: Vec<MimePart<'b>> = Vec::new();
@@ -905,15 +910,23 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
 }
 
 /// A file as a part: base64, or text when it is text, with its name in
-/// `Content-Disposition`.
+/// `Content-Disposition`. A message goes in as it is, since RFC 2046 section
+/// 5.2.1 allows `message/rfc822` no base64; one that does not fit a 7-bit
+/// body as it is goes as a plain file.
 fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
     let declared = file.mime_type.trim();
     let mime_type = if is_mime_type(declared) {
-        Cow::Borrowed(declared)
+        declared
     } else {
-        Cow::Borrowed(mime_type_for(&file.name))
+        mime_type_for(&file.name)
     };
-    let mut content_type = ContentType::new(mime_type);
+    let is_message = mime_type.eq_ignore_ascii_case("message/rfc822");
+    let verbatim = is_message && is_seven_bit(file.data);
+    let mut content_type = ContentType::new(if is_message && !verbatim {
+        OCTET_STREAM
+    } else {
+        mime_type
+    });
     if content_type
         .c_type
         .to_ascii_lowercase()
@@ -931,10 +944,31 @@ fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
         disposition.attribute("filename", name)
     };
     let part = part.header("Content-Disposition", disposition);
+    let part = if verbatim {
+        part.transfer_encoding("7bit")
+    } else {
+        part
+    };
     match file.content_id.as_deref().map(clean_id) {
         Some(id) if inline && !id.is_empty() => part.cid(id),
         _ => part,
     }
+}
+
+/// Whether `data` can be a body with the `7bit` transfer encoding (RFC 2045
+/// section 2.7): ASCII without NUL, in lines of at most 998 octets that all
+/// end in CRLF.
+fn is_seven_bit(data: &[u8]) -> bool {
+    let fits = |line: &[u8]| {
+        line.len() <= 998
+            && line
+                .iter()
+                .all(|byte| byte.is_ascii() && !matches!(byte, 0 | b'\r'))
+    };
+    let mut lines = data.split(|byte| *byte == b'\n');
+    // What follows the last line feed has no line ending of its own.
+    let last = lines.next_back().unwrap_or_default();
+    fits(last) && lines.all(|line| line.strip_suffix(b"\r").is_some_and(fits))
 }
 
 /// Whether `text` is `type/subtype` with token characters only.
@@ -984,7 +1018,7 @@ fn line(text: &str) -> Cow<'_, str> {
 
 /// An address as the envelope and the headers carry it: trimmed, with no
 /// white space, control characters or angle brackets in it.
-fn bare(address: &str) -> Cow<'_, str> {
+pub(crate) fn bare(address: &str) -> Cow<'_, str> {
     let address = address.trim();
     let unfit = |ch: char| ch.is_control() || ch.is_whitespace() || matches!(ch, '<' | '>');
     if address.chars().any(unfit) {
@@ -1305,17 +1339,23 @@ mod tests {
             shape_of(None, None, vec![attached()]),
             "multipart/mixed(application/pdf)"
         );
+        let shows = "<p>h<img src=\"cid:p\"></p>";
+        assert_eq!(
+            shape_of(Some("t"), Some(shows), vec![inline()]),
+            "multipart/related(multipart/alternative(text/plain,text/html),image/png)"
+        );
+        assert_eq!(
+            shape_of(None, Some(shows), vec![inline()]),
+            "multipart/related(multipart/alternative(text/plain,text/html),image/png)"
+        );
+        assert_eq!(
+            shape_of(Some("t"), Some(shows), vec![inline(), attached()]),
+            "multipart/mixed(multipart/related(multipart/alternative(text/plain,text/html),image/png),application/pdf)"
+        );
+        // A file the HTML does not show is an attachment, content id or not.
         assert_eq!(
             shape_of(Some("t"), Some("<p>h</p>"), vec![inline()]),
-            "multipart/related(multipart/alternative(text/plain,text/html),image/png)"
-        );
-        assert_eq!(
-            shape_of(None, Some("<p>h</p>"), vec![inline()]),
-            "multipart/related(multipart/alternative(text/plain,text/html),image/png)"
-        );
-        assert_eq!(
-            shape_of(Some("t"), Some("<p>h</p>"), vec![inline(), attached()]),
-            "multipart/mixed(multipart/related(multipart/alternative(text/plain,text/html),image/png),application/pdf)"
+            "multipart/mixed(multipart/alternative(text/plain,text/html),image/png)"
         );
         assert_eq!(
             shape_of(None, Some("<p>h</p>"), vec![attached(), attached()]),
@@ -1343,7 +1383,7 @@ mod tests {
     fn related_names_its_root_type() {
         let mut draft = draft();
         draft.text = None;
-        draft.html = Some("<p>h</p>".to_owned());
+        draft.html = Some("<p>h<img src=\"cid:p\"></p>".to_owned());
         draft.files = vec![file("p.png", "image/png", Some("p"), b"x")];
         let raw = build(&draft);
         let message = MessageParser::default().parse(&raw[..]).unwrap();
@@ -1454,6 +1494,36 @@ mod tests {
                 || plain.contains("Content-Type: text/plain; charset=utf-8"),
             "{plain}"
         );
+    }
+
+    #[test]
+    fn an_attached_message_is_never_base64_as_message_rfc822() {
+        let built = |data: &[u8]| {
+            let mut draft = draft();
+            draft.files = vec![file("Plans.eml", "message/rfc822", None, data)];
+            String::from_utf8(build(&draft)).unwrap()
+        };
+        let plain = "Subject: Plans\r\n\r\nSee you there.\r\n";
+        let raw = built(plain.as_bytes());
+        assert!(raw.contains("message/rfc822"), "{raw}");
+        assert!(raw.contains(plain), "{raw}");
+        assert!(!raw.contains("base64"), "{raw}");
+
+        // What cannot go as 7bit is a plain file, whole and under its name.
+        let long_line = format!("Subject: Plans\r\n\r\n{}\r\n", "x".repeat(999));
+        for data in [
+            "Subject: Plans\r\n\r\nGrüße\r\n".as_bytes(),
+            b"Subject: Plans\n\nbare line feeds\n",
+            long_line.as_bytes(),
+        ] {
+            let raw = built(data);
+            assert!(!raw.contains("message/rfc822"), "{raw}");
+            assert!(raw.contains("application/octet-stream"), "{raw}");
+            assert!(raw.contains("Plans.eml"), "{raw}");
+            let body = parse::body(MessageId::new(1), raw.as_bytes());
+            let part = &body.attachments.first().unwrap().part;
+            assert_eq!(parse::part(raw.as_bytes(), part).unwrap(), data);
+        }
     }
 
     /// The `format` parameter of the text part of a one-part message, and its

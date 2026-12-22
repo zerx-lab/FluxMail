@@ -249,7 +249,17 @@ pub(crate) fn get_many(
 ) -> Result<Vec<Result<Option<RemoteItem>, RemoteError>>, RemoteError> {
     let path = |id| format!("/messages/{}{METADATA_QUERY}", segment(id));
     let fetched: Vec<(String, Result<Option<Message>, RemoteError>)> = if let [id] = ids {
-        vec![((*id).to_owned(), http.get_optional(&path(id)))]
+        // Without an answer the call fails as a whole, like a batch: that
+        // says nothing about the message.
+        let answer = http.exchange(ureq::http::Method::GET, &path(id), None)?;
+        let read = if answer.status == 404 {
+            Ok(None)
+        } else if answer.is_success() {
+            answer.json().map(Some)
+        } else {
+            Err(answer.error())
+        };
+        vec![((*id).to_owned(), read)]
     } else {
         let paths: Vec<_> = ids.iter().map(|id| path(id)).collect();
         crate::batch::request(http, ureq::http::Method::GET, &paths)?
@@ -325,7 +335,10 @@ struct RawAttachment {
 #[derive(Default)]
 struct CollectedBody {
     text_parts: Vec<String>,
+    /// The HTML parts and, in document order, the plain text shown beside
+    /// them.
     html_parts: Vec<String>,
+    has_html: bool,
     attachments: Vec<RawAttachment>,
     fallback_to_raw: bool,
 }
@@ -339,7 +352,14 @@ fn header_param<'a>(value: &'a str, wanted: &str) -> Option<&'a str> {
     })
 }
 
-fn collect_parts(part: &MimePart, out: &mut CollectedBody) -> Result<(), RemoteError> {
+/// Adds what `part` holds to `out`. `alternative` says that the part is one
+/// form of the body among others: its plain text is then what the HTML form
+/// stands for, not a text of its own.
+fn collect_parts(
+    part: &MimePart,
+    alternative: bool,
+    out: &mut CollectedBody,
+) -> Result<(), RemoteError> {
     let mime = part.mime_type.trim();
     if parse::is_protected_mime_type(mime) {
         out.fallback_to_raw = true;
@@ -350,8 +370,9 @@ fn collect_parts(part: &MimePart, out: &mut CollectedBody) -> Result<(), RemoteE
         .next()
         .is_some_and(|media| media.eq_ignore_ascii_case("multipart"))
     {
+        let alternative = mime.eq_ignore_ascii_case("multipart/alternative");
         for child in &part.parts {
-            collect_parts(child, out)?;
+            collect_parts(child, alternative, out)?;
             if out.fallback_to_raw {
                 return Ok(());
             }
@@ -414,8 +435,12 @@ fn collect_parts(part: &MimePart, out: &mut CollectedBody) -> Result<(), RemoteE
                 .and_then(|value| header_param(value, "charset"));
             let decoded = parse::decode_charset(charset, &raw_bytes);
             if mime.eq_ignore_ascii_case("text/plain") {
+                if !alternative {
+                    out.html_parts.push(parse::text_as_html(&decoded));
+                }
                 out.text_parts.push(decoded);
             } else {
+                out.has_html = true;
                 out.html_parts.push(decoded);
             }
         }
@@ -467,7 +492,7 @@ pub(crate) fn fetch_body(
         return Ok(None);
     };
     let mut collected = CollectedBody::default();
-    collect_parts(&payload, &mut collected)?;
+    collect_parts(&payload, false, &mut collected)?;
     if collected.fallback_to_raw {
         return Ok(None);
     }
@@ -480,7 +505,10 @@ pub(crate) fn fetch_body(
     {
         return Ok(None);
     }
-    let html = parse::join(collected.html_parts.iter().map(String::as_str));
+    let html = collected
+        .has_html
+        .then(|| parse::join(collected.html_parts.iter()))
+        .flatten();
     let mut text = parse::join(collected.text_parts.iter().map(String::as_str));
     if text.is_none()
         && let Some(html_str) = html.as_deref()
@@ -751,6 +779,48 @@ mod tests {
         );
         assert_eq!(fetch_part(&http, "id/1", "gone").unwrap(), None);
         assert_eq!(fetch_raw(&http, "gone").unwrap(), None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn plain_text_beside_html_is_shown_with_it_and_an_alternative_is_not() {
+        let data = |text: &str| json!({ "size": text.len(), "data": URL_SAFE_NO_PAD.encode(text) });
+        let file = json!({
+            "mimeType": "application/pdf", "filename": "a.pdf",
+            "body": { "attachmentId": "f1", "size": 9 },
+        });
+        let both = json!({ "mimeType": "multipart/alternative", "parts": [
+            { "mimeType": "text/plain", "body": data("Hello") },
+            { "mimeType": "text/html", "body": data("<p>Hello</p>") },
+        ] });
+        let footer = json!({ "mimeType": "text/plain", "body": data("-- \nList <l@x>") });
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                "/messages/m1?format=full",
+                200,
+                json!({ "id": "m1", "internalDate": "1700000000000", "payload": {
+                    "mimeType": "multipart/mixed", "parts": [both, footer, file],
+                } }),
+            ),
+            (
+                "GET",
+                "/messages/m2?format=full",
+                200,
+                json!({ "id": "m2", "internalDate": "1700000000000", "payload": {
+                    "mimeType": "multipart/mixed", "parts": [footer, file],
+                } }),
+            ),
+        ]);
+        let body = fetch_body(&http, "m1", MessageId::new(1)).unwrap().unwrap();
+        assert_eq!(
+            body.html.as_deref(),
+            Some("<p>Hello</p>\n\n<div style=\"white-space:pre-wrap\">-- \nList &lt;l@x&gt;</div>")
+        );
+        assert_eq!(body.text.as_deref(), Some("Hello\n\n-- \nList <l@x>"));
+        // Text alone makes no HTML body.
+        let body = fetch_body(&http, "m2", MessageId::new(2)).unwrap().unwrap();
+        assert_eq!(body.html, None);
         server.join().unwrap();
     }
 

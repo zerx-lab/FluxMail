@@ -14,8 +14,11 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, ExportReport, MailboxId, MailboxRole, MessageScope, MessageSummary,
+    AccountId, ArchiveFormat, ExportReport, MailboxId, MailboxRole, MessageId, MessageScope,
+    MessageSummary,
 };
 
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
@@ -24,8 +27,12 @@ use crate::engine::Engine;
 use crate::engine::place::role_mailbox;
 use crate::{Error, FileError, FileErrorKind, Storage, StoredMailbox};
 
-/// How many messages one page of a folder holds while it is exported.
-const EXPORT_PAGE: u32 = 100;
+/// How many messages of a folder are looked up at a time while it is
+/// exported.
+const EXPORT_PAGE: usize = 100;
+
+/// How many messages one page holds while the ids of a folder are listed.
+const LISTING_PAGE: u32 = 1000;
 
 /// How many bytes of an mbox file are gathered before they are written.
 pub(super) const EXPORT_CHUNK: usize = 1024 * 1024;
@@ -92,15 +99,22 @@ impl Engine {
                 for part in [CUR, NEW, TMP] {
                     files.create_dir_all(&files.join(path, part))?;
                 }
+                let paths: HashSet<&[String]> = folders
+                    .iter()
+                    .map(|stored| stored.mailbox.path.as_slice())
+                    .collect();
                 for stored in &folders {
                     if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
                         self.export_maildir(stored, path, false, &mut report)?;
                         continue;
                     }
+                    // A folder below the inbox is named without it, unless
+                    // that is the path of another folder: every folder has a
+                    // directory of its own.
                     let relative = inbox
                         .map(|inbox| inbox.mailbox.path.as_slice())
                         .and_then(|prefix| stored.mailbox.path.strip_prefix(prefix))
-                        .filter(|rest| !rest.is_empty())
+                        .filter(|rest| !rest.is_empty() && !paths.contains(rest))
                         .unwrap_or(&stored.mailbox.path);
                     let dir = files.join(path, &maildir::folder_dir(relative));
                     self.export_maildir(stored, &dir, true, &mut report)?;
@@ -111,27 +125,21 @@ impl Engine {
         Ok(report)
     }
 
-    /// Hands `visit` every message of the folder with its text, newest
-    /// first, a page of summaries at a time. A message deleted meanwhile is
-    /// counted as skipped.
+    /// Hands `visit` every message the folder holds now with its text,
+    /// newest first, a page of summaries at a time. A message deleted
+    /// meanwhile is counted as skipped.
     fn each_message(
         &self,
         mailbox: MailboxId,
         report: &mut ExportReport,
         mut visit: impl FnMut(&MessageSummary, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut before = None;
-        loop {
-            let page = self.shared.lock()?.messages(
-                MessageScope::Mailbox(mailbox),
-                before,
-                EXPORT_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            before = Some(last.id);
-            let full = page.len() >= usize::try_from(EXPORT_PAGE).unwrap_or(usize::MAX);
+        for ids in self.message_ids(mailbox)?.chunks(EXPORT_PAGE) {
+            let page = self.shared.lock()?.summaries(ids)?;
+            let gone = ids.len().saturating_sub(page.len());
+            report.skipped = report
+                .skipped
+                .saturating_add(u32::try_from(gone).unwrap_or(u32::MAX));
             for summary in &page {
                 match self.message_source(summary.id) {
                     Ok(source) => {
@@ -147,9 +155,26 @@ impl Engine {
                     Err(error) => return Err(error),
                 }
             }
-            if !full {
-                return Ok(());
+        }
+        Ok(())
+    }
+
+    /// The ids of the folder's messages, newest first. They are listed under
+    /// one lock: a page continues after the last message of the one before,
+    /// which must not be deleted in between.
+    fn message_ids(&self, mailbox: MailboxId) -> Result<Vec<MessageId>, Error> {
+        let storage = self.shared.lock()?;
+        let mut ids = Vec::new();
+        loop {
+            let page = storage.messages(
+                MessageScope::Mailbox(mailbox),
+                ids.last().copied(),
+                LISTING_PAGE,
+            )?;
+            if page.is_empty() {
+                return Ok(ids);
             }
+            ids.extend(page.iter().map(|summary| summary.id));
         }
     }
 

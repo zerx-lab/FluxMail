@@ -378,8 +378,13 @@ fn checked(response: Result<Response<Body>, ureq::Error>) -> Result<Response<Bod
     let header = |name: &str| response.headers().get(name)?.to_str().ok();
     let retry_after =
         header("retry-after").and_then(|wait| parse_retry_after(wait, header("date")));
-    let detail = read_problem(response.body_mut());
-    Err(status_error(status, retry_after, detail))
+    let problem = read_problem(response.body_mut());
+    let mut error = status_error(status, retry_after, problem.detail);
+    if status == 400 && problem.too_many_at_once {
+        error.kind = RemoteErrorKind::RateLimited;
+        error.retry_after = retry_after;
+    }
+    Err(error)
 }
 
 /// The error for an unsuccessful HTTP status, with the server's own
@@ -420,23 +425,47 @@ struct Problem {
     limit: Option<String>,
 }
 
-/// What an error body says: the fields of a problem document (RFC 7807,
+/// What an error body says.
+#[derive(Default)]
+struct Explanation {
+    /// The server's own words.
+    detail: Option<String>,
+    /// The request came while as many as the server allows were under way
+    /// (the `limit` error of RFC 8620 §3.6.1): it goes through once one of
+    /// them is done. The other limits are about the request itself.
+    too_many_at_once: bool,
+}
+
+/// Reads an error body: the fields of a problem document (RFC 7807,
 /// RFC 8620 §3.6.1), else the text itself, shortened.
-fn read_problem(body: &mut Body) -> Option<String> {
-    let bytes = body.with_config().limit(MAX_PROBLEM).read_to_vec().ok()?;
+fn read_problem(body: &mut Body) -> Explanation {
+    let Ok(bytes) = body.with_config().limit(MAX_PROBLEM).read_to_vec() else {
+        return Explanation::default();
+    };
+    let mut too_many_at_once = false;
     if let Ok(problem) = serde_json::from_slice::<Problem>(&bytes) {
+        too_many_at_once = matches!(
+            problem.limit.as_deref(),
+            Some("maxConcurrentRequests" | "maxConcurrentUpload")
+        );
         let parts: Vec<String> = [problem.kind, problem.title, problem.detail, problem.limit]
             .into_iter()
             .flatten()
             .filter(|part| !part.is_empty())
             .collect();
         if !parts.is_empty() {
-            return Some(parts.join("; "));
+            return Explanation {
+                detail: Some(parts.join("; ")),
+                too_many_at_once,
+            };
         }
     }
     let text = String::from_utf8_lossy(&bytes);
     let text: String = text.trim().chars().take(200).collect();
-    (!text.is_empty()).then_some(text)
+    Explanation {
+        detail: (!text.is_empty()).then_some(text),
+        too_many_at_once,
+    }
 }
 
 /// The error for a request that failed before or while the server answered.
@@ -451,7 +480,12 @@ fn transport_error(error: &ureq::Error) -> RemoteError {
         )),
         ureq::Error::BadUri(uri) => protocol(format!("the server sent a malformed URL: {uri}")),
         ureq::Error::Http(error) => protocol(format!("cannot build the HTTP request: {error}")),
-        ureq::Error::Protocol(error) => protocol(format!("malformed HTTP response: {error}")),
+        // Not an answer of the JMAP server: what became of the request is as
+        // open as after a lost connection.
+        ureq::Error::Protocol(error) => RemoteError::new(
+            RemoteErrorKind::Unreachable,
+            format!("malformed HTTP response: {error}"),
+        ),
         ureq::Error::BodyExceedsLimit(limit) => {
             protocol(format!("the response is larger than {limit} bytes"))
         }
@@ -515,6 +549,53 @@ mod tests {
             status_error(413, None, None).kind,
             RemoteErrorKind::Protocol
         );
+    }
+
+    /// The error of an API request that a server answers with `answer`.
+    fn failed_post(answer: &'static str) -> RemoteError {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.ends_with(b"{}") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert_ne!(read, 0, "the request broke off");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            std::io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+        });
+        let login = Login {
+            username: "ada@example.com",
+            credential: Credential::Password("hunter2"),
+        };
+        let http = Http::new(&Network::new(), &login, false).unwrap();
+        let error = http.post_json(&url, b"{}").unwrap_err();
+        server.join().unwrap();
+        error
+    }
+
+    #[test]
+    fn an_answer_that_is_not_http_leaves_the_outcome_open() {
+        let error = failed_post("garbage in place of a status line\r\n\r\n");
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+    }
+
+    #[test]
+    fn a_request_over_the_concurrency_limit_may_be_tried_again() {
+        let error = failed_post(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nRetry-After: 3\r\n\r\n\
+             {\"type\":\"urn:ietf:params:jmap:error:limit\",\"limit\":\"maxConcurrentRequests\"}",
+        );
+        assert_eq!(error.kind, RemoteErrorKind::RateLimited, "{error}");
+        assert_eq!(error.retry_after, Some(Duration::from_secs(3)));
+
+        let error = failed_post(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n\
+             {\"type\":\"urn:ietf:params:jmap:error:limit\",\"limit\":\"maxSizeRequest\"}",
+        );
+        assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
     }
 
     #[test]

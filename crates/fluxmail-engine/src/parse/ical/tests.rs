@@ -220,6 +220,33 @@ fn a_vtimezone_gives_the_offset_on_both_sides_of_each_change() {
 }
 
 #[test]
+fn a_vtimezone_onset_satisfies_both_its_weekday_and_its_day_of_the_month() {
+    let at = |rule: &str, date: &str| {
+        let text = OUTLOOK_REQUEST
+            .replace("BYDAY=-1SU;BYMONTH=3", rule)
+            .replace("20260708T100000", date);
+        read_text(&text).unwrap().start.unwrap().seconds
+    };
+    // The last Sunday of March 2026 is the 29th.
+    for rule in [
+        "BYMONTH=3;BYDAY=SU;BYMONTHDAY=25,26,27,28,29,30,31",
+        "BYMONTH=3;BYDAY=SU;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1",
+        "BYMONTH=3;BYMONTHDAY=-3",
+    ] {
+        assert_eq!(
+            at(rule, "20260315T100000"),
+            utc(2026, 3, 15, 9, 0),
+            "{rule}"
+        );
+        assert_eq!(
+            at(rule, "20260330T100000"),
+            utc(2026, 3, 30, 8, 0),
+            "{rule}"
+        );
+    }
+}
+
+#[test]
 fn a_vtimezone_with_dated_onsets_and_an_until_resolves_by_the_onset_in_force() {
     let calendar = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VTIMEZONE\r\nTZID:Custom Zone\r\n\
 BEGIN:STANDARD\r\nDTSTART:19701101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\n\

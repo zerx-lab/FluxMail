@@ -241,6 +241,85 @@ fn a_listener_whose_connection_fails_tries_again_after_the_retry_wait_not_the_po
     });
 }
 
+/// Runs one connection of `rig`'s listener until the server drops it, after
+/// `during` ran while it waited. Whether that wait held.
+fn held_until_dropped(rig: &Rig, during: impl FnOnce()) -> bool {
+    let stop = IdleStop::new();
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| listen(&ctx, &stop));
+        rig.fx
+            .server
+            .wait_for_calls("the listener to wait", |calls| {
+                calls.contains(&Call::Idle) || calls.contains(&Call::WaitChanges)
+            });
+        during();
+        rig.fx.server.sever();
+        assert!(listener.join().unwrap().is_err());
+    });
+    stop.take_held()
+}
+
+#[test]
+fn a_connection_dropped_as_soon_as_it_waits_does_not_end_the_failures_before_it() {
+    for notify in [false, true] {
+        let rig = Rig::with(EngineOptions {
+            retry_base: Duration::from_secs(30),
+            ..manual_sync(10)
+        });
+        rig.fx.server.offer(|features| features.notify = notify);
+
+        assert!(!held_until_dropped(&rig, || {}), "notify: {notify}");
+    }
+}
+
+#[test]
+fn a_connection_dropped_after_a_wait_of_the_retry_base_ends_the_failures_before_it() {
+    for notify in [false, true] {
+        let rig = Rig::with(EngineOptions {
+            retry_base: Duration::from_secs(30),
+            ..manual_sync(10)
+        });
+        rig.fx.server.offer(|features| features.notify = notify);
+        let began = rig.shared.clock.now();
+
+        let held = held_until_dropped(&rig, || rig.fx.clock.set(began + 30));
+
+        assert!(held, "notify: {notify}");
+    }
+}
+
+#[test]
+fn a_connection_lost_after_it_listened_does_not_make_the_next_wait_longer() {
+    // Were the waits to double each time, the twentieth would take minutes.
+    let rig = Rig::with(EngineOptions {
+        retry_base: Duration::from_millis(1),
+        retry_cap: Duration::from_secs(3600),
+        ..manual_sync(10)
+    });
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        for times in 1..=20 {
+            rig.fx
+                .server
+                .wait_for_calls("the listener to idle again", |calls| {
+                    calls.iter().filter(|call| **call == Call::Idle).count() >= times
+                });
+            rig.fx.clock.set(rig.shared.clock.now() + 1);
+            rig.fx.server.sever();
+        }
+        stop.stop();
+        listener.join().unwrap();
+    });
+}
+
 #[test]
 fn a_notify_listener_has_the_worker_sync_a_changed_folder_tree_and_then_watches_the_new_folder() {
     let rig = Rig::new();

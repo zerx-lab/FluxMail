@@ -5,12 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, MailboxId, Pop3Retention, Pop3Settings};
+use fluxmail_proto::{AccountId, MailboxId, Pop3Retention, Pop3Settings, ServerSettings};
 
 use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve, stored_reply};
-use crate::shared::{Ctx, Shared, Signals};
-use crate::{Error, Login, PopEntry, PopExpire, PopSession, RemoteError, RemoteErrorKind};
+use crate::pop::{History, maildrop_prefix};
+use crate::shared::{Ctx, Locked, Shared, Signals};
+use crate::{
+    Credential, Error, Login, PopEntry, PopExpire, PopSession, RemoteError, RemoteErrorKind,
+};
 
 mod download;
 mod search;
@@ -53,24 +56,23 @@ pub(super) fn verify(
     settings: &Pop3Settings,
     supplied: Option<&str>,
 ) -> Result<(), Error> {
-    open(shared, account, settings, supplied)?.quit()?;
+    let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
+    log_in(shared, settings, secret.credential())?.quit()?;
     Ok(())
 }
 
-fn open(
+fn log_in(
     shared: &Shared,
-    account: AccountId,
     settings: &Pop3Settings,
-    supplied: Option<&str>,
-) -> Result<Box<dyn PopSession>, Error> {
-    let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
-    Ok(shared.pop3.connect(
+    credential: Credential<'_>,
+) -> Result<Box<dyn PopSession>, RemoteError> {
+    shared.pop3.connect(
         &settings.incoming,
         &Login {
             username: &settings.username,
-            credential: secret.credential(),
+            credential,
         },
-    )?)
+    )
 }
 
 impl Driver for PopDriver {
@@ -87,20 +89,13 @@ impl Driver for PopDriver {
         if between(self).is_break() || ctx.signals.is_stopped() {
             return Ok(());
         }
-        let mut tx = Transaction::open(ctx, &self.settings)?;
+        let tx = Transaction::open(ctx, &self.settings)?;
         self.login_delay = tx.session.features().login_delay;
-        if between(&mut tx).is_break() || ctx.signals.is_stopped() {
-            return Ok(());
+        match tx.round(ctx, inbox, between) {
+            // New settings end the round just as `between` does.
+            Err(Error::SyncStopped) => Ok(()),
+            outcome => outcome,
         }
-        let ControlFlow::Continue(refusal) = tx.download(ctx, inbox, between)? else {
-            return Ok(());
-        };
-        // A queued stop or reconfiguration must be seen before DELE.
-        if between(&mut tx).is_break() || ctx.signals.is_stopped() {
-            return Ok(());
-        }
-        tx.finish(ctx, between)?;
-        refusal.map_or(Ok(()), Err)
     }
 
     fn listener(&self) -> Option<Listen> {
@@ -141,7 +136,7 @@ struct Transaction<'a> {
     retention: Pop3Retention,
     prefix: String,
     entries: Option<Vec<PopEntry>>,
-    history: Option<(MailboxId, download::History)>,
+    history: Option<(MailboxId, History)>,
     /// The ledger: each UIDL this maildrop gave us, with the time it was
     /// first downloaded.
     downloaded: HashMap<String, i64>,
@@ -177,7 +172,10 @@ impl<'a> Transaction<'a> {
                 Some((key, at))
             })
             .collect();
-        let session = open(ctx.shared, ctx.account, settings, None)?;
+        let (session, _) =
+            credentials::sign_in(ctx.shared, ctx.account, &settings.auth, |credential| {
+                log_in(ctx.shared, settings, credential)
+            })?;
         ctx.signals.set_session_interrupt(session.interrupter());
         let retention = effective_retention(settings.retention, session.features().expire);
         Ok(Self {
@@ -189,6 +187,26 @@ impl<'a> Transaction<'a> {
             history: None,
             downloaded,
         })
+    }
+
+    fn round(
+        mut self,
+        ctx: &Ctx<'_>,
+        inbox: MailboxId,
+        between: &mut Between<'_>,
+    ) -> Result<(), Error> {
+        if between(&mut self).is_break() || self.signals.is_stopped() {
+            return Ok(());
+        }
+        let ControlFlow::Continue(refusal) = self.download(ctx, inbox, between)? else {
+            return Ok(());
+        };
+        // A queued stop or reconfiguration must be seen before DELE.
+        if between(&mut self).is_break() || self.signals.is_stopped() {
+            return Ok(());
+        }
+        self.finish(ctx, between)?;
+        refusal.map_or(Ok(()), Err)
     }
 
     fn listing(&mut self) -> Result<&[PopEntry], Error> {
@@ -368,17 +386,16 @@ impl Transaction<'_> {
     }
 }
 
-/// UIDLs belong to one maildrop. A new server or username can assign the
-/// same UIDL to unrelated bytes, so neither deduplication nor DELE can use it.
-fn maildrop_prefix(settings: &Pop3Settings) -> String {
-    let host = settings.incoming.host.to_ascii_lowercase();
-    let username = &settings.username;
-    format!(
-        "{}:{host}:{}:{}:{username}:",
-        host.len(),
-        settings.incoming.port,
-        username.len(),
-    )
+/// Ends a transaction whose maildrop, named by `prefix`, is no longer the
+/// account's. New settings can be saved while a message comes in: what was
+/// stored under the old name has been renamed by then, and a record that
+/// followed under the old name would be lost to the next sync.
+fn check_maildrop(storage: &Locked<'_>, account: AccountId, prefix: &str) -> Result<(), Error> {
+    let settings = storage.account(account)?.and_then(|row| row.settings);
+    match settings {
+        Some(ServerSettings::Pop3(settings)) if maildrop_prefix(&settings) == prefix => Ok(()),
+        _ => Err(Error::SyncStopped),
+    }
 }
 
 fn protocol(message: impl Into<String>) -> Error {

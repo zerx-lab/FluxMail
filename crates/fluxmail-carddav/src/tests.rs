@@ -286,7 +286,7 @@ fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
     assert_eq!(dav.card("ada.vcf"), Some((created.clone(), first.clone())));
     assert_eq!(
         session.put(&href, "other", &Condition::Create).unwrap(),
-        Stored::Conflict,
+        Stored::Conflict { href: None },
         "a card made elsewhere meanwhile is not overwritten"
     );
     assert_eq!(dav.card("ada.vcf").unwrap().1, first);
@@ -317,7 +317,7 @@ fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
                 &Condition::Match(edited.clone())
             )
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     assert_eq!(
         dav.card("ada.vcf").unwrap().1,
@@ -335,7 +335,7 @@ fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
         session
             .put(&href, &second, &Condition::Match(their_etag))
             .unwrap(),
-        Stored::Conflict
+        Stored::Conflict { href: None }
     );
     assert!(dav.card("ada.vcf").is_none());
 }

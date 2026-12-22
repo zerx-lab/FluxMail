@@ -279,7 +279,9 @@ fn merge(uidl: &[u8], sizes: &[u8]) -> Result<Vec<PopEntry>, RemoteError> {
     Ok(entries)
 }
 
-/// The `number value` lines of a `UIDL` or `LIST` answer.
+/// The `number value` lines of a `UIDL` or `LIST` answer. After the size,
+/// a `LIST` line may go on with more about the message (RFC 1939 section 5),
+/// which is skipped.
 fn lines<'a>(
     body: &'a [u8],
     command: &'static str,
@@ -294,8 +296,10 @@ fn lines<'a>(
                 .next()
                 .and_then(|word| word.parse::<u32>().ok())
                 .filter(|number| *number > 0);
-            match (number, words.next(), words.next()) {
-                (Some(number), Some(value), None) => Ok((number, value)),
+            let value = words.next();
+            let whole = command == "LIST" || words.next().is_none();
+            match (number, value) {
+                (Some(number), Some(value)) if whole => Ok((number, value)),
                 _ => Err(protocol(format!(
                     "{command} answered with a bad line: {text:?}"
                 ))),

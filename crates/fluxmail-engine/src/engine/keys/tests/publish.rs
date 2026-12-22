@@ -304,9 +304,22 @@ pub(super) fn seal(request: &Protect<'_>) -> Option<Vec<u8>> {
 /// What the stand-in opens: the provider's confirmation request, which
 /// `Subject: wks-request` marks (signed by the provider's key, holding a
 /// part with the encrypted data), and that encrypted data as the engine
-/// hands it over, as text, which opens to the request.
+/// hands it over, as text, which opens to the request. What [`seal`] made is
+/// encrypted to the provider alone, so its sender cannot open it.
 pub(super) fn open(raw: &[u8]) -> Option<Unprotected> {
     let text = String::from_utf8_lossy(raw);
+    if text.contains("\r\n\r\nwks:to=") {
+        return Some(Unprotected {
+            security: MessageSecurity {
+                scheme: CryptoScheme::OpenPgp,
+                encrypted: true,
+                decrypted: false,
+                signature: None,
+            },
+            entity: None,
+            learned: None,
+        });
+    }
     let case = text
         .lines()
         .find_map(|line| line.strip_prefix("X-Case: "))
@@ -369,12 +382,12 @@ pub(super) fn open(raw: &[u8]) -> Option<Unprotected> {
 }
 
 #[derive(Clone, Default)]
-struct Smtp(Arc<Mutex<Vec<Sent>>>);
+pub(super) struct Smtp(Arc<Mutex<Vec<Sent>>>);
 
 type Sent = (Envelope, Vec<u8>);
 
 impl Smtp {
-    fn sends(&self) -> Vec<(Envelope, String)> {
+    pub(super) fn sends(&self) -> Vec<(Envelope, String)> {
         self.0
             .lock()
             .unwrap()
@@ -410,7 +423,7 @@ impl Submission for Smtp {
     fn quit(&mut self) {}
 }
 
-fn until(events: &Receiver<Event>, predicate: impl Fn(&Event) -> bool) -> Event {
+pub(super) fn until(events: &Receiver<Event>, predicate: impl Fn(&Event) -> bool) -> Event {
     loop {
         let event = events.recv_blocking().unwrap();
         if predicate(&event) {
@@ -419,7 +432,7 @@ fn until(events: &Receiver<Event>, predicate: impl Fn(&Event) -> bool) -> Event 
     }
 }
 
-fn idle(event: &Event) -> bool {
+pub(super) fn idle(event: &Event) -> bool {
     matches!(
         event,
         Event::SyncStateChanged(AccountSync {

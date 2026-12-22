@@ -134,6 +134,7 @@ impl StoreSession for Server {
 
     fn changes(&mut self, _: &str, _: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
         Ok(Delta {
+            arrived: Vec::new(),
             upserted: Vec::new(),
             removed: Vec::new(),
             state: "unchanged".into(),
@@ -154,7 +155,7 @@ impl StoreSession for Server {
         unexpected()
     }
 
-    fn set_flags(&mut self, _: &[(String, MessageFlags, Vec<String>)]) -> Result<(), RemoteError> {
+    fn set_flags(&mut self, _: &[crate::RemoteEdit]) -> Result<(), RemoteError> {
         unexpected()
     }
 
@@ -171,7 +172,7 @@ impl StoreSession for Server {
         unexpected()
     }
 
-    fn destroy(&mut self, _: &[String]) -> Result<(), RemoteError> {
+    fn destroy(&mut self, _: &[String], _: &str) -> Result<Vec<String>, RemoteError> {
         unexpected()
     }
 

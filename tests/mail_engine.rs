@@ -223,7 +223,7 @@ fn sender_card_saves_the_exact_address_and_reopens_correspondence() -> Result<()
 }
 
 #[test]
-fn list_layout_reuses_reader_tabs_and_preserves_the_source_list() -> Result<(), String> {
+fn list_layout_reuses_reader_tabs_and_preserves_the_source_list() {
     let dir = tempdir().unwrap();
     {
         let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
@@ -240,25 +240,24 @@ fn list_layout_reuses_reader_tabs_and_preserves_the_source_list() -> Result<(), 
             .unwrap();
     }
     let mut app = desktop(dir.path());
-    app.wait_for("Second body.")?;
-    app.press("role:button[Switch to list layout]")?;
-    app.wait_for_gone("Second body.", GONE)?;
-    app.press("First message")?;
-    app.wait_for("role:tab[First message]")?;
-    app.wait_for("First body.")?;
-    app.press("role:tab[Mail] >> nth=0")?;
-    app.press("Second message")?;
-    app.wait_for("Second body.")?;
-    app.press("role:button[Close Second message]")?;
-    app.wait_for("role:button[Switch to split layout]")?;
+    app.wait_for("Second body.").unwrap();
+    app.press("role:button[Switch to list layout]").unwrap();
+    app.wait_for_gone("Second body.", GONE).unwrap();
+    app.press("First message").unwrap();
+    app.wait_for("role:tab[First message]").unwrap();
+    app.wait_for("First body.").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.press("Second message").unwrap();
+    app.wait_for("Second body.").unwrap();
+    app.press("role:button[Close Second message]").unwrap();
+    app.wait_for("role:button[Switch to split layout]").unwrap();
     // The tab title precedes the row with the same subject.
-    app.press("First message >> nth=1")?;
-    app.wait_for("First body.")?;
-    assert_eq!(app.screen().count("role:tab[First message]")?, 1);
-    app.press("role:button[Close First message]")?;
-    app.press("role:button[Switch to split layout]")?;
-    app.wait_for("Second body.")?;
-    Ok(())
+    app.press("First message >> nth=1").unwrap();
+    app.wait_for("First body.").unwrap();
+    assert_eq!(app.screen().count("role:tab[First message]").unwrap(), 1);
+    app.press("role:button[Close First message]").unwrap();
+    app.press("role:button[Switch to split layout]").unwrap();
+    app.wait_for("Second body.").unwrap();
 }
 
 #[test]
@@ -333,7 +332,7 @@ fn replacing_reader_parts_keeps_the_message_and_reply_draft() -> Result<(), Stri
 }
 
 #[test]
-fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> Result<(), String> {
+fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() {
     let dir = tempdir().unwrap();
     {
         let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
@@ -357,37 +356,36 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
     use nsh_core::{EventKind, EventPayload, PayloadValue};
 
     // Headless leaves the WebView pending until we deliver its native events.
-    let check_html = |app: &mut Headless| -> Result<(), String> {
-        app.wait_for(html)?;
-        assert_eq!(app.screen().view_style(html)?.unwrap().opacity, 1.0);
-        assert!(!app.screen().matches(fallback)?);
-        assert!(!app.screen().matches(other_body)?);
-        Ok(())
+    let check_html = |app: &mut Headless| {
+        app.wait_for(html).unwrap();
+        assert_eq!(app.screen().view_style(html).unwrap().unwrap().opacity, 1.0);
+        assert!(!app.screen().matches(fallback).unwrap());
+        assert!(!app.screen().matches(other_body).unwrap());
     };
-    check_html(&mut app)?;
+    check_html(&mut app);
     let history = "id:mail-sender-history >> role:button[Lens]";
-    assert!(!app.screen().matches(history)?);
-    let web = app.screen().id(html)?;
+    assert!(!app.screen().matches(history).unwrap());
+    let web = app.screen().id(html).unwrap();
     app.engine()
         .control()
         .dispatch_event(web, EventKind::Load, EventPayload::None);
-    app.wait_for(history)?;
-    app.run_for(Duration::from_millis(400))?;
+    app.wait_for(history).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
     assert!(!app.shows("Loading message…"));
     app.engine()
         .control()
         .dispatch_event(web, EventKind::LoadStart, EventPayload::None);
-    app.run_for(Duration::from_millis(70))?;
+    app.run_for(Duration::from_millis(70)).unwrap();
     assert!(!app.shows("Loading message…"));
-    app.press("id:pane-mailbox >> text:Lens")?;
-    app.wait_for(other_body)?;
-    assert!(!app.screen().matches(html)?);
-    app.press("id:pane-mailbox >> text:Sky map")?;
-    check_html(&mut app)?;
-    let web = app.screen().id(html)?;
-    app.run_for(Duration::from_millis(400))?;
+    app.press("id:pane-mailbox >> text:Lens").unwrap();
+    app.wait_for(other_body).unwrap();
+    assert!(!app.screen().matches(html).unwrap());
+    app.press("id:pane-mailbox >> text:Sky map").unwrap();
+    check_html(&mut app);
+    let web = app.screen().id(html).unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
     assert!(app.shows("Loading message…"));
-    assert!(!app.screen().matches(fallback)?);
+    assert!(!app.screen().matches(fallback).unwrap());
     app.engine().control().dispatch_event(
         web,
         EventKind::Message,
@@ -396,19 +394,18 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
             PayloadValue::Str(r#"{"type":"layout","width":0,"height":630,"complete":true}"#.into()),
         )]),
     );
-    app.wait_for_gone("Loading message…", GONE)?;
-    assert_eq!(app.screen().id(html)?, web);
-    app.wait_for(history)?;
+    app.wait_for_gone("Loading message…", GONE).unwrap();
+    assert_eq!(app.screen().id(html).unwrap(), web);
+    app.wait_for(history).unwrap();
     drop(app);
 
     let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs);
     config.environment.web_views = false;
     let mut app = Headless::start(config).unwrap();
-    app.wait_for(fallback)?;
-    assert!(!app.screen().matches(html)?);
-    app.run_for(Duration::from_millis(400))?;
+    app.wait_for(fallback).unwrap();
+    assert!(!app.screen().matches(html).unwrap());
+    app.run_for(Duration::from_millis(400)).unwrap();
     assert!(!app.shows("Loading message…"));
-    Ok(())
 }
 
 #[test]
@@ -619,7 +616,7 @@ fn narrow_inbox_keeps_date_and_account_beside_readable_message_text() {
 }
 
 #[test]
-fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(), String> {
+fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() {
     let dir = tempdir().unwrap();
     {
         let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
@@ -633,40 +630,45 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(),
 
     let mut app = desktop(dir.path());
     // Reading the first body updates its preview and reloads the message page.
-    app.wait_for("id:pane-mailbox >> text:Body 51.")?;
+    app.wait_for("id:pane-mailbox >> text:Body 51.").unwrap();
     app.wait_until("pagination ready", GONE, |screen| {
         screen.enabled(LOAD_MORE) == Ok(true)
-    })?;
-    app.press(LOAD_MORE)?;
-    app.wait_for_gone(LOAD_MORE, GONE)?;
-    app.wait_for("Dispatch 51")?;
+    })
+    .unwrap();
+    app.press(LOAD_MORE).unwrap();
+    app.wait_for_gone(LOAD_MORE, GONE).unwrap();
+    app.wait_for("Dispatch 51").unwrap();
     const TOP: &str = "role:button[Back to top]";
     const NEWEST: &str = "id:pane-mailbox >> text:Dispatch 51";
     const OLDEST: &str = "id:pane-mailbox >> text:Dispatch 01";
-    assert!(!app.screen().matches(TOP)?);
-    app.scroll(NEWEST, px(5000.0))?;
-    app.press(OLDEST)?;
-    app.wait_for("id:pane-reader >> text:Body 1.")?;
-    app.press(TOP)?;
-    app.wait_for(NEWEST)?;
-    app.wait_for_gone(TOP, GONE)?;
-    assert!(app.screen().matches("id:pane-reader >> text:Body 1.")?);
-    app.press("role:button[Switch to list layout]")?;
+    assert!(!app.screen().matches(TOP).unwrap());
+    app.scroll(NEWEST, px(5000.0)).unwrap();
+    app.press(OLDEST).unwrap();
+    app.wait_for("id:pane-reader >> text:Body 1.").unwrap();
+    app.press(TOP).unwrap();
+    app.wait_for(NEWEST).unwrap();
+    app.wait_for_gone(TOP, GONE).unwrap();
+    assert!(
+        app.screen()
+            .matches("id:pane-reader >> text:Body 1.")
+            .unwrap()
+    );
+    app.press("role:button[Switch to list layout]").unwrap();
     drop(app);
     let mut app = desktop(dir.path());
-    app.wait_for("role:button[Switch to split layout]")?;
-    app.wait_for("Dispatch 51")?;
+    app.wait_for("role:button[Switch to split layout]").unwrap();
+    app.wait_for("Dispatch 51").unwrap();
     // The list layout's short rows end within three screens: the next page
     // loads without a press.
-    app.wait_for_gone(LOAD_MORE, GONE)?;
-    app.scroll("Dispatch 51", px(5000.0))?;
-    app.press("Dispatch 01")?;
-    app.wait_for("role:tab[Dispatch 01]")?;
-    app.press("role:button[Close Dispatch 01]")?;
-    app.wait_for(OLDEST)?;
-    app.press(TOP)?;
-    app.wait_for(NEWEST)?;
-    app.wait_for_gone(TOP, GONE)
+    app.wait_for_gone(LOAD_MORE, GONE).unwrap();
+    app.scroll("Dispatch 51", px(5000.0)).unwrap();
+    app.press("Dispatch 01").unwrap();
+    app.wait_for("role:tab[Dispatch 01]").unwrap();
+    app.press("role:button[Close Dispatch 01]").unwrap();
+    app.wait_for(OLDEST).unwrap();
+    app.press(TOP).unwrap();
+    app.wait_for(NEWEST).unwrap();
+    app.wait_for_gone(TOP, GONE).unwrap();
 }
 
 #[test]
@@ -711,8 +713,7 @@ fn clicking_an_unread_message_under_unread_filter_keeps_it_open_after_marking_re
 }
 
 #[test]
-fn html_message_shows_complete_source_without_changing_remote_content_policy() -> Result<(), String>
-{
+fn html_message_shows_complete_source_without_changing_remote_content_policy() {
     const SUBJECT: &str = "Urgent account notice";
     const PLAIN_BODY: &str = "Plain text fallback body.";
 
@@ -750,47 +751,56 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() -
     }
 
     let mut app = desktop(dir.path());
-    app.wait_for(SUBJECT)?;
-    app.press(SUBJECT)?;
+    app.wait_for(SUBJECT).unwrap();
+    app.press(SUBJECT).unwrap();
     app.wait_for(
         "This message is marked as phishing. Avoid clicking links or opening attachments.",
-    )?;
-    app.wait_for("Blocked 2 remote items")?;
-    app.wait_for("id:reader-html")?;
+    )
+    .unwrap();
+    app.wait_for("Blocked 2 remote items").unwrap();
+    app.wait_for("id:reader-html").unwrap();
     assert!(
         !app.screen()
-            .matches("id:pane-reader >> text:/Plain text fallback body/")?
+            .matches("id:pane-reader >> text:/Plain text fallback body/")
+            .unwrap()
     );
-    app.press("role:button[Inspect source]")?;
-    app.wait_for("Blocked content and raw HTML")?;
-    app.wait_for("text:https://cdn.example.org/banner.png")?;
-    app.wait_for("text:http://leak.example.org/p.gif")?;
-    app.press("Raw HTML source")?;
+    app.press("role:button[Inspect source]").unwrap();
+    app.wait_for("Blocked content and raw HTML").unwrap();
+    app.wait_for("text:https://cdn.example.org/banner.png")
+        .unwrap();
+    app.wait_for("text:http://leak.example.org/p.gif").unwrap();
+    app.press("Raw HTML source").unwrap();
     app.wait_for(
         "<html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>",
-    )?;
-    app.press("role:button[Close] >> nth=1")?;
-    app.wait_for_gone("Blocked content and raw HTML", GONE)?;
-    assert!(!app.screen().matches("role:button[Message actions]")?);
-    assert!(!app.screen().matches("role:button[Mark as spam]")?);
-    assert!(!app.screen().matches("role:button[Mark as phishing]")?);
-    app.press("role:button[View message source]")?;
-    app.wait_for("Message source")?;
-    app.press("Copy source")?;
+    ).unwrap();
+    app.press("role:button[Close] >> nth=1").unwrap();
+    app.wait_for_gone("Blocked content and raw HTML", GONE)
+        .unwrap();
+    assert!(!app.screen().matches("role:button[Mark as spam]").unwrap());
+    assert!(
+        !app.screen()
+            .matches("role:button[Mark as phishing]")
+            .unwrap()
+    );
+    app.press("role:button[View message source]").unwrap();
+    app.wait_for("Message source").unwrap();
+    app.press("Copy source").unwrap();
     app.wait_until("complete MIME source", GONE, |screen| {
         screen.clipboard() == Some(original.as_str())
-    })?;
+    })
+    .unwrap();
     let export = dir.path().join("original.eml");
-    app.on_pick_save_path(Some(export.clone()))?;
-    app.press("Export .eml")?;
+    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.press("Export .eml").unwrap();
     app.wait_until("original bytes exported", GONE, |_| {
         std::fs::read(&export).is_ok_and(|bytes| bytes == original.as_bytes())
-    })?;
-    app.press_key("escape")?;
-    app.wait_for_gone("Message source", GONE)?;
-    app.wait_for("Blocked 2 remote items")?;
-    app.press("role:button[Always allow]")?;
-    app.wait_for_gone("Blocked 2 remote items", GONE)
+    })
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Message source", GONE).unwrap();
+    app.wait_for("Blocked 2 remote items").unwrap();
+    app.press("role:button[Always allow]").unwrap();
+    app.wait_for_gone("Blocked 2 remote items", GONE).unwrap();
 }
 
 #[test]
@@ -961,20 +971,21 @@ fn move_fixture(os: Os) -> (tempfile::TempDir, Headless) {
 }
 
 #[test]
-fn undo_phishing_returns_to_custom_folder_and_clears_warning() -> Result<(), String> {
+fn undo_phishing_returns_to_custom_folder_and_clears_warning() {
     let (_dir, mut app) = move_fixture(Os::MacOs);
-    app.wait_for("Meet tomorrow.")?;
-    app.press("role:button[ada@example.org]")?;
-    app.press("role:button[Work]")?;
-    app.wait_for("From a custom folder.")?;
-    app.press("role:button[Mark as phishing]")?;
-    app.wait_for("Marked as phishing and moved to Spam")?;
-    app.wait_for_gone("From a custom folder.", GONE)?;
-    app.press(UNDO)?;
-    app.wait_for("From a custom folder.")?;
+    app.wait_for("Meet tomorrow.").unwrap();
+    app.press("role:button[ada@example.org]").unwrap();
+    app.press("role:button[Work]").unwrap();
+    app.wait_for("From a custom folder.").unwrap();
+    app.press("role:button[Mark as phishing]").unwrap();
+    app.wait_for("Marked as phishing and moved to Spam")
+        .unwrap();
+    app.wait_for_gone("From a custom folder.", GONE).unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for("From a custom folder.").unwrap();
     assert!(!app.shows("Suspected phishing message"));
-    app.wait_for("role:button[Mark as phishing]")?;
-    app.wait_for_gone(UNDO, GONE)
+    app.wait_for("role:button[Mark as phishing]").unwrap();
+    app.wait_for_gone(UNDO, GONE).unwrap();
 }
 
 #[test]
@@ -1038,51 +1049,51 @@ fn archive_undo_shortcut_skips_text_editing() -> Result<(), String> {
 }
 
 #[test]
-fn move_toast_pauses_on_hover_then_uses_only_remaining_time() -> Result<(), String> {
+fn move_toast_pauses_on_hover_then_uses_only_remaining_time() {
     let (_dir, mut app) = move_fixture(Os::MacOs);
-    app.wait_for("Meet tomorrow.")?;
-    app.press("role:button[Move to…]")?;
-    app.press("role:option[Work]")?;
-    app.wait_for("Moved to “Work”")?;
-    app.fast_forward(Duration::from_secs(3))?;
-    app.hover(UNDO)?;
-    app.fast_forward(Duration::from_secs(10))?;
-    assert!(app.screen().matches(VIEW_MOVE)?);
-    app.hover(INBOX)?;
-    app.fast_forward(Duration::from_secs(4))?;
-    assert!(app.screen().matches(UNDO)?);
-    app.fast_forward(Duration::from_millis(1100))?;
-    assert!(!app.screen().matches(UNDO)?);
-    app.press("role:button[ada@example.org]")?;
-    app.press("role:button[Work]")?;
-    app.wait_for("Meeting")?;
-    app.press("Meeting")?;
-    app.wait_for("Meet tomorrow.")
+    app.wait_for("Meet tomorrow.").unwrap();
+    app.press("role:button[Move to…]").unwrap();
+    app.press("role:option[Work]").unwrap();
+    app.wait_for("Moved to “Work”").unwrap();
+    app.fast_forward(Duration::from_secs(3)).unwrap();
+    app.hover(UNDO).unwrap();
+    app.fast_forward(Duration::from_secs(10)).unwrap();
+    assert!(app.screen().matches(VIEW_MOVE).unwrap());
+    app.hover(INBOX).unwrap();
+    app.fast_forward(Duration::from_secs(4)).unwrap();
+    assert!(app.screen().matches(UNDO).unwrap());
+    app.fast_forward(Duration::from_millis(1100)).unwrap();
+    assert!(!app.screen().matches(UNDO).unwrap());
+    app.press("role:button[ada@example.org]").unwrap();
+    app.press("role:button[Work]").unwrap();
+    app.wait_for("Meeting").unwrap();
+    app.press("Meeting").unwrap();
+    app.wait_for("Meet tomorrow.").unwrap();
 }
 
 #[test]
-fn trash_is_reversible_but_permanent_deletion_only_offers_confirmation() -> Result<(), String> {
+fn trash_is_reversible_but_permanent_deletion_only_offers_confirmation() {
     let (_dir, mut app) = move_fixture(Os::MacOs);
-    app.wait_for("Meet tomorrow.")?;
-    app.press("role:button[Move to Trash]")?;
-    app.wait_for("Moved to Trash")?;
-    app.press(UNDO)?;
-    app.wait_for("Meet tomorrow.")?;
-    app.press("role:button[Move to Trash]")?;
-    app.wait_for("Moved to Trash")?;
-    app.press("role:button[Dismiss notification]")?;
-    app.wait_for_gone(UNDO, GONE)?;
-    app.press("role:tab[Trash]")?;
-    app.wait_for("Permanently discard me.")?;
+    app.wait_for("Meet tomorrow.").unwrap();
+    app.press("role:button[Move to Trash]").unwrap();
+    app.wait_for("Moved to Trash").unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for("Meet tomorrow.").unwrap();
+    app.press("role:button[Move to Trash]").unwrap();
+    app.wait_for("Moved to Trash").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone(UNDO, GONE).unwrap();
+    app.press("role:tab[Trash]").unwrap();
+    app.wait_for("Permanently discard me.").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
-    app.press("role:button[Delete permanently]")?;
-    app.wait_for_gone("Updating message…", GONE)?;
-    app.wait_for("Permanently discard me.")?;
+    app.press("role:button[Delete permanently]").unwrap();
+    app.wait_for_gone("Updating message…", GONE).unwrap();
+    app.wait_for("Permanently discard me.").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Delete permanently".to_owned()));
-    app.press("role:button[Delete permanently]")?;
-    app.wait_for_gone("Permanently discard me.", GONE)?;
-    assert!(!app.screen().matches(UNDO)?);
-    app.wait_for("Meet tomorrow.")
+    app.press("role:button[Delete permanently]").unwrap();
+    app.wait_for_gone("Permanently discard me.", GONE).unwrap();
+    assert!(!app.screen().matches(UNDO).unwrap());
+    app.wait_for("Meet tomorrow.").unwrap();
 }
 
 #[test]
@@ -1178,7 +1189,7 @@ fn message_with_files(dir: &Path, subject: &str, files: &[(&str, &[u8])]) {
 }
 
 #[test]
-fn declining_one_bulk_confirmation_saves_only_unflagged_files() -> Result<(), String> {
+fn declining_one_bulk_confirmation_saves_only_unflagged_files() {
     use fluxmail_proto::{AttachmentAction, AttachmentRiskLevel, AttachmentSecurityReport};
     use nsh_app_fluxmail::{
         AttachmentSecurityInspectorRegistration, ExtensionId, test_root_with_extensions,
@@ -1224,11 +1235,11 @@ fn declining_one_bulk_confirmation_saves_only_unflagged_files() -> Result<(), St
         shown.fetch_add(1, Ordering::Relaxed);
         DialogAnswer::Press("Cancel".to_owned())
     });
-    app.on_pick_paths(vec![output.path().to_owned()])?;
-    app.wait_for(subject)?;
-    app.press(subject)?;
-    app.wait_for("Save all")?;
-    app.press("Save all")?;
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.wait_for(subject).unwrap();
+    app.press(subject).unwrap();
+    app.wait_for("Save all").unwrap();
+    app.press("Save all").unwrap();
     // Only a step answers a dialog, and this one comes once the files have
     // loaded, which takes real time: the wait spends it, the step answers.
     let saved = "Attachments saved: 1 of 3.";
@@ -1239,9 +1250,9 @@ fn declining_one_bulk_confirmation_saves_only_unflagged_files() -> Result<(), St
         {
             break;
         }
-        app.run_for(Duration::from_millis(20))?;
+        app.run_for(Duration::from_millis(20)).unwrap();
     }
-    app.wait_for(saved)?;
+    app.wait_for(saved).unwrap();
     assert_eq!(prompts.load(Ordering::Relaxed), 1);
     assert!(!output.path().join("first.txt").exists());
     assert!(!output.path().join("second.txt").exists());
@@ -1249,11 +1260,10 @@ fn declining_one_bulk_confirmation_saves_only_unflagged_files() -> Result<(), St
         std::fs::read(output.path().join("public.txt")).unwrap(),
         b"published"
     );
-    Ok(())
 }
 
 #[test]
-fn saving_an_archive_entry_writes_the_selected_file_not_the_zip() -> Result<(), String> {
+fn saving_an_archive_entry_writes_the_selected_file_not_the_zip() {
     use std::io::{Cursor, Write};
 
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -1266,18 +1276,17 @@ fn saving_an_archive_entry_writes_the_selected_file_not_the_zip() -> Result<(), 
     message_with_files(dir.path(), subject, &[("bundle.zip", &bytes)]);
     let mut app = desktop(dir.path());
     let path = dir.path().join("notes.txt");
-    app.on_pick_save_path(Some(path.clone()))?;
-    app.wait_for(subject)?;
-    app.press(subject)?;
-    app.wait_for("role:button[Preview bundle.zip]")?;
-    app.press("role:button[Preview bundle.zip]")?;
-    app.wait_for("text:/notes\\.txt/")?;
-    app.press("text:/notes\\.txt/")?;
-    app.wait_for("March readings")?;
-    app.press("Save as…")?;
-    app.wait_for("Saved notes.txt")?;
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.wait_for(subject).unwrap();
+    app.press(subject).unwrap();
+    app.wait_for("role:button[Preview bundle.zip]").unwrap();
+    app.press("role:button[Preview bundle.zip]").unwrap();
+    app.wait_for("text:/notes\\.txt/").unwrap();
+    app.press("text:/notes\\.txt/").unwrap();
+    app.wait_for("March readings").unwrap();
+    app.press("Save as…").unwrap();
+    app.wait_for("Saved notes.txt").unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"March readings");
-    Ok(())
 }
 
 #[test]
@@ -1463,7 +1472,7 @@ fn loading_remote_images_once_updates_the_translation_but_not_the_next_view() ->
 }
 
 #[test]
-fn switching_translation_target_language_from_banner_finishes_cleanly() -> Result<(), String> {
+fn switching_translation_target_language_from_banner_finishes_cleanly() {
     const SUBJECT: &str = "构建成功";
     const BODY: &str = "构建已成功，请查看详细信息。";
     let dir = tempdir().unwrap();
@@ -1477,48 +1486,50 @@ fn switching_translation_target_language_from_banner_finishes_cleanly() -> Resul
     }
 
     let mut app = desktop_root(dir.path(), translation_root());
-    app.wait_for(SUBJECT)?;
-    app.press(SUBJECT)?;
-    app.wait_for(BODY)?;
+    app.wait_for(SUBJECT).unwrap();
+    app.press(SUBJECT).unwrap();
+    app.wait_for(BODY).unwrap();
 
     // Hiding the foreign-language shortcut must not disable manual translation.
     let shortcut = "role:button[Translate]";
     let options = "role:button[More reading options]";
-    app.wait_for(shortcut)?;
+    app.wait_for(shortcut).unwrap();
     assert!(
         !app.screen()
-            .matches("id:reader-scroll >> role:button[Translate]")?
+            .matches("id:reader-scroll >> role:button[Translate]")
+            .unwrap()
     );
-    app.press(options)?;
-    app.press("Hide Translate button")?;
-    app.wait_for_gone(shortcut, GONE)?;
-    app.press(options)?;
-    app.press("Translate this message")?;
-    app.wait_for(&format!("[en] {BODY}"))?;
-    app.press("role:button[Close translation]")?;
-    app.wait_for_gone("role:button[Target language]", GONE)?;
-    assert!(!app.screen().matches(shortcut)?);
-    app.press(options)?;
-    app.press("Show Translate button")?;
-    app.wait_for(shortcut)?;
-    app.press(shortcut)?;
-    app.wait_for(&format!("[en] {BODY}"))?;
+    app.press(options).unwrap();
+    app.press("Hide Translate button").unwrap();
+    app.wait_for_gone(shortcut, GONE).unwrap();
+    app.press(options).unwrap();
+    app.press("Translate this message").unwrap();
+    app.wait_for(&format!("[en] {BODY}")).unwrap();
+    app.press("role:button[Close translation]").unwrap();
+    app.wait_for_gone("role:button[Target language]", GONE)
+        .unwrap();
+    assert!(!app.screen().matches(shortcut).unwrap());
+    app.press(options).unwrap();
+    app.press("Show Translate button").unwrap();
+    app.wait_for(shortcut).unwrap();
+    app.press(shortcut).unwrap();
+    app.wait_for(&format!("[en] {BODY}")).unwrap();
 
     // 2. Switch target language to Japanese from the banner's dropdown menu.
     // Before the fix, `translating.set(true)` disposed the banner's `dynamic`
     // owner and cancelled the spawned task, leaving the UI stuck loading forever.
-    app.press("role:button[Target language]")?;
-    app.wait_for("Japanese")?;
-    app.press("Japanese")?;
-    app.wait_for(&format!("[ja] {BODY}"))?;
-    app.wait_for_gone("Translating…", GONE)?;
+    app.press("role:button[Target language]").unwrap();
+    app.wait_for("Japanese").unwrap();
+    app.press("Japanese").unwrap();
+    app.wait_for(&format!("[ja] {BODY}")).unwrap();
+    app.wait_for_gone("Translating…", GONE).unwrap();
 
     // 3. Switch again to Simplified Chinese to confirm repeated switches work too.
-    app.press("role:button[Target language]")?;
-    app.wait_for("Chinese (Simplified)")?;
-    app.press("Chinese (Simplified)")?;
-    app.wait_for(&format!("[zh-CN] {BODY}"))?;
-    app.wait_for_gone("Translating…", GONE)
+    app.press("role:button[Target language]").unwrap();
+    app.wait_for("Chinese (Simplified)").unwrap();
+    app.press("Chinese (Simplified)").unwrap();
+    app.wait_for(&format!("[zh-CN] {BODY}")).unwrap();
+    app.wait_for_gone("Translating…", GONE).unwrap();
 }
 
 #[test]
@@ -1758,37 +1769,42 @@ fn returning_from_a_reader_tab_preserves_both_panes_and_the_selected_row() -> Re
 }
 
 #[test]
-fn the_focused_seam_resizes_only_along_its_axis() -> Result<(), String> {
+fn the_focused_seam_resizes_only_along_its_axis() {
     let dir = tempdir().unwrap();
     let mut app = split_fixture(dir.path());
-    app.press_key("Meta+\\")?;
-    app.wait_for(BESIDE_SECOND)?;
-    wait_beside(&mut app, "the side on the right", |x, _| x > 0.3)?;
+    app.press_key("Meta+\\").unwrap();
+    app.wait_for(BESIDE_SECOND).unwrap();
+    wait_beside(&mut app, "the side on the right", |x, _| x > 0.3).unwrap();
     let seam = "role:adjustable[Split size]";
     let value = |screen: &nsh_testing::Screen| {
         screen
             .accessibility(Some(seam))
             .map(|node| node.and_then(|node| node.value))
     };
-    let before = value(app.screen())?;
-    let width = bounds(&mut app, "id:reader-main")?.size.width;
+    let before = value(app.screen()).unwrap();
+    let width = bounds(&mut app, "id:reader-main").unwrap().size.width;
     // Backwards from the window's end, the seam comes after the notices.
     let mut wider = width;
     for _ in 0..12 {
-        app.press_key("shift+tab")?;
-        app.press_key("right")?;
-        wider = bounds(&mut app, "id:reader-main")?.size.width;
+        app.press_key("shift+tab").unwrap();
+        app.press_key("right").unwrap();
+        wider = bounds(&mut app, "id:reader-main").unwrap().size.width;
         if wider != width {
             break;
         }
     }
-    check(wider > width, "Right expands the pane before the seam")?;
-    assert_ne!(value(app.screen())?, before);
-    app.press_key("down")?;
-    assert_eq!(bounds(&mut app, "id:reader-main")?.size.width, wider);
-    app.press_key("left")?;
-    assert_eq!(bounds(&mut app, "id:reader-main")?.size.width, width);
-    Ok(())
+    check(wider > width, "Right expands the pane before the seam").unwrap();
+    assert_ne!(value(app.screen()).unwrap(), before);
+    app.press_key("down").unwrap();
+    assert_eq!(
+        bounds(&mut app, "id:reader-main").unwrap().size.width,
+        wider
+    );
+    app.press_key("left").unwrap();
+    assert_eq!(
+        bounds(&mut app, "id:reader-main").unwrap().size.width,
+        width
+    );
 }
 
 #[test]

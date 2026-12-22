@@ -194,6 +194,48 @@ fn a_forwarded_file_is_stored_from_the_servers_own_bytes() {
 }
 
 #[test]
+fn a_message_the_server_will_not_build_now_is_stored_as_text() {
+    let (fixture, account, smtp) = setup_burl();
+    report(&fixture, PartEncoding::Base64);
+    fixture
+        .server
+        .put_off(Some(|call| matches!(call, Call::AppendCatenated { .. })));
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let message = latest(&engine, MailboxRole::Inbox);
+    queue(&engine, forward_of(account, message));
+    until(&events, |event| {
+        matches!(event, Event::MessageSent { .. } | Event::OutboxChanged(_))
+            && outbox(&engine)
+                .iter()
+                .all(|item| matches!(item.state, OutboxState::Failed(_)))
+    });
+    assert!(outbox(&engine).is_empty(), "{:?}", outbox(&engine));
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    assert_eq!(url_sends(&smtp), 1);
+}
+
+#[test]
+fn a_url_the_server_will_not_authorize_now_leaves_the_message_to_go_as_text() {
+    let (fixture, account, smtp) = setup_burl();
+    fixture
+        .server
+        .put_off(Some(|call| matches!(call, Call::AuthorizeUrls(_))));
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(&engine, draft(account));
+    until(&events, |event| {
+        matches!(event, Event::MessageSent { .. } | Event::OutboxChanged(_))
+            && outbox(&engine)
+                .iter()
+                .all(|item| matches!(item.state, OutboxState::Failed(_)))
+    });
+    assert!(outbox(&engine).is_empty(), "{:?}", outbox(&engine));
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    assert_eq!(stored(&fixture), 1);
+    assert_eq!(wire_sends(&smtp), 1);
+    assert_eq!(url_sends(&smtp), 0);
+}
+
+#[test]
 fn a_file_the_server_stores_in_another_encoding_goes_as_text() {
     let (fixture, account, smtp) = setup_burl();
     // The server holds the file as quoted-printable: its bytes under a
@@ -454,7 +496,13 @@ fn a_held_send_is_stored_and_submitted_by_url_only_after_its_hold() {
         .unwrap();
     let id = outbox(&engine).first().unwrap().id;
     sync(&engine, &events, account);
-    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: UNTIL });
+    assert_eq!(
+        phase(&fixture, id),
+        OutboxPhase::LocalHold {
+            until: UNTIL,
+            limited: 0
+        }
+    );
     // Held on this device: nothing is stored or submitted yet.
     assert_eq!(stored(&fixture), 0);
     assert_eq!(url_sends(&smtp), 0);

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    RemoteReceipt, SearchHits, ServerIdentity, ServerRule, SieveSession, StoreFeatures,
-    StoreSession, SubmissionStatus,
+    BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, Lookup, RemoteEdit, RemoteError,
+    RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, ServerIdentity, ServerRule, SieveSession,
+    StoreFeatures, StoreSession, SubmissionStatus,
 };
 use fluxmail_proto::{
     AclEntry, AclRights, Identity, IdentityFields, JmapAccount, MailboxRole, MessageBody,
@@ -63,6 +63,10 @@ impl StoreSession for JmapSession {
         self.older(folder, oldest, count)
     }
 
+    fn items(&mut self, folder: &str, ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
+        self.items(folder, ids)
+    }
+
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
         self.thread(id)
     }
@@ -96,10 +100,7 @@ impl StoreSession for JmapSession {
         self.download_part_range(part, offset, length)
     }
 
-    fn set_flags(
-        &mut self,
-        changes: &[(String, MessageFlags, Vec<String>)],
-    ) -> Result<(), RemoteError> {
+    fn set_flags(&mut self, changes: &[RemoteEdit]) -> Result<(), RemoteError> {
         self.set_flags(changes)
     }
 
@@ -128,8 +129,8 @@ impl StoreSession for JmapSession {
         self.copy_items(ids, to)
     }
 
-    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
-        self.destroy(ids)
+    fn destroy(&mut self, ids: &[String], folder: &str) -> Result<Vec<String>, RemoteError> {
+        self.destroy_in(ids, folder)
     }
 
     fn create_folder(
@@ -188,6 +189,15 @@ impl StoreSession for JmapSession {
         self.submit(raw, envelope, sent_folder)
     }
 
+    fn submit_unfiled(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        staging: &str,
+    ) -> Result<(), RemoteError> {
+        self.submit_unfiled(raw, envelope, staging)
+    }
+
     fn submit_replacing(
         &mut self,
         raw: &[u8],
@@ -210,6 +220,10 @@ impl StoreSession for JmapSession {
         seconds: u32,
     ) -> Result<(String, SubmissionStatus), RemoteError> {
         self.submit_delayed(raw, envelope, sent_folder, seconds)
+    }
+
+    fn find_submissions(&mut self, message_id: &str) -> Result<Vec<String>, RemoteError> {
+        self.find_submissions(message_id)
     }
 
     fn submission_status(&mut self, id: &str) -> Result<SubmissionStatus, RemoteError> {

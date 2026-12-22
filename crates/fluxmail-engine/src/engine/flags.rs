@@ -174,8 +174,8 @@ impl Engine {
         }
         ensure_rights(&*storage, [id], Needs::Write)?;
         let settings = account_settings(&*storage, account)?;
-        let queued = driver::placement(&settings) != Placement::Local
-            && !ops::is_placeholder(&stored.remote);
+        let remote = driver::placement(&settings) != Placement::Local;
+        let queued = remote && !ops::is_placeholder(&stored.remote);
         if queued {
             let op = if driver::parent_by_id(&settings) {
                 // The messages unread here, which the server may date after
@@ -188,27 +188,40 @@ impl Engine {
                     .collect();
                 Some(Op::StoreMarkRead { mailbox: id, known })
             } else {
-                // What the server holds now: the newest message stored, or
-                // what the last status said it would number next. Mail that
-                // arrives later stays unread.
-                let newest = storage
-                    .newest_refs(id, 1)?
-                    .first()
-                    .map(|message| message.uid);
-                let announced = stored
-                    .status
-                    .and_then(|status| status.uid_next)
-                    .map(|next| next.saturating_sub(1));
-                newest
-                    .max(announced)
-                    .filter(|&up_to| up_to > 0)
-                    .map(|up_to| Op::MarkRead { mailbox: id, up_to })
+                // What the server holds now. Mail that arrives later stays
+                // unread.
+                ops::numbered(&*storage, &stored)?.map(|(uid_validity, up_to)| Op::MarkRead {
+                    mailbox: id,
+                    up_to,
+                    uid_validity: Some(uid_validity),
+                })
             };
             if let Some(op) = op {
                 op.enqueue(&mut storage, account, self.shared.clock.now())?;
             }
         }
-        let changed = storage.mark_mailbox_read(id)?;
+        let mut changed = Vec::new();
+        if remote {
+            // Messages on their way to the folder get uids the operation
+            // does not cover: each takes its own flag along.
+            let arriving = ops::arriving(&*storage, account, id)?;
+            let unread: Vec<(MessageId, MessageFlags)> = storage
+                .summaries(&arriving)?
+                .into_iter()
+                .filter(|message| message.mailbox == id && !message.flags.seen)
+                .map(|message| {
+                    let read = MessageFlags {
+                        seen: true,
+                        ..message.flags
+                    };
+                    (message.id, read)
+                })
+                .collect();
+            if !unread.is_empty() {
+                changed = storage.set_flags(&unread, true)?;
+            }
+        }
+        changed.extend(storage.mark_mailbox_read(id)?);
         if !changed.is_empty() {
             storage.publish(Event::MessagesUpserted(changed));
         }
@@ -304,7 +317,6 @@ fn apply_flags(
 ) -> Result<(), Error> {
     let mut flags = Vec::new();
     let mut keywords = Vec::new();
-    let mut removed_keywords = Vec::new();
     let mut reads = Vec::new();
     let edits_keywords = !change.add_keywords.is_empty() || !change.remove_keywords.is_empty();
     let mut keyword_rules = BTreeMap::new();
@@ -337,18 +349,6 @@ fn apply_flags(
             if let Some(rules) = rules {
                 let keywords_after = rules.apply(change, &keywords_before);
                 if keywords_after != keywords_before {
-                    let gone: Vec<String> = keywords_before
-                        .iter()
-                        .filter(|keyword| {
-                            !keywords_after
-                                .iter()
-                                .any(|kept| kept.eq_ignore_ascii_case(keyword))
-                        })
-                        .cloned()
-                        .collect();
-                    if !gone.is_empty() {
-                        removed_keywords.push((id, gone));
-                    }
                     keywords.push((id, keywords_after));
                 }
             }
@@ -372,9 +372,6 @@ fn apply_flags(
         for summary in storage.set_keywords(&keywords, true)? {
             upsert(&mut applied.messages, summary);
         }
-    }
-    if !removed_keywords.is_empty() {
-        storage.record_keyword_removals(&removed_keywords)?;
     }
     for moved in reads {
         applied.changed.insert(moved.account);

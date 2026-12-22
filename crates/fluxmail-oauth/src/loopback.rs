@@ -14,15 +14,15 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU16;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use fluxmail_engine::{AuthError, AuthErrorKind, Interrupt};
 
-use crate::redirect;
+use crate::redirect::{self, NoCode};
 
 /// The most a request's head may take before the listener gives up on it.
 const MAX_HEAD: usize = 8 * 1024;
@@ -36,6 +36,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long waking the listener may take to connect.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long closing waits for the listener to let go of its port: longer than
+/// a silent connection can hold it up ([`IO_TIMEOUT`]).
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What reaches the sign-in from the listener thread or an interrupt.
 enum Event {
@@ -63,17 +67,37 @@ struct Shared {
     cancelled: AtomicBool,
     /// Where the listener listens; `None` when there is no listener.
     addr: Option<SocketAddr>,
+    /// The listener's port is free again.
+    released: Mutex<bool>,
+    release: Condvar,
     events: Sender<Event>,
 }
 
 impl Shared {
-    /// Ends the listener thread: it blocks in `accept`, so a connection to
-    /// its own port wakes it. Failing to connect means it already ended.
+    /// Ends the listener thread and waits until its port is free, as the next
+    /// sign-in may need the same one. The thread blocks in `accept`, so a
+    /// connection to its own port wakes it.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(addr) = self.addr {
-            drop(TcpStream::connect_timeout(&addr, WAKE_TIMEOUT));
+        let Some(addr) = self.addr else {
+            return;
+        };
+        // Once released, the port may be another sign-in's.
+        if *self.released.lock().unwrap_or_else(PoisonError::into_inner) {
+            return;
         }
+        drop(TcpStream::connect_timeout(&addr, WAKE_TIMEOUT));
+        let released = self.released.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.release
+                .wait_timeout_while(released, RELEASE_TIMEOUT, |released| !*released),
+        );
+    }
+
+    /// The listener is gone.
+    fn mark_released(&self) {
+        *self.released.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.release.notify_all();
     }
 }
 
@@ -120,8 +144,15 @@ impl Loopback {
         // Detached: the thread ends with the first answer or `close`.
         thread::Builder::new()
             .name("fluxmail-oauth-loopback".to_owned())
-            .spawn(move || serve(&listener, &state, &server))
-            .map_err(|error| local(format!("cannot start the loopback listener: {error}")))?;
+            .spawn(move || {
+                serve(&listener, &state, &server);
+                drop(listener);
+                server.mark_released();
+            })
+            .map_err(|error| {
+                loopback.shared.mark_released();
+                local(format!("cannot start the loopback listener: {error}"))
+            })?;
         Ok((loopback, addr))
     }
 
@@ -138,6 +169,8 @@ impl Loopback {
                 closed: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
                 addr,
+                released: Mutex::new(false),
+                release: Condvar::new(),
                 events,
             }),
             events: receiver,
@@ -230,7 +263,7 @@ fn serve(listener: &TcpListener, state: &str, shared: &Shared) {
                 return;
             }
         };
-        if let Some(answer) = handle(stream, state) {
+        if let Some(answer) = handle(stream, state, shared) {
             drop(shared.events.send(Event::Answer(answer)));
             return;
         }
@@ -239,11 +272,16 @@ fn serve(listener: &TcpListener, state: &str, shared: &Shared) {
 
 /// Reads one request. `Some` when it was the redirect, with what it
 /// carried; `None` for anything else (a favicon fetch, a stray request, a
-/// silent speculative connection), which is answered and left behind.
-fn handle(mut stream: TcpStream, state: &str) -> Option<Result<String, AuthError>> {
+/// silent speculative connection, the redirect of an earlier sign-in whose
+/// page was still open), which is answered and left behind.
+fn handle(
+    mut stream: TcpStream,
+    state: &str,
+    shared: &Shared,
+) -> Option<Result<String, AuthError>> {
     stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-    let head = read_head(&mut stream)?;
+    let head = read_head(&mut stream, shared)?;
     let request_line = head.lines().next()?;
     let mut words = request_line.split(' ');
     let method = words.next()?;
@@ -277,33 +315,49 @@ fn handle(mut stream: TcpStream, state: &str) -> Option<Result<String, AuthError
         );
         return None;
     }
-    let answer = redirect::authorization_code(query, state);
-    match &answer {
-        Ok(_) => respond(
-            &mut stream,
-            "200 OK",
-            "",
-            &message("You can close this window."),
-        ),
-        Err(_) => respond(
-            &mut stream,
-            "400 Bad Request",
-            "",
-            &message(
-                "Sign-in did not complete. You can close this window and try again in FluxMail.",
-            ),
-        ),
+    match redirect::authorization_code(query, state) {
+        Ok(code) => {
+            respond(
+                &mut stream,
+                "200 OK",
+                "",
+                &message("You can close this window."),
+            );
+            Some(Ok(code))
+        }
+        Err(NoCode::Refused(error)) => {
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                "",
+                &message(
+                    "Sign-in did not complete. You can close this window and try again in FluxMail.",
+                ),
+            );
+            Some(Err(error))
+        }
+        Err(NoCode::Unrelated(error)) => {
+            log::debug!("loopback: {error}");
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                "",
+                &message("This page does not belong to the current sign-in."),
+            );
+            None
+        }
     }
-    Some(answer)
 }
 
-/// The request line and headers, up to the blank line that ends them.
-fn read_head(stream: &mut TcpStream) -> Option<String> {
+/// The request line and headers, up to the blank line that ends them. `None`
+/// as well once the listener must end: a client that sends a byte at a time
+/// would hold it up otherwise.
+fn read_head(stream: &mut TcpStream, shared: &Shared) -> Option<String> {
     let mut head = Vec::new();
     let mut chunk = [0_u8; 1024];
     loop {
         let read = stream.read(&mut chunk).ok()?;
-        if read == 0 {
+        if read == 0 || shared.closed.load(Ordering::Acquire) {
             return None;
         }
         head.extend_from_slice(chunk.get(..read)?);

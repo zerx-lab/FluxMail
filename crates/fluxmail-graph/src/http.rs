@@ -412,12 +412,16 @@ impl Http {
             Some(page) => format!("{IMMUTABLE_IDS}, odata.maxpagesize={page}"),
             None => IMMUTABLE_IDS.to_owned(),
         };
+        let posts = method == Method::POST;
         let builder = Request::builder()
             .method(method)
             .uri(url)
             .header("Authorization", &self.authorization)
             .header("Prefer", prefer);
         let reply = match body {
+            // Graph requires `Content-Length: 0` of a POST without a body;
+            // for `()` an empty chunked one would be sent.
+            Body::Empty if posts => self.run(builder, [].as_slice())?,
             Body::Empty => self.run(builder, ())?,
             Body::Json(json) => {
                 let bytes = serde_json::to_vec(json)

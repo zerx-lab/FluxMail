@@ -41,6 +41,40 @@ pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Unsupported, message)
 }
 
+/// The server was asked to send a message and gave no answer that tells
+/// whether it did: a [`RemoteErrorKind::Unreachable`] error, as when the
+/// connection breaks. Never a refusal, which would make sending again safe.
+pub(crate) fn unsettled(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unreachable, message)
+}
+
+/// The failure of a step before the request that sends a message. Nothing
+/// went out, so a connection that broke there leaves nothing open: the send
+/// may simply be tried again later.
+pub(crate) fn unsent(mut error: RemoteError) -> RemoteError {
+    if error.kind == RemoteErrorKind::Unreachable {
+        error.kind = RemoteErrorKind::Deferred;
+    }
+    error
+}
+
+/// What the error type `kind` of a method call (RFC 8620 §3.6.2) or of one
+/// object of a `/set` (§5.3) means for the request.
+fn error_kind(kind: &str) -> RemoteErrorKind {
+    match kind {
+        // The server changed nothing, and may take the same call later.
+        "serverUnavailable" | "serverFail" => RemoteErrorKind::Deferred,
+        // Some of the changes were made, and the server does not say which:
+        // as open as after a lost connection.
+        "serverPartialFail" => RemoteErrorKind::Unreachable,
+        "rateLimit" => RemoteErrorKind::RateLimited,
+        "overQuota" => RemoteErrorKind::OverQuota,
+        "forbidden" | "accountReadOnly" => RemoteErrorKind::Denied,
+        "tooLarge" => RemoteErrorKind::InvalidInput,
+        _ => RemoteErrorKind::Protocol,
+    }
+}
+
 /// Serde helper: a property the server may send as `null` where the type's
 /// default is meant (`created`, `destroyed`, `keywords`, …).
 pub(crate) fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -217,6 +251,23 @@ impl Reply {
         self.get(call)
             .map_err(|error| error.into_remote(call.method))
     }
+
+    /// Like [`require`](Self::require), for a call that sends a message:
+    /// without a readable answer it is open whether the message went out.
+    pub(crate) fn require_sending<T: DeserializeOwned>(
+        &self,
+        call: &CallId,
+    ) -> Result<T, RemoteError> {
+        self.get(call).map_err(|error| {
+            let answered = matches!(error, CallError::Method { .. });
+            let error = error.into_remote(call.method);
+            if answered {
+                error
+            } else {
+                unsettled(error.message)
+            }
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -249,14 +300,13 @@ impl CallError {
 
     pub(crate) fn into_remote(self, method: &str) -> RemoteError {
         match self {
-            Self::Method {
-                kind,
-                description: Some(description),
-            } => protocol(format!("{method} failed: {kind}: {description}")),
-            Self::Method {
-                kind,
-                description: None,
-            } => protocol(format!("{method} failed: {kind}")),
+            Self::Method { kind, description } => {
+                let message = match description {
+                    Some(description) => format!("{method} failed: {kind}: {description}"),
+                    None => format!("{method} failed: {kind}"),
+                };
+                RemoteError::new(error_kind(&kind), message)
+            }
             Self::Missing => protocol(format!("the server left {method} unanswered")),
             Self::Decode(error) => protocol(format!("malformed {method} response: {error}")),
         }
@@ -282,6 +332,19 @@ pub(crate) struct QueryResult {
     /// Set when the server applied a smaller limit than asked for.
     #[serde(default)]
     pub(crate) limit: Option<u64>,
+}
+
+impl QueryResult {
+    /// Whether nothing follows this page, which was asked for `limit` ids.
+    /// A full one may be followed by more, also when it is the server that
+    /// capped the limit.
+    pub(crate) fn is_last(&self, limit: usize) -> bool {
+        let effective = self
+            .limit
+            .and_then(|cap| usize::try_from(cap).ok())
+            .map_or(limit, |cap| cap.min(limit));
+        self.ids.is_empty() || self.ids.len() < effective
+    }
 }
 
 /// A `/changes` response (RFC 8620 §5.2).
@@ -354,10 +417,11 @@ pub(crate) struct SetError {
 impl SetError {
     /// `what` said in words: `kind` and the server's description.
     pub(crate) fn describe(&self, what: &str) -> RemoteError {
-        match &self.description {
-            Some(description) => protocol(format!("{what}: {}: {description}", self.kind)),
-            None => protocol(format!("{what}: {}", self.kind)),
-        }
+        let message = match &self.description {
+            Some(description) => format!("{what}: {}: {description}", self.kind),
+            None => format!("{what}: {}", self.kind),
+        };
+        RemoteError::new(error_kind(&self.kind), message)
     }
 }
 

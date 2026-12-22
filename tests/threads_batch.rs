@@ -577,7 +577,7 @@ fn conversation_rows_never_shorten_the_reader_as_they_lay_out() -> Result<(), St
 }
 
 #[test]
-fn old_sender_mail_keeps_inbox_order_and_starts_at_the_top() -> Result<(), String> {
+fn old_sender_mail_keeps_inbox_order_and_starts_at_the_top() {
     let dir = tempdir().unwrap();
     {
         let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
@@ -599,37 +599,42 @@ fn old_sender_mail_keeps_inbox_order_and_starts_at_the_top() -> Result<(), Strin
     let title = "id:pane-reader >> role:header[Mail 65]";
     let first = "id:mail-sender-history >> role:button[Mail 64]";
     let old = "id:mail-sender-history >> role:button[Mail 1]";
-    app.wait_for(first)?;
-    let before = app.screen().layout(top)?.unwrap().bounds;
+    app.wait_for(first).unwrap();
+    let before = app.screen().layout(top).unwrap().unwrap().bounds;
     let header_inset = |app: &Headless, title: &str| -> Result<_, String> {
         let scroll = app.screen().layout("id:reader-scroll")?.unwrap();
         let header = app.screen().layout(title)?.unwrap();
         Ok(header.bounds.origin.y - scroll.bounds.origin.y)
     };
-    let inset = header_inset(&app, title)?;
-    app.press("id:mail-sender-history >> role:button[Show all]")?;
+    let inset = header_inset(&app, title).unwrap();
+    app.press("id:mail-sender-history >> role:button[Show all]")
+        .unwrap();
     let more = "id:mail-sender-history >> role:button[Load more]";
-    app.wait_for(more)?;
-    app.scroll(more, px(5000.0))?;
-    app.press(more)?;
-    app.wait_for(old)?;
-    app.scroll(old, px(5000.0))?;
-    app.press(old)?;
-    app.wait_for("Report 1.")?;
-    assert_eq!(app.screen().layout(top)?.unwrap().bounds, before);
-    assert!(!app.screen().matches("id:pane-mailbox >> text:Mail 1")?);
+    app.wait_for(more).unwrap();
+    app.scroll(more, px(5000.0)).unwrap();
+    app.press(more).unwrap();
+    app.wait_for(old).unwrap();
+    app.scroll(old, px(5000.0)).unwrap();
+    app.press(old).unwrap();
+    app.wait_for("Report 1.").unwrap();
+    assert_eq!(app.screen().layout(top).unwrap().unwrap().bounds, before);
+    assert!(
+        !app.screen()
+            .matches("id:pane-mailbox >> text:Mail 1")
+            .unwrap()
+    );
     let next_title = "id:pane-reader >> role:header[Mail 1]";
-    assert_eq!(header_inset(&app, next_title)?, inset);
-    app.wait_for("id:mail-sender-history >> role:button[Mail 65]")?;
-    assert_eq!(header_inset(&app, next_title)?, inset);
-    app.press("id:pane-mailbox >> text:Mail 64")?;
-    app.wait_for("Report 64.")?;
-    assert_eq!(app.screen().layout(top)?.unwrap().bounds, before);
-    Ok(())
+    assert_eq!(header_inset(&app, next_title).unwrap(), inset);
+    app.wait_for("id:mail-sender-history >> role:button[Mail 65]")
+        .unwrap();
+    assert_eq!(header_inset(&app, next_title).unwrap(), inset);
+    app.press("id:pane-mailbox >> text:Mail 64").unwrap();
+    app.wait_for("Report 64.").unwrap();
+    assert_eq!(app.screen().layout(top).unwrap().unwrap().bounds, before);
 }
 
 #[test]
-fn desktop_modified_clicks_toggle_and_extend_from_a_stable_anchor() -> Result<(), String> {
+fn desktop_modified_clicks_toggle_and_extend_from_a_stable_anchor() {
     let dir = tempdir().unwrap();
     {
         let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
@@ -652,89 +657,90 @@ fn desktop_modified_clicks_toggle_and_extend_from_a_stable_anchor() -> Result<()
     }
     let mut app = desktop(dir.path());
     let row = |n| format!("id:pane-mailbox >> text:Survey {n}");
-    app.wait_for(&row(1))?;
-    app.press(&row(2))?;
-    app.wait_for("Result 2.")?;
+    app.wait_for(&row(1)).unwrap();
+    app.press(&row(2)).unwrap();
+    app.wait_for("Result 2.").unwrap();
     for (keys, n, count) in [
         ("shift", 5, 4),
         ("shift", 3, 2),
         ("cmd", 5, 3),
         ("ctrl", 3, 2),
     ] {
-        app.hold_keys(keys, true)?;
-        app.press(&row(n))?;
-        app.hold_keys(keys, false)?;
-        app.wait_for(&format!("text:{count} selected"))?;
+        app.hold_keys(keys, true).unwrap();
+        app.press(&row(n)).unwrap();
+        app.hold_keys(keys, false).unwrap();
+        app.wait_for(&format!("text:{count} selected")).unwrap();
         assert!(app.shows("Result 2."));
     }
     app.press("id:pane-mailbox >> role:button[Star]").unwrap();
-    app.wait_for("role:button[Starred 2]")?;
-    app.press("role:button[Starred 2]")?;
-    app.wait_for(&row(2))?;
-    assert!(app.screen().matches(&row(5))?);
-    assert!(!app.screen().matches(&row(3))?);
-    Ok(())
+    app.wait_for("role:button[Starred 2]").unwrap();
+    app.press("role:button[Starred 2]").unwrap();
+    app.wait_for(&row(2)).unwrap();
+    assert!(app.screen().matches(&row(5)).unwrap());
+    assert!(!app.screen().matches(&row(3)).unwrap());
 }
 
 #[test]
-fn dragging_across_mail_rows_selects_in_both_directions_without_opening() -> Result<(), String> {
+fn dragging_across_mail_rows_selects_in_both_directions_without_opening() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
     let mut app = desktop(dir.path());
     wait_for_inbox(&mut app);
-    app.wait_for("Results from night two.")?;
+    app.wait_for("Results from night two.").unwrap();
     let upper = "id:pane-mailbox >> text:Second survey";
     let lower = "id:pane-mailbox >> text:First survey";
     for (from, to) in [(upper, lower), (lower, upper)] {
-        let start = app.screen().layout(from)?.unwrap().bounds.center();
-        let end = app.screen().layout(to)?.unwrap().bounds.center();
+        let start = app.screen().layout(from).unwrap().unwrap().bounds.center();
+        let end = app.screen().layout(to).unwrap().unwrap().bounds.center();
         app.drag_and_hold(
             from,
             point(px(35.0), end.y - start.y),
             DragOptions::default(),
-        )?;
-        app.wait_for("id:selection-box")?;
-        app.drop_held()?;
-        app.wait_for("text:2 selected")?;
-        assert!(!app.screen().matches("id:selection-box")?);
+        )
+        .unwrap();
+        app.wait_for("id:selection-box").unwrap();
+        app.drop_held().unwrap();
+        app.wait_for("text:2 selected").unwrap();
+        assert!(!app.screen().matches("id:selection-box").unwrap());
         assert!(app.shows("Results from night two."));
-        app.press_key("escape")?;
-        app.wait_for(SELECT)?;
+        app.press_key("escape").unwrap();
+        app.wait_for(SELECT).unwrap();
     }
-    Ok(())
 }
 
 #[test]
-fn batch_actions_keep_done_right_aligned_and_preserve_mixed_choices() -> Result<(), String> {
+fn batch_actions_keep_done_right_aligned_and_preserve_mixed_choices() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
     let mut app = desktop(dir.path());
     wait_for_inbox(&mut app);
-    app.press(SELECT)?;
-    let done = app.screen().layout(DONE)?.unwrap().bounds;
-    let select = app.screen().layout(SELECT_ALL)?.unwrap().bounds;
+    app.press(SELECT).unwrap();
+    let done = app.screen().layout(DONE).unwrap().unwrap().bounds;
+    let select = app.screen().layout(SELECT_ALL).unwrap().unwrap().bounds;
     assert_eq!(done.center().y, select.center().y);
     assert!(done.left() > select.right());
-    app.press(SELECT_ALL)?;
-    app.wait_for(DESELECT_ALL)?;
-    assert_eq!(app.screen().layout(DONE)?.unwrap().bounds, done);
-    app.press(DESELECT_ALL)?;
-    app.wait_for("text:0 selected")?;
-    assert!(!app.screen().matches(ACTIONS)?);
-    app.press("role:checkbox[/First survey/]")?;
-    app.press("id:pane-mailbox >> role:button[Star]")?;
-    app.wait_for("role:button[Starred 1]")?;
+    app.press(SELECT_ALL).unwrap();
+    app.wait_for(DESELECT_ALL).unwrap();
+    assert_eq!(app.screen().layout(DONE).unwrap().unwrap().bounds, done);
+    app.press(DESELECT_ALL).unwrap();
+    app.wait_for("text:0 selected").unwrap();
+    assert!(!app.screen().matches(ACTIONS).unwrap());
+    app.press("role:checkbox[/First survey/]").unwrap();
+    app.press("id:pane-mailbox >> role:button[Star]").unwrap();
+    app.wait_for("role:button[Starred 1]").unwrap();
     select_both(&mut app);
     assert!(
         app.screen()
-            .matches("id:pane-mailbox >> role:button[Star]")?
+            .matches("id:pane-mailbox >> role:button[Star]")
+            .unwrap()
     );
     choose(&mut app, "Unstar");
-    app.wait_for(SELECT)?;
-    app.wait_for_gone("role:button[Starred 1]", Duration::from_secs(3))?;
-    app.press(SELECT)?;
-    app.press(DONE)?;
-    app.wait_for(SELECT)
+    app.wait_for(SELECT).unwrap();
+    app.wait_for_gone("role:button[Starred 1]", Duration::from_secs(3))
+        .unwrap();
+    app.press(SELECT).unwrap();
+    app.press(DONE).unwrap();
+    app.wait_for(SELECT).unwrap();
 }
 
 #[test]

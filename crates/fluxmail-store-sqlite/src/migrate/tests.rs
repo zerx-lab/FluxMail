@@ -929,6 +929,38 @@ fn adding_the_mailbox_size_keeps_stored_mailboxes_with_an_unknown_size() {
 }
 
 #[test]
+fn mailboxes_synced_before_their_history_was_tracked_have_all_older_mail_read_again() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == IMAP_CONTINUITY_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+         INSERT INTO mailboxes (id, account_id, remote, path, role, uid_validity, has_older,
+                                status_uid_validity, status_uid_next, status_exists, status_unseen)
+            VALUES (1, 1, 'INBOX', '[\"INBOX\"]', 'inbox', 7, 0, 7, 900, 40, 1),
+                   (2, 1, 'Empty', '[\"Empty\"]', 'other', 7, 0, 7, NULL, 0, 0),
+                   (3, 1, 'New', '[\"New\"]', 'other', NULL, 0, NULL, NULL, NULL, NULL);",
+    )
+    .unwrap();
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+
+    let read: Vec<(Option<u32>, bool)> = db
+        .prepare("SELECT history_from, has_older FROM mailboxes ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // A stored message may have been found alone, so no stored uid says how
+    // far back the mailbox was read.
+    assert_eq!(read, [(Some(900), true), (Some(1), false), (None, false)]);
+}
+
+#[test]
 fn adding_the_focused_column_keeps_stored_messages_unclassified() {
     let step = MIGRATIONS
         .iter()

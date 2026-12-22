@@ -120,15 +120,6 @@ fn apply_keywords(keywords: &mut Vec<String>, add: &[String], remove: &[String])
     }
 }
 
-/// The keywords present before a change that the change removed.
-fn removed_from(before: &[String], after: &[String]) -> Vec<String> {
-    before
-        .iter()
-        .filter(|keyword| !after.iter().any(|kept| kept.eq_ignore_ascii_case(keyword)))
-        .cloned()
-        .collect()
-}
-
 /// Whether the account may change keywords in `mailbox`. Unknown rights mean
 /// the server decides; known read-only rights leave the value local only.
 fn can_change_keywords(storage: &dyn Storage, mailbox: MailboxId) -> Result<bool, Error> {
@@ -201,7 +192,6 @@ impl Engine {
                     storage.set_message_tags(&local_changes)?;
                 }
                 let mut keyword_changes = Vec::new();
-                let mut removals = Vec::new();
                 let mut rules_cache = BTreeMap::new();
                 for summary in affected.values() {
                     if !can_change_keywords(&*storage, summary.mailbox)? {
@@ -222,19 +212,12 @@ impl Engine {
                         .collect();
                     apply_keywords(&mut keywords, &add, &remove);
                     if keywords != before {
-                        let gone = removed_from(&before, &keywords);
-                        if !gone.is_empty() {
-                            removals.push((summary.id, gone));
-                        }
                         keyword_changes.push((summary.id, keywords));
                         changed_accounts.insert(summary.account);
                     }
                 }
                 if !keyword_changes.is_empty() {
                     storage.set_keywords(&keyword_changes, true)?;
-                }
-                if !removals.is_empty() {
-                    storage.record_keyword_removals(&removals)?;
                 }
             }
             announce(&storage)?;
@@ -265,7 +248,6 @@ impl Engine {
                 return Err(Error::TagNotFound(id));
             };
             let mut keyword_changes = Vec::new();
-            let mut removals = Vec::new();
             let mut rules_cache = BTreeMap::new();
             for summary in affected.values() {
                 if !can_change_keywords(&*storage, summary.mailbox)? {
@@ -279,19 +261,12 @@ impl Engine {
                 let before = keywords.clone();
                 apply_keywords(&mut keywords, &[], std::slice::from_ref(&removed.name));
                 if keywords != before {
-                    let gone = removed_from(&before, &keywords);
-                    if !gone.is_empty() {
-                        removals.push((summary.id, gone));
-                    }
                     keyword_changes.push((summary.id, keywords));
                     changed_accounts.insert(summary.account);
                 }
             }
             if !keyword_changes.is_empty() {
                 storage.set_keywords(&keyword_changes, true)?;
-            }
-            if !removals.is_empty() {
-                storage.record_keyword_removals(&removals)?;
             }
             let mut ids: Vec<MessageId> = affected.keys().copied().collect();
             ids.sort_unstable();
@@ -383,7 +358,6 @@ impl Engine {
             storage.set_message_tags(&tag_changes)?;
 
             let mut keyword_changes = Vec::new();
-            let mut removals = Vec::new();
             let mut rules_cache = BTreeMap::new();
             for message in &placed {
                 if !before_by_id.contains_key(&message.id) {
@@ -407,10 +381,6 @@ impl Engine {
                 let mut keywords = before_keywords.clone();
                 apply_keywords(&mut keywords, &add_names, &remove_names);
                 if keywords != before_keywords {
-                    let gone = removed_from(&before_keywords, &keywords);
-                    if !gone.is_empty() {
-                        removals.push((message.id, gone));
-                    }
                     keyword_changes.push((message.id, keywords));
                     changed_ids.insert(message.id);
                     changed_accounts.insert(message.location.account);
@@ -418,9 +388,6 @@ impl Engine {
             }
             if !keyword_changes.is_empty() {
                 storage.set_keywords(&keyword_changes, true)?;
-            }
-            if !removals.is_empty() {
-                storage.record_keyword_removals(&removals)?;
             }
             if !changed_ids.is_empty() {
                 let changed: Vec<MessageSummary> = storage

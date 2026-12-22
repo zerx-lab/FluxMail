@@ -1,14 +1,14 @@
 //! Shared driver for stores that address messages by opaque server id.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary};
 
-use super::{Between, Driver, Listen, Placement, Reply, Request, Scope, Serve};
+use super::{Between, Driver, Listen, Placement, Reply, Request, Scope, Serve, folders_are_labels};
 use crate::ops::{self, Op};
 use crate::shared::{Ctx, Locked, Signals};
-use crate::{Error, RemoteError, RemoteErrorKind, Storage, StoreSession, StoredMailbox};
+use crate::{Error, OpId, RemoteError, RemoteErrorKind, Storage, StoreSession, StoredMailbox};
 
 mod content;
 mod replay;
@@ -22,6 +22,18 @@ pub(super) struct StoreDriver {
     listen: Option<Listen>,
     /// Folders still due in a full round interrupted by the server's quota.
     remaining: Option<HashSet<MailboxId>>,
+    /// The listing of a folder to empty, interrupted likewise.
+    emptying: Option<Emptying>,
+    /// What [`Driver::take_refusal`] returns.
+    deferred: Option<RemoteError>,
+}
+
+/// How far the listing of a folder that `op` empties has come.
+struct Emptying {
+    op: OpId,
+    ids: BTreeSet<String>,
+    /// The token of the page to list next; `None` before the first.
+    page: Option<String>,
 }
 
 struct Active<'a>(&'a Signals);
@@ -43,6 +55,8 @@ impl StoreDriver {
             placement,
             listen,
             remaining: None,
+            emptying: None,
+            deferred: None,
         }
     }
 }
@@ -70,14 +84,18 @@ impl Driver for StoreDriver {
             .set_session_interrupt(self.session.interrupter());
         let _active = Active(ctx.signals);
         self.session.begin_sync_round();
+        self.deferred = None;
         let mut round = Round {
             driver: self,
             ctx,
             between,
             refusal: None,
+            deferred: None,
             copy_conflict: None,
+            marking: HashSet::new(),
             repair: HashSet::new(),
             relist: false,
+            stop_asking: false,
         };
         if round.replay()?.is_break() || round.push_flags()?.is_break() {
             return Ok(());
@@ -112,6 +130,7 @@ impl Driver for StoreDriver {
         let pending = full.then(|| round.driver.remaining.take()).flatten();
         let mut mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?.into_iter();
         let mut last_scope = None;
+        let mut synced = Vec::new();
         loop {
             let preferred = ctx.shared.preferred_scope();
             if preferred != last_scope {
@@ -141,13 +160,7 @@ impl Driver for StoreDriver {
                 continue;
             }
             match round.sync_folder(stored) {
-                Err(Error::Remote(error))
-                    if full
-                        && matches!(
-                            error.kind,
-                            RemoteErrorKind::RateLimited | RemoteErrorKind::Paced
-                        ) =>
-                {
+                Err(Error::Remote(error)) if full && throttled(&error) => {
                     let mut remaining: HashSet<_> = mailboxes
                         .map(|folder| folder.mailbox.id)
                         .filter(|id| {
@@ -160,17 +173,28 @@ impl Driver for StoreDriver {
                     return Err(error.into());
                 }
                 Ok(ControlFlow::Break(())) => return Ok(()),
-                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Continue(())) => synced.push(id),
                 Err(error) => return Err(error),
+            }
+        }
+        // Once the new mail of every folder is in.
+        for id in synced {
+            if round.check_unlisted(id)?.is_break() {
+                return Ok(());
             }
         }
         if let Some(id) = round.copy_conflict {
             return Err(Error::CopyOutcomeUnknown(id));
         }
-        round
-            .refusal
-            .take()
-            .map_or(Ok(()), |error| Err(error.into()))
+        if let Some(error) = round.refusal.take() {
+            return Err(error.into());
+        }
+        round.driver.deferred = round.deferred.take();
+        Ok(())
+    }
+
+    fn take_refusal(&mut self) -> Option<RemoteError> {
+        self.deferred.take()
     }
 
     fn listener(&self) -> Option<Listen> {
@@ -184,6 +208,10 @@ impl Driver for StoreDriver {
     fn take_alerts(&mut self) -> Vec<String> {
         self.session.take_alerts()
     }
+
+    fn take_incomplete(&mut self) -> bool {
+        self.session.take_incomplete()
+    }
 }
 
 struct Round<'a, 'ctx, 'between> {
@@ -191,9 +219,17 @@ struct Round<'a, 'ctx, 'between> {
     ctx: &'a Ctx<'ctx>,
     between: &'a mut Between<'between>,
     refusal: Option<RemoteError>,
+    /// The first request the server put off. What it was for waits for a
+    /// later round, and the rest of this one goes on.
+    deferred: Option<RemoteError>,
     copy_conflict: Option<MessageId>,
+    /// The folders still to be marked read, which the server put off.
+    marking: HashSet<MailboxId>,
     repair: HashSet<MailboxId>,
     relist: bool,
+    /// Whether the operation at hand is taken back even when the server says
+    /// nothing of its messages: the person gave it up, or it failed often.
+    stop_asking: bool,
 }
 
 impl Drop for Round<'_, '_, '_> {
@@ -300,12 +336,35 @@ impl Round<'_, '_, '_> {
                 self.refusal.get_or_insert(error);
                 Ok(None)
             }
+            Err(error) if error.kind == RemoteErrorKind::Deferred => {
+                self.put_off(error);
+                Ok(None)
+            }
             Err(error) => Err(error.into()),
         }
     }
 }
 
+impl Round<'_, '_, '_> {
+    fn put_off(&mut self, error: RemoteError) {
+        log::warn!(
+            "account {}: the server put off a request: {error}",
+            self.ctx.account
+        );
+        self.deferred.get_or_insert(error);
+    }
+}
+
 type Step = Result<ControlFlow<()>, Error>;
+
+/// Whether the server's quota, or the budget kept for it, held a request
+/// back: the server did nothing.
+fn throttled(error: &RemoteError) -> bool {
+    matches!(
+        error.kind,
+        RemoteErrorKind::RateLimited | RemoteErrorKind::Paced
+    )
+}
 
 fn protocol(message: impl Into<String>) -> Error {
     RemoteError::new(RemoteErrorKind::Protocol, message).into()
@@ -313,6 +372,33 @@ fn protocol(message: impl Into<String>) -> Error {
 
 fn unsupported(message: impl Into<String>) -> Error {
     RemoteError::new(RemoteErrorKind::Unsupported, message).into()
+}
+
+/// Whether the account's folders are labels, which its messages name in
+/// their keywords.
+fn holds_labels(storage: &dyn Storage, account: fluxmail_proto::AccountId) -> Result<bool, Error> {
+    Ok(storage
+        .account(account)?
+        .and_then(|account| account.settings)
+        .is_some_and(|settings| folders_are_labels(&settings)))
+}
+
+/// The keyword that stands for the label at `path`: its full name.
+fn label(path: &[String]) -> String {
+    path.join("/")
+}
+
+/// Makes the keywords of the stored messages follow renamed labels.
+fn rename_labels(
+    storage: &mut Locked<'_>,
+    account: fluxmail_proto::AccountId,
+    renamed: &[(String, String)],
+) -> Result<(), Error> {
+    if !renamed.is_empty() {
+        let changed = storage.rename_keywords(account, renamed)?;
+        announce_upserts(storage, changed);
+    }
+    Ok(())
 }
 
 fn usable(mailbox: &StoredMailbox) -> bool {
@@ -351,6 +437,11 @@ struct Protected {
     busy: HashSet<MessageId>,
     hidden: HashSet<String>,
     emptying: bool,
+    /// The folder's messages are read here and the server is yet to be told.
+    marking_read: bool,
+    /// While `marking_read`, the messages whose read state was changed here
+    /// and is yet to be sent.
+    remarked: HashSet<MessageId>,
 }
 
 impl Protected {
@@ -381,11 +472,23 @@ impl Protected {
                         protected.busy.insert(copied.copy);
                     }
                 }
+                Op::Append { items, .. } => protected.busy.extend(items),
                 Op::StoreExpunge { mailbox, .. } if mailbox == id => {
                     protected.emptying = true;
                 }
+                Op::StoreMarkRead { mailbox, .. } if mailbox == id => {
+                    protected.marking_read = true;
+                }
                 _ => {}
             }
+        }
+        if protected.marking_read {
+            protected.remarked = storage
+                .dirty_messages(mailbox.mailbox.account)?
+                .into_iter()
+                .filter(|item| item.mailbox == id && (item.edits.flags.seen || item.edits.unsure))
+                .map(|item| item.id)
+                .collect();
         }
         Ok(protected)
     }

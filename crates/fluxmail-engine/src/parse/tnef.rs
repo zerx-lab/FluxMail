@@ -8,16 +8,16 @@
 //! message level and per attachment, and the MAPI properties some of them
 //! hold. A body that only exists as Rich Text (compressed RTF, MS-OXRTFCP)
 //! is decompressed and read: HTML when the RTF encapsulates it, else its
-//! text. An embedded message becomes a `message/rfc822` file. OLE objects
-//! are left alone: the container itself stays an attachment, so nothing is
-//! lost.
+//! text. An embedded message becomes a `message/rfc822` file, unless it is
+//! nested too deep or too large to unpack: then its own TNEF stream is the
+//! file. OLE objects are left alone: the container itself stays an
+//! attachment, so nothing is lost.
 
 use std::borrow::Cow;
 
 use fluxmail_proto::Correspondent;
-use mail_parser::Charset;
 
-use super::rtf;
+use super::{charsets, rtf};
 use crate::compose::{self, Outgoing, mime_type_for};
 
 /// The first four bytes of every TNEF stream, little-endian.
@@ -35,6 +35,7 @@ const ATT_MAPI_PROPS: u32 = 0x0006_9003;
 const ATT_ATTACHMENT: u32 = 0x0006_9005;
 const ATT_RECIP_TABLE: u32 = 0x0006_9004;
 const ATT_SUBJECT: u32 = 0x0001_8004;
+const ATT_OEM_CODEPAGE: u32 = 0x0006_9007;
 
 // MAPI property types (low half of a property tag).
 const PT_STRING8: u32 = 0x001E;
@@ -69,6 +70,7 @@ const PR_ATTACH_METHOD: u32 = 0x3705;
 const PR_ATTACH_LONG_FILENAME: u32 = 0x3707;
 const PR_ATTACH_MIME_TAG: u32 = 0x370E;
 const PR_ATTACH_CONTENT_ID: u32 = 0x3712;
+const PR_INTERNET_CPID: u32 = 0x3FDE;
 
 /// `PR_ATTACH_METHOD` of a file stored in the message.
 const ATTACH_BY_VALUE: u32 = 1;
@@ -83,6 +85,13 @@ const RECIPIENT_CC: u32 = 2;
 const FILETIME_TO_UNIX: u64 = 11_644_473_600;
 /// The kind of an attachment's rendering data that stands for an OLE object.
 const RENDERING_OLE: u16 = 2;
+
+/// How many levels of embedded messages are unpacked. Each level encodes the
+/// one below it again in base64, so the size grows with the power of the
+/// depth, and each takes stack.
+const MAX_EMBEDDED_DEPTH: u32 = 4;
+/// How many bytes the messages built from one container may take together.
+const MAX_EMBEDDED_BYTES: usize = 256 << 20;
 
 /// What a TNEF stream holds.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -137,38 +146,55 @@ pub(super) fn is_tnef_part(mime_type: &str, name: Option<&str>) -> bool {
 /// Reads a TNEF stream; `None` when `data` is none. A stream that breaks off
 /// gives what came before the break.
 pub(super) fn decode(data: &[u8]) -> Option<Tnef<'_>> {
+    let mut budget = MAX_EMBEDDED_BYTES;
+    decode_within(data, MAX_EMBEDDED_DEPTH, &mut budget)
+}
+
+/// [`decode`], unpacking `depth` more levels of embedded messages into at most
+/// `budget` bytes, which it lowers by what it used.
+fn decode_within<'a>(data: &'a [u8], depth: u32, budget: &mut usize) -> Option<Tnef<'a>> {
     let mut reader = Reader { data, at: 0 };
     if reader.u32()? != SIGNATURE {
         return None;
     }
     reader.u16()?; // The key that ties attachments to the message.
+    let page = oem_code_page(Reader {
+        data,
+        at: reader.at,
+    });
+    let mut html: Option<(u32, &[u8])> = None;
+    let mut html_page = None;
     let mut tnef = Tnef::default();
     let mut pending: Option<Pending<'_>> = None;
     while let Some((level, id, value)) = attribute(&mut reader) {
         match (level, id) {
             (LEVEL_MESSAGE, ATT_BODY) => {
                 if tnef.text.is_none() {
-                    tnef.text = non_empty(eight_bit(value));
+                    tnef.text = non_empty(eight_bit(value, page));
                 }
             }
             (LEVEL_MESSAGE, ATT_SUBJECT) => {
                 if tnef.head.subject.is_none() {
-                    tnef.head.subject = non_empty(eight_bit(value));
+                    tnef.head.subject = non_empty(eight_bit(value, page));
                 }
             }
             (LEVEL_MESSAGE, ATT_MAPI_PROPS) => {
                 properties(value, |id, kind, bytes| match id {
-                    PR_BODY if tnef.text.is_none() => tnef.text = non_empty(string(kind, bytes)),
-                    PR_HTML if tnef.html.is_none() => tnef.html = non_empty(string(kind, bytes)),
+                    PR_BODY if tnef.text.is_none() => {
+                        tnef.text = non_empty(string(kind, bytes, page));
+                    }
+                    // Its code page may come after it.
+                    PR_HTML if html.is_none() => html = Some((kind, bytes)),
+                    PR_INTERNET_CPID if kind == PT_LONG => html_page = long(bytes),
                     PR_RTF_COMPRESSED if kind == PT_BINARY && tnef.rtf.is_none() => {
                         tnef.rtf = Some(bytes);
                     }
-                    _ => tnef.head.property(id, kind, bytes),
+                    _ => tnef.head.property(id, kind, bytes, page),
                 });
             }
-            (LEVEL_MESSAGE, ATT_RECIP_TABLE) => recipients(value, &mut tnef.head),
+            (LEVEL_MESSAGE, ATT_RECIP_TABLE) => recipients(value, &mut tnef.head, page),
             (LEVEL_ATTACHMENT, ATT_ATTACH_RENDDATA) => {
-                finish(pending.take(), &mut tnef.files);
+                finish(pending.take(), &mut tnef.files, depth, budget);
                 pending = Some(Pending {
                     ole: value
                         .get(..2)
@@ -184,20 +210,40 @@ pub(super) fn decode(data: &[u8]) -> Option<Tnef<'_>> {
             }
             (LEVEL_ATTACHMENT, ATT_ATTACH_TITLE) => {
                 if let Some(file) = &mut pending {
-                    file.title = non_empty(eight_bit(value));
+                    file.title = non_empty(eight_bit(value, page));
                 }
             }
             (LEVEL_ATTACHMENT, ATT_MAPI_PROPS | ATT_ATTACHMENT) => {
                 if let Some(file) = &mut pending {
-                    properties(value, |id, kind, bytes| file.property(id, kind, bytes));
+                    properties(value, |id, kind, bytes| {
+                        file.property(id, kind, bytes, page)
+                    });
                 }
             }
             _ => {}
         }
     }
-    finish(pending, &mut tnef.files);
+    finish(pending, &mut tnef.files, depth, budget);
+    tnef.html = html.and_then(|(kind, bytes)| non_empty(string(kind, bytes, html_page.or(page))));
     tnef.read_rich_text();
     Some(tnef)
+}
+
+/// The code page of the 8-bit strings of the stream whose attributes
+/// `reader` is at: the first number of its `attOemCodepage`, wherever that
+/// stands.
+fn oem_code_page(mut reader: Reader<'_>) -> Option<u32> {
+    while let Some((level, id, value)) = attribute(&mut reader) {
+        if (level, id) == (LEVEL_MESSAGE, ATT_OEM_CODEPAGE) {
+            return long(value);
+        }
+    }
+    None
+}
+
+/// The number a `PT_LONG` value starts with.
+fn long(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
 }
 
 impl Tnef<'_> {
@@ -223,8 +269,9 @@ impl Tnef<'_> {
 }
 
 impl Head {
-    fn property(&mut self, id: u32, kind: u32, bytes: &[u8]) {
-        let text = |kind, bytes| non_empty(string(kind, bytes)).map(|text| text.trim().to_owned());
+    fn property(&mut self, id: u32, kind: u32, bytes: &[u8], page: Option<u32>) {
+        let text =
+            |kind, bytes| non_empty(string(kind, bytes, page)).map(|text| text.trim().to_owned());
         match id {
             PR_SUBJECT => self.subject = text(kind, bytes),
             PR_SENDER_NAME => self.sender_name = text(kind, bytes),
@@ -254,7 +301,7 @@ fn unix_time(bytes: &[u8]) -> Option<i64> {
 
 /// The rows of a recipient table (`attRecipTable`): the recipients of an
 /// embedded message, with an address each.
-fn recipients(data: &[u8], head: &mut Head) {
+fn recipients(data: &[u8], head: &mut Head, page: Option<u32>) {
     let mut reader = Reader { data, at: 0 };
     let Some(rows) = reader.u32() else {
         return;
@@ -269,16 +316,11 @@ fn recipients(data: &[u8], head: &mut Head) {
         let mut kind = 1;
         for _ in 0..count {
             let read = property(&mut reader, &mut |id, value_kind, bytes| match id {
-                PR_RECIPIENT_TYPE if value_kind == PT_LONG => {
-                    kind = bytes
-                        .get(..4)
-                        .and_then(|number| number.try_into().ok())
-                        .map_or(1, u32::from_le_bytes);
-                }
-                PR_DISPLAY_NAME => name = non_empty(string(value_kind, bytes)),
-                PR_SMTP_ADDRESS => address = non_empty(string(value_kind, bytes)),
+                PR_RECIPIENT_TYPE if value_kind == PT_LONG => kind = long(bytes).unwrap_or(1),
+                PR_DISPLAY_NAME => name = non_empty(string(value_kind, bytes, page)),
+                PR_SMTP_ADDRESS => address = non_empty(string(value_kind, bytes, page)),
                 PR_EMAIL_ADDRESS => {
-                    email = non_empty(string(value_kind, bytes))
+                    email = non_empty(string(value_kind, bytes, page))
                         .filter(|address| address.contains('@'));
                 }
                 _ => {}
@@ -304,11 +346,37 @@ fn recipients(data: &[u8], head: &mut Head) {
     }
 }
 
-/// The message an embedded-message attachment holds, written as an RFC 5322
-/// message: its object is the class id of the message and then a TNEF
-/// stream of its own.
-fn embedded_message(object: &[u8]) -> Option<Vec<u8>> {
-    let inner = decode(object.get(OBJECT_PREFIX..)?)?;
+/// What an embedded-message attachment gives.
+enum Embedded<'a> {
+    /// The message, written as an RFC 5322 message.
+    Message(Vec<u8>),
+    /// Its TNEF stream as it came: the message is nested too deep or is too
+    /// large to unpack.
+    Container(&'a [u8]),
+}
+
+/// The message an embedded-message attachment holds: its object is the class
+/// id of the message and then a TNEF stream of its own.
+fn embedded_message<'a>(object: &'a [u8], depth: u32, budget: &mut usize) -> Option<Embedded<'a>> {
+    let stream = object.get(OBJECT_PREFIX..)?;
+    let Some(depth) = depth.checked_sub(1) else {
+        return stream
+            .starts_with(&SIGNATURE.to_le_bytes())
+            .then_some(Embedded::Container(stream));
+    };
+    let inner = decode_within(stream, depth, budget)?;
+    let content = inner
+        .files
+        .iter()
+        .map(|file| file.data.len())
+        .chain([&inner.text, &inner.html].map(|text| text.as_ref().map_or(0, String::len)))
+        .fold(0, usize::saturating_add);
+    // Checked before the message is built: base64 with its line breaks takes
+    // 1.37 times the content.
+    let Some(left) = budget.checked_sub(content.saturating_add(content / 2)) else {
+        return Some(Embedded::Container(stream));
+    };
+    *budget = left;
     let head = &inner.head;
     let sender_name = head
         .sender_name
@@ -368,7 +436,7 @@ fn embedded_message(object: &[u8]) -> Option<Vec<u8>> {
         headers: Vec::new(),
         calendar: None,
     };
-    Some(compose::build(&outgoing))
+    Some(Embedded::Message(compose::build(&outgoing)))
 }
 
 /// An attachment while its attributes are read.
@@ -388,19 +456,14 @@ struct Pending<'a> {
 }
 
 impl<'a> Pending<'a> {
-    fn property(&mut self, id: u32, kind: u32, bytes: &'a [u8]) {
+    fn property(&mut self, id: u32, kind: u32, bytes: &'a [u8], page: Option<u32>) {
         match id {
-            PR_ATTACH_LONG_FILENAME => self.long_name = non_empty(string(kind, bytes)),
-            PR_ATTACH_FILENAME => self.short_name = non_empty(string(kind, bytes)),
-            PR_DISPLAY_NAME => self.display_name = non_empty(string(kind, bytes)),
-            PR_ATTACH_MIME_TAG => self.mime_type = non_empty(string(kind, bytes)),
-            PR_ATTACH_CONTENT_ID => self.content_id = non_empty(string(kind, bytes)),
-            PR_ATTACH_METHOD if kind == PT_LONG => {
-                self.method = bytes
-                    .get(..4)
-                    .and_then(|number| number.try_into().ok())
-                    .map(u32::from_le_bytes);
-            }
+            PR_ATTACH_LONG_FILENAME => self.long_name = non_empty(string(kind, bytes, page)),
+            PR_ATTACH_FILENAME => self.short_name = non_empty(string(kind, bytes, page)),
+            PR_DISPLAY_NAME => self.display_name = non_empty(string(kind, bytes, page)),
+            PR_ATTACH_MIME_TAG => self.mime_type = non_empty(string(kind, bytes, page)),
+            PR_ATTACH_CONTENT_ID => self.content_id = non_empty(string(kind, bytes, page)),
+            PR_ATTACH_METHOD if kind == PT_LONG => self.method = long(bytes),
             PR_ATTACH_DATA_BIN if kind == PT_BINARY && self.data.is_none() => {
                 self.data = Some(bytes);
             }
@@ -412,9 +475,15 @@ impl<'a> Pending<'a> {
     }
 }
 
-/// Adds the file `pending` describes to `files`: a file stored in the message,
-/// not an embedded message or an OLE object.
-fn finish<'a>(pending: Option<Pending<'a>>, files: &mut Vec<TnefFile<'a>>) {
+/// Adds the file `pending` describes to `files`: a file stored in the message
+/// or an embedded message, not an OLE object. `depth` and `budget` are those of
+/// [`decode_within`].
+fn finish<'a>(
+    pending: Option<Pending<'a>>,
+    files: &mut Vec<TnefFile<'a>>,
+    depth: u32,
+    budget: &mut usize,
+) {
     let Some(pending) = pending else {
         return;
     };
@@ -428,15 +497,34 @@ fn finish<'a>(pending: Option<Pending<'a>>, files: &mut Vec<TnefFile<'a>>) {
     {
         return;
     }
-    let message = if embedded {
-        pending.object.and_then(embedded_message)
+    let (data, extension, declared) = if embedded {
+        match pending
+            .object
+            .and_then(|object| embedded_message(object, depth, budget))
+        {
+            Some(Embedded::Message(message)) => (
+                Cow::Owned(message),
+                ".eml",
+                Some("message/rfc822".to_owned()),
+            ),
+            // The name and type a TNEF container is known by: opening the
+            // message it is in unpacks the next levels.
+            Some(Embedded::Container(stream)) => {
+                files.push(TnefFile {
+                    name: Some("winmail.dat".to_owned()),
+                    mime_type: "application/ms-tnef".to_owned(),
+                    content_id: None,
+                    data: Cow::Borrowed(stream),
+                });
+                return;
+            }
+            None => return,
+        }
     } else {
-        None
-    };
-    let data = match (message, pending.data) {
-        (Some(message), _) => Cow::Owned(message),
-        (None, Some(data)) if !embedded => Cow::Borrowed(data),
-        _ => return,
+        match pending.data {
+            Some(data) => (Cow::Borrowed(data), "", pending.mime_type),
+            None => return,
+        }
     };
     let name = [
         pending.long_name,
@@ -449,17 +537,12 @@ fn finish<'a>(pending: Option<Pending<'a>>, files: &mut Vec<TnefFile<'a>>) {
     .map(|name| name.trim().to_owned())
     .find(|name| !name.is_empty())
     .map(|name| {
-        if embedded && !name.to_ascii_lowercase().ends_with(".eml") {
-            format!("{name}.eml")
-        } else {
+        if name.to_ascii_lowercase().ends_with(extension) {
             name
+        } else {
+            format!("{name}{extension}")
         }
     });
-    let declared = if embedded {
-        Some("message/rfc822".to_owned())
-    } else {
-        pending.mime_type
-    };
     let declared = declared
         .map(|kind| kind.trim().to_ascii_lowercase())
         .filter(|kind| {
@@ -561,8 +644,9 @@ fn padded(length: usize) -> Option<usize> {
     length.checked_add(3).map(|sum| sum & !3)
 }
 
-/// The text of a string property of type `kind`.
-fn string(kind: u32, bytes: &[u8]) -> String {
+/// The text of a string property of type `kind`; `page` is the code page of
+/// one in 8 bits.
+fn string(kind: u32, bytes: &[u8], page: Option<u32>) -> String {
     match kind {
         PT_UNICODE => {
             let (pairs, _) = bytes.as_chunks::<2>();
@@ -573,24 +657,21 @@ fn string(kind: u32, bytes: &[u8]) -> String {
                 .trim_end_matches('\0')
                 .to_owned()
         }
-        PT_STRING8 | PT_BINARY => eight_bit(bytes),
+        PT_STRING8 | PT_BINARY => eight_bit(bytes, page),
         _ => String::new(),
     }
 }
 
-/// Text in an 8-bit code page: UTF-8 when it is valid UTF-8, else Windows-1252,
-/// the code page of nearly all senders. The terminating NULs are removed.
-fn eight_bit(bytes: &[u8]) -> String {
+/// Text in the 8-bit code page `page`, but UTF-8 when it is valid UTF-8: some
+/// producers write UTF-8 under any code page. The terminating NULs are removed.
+fn eight_bit(bytes: &[u8], page: Option<u32>) -> String {
     let bytes = bytes
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(&[][..], |last| bytes.get(..=last).unwrap_or_default());
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
-        Err(_) => Charset::from_label(b"windows-1252").map_or_else(
-            || String::from_utf8_lossy(bytes).into_owned(),
-            |charset| charset.decode(bytes).into_owned(),
-        ),
+        Err(_) => charsets::decode_code_page(page, bytes),
     }
 }
 
@@ -650,7 +731,7 @@ pub(crate) mod build {
     }
 
     fn pad(bytes: &mut Vec<u8>) {
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
     }
@@ -994,6 +1075,109 @@ See you"
             Some("Inner body")
         );
         assert_eq!(parsed.attachments().len(), 1);
+    }
+
+    /// The attributes of an attachment that embeds the message `stream` holds.
+    fn embedding(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut object = vec![0_u8; OBJECT_PREFIX];
+        object.extend_from_slice(stream);
+        file_attributes(
+            "FWD.MSG",
+            b"",
+            &[
+                Prop::Long(PR_ATTACH_METHOD, ATTACH_EMBEDDED_MESSAGE),
+                Prop::Object(PR_ATTACH_DATA_BIN, &object),
+            ],
+        )
+    }
+
+    #[test]
+    fn messages_nested_too_deep_stay_containers_and_the_output_stays_small() {
+        let mut bytes = stream(&file_attributes("deep.txt", b"deepest", &[]));
+        for _ in 0..60 {
+            bytes = stream(&embedding(&bytes));
+        }
+        let tnef = decode(&bytes).unwrap();
+        assert_eq!(tnef.files.len(), 1);
+        assert_eq!(tnef.files[0].mime_type, "message/rfc822");
+        assert!(
+            tnef.files[0].data.len() < bytes.len() * 8,
+            "{} bytes from {}",
+            tnef.files[0].data.len(),
+            bytes.len()
+        );
+
+        // Each level that was unpacked holds the next; the last holds the
+        // rest as the container it came in, which can be unpacked in turn.
+        let mut message = tnef.files[0].data.to_vec();
+        for _ in 1..MAX_EMBEDDED_DEPTH {
+            message = crate::parse::part(&message, &fluxmail_proto::PartId("2".to_owned()))
+                .expect("the next message");
+        }
+        let body = crate::parse::body(fluxmail_proto::MessageId::new(1), &message);
+        assert_eq!(body.attachments[0].mime_type, "application/ms-tnef");
+        assert_eq!(body.attachments[0].name.as_deref(), Some("winmail.dat"));
+        assert_eq!(body.attachments[1].mime_type, "message/rfc822");
+    }
+
+    #[test]
+    fn embedded_messages_share_one_byte_budget() {
+        let inner = stream(&file_attributes("a.bin", &[7; 1000], &[]));
+        let mut attributes = embedding(&inner);
+        attributes.extend(embedding(&inner));
+        let bytes = stream(&attributes);
+
+        let mut budget = 2000;
+        let tnef = decode_within(&bytes, MAX_EMBEDDED_DEPTH, &mut budget).unwrap();
+
+        let types: Vec<&str> = tnef
+            .files
+            .iter()
+            .map(|file| file.mime_type.as_str())
+            .collect();
+        assert_eq!(types, ["message/rfc822", "application/ms-tnef"]);
+        assert_eq!(tnef.files[1].data, &inner[..]);
+    }
+
+    /// `attOemCodepage` for `page`.
+    fn code_page(page: u32) -> Vec<u8> {
+        let mut value = page.to_le_bytes().to_vec();
+        value.extend_from_slice(&[0; 4]);
+        attribute_bytes(LEVEL_MESSAGE, ATT_OEM_CODEPAGE, &value)
+    }
+
+    #[test]
+    fn eight_bit_text_is_read_in_the_code_page_of_the_stream() {
+        // "报告.docx" and "你好" in GBK.
+        const TITLE: &[u8] = b"\xB1\xA8\xB8\xE6.docx\0";
+        const HELLO: &[u8] = b"\xC4\xE3\xBA\xC3\0";
+        let mut attributes = vec![attribute_bytes(LEVEL_MESSAGE, ATT_BODY, HELLO)];
+        let mut file = file_attributes("", b"data", &[]);
+        file[2] = attribute_bytes(LEVEL_ATTACHMENT, ATT_ATTACH_TITLE, TITLE);
+        attributes.extend(file);
+        // The code page counts for what stands before it too.
+        attributes.push(code_page(936));
+        let bytes = stream(&attributes);
+        let tnef = decode(&bytes).unwrap();
+        assert_eq!(tnef.text.as_deref(), Some("你好"));
+        assert_eq!(tnef.files[0].name.as_deref(), Some("报告.docx"));
+    }
+
+    #[test]
+    fn the_html_is_read_in_its_own_code_page() {
+        // "日本" in Shift_JIS, in a stream whose other strings are in 1252.
+        let bytes = stream(&[
+            code_page(1252),
+            attribute_bytes(
+                LEVEL_MESSAGE,
+                ATT_MAPI_PROPS,
+                &mapi(&[
+                    Prop::Binary(PR_HTML, b"<p>\x93\xFA\x96\x7B</p>"),
+                    Prop::Long(PR_INTERNET_CPID, 932),
+                ]),
+            ),
+        ]);
+        assert_eq!(decode(&bytes).unwrap().html.as_deref(), Some("<p>日本</p>"));
     }
 
     #[test]

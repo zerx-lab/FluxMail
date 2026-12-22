@@ -3,6 +3,7 @@
 //! behind traits so tests answer from memory.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
@@ -10,7 +11,6 @@ use fluxmail_net::Network;
 use serde::Deserialize;
 use ureq::Agent;
 
-const ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
 const A: u16 = 1;
 const CNAME: u16 = 5;
 const PTR: u16 = 12;
@@ -104,39 +104,80 @@ fn agent(network: &Network, timeout: Duration, redirects: u32, https_only: bool)
     fluxmail_net::http::agent(network, None, config)
 }
 
-/// TXT lookups through a public DNS-over-HTTPS resolver.
-pub struct DohResolver {
-    agent: Agent,
+/// The resolvers' endpoints in the order they are asked. A question goes to
+/// the one that answered last; when the exchange with it fails, to the ones
+/// after it, starting over at the end of the list. A blocked resolver so
+/// costs one timeout, not one per question. A resolver that answers is
+/// believed, whatever it says.
+struct Endpoints {
+    urls: &'static [&'static str],
+    current: AtomicUsize,
 }
 
-impl DohResolver {
-    /// A resolver whose connections run through `network`.
-    pub fn new(network: &Network) -> Self {
-        Self {
-            agent: agent(network, DNS_TIMEOUT, 0, true),
+impl Endpoints {
+    /// The records of type `kind` at `name`; see [`answer`]. `fetch` gets the
+    /// body at a URL and fails when there was no exchange.
+    fn ask(
+        &self,
+        name: &str,
+        kind: u16,
+        fetch: impl Fn(&str) -> Result<Vec<u8>, RemoteError>,
+    ) -> Result<Option<Vec<String>>, RemoteError> {
+        let first = self.current.load(Ordering::Relaxed);
+        let mut failure = None;
+        let order = self.urls.iter().enumerate();
+        for (index, endpoint) in order.clone().skip(first).chain(order.take(first)) {
+            // `name` was assembled from DNS labels, so it has no URI
+            // delimiters.
+            match fetch(&format!("{endpoint}?type={kind}&name={name}")) {
+                Ok(data) => {
+                    self.current.store(index, Ordering::Relaxed);
+                    return answer(name, kind, &data);
+                }
+                Err(error) => failure = Some(error),
+            }
         }
+        Err(failure.unwrap_or_else(|| {
+            RemoteError::new(RemoteErrorKind::Unreachable, "no DNS resolver is set up")
+        }))
     }
 }
 
+/// DNS lookups through public DNS-over-HTTPS resolvers.
+pub struct DohResolver {
+    agent: Agent,
+    endpoints: Endpoints,
+}
+
 impl DohResolver {
+    /// A resolver that asks `endpoints` (URLs that serve the JSON form of
+    /// DNS over HTTPS) in this order, the next one when one cannot be
+    /// reached. Its connections run through `network`.
+    pub fn new(network: &Network, endpoints: &'static [&'static str]) -> Self {
+        Self {
+            agent: agent(network, DNS_TIMEOUT, 0, true),
+            endpoints: Endpoints {
+                urls: endpoints,
+                current: AtomicUsize::new(0),
+            },
+        }
+    }
+
     /// The records of type `kind` at `name`, as the resolver's JSON data
     /// strings; `None` for `NXDOMAIN`.
     fn query(&self, name: &str, kind: u16) -> Result<Option<Vec<String>>, RemoteError> {
-        // `name` was assembled from DNS labels, so it has no URI delimiters.
-        let url = format!("{ENDPOINT}?type={kind}&name={name}");
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Accept", "application/dns-json")
-            .call()
-            .map_err(unreachable)?;
-        let data = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_REPLY_BYTES)
-            .read_to_vec()
-            .map_err(unreachable)?;
-        answer(name, kind, &data)
+        self.endpoints.ask(name, kind, |url| {
+            self.agent
+                .get(url)
+                .header("Accept", "application/dns-json")
+                .call()
+                .map_err(unreachable)?
+                .body_mut()
+                .with_config()
+                .limit(MAX_REPLY_BYTES)
+                .read_to_vec()
+                .map_err(unreachable)
+        })
     }
 
     fn records(&self, name: &str, kind: u16) -> Result<Vec<String>, RemoteError> {
@@ -348,8 +389,12 @@ fn answer(name: &str, kind: u16, data: &[u8]) -> Result<Option<Vec<String>>, Rem
 }
 
 // DoH JSON represents TXT records in DNS presentation format. Wire
-// character-strings within one RDATA concatenate with no separator.
+// character-strings within one RDATA concatenate with no separator. Google's
+// resolver gives the joined text itself, without quotes.
 fn text(data: &str) -> Option<String> {
+    if !data.trim_start().starts_with('"') {
+        return Some(data.to_owned());
+    }
     let mut bytes = data.bytes().peekable();
     let mut output = Vec::with_capacity(data.len());
     while bytes.next_if(u8::is_ascii_whitespace).is_some() {}
@@ -399,6 +444,90 @@ mod tests {
             .unwrap();
         let joined: Vec<_> = records.iter().map(|data| text(data).unwrap()).collect();
         assert_eq!(joined, ["v=DKIM1; p=ABCDEF="]);
+    }
+
+    const URLS: &[&str] = &["https://a.test/dns-query", "https://b.test/resolve"];
+
+    /// Asks through `endpoints`, where only the hosts in `up` can be reached
+    /// and answer `reply`; returns the hosts asked too.
+    fn ask(
+        endpoints: &Endpoints,
+        up: &[&str],
+        reply: &str,
+    ) -> (Result<Option<Vec<String>>, RemoteErrorKind>, Vec<String>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let result = endpoints.ask("example.test.", A, |url| {
+            let host = url.split('/').nth(2).unwrap().to_owned();
+            assert!(url.ends_with("?type=1&name=example.test."), "{url}");
+            let reached = up.contains(&host.as_str());
+            asked.borrow_mut().push(host);
+            if reached {
+                Ok(reply.as_bytes().to_vec())
+            } else {
+                Err(RemoteError::new(RemoteErrorKind::Unreachable, "blocked"))
+            }
+        });
+        (result.map_err(|error| error.kind), asked.into_inner())
+    }
+
+    #[test]
+    fn a_resolver_that_cannot_be_reached_is_replaced_by_the_next_one() {
+        let endpoints = Endpoints {
+            urls: URLS,
+            current: AtomicUsize::new(0),
+        };
+        let found =
+            r#"{"Status":0,"Answer":[{"name":"example.test.","type":1,"data":"192.0.2.1"}]}"#;
+        let records = Ok(Some(vec!["192.0.2.1".to_owned()]));
+        assert_eq!(
+            ask(&endpoints, &["b.test"], found),
+            (records.clone(), vec!["a.test".into(), "b.test".into()])
+        );
+        // The blocked one is not asked again while the other answers.
+        assert_eq!(
+            ask(&endpoints, &["b.test"], found),
+            (records.clone(), vec!["b.test".into()])
+        );
+        // It is when the other fails, so no outage lasts.
+        assert_eq!(
+            ask(&endpoints, &["a.test"], found),
+            (records, vec!["b.test".into(), "a.test".into()])
+        );
+        assert_eq!(
+            ask(&endpoints, &[], found),
+            (
+                Err(RemoteErrorKind::Unreachable),
+                vec!["a.test".into(), "b.test".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_resolver_that_answers_is_believed() {
+        for (reply, expected) in [
+            (r#"{"Status":3}"#, Ok(None)),
+            (r#"{"Status":0}"#, Ok(Some(Vec::new()))),
+            (r#"{"Status":2}"#, Err(RemoteErrorKind::Unreachable)),
+        ] {
+            let endpoints = Endpoints {
+                urls: URLS,
+                current: AtomicUsize::new(0),
+            };
+            assert_eq!(
+                ask(&endpoints, &["a.test", "b.test"], reply),
+                (expected, vec!["a.test".to_owned()]),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_without_quotes_is_taken_as_written() {
+        assert_eq!(
+            text("v=DMARC1; p=reject").as_deref(),
+            Some("v=DMARC1; p=reject")
+        );
+        assert_eq!(text("\"unterminated"), None);
     }
 
     #[test]

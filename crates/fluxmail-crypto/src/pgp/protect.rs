@@ -20,6 +20,13 @@ use super::keys::{
 };
 use crate::mime;
 
+/// A key to encrypt to.
+struct Recipient {
+    key: SignedPublicKey,
+    /// The message must not name the key (RFC 9580 section 5.1.8).
+    hidden: bool,
+}
+
 /// The sender's signing key, both halves.
 struct Signer {
     secret: SignedSecretKey,
@@ -40,7 +47,7 @@ fn load_signer(key: &StoredKey) -> Result<Signer, CryptoError> {
 
 pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, CryptoError> {
     let signer = request.sign.map(load_signer).transpose()?;
-    let recipients = recipients_of(request.encrypt_to, signer.as_ref())?;
+    let recipients = recipients_of(request.encrypt_to, request.hidden_to, signer.as_ref())?;
     let entity = mime::canonicalize(request.entity);
     match (signer, recipients.is_empty(), request.inline) {
         (None, true, _) => Err(CryptoError::Malformed(
@@ -58,7 +65,7 @@ pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, Crypto
 /// are: no canonical form, no text.
 pub(crate) fn protect_file(request: &ProtectFile<'_>, now: i64) -> Result<Vec<u8>, CryptoError> {
     let signer = request.sign.map(load_signer).transpose()?;
-    let recipients = recipients_of(request.encrypt_to, signer.as_ref())?;
+    let recipients = recipients_of(request.encrypt_to, request.hidden_to, signer.as_ref())?;
     match (signer, recipients.is_empty()) {
         (None, true) => Err(CryptoError::Malformed(
             "nothing to do: neither signing nor encrypting".into(),
@@ -71,29 +78,33 @@ pub(crate) fn protect_file(request: &ProtectFile<'_>, now: i64) -> Result<Vec<u8
     }
 }
 
-/// The keys to encrypt to, each once, and the signer's own among them when
-/// there is anyone to encrypt to, so the sent copy stays readable.
+/// The keys to encrypt to, each once (named when it is both named and
+/// hidden), and the signer's own among them when there is anyone to encrypt
+/// to, so the sent copy stays readable.
 fn recipients_of(
     encrypt_to: &[&[u8]],
+    hidden_to: &[&[u8]],
     signer: Option<&Signer>,
-) -> Result<Vec<SignedPublicKey>, CryptoError> {
-    let mut recipients: Vec<SignedPublicKey> = Vec::new();
-    for public in encrypt_to {
-        let key = parse_public(public)?;
+) -> Result<Vec<Recipient>, CryptoError> {
+    let mut recipients: Vec<Recipient> = Vec::new();
+    let mut add = |key: SignedPublicKey, hidden: bool| {
         if !recipients
             .iter()
-            .any(|known| known.primary_key.fingerprint() == key.primary_key.fingerprint())
+            .any(|known| known.key.primary_key.fingerprint() == key.primary_key.fingerprint())
         {
-            recipients.push(key);
+            recipients.push(Recipient { key, hidden });
         }
+    };
+    for public in encrypt_to {
+        add(parse_public(public)?, false);
     }
     if let Some(signer) = signer
-        && !recipients.is_empty()
-        && !recipients
-            .iter()
-            .any(|known| known.primary_key.fingerprint() == signer.public.primary_key.fingerprint())
+        && !(encrypt_to.is_empty() && hidden_to.is_empty())
     {
-        recipients.push(signer.public.clone());
+        add(signer.public.clone(), false);
+    }
+    for public in hidden_to {
+        add(parse_public(public)?, true);
     }
     Ok(recipients)
 }
@@ -241,7 +252,7 @@ fn sign_only(entity: &[u8], signer: &Signer, now: i64) -> Result<Vec<u8>, Crypto
 fn encrypt(
     entity: Vec<u8>,
     signer: Option<&Signer>,
-    recipients: &[SignedPublicKey],
+    recipients: &[Recipient],
     now: i64,
 ) -> Result<Vec<u8>, CryptoError> {
     let armored = encrypt_armored(entity, signer, recipients, now)?;
@@ -270,7 +281,7 @@ fn encrypt(
 fn encrypt_armored(
     entity: Vec<u8>,
     signer: Option<&Signer>,
-    recipients: &[SignedPublicKey],
+    recipients: &[Recipient],
     now: i64,
 ) -> Result<String, CryptoError> {
     let armored = encrypt_with(entity, signer, recipients, now, Output::Armored)?;
@@ -282,7 +293,7 @@ fn encrypt_armored(
 fn encrypt_binary(
     data: Vec<u8>,
     signer: Option<&Signer>,
-    recipients: &[SignedPublicKey],
+    recipients: &[Recipient],
     now: i64,
 ) -> Result<Vec<u8>, CryptoError> {
     encrypt_with(data, signer, recipients, now, Output::Binary)
@@ -302,27 +313,28 @@ enum Output {
 fn encrypt_with(
     entity: Vec<u8>,
     signer: Option<&Signer>,
-    recipients: &[SignedPublicKey],
+    recipients: &[Recipient],
     now: i64,
     output: Output,
 ) -> Result<Vec<u8>, CryptoError> {
     let mut rng = rand::rngs::OsRng;
     let targets = recipients
         .iter()
-        .map(|recipient| {
-            encryption_target(recipient, now).ok_or_else(|| {
+        .map(|Recipient { key, hidden }| {
+            let target = encryption_target(key, now).ok_or_else(|| {
                 CryptoError::Unusable(format!(
                     "the key {} cannot encrypt: it has no encryption subkey, or is expired or revoked",
-                    fingerprint_hex(&recipient.primary_key)
+                    fingerprint_hex(&key.primary_key)
                 ))
-            })
+            })?;
+            Ok((target, *hidden))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, CryptoError>>()?;
     let failed = |error: pgp::errors::Error| CryptoError::Failed(error.to_string());
     let source = MessageBuilder::from_bytes("", entity);
     if recipients
         .iter()
-        .all(|recipient| recipient.primary_key.version() == KeyVersion::V6)
+        .all(|recipient| recipient.key.primary_key.version() == KeyVersion::V6)
     {
         let mut builder = source.seipd_v2(
             &mut rng,
@@ -332,8 +344,16 @@ fn encrypt_with(
         );
         for target in &targets {
             match target {
-                EncryptionTarget::Subkey(subkey) => builder.encrypt_to_key(&mut rng, *subkey),
-                EncryptionTarget::Primary(key) => builder.encrypt_to_key(&mut rng, *key),
+                (EncryptionTarget::Subkey(subkey), false) => {
+                    builder.encrypt_to_key(&mut rng, *subkey)
+                }
+                (EncryptionTarget::Subkey(subkey), true) => {
+                    builder.encrypt_to_key_anonymous(&mut rng, *subkey)
+                }
+                (EncryptionTarget::Primary(key), false) => builder.encrypt_to_key(&mut rng, *key),
+                (EncryptionTarget::Primary(key), true) => {
+                    builder.encrypt_to_key_anonymous(&mut rng, *key)
+                }
             }
             .map_err(failed)?;
         }
@@ -342,8 +362,16 @@ fn encrypt_with(
         let mut builder = source.seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         for target in &targets {
             match target {
-                EncryptionTarget::Subkey(subkey) => builder.encrypt_to_key(&mut rng, *subkey),
-                EncryptionTarget::Primary(key) => builder.encrypt_to_key(&mut rng, *key),
+                (EncryptionTarget::Subkey(subkey), false) => {
+                    builder.encrypt_to_key(&mut rng, *subkey)
+                }
+                (EncryptionTarget::Subkey(subkey), true) => {
+                    builder.encrypt_to_key_anonymous(&mut rng, *subkey)
+                }
+                (EncryptionTarget::Primary(key), false) => builder.encrypt_to_key(&mut rng, *key),
+                (EncryptionTarget::Primary(key), true) => {
+                    builder.encrypt_to_key_anonymous(&mut rng, *key)
+                }
             }
             .map_err(failed)?;
         }
@@ -397,7 +425,7 @@ fn inline_signed(entity: &[u8], signer: &Signer, now: i64) -> Result<Vec<u8>, Cr
 fn inline_encrypted(
     entity: &[u8],
     signer: Option<&Signer>,
-    recipients: &[SignedPublicKey],
+    recipients: &[Recipient],
     now: i64,
 ) -> Result<Vec<u8>, CryptoError> {
     let text = plain_text(entity)?;

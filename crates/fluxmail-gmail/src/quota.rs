@@ -10,6 +10,8 @@ use std::{
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
 use ureq::http::Method;
 
+use crate::failures::Failures;
+
 const WINDOW: Duration = Duration::from_secs(60);
 const USER_LIMIT: u32 = 6_000;
 const BACKGROUND_LIMIT: u32 = 4_800;
@@ -28,17 +30,32 @@ pub(crate) enum Priority {
     Background,
 }
 
+/// What the sessions of each account share.
 #[derive(Default)]
-pub(crate) struct Accounts(Mutex<HashMap<String, Arc<Budget>>>);
+pub(crate) struct Accounts(Mutex<HashMap<String, Account>>);
+
+#[derive(Clone, Default)]
+struct Account {
+    budget: Arc<Budget>,
+    failures: Arc<Failures>,
+}
 
 impl Accounts {
     pub(crate) fn budget(&self, username: &str) -> Arc<Budget> {
+        self.account(username).budget
+    }
+
+    pub(crate) fn failures(&self, username: &str) -> Arc<Failures> {
+        self.account(username).failures
+    }
+
+    fn account(&self, username: &str) -> Account {
         let mut key = username.to_ascii_lowercase();
         if let Some(name) = key.strip_suffix("@googlemail.com") {
             key.truncate(name.len());
             key.push_str("@gmail.com");
         }
-        Arc::clone(lock(&self.0).entry(key).or_default())
+        lock(&self.0).entry(key).or_default().clone()
     }
 }
 
@@ -216,7 +233,7 @@ impl State {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

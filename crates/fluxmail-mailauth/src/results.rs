@@ -8,23 +8,22 @@
 //!    the host has the same organizational domain as one of the hosts the
 //!    engine names (the account's mail server, the provider's domains, the
 //!    domain of the address).
-//! 2. It sits in the receiving block at the top of the message. Servers
-//!    prepend what they add, so the block runs from the top down to the
-//!    first `Received` field whose `by` host is not part of the
-//!    infrastructure: that field was written by a server upstream, and
-//!    everything below it was written before the message reached the
-//!    infrastructure. A `Received` field whose `by` is an IP address (an
-//!    internal hop) does not end the block.
+//! 2. It sits in the receiving block at the top of the message (see
+//!    [`crate::received`]), above the `Received` field of the border server.
+//!    The one exception is Gmail, whose border server writes its report
+//!    right below that field: there the first field counts, if it carries
+//!    that server's name.
 //!
-//! Of several fields with one `authserv-id` the topmost counts; a server
-//! prepends its own and, as RFC 8601 §5 asks, removes forged ones that
-//! claim its name at its border.
+//! The name alone never makes a field count: RFC 8601 §5 asks a server to
+//! remove forged fields that claim its name, but not every server does, and
+//! none has to remove one that names a neighbour. Of several fields with one
+//! `authserv-id` the topmost counts.
 
 use std::net::IpAddr;
 
 use fluxmail_proto::{AuthVerdict, ReportedAuthentication, ReportedDkim, SpfReport, SpfVerdict};
 
-use crate::canon::Message;
+use crate::received::{Block, GOOGLE_MX};
 
 /// The organizational domain of `host` (RFC 7489 §3.2), lowercase; the
 /// host itself when it has none, as for `localhost`.
@@ -53,25 +52,26 @@ impl Infrastructure {
     }
 }
 
-/// The `Authentication-Results` fields of `message` that its receiving
-/// infrastructure wrote, top to bottom.
-pub(crate) fn trusted(message: &Message<'_>, receiving: &[String]) -> Vec<ReportedAuthentication> {
+/// The `Authentication-Results` fields that the receiving infrastructure
+/// wrote, top to bottom.
+pub(crate) fn trusted(block: &Block<'_>, receiving: &[String]) -> Vec<ReportedAuthentication> {
     let infrastructure = Infrastructure::new(receiving);
-    let ours = |host: &str| infrastructure.owns(host);
+    let read = |value: &[u8]| std::str::from_utf8(value).ok().and_then(parse);
+    let google = block
+        .google_report
+        .and_then(read)
+        .filter(|parsed| parsed.authserv_id == GOOGLE_MX);
     let mut reported: Vec<ReportedAuthentication> = Vec::new();
-    for field in &message.headers {
-        if field.is("Received") {
-            match received_by(field.value) {
-                By::Host(host) if ours(&host) => {}
-                By::Internal => {}
-                By::Host(_) | By::Missing => break,
-            }
-        } else if field.is("Authentication-Results")
-            && let Some(parsed) = std::str::from_utf8(field.value).ok().and_then(parse)
-            && ours(&parsed.authserv_id)
+    for parsed in block
+        .reports
+        .iter()
+        .filter_map(|value| read(value))
+        .chain(google)
+    {
+        if infrastructure.owns(&parsed.authserv_id)
             && !reported
                 .iter()
-                .any(|seen| seen.authserv_id.eq_ignore_ascii_case(&parsed.authserv_id))
+                .any(|seen| seen.authserv_id == parsed.authserv_id)
         {
             reported.push(parsed);
         }
@@ -112,7 +112,7 @@ pub(crate) fn received_by(value: &[u8]) -> By {
 
 /// Removes RFC 5322 comments, which nest; quoted strings may contain
 /// parentheses.
-fn strip_comments(text: &str) -> String {
+pub(crate) fn strip_comments(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
     for ch in text.chars() {

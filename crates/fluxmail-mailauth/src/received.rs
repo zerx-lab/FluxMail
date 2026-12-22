@@ -1,29 +1,47 @@
-//! Where a message came from, read from the receiving block of its header:
-//! the connection the account's border server accepted it on, and the
-//! envelope sender its final delivery recorded.
+//! The receiving block of a message: the header fields the account's own
+//! infrastructure wrote. It tells which `Authentication-Results` to believe,
+//! on which connection the border server accepted the message, from which
+//! envelope sender, and when.
 //!
-//! The rule (the same trust rule [`crate::results`] applies to
-//! `Authentication-Results`): servers prepend what they write, so the block
-//! of fields the account's own infrastructure wrote runs from the top down
-//! to the first `Received` field whose `by` host is not part of it.
+//! Servers prepend what they write, so the block starts at the top. Where it
+//! ends cannot be read from the `by` hosts alone: a sender may write
+//! `Received` fields that name the infrastructure's hosts below the genuine
+//! ones. The block therefore ends at the first `Received` field that does not
+//! prove the message came from *inside* the infrastructure, because whatever
+//! is below a field that records an outside client was written by that client.
+//! A hop is internal when
 //!
-//! - The border `Received` field is the lowest one in that block whose `by`
-//!   is a host of the infrastructure (by organizational domain). It was
-//!   written when the message first reached the infrastructure, so its
-//!   `from` clause names the outside client: the `HELO` name it said and the
-//!   address the server saw.
-//! - The `Return-Path` field is the topmost one above the border field. A
-//!   delivery agent prepends it when it hands the message to the mailbox;
-//!   one below the border field was written by the sender.
+//! - its client has a private, loopback or link-local address, or the hop is
+//!   an LMTP delivery (RFC 2033 keeps LMTP off the open network);
+//! - it is `by` an address and names no client, as Gmail labels its internal
+//!   hops, or Postfix marks it as submitted by a local user;
+//! - it is a hop between Exchange Online servers, which have public addresses
+//!   (see [`exchange_online`]);
+//! - the client gives the name of a host of the infrastructure and DNS
+//!   confirms that this name has the client's address. The name alone proves
+//!   nothing: anyone can say it in `HELO`.
 //!
-//! A border client in a private, loopback or link-local range is an internal
-//! hop the infrastructure did not label as such, so no SPF check can be made
-//! from it.
+//! The field that ends the block belongs to it when its `by` is a host of the
+//! infrastructure (by organizational domain) or an address: it is the border
+//! field, whose `from` clause names the outside client. A field `by` any other
+//! host was written upstream.
+//!
+//! The `Return-Path` that counts is the topmost one above the border field. A
+//! delivery agent prepends it when it hands the message to the mailbox; one
+//! below the border field was written by the sender.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use mail_parser::DateTime;
+
 use crate::canon::Message;
-use crate::results::{By, Infrastructure, received_by};
+use crate::dkim::dns_name;
+use crate::results::{By, Infrastructure, organizational_domain, received_by, strip_comments};
+
+/// Gmail's border server. Unlike other servers it writes its
+/// `Authentication-Results` below its own `Received` field, on every message
+/// it accepts.
+pub(crate) const GOOGLE_MX: &str = "mx.google.com";
 
 /// The envelope sender a delivery recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,36 +62,190 @@ pub(crate) struct Border {
     pub(crate) return_path: Option<ReturnPath>,
 }
 
-/// The border connection of `message`, whose receiving infrastructure
-/// consists of the hosts `receiving` name.
-pub(crate) fn border(message: &Message<'_>, receiving: &[String]) -> Option<Border> {
+/// Whether DNS gives the host of that name that address; `None` when it could
+/// not be asked.
+pub(crate) type Confirm<'a> = dyn Fn(&str, IpAddr) -> Option<bool> + 'a;
+
+/// A [`Confirm`] for callers that make no DNS lookup.
+pub(crate) fn unconfirmed(_: &str, _: IpAddr) -> Option<bool> {
+    None
+}
+
+/// What the receiving infrastructure wrote on a message.
+#[derive(Default)]
+pub(crate) struct Block<'a> {
+    /// The `Authentication-Results` fields inside the block, top to bottom.
+    pub(crate) reports: Vec<&'a [u8]>,
+    /// The first `Authentication-Results` below a border field that
+    /// [`GOOGLE_MX`] wrote. It is Gmail's only if it says so.
+    pub(crate) google_report: Option<&'a [u8]>,
+    /// The lowest `Received` field of the block.
+    lowest: Option<&'a [u8]>,
+    pub(crate) border: Option<Border>,
+}
+
+impl Block<'_> {
+    /// When the infrastructure received the message, in seconds since the
+    /// Unix epoch.
+    pub(crate) fn received_at(&self) -> Option<u64> {
+        let text = strip_comments(std::str::from_utf8(self.lowest?).ok()?);
+        let (_, date) = text.rsplit_once(';')?;
+        let date = date.split_whitespace().collect::<Vec<_>>().join(" ");
+        let date = DateTime::parse_rfc822(&date).filter(DateTime::is_valid)?;
+        u64::try_from(date.to_timestamp()).ok()
+    }
+}
+
+/// The receiving block of `message`, whose receiving infrastructure consists
+/// of the hosts `receiving` name.
+pub(crate) fn block<'a>(
+    message: &Message<'a>,
+    receiving: &[String],
+    confirm: &Confirm<'_>,
+) -> Block<'a> {
     let infrastructure = Infrastructure::new(receiving);
-    let mut lowest = None;
+    let mut block = Block::default();
+    let mut reports = Vec::new();
     let mut return_path = None;
-    for (index, field) in message.headers.iter().enumerate() {
-        if field.is("Received") {
-            match received_by(field.value) {
-                By::Host(host) if infrastructure.owns(&host) => lowest = Some((index, field.value)),
-                By::Internal => {}
-                By::Host(_) | By::Missing => break,
+    let mut fields = message.headers.iter();
+    while let Some(field) = fields.next() {
+        if field.is("Authentication-Results") {
+            reports.push(field.value);
+        } else if field.is("Return-Path") {
+            return_path.get_or_insert(field.value);
+        }
+        if !field.is("Received") {
+            continue;
+        }
+        let by = received_by(field.value);
+        let hop = hop(field.value, &by, &infrastructure, confirm);
+        if matches!(hop, Hop::Foreign) {
+            break;
+        }
+        // Only a field of the infrastructure proves that what is above it was
+        // not written by the sender.
+        block.reports.append(&mut reports);
+        block.lowest = Some(field.value);
+        match hop {
+            Hop::Internal => continue,
+            Hop::Foreign | Hop::Unknown => {}
+            Hop::Border { ip, helo } => {
+                block.border = Some(Border {
+                    ip,
+                    helo,
+                    return_path: return_path.and_then(parse_return_path),
+                });
+                if google(&by) {
+                    block.google_report = fields
+                        .take_while(|field| !field.is("Received"))
+                        .find(|field| field.is("Authentication-Results"))
+                        .map(|field| field.value);
+                }
             }
-        } else if field.is("Return-Path") && return_path.is_none() {
-            return_path = Some((index, field.value));
+        }
+        break;
+    }
+    block
+}
+
+/// What a `Received` field says about the step it records.
+enum Hop {
+    /// Between hosts of the infrastructure: the field below is theirs too.
+    Internal,
+    /// The infrastructure accepted the message from an outside client.
+    Border { ip: IpAddr, helo: Option<String> },
+    /// A host of the infrastructure wrote the field, but it does not tell
+    /// where the message came from.
+    Unknown,
+    /// Written upstream.
+    Foreign,
+}
+
+fn hop(value: &[u8], by: &By, infrastructure: &Infrastructure, confirm: &Confirm<'_>) -> Hop {
+    let Some(items) = items(value).filter(|_| !matches!(by, By::Missing)) else {
+        return Hop::Foreign;
+    };
+    let client = client(&items);
+    let ip = client.as_ref().and_then(|client| client.ip);
+    // The infrastructure's internal hosts often have names of another domain
+    // (`compute1.internal`), so these hops are recognized whatever `by` says.
+    if over_lmtp(&items) || ip.is_some_and(|ip| !routable(ip)) {
+        return Hop::Internal;
+    }
+    if matches!(by, By::Host(host) if !infrastructure.owns(host)) {
+        return Hop::Foreign;
+    }
+    let Some(client) = client else {
+        let local = matches!(by, By::Internal)
+            || items
+                .iter()
+                .any(|item| matches!(item, Item::Comment(text) if text.contains("from userid")));
+        return if local { Hop::Internal } else { Hop::Unknown };
+    };
+    let Some(ip) = ip else {
+        return Hop::Unknown;
+    };
+    if !google(by) {
+        if exchange_online(by, ip) {
+            return Hop::Internal;
+        }
+        let mut undecided = false;
+        for name in client
+            .names
+            .iter()
+            .filter(|name| infrastructure.owns(name) && dns_name(name))
+        {
+            match confirm(name, ip) {
+                Some(true) => return Hop::Internal,
+                Some(false) => {}
+                None => undecided = true,
+            }
+        }
+        if undecided {
+            return Hop::Unknown;
         }
     }
-    let (border_index, received) = lowest?;
-    let (ip, helo) = client(received)?;
-    if !routable(ip) {
-        return None;
-    }
-    let return_path = return_path
-        .filter(|(index, _)| *index < border_index)
-        .and_then(|(_, value)| parse_return_path(value));
-    Some(Border {
+    Hop::Border {
         ip,
-        helo,
-        return_path,
-    })
+        helo: client.helo,
+    }
+}
+
+fn google(by: &By) -> bool {
+    matches!(by, By::Host(host) if host.trim_end_matches('.').eq_ignore_ascii_case(GOOGLE_MX))
+}
+
+/// Whether `ip` is a server of Exchange Online that hands a message to
+/// another one, `by`. Their names do not resolve, but their addresses are
+/// `2603:10?6::/32`, in the block registered to Microsoft (`2603:1000::/24`)
+/// and apart from the addresses of Azure's customers. Mail from the Internet
+/// never comes from them.
+fn exchange_online(by: &By, ip: IpAddr) -> bool {
+    let By::Host(host) = by else { return false };
+    let IpAddr::V6(ip) = ip else { return false };
+    let [first, second, ..] = ip.segments();
+    matches!(
+        organizational_domain(host).as_str(),
+        "outlook.com" | "office365.com"
+    ) && first == 0x2603
+        && second & 0xff0f == 0x1006
+}
+
+/// Whether the field records a delivery over LMTP (`with LMTP`, `LMTPS`,
+/// `LMTPA`...).
+fn over_lmtp(items: &[Item]) -> bool {
+    let mut words = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Word(word) => Some(word.as_str()),
+            Item::Comment(_) => None,
+        })
+        .skip_while(|word| !word.eq_ignore_ascii_case("by"));
+    words.any(|word| word.eq_ignore_ascii_case("with"))
+        && words
+            .next()
+            .and_then(|protocol| protocol.get(..4))
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("LMTP"))
 }
 
 /// `<local@domain>` or `<>`; anything else (a route, a missing bracket, no
@@ -153,13 +325,21 @@ fn items(value: &[u8]) -> Option<Vec<Item>> {
     Some(items)
 }
 
-/// The client of a `Received` field's `from` clause: its address and the
-/// `HELO` name it gave. The address is the one in the comment after the
-/// name, which the server that wrote the field looked up itself
-/// (`from helo.example (rdns.example [192.0.2.5])`); an address literal in
-/// place of the name stands for it when the comment has none.
-fn client(value: &[u8]) -> Option<(IpAddr, Option<String>)> {
-    let items = items(value)?;
+/// The client a `Received` field's `from` clause names.
+struct Client {
+    ip: Option<IpAddr>,
+    /// The `HELO` name it gave.
+    helo: Option<String>,
+    /// Every name the clause has for it, claimed or looked up.
+    names: Vec<String>,
+}
+
+/// The client of a `Received` field's `from` clause. Its address is the one
+/// in the comment after the name, which the server that wrote the field
+/// looked up itself (`from helo.example (rdns.example [192.0.2.5])`); an
+/// address literal in place of the name stands for it when the comment has
+/// none.
+fn client(items: &[Item]) -> Option<Client> {
     let mut items = items.iter();
     items.find(|item| matches!(item, Item::Word(word) if word.eq_ignore_ascii_case("from")))?;
     let Some(Item::Word(name)) = items.next() else {
@@ -170,6 +350,7 @@ fn client(value: &[u8]) -> Option<(IpAddr, Option<String>)> {
     if literal.is_some() {
         helo = None;
     }
+    let mut names: Vec<String> = helo.clone().into_iter().collect();
     let mut seen = None;
     let mut explicit_helo = None;
     for item in items {
@@ -178,6 +359,15 @@ fn client(value: &[u8]) -> Option<(IpAddr, Option<String>)> {
             Item::Comment(text) => {
                 if seen.is_none() {
                     seen = comment_address(text);
+                }
+                for word in text
+                    .split_whitespace()
+                    .filter(|word| address(word).is_none())
+                {
+                    let name = word.trim_end_matches('.');
+                    if !names.iter().any(|known| known == name) {
+                        names.push(name.to_owned());
+                    }
                 }
                 // qmail: `from unknown (HELO name) (192.0.2.5)`.
                 if explicit_helo.is_none()
@@ -194,15 +384,30 @@ fn client(value: &[u8]) -> Option<(IpAddr, Option<String>)> {
     {
         helo = explicit_helo;
     }
-    let helo = helo.filter(|name| !name.is_empty());
-    Some((seen.or(literal)?, helo))
+    Some(Client {
+        ip: seen.or(literal),
+        helo: helo.filter(|name| !name.is_empty()),
+        names,
+    })
 }
 
 /// The address a comment names: bracketed, with an optional `IPv6:` tag or
-/// port, else a bare address.
+/// port, else a bare address. The client chooses its `HELO` name and its
+/// reverse name, and may choose an address for either: a comment that quotes
+/// `HELO` names no address, and one in brackets goes before a bare one.
 fn comment_address(text: &str) -> Option<IpAddr> {
-    text.split(|ch: char| ch.is_whitespace() || ch == ',')
+    let mut words = text
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .filter(|word| !word.is_empty());
+    let first = words.clone().next()?;
+    if first.eq_ignore_ascii_case("HELO") || first.eq_ignore_ascii_case("EHLO") {
+        return None;
+    }
+    words
+        .clone()
+        .filter(|word| word.starts_with('['))
         .find_map(address)
+        .or_else(|| words.find_map(address))
 }
 
 /// An address as a `Received` field writes it: `192.0.2.5`, `[192.0.2.5]`,

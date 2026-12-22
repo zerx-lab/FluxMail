@@ -10,11 +10,12 @@ use std::{
 };
 
 use fluxmail_engine::{
-    AuthError, Authorizer, PendingDevice, PendingGrant, Refreshed, SystemClock, TokenPurpose,
+    AuthError, Authorizer, ClientRegistration, PendingDevice, PendingGrant, Refreshed, SystemClock,
+    TokenPurpose,
 };
 use fluxmail_net::Network;
 use fluxmail_oauth::{ClientConfig, OAuthAuthorizer, OAuthClients, Redirect};
-use fluxmail_proto::OAuthProvider;
+use fluxmail_proto::{CustomOAuth, OAuthProvider};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -70,6 +71,14 @@ impl Authorizer for NativeAuthorizer {
 
     fn revoke(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
         self.0.revoke(provider, refresh_token)
+    }
+
+    fn discover(&self, issuer: &str) -> Result<CustomOAuth, AuthError> {
+        self.0.discover(issuer)
+    }
+
+    fn register_client(&self, provider: &CustomOAuth) -> Result<ClientRegistration, AuthError> {
+        self.0.register_client(provider)
     }
 }
 
@@ -192,7 +201,26 @@ fn registration(value: Option<Value>, requires_secret: bool) -> Option<ClientCon
 
 #[cfg(test)]
 mod tests {
+    use fluxmail_engine::AuthErrorKind;
+
     use super::*;
+
+    #[test]
+    fn servers_are_looked_up_and_clients_registered_by_the_real_authorizer() {
+        let authorizer = NativeAuthorizer::new(Network::new());
+        // Both are refused before a request is made, but not as unsupported.
+        let error = authorizer.discover("http://id.example.org").unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+        let provider: CustomOAuth = serde_json::from_value(serde_json::json!({
+            "authorization_endpoint": "https://id.example.org/authorize",
+            "token_endpoint": "https://id.example.org/token",
+            "client_id": "",
+            "scopes": [],
+        }))
+        .unwrap();
+        let error = authorizer.register_client(&provider).err().unwrap();
+        assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+    }
 
     #[test]
     fn local_config_loads_the_registered_provider_and_ignores_extra_fields() {

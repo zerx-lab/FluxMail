@@ -219,6 +219,13 @@ impl WireMessage {
         self.removed.is_some()
     }
 
+    /// Whether a delta named the message with only what changed. `isDraft`
+    /// tells: every message has it, a draft too, it is never null, and it
+    /// does not change while the message stays in its folder.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.is_draft.is_none()
+    }
+
     /// The message's `receivedDateTime`, as Graph wrote it.
     pub(crate) fn received(&self) -> Option<&str> {
         self.received_date_time.as_deref()
@@ -359,6 +366,9 @@ fn message_ids(text: &str) -> Vec<String> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireMessageBody {
+    /// Graph names the type of a message only when it is a derived one.
+    #[serde(rename = "@odata.type")]
+    odata_type: Option<String>,
     #[serde(default)]
     pub(crate) id: String,
     #[serde(default, deserialize_with = "or_default")]
@@ -368,7 +378,7 @@ pub(crate) struct WireMessageBody {
     #[serde(default, deserialize_with = "or_default")]
     reply_to: Vec<Recipient>,
     body: Option<ItemBody>,
-    pub(crate) has_attachments: Option<bool>,
+    has_attachments: Option<bool>,
     importance: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     internet_message_headers: Vec<MessageHeader>,
@@ -424,7 +434,35 @@ impl WireAttachment {
     }
 }
 
+impl ItemBody {
+    fn is_html(&self) -> bool {
+        self.content_type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("html"))
+    }
+}
+
 impl WireMessageBody {
+    /// Whether this is a meeting message: an `eventMessage`, or the
+    /// `eventMessageRequest` and `eventMessageResponse` derived from it.
+    pub(crate) fn is_event(&self) -> bool {
+        self.odata_type
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with("#microsoft.graph.eventMessage"))
+    }
+
+    /// Whether the message has attachments to list. `hasAttachments` does not
+    /// count inline ones: the `cid:` references of the HTML give those away.
+    pub(crate) fn has_files(&self) -> bool {
+        self.has_attachments == Some(true)
+            || self
+                .body
+                .as_ref()
+                .filter(|body| body.is_html())
+                .and_then(|body| body.content.as_deref())
+                .is_some_and(|html| !parse::cid_references(html).is_empty())
+    }
+
     pub(crate) fn has_protected_header(&self) -> bool {
         self.internet_message_headers.iter().any(|header| {
             header
@@ -451,12 +489,9 @@ impl WireMessageBody {
             return None;
         }
         let item_body = self.body?;
+        let is_html = item_body.is_html();
         let content = item_body.content.unwrap_or_default();
-        let (text, html) = if item_body
-            .content_type
-            .as_deref()
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("html"))
-        {
+        let (text, html) = if is_html {
             let html = (!content.trim().is_empty()).then_some(content);
             let text = html
                 .as_deref()

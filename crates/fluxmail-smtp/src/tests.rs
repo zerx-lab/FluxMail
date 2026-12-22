@@ -1396,7 +1396,7 @@ mod transactions {
         session.send(&envelope(&[BOB]), MESSAGE).unwrap();
         // Ordinary replies are held to the shorter timeout again.
         let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
         assert!(error.message.contains("timed out"), "{error}");
         drop(session);
         server.finish();
@@ -1411,7 +1411,7 @@ mod transactions {
         // A second quit has nothing to say.
         session.quit();
         let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
         assert_eq!(server.finish().commands.last().unwrap(), "QUIT");
     }
 }
@@ -1506,7 +1506,7 @@ mod refused_recipients {
         // `DATA` cannot be taken back; the connection is gone, and with it
         // the message that was never sent.
         let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(again.kind, RemoteErrorKind::Deferred);
         let seen = server.finish();
         assert!(seen.bodies.is_empty());
         assert!(
@@ -1515,6 +1515,59 @@ mod refused_recipients {
                 .iter()
                 .any(|line| line == "RSET" || line == "QUIT")
         );
+    }
+
+    const TOO_MANY: &str = "452 4.5.3 Too many recipients\r\n";
+
+    #[test]
+    fn recipients_refused_for_their_number_show_the_servers_limit() {
+        let dave = "dave@example.net";
+        for refusal in [
+            TOO_MANY,
+            "452 Too many recipients\r\n",
+            "552 Too many recipients\r\n",
+        ] {
+            let mut steps = sign_in(&["PIPELINING", "CHUNKING"]);
+            steps.push(expect_all(
+                &[&mail(), &rcpt(BOB), &rcpt(CAROL), &rcpt(dave)],
+                &format!("{OK}{OK}{OK}{refusal}"),
+            ));
+            steps.push(expect("RSET", OK));
+            steps.push(quit());
+            let (server, mut session) = session(steps);
+            assert_eq!(session.features().max_recipients, None);
+            let error = session
+                .send(&envelope(&[BOB, CAROL, dave]), MESSAGE)
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Deferred, "{refusal}");
+            assert_eq!(session.features().max_recipients, Some(2), "{refusal}");
+            assert!(server.finish().bodies.is_empty());
+        }
+    }
+
+    #[test]
+    fn other_refusals_show_no_limit_on_recipients() {
+        let greylisted = "451 4.7.1 Greylisted\r\n";
+        for (bob, carol) in [
+            // Not even one is taken: smaller groups would not help.
+            (TOO_MANY, TOO_MANY),
+            // The server took one after it refused one.
+            (TOO_MANY, OK),
+            (OK, greylisted),
+            (OK, "452 4.2.2 Mailbox full\r\n"),
+        ] {
+            let mut steps = sign_in(&[]);
+            steps.push(expect(&mail(), OK));
+            steps.push(expect(&rcpt(BOB), bob));
+            steps.push(expect(&rcpt(CAROL), carol));
+            steps.push(expect("RSET", OK));
+            steps.push(quit());
+            let (server, mut session) = session(steps);
+            session.send(&envelope(&[BOB, CAROL]), MESSAGE).unwrap_err();
+            assert_eq!(session.features().max_recipients, None, "{bob}{carol}");
+            session.quit();
+            server.finish();
+        }
     }
 
     #[test]
@@ -1604,28 +1657,80 @@ mod failures {
     }
 
     #[test]
-    fn a_server_that_hangs_up_with_421_is_unreachable_and_gets_no_more_commands() {
+    fn a_421_at_any_step_is_deferred_and_the_server_gets_no_more_commands() {
         let mut steps = sign_in(&[]);
         steps.push(expect(&mail(), "421 4.3.2 Service shutting down\r\n"));
         let (server, mut session) = session(steps);
         let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
         assert!(error.message.contains("421"), "{error}");
         drop(session);
         assert_eq!(server.finish().commands.len(), 3);
+
+        // In answer to the whole message it still is an answer: the server
+        // did not take it.
+        let mut steps = transaction_up_to_the_end();
+        steps.push(data("421 4.3.2 Service shutting down\r\n"));
+        let (server, mut session) = self::session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
+        drop(session);
+        assert_eq!(server.finish().bodies.len(), 1);
     }
 
     #[test]
-    fn a_lost_connection_is_unreachable() {
-        let mut steps = sign_in(&[]);
-        steps.push(expect(&mail(), ""));
-        steps.push(Step::Hangup);
-        let (server, mut session) = session(steps);
-        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-        let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
-        server.finish();
+    fn a_connection_lost_before_the_message_was_whole_is_deferred() {
+        let before_data = |extensions: &[&str]| {
+            let mut steps = sign_in(extensions);
+            steps.push(expect(&mail(), OK));
+            steps.push(expect(&rcpt(BOB), OK));
+            steps
+        };
+        let mut at_sender = sign_in(&[]);
+        at_sender.push(expect(&mail(), ""));
+        let mut at_data = before_data(&[]);
+        at_data.push(expect("DATA", ""));
+        // The server has the first chunk of three, and hangs up in place of
+        // the reply to it.
+        let mut at_chunk = before_data(&["CHUNKING"]);
+        at_chunk.push(bdat(""));
+        let mut pipelined = sign_in(&["PIPELINING"]);
+        pipelined.push(expect_all(
+            &[&mail(), &rcpt(BOB), "DATA"],
+            &format!("{OK}{OK}"),
+        ));
+        let long = b"0123456789abcde\r\n".repeat(CHUNK_SIZE * 5 / 2 / 17);
+        for (mut steps, message) in [
+            (at_sender, MESSAGE),
+            (at_data, MESSAGE),
+            (at_chunk, long.as_slice()),
+            (pipelined, MESSAGE),
+        ] {
+            steps.push(Step::Hangup);
+            let (server, mut session) = session(steps);
+            let error = session.send(&envelope(&[BOB]), message).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Deferred, "{error}");
+            let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+            assert_eq!(again.kind, RemoteErrorKind::Deferred);
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn a_connection_lost_after_the_whole_message_is_unreachable() {
+        let mut with_data = transaction_up_to_the_end();
+        with_data.push(data(""));
+        let mut with_chunk = sign_in(&["CHUNKING"]);
+        with_chunk.push(expect(&mail(), OK));
+        with_chunk.push(expect(&rcpt(BOB), OK));
+        with_chunk.push(bdat(""));
+        for mut steps in [with_data, with_chunk] {
+            steps.push(Step::Hangup);
+            let (server, mut session) = session(steps);
+            let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+            assert_eq!(server.finish().bodies.len(), 1);
+        }
     }
 
     #[test]
@@ -1636,7 +1741,7 @@ mod failures {
         let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
         let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(again.kind, RemoteErrorKind::Deferred);
         server.finish();
     }
 
@@ -1648,7 +1753,7 @@ mod failures {
         let submitter = submitter.with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
         let mut session = submitter.connect(&endpoint, &password_login()).unwrap();
         let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
         assert!(error.message.contains("timed out"), "{error}");
         drop(session);
         server.finish();
@@ -1670,11 +1775,11 @@ mod failures {
         });
         let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
         waker.join().unwrap();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
         assert!(error.message.contains("interrupted"), "{error}");
         // Later calls fail at once, not after a timeout.
         let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
-        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(again.kind, RemoteErrorKind::Deferred);
         drop(session);
         server.finish();
     }

@@ -1,16 +1,17 @@
 //! Gmail reads shared by labels of one account during a sync round.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
-use fluxmail_engine::{RemoteError, RemoteItem};
+use fluxmail_engine::{Clock, RemoteError, RemoteItem, SystemClock};
 
 use crate::{
+    failures::{Failing, Failures},
     http::{Http, protocol, segment},
     message,
-    sync::HistoryPage,
+    sync::{Affected, HistoryPage},
 };
 
 const MAX_HISTORY_PAGES: usize = 32;
@@ -19,18 +20,22 @@ const MAX_MESSAGE_READS: usize = 2_048;
 
 type MessageRead = Result<Option<RemoteItem>, RemoteError>;
 
-#[derive(Default)]
 pub(crate) struct SyncCache {
+    clock: Arc<dyn Clock>,
     round: Option<RoundCache>,
     sync_error: Option<RemoteError>,
     /// User label names by label id, read with the folders of the account.
     user_labels: HashMap<String, String>,
+    /// The messages Gmail fails to give, shared by the account's sessions.
+    failures: Arc<Failures>,
 }
 
 #[derive(Default)]
 struct RoundCache {
     history: Vec<HistoryRead>,
     messages: HashMap<String, Option<RemoteItem>>,
+    /// The messages Gmail failed to give in this round.
+    failed: HashSet<String>,
     watermark: Option<String>,
 }
 
@@ -44,10 +49,31 @@ struct HistoryRead {
 pub(crate) struct CachedHistoryPage {
     pub(crate) history_id: String,
     pub(crate) next_page_token: Option<String>,
-    pub(crate) affected: BTreeMap<String, bool>,
+    pub(crate) affected: BTreeMap<String, Affected>,
+}
+
+impl Default for SyncCache {
+    fn default() -> Self {
+        Self::new(Arc::new(SystemClock), Arc::default())
+    }
 }
 
 impl SyncCache {
+    pub(crate) fn new(clock: Arc<dyn Clock>, failures: Arc<Failures>) -> Self {
+        Self {
+            clock,
+            round: None,
+            sync_error: None,
+            user_labels: HashMap::new(),
+            failures,
+        }
+    }
+
+    /// The time in Unix seconds.
+    pub(crate) fn now(&self) -> i64 {
+        self.clock.now()
+    }
+
     pub(crate) fn begin(&mut self) {
         self.round = Some(RoundCache::default());
         self.sync_error = None;
@@ -70,7 +96,10 @@ impl SyncCache {
     // of its changes on the server.
     pub(crate) fn invalidate(&mut self) {
         if let Some(round) = &mut self.round {
-            *round = RoundCache::default();
+            *round = RoundCache {
+                failed: std::mem::take(&mut round.failed),
+                ..RoundCache::default()
+            };
         }
     }
 
@@ -93,6 +122,36 @@ impl SyncCache {
 
     pub(crate) fn take_sync_error(&mut self) -> Option<RemoteError> {
         self.sync_error.take()
+    }
+
+    pub(crate) fn failures(&self) -> &Failures {
+        &self.failures
+    }
+
+    /// What is known of message `id` when it is failing and not to be asked
+    /// for at `now`: its wait is not over, or this round did ask.
+    pub(crate) fn passed_over(&self, id: &str, now: i64) -> Option<Failing> {
+        let failed = self
+            .round
+            .as_ref()
+            .is_some_and(|round| round.failed.contains(id));
+        self.failures
+            .get(id)
+            .filter(|failing| failed || failing.due > now)
+    }
+
+    /// Counts a failure to give message `id` (see [`Failures::failed`]).
+    pub(crate) fn failed(&mut self, id: &str, now: i64) -> Option<Failing> {
+        if let Some(round) = &mut self.round {
+            round.failed.insert(id.to_owned());
+        }
+        self.failures.failed(id, now)
+    }
+
+    /// Whether messages were given up for the first time since the last
+    /// call, in this session or one before it.
+    pub(crate) fn take_incomplete(&mut self) -> bool {
+        self.failures.take_untold()
     }
 
     pub(crate) fn history(

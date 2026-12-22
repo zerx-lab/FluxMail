@@ -1,9 +1,49 @@
-use fluxmail_proto::{ArchiveFormat, Command, ExportReport, MessageFlags, Query, Response};
+use std::sync::Mutex;
+
+use fluxmail_proto::{
+    ArchiveFormat, Command, ExportReport, MailboxRole, MessageFlags, MessageId, Query, Response,
+};
 
 use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread};
-use crate::Storage;
 use crate::engine::rig::{Rig, server};
-use crate::testing::{Call, unseen};
+use crate::testing::{Call, FakeFiles, Fixture, MemoryStorage, unseen};
+use crate::{Engine, FileEntry, FileError, FileWriter, Files, Storage};
+
+/// A file system where the messages `doomed` are deleted from `storage` as
+/// the first message of an export is written.
+struct DeletingFiles {
+    files: FakeFiles,
+    storage: MemoryStorage,
+    doomed: Mutex<Vec<MessageId>>,
+}
+
+impl Files for DeletingFiles {
+    fn join(&self, dir: &str, name: &str) -> String {
+        self.files.join(dir, name)
+    }
+
+    fn create_dir_all(&self, path: &str) -> Result<(), FileError> {
+        self.files.create_dir_all(path)
+    }
+
+    fn create(&self, path: &str) -> Result<Box<dyn FileWriter>, FileError> {
+        let doomed = std::mem::take(&mut *self.doomed.lock().unwrap());
+        self.storage.clone().delete_messages(&doomed).unwrap();
+        self.files.create(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
+        self.files.rename(from, to)
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<FileEntry>, FileError> {
+        self.files.list(dir)
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>, FileError> {
+        self.files.read(path)
+    }
+}
 
 fn big(subject: &str) -> Vec<u8> {
     let mut raw = format!(
@@ -186,6 +226,86 @@ fn a_maildir_round_trips_with_its_flags_and_an_account_makes_a_maildir_tree() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].flags.answered && rows[0].flags.seen);
     assert_eq!(rig.messages(inbox).len(), 3);
+}
+
+#[test]
+fn mail_deleted_during_an_export_does_not_end_it() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let mailbox = fx
+        .storage
+        .clone()
+        .create_local_mailbox(account, vec!["Kept".to_owned()], MailboxRole::Archive)
+        .unwrap()
+        .mailbox
+        .id;
+    for index in 0..250_u32 {
+        let id = fx
+            .storage
+            .seed_message(mailbox, index, "Kept", i64::from(index))
+            .id;
+        fx.storage
+            .clone()
+            .set_message_body(id, PLAIN.to_vec(), String::new())
+            .unwrap();
+    }
+    let listed = fx.storage.listing(mailbox);
+    // The last one of the first page, and one further down.
+    let doomed = vec![listed[99].id, listed[180].id];
+    let mut services = fx.services();
+    services.files = Box::new(DeletingFiles {
+        files: fx.files.clone(),
+        storage: fx.storage.clone(),
+        doomed: Mutex::new(doomed),
+    });
+    let engine = Engine::new(services, crate::testing::manual_sync(50));
+
+    let done = report(
+        engine
+            .query(Query::ExportMailbox {
+                mailbox,
+                format: ArchiveFormat::Maildir,
+                path: "box".to_owned(),
+            })
+            .unwrap(),
+    );
+
+    assert_eq!((done.messages, done.skipped), (248, 2));
+    assert_eq!(fx.files.paths().len(), 248);
+}
+
+#[test]
+fn folders_of_one_name_in_and_beside_the_inbox_export_apart() {
+    let fx = server();
+    fx.server.add_mailbox("INBOX/Archive", None);
+    fx.server.add_mailbox("INBOX/Work", None);
+    fx.server.deliver_raw("Archive", PLAIN, unseen());
+    fx.server.deliver_raw("INBOX/Archive", QUOTING, unseen());
+    fx.server.deliver_raw("INBOX/Work", PLAIN, unseen());
+    let rig = Rig::new(fx);
+
+    let done = report(
+        rig.engine
+            .query(Query::ExportAccount {
+                account: rig.account,
+                format: ArchiveFormat::Maildir,
+                path: "tree".to_owned(),
+            })
+            .unwrap(),
+    );
+
+    assert_eq!((done.folders, done.messages), (4, 3));
+    let paths = rig.fx.files.paths();
+    let mail_in = |folder: &str| -> Vec<Vec<u8>> {
+        paths
+            .iter()
+            .filter(|path| path.starts_with(&format!("tree/{folder}/new/")))
+            .map(|path| rig.fx.files.file(path).unwrap())
+            .collect()
+    };
+    assert_eq!(mail_in(".Archive"), [PLAIN], "{paths:?}");
+    assert_eq!(mail_in(".INBOX.Archive"), [QUOTING], "{paths:?}");
+    assert_eq!(mail_in(".Work"), [PLAIN], "{paths:?}");
 }
 
 #[test]

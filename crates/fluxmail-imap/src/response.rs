@@ -747,10 +747,17 @@ fn fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Fetch<'a>> {
                 fetch.mod_seq = value.list()?.first().and_then(Value::number);
             }
             b"BODYSTRUCTURE" | b"BODY" => {
-                // A structure that cannot be read costs the paperclip, not
-                // the whole answer.
-                let value = lexer.value()?;
-                fetch.structure = value.list().and_then(root_part);
+                // A structure that cannot be read, or nests deeper than
+                // this reads, costs the paperclip, not the whole answer.
+                let start = lexer.pos;
+                fetch.structure = match lexer.value() {
+                    Some(value) => value.list().and_then(root_part),
+                    None => {
+                        lexer.pos = start;
+                        lexer.skip_value()?;
+                        None
+                    }
+                };
             }
             b"X-GM-THRID" => fetch.gmail_thread = lexer.number(),
             b"PREVIEW" => fetch.preview = lexer.value()?.string(),
@@ -1019,8 +1026,25 @@ impl<'a> Lexer<'a> {
         self.buf.get(self.pos..).unwrap_or_default()
     }
 
-    /// A run of characters up to a space, parenthesis or line end. Square
-    /// brackets keep what they enclose together (`BODY[HEADER.FIELDS (A B)]`).
+    /// A run of characters up to a space, parenthesis or line end. A square
+    /// bracket is one of them: a keyword may well hold a `[` alone.
+    fn atom(&mut self) -> Option<&'a [u8]> {
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|byte| !matches!(byte, b' ' | b'(' | b')' | b'\r' | b'\n'))
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        self.buf.get(start..self.pos)
+    }
+
+    /// Like [`atom`](Self::atom) for the name of a `FETCH` item, where square
+    /// brackets keep what they enclose together
+    /// (`BODY[HEADER.FIELDS (A B)]`).
     fn word(&mut self) -> Option<&'a [u8]> {
         self.skip_spaces();
         let start = self.pos;
@@ -1106,6 +1130,40 @@ impl<'a> Lexer<'a> {
         Some(data)
     }
 
+    /// Whether a literal starts here. A `~` may also start an atom.
+    fn at_literal(&self) -> bool {
+        let rest = self.rest();
+        rest.starts_with(b"{") || rest.starts_with(b"~{")
+    }
+
+    /// Passes over one value however deep it nests, without recursion.
+    fn skip_value(&mut self) -> Option<()> {
+        let mut depth = 0usize;
+        loop {
+            self.skip_spaces();
+            match self.peek()? {
+                b'(' => {
+                    self.pos += 1;
+                    depth += 1;
+                }
+                b')' => {
+                    self.pos += 1;
+                    depth = depth.checked_sub(1)?;
+                }
+                b'"' => drop(self.quoted()?),
+                _ if self.at_literal() => {
+                    self.literal()?;
+                }
+                _ => {
+                    self.atom()?;
+                }
+            }
+            if depth == 0 {
+                return Some(());
+            }
+        }
+    }
+
     fn value(&mut self) -> Option<Value<'a>> {
         self.value_at(0)
     }
@@ -1128,13 +1186,13 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'"' => self.quoted().map(Value::Text),
-            b'{' | b'~' => self.literal().map(|data| Value::Text(Cow::Borrowed(data))),
+            _ if self.at_literal() => self.literal().map(|data| Value::Text(Cow::Borrowed(data))),
             _ => {
-                let word = self.word()?;
-                if word.eq_ignore_ascii_case(b"NIL") {
+                let atom = self.atom()?;
+                if atom.eq_ignore_ascii_case(b"NIL") {
                     Some(Value::Nil)
                 } else {
-                    Some(Value::Atom(word))
+                    Some(Value::Atom(atom))
                 }
             }
         }
@@ -1488,5 +1546,40 @@ NIL NIL)(\"text\" \"html\" NIL NIL NIL \"7bit\" 20 1 NIL NIL NIL) \"alternative\
         // A list nested beyond reason is refused, not recursed into.
         let deep = format!("* 1 FETCH (X {}{})\r\n", "(".repeat(100), ")".repeat(100));
         assert!(parse(deep.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_structure_nested_too_deep_costs_only_the_structure() {
+        for levels in [40, 100_000] {
+            let answer = format!(
+                "* 1 FETCH (UID 9 BODYSTRUCTURE {}\"a ) \\\" (\" {{3}}\r\n))( NIL{} \
+RFC822.SIZE 77 FLAGS (\\Seen))\r\n",
+                "(".repeat(levels),
+                ")".repeat(levels)
+            );
+            let Response::Fetch(fetch) = text(&answer) else {
+                panic!("not a FETCH");
+            };
+            assert_eq!(fetch.uid, Some(9));
+            assert!(fetch.structure.is_none());
+            assert_eq!(fetch.size, Some(77));
+            assert_eq!(fetch.flags, Some(vec!["\\Seen".to_owned()]));
+        }
+        // One that never ends is still a broken answer.
+        assert!(parse(b"* 1 FETCH (UID 9 BODYSTRUCTURE ((\"a\")\r\n").is_none());
+    }
+
+    #[test]
+    fn keywords_may_hold_an_open_bracket_or_start_with_a_tilde() {
+        let Response::Fetch(fetch) =
+            text("* 3 FETCH (UID 9 FLAGS ([work ~later \\Seen) RFC822.SIZE 77)\r\n")
+        else {
+            panic!("not a FETCH");
+        };
+        assert_eq!(
+            fetch.flags,
+            Some(["[work", "~later", "\\Seen"].map(str::to_owned).into())
+        );
+        assert_eq!((fetch.uid, fetch.size), (Some(9), Some(77)));
     }
 }

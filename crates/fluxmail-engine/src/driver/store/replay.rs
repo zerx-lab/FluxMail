@@ -4,28 +4,62 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::slice;
 
-use fluxmail_proto::{FlagChange, MailboxId, MessageFlags, MessageId, SearchCriteria};
+use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId};
 
 use super::{
-    Placement, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
+    Emptying, Placement, Protected, Round, Step, announce_mailboxes, announce_removals,
+    announce_upserts, holds_labels, label, protocol, rename_labels,
+    sync::{Reset, store_items},
+    throttled,
 };
 use crate::engine::moves::release_sources;
-use crate::ops::{self, CopyPhase, Op, Origin};
+use crate::ops::{self, CopyPhase, Op, Origin, Started};
+use crate::shared::Locked;
 use crate::{
-    DirtyMessage, Error, MailboxUpdate, NewMessage, QueuedOp, Relocation, RemoteErrorKind,
-    ThreadLinks, parse,
+    DirtyMessage, Error, FlagEdits, MailboxUpdate, NewMessage, QueuedOp, Relocation, RemoteEdit,
+    RemoteError, RemoteErrorKind, RemoteItem, Storage, StoredMailbox, ThreadLinks, parse,
 };
+
+/// How many messages of an emptied folder are deleted between checkpoints:
+/// what Gmail deletes in one request.
+pub(super) const EXPUNGE_BATCH: usize = 1_000;
+
+/// How often an operation may fail before its messages are no longer looked
+/// up one by one to take it back.
+pub(super) const LOOKUP_ATTEMPTS: u32 = 3;
 
 impl Round<'_, '_, '_> {
     pub(super) fn replay(&mut self) -> Step {
         let queued = ops::queued(&mut *self.ctx.lock()?, self.ctx.account)?;
         let mut cancelled = HashSet::new();
-        for (entry, mut op) in queued {
+        let mut put_off = PutOff::default();
+        for (mut entry, mut op) in queued {
             if cancelled.contains(&entry.id) {
+                continue;
+            }
+            if put_off.holds(&op) {
+                let mut storage = self.ctx.lock()?;
+                if !ops::is_kept(&*storage, &entry, &op)? {
+                    put_off.add(&mut *storage, self.ctx.account, &op)?;
+                }
                 continue;
             }
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
+            }
+            if matches!(
+                op,
+                Op::Delete { .. } | Op::StoreExpunge { .. } | Op::DeleteMailbox { .. }
+            ) {
+                // Taking back an earlier operation may have changed this one
+                // or given it up (see `keep_in_place`).
+                let latest = ops::queued(&mut *self.ctx.lock()?, self.ctx.account)?
+                    .into_iter()
+                    .find(|(queued, _)| queued.id == entry.id);
+                let Some(latest) = latest else {
+                    continue;
+                };
+                (entry, op) = latest;
             }
             if matches!(
                 op,
@@ -37,28 +71,42 @@ impl Round<'_, '_, '_> {
             {
                 continue;
             }
-            if entry.discarded {
-                if self.revert(&op, &mut cancelled)?.is_break() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                ops::finish(&mut self.ctx.lock()?, &entry)?;
-                continue;
+            self.stop_asking = entry.discarded || entry.attempts >= LOOKUP_ATTEMPTS;
+            let mut refused = None;
+            let mut outcome = if entry.discarded {
+                self.revert(&op, &mut cancelled)
+            } else {
+                self.carry_out(&entry, &mut op)
+            };
+            if !entry.discarded
+                && let Err(Error::Remote(error)) = &outcome
+                && error.is_refusal()
+            {
+                refused = Some(error.clone());
+                outcome = self.revert(&op, &mut cancelled);
             }
-            match self.carry_out(&entry, &mut op) {
+            match outcome {
                 Ok(ControlFlow::Continue(())) => {
                     // A copy operation can retain uncertain items for the
                     // user while the rest of the queue moves on.
-                    if !matches!(op, Op::Copy { items, .. } if !items.is_empty()) {
+                    if entry.discarded
+                        || refused.is_some()
+                        || !matches!(op, Op::Copy { items, .. } if !items.is_empty())
+                    {
                         ops::finish(&mut self.ctx.lock()?, &entry)?;
+                    }
+                    if let Some(error) = refused {
+                        self.refusal.get_or_insert(error);
                     }
                 }
                 Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
-                Err(Error::Remote(error)) if error.is_refusal() => {
-                    if self.revert(&op, &mut cancelled)?.is_break() {
-                        return Ok(ControlFlow::Break(()));
+                Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred => {
+                    {
+                        let mut storage = self.ctx.lock()?;
+                        ops::fail(&mut storage, &entry, &error.to_string())?;
+                        put_off.add(&mut *storage, self.ctx.account, &op)?;
                     }
-                    ops::finish(&mut self.ctx.lock()?, &entry)?;
-                    self.refusal.get_or_insert(error);
+                    self.put_off(error);
                 }
                 Err(error) => {
                     ops::fail(&mut self.ctx.lock()?, &entry, &error.to_string())?;
@@ -66,6 +114,8 @@ impl Round<'_, '_, '_> {
                 }
             }
         }
+        self.stop_asking = false;
+        self.marking = put_off.marking;
         Ok(ControlFlow::Continue(()))
     }
 
@@ -103,8 +153,12 @@ impl Round<'_, '_, '_> {
                 Op::Delete { items } => {
                     let Some(item) = items.last() else { break };
                     if let Some(id) = &item.remote_id {
-                        match self.driver.session.destroy(slice::from_ref(id)) {
-                            Ok(()) => self.remove_aliases(slice::from_ref(id))?,
+                        let folder = self.folder_to_clear(item.mailbox)?;
+                        match self.driver.session.destroy(slice::from_ref(id), &folder) {
+                            Ok(stayed) if stayed.is_empty() => {
+                                self.remove_aliases(slice::from_ref(id))?;
+                            }
+                            Ok(_) => {}
                             Err(error) if error.is_refusal() => {
                                 if self.pause() {
                                     return Ok(ControlFlow::Break(()));
@@ -121,17 +175,23 @@ impl Round<'_, '_, '_> {
                 Op::Append {
                     mailbox,
                     items,
-                    sources,
+                    started,
+                    ..
                 } => {
                     let Some(&id) = items.first() else { break };
-                    let held = match self.replay_append(id, *mailbox) {
+                    let mailbox = *mailbox;
+                    let before = started.take().filter(|started| started.id == id);
+                    let held = match self.replay_append(entry, op, id, mailbox, before) {
                         Ok(held) => held,
                         Err(Error::Remote(error)) if error.is_refusal() => {
-                            self.discard(id, *mailbox)?;
+                            self.discard(id, mailbox)?;
                             self.refusal.get_or_insert(error);
                             false
                         }
                         Err(error) => return Err(error),
+                    };
+                    let Op::Append { items, sources, .. } = op else {
+                        break;
                     };
                     items.remove(0);
                     // The original of a message moved from another account
@@ -143,11 +203,29 @@ impl Round<'_, '_, '_> {
                     };
                     sources.retain(|sourced| items.contains(&sourced.copy));
                     let more = !items.is_empty();
-                    if !released.is_empty() {
-                        op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
-                        release_sources(self.ctx, &released)?;
+                    // Under one lock: a move given up while its message was
+                    // sent keeps the original, and the rest is not sent.
+                    let given_up = {
+                        let mut storage = self.ctx.lock()?;
+                        op.checkpoint(&mut *storage, entry.id)?;
+                        ops::given_up(&*storage, self.ctx.account, entry.id)?
+                    };
+                    if given_up {
+                        if let Op::Append { items, .. } = op {
+                            for &id in items.iter() {
+                                self.discard(id, mailbox)?;
+                            }
+                        }
+                        break;
                     }
-                    more
+                    release_sources(self.ctx, &released)?;
+                    if !more {
+                        break;
+                    }
+                    if self.pause() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    continue;
                 }
                 _ => return self.folder_op(entry, op),
             };
@@ -168,22 +246,14 @@ impl Round<'_, '_, '_> {
                 mailbox,
                 known,
                 snapshot,
+                ..
             } => {
                 let mailbox = *mailbox;
-                let Some(remote) = self.target(mailbox)? else {
-                    return Ok(ControlFlow::Continue(()));
-                };
+                let remote = self.folder_to_clear(mailbox)?;
                 if snapshot.is_none() {
-                    let criteria = SearchCriteria {
-                        before: Some(entry.queued_at),
-                        ..SearchCriteria::default()
+                    let Some(mut selected) = self.list_to_empty(entry, &remote)? else {
+                        return Ok(ControlFlow::Break(()));
                     };
-                    let listed = self
-                        .driver
-                        .session
-                        .search(Some(&remote), &criteria, u32::MAX)?;
-                    let mut selected: BTreeSet<_> =
-                        listed.into_iter().map(|item| item.id).collect();
                     selected.extend(std::mem::take(known));
                     *snapshot = Some(selected.into_iter().collect());
                     op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
@@ -191,14 +261,31 @@ impl Round<'_, '_, '_> {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
-                if let Op::StoreExpunge {
+                while let Op::StoreExpunge {
                     snapshot: Some(ids),
+                    keep,
                     ..
                 } = op
                     && !ids.is_empty()
                 {
-                    self.driver.session.destroy(ids)?;
-                    self.remove_aliases(ids)?;
+                    let mut batch = ids.split_off(ids.len().saturating_sub(EXPUNGE_BATCH));
+                    // What is to stay may have become known only after the
+                    // selection was made.
+                    batch.retain(|id| !keep.contains(id));
+                    if !batch.is_empty() {
+                        let stayed: HashSet<String> = self
+                            .driver
+                            .session
+                            .destroy(&batch, &remote)?
+                            .into_iter()
+                            .collect();
+                        batch.retain(|id| !stayed.contains(id));
+                        self.remove_aliases(&batch)?;
+                    }
+                    op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
+                    if self.pause() {
+                        return Ok(ControlFlow::Break(()));
+                    }
                 }
                 self.repair.insert(mailbox);
                 self.relist = true;
@@ -246,16 +333,18 @@ impl Round<'_, '_, '_> {
                 mailbox,
                 parent,
                 name,
+                was,
                 ..
             } => {
                 if let Some(remote) = self.target(*mailbox)? {
-                    let parent = self.parent(*parent)?;
+                    let above = self.parent(*parent)?;
                     self.driver
                         .session
-                        .rename_folder(&remote, parent.as_deref(), name)?;
+                        .rename_folder(&remote, above.as_deref(), name)?;
+                    self.follow_rename(*mailbox, *parent, name, was)?;
                 }
             }
-            Op::DeleteMailbox { remote } => {
+            Op::DeleteMailbox { remote, .. } => {
                 self.driver.session.delete_folder(remote)?;
                 self.relist = true;
             }
@@ -283,7 +372,7 @@ impl Round<'_, '_, '_> {
                 }
             }
             Op::StoreMarkRead { mailbox, known } => {
-                let Some(remote) = self.target(*mailbox)? else {
+                let Some(remote) = self.folder_of(*mailbox)? else {
                     return Ok(ControlFlow::Continue(()));
                 };
                 // A retry lists again: what an earlier try marked is no
@@ -310,6 +399,50 @@ impl Round<'_, '_, '_> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// The ids of the messages that the folder `remote` held when `entry`,
+    /// which empties it, was queued; `None` when the round has to stop. A
+    /// listing that was held back goes on where it stopped.
+    fn list_to_empty(
+        &mut self,
+        entry: &QueuedOp,
+        remote: &str,
+    ) -> Result<Option<BTreeSet<String>>, Error> {
+        let mut listing = self
+            .driver
+            .emptying
+            .take()
+            .filter(|listing| listing.op == entry.id)
+            .unwrap_or_else(|| Emptying {
+                op: entry.id,
+                ids: BTreeSet::new(),
+                page: None,
+            });
+        loop {
+            let listed =
+                self.driver
+                    .session
+                    .list_ids(remote, entry.queued_at, listing.page.as_deref());
+            let (ids, next) = match listed {
+                Ok(page) => page,
+                Err(error) => {
+                    if throttled(&error) {
+                        self.driver.emptying = Some(listing);
+                    }
+                    return Err(error.into());
+                }
+            };
+            listing.ids.extend(ids);
+            if next.is_none() {
+                return Ok(Some(listing.ids));
+            }
+            listing.page = next;
+            if self.pause() {
+                self.driver.emptying = Some(listing);
+                return Ok(None);
+            }
+        }
+    }
+
     fn target(&self, id: MailboxId) -> Result<Option<String>, Error> {
         let Some(stored) = self.ctx.lock()?.mailbox(id)? else {
             return Ok(None);
@@ -320,6 +453,24 @@ impl Round<'_, '_, '_> {
             )));
         }
         Ok(Some(stored.remote))
+    }
+
+    /// The server's id of the folder `id`, also when it was deleted here and
+    /// the server is still to be told; `None` when it is gone.
+    fn folder_of(&self, id: MailboxId) -> Result<Option<String>, Error> {
+        if let Some(remote) = self.target(id)? {
+            return Ok(Some(remote));
+        }
+        let deletion = ops::deletion_of(&mut *self.ctx.lock()?, self.ctx.account, id)?;
+        Ok(deletion.map(|deletion| deletion.remote))
+    }
+
+    /// The server's id of the folder `id`, which messages are to be deleted
+    /// from for good. Where nothing knows it any more they are not, and the
+    /// person is told.
+    fn folder_to_clear(&self, id: MailboxId) -> Result<String, Error> {
+        self.folder_of(id)?
+            .ok_or_else(|| protocol(format!("folder {id} to delete messages from is gone")))
     }
 
     fn parent(&self, parent: Option<MailboxId>) -> Result<Option<String>, Error> {
@@ -353,21 +504,15 @@ impl Round<'_, '_, '_> {
             return Ok(ControlFlow::Continue(()));
         }
         if !add.is_empty() || !remove.is_empty() {
-            let change = FlagChange {
-                add_keywords: add.to_vec(),
-                remove_keywords: remove.to_vec(),
-                ..FlagChange::default()
-            };
-            let current = self.ctx.lock()?.message_location(item.id)?;
-            let flags = current.map_or_else(|| original_flags(item), |location| location.flags);
-            let keywords = if self.driver.placement == Placement::Pending {
-                change.apply_keywords_with(&item.keywords, |left, right| left == right)
-            } else {
-                change.apply_keywords(&item.keywords)
-            };
-            self.driver
-                .session
-                .set_flags(&[(id.clone(), flags, keywords)])?;
+            self.driver.session.set_flags(&[RemoteEdit {
+                id: id.clone(),
+                flags: original_flags(item),
+                edits: FlagEdits {
+                    added: add.to_vec(),
+                    removed: remove.to_vec(),
+                    ..FlagEdits::default()
+                },
+            }])?;
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
@@ -381,17 +526,33 @@ impl Round<'_, '_, '_> {
     }
 
     /// Stores one imported message on the server; it takes the id the server
-    /// gave it.
-    fn replay_append(&mut self, id: MessageId, mailbox: MailboxId) -> Result<bool, Error> {
+    /// gave it. After an upload that began `before`, the server may have the
+    /// message already.
+    fn replay_append(
+        &mut self,
+        entry: &QueuedOp,
+        op: &mut Op,
+        id: MessageId,
+        mailbox: MailboxId,
+        before: Option<Started>,
+    ) -> Result<bool, Error> {
         let Some(target) = self.target(mailbox)? else {
             // Deleted here since, with the messages that were to go in.
             return Ok(false);
         };
-        let (raw, summary) = {
+        let (raw, summary, links) = {
             let storage = self.ctx.lock()?;
             (
                 storage.message_body(id)?,
                 storage.summaries(&[id])?.into_iter().next(),
+                if before
+                    .as_ref()
+                    .is_some_and(|before| before.remote.is_none())
+                {
+                    storage.message_links(id)?
+                } else {
+                    None
+                },
             )
         };
         let (Some(raw), Some(summary)) = (raw, summary) else {
@@ -399,16 +560,90 @@ impl Round<'_, '_, '_> {
             return Ok(false);
         };
         ops::within_upload_limit(&raw, self.driver.session.features().max_upload)?;
-        let remote =
-            self.driver
-                .session
-                .append(&target, &raw, summary.flags, Some(summary.date))?;
+        let session = &mut self.driver.session;
+        let stored = if let Some(Started {
+            remote: Some(remote),
+            flags,
+            ..
+        }) = &before
+        {
+            session
+                .finish_import(&target, remote, &raw, *flags, summary.date)?
+                .then(|| remote.clone())
+        } else if let Some(message_id) = links.and_then(|links| links.message_id) {
+            match session.find_message(&target, &message_id, summary.date) {
+                Ok(stored) => stored,
+                // Only the lookup was refused, not the message: at worst
+                // the upload leaves a second copy.
+                Err(error) if error.is_refusal() => {
+                    log::warn!("Cannot look for an imported message, uploading it: {error}");
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let (remote, sent) = match stored.zip(before) {
+            Some((remote, before)) => (remote, before.flags),
+            None => {
+                if let Op::Append { started, .. } = op {
+                    *started = Some(Started {
+                        id,
+                        flags: summary.flags,
+                        remote: None,
+                    });
+                }
+                op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
+                let ctx = self.ctx;
+                let mut created = |remote: &str| {
+                    if let Op::Append {
+                        started: Some(started),
+                        ..
+                    } = op
+                    {
+                        started.remote = Some(remote.to_owned());
+                    }
+                    let saved = ctx
+                        .lock()
+                        .and_then(|mut storage| op.checkpoint(&mut *storage, entry.id));
+                    // The upload goes on: a retry can still look for it.
+                    if let Err(error) = saved {
+                        log::warn!("Cannot record the id of an upload: {error}");
+                    }
+                };
+                let remote =
+                    session.import(&target, &raw, summary.flags, summary.date, &mut created)?;
+                (remote, summary.flags)
+            }
+        };
         let mut storage = self.ctx.lock()?;
         let relocated = storage.relocate_messages(&[Relocation {
             id,
             mailbox,
             uid: None,
             remote_id: Some(remote),
+        }])?;
+        // The server has the flags of the upload, whatever they were changed
+        // to since.
+        storage.clear_dirty(&[DirtyMessage {
+            id,
+            mailbox,
+            remote: target,
+            uid: 0,
+            remote_id: None,
+            flags: sent,
+            keywords: Vec::new(),
+            edits: FlagEdits {
+                flags: MessageFlags {
+                    seen: true,
+                    flagged: true,
+                    answered: true,
+                    draft: true,
+                    forwarded: true,
+                },
+                ..FlagEdits::default()
+            },
         }])?;
         announce_upserts(&storage, relocated.moved);
         announce_removals(&storage, relocated.dropped);
@@ -431,7 +666,8 @@ impl Round<'_, '_, '_> {
             let Some(item) = items.get(index) else {
                 break;
             };
-            let (copy, origin, phase) = (item.copy, item.origin.id, item.phase);
+            let (copy, source, phase) = (item.copy, item.origin.clone(), item.phase);
+            let origin = source.id;
             match phase {
                 CopyPhase::Uncertain => {
                     self.copy_conflict.get_or_insert(origin);
@@ -441,6 +677,7 @@ impl Round<'_, '_, '_> {
                     // A crash or transport failure may have happened after
                     // Graph committed. Remove the provisional row and let
                     // the ordinary delta bring in any real remote copy.
+                    self.stay(&source)?;
                     self.discard(copy, to)?;
                     let error = Error::CopyOutcomeUnknown(origin);
                     self.ctx.lock()?.fail_op(entry.id, &error.to_string())?;
@@ -450,15 +687,24 @@ impl Round<'_, '_, '_> {
                 }
                 CopyPhase::Started => {}
                 CopyPhase::Ready => {
-                    let remote = item.origin.remote_id.clone();
+                    let remote = source.remote_id.clone();
                     match self.send_copy(entry, op, index, copy, to, remote) {
                         Ok(()) => {}
                         Err(Error::Remote(error)) if error.is_refusal() => {
+                            if let Err(failure) = self.stay(&source) {
+                                // No copy was made: the next round may ask
+                                // for it again.
+                                self.checkpoint_copy(entry, op, index, CopyPhase::Ready)?;
+                                return Err(failure);
+                            }
                             self.discard(copy, to)?;
                             self.refusal.get_or_insert(error);
                         }
-                        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Rejected => {
-                            // A rejected credential cannot have made the copy.
+                        Err(Error::Remote(error))
+                            if error.kind == RemoteErrorKind::Rejected || throttled(&error) =>
+                        {
+                            // Neither a rejected credential nor a request
+                            // turned away for its rate can have made the copy.
                             self.checkpoint_copy(entry, op, index, CopyPhase::Ready)?;
                             return Err(error.into());
                         }
@@ -483,8 +729,11 @@ impl Round<'_, '_, '_> {
         to: MailboxId,
         remote: Option<String>,
     ) -> Result<(), Error> {
-        let (Some(id), Some(target)) = (remote.as_ref(), self.target(to)?) else {
+        let Some(id) = remote.as_ref() else {
             return self.discard(copy, to);
+        };
+        let Some(target) = self.target(to)? else {
+            return Err(protocol(format!("copy target folder {to} is gone")));
         };
         let needs_checkpoint = self.driver.placement == Placement::Pending;
         if needs_checkpoint {
@@ -638,6 +887,11 @@ impl Round<'_, '_, '_> {
             }
             Op::Copy { items, to } => {
                 for item in items {
+                    // The original of an uncertain copy was kept when that
+                    // became known. What was queued since is about it.
+                    if item.phase != CopyPhase::Uncertain {
+                        self.keep_in_place(slice::from_ref(&item.origin))?;
+                    }
                     self.discard(item.copy, *to)?;
                 }
             }
@@ -654,11 +908,31 @@ impl Round<'_, '_, '_> {
                     self.restore_deleted(item)?;
                 }
             }
+            Op::StoreMarkRead { mailbox, known } => {
+                let mut storage = self.ctx.lock()?;
+                // The listing may not reach all that were unread before.
+                let unread: Vec<_> = storage
+                    .refs_by_remote(*mailbox, known)?
+                    .into_iter()
+                    .filter(|item| item.flags.seen && !item.dirty)
+                    .map(|item| {
+                        let flags = MessageFlags {
+                            seen: false,
+                            ..item.flags
+                        };
+                        (item.id, flags)
+                    })
+                    .collect();
+                let restored = storage.set_flags(&unread, false)?;
+                announce_upserts(&storage, restored);
+                Reset::relist(&mut storage, *mailbox)?;
+                self.repair.insert(*mailbox);
+                self.relist = true;
+            }
             Op::StoreExpunge { mailbox, .. }
             | Op::Expunge { mailbox, .. }
-            | Op::StoreMarkRead { mailbox, .. }
             | Op::MarkRead { mailbox, .. } => {
-                self.ctx.lock()?.set_mailbox_sync_state(*mailbox, None)?;
+                Reset::relist(&mut self.ctx.lock()?, *mailbox)?;
                 self.repair.insert(*mailbox);
                 self.relist = true;
             }
@@ -689,7 +963,16 @@ impl Round<'_, '_, '_> {
                     announce_mailboxes(&storage, self.ctx.account)?;
                 }
             }
-            Op::RenameMailbox { mailbox, was, .. } => self.restore_path(*mailbox, was)?,
+            Op::RenameMailbox {
+                mailbox, was, left, ..
+            } => {
+                self.restore_path(*mailbox, was)?;
+                // Labels that are nested by name only go one by one.
+                let labels = holds_labels(&*self.ctx.lock()?, self.ctx.account)?;
+                if !labels {
+                    self.keep_folders(left.as_deref())?;
+                }
+            }
             Op::DeleteMailbox { .. } => self.relist = true,
             Op::Subscribe {
                 mailbox,
@@ -716,21 +999,135 @@ impl Round<'_, '_, '_> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Keeps `items`, which were to leave their folders or to be copied and
+    /// are still there, from the operations queued after that: one that
+    /// deletes them for good or empties the folder spares them, and their
+    /// folder is not deleted (see [`Self::keep_folders`]).
+    fn keep_in_place(&mut self, items: &[Origin]) -> Result<(), Error> {
+        // Looked up while their deletion is still queued: after a failure
+        // that may pass, the next round finds them by it again.
+        for item in self.deleted_after(items)? {
+            self.reinstate(item)?;
+        }
+        ops::spare(&mut *self.ctx.lock()?, self.ctx.account, items)?;
+        let folders: Vec<_> = items.iter().map(|item| item.mailbox).collect();
+        self.keep_folders(Some(&folders))
+    }
+
+    /// Gives up the queued deletions of `folders`, which hold what was to
+    /// leave them first, so that the next listing brings them back. So it
+    /// does those of every folder above them, which would take them along.
+    /// They keep their place in the queue: the operations before them know
+    /// their folder by them.
+    /// Where an operation queued by an older version leaves open which
+    /// folders these are (`None`: all of them), no folder is deleted.
+    fn keep_folders(&mut self, folders: Option<&[MailboxId]>) -> Result<(), Error> {
+        let mut storage = self.ctx.lock()?;
+        let mut kept = HashSet::new();
+        let mut unknown = folders.is_none();
+        for &folder in folders.unwrap_or_default() {
+            if kept.insert(folder) {
+                match ops::folders_above(&mut *storage, self.ctx.account, folder)? {
+                    Some(above) => kept.extend(above),
+                    None => unknown = true,
+                }
+            }
+        }
+        for (queued, op) in ops::queued(&mut *storage, self.ctx.account)? {
+            if let Op::DeleteMailbox { mailbox, .. } = op
+                && !queued.discarded
+                && (unknown || mailbox.is_some_and(|deleted| kept.contains(&deleted)))
+            {
+                log::warn!(
+                    "account {}: not deleting a folder that holds what was to leave it first",
+                    self.ctx.account
+                );
+                ops::discard(&mut storage, &queued)?;
+                self.relist = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps `source`, whose copy was not made, where it is: from what is to
+    /// delete it, and from the moves queued since. A rule that copies a
+    /// message and then moves it on wants both or neither.
+    fn stay(&mut self, source: &Origin) -> Result<(), Error> {
+        self.keep_in_place(slice::from_ref(source))?;
+        let queued = ops::queued(&mut *self.ctx.lock()?, self.ctx.account)?;
+        for (entry, mut op) in queued {
+            let Op::Move {
+                items,
+                to,
+                add_keywords,
+                remove_keywords,
+                ..
+            } = &mut op
+            else {
+                continue;
+            };
+            let Some(index) = items
+                .iter()
+                .position(|item| item.id == source.id && item.mailbox == source.mailbox)
+            else {
+                continue;
+            };
+            let moved = items.remove(index);
+            let emptied = items.is_empty();
+            let keywords = !add_keywords.is_empty() || !remove_keywords.is_empty();
+            self.restore_moves(slice::from_ref(&moved), *to, keywords)?;
+            let mut storage = self.ctx.lock()?;
+            if emptied {
+                ops::finish(&mut storage, &entry)?;
+            } else {
+                op.checkpoint(&mut *storage, entry.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Those of `items` that are gone here because a queued operation is to
+    /// delete them for good.
+    fn deleted_after<'a>(&self, items: &'a [Origin]) -> Result<Vec<&'a Origin>, Error> {
+        let mut storage = self.ctx.lock()?;
+        let mut deleted = HashSet::new();
+        for (_, op) in ops::queued(&mut *storage, self.ctx.account)? {
+            if let Op::Delete { items } = op {
+                deleted.extend(
+                    items
+                        .into_iter()
+                        .filter_map(|item| Some((item.mailbox, item.remote_id?))),
+                );
+            }
+        }
+        let mut found = Vec::new();
+        for item in items {
+            if let Some(remote) = &item.remote_id
+                && deleted.contains(&(item.mailbox, remote.clone()))
+                && storage.message_location(item.id)?.is_none()
+            {
+                found.push(item);
+            }
+        }
+        Ok(found)
+    }
+
     fn restore_moves(
         &mut self,
         items: &[Origin],
         to: MailboxId,
         keywords_changed: bool,
     ) -> Result<(), Error> {
+        self.keep_in_place(items)?;
         let mut storage = self.ctx.lock()?;
         let mut moves = Vec::with_capacity(items.len());
         let mut keywords = Vec::new();
+        let mut merged = Vec::new();
         for item in items {
             // A direct move may have merged with a copy already at `to`.
             // Restore its source by fetching it after releasing storage.
             let Some(location) = storage.message_location(item.id)? else {
-                self.repair.insert(item.mailbox);
-                storage.set_mailbox_sync_state(item.mailbox, None)?;
+                merged.push(item);
                 continue;
             };
             if location.mailbox != to {
@@ -739,7 +1136,7 @@ impl Round<'_, '_, '_> {
             moves.push(Relocation {
                 id: item.id,
                 mailbox: item.mailbox,
-                uid: Some(item.uid),
+                uid: item.uid_to_restore(),
                 remote_id: item.remote_id.clone(),
             });
             if keywords_changed {
@@ -765,6 +1162,74 @@ impl Round<'_, '_, '_> {
         announce_upserts(&storage, restored);
         announce_removals(&storage, original.dropped);
         announce_mailboxes(&storage, self.ctx.account)?;
+        drop(storage);
+        for item in merged {
+            self.reinstate(item)?;
+        }
+        Ok(())
+    }
+
+    /// `mailbox` and the message `remote` as the server lists it there, if
+    /// it does, after it refused a change to it. `None` when there is no such
+    /// mailbox here, or when the server cannot tell: the folder is listed
+    /// anew then. A failure that may pass is returned, for the change to be
+    /// taken back in a later round; one that concerns this message alone is
+    /// [`RemoteErrorKind::Deferred`], and leads to a new listing as well
+    /// once the operation is no longer to wait for an answer.
+    fn look_up(
+        &mut self,
+        mailbox: MailboxId,
+        remote: &str,
+    ) -> Result<Option<(StoredMailbox, Option<RemoteItem>)>, Error> {
+        let Some(stored) = self.ctx.lock()?.mailbox(mailbox)? else {
+            return Ok(None);
+        };
+        // The folder's counts included the refused change.
+        self.relist = true;
+        let answer = match self.driver.session.items(&stored.remote, &[remote]) {
+            Ok(mut answers) => match answers.pop() {
+                Some(Err(error)) if error.kind == RemoteErrorKind::Unreachable => {
+                    Err(RemoteError {
+                        kind: RemoteErrorKind::Deferred,
+                        ..error
+                    })
+                }
+                Some(answer) => answer,
+                None => return Err(protocol("the server left out the message asked for")),
+            },
+            Err(error) => Err(error),
+        };
+        match answer {
+            Ok(item) => Ok(Some((stored, item))),
+            Err(error)
+                if error.is_refusal()
+                    || (self.stop_asking && error.kind == RemoteErrorKind::Deferred) =>
+            {
+                Reset::relist(&mut self.ctx.lock()?, mailbox)?;
+                self.repair.insert(mailbox);
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Stores a message again where it was before a change that removed it
+    /// here and that the server refused.
+    fn reinstate(&mut self, origin: &Origin) -> Result<(), Error> {
+        let Some(remote) = &origin.remote_id else {
+            return Ok(());
+        };
+        let Some((stored, Some(item))) = self.look_up(origin.mailbox, remote)? else {
+            return Ok(());
+        };
+        let mut storage = self.ctx.lock()?;
+        let mut protected = Protected::of(&*storage, &stored)?;
+        // Hidden by the very operation that is taken back, and spared when
+        // the folder is emptied.
+        protected.hidden.remove(remote);
+        protected.emptying = false;
+        let restored = store_items(&mut storage, &stored, &protected, vec![item])?;
+        announce_upserts(&storage, restored.changed);
         Ok(())
     }
 
@@ -775,14 +1240,16 @@ impl Round<'_, '_, '_> {
         let raw = match self.driver.session.fetch_raw(remote) {
             Ok(Some(raw)) => raw,
             Ok(None) => return Ok(()),
-            Err(error) if error.is_refusal() => {
-                self.ctx
-                    .lock()?
-                    .set_mailbox_sync_state(item.mailbox, None)?;
-                self.repair.insert(item.mailbox);
-                return Ok(());
+            Err(error) if throttled(&error) => return Err(error.into()),
+            // The listing brings it back without its body. It fails as well
+            // when the connection is gone.
+            Err(error) => {
+                log::debug!(
+                    "account {}: a message whose deletion is taken back has no body yet: {error}",
+                    self.ctx.account
+                );
+                return self.reinstate(item);
             }
-            Err(error) => return Err(error.into()),
         };
         let listing = parse::listing(&raw);
         let restored = NewMessage {
@@ -831,6 +1298,45 @@ impl Round<'_, '_, '_> {
         Ok(())
     }
 
+    /// Renames the label `mailbox`, once at `was`, and those below it in the
+    /// keywords of the messages, now that the server has renamed them.
+    fn follow_rename(
+        &self,
+        mailbox: MailboxId,
+        parent: Option<MailboxId>,
+        name: &str,
+        was: &[String],
+    ) -> Result<(), Error> {
+        let mut storage = self.ctx.lock()?;
+        if !holds_labels(&*storage, self.ctx.account)? {
+            return Ok(());
+        }
+        let stored = storage.mailboxes(Some(self.ctx.account))?;
+        let path_of = |id| {
+            stored
+                .iter()
+                .find(|candidate| candidate.mailbox.id == id)
+                .map(|found| found.mailbox.path.as_slice())
+        };
+        // A later rename may be queued: the stored path is its new name.
+        let Some(current) = path_of(mailbox) else {
+            return Ok(());
+        };
+        let mut now = parent.and_then(path_of).unwrap_or_default().to_vec();
+        now.push(name.to_owned());
+        let renamed: Vec<_> = stored
+            .iter()
+            .filter_map(|candidate| candidate.mailbox.path.strip_prefix(current))
+            .map(|below| {
+                (
+                    label(&[was, below].concat()),
+                    label(&[now.as_slice(), below].concat()),
+                )
+            })
+            .collect();
+        rename_labels(&mut storage, self.ctx.account, &renamed)
+    }
+
     fn restore_path(&self, mailbox: MailboxId, was: &[String]) -> Result<(), Error> {
         let mut storage = self.ctx.lock()?;
         let Some(stored) = storage.mailbox(mailbox)? else {
@@ -867,7 +1373,20 @@ impl Round<'_, '_, '_> {
 
     pub(super) fn push_flags(&mut self) -> Step {
         self.ctx.signals.push_started();
-        let dirty = self.ctx.lock()?.dirty_messages(self.ctx.account)?;
+        let mut dirty = self.ctx.lock()?.dirty_messages(self.ctx.account)?;
+        if !self.marking.is_empty() {
+            // Marking the folder read later would undo what is sent now.
+            let waiting: HashSet<String> = dirty
+                .iter()
+                .filter(|item| self.marking.contains(&item.mailbox))
+                .filter_map(|item| item.remote_id.clone())
+                .collect();
+            dirty.retain(|item| {
+                item.remote_id
+                    .as_ref()
+                    .is_none_or(|remote| !waiting.contains(remote))
+            });
+        }
         // Keep batches bounded so a large local edit leaves room for requests.
         for batch in dirty.chunks(100) {
             let changes: Vec<_> = batch.iter().filter_map(flag_change).collect();
@@ -877,7 +1396,14 @@ impl Round<'_, '_, '_> {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
-            let result = self.driver.session.set_flags_with_removed(&changes);
+            let result = self.driver.session.set_flags(&changes);
+            if let Err(error) = &result
+                && error.kind == RemoteErrorKind::Deferred
+            {
+                // The edits stay for the next round.
+                self.put_off(error.clone());
+                continue;
+            }
             if self.accept(result)?.is_some() {
                 self.ctx.lock()?.clear_dirty(batch)?;
                 continue;
@@ -891,18 +1417,88 @@ impl Round<'_, '_, '_> {
                 if self.pause() {
                     return Ok(ControlFlow::Break(()));
                 }
-                let result = self.driver.session.set_flags_with_removed(&[change]);
-                let refused = self.accept(result)?.is_none();
+                let refused = match self.driver.session.set_flags(slice::from_ref(&change)) {
+                    Ok(()) => {
+                        self.ctx.lock()?.clear_dirty(slice::from_ref(item))?;
+                        continue;
+                    }
+                    Err(error) if error.is_refusal() => error,
+                    Err(error) if error.kind == RemoteErrorKind::Deferred => {
+                        self.put_off(error);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let found = match self.look_up(item.mailbox, &change.id) {
+                    Ok(found) => found,
+                    Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred => {
+                        // Sent again, the change would only be refused again.
+                        let mut storage = self.ctx.lock()?;
+                        undo_edits(&mut storage, item)?;
+                        Reset::check(&mut storage, item.mailbox, item.id)?;
+                        self.refusal.get_or_insert(refused);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.refusal.get_or_insert(refused);
                 let mut storage = self.ctx.lock()?;
                 storage.clear_dirty(slice::from_ref(item))?;
-                if refused {
-                    storage.set_mailbox_sync_state(item.mailbox, None)?;
-                    self.repair.insert(item.mailbox);
-                    self.relist = true;
+                let Some((stored, current)) = found else {
+                    continue;
+                };
+                let protected = Protected::of(&*storage, &stored)?;
+                if let Some(current) = current {
+                    let restored = store_items(&mut storage, &stored, &protected, vec![current])?;
+                    announce_upserts(&storage, restored.changed);
+                } else if !protected.busy.contains(&item.id) {
+                    // Not there any more, and no queued move explains it.
+                    drop(storage);
+                    self.discard(item.id, item.mailbox)?;
                 }
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+}
+
+/// The folders of the operations the server put off this round, and of
+/// those that wait behind them: a later operation that names one keeps its
+/// place in the queue.
+#[derive(Default)]
+struct PutOff {
+    mailboxes: HashSet<MailboxId>,
+    /// The folders these are in, whose deletion would take them along.
+    above: HashSet<MailboxId>,
+    /// Whether it is open which folders those are.
+    unknown: bool,
+    /// Those of them that are to be marked read.
+    marking: HashSet<MailboxId>,
+    tree: bool,
+}
+
+impl PutOff {
+    fn add(&mut self, storage: &mut dyn Storage, account: AccountId, op: &Op) -> Result<(), Error> {
+        for mailbox in op.mailboxes() {
+            if self.mailboxes.insert(mailbox) {
+                match ops::folders_above(storage, account, mailbox)? {
+                    Some(above) => self.above.extend(above),
+                    None => self.unknown = true,
+                }
+            }
+        }
+        if let Op::StoreMarkRead { mailbox, .. } = op {
+            self.marking.insert(*mailbox);
+        }
+        self.tree |= op.changes_tree();
+        Ok(())
+    }
+
+    fn holds(&self, op: &Op) -> bool {
+        (self.tree && op.changes_tree())
+            || op.mailboxes().iter().any(|id| self.mailboxes.contains(id))
+            || matches!(op, Op::DeleteMailbox { mailbox, .. }
+                if self.unknown || mailbox.is_some_and(|id| self.above.contains(&id)))
     }
 }
 
@@ -913,11 +1509,29 @@ fn original_flags(item: &Origin) -> MessageFlags {
     })
 }
 
-fn flag_change(item: &DirtyMessage) -> Option<(String, MessageFlags, Vec<String>, Vec<String>)> {
-    Some((
-        item.remote_id.clone()?,
-        item.flags,
-        item.keywords.clone(),
-        item.removed_keywords.clone(),
-    ))
+/// Gives a message back what its server was last known to have where it
+/// refused the edits of `item`. What was changed since they were sent stays.
+fn undo_edits(storage: &mut Locked<'_>, item: &DirtyMessage) -> Result<(), Error> {
+    if item.edits.unsure {
+        // What the server had is not known.
+        storage.clear_dirty(slice::from_ref(item))?;
+        return Ok(());
+    }
+    let Some(now) = storage.message_location(item.id)? else {
+        return Ok(());
+    };
+    let (flags, keywords) = item.edits.undo(item.flags, now.flags, &now.keywords);
+    // Back at the server's value, a flag or keyword is no longer an edit.
+    storage.set_flags(&[(item.id, flags)], true)?;
+    let undone = storage.set_keywords(&[(item.id, keywords)], true)?;
+    announce_upserts(storage, undone);
+    Ok(())
+}
+
+fn flag_change(item: &DirtyMessage) -> Option<RemoteEdit> {
+    Some(RemoteEdit {
+        id: item.remote_id.clone()?,
+        flags: item.flags,
+        edits: item.edits.clone(),
+    })
 }

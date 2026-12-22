@@ -540,11 +540,41 @@ fn a_redirect_with_another_state_is_refused_and_may_be_retried() {
         .unwrap_err();
     assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
     assert!(server.requests().is_empty());
+    assert!(begun.pending.is_open());
     // The genuine redirect still works.
     begun
         .pending
         .complete(&begun.redirect(&begun.answer("c")))
         .unwrap();
+    assert!(!begun.pending.is_open());
+}
+
+#[test]
+fn an_answer_of_the_provider_ends_the_sign_in_even_when_it_is_invalid() {
+    let (server, auth) = harness();
+    // The code was for this sign-in, but the exchange came to nothing.
+    server.reply(200, "not json");
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    let error = begun
+        .pending
+        .complete(&begun.redirect(&begun.answer("c")))
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    assert!(!begun.pending.is_open());
+
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    let refusal = format!("error=invalid_request&state={}", begun.state());
+    let error = begun
+        .pending
+        .complete(&begun.redirect(&refusal))
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    assert!(!begun.pending.is_open());
+
+    let begun = begin(&auth, Google, TokenPurpose::Mail);
+    assert!(begun.pending.is_open());
+    begun.pending.interrupter().interrupt();
+    assert!(!begun.pending.is_open());
 }
 
 #[test]
@@ -612,18 +642,76 @@ fn provider_error_codes_map_to_error_kinds() {
 // --- the loopback listener ---
 
 #[test]
-fn a_redirect_with_another_state_ends_a_waiting_sign_in() {
+fn a_redirect_that_is_not_the_answer_leaves_a_waiting_sign_in_open() {
     let (server, auth) = harness();
+    server.reply(200, TOKENS);
     let mut begun = begin(&auth, Google, TokenPurpose::Mail);
-    let (status, page) = visit(&begun.redirect_uri(), "code=evil&state=other");
-    assert_eq!(status, "HTTP/1.1 400 Bad Request");
-    assert!(!page.contains("evil"));
-    let error = begun.pending.wait(WAIT).unwrap_err();
-    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    let no_code = format!("code=&state={}", begun.state());
+    for query in [
+        "code=evil&state=other",
+        "error=access_denied&state=other",
+        "code=evil",
+        no_code.as_str(),
+    ] {
+        let (status, page) = visit(&begun.redirect_uri(), query);
+        assert_eq!(status, "HTTP/1.1 400 Bad Request", "{query}");
+        assert!(!page.contains("evil"), "{query}");
+        let error = begun.pending.wait(Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::TimedOut, "{query}: {error}");
+    }
     assert!(server.requests().is_empty());
-    // The listener took its one request: the sign-in is over.
-    let error = begun.pending.wait(Duration::ZERO).unwrap_err();
-    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    visit(&begun.redirect_uri(), &begun.answer("c"));
+    begun.pending.wait(WAIT).unwrap();
+}
+
+/// Calls `act` on a thread of its own, every few milliseconds, until the
+/// returned sender is dropped.
+fn repeat(mut act: impl FnMut() + Send + 'static) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let (running, stopped) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        while stopped.recv_timeout(Duration::from_millis(5)) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            act();
+        }
+    });
+    (running, thread)
+}
+
+#[test]
+fn unrelated_requests_neither_prolong_the_wait_nor_hold_up_a_cancel() {
+    let server = FakeToken::start();
+    let port = free_port();
+    let auth = authorizer_redirecting(Redirect::LoopbackPort(port), &server);
+    let address = (Ipv4Addr::LOCALHOST, port.get());
+    // One client keeps coming back with a stale redirect.
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    let (running, stale) = repeat(move || {
+        if let Ok(mut stream) = TcpStream::connect(address) {
+            let request = b"GET /?code=c&state=stale HTTP/1.1\r\n\r\n";
+            if stream.write_all(request).is_ok() {
+                drop(stream.read_to_end(&mut Vec::new()));
+            }
+        }
+    });
+    let error = begun.pending.wait(Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::TimedOut, "{error}");
+    begun.pending.interrupter().interrupt();
+    let error = begun.pending.wait(WAIT).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    drop(running);
+    stale.join().unwrap();
+
+    // Another never finishes its request. The port is free after the cancel
+    // all the same: the next sign-in begins on it.
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    let mut slow = TcpStream::connect(address).unwrap();
+    let (running, dripping) = repeat(move || drop(slow.write_all(b"G")));
+    let error = begun.pending.wait(Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::TimedOut, "{error}");
+    begun.pending.interrupter().interrupt();
+    begin(&auth, Google, TokenPurpose::Mail);
+    drop(running);
+    dripping.join().unwrap();
 }
 
 #[test]
@@ -1258,7 +1346,7 @@ fn a_registered_loopback_port_is_the_port_listened_on() {
     drop(google);
 
     // The same port, a moment later, for a provider that names `localhost`.
-    let mut microsoft = begin_when_free(&auth, Microsoft);
+    let mut microsoft = begin(&auth, Microsoft, TokenPurpose::Mail);
     assert_eq!(
         microsoft.redirect_uri(),
         format!("http://localhost:{port}/")
@@ -1267,17 +1355,47 @@ fn a_registered_loopback_port_is_the_port_listened_on() {
     microsoft.pending.wait(WAIT).unwrap();
 }
 
-/// Begins a sign-in on a fixed port that the previous sign-in's listener
-/// thread may still hold for a moment after it was dropped.
-fn begin_when_free(auth: &OAuthAuthorizer, provider: fluxmail_proto::OAuthProvider) -> Begun {
-    for _ in 0..200_000 {
-        if let Ok(pending) = auth.begin(&provider, TokenPurpose::Mail, None) {
-            let params = query_params(pending.url());
-            return Begun { pending, params };
-        }
-        thread::yield_now();
-    }
-    panic!("the fixed port was never released");
+#[test]
+fn the_page_of_a_replaced_sign_in_does_not_end_the_new_one_on_the_same_port() {
+    let server = FakeToken::start();
+    server.reply(200, TOKENS);
+    let auth = authorizer_redirecting(Redirect::LoopbackPort(free_port()), &server);
+    let first = begin(&auth, Google, TokenPurpose::Mail);
+    first.pending.interrupter().interrupt();
+    let mut second = begin(&auth, Google, TokenPurpose::Mail);
+    assert_eq!(first.redirect_uri(), second.redirect_uri());
+    // The person approves in the tab the first sign-in opened.
+    let (status, _) = visit(&first.redirect_uri(), &first.answer("old"));
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    let error = second.pending.wait(Duration::ZERO).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::TimedOut, "{error}");
+    assert!(server.requests().is_empty());
+
+    let (status, _) = visit(&second.redirect_uri(), &second.answer("new"));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    second.pending.wait(WAIT).unwrap();
+    assert_eq!(server.last().get("code"), Some("new"));
+}
+
+#[test]
+fn a_sign_in_takes_the_fixed_port_over_from_the_one_it_interrupts() {
+    let server = FakeToken::start();
+    server.reply(200, TOKENS);
+    let port = free_port();
+    let auth = authorizer_redirecting(Redirect::LoopbackPort(port), &server);
+    let first = begin(&auth, Google, TokenPurpose::Mail);
+    // The browser's silent speculative connection keeps the listener busy,
+    // so that it does not let go of the port at once.
+    let _silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).unwrap();
+    // Nothing tells when the listener has taken it: give it a moment.
+    let (_sender, nothing) = mpsc::channel::<()>();
+    nothing
+        .recv_timeout(Duration::from_millis(100))
+        .unwrap_err();
+    first.pending.interrupter().interrupt();
+    let mut second = begin(&auth, Google, TokenPurpose::Mail);
+    visit(&second.redirect_uri(), &second.answer("c"));
+    second.pending.wait(WAIT).unwrap();
 }
 
 #[test]

@@ -2,21 +2,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fluxmail_engine::{BackfillPage, Delta, RemoteError, RemoteItem};
-use fluxmail_proto::{MessageBody, MessageId, Quota, QuotaResource, SearchCriteria};
+use fluxmail_engine::{BackfillPage, Delta, Lookup, RemoteError, RemoteItem, parse};
+use fluxmail_proto::{Invitation, MessageBody, MessageId, Quota, QuotaResource, SearchCriteria};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::ChangesResult;
 use crate::api::{
-    Batch, CallError, GetResult, QueryChangesResult, QueryResult, protocol, unsupported,
+    Batch, CallError, GetResult, QueryChangesResult, QueryResult, nullable, protocol, unsupported,
 };
 use crate::client::JmapSession;
 use crate::email::{BODY_PROPERTIES, EmailBodyDoc, EmailDoc, LIST_PROPERTIES, QuotaDoc};
 use crate::email::{format_utc, parse_date};
 use crate::filter::{email_filter, outside, sort};
 use crate::session::expand;
-use crate::state::{Backfill, DeltaState};
+use crate::state::{Backfill, DeltaState, Members};
 
 /// What a query-and-get returned.
 struct Listing {
@@ -27,6 +27,14 @@ struct Listing {
     query_state: String,
     can_calculate_changes: bool,
     backfill: Backfill,
+}
+
+/// What a folder's query returned to track the folder from there on.
+#[derive(Default)]
+struct Baseline {
+    /// The query's state, when the server says it can calculate changes.
+    query: Option<String>,
+    members: Option<Members>,
 }
 
 /// Why a listing is not there.
@@ -140,7 +148,7 @@ impl JmapSession {
                 }
                 None => self.fetch_docs(&page.ids)?,
             };
-            let returned = page.ids.len();
+            let is_last = page.is_last(remaining);
             let docs = in_order(docs, &page.ids);
             // Anchor on the last email still present if the tail of the query
             // page was deleted before its Email/get ran.
@@ -148,7 +156,7 @@ impl JmapSession {
                 .last()
                 .map(|doc| Backfill::After {
                     id: doc.id.clone(),
-                    received: doc.received_at.as_deref().and_then(parse_date),
+                    received: doc.received(),
                 })
                 .or_else(|| {
                     page.ids.last().map(|id| Backfill::After {
@@ -160,13 +168,8 @@ impl JmapSession {
                 anchor = Some(id.clone());
             }
             listing.items.extend(self.absorb(docs));
-            // A full query page may be followed by more, whether the server
-            // capped the limit or some of its ids have since disappeared.
-            let effective = page
-                .limit
-                .and_then(|cap| usize::try_from(cap).ok())
-                .map_or(remaining, |cap| cap.min(remaining));
-            if returned == 0 || returned < effective {
+            // Judged by the query's ids: some may have disappeared since.
+            if is_last {
                 listing.backfill = Backfill::End;
                 break;
             }
@@ -205,18 +208,85 @@ impl JmapSession {
         let email = listing
             .email_state
             .ok_or_else(|| protocol("the server returned no email state"))?;
+        let query = (listing.can_calculate_changes && self.asks_query_changes())
+            .then_some(listing.query_state);
+        // The listing names every member only when it reached the end; the
+        // next delta queries for them otherwise.
+        let members = if query.is_none() && listing.backfill == Backfill::End {
+            Members::new(listing.items.iter().map(|item| item.id.as_str()), None)
+        } else {
+            None
+        };
         let state = DeltaState {
             email,
-            query: listing.can_calculate_changes.then_some(listing.query_state),
+            query,
+            members,
+            paging: false,
             backfill: Some(listing.backfill),
         };
         Ok(Delta {
             upserted: listing.items,
+            arrived: Vec::new(),
             removed: Vec::new(),
             state: state.encode(),
             more: false,
             reset,
         })
+    }
+
+    /// Whether a delta request has room for `Email/queryChanges`.
+    fn asks_query_changes(&self) -> bool {
+        self.session.limits.max_calls >= 4
+    }
+
+    /// Queries the folder that `filter` names for a new baseline.
+    fn baseline(&mut self, filter: &Value) -> Result<Baseline, RemoteError> {
+        let account = self.account();
+        let mut query = None;
+        let mut ids: Vec<String> = Vec::new();
+        let whole = loop {
+            let remaining = Members::BASELINE.saturating_sub(ids.len());
+            if remaining == 0 {
+                break false;
+            }
+            let mut batch = Batch::new();
+            let call = batch.call(
+                "Email/query",
+                &account,
+                query_args(filter, ids.last().map(String::as_str), remaining),
+            );
+            let reply = self.run(&batch)?;
+            let page: QueryResult = match reply.get(&call) {
+                Ok(page) => page,
+                // The email to continue after just left the folder: the next
+                // delta tries again.
+                Err(error) if error.is("anchorNotFound") => {
+                    return Ok(Baseline {
+                        query,
+                        members: None,
+                    });
+                }
+                Err(error) => return Err(error.into_remote("Email/query")),
+            };
+            let is_last = page.is_last(remaining);
+            if ids.is_empty() && page.can_calculate_changes && self.asks_query_changes() {
+                query = Some(page.query_state);
+            }
+            ids.extend(page.ids);
+            if is_last {
+                break true;
+            }
+        };
+        let floor = match ids.last() {
+            Some(oldest) if !whole => self.received_at(oldest)?,
+            _ => None,
+        };
+        let members = if whole || floor.is_some() {
+            Members::new(ids.iter().map(String::as_str), floor)
+        } else {
+            None
+        };
+        Ok(Baseline { query, members })
     }
 
     /// The changes in `folder` since `previous`, normally in one request;
@@ -230,6 +300,15 @@ impl JmapSession {
         self.refresh_session()?;
         let account = self.account();
         let filter = email_filter(Some(folder), &SearchCriteria::default());
+        // Asked before the email changes, so that these cover all that
+        // happened up to the new baseline. That holds only for their last
+        // page: while there are more, a query would be in vain.
+        let baseline = if previous.query.is_none() && previous.members.is_none() && !previous.paging
+        {
+            self.baseline(&filter)?
+        } else {
+            Baseline::default()
+        };
         let max_changes = usize_of(limit).clamp(1, self.chunk());
         let max_calls = self.session.limits.max_calls;
         let mut batch = Batch::new();
@@ -250,7 +329,7 @@ impl JmapSession {
         let query_changes = previous
             .query
             .as_ref()
-            .filter(|_| max_calls >= 4)
+            .filter(|_| self.asks_query_changes())
             .map(|query| {
                 batch.call(
                     "Email/queryChanges",
@@ -278,10 +357,14 @@ impl JmapSession {
             Err(error) if error.is("cannotCalculateChanges") => return Ok(None),
             Err(error) => return Err(error.into_remote("Email/changes")),
         };
+        let mut too_many = false;
         let query_changed = match &query_changes {
             Some(call) => match reply.get::<QueryChangesResult>(call) {
                 Ok(result) => Some(result),
-                Err(error) if gone(&error) => None,
+                Err(error) if gone(&error) => {
+                    too_many = error.is("tooManyChanges");
+                    None
+                }
                 Err(error) => return Err(error.into_remote("Email/queryChanges")),
             },
             None => None,
@@ -321,23 +404,70 @@ impl JmapSession {
                 removed.push(doc.id);
             }
         }
-        let query = match query_changed {
+        let arrived: Vec<String> = match &query_changed {
+            Some(result) => {
+                // A server that cannot tell whether a changed email was in
+                // the folder before lists it as removed and added again.
+                let before: HashSet<&String> = result.removed.iter().collect();
+                result
+                    .added
+                    .iter()
+                    .map(|item| &item.id)
+                    .filter(|id| !before.contains(id) || changed.created.contains(id))
+                    .filter(|id| kept.contains(*id))
+                    .cloned()
+                    .collect()
+            }
+            None => {
+                let created: HashSet<&String> = changed.created.iter().collect();
+                upserted_docs
+                    .iter()
+                    .filter(|doc| {
+                        created.contains(&doc.id) || previous.came(&doc.id, doc.received())
+                    })
+                    .map(|doc| doc.id.clone())
+                    .collect()
+            }
+        };
+        let (query, members) = match query_changed {
             Some(result) => {
                 removed.extend(result.removed.into_iter().filter(|id| !kept.contains(id)));
-                Some(result.new_query_state)
+                // The server does calculate them: the members are not needed.
+                (Some(result.new_query_state), None)
             }
             None => {
                 removed.extend(changed.destroyed);
-                None
+                let (query, members) = if too_many {
+                    // It can, though not from that far back: a new query
+                    // state will do.
+                    (None, None)
+                } else if changed.has_more_changes {
+                    (None, previous.members.clone())
+                } else {
+                    // A new query state is kept along with the members until
+                    // the server has proved that it is of use.
+                    let members = previous.members.clone().or(baseline.members);
+                    (baseline.query, members)
+                };
+                let members = members.and_then(|members| {
+                    members.updated(
+                        kept.iter().map(String::as_str),
+                        removed.iter().map(String::as_str),
+                    )
+                });
+                (query, members)
             }
         };
         let state = DeltaState {
             email: changed.new_state,
             query,
+            members,
+            paging: changed.has_more_changes,
             backfill: previous.backfill.clone(),
         };
         Ok(Some(Delta {
             upserted: self.absorb(upserted_docs),
+            arrived,
             removed,
             state: state.encode(),
             more: changed.has_more_changes,
@@ -407,6 +537,44 @@ impl JmapSession {
             items: listing.items,
             state,
         })
+    }
+
+    /// Each of the emails `ids`, in their order, as `folder` lists it; `None`
+    /// for one that is gone or not there.
+    pub(crate) fn items(&mut self, folder: &str, ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Found {
+            #[serde(default, deserialize_with = "nullable")]
+            list: Vec<EmailDoc>,
+            #[serde(default, deserialize_with = "nullable")]
+            not_found: Vec<String>,
+        }
+        let account = self.account();
+        let mut answers = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(self.chunk()) {
+            let mut batch = Batch::new();
+            let get = batch.call(
+                "Email/get",
+                &account,
+                json!({ "ids": ids, "properties": LIST_PROPERTIES }),
+            );
+            let reply = self.run(&batch)?;
+            let mut found: Found = reply.require(&get)?;
+            for &id in ids {
+                let place = found.list.iter().position(|doc| doc.id == id);
+                answers.push(if let Some(place) = place {
+                    let doc = found.list.swap_remove(place);
+                    let listed = doc.in_folder(folder).then_some(doc);
+                    Ok(self.absorb(listed.into_iter().collect()).pop())
+                } else if found.not_found.iter().any(|gone| gone == id) {
+                    Ok(None)
+                } else {
+                    Err(protocol(format!("the server left out message {id}")))
+                });
+            }
+        }
+        Ok(answers)
     }
 
     /// Every email of thread `id`, in whatever mailboxes: `Thread/get` names
@@ -515,23 +683,45 @@ impl JmapSession {
                 { "before": format_utc(before) },
             ],
         });
-        let asked = u64::try_from(UNREAD_PAGE).unwrap_or(u64::MAX);
+        self.query_all("Email/query", &account, &filter, &sort())
+    }
+
+    /// The ids of everything the query `method` finds, paged as far as the
+    /// server's query limit asks. A server without that query or filter is
+    /// an [`Unsupported`](fluxmail_engine::RemoteErrorKind::Unsupported)
+    /// error.
+    pub(crate) fn query_all(
+        &mut self,
+        method: &'static str,
+        account: &str,
+        filter: &Value,
+        sort: &Value,
+    ) -> Result<Vec<String>, RemoteError> {
+        let asked = u64::try_from(QUERY_PAGE).unwrap_or(u64::MAX);
         let mut ids: Vec<String> = Vec::new();
         loop {
             let mut batch = Batch::new();
             let call = batch.call(
-                "Email/query",
-                &account,
+                method,
+                account,
                 json!({
                     "filter": filter,
-                    "sort": sort(),
+                    "sort": sort,
                     "position": ids.len(),
-                    "limit": UNREAD_PAGE,
+                    "limit": QUERY_PAGE,
                     "calculateTotal": false,
                 }),
             );
             let reply = self.run(&batch)?;
-            let page: QueryResult = reply.require(&call)?;
+            let page: QueryResult = reply.get(&call).map_err(|error| {
+                let lacking = error.is("unsupportedFilter") || error.is("unknownMethod");
+                let error = error.into_remote(method);
+                if lacking {
+                    unsupported(error.message)
+                } else {
+                    error
+                }
+            })?;
             let returned = page.ids.len();
             ids.extend(page.ids);
             // A page as long as asked, or as long as the server's cap, may
@@ -539,7 +729,7 @@ impl JmapSession {
             let capped = page
                 .limit
                 .is_some_and(|cap| cap < asked && usize::try_from(cap) == Ok(returned));
-            if returned == 0 || !(capped || returned >= UNREAD_PAGE) {
+            if returned == 0 || !(capped || returned >= QUERY_PAGE) {
                 return Ok(ids);
             }
         }
@@ -570,7 +760,8 @@ impl JmapSession {
         }
     }
 
-    /// Structured message body without downloading attachment blobs.
+    /// Structured message body without downloading attachment blobs, except
+    /// for the calendar of an invitation.
     pub(crate) fn fetch_body(
         &mut self,
         id: &str,
@@ -591,11 +782,32 @@ impl JmapSession {
         );
         let reply = self.run(&batch)?;
         let got: GetResult<EmailBodyDoc> = reply.require(&get)?;
-        Ok(got
-            .list
-            .into_iter()
-            .find(|doc| doc.id == id)
-            .and_then(|doc| doc.into_body(message)))
+        let Some(doc) = got.list.into_iter().find(|doc| doc.id == id) else {
+            return Ok(None);
+        };
+        let calendars = doc.calendar_blobs();
+        let Some(mut body) = doc.into_body(message) else {
+            return Ok(None);
+        };
+        body.invitation = self.invitation(&calendars)?.map(Box::new);
+        Ok(Some(body))
+    }
+
+    /// The event of the first of the calendars `blobs` that holds one.
+    fn invitation(&mut self, blobs: &[String]) -> Result<Option<Invitation>, RemoteError> {
+        for blob in blobs {
+            let Some(calendar) = self.download(blob, "invite.ics", "text/calendar")? else {
+                continue;
+            };
+            // A blob is a part's content without its headers; the engine
+            // reads calendars as parts of a message.
+            let mut part = b"Content-Type: text/calendar\r\n\r\n".to_vec();
+            part.extend_from_slice(&calendar);
+            if let Some(invitation) = parse::invitation(&part) {
+                return Ok(Some(invitation));
+            }
+        }
+        Ok(None)
     }
     /// The decoded content of the part held by blob `part`.
     pub(crate) fn download_part(&mut self, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
@@ -709,8 +921,8 @@ fn query_args(filter: &Value, anchor: Option<&str>, limit: usize) -> Value {
     args
 }
 
-/// How many ids one unread listing asks for.
-const UNREAD_PAGE: usize = 500;
+/// How many ids one page of a whole listing asks for.
+const QUERY_PAGE: usize = 500;
 
 /// `docs` in the order of `ids`, without ids that have no email.
 fn in_order(docs: Vec<EmailDoc>, ids: &[String]) -> Vec<EmailDoc> {

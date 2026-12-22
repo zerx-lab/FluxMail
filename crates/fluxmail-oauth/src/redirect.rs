@@ -59,13 +59,23 @@ pub(crate) fn is_answer(query: &str) -> bool {
     pairs(query).any(|(key, _)| key == "code" || key == "error")
 }
 
+/// Why a redirect yields no authorization code.
+pub(crate) enum NoCode {
+    /// It is not the answer to this sign-in, or a mangled copy of it: the
+    /// answer may still come.
+    Unrelated(AuthError),
+    /// The provider refused, which is final.
+    Refused(AuthError),
+}
+
 /// The authorization code of the provider's redirect, after checking it
 /// belongs to the sign-in that expects `expected_state`.
 ///
 /// A redirect carrying another state is refused whatever else it says, so a
 /// forged `error=access_denied` cannot end a sign-in either. A provider that
 /// leaves the state out of an error answer is believed.
-pub(crate) fn authorization_code(query: &str, expected_state: &str) -> Result<String, AuthError> {
+pub(crate) fn authorization_code(query: &str, expected_state: &str) -> Result<String, NoCode> {
+    let unrelated = |message: &str| NoCode::Unrelated(invalid(message));
     let mut code = None;
     let mut error = None;
     let mut description = None;
@@ -82,16 +92,16 @@ pub(crate) fn authorization_code(query: &str, expected_state: &str) -> Result<St
     if let Some(received) = &state
         && received != expected_state
     {
-        return Err(invalid(
+        return Err(unrelated(
             "the redirect's state does not match this sign-in (a forged or stale redirect)",
         ));
     }
     if let Some(error) = error {
-        return Err(from_code(&error, description.as_deref()));
+        return Err(NoCode::Refused(from_code(&error, description.as_deref())));
     }
     if state.is_none() {
-        return Err(invalid("the redirect carries no state"));
+        return Err(unrelated("the redirect carries no state"));
     }
     code.filter(|code| !code.is_empty())
-        .ok_or_else(|| invalid("the redirect carries no authorization code"))
+        .ok_or_else(|| unrelated("the redirect carries no authorization code"))
 }

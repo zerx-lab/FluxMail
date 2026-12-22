@@ -16,6 +16,15 @@ use fluxmail_net::Network;
 use fluxmail_proto::{AccountId, EmailAddress, Identity, IdentityId};
 use serde_json::{Value, json};
 
+fn open(http: Http, username: &str) -> Result<Session, fluxmail_engine::RemoteError> {
+    Session::open(
+        http,
+        username,
+        std::sync::Arc::new(fluxmail_engine::SystemClock),
+        std::sync::Arc::default(),
+    )
+}
+
 pub(crate) fn serve(steps: Vec<(&str, &str, u16, Value)>) -> (Http, JoinHandle<()>) {
     serve_checked(
         steps
@@ -222,7 +231,7 @@ fn consent_for_another_mailbox_cannot_attach_its_mail_to_this_account() {
         json!({"emailAddress":"bob@example.org"}),
     )]);
     assert_eq!(
-        Session::open(http, "ada@example.org").err().unwrap().kind,
+        open(http, "ada@example.org").err().unwrap().kind,
         RemoteErrorKind::Rejected
     );
     server.join().unwrap();
@@ -236,7 +245,7 @@ fn legacy_googlemail_domain_matches_google_profile() {
         200,
         json!({"emailAddress":"Ada@gmail.com"}),
     )]);
-    Session::open(http, "ada@googlemail.com").unwrap();
+    open(http, "ada@googlemail.com").unwrap();
     server.join().unwrap();
 }
 
@@ -253,10 +262,7 @@ fn refused_token_and_google_per_user_rate_limit_have_different_recovery_paths() 
             status,
             json!({"error":{"errors":[{"reason":reason}]}}),
         )]);
-        assert_eq!(
-            Session::open(http, "ada@example.org").err().unwrap().kind,
-            expected
-        );
+        assert_eq!(open(http, "ada@example.org").err().unwrap().kind, expected);
         server.join().unwrap();
     }
 }
@@ -295,7 +301,7 @@ fn open_throttled(status: u16, reason: &str, headers: &[(&str, &str)]) -> Remote
         )
         .unwrap();
     });
-    let error = Session::open(http, "ada@example.org").err().unwrap();
+    let error = open(http, "ada@example.org").err().unwrap();
     server.join().unwrap();
     error
 }

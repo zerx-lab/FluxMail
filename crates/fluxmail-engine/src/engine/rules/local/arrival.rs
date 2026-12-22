@@ -12,14 +12,25 @@
 //! that does (see [`crate::engine::notify`]).
 //!
 //! The rules run in order for each message, and what the matching ones ask
-//! happens together: flags and keywords first, then the copies, then the
-//! move (`Delete` is a move to the trash). A second `MoveTo` files a copy,
-//! as a second Sieve `fileinto` does. `Discard` and `Redirect` end the
+//! happens together: flags and keywords come first, then the copies, then
+//! the message is queued to be forwarded, and the move is last (`Delete` is
+//! a move to the trash). A second `MoveTo` files a copy, as a second Sieve
+//! `fileinto` does, and a folder gets the message once however many rules
+//! file it there (RFC 5228 section 2.10.3). `Discard` and `Redirect` end the
 //! message's life here and on the server unless a rule files it somewhere.
+//!
+//! The message leaves the inbox only when everything else worked: once every
+//! forward is sent (see [`crate::Filing`]), and after its copies in the
+//! server's queue, which takes the move back when it refuses one. When a
+//! folder is gone, the message cannot be read or queued, or a forward is
+//! refused or given up, it stays, and the person hears of it. It stays too,
+//! and other folders get copies, when a rule files it in the very folder it
+//! is in, and when it is redirected to the account itself.
+//!
 //! A rule with `stop` ends the rules for the message. A condition about what
 //! the account has not stored of the message (a header field or the body,
 //! when the whole message cannot be read) does not hold, whether or not it
-//! is negated.
+//! is negated; only the preview still tells that a body contains a text.
 //!
 //! What a condition reads: the envelope sender is the `Return-Path` the
 //! receiving server wrote, the envelope recipient its `Delivered-To` and
@@ -45,16 +56,16 @@ use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, DraftHeader, EmailAddress, FlagChange, Identity,
-    MailboxId, MailboxRole, MessageBody, MessageId, MessageSummary, OutboxKind, Rule, RuleAction,
-    RuleCondition, Vacation,
+    MailboxId, MailboxRole, MatchKind, MessageBody, MessageId, MessageSummary, OutboxId,
+    OutboxKind, Rule, RuleAction, RuleCondition, Vacation,
 };
 
 use super::matching::Matchers;
 use crate::compose::{self, Outgoing, Reply};
 use crate::engine::flags::change_flags;
-use crate::engine::moves::{copy_with, ensure_settled, erase_after_copies, move_after_copies};
+use crate::engine::moves::{carry_out, copy_with, ensure_settled, target_account};
 use crate::engine::notify;
-use crate::engine::outgoing::{enqueue, ensure_identity};
+use crate::engine::outgoing::{enqueue, enqueue_entry, ensure_identity};
 use crate::engine::place::place;
 use crate::engine::rules::script::DEFAULT_DAYS;
 use crate::engine::rules::{Host, host, vacation_host};
@@ -62,7 +73,7 @@ use crate::parse;
 use crate::parse::arrival::{self, Arrival, ReturnPath};
 use crate::shared::{Ctx, Locked, Shared, Signals};
 use crate::storage::MessageLocation;
-use crate::{Envelope, Error, NewOutbox, OutboxPhase, StoreFeatures};
+use crate::{Envelope, Error, Filing, NewOutbox, OutboxPhase, StoreFeatures};
 
 /// How long, in seconds, a `Duplicate` condition remembers a message when it
 /// names no time: seven days (RFC 7352 section 3).
@@ -203,15 +214,6 @@ impl Facts<'_> {
         self.raw
             .map(|raw| self.body.get_or_init(|| parse::body(self.summary.id, raw)))
     }
-
-    /// The text of the body: that of the whole message, else the start of
-    /// it the account kept.
-    fn text(&self) -> Option<&str> {
-        match self.body() {
-            Some(body) => body.text.as_deref(),
-            None => self.summary.preview.as_deref(),
-        }
-    }
 }
 
 /// What the rules that matched a message ask for.
@@ -225,6 +227,9 @@ struct Outcome {
     /// The message is dropped for good unless it goes somewhere.
     discard: bool,
     forwards: Vec<EmailAddress>,
+    /// Those of `forwards` that get the message in place of the account: it
+    /// is dropped as with `discard` once it is sent to all of them.
+    redirects: Vec<EmailAddress>,
     attachments: Vec<EmailAddress>,
     notifications: Vec<(EmailAddress, Option<String>)>,
 }
@@ -251,7 +256,7 @@ impl Outcome {
                 RuleAction::Forward(address) => self.forward(address),
                 RuleAction::Redirect(address) => {
                     self.forward(address);
-                    self.discard = true;
+                    self.redirects.push(address.clone());
                 }
                 RuleAction::ForwardAsAttachment(address) => {
                     if !self.attachments.contains(address) {
@@ -286,8 +291,8 @@ impl Outcome {
 
 /// Runs the account's rules and automatic reply on `arrivals`, the unread
 /// mail that arrived in its inbox. A message that cannot be dealt with is
-/// logged and the others go on. `source` reads a message the account has
-/// not stored whole.
+/// logged and the others go on; the first such failure is returned in the
+/// end. `source` reads a message the account has not stored whole.
 pub(crate) fn run(
     shared: &Arc<Shared>,
     signals: &Signals,
@@ -326,6 +331,7 @@ pub(crate) fn run(
         .rules
         .iter()
         .any(|rule| rule.conditions.contains(&RuleCondition::HasAttachment));
+    let mut failure = None;
     for summary in &messages {
         let raw = if needs_source || (checks_attachments && summary.has_attachments.is_none()) {
             run.raw_of(summary.id, source)
@@ -337,6 +343,7 @@ pub(crate) fn run(
                 "account {account}: cannot run the rules on message {}: {error}",
                 summary.id
             );
+            failure.get_or_insert(error);
         }
     }
     let landed: Vec<_> = messages
@@ -350,7 +357,7 @@ pub(crate) fn run(
     {
         log::warn!("account {account}: cannot announce the mail its rules filed: {error}");
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 struct Run<'a> {
@@ -445,37 +452,69 @@ impl Run<'_> {
                 storage.record_duplicate(self.ctx.account, key, self.now)?;
             }
         }
-        self.file(summary.id, &outcome)?;
-        for address in &outcome.forwards {
-            match raw {
-                Some(raw) => self.forward(summary, raw, address)?,
-                None => log::warn!(
-                    "account {}: cannot forward message {}: it could not be read",
-                    self.ctx.account,
-                    summary.id
-                ),
+        // What fails keeps the message where it is, and nothing else from
+        // happening.
+        let mut failure = None;
+        let (copies, filing) = self.destination(summary, &outcome);
+        if let Err(error) = self.copy(summary.id, &outcome.flags, &copies, filing) {
+            failure.get_or_insert(error);
+        }
+        // No forward to an address of its own: it would go in circles.
+        let others = |address: &&EmailAddress| self.plan.identity(address.as_str()).is_none();
+        let mut forwards = Vec::new();
+        for address in outcome.forwards.iter().filter(others) {
+            match self.forward(raw, |raw| self.forwarded(summary, raw, address)) {
+                Ok(id) => forwards.push(id),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        for address in &outcome.attachments {
-            match raw {
-                Some(raw) => self.forward_attached(summary, raw, address)?,
-                None => log::warn!(
-                    "account {}: cannot forward message {}: it could not be read",
-                    self.ctx.account,
-                    summary.id
-                ),
+        for address in outcome.attachments.iter().filter(others) {
+            match self.forward(raw, |raw| self.attached(summary, raw, address)) {
+                Ok(id) => forwards.push(id),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
+        }
+        if let Some(filing) = filing
+            && failure.is_none()
+            && let Err(error) = self.leave(filing, forwards)
+        {
+            failure = Some(error);
         }
         for (address, text) in &outcome.notifications {
-            self.notify(summary, address, text.as_deref())?;
+            if let Err(error) = self.notify(summary, address, text.as_deref()) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Has the message leave its folder: at once, or when the last of
+    /// `forwards` is sent.
+    fn leave(&self, filing: Filing, forwards: Vec<OutboxId>) -> Result<(), Error> {
+        let mut storage = self.ctx.lock()?;
+        if forwards.is_empty() {
+            let push = |account: AccountId| self.shared.push_flags(account);
+            return carry_out(self.shared, &push, &mut storage, filing);
+        }
+        for id in forwards {
+            storage.set_outbox_filing(id, Some(filing))?;
         }
         Ok(())
     }
 
-    /// Changes the message's flags, copies it and moves it, as the rules
-    /// that matched ask.
-    fn file(&self, id: MessageId, outcome: &Outcome) -> Result<(), Error> {
-        let push = |account: AccountId| self.shared.push_flags(account);
+    /// The folders the rules want a copy of the message in, and what becomes
+    /// of the message itself when it is not to stay.
+    fn destination(
+        &self,
+        summary: &MessageSummary,
+        outcome: &Outcome,
+    ) -> (Vec<MailboxId>, Option<Filing>) {
+        let id = summary.id;
+        let from = summary.mailbox;
         let target = if outcome.delete {
             if self.plan.trash.is_none() {
                 log::warn!(
@@ -487,89 +526,134 @@ impl Run<'_> {
         } else {
             outcome.home
         };
-        let mut storage = self.ctx.lock()?;
-        if outcome.flags != FlagChange::default() {
-            let placed = place(&*storage, vec![id])?;
-            change_flags(self.shared, &mut storage, placed, &outcome.flags)?;
-        }
-        if !outcome.copies.is_empty() {
-            // A message that is copied is not to be moved before the
-            // server is done with the copy, except by this very run.
-            ensure_settled(&*storage, place(&*storage, vec![id])?.iter())?;
-        }
-        for &to in &outcome.copies {
-            let placed = place(&*storage, vec![id])?;
-            copy_with(self.shared, &push, &mut storage, placed, to)?;
-        }
-        if let Some(to) = target {
-            let placed = place(&*storage, vec![id])?;
-            move_after_copies(
-                self.shared,
-                &push,
-                &mut storage,
-                placed,
-                to,
-                &FlagChange::default(),
-            )?;
-        } else if outcome.discard {
-            let placed = place(&*storage, vec![id])?;
-            if outcome.copies.is_empty() {
-                ensure_settled(&*storage, placed.iter())?;
+        // The move brings the message to its target: a copy there as well
+        // would be a second one.
+        let mut copies: Vec<MailboxId> = outcome
+            .copies
+            .iter()
+            .copied()
+            .filter(|to| Some(*to) != target)
+            .collect();
+        if target == Some(from) || copies.contains(&from) {
+            // Filed where it is already: it stays, and is copied elsewhere.
+            copies.retain(|to| *to != from);
+            if !outcome.delete {
+                copies.extend(target.filter(|to| *to != from));
             }
-            erase_after_copies(self.shared, &mut storage, self.ctx.account, placed)?;
+            return (copies, None);
         }
-        Ok(())
+        let filing = |to| {
+            Some(Filing {
+                message: id,
+                from,
+                to,
+            })
+        };
+        let dropped = outcome.discard
+            || (!outcome.redirects.is_empty()
+                && outcome
+                    .redirects
+                    .iter()
+                    .all(|address| self.plan.identity(address.as_str()).is_none()));
+        match target {
+            Some(to) => (copies, filing(Some(to))),
+            None if dropped => {
+                // Copied and dropped is moved. To copy it and then delete it
+                // would lose the message where a copy is the same object on
+                // the server, and wherever the server refuses the copy.
+                let last = copies.pop();
+                (copies, filing(last))
+            }
+            None => (copies, None),
+        }
     }
 
-    /// Queues `raw` as it is for `address`, sent as the account's default
-    /// identity; not to an address of the account's own, which would send
-    /// it round in circles.
+    /// Changes the message's flags and copies it to each of `copies`. Fails
+    /// when it is not in all of them then, or cannot leave its folder as
+    /// `filing` has it.
+    fn copy(
+        &self,
+        id: MessageId,
+        flags: &FlagChange,
+        copies: &[MailboxId],
+        filing: Option<Filing>,
+    ) -> Result<(), Error> {
+        let push = |account: AccountId| self.shared.push_flags(account);
+        let mut storage = self.ctx.lock()?;
+        if *flags != FlagChange::default() {
+            let placed = place(&*storage, vec![id])?;
+            change_flags(self.shared, &mut storage, placed, flags)?;
+        }
+        if copies.is_empty() && filing.is_none() {
+            return Ok(());
+        }
+        // A message that is copied is not to be moved before the server is
+        // done with the copy, except by this very run.
+        ensure_settled(&*storage, place(&*storage, vec![id])?.iter())?;
+        let mut failure = None;
+        if let Some(to) = filing.and_then(|filing| filing.to)
+            && let Err(error) = target_account(&*storage, to)
+        {
+            failure = Some(error);
+        }
+        for &to in copies {
+            let placed = place(&*storage, vec![id])?;
+            if let Err(error) = copy_with(self.shared, &push, &mut storage, placed, to) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Queues what `outgoing` makes of the message.
     fn forward(
         &self,
-        summary: &MessageSummary,
-        raw: &[u8],
-        address: &EmailAddress,
-    ) -> Result<(), Error> {
-        if self.plan.identity(address.as_str()).is_some() {
-            return Ok(());
-        }
-        let sender = self.default_identity()?;
-        enqueue(
-            self.shared,
-            NewOutbox {
-                compose: ComposeId(0),
-                account: self.ctx.account,
-                kind: OutboxKind::Send,
-                phase: OutboxPhase::Ready,
-                raw: raw.to_vec(),
-                envelope: Envelope::new(sender.address.as_str(), vec![address.as_str().to_owned()]),
-                subject: summary.subject.clone(),
-                to: vec![Correspondent {
-                    name: None,
-                    address: address.as_str().to_owned(),
-                }],
-                replaces: None,
-                reply_of: None,
-                forward_of: None,
-                receipt_for: None,
-                queued_at: self.now,
-                schedule: None,
-            },
-        )
+        raw: Option<&[u8]>,
+        outgoing: impl FnOnce(&[u8]) -> Result<NewOutbox, Error>,
+    ) -> Result<OutboxId, Error> {
+        let raw = raw.ok_or_else(|| {
+            Error::OutgoingInvalid("the message to forward could not be read".to_owned())
+        })?;
+        enqueue_entry(self.shared, outgoing(raw)?)
     }
 
-    /// Queues a message to `address` that carries `raw` as an attachment,
-    /// sent as the account's default identity; not to an address of the
-    /// account's own.
-    fn forward_attached(
+    /// `raw` as it is for `address`, sent as the account's default identity.
+    fn forwarded(
         &self,
         summary: &MessageSummary,
         raw: &[u8],
         address: &EmailAddress,
-    ) -> Result<(), Error> {
-        if self.plan.identity(address.as_str()).is_some() {
-            return Ok(());
-        }
+    ) -> Result<NewOutbox, Error> {
+        let sender = self.default_identity()?;
+        Ok(NewOutbox {
+            compose: ComposeId(0),
+            account: self.ctx.account,
+            kind: OutboxKind::Send,
+            phase: OutboxPhase::Ready,
+            raw: raw.to_vec(),
+            envelope: Envelope::new(sender.address.as_str(), vec![address.as_str().to_owned()]),
+            subject: summary.subject.clone(),
+            to: vec![Correspondent {
+                name: None,
+                address: address.as_str().to_owned(),
+            }],
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: self.now,
+            schedule: None,
+        })
+    }
+
+    /// A message to `address` that carries `raw` as an attachment, sent as
+    /// the account's default identity.
+    fn attached(
+        &self,
+        summary: &MessageSummary,
+        raw: &[u8],
+        address: &EmailAddress,
+    ) -> Result<NewOutbox, Error> {
         let from = self.default_identity()?;
         let mut outgoing = self.outgoing(
             from,
@@ -585,7 +669,7 @@ impl Run<'_> {
             content_id: None,
             data: raw,
         });
-        enqueue(self.shared, self.outbox(&outgoing))
+        Ok(self.outbox(&outgoing))
     }
 
     /// Queues a short message of its own that tells `address` the message
@@ -833,9 +917,23 @@ fn condition_holds(condition: &RuleCondition, facts: &Facts<'_>) -> bool {
                 .flatten(),
         ),
         RuleCondition::Subject(wanted) => matchers.holds(wanted, [summary.subject.as_str()]),
-        RuleCondition::Body(wanted) => facts
-            .text()
-            .is_some_and(|text| matchers.holds(wanted, [text])),
+        RuleCondition::Body(wanted) => match facts.body() {
+            Some(body) => body
+                .text
+                .as_deref()
+                .is_some_and(|text| matchers.holds(wanted, [text])),
+            // The preview is only the start of the text: it can show that
+            // the text contains something, not that it lacks it or how it
+            // reads as a whole.
+            None => {
+                wanted.how == MatchKind::Contains
+                    && !wanted.negated
+                    && summary
+                        .preview
+                        .as_deref()
+                        .is_some_and(|text| matchers.holds(wanted, [text]))
+            }
+        },
         RuleCondition::Header { name, value } => facts
             .header
             .is_some_and(|header| matchers.holds(value, header.values(name))),
@@ -870,19 +968,13 @@ fn condition_holds(condition: &RuleCondition, facts: &Facts<'_>) -> bool {
             header,
             seconds,
             negated,
-        } => {
+        } => facts.header.is_some_and(|arrival| {
             let within = i64::from(seconds.unwrap_or(DUPLICATE_SECONDS));
-            let seen = facts
-                .header
-                .and_then(|arrival| {
-                    duplicate_key(
-                        header.as_deref().map(str::to_ascii_lowercase).as_deref(),
-                        arrival,
-                    )
-                })
+            let name = header.as_deref().map(str::to_ascii_lowercase);
+            let seen = duplicate_key(name.as_deref(), arrival)
                 .and_then(|key| facts.seen.get(&key).copied());
             seen.is_some_and(|at| facts.now < at.saturating_add(within)) != *negated
-        }
+        }),
     }
 }
 

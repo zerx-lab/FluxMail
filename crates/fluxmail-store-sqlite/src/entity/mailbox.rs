@@ -59,6 +59,9 @@ pub struct Model {
     /// The server holds messages older than the oldest stored one.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub has_older: bool,
+    /// Every message the server had from this uid up to `status_uid_next`
+    /// was read (IMAP); `NULL` before the first complete sync.
+    pub history_from: Option<u32>,
     /// It lies in another user's or a shared namespace (IMAP, RFC 2342).
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub shared: bool,

@@ -609,6 +609,66 @@ pub(crate) fn discovered(
     Ok(out)
 }
 
+/// The key `held` with the self-signatures, revocations and subkeys of
+/// `received`, another copy of it. Both were cleaned when they were read, so
+/// all of it is the owner's word, and the newest signature decides as in any
+/// key. User ids for addresses `held` does not name are left out.
+pub(crate) fn renew(held: &[u8], received: &[u8]) -> Result<KeyMaterial, CryptoError> {
+    let mut key = parse_public(held)?;
+    let received = parse_public(received)?;
+    if key.primary_key.fingerprint() != received.primary_key.fingerprint() {
+        return Err(CryptoError::Malformed(
+            "the two are not copies of one key".into(),
+        ));
+    }
+    let addresses = summarize(&key).addresses;
+    let details = received.details;
+    add_signatures(
+        &mut key.details.revocation_signatures,
+        details.revocation_signatures,
+    );
+    add_signatures(
+        &mut key.details.direct_signatures,
+        details.direct_signatures,
+    );
+    for user in details.users {
+        if let Some(known) = key
+            .details
+            .users
+            .iter_mut()
+            .find(|known| known.id.id() == user.id.id())
+        {
+            add_signatures(&mut known.signatures, user.signatures);
+        } else if user
+            .id
+            .as_str()
+            .and_then(user_id_address)
+            .is_some_and(|address| addresses.contains(&address))
+        {
+            key.details.users.push(user);
+        }
+    }
+    for subkey in received.public_subkeys {
+        match key
+            .public_subkeys
+            .iter_mut()
+            .find(|known| known.key.fingerprint() == subkey.key.fingerprint())
+        {
+            Some(known) => add_signatures(&mut known.signatures, subkey.signatures),
+            None => key.public_subkeys.push(subkey),
+        }
+    }
+    material(&key, None)
+}
+
+fn add_signatures(known: &mut Vec<Signature>, more: Vec<Signature>) {
+    for signature in more {
+        if !known.contains(&signature) {
+            known.push(signature);
+        }
+    }
+}
+
 /// Removes the passphrase protection of every secret component.
 pub(crate) fn unlock(
     mut key: SignedSecretKey,

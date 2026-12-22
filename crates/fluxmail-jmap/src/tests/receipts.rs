@@ -4,7 +4,7 @@ use fluxmail_engine::{RemoteErrorKind, RemoteReceipt};
 use serde_json::json;
 
 use super::connect;
-use super::fake::{Fake, Mail, USER};
+use super::fake::{Fake, Garble, Mail, USER};
 
 fn receipt<'a>(message: &'a str, from: &'a str) -> RemoteReceipt<'a> {
     RemoteReceipt {
@@ -98,6 +98,42 @@ fn a_receipt_the_server_sent_before_counts_as_sent() {
     session.send_receipt(&receipt(&id, USER)).unwrap();
     assert!(asked_for_receipt(&fake));
     fake.with(|model| assert!(model.receipts.is_empty()));
+}
+
+#[test]
+fn a_receipt_without_a_readable_answer_is_open() {
+    for garble in [
+        Garble::Unanswered,
+        Garble::Empty,
+        Garble::Malformed,
+        Garble::Truncated,
+    ] {
+        let fake = Fake::start();
+        let id = fake.with(|model| {
+            model.config.garble = Some(("MDN/send", garble));
+            model.add_email(&["Inbox"], Mail::new("Hello"))
+        });
+        let mut session = connect(&fake);
+        let error = session.send_receipt(&receipt(&id, USER)).unwrap_err();
+        assert_eq!(
+            error.kind,
+            RemoteErrorKind::Unreachable,
+            "{garble:?}: {error}"
+        );
+        // It did go out.
+        assert_eq!(fake.with(|model| model.receipts.len()), 1, "{garble:?}");
+    }
+}
+
+#[test]
+fn a_receipt_whose_identity_lookup_fails_was_not_sent() {
+    let fake = Fake::start();
+    let id = fake.with(|model| model.add_email(&["Inbox"], Mail::new("Hello")));
+    let mut session = connect(&fake);
+    fake.with(|model| model.config.fail_path = Some(("/jmap/api", 503)));
+    let error = session.send_receipt(&receipt(&id, USER)).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Deferred, "{error}");
+    assert!(!asked_for_receipt(&fake));
 }
 
 #[test]

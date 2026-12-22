@@ -64,15 +64,8 @@ pub fn base_subject(subject: &str) -> (String, bool) {
     let mut rest = subject.trim();
     let mut reply = false;
     loop {
-        let lowered = rest.to_lowercase();
-        if let Some(trailer) = TRAILERS.iter().find(|trailer| lowered.ends_with(**trailer)) {
-            // `to_lowercase` may change lengths: cut by characters.
-            let keep = rest.chars().count() - trailer.chars().count();
-            let cut = rest
-                .char_indices()
-                .nth(keep)
-                .map_or(rest.len(), |(at, _)| at);
-            rest = rest.get(..cut).unwrap_or(rest).trim_end();
+        if let Some(before) = strip_trailer(rest) {
+            rest = before.trim_end();
             reply = true;
             continue;
         }
@@ -127,6 +120,15 @@ pub fn starts_with_marker(subject: &str, forward: bool) -> bool {
     let says_forward =
         FORWARD_MARKERS.contains(&token.as_str()) || CJK_FORWARD_MARKERS.contains(&token.as_str());
     says_forward == forward
+}
+
+/// `text` without its trailing forward mark, if it ends with one. Only the
+/// end is read: a subject may have as many marks as it has room for.
+fn strip_trailer(text: &str) -> Option<&str> {
+    TRAILERS.iter().find_map(|trailer| {
+        let (before, end) = text.split_at_checked(text.len().checked_sub(trailer.len())?)?;
+        end.eq_ignore_ascii_case(trailer).then_some(before)
+    })
 }
 
 /// `text` without its leading marker, if it starts with one.
@@ -464,6 +466,8 @@ mod tests {
             ("回复：转发: Lunch", "lunch", true),
             ("答复:  Lunch   plans", "lunch plans", true),
             ("Lunch (fwd)", "lunch", true),
+            ("Lunch (FW) (Fwd)", "lunch", true),
+            ("午餐（转发）", "午餐", true),
             ("[dev] Re: [dev] Lunch", "lunch", true),
             ("[PATCH 1/2] Lunch", "lunch", false),
             ("[only a tag]", "[only a tag]", false),
@@ -472,6 +476,80 @@ mod tests {
             ("Reference: 12", "reference: 12", false),
         ] {
             assert_eq!(base_subject(subject), (base.to_owned(), reply), "{subject}");
+        }
+    }
+
+    /// The in-memory storage follows the subject rule as SQLite does (the
+    /// same cases are in its storage tests).
+    #[test]
+    fn the_subject_rule_does_not_depend_on_the_order_of_arrival() {
+        use crate::testing::MemoryStorage;
+        use crate::{NewMessage, Storage as _};
+        use fluxmail_proto::{EmailAddress, MailboxRole, NewAccount};
+
+        const DAY: i64 = 24 * 60 * 60;
+        let threads = |days: &[i64], batched: bool| -> Vec<i64> {
+            let mut storage = MemoryStorage::default();
+            let account = storage
+                .insert_account(&NewAccount {
+                    display_name: String::new(),
+                    address: EmailAddress::parse("ada@example.com").unwrap(),
+                })
+                .unwrap()
+                .id;
+            let inbox = storage.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+            let messages: Vec<NewMessage> = (1..)
+                .zip(days)
+                .map(|(uid, day)| NewMessage {
+                    uid,
+                    subject: if *day == 8 { "Re: Weekly" } else { "Weekly" }.to_owned(),
+                    date: day * DAY,
+                    ..NewMessage::default()
+                })
+                .collect();
+            let batches = if batched {
+                vec![messages]
+            } else {
+                messages.into_iter().map(|message| vec![message]).collect()
+            };
+            let mut ids = Vec::new();
+            for batch in batches {
+                let added = storage.insert_messages(inbox, batch).unwrap().added;
+                ids.extend(added.iter().map(|summary| summary.id));
+            }
+            // The day of the plain message each reply is filed with.
+            let mut stored = storage.summaries(&ids).unwrap();
+            stored.sort_by_key(|summary| summary.date);
+            let reply = stored.pop().unwrap();
+            assert_ne!(stored[0].thread, stored[1].thread, "{days:?}");
+            stored
+                .iter()
+                .filter(|plain| plain.thread == reply.thread)
+                .map(|plain| plain.date / DAY)
+                .collect()
+        };
+        for days in [[0, 7, 8], [8, 7, 0], [7, 8, 0], [8, 0, 7], [0, 8, 7]] {
+            assert_eq!(threads(&days, true), [7], "{days:?}");
+        }
+        for days in [[0, 7, 8], [8, 7, 0], [7, 8, 0]] {
+            assert_eq!(threads(&days, false), [7], "{days:?}");
+        }
+        // The reply was filed before the nearer message came.
+        for days in [[8, 0, 7], [0, 8, 7]] {
+            assert_eq!(threads(&days, false), [0], "{days:?}");
+        }
+    }
+
+    /// Quadratic scanning would take hours: the test runner's time limit
+    /// fails it.
+    #[test]
+    fn a_huge_subject_takes_linear_time() {
+        for (subject, reply) in [
+            (format!("{}Lunch", "[a]".repeat(350_000)), false),
+            (format!("{}Lunch", "Re: ".repeat(250_000)), true),
+            (format!("Lunch{}", " (fwd)".repeat(170_000)), true),
+        ] {
+            assert_eq!(base_subject(&subject), ("lunch".to_owned(), reply));
         }
     }
 

@@ -1,7 +1,10 @@
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, RemoteErrorKind};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use ureq::http::{Method, Uri};
+use ureq::{
+    Body,
+    http::{Method, Response, Uri},
+};
 
 use crate::http::{Http, protocol};
 use crate::quota;
@@ -9,6 +12,40 @@ use crate::quota;
 const SIMPLE_LIMIT: usize = 5_000_000;
 const CHUNK: usize = 1024 * 1024;
 
+/// The error of a request after which Gmail may have the whole message:
+/// whatever went wrong, only [`RemoteErrorKind::Unreachable`] says that the
+/// outcome is unknown.
+fn unconfirmed(error: RemoteError) -> RemoteError {
+    RemoteError {
+        kind: RemoteErrorKind::Unreachable,
+        ..error
+    }
+}
+
+/// The error of a request after which Gmail cannot have the whole message.
+/// A lost connection there leaves nothing in doubt, so it becomes
+/// [`RemoteErrorKind::Deferred`]: nothing was done, and the same message may
+/// be tried again.
+pub(crate) fn nothing_sent(error: RemoteError) -> RemoteError {
+    if error.kind != RemoteErrorKind::Unreachable {
+        return error;
+    }
+    RemoteError {
+        kind: RemoteErrorKind::Deferred,
+        message: format!("The message did not reach Gmail. {error}"),
+        ..error
+    }
+}
+
+/// What Gmail made of a message it took. An answer that cannot be read does
+/// not undo that.
+fn taken<T: DeserializeOwned>(response: Response<Body>) -> Result<T, RemoteError> {
+    Http::decode(Http::success(response)?).map_err(unconfirmed)
+}
+
+/// Uploads `raw` to `path`; `None` when nothing is there. Fails with
+/// [`RemoteErrorKind::Unreachable`] when Gmail may have taken the message,
+/// and with any other kind only when it has not.
 pub(crate) fn upload<T: DeserializeOwned>(
     http: &Http,
     method: Method,
@@ -66,11 +103,12 @@ pub(crate) fn upload<T: DeserializeOwned>(
             ],
             metadata.as_bytes(),
             cost,
-        )?;
+        );
+        let response = response.map_err(nothing_sent)?;
         if response.status().as_u16() == 404 {
             return Ok(None);
         }
-        let response = Http::success(response)?;
+        let response = Http::success(response).map_err(nothing_sent)?;
         let location = response
             .headers()
             .get("location")
@@ -94,6 +132,8 @@ pub(crate) fn upload<T: DeserializeOwned>(
         let mut queried = false;
         loop {
             let end = (offset + CHUNK).min(raw.len());
+            // Gmail has the whole message only once it got the last chunk.
+            let last = end == raw.len();
             let chunk = raw
                 .get(offset..end)
                 .ok_or_else(|| protocol("invalid Gmail upload range"))?;
@@ -113,25 +153,39 @@ pub(crate) fn upload<T: DeserializeOwned>(
                     matches!(response.status().as_u16(), 408 | 500 | 502 | 503 | 504)
                         && !response.headers().contains_key("retry-after")
                 }
-                Err(error) => error.kind == fluxmail_engine::RemoteErrorKind::Unreachable,
+                Err(error) => error.kind == RemoteErrorKind::Unreachable,
             };
             let response = if interrupted && !queried {
                 queried = true;
-                http.send_upload(
-                    Method::PUT,
-                    &session,
-                    &[("Content-Range", &format!("bytes */{}", raw.len()))],
-                    &[],
-                    cost,
-                )?
-            } else {
+                let status = http
+                    .send_upload(
+                        Method::PUT,
+                        &session,
+                        &[("Content-Range", &format!("bytes */{}", raw.len()))],
+                        &[],
+                        cost,
+                    )
+                    .and_then(|response| {
+                        if response.status().as_u16() == 308 {
+                            Ok(response)
+                        } else {
+                            Http::success(response)
+                        }
+                    });
+                status.map_err(if last { unconfirmed } else { nothing_sent })?
+            } else if last {
                 send?
+            } else {
+                send.map_err(nothing_sent)?
             };
             if response.status().as_u16() != 308 {
-                if response.status().is_success() && end != raw.len() {
-                    return Err(protocol("Gmail completed an incomplete upload"));
+                if last {
+                    return taken(response).map(Some);
                 }
-                return Http::decode(response).map(Some);
+                Http::success(response).map_err(nothing_sent)?;
+                return Err(unconfirmed(protocol(
+                    "Gmail completed an incomplete upload",
+                )));
             }
             let next = match response.headers().get("range") {
                 Some(value) => value
@@ -156,7 +210,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
     if response.status().as_u16() == 404 {
         return Ok(None);
     }
-    Http::decode(response).map(Some)
+    taken(response).map(Some)
 }
 
 #[cfg(test)]
@@ -251,5 +305,107 @@ mod tests {
             Some(json!({"id":"sent"}))
         );
         server.join().unwrap();
+    }
+
+    /// Uploads a message of several chunks; the server answers the start,
+    /// then `answers` in order: from the first chunk on, or with `last` from
+    /// the last one on, after 308 for those before.
+    fn resumable(last: bool, answers: &[u16]) -> RemoteError {
+        let length = SIMPLE_LIMIT + 1;
+        let session = "/session?upload_id=1";
+        let mut steps = vec![wire(
+            "POST",
+            "/upload/gmail/v1/users/me/messages/send?uploadType=resumable",
+            200,
+            "Location: /session?upload_id=1\r\n",
+            String::new(),
+            |_, _| {},
+        )];
+        if last {
+            for end in (CHUNK..length).step_by(CHUNK) {
+                steps.push(wire(
+                    "PUT",
+                    session,
+                    308,
+                    &format!("Range: bytes=0-{}\r\n", end - 1),
+                    String::new(),
+                    |_, _| {},
+                ));
+            }
+        }
+        for &status in answers {
+            steps.push(wire("PUT", session, status, "", String::new(), |_, _| {}));
+        }
+        let (http, server) = serve_wire(steps);
+        let error = upload::<Value>(
+            &http,
+            Method::POST,
+            "/messages/send",
+            &json!({}),
+            &vec![b'x'; length],
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        error
+    }
+
+    #[test]
+    fn a_failed_status_query_after_the_last_chunk_leaves_the_outcome_unknown() {
+        for status in [429, 404, 503] {
+            let error = resumable(true, &[503, status]);
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+        }
+    }
+
+    #[test]
+    fn throttling_before_the_last_chunk_is_reported_as_such() {
+        assert_eq!(resumable(false, &[429]).kind, RemoteErrorKind::RateLimited);
+    }
+
+    #[test]
+    fn a_failure_before_the_last_chunk_says_that_nothing_was_sent() {
+        assert_eq!(
+            resumable(false, &[503, 503]).kind,
+            RemoteErrorKind::Deferred
+        );
+        let (http, server) = serve_wire(vec![wire(
+            "POST",
+            "/upload/gmail/v1/users/me/messages/send?uploadType=resumable",
+            503,
+            "",
+            String::new(),
+            |_, _| {},
+        )]);
+        let error = upload::<Value>(
+            &http,
+            Method::POST,
+            "/messages/send",
+            &json!({}),
+            &vec![b'x'; SIMPLE_LIMIT + 1],
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
+    }
+
+    #[test]
+    fn a_success_before_the_last_chunk_leaves_the_outcome_unknown() {
+        assert_eq!(resumable(false, &[200]).kind, RemoteErrorKind::Unreachable);
+    }
+
+    #[test]
+    fn an_unreadable_answer_to_a_taken_message_leaves_the_outcome_unknown() {
+        let (http, server) = serve_wire(vec![wire(
+            "POST",
+            "/upload/gmail/v1/users/me/messages/send?uploadType=multipart",
+            200,
+            "",
+            "not json".to_owned(),
+            |_, _| {},
+        )]);
+        let error =
+            upload::<Value>(&http, Method::POST, "/messages/send", &json!({}), b"x").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
     }
 }

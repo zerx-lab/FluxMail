@@ -214,6 +214,7 @@ impl Engine {
                 mailbox,
                 items: ids.clone(),
                 sources: queued,
+                started: None,
             }
             .enqueue(storage, account, now);
             if let Err(error) = enqueued {

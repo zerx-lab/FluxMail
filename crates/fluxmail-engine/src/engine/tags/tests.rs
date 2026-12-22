@@ -28,8 +28,16 @@ fn changed(rig: &Rig) -> Vec<Tag> {
     }
 }
 
+/// The next update of messages with their stored tags and keywords. One that
+/// background fetching published before the last command has older ones.
 fn upserted(rig: &Rig) -> Vec<fluxmail_proto::MessageSummary> {
-    match rig.until(|event| matches!(event, Event::MessagesUpserted(_))) {
+    let current = |event: &Event| {
+        matches!(event, Event::MessagesUpserted(rows) if rows.iter().all(|row| {
+            let stored = rig.stored(row.id);
+            (&stored.tags, &stored.keywords) == (&row.tags, &row.keywords)
+        }))
+    };
+    match rig.until(current) {
         Event::MessagesUpserted(messages) => messages,
         event => panic!("{event:?}"),
     }

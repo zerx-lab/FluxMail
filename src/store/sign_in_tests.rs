@@ -135,7 +135,9 @@ impl FakeEngine {
                 let account = self.insert(new.address, None);
                 self.publish(&Event::AccountAdded(account));
             }
-            Command::Authorize { account, provider } => {
+            Command::Authorize {
+                account, provider, ..
+            } => {
                 self.pages.set(self.pages.get() + 1);
                 self.waiting.borrow_mut().insert(account);
                 self.publish(&Event::AuthorizationRequested {
@@ -335,55 +337,53 @@ fn second_step(app: &mut Headless, address: &str) -> Result<(), String> {
 }
 
 /// Starts a browser sign-in for `address`, and waits for its page.
-fn sign_in(app: &mut Headless, address: &str, page: usize) -> Result<(), String> {
-    second_step(app, address)?;
-    app.wait_for(SIGN_IN)?;
-    app.press(SIGN_IN)?;
-    app.wait_for(CANCEL)?;
+fn sign_in(app: &mut Headless, address: &str, page: usize) {
+    second_step(app, address).unwrap();
+    app.wait_for(SIGN_IN).unwrap();
+    app.press(SIGN_IN).unwrap();
+    app.wait_for(CANCEL).unwrap();
     assert_eq!(app.screen().opened_urls().len(), page);
-    Ok(())
 }
 
 #[test]
-fn closing_a_waiting_sign_in_lets_the_same_address_be_added_at_once() -> Result<(), String> {
+fn closing_a_waiting_sign_in_lets_the_same_address_be_added_at_once() {
     let mut app = start(Root::of::<Adding>());
-    sign_in(&mut app, "ann@example.net", 1)?;
-    app.press(CLOSE)?;
-    app.wait_for_gone(DIALOG, GONE)?;
+    sign_in(&mut app, "ann@example.net", 1);
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone(DIALOG, GONE).unwrap();
     assert!(app.screen().dialogs().is_empty());
 
-    sign_in(&mut app, "ann@example.net", 2)?;
+    sign_in(&mut app, "ann@example.net", 2);
     assert!(app.shows("Welcome shows"));
-    send(&mut app, "approve")?;
-    app.wait_for("Mail shows")?;
-    app.wait_for_gone(DIALOG, GONE)?;
-    tally(&mut app, "pages 2 removals 1 accounts 1 secrets [None]")?;
-    assert_eq!(app.screen().count(DISMISS)?, 0);
-    Ok(())
+    send(&mut app, "approve").unwrap();
+    app.wait_for("Mail shows").unwrap();
+    app.wait_for_gone(DIALOG, GONE).unwrap();
+    tally(&mut app, "pages 2 removals 1 accounts 1 secrets [None]").unwrap();
+    assert_eq!(app.screen().count(DISMISS).unwrap(), 0);
 }
 
 #[test]
-fn cancel_ends_the_sign_in_and_keeps_the_form() -> Result<(), String> {
+fn cancel_ends_the_sign_in_and_keeps_the_form() {
     let mut app = start(Root::of::<Adding>());
-    sign_in(&mut app, "ann@example.net", 1)?;
-    app.press(CANCEL)?;
-    app.wait_for_gone(CANCEL, GONE)?;
-    app.wait_for(SIGN_IN)?;
-    assert_eq!(app.screen().count("role:alert")?, 0);
-    assert_eq!(app.screen().count(DISMISS)?, 0);
+    sign_in(&mut app, "ann@example.net", 1);
+    app.press(CANCEL).unwrap();
+    app.wait_for_gone(CANCEL, GONE).unwrap();
+    app.wait_for(SIGN_IN).unwrap();
+    assert_eq!(app.screen().count("role:alert").unwrap(), 0);
+    assert_eq!(app.screen().count(DISMISS).unwrap(), 0);
     assert!(app.shows("Welcome shows"));
-    tally(&mut app, "pages 1 removals 1 accounts 0 secrets []")?;
+    tally(&mut app, "pages 1 removals 1 accounts 0 secrets []").unwrap();
 
-    app.press(SIGN_IN)?;
-    app.wait_for(CANCEL)?;
-    send(&mut app, "approve")?;
-    app.wait_for("Mail shows")
+    app.press(SIGN_IN).unwrap();
+    app.wait_for(CANCEL).unwrap();
+    send(&mut app, "approve").unwrap();
+    app.wait_for("Mail shows").unwrap();
 }
 
 #[test]
 fn cancelling_as_the_sign_in_succeeds_keeps_the_finished_account() -> Result<(), String> {
     let mut app = start(Root::of::<Adding>());
-    sign_in(&mut app, "late@example.net", 1)?;
+    sign_in(&mut app, "late@example.net", 1);
     send(&mut app, "approve")?;
     // The engine has set the account up; the form has not heard of it yet.
     app.press(CANCEL)?;
@@ -406,86 +406,91 @@ fn a_refused_password_says_what_to_check() -> Result<(), String> {
 }
 
 #[test]
-fn setting_up_by_hand_opens_the_server_fields() -> Result<(), String> {
+fn setting_up_by_hand_opens_the_server_fields() {
     let mut app = start(Root::of::<Adding>());
-    second_step(&mut app, "ann@example.net")?;
-    app.wait_for("role:button[Set up servers manually]")?;
-    app.press("role:button[Set up servers manually]")?;
-    app.wait_for("Enter or check the settings from your mail provider, then enter your password.")?;
-    app.wait_for("label:Incoming host")?;
+    second_step(&mut app, "ann@example.net").unwrap();
+    app.wait_for("role:button[Set up servers manually]")
+        .unwrap();
+    app.press("role:button[Set up servers manually]").unwrap();
+    app.wait_for("Enter or check the settings from your mail provider, then enter your password.")
+        .unwrap();
+    app.wait_for("label:Incoming host").unwrap();
     assert_eq!(
-        app.screen().input_text("label:Incoming host")?,
+        app.screen().input_text("label:Incoming host").unwrap(),
         Some("imap.example.net")
     );
-    Ok(())
 }
 
 #[test]
-fn edits_to_found_servers_survive_back_and_continue() -> Result<(), String> {
+fn edits_to_found_servers_survive_back_and_continue() {
     let mut app = start(Root::of::<Adding>());
-    second_step(&mut app, "ann@password.example")?;
-    app.wait_for("label:Password")?;
-    app.press("role:button[/Server settings/]")?;
-    app.wait_for("label:Username")?;
-    app.type_text("label:Username", ".work")?;
+    second_step(&mut app, "ann@password.example").unwrap();
+    app.wait_for("label:Password").unwrap();
+    app.press("role:button[/Server settings/]").unwrap();
+    app.wait_for("label:Username").unwrap();
+    app.type_text("label:Username", ".work").unwrap();
     let edited = app
         .screen()
-        .input_text("label:Username")?
+        .input_text("label:Username")
+        .unwrap()
         .map(str::to_owned);
-    app.press("role:button[Back]")?;
-    app.wait_for(CONTINUE)?;
-    app.press(CONTINUE)?;
-    app.wait_for("label:Password")?;
-    app.press("role:button[/Server settings/]")?;
-    app.wait_for("label:Username")?;
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(CONTINUE).unwrap();
+    app.press(CONTINUE).unwrap();
+    app.wait_for("label:Password").unwrap();
+    app.press("role:button[/Server settings/]").unwrap();
+    app.wait_for("label:Username").unwrap();
     assert_ne!(edited.as_deref(), Some("ann@password.example"));
     assert_eq!(
-        app.screen().input_text("label:Username")?,
+        app.screen().input_text("label:Username").unwrap(),
         edited.as_deref()
     );
-    Ok(())
 }
 
 #[test]
-fn the_browser_opens_again_while_reauthorization_waits() -> Result<(), String> {
+fn the_browser_opens_again_while_reauthorization_waits() {
     let mut app = start(Root::of::<OAuthAccount>());
-    app.wait_for(REAUTHORIZE)?;
-    app.press(REAUTHORIZE)?;
-    app.wait_for("Waiting for browser…")?;
-    app.press(REOPEN)?;
-    tally(&mut app, "pages 2 removals 0 accounts 1 secrets []")?;
+    app.wait_for(REAUTHORIZE).unwrap();
+    app.press(REAUTHORIZE).unwrap();
+    app.wait_for("Waiting for browser…").unwrap();
+    app.press(REOPEN).unwrap();
+    tally(&mut app, "pages 2 removals 0 accounts 1 secrets []").unwrap();
     assert_eq!(
         app.screen().opened_urls(),
         ["https://login.example.net/1", "https://login.example.net/2"]
     );
-    assert_eq!(app.screen().count(DISMISS)?, 0);
-    app.wait_for("Waiting for browser…")?;
+    assert_eq!(app.screen().count(DISMISS).unwrap(), 0);
+    app.wait_for("Waiting for browser…").unwrap();
 
     // One task follows both pages: one answer ends the wait, one notice.
-    send(&mut app, "decline")?;
-    app.wait_for("Couldn’t reauthorize account")?;
-    assert_eq!(app.screen().count(DISMISS)?, 1);
-    app.wait_for_gone("Waiting for browser…", GONE)?;
-    tally(&mut app, "pages 2 removals 0 accounts 1 secrets []")
+    send(&mut app, "decline").unwrap();
+    app.wait_for("Couldn’t reauthorize account").unwrap();
+    assert_eq!(app.screen().count(DISMISS).unwrap(), 1);
+    app.wait_for_gone("Waiting for browser…", GONE).unwrap();
+    tally(&mut app, "pages 2 removals 0 accounts 1 secrets []").unwrap();
 }
 
 #[test]
-fn a_refused_api_token_is_replaced_from_the_account() -> Result<(), String> {
+fn a_refused_api_token_is_replaced_from_the_account() {
     let mut app = start(Root::of::<TokenAccount>());
-    app.wait_for("role:button[Server settings]")?;
-    assert_eq!(app.screen().count("role:button[Enter API token]")?, 0);
-    send(&mut app, "refuse-sync")?;
-    app.wait_for("role:button[Enter API token]")?;
-    app.press("role:button[Enter API token]")?;
-    app.wait_for("label:API token")?;
+    app.wait_for("role:button[Server settings]").unwrap();
+    assert_eq!(
+        app.screen().count("role:button[Enter API token]").unwrap(),
+        0
+    );
+    send(&mut app, "refuse-sync").unwrap();
+    app.wait_for("role:button[Enter API token]").unwrap();
+    app.press("role:button[Enter API token]").unwrap();
+    app.wait_for("label:API token").unwrap();
 
-    app.press("role:button[Save settings]")?;
-    app.wait_for("Enter the API token.")?;
-    app.type_text("label:API token", "fresh")?;
-    app.press("role:button[Save settings]")?;
-    app.wait_for_gone("label:API token", GONE)?;
+    app.press("role:button[Save settings]").unwrap();
+    app.wait_for("Enter the API token.").unwrap();
+    app.type_text("label:API token", "fresh").unwrap();
+    app.press("role:button[Save settings]").unwrap();
+    app.wait_for_gone("label:API token", GONE).unwrap();
     tally(
         &mut app,
         "pages 0 removals 0 accounts 1 secrets [Some(\"fresh\")]",
     )
+    .unwrap();
 }

@@ -5,8 +5,8 @@ use fluxmail_proto::{
     Correspondent, MailboxId, MailboxRole, MessageSummary, SearchCriteria, SearchScope,
 };
 
-use super::Transaction;
-use super::download::message_text;
+use super::download::{date_of, message_text};
+use super::{Transaction, is_refusal};
 use crate::parse::{self, Listing};
 use crate::shared::Ctx;
 use crate::{Error, MessageText, PopEntry, PopExpire};
@@ -83,15 +83,26 @@ impl Transaction<'_> {
                 };
                 let mut headers = headers.into_iter().flatten();
                 for entry in batch {
-                    if let Some((_, header)) = headers.next()
-                        && !query.headers_match(&parse::listing(&header))
-                    {
-                        continue;
+                    if let Some((_, header)) = headers.next() {
+                        let listing = parse::listing(&header);
+                        let date = date_of(&header, &listing, ctx.shared.clock.now());
+                        if !query.headers_match(&listing, date) {
+                            continue;
+                        }
                     }
                     if self.signals.is_stopped() {
                         return Err(Error::SyncStopped);
                     }
-                    self.search_entry(ctx, inbox, &query, entry)?;
+                    let number = entry.number;
+                    match self.search_entry(ctx, inbox, &query, entry) {
+                        // One message the server does not hand out must not
+                        // hide the others: the search goes on without it.
+                        Err(error) if is_refusal(&error) => log::warn!(
+                            "search of account {} skips message {number}: {error}",
+                            ctx.account
+                        ),
+                        outcome => outcome?,
+                    }
                 }
             }
             self.update_older(ctx, inbox)?;
@@ -116,7 +127,8 @@ impl Transaction<'_> {
         // EXPIRE 0 can remove every retrieved message on QUIT, including
         // messages we retrieved only to test a search criterion.
         let expires = self.session.features().expire == Some(PopExpire::Days(0));
-        if expires || query.headers_match(&listing) {
+        let date = date_of(&raw, &listing, ctx.shared.clock.now());
+        if expires || query.headers_match(&listing, date) {
             let text = message_text(&raw);
             if expires || query.whole_matches(&listing, &text) {
                 self.store(ctx, inbox, entry, raw, listing, text)?;
@@ -157,8 +169,7 @@ impl<'a> Match<'a> {
             || self.criteria.saved_before.is_some()
     }
 
-    fn headers_match(&self, listing: &Listing) -> bool {
-        let date = listing.date.unwrap_or(0);
+    fn headers_match(&self, listing: &Listing, date: i64) -> bool {
         // A POP3 server tells no save date: the message counts by its date.
         self.criteria.since.is_none_or(|since| date >= since)
             && self.criteria.before.is_none_or(|before| date < before)

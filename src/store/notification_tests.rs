@@ -8,7 +8,7 @@ use std::{
 };
 
 use fluxmail_proto::{
-    FlagChange, GmailSettings, MailboxId, MessageSummary, ServerSettings, ThreadId,
+    FlagChange, GmailSettings, MailboxId, MessageSummary, OutboxKind, ServerSettings, ThreadId,
 };
 use nsh_core::{
     element::desktop::{current_window, window as app_window},
@@ -131,11 +131,16 @@ impl Backend for ScriptedBackend {
                     state: OutboxState::Queued,
                     undo: None,
                     scheduled: None,
+                    accepted: false,
+                    undelivered: Vec::new(),
                 }]))
                 .unwrap();
             return Box::pin(ready(Ok(())));
         }
-        if let Command::Authorize { account, provider } = command {
+        if let Command::Authorize {
+            account, provider, ..
+        } = command
+        {
             assert_eq!(account, ACCOUNT);
             assert_eq!(provider, fluxmail_proto::OAuthProvider::Google);
             return Box::pin(async {
@@ -271,6 +276,14 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     on_host_event("reply-failed", move |_| {
         fail_reply(FailureKind::Unauthenticated)
     });
+    on_host_event("reply-unfiled", move |_| {
+        let mut items = store.outbox.get_untracked();
+        for item in &mut items {
+            item.accepted = true;
+            item.state = OutboxState::Failed(Failure::new(FailureKind::Conflict, "no such folder"));
+        }
+        store.apply(Event::OutboxChanged(items));
+    });
     on_host_event("reply-offline", move |_| {
         fail_reply(FailureKind::Unavailable)
     });
@@ -365,7 +378,7 @@ fn fixture_config(root: Root) -> EngineConfig {
 }
 
 #[test]
-fn pulling_to_refresh_shows_new_mail_only_after_a_full_pull_while_idle() -> Result<(), String> {
+fn pulling_to_refresh_shows_new_mail_only_after_a_full_pull_while_idle() {
     let mut config = fixture_config(Root::of::<PullFixture>());
     config.environment.os = Os::Android;
     let mut app = Headless::start(config).unwrap();
@@ -373,35 +386,34 @@ fn pulling_to_refresh_shows_new_mail_only_after_a_full_pull_while_idle() -> Resu
         app.drag(label, point(px(0.0), px(distance)), DragOptions::default())?;
         app.run_for(Duration::from_millis(400))
     };
-    app.wait_for("Checking the mail server…")?;
-    pull(&mut app, "Checking the mail server…", 300.0)?;
+    app.wait_for("Checking the mail server…").unwrap();
+    pull(&mut app, "Checking the mail server…", 300.0).unwrap();
     assert!(!app.shows("Delivery 1"));
-    app.press("Finish sync")?;
-    app.wait_for("No messages")?;
-    pull(&mut app, "No messages", 30.0)?;
+    app.press("Finish sync").unwrap();
+    app.wait_for("No messages").unwrap();
+    pull(&mut app, "No messages", 30.0).unwrap();
     assert!(app.shows("No messages"));
-    pull(&mut app, "No messages", 300.0)?;
-    app.wait_for("Delivery 1")?;
-    pull(&mut app, "Delivery 1", 300.0)?;
-    app.wait_for("Delivery 2")?;
-    let first = app.screen().layout("Delivery 1")?.unwrap();
-    let latest = app.screen().layout("Delivery 2")?.unwrap();
+    pull(&mut app, "No messages", 300.0).unwrap();
+    app.wait_for("Delivery 1").unwrap();
+    pull(&mut app, "Delivery 1", 300.0).unwrap();
+    app.wait_for("Delivery 2").unwrap();
+    let first = app.screen().layout("Delivery 1").unwrap().unwrap();
+    let latest = app.screen().layout("Delivery 2").unwrap().unwrap();
     assert!(latest.bounds.top() < first.bounds.top());
     assert!(!app.shows("Delivery 3"));
-    Ok(())
 }
 
 #[test]
-fn opening_mail_from_the_island_restores_the_hidden_main_window() -> Result<(), String> {
+fn opening_mail_from_the_island_restores_the_hidden_main_window() {
     let mut app = start();
-    app.wait_for("Checking the mail server…")?;
-    app.press("Incoming mail")?;
-    app.wait_for("First message")?;
-    app.press_window_close("main")?;
-    assert!(!app.window_state("main")?.unwrap().visible);
-    app.send_host_event("open-island-message", nsh_core::JsonValue::Null)?;
-    assert!(app.window_state("main")?.unwrap().visible);
-    Ok(())
+    app.wait_for("Checking the mail server…").unwrap();
+    app.press("Incoming mail").unwrap();
+    app.wait_for("First message").unwrap();
+    app.press_window_close("main").unwrap();
+    assert!(!app.window_state("main").unwrap().unwrap().visible);
+    app.send_host_event("open-island-message", nsh_core::JsonValue::Null)
+        .unwrap();
+    assert!(app.window_state("main").unwrap().unwrap().visible);
 }
 
 #[test]
@@ -496,6 +508,14 @@ fn island_says_an_offline_reply_waits_in_the_outbox() -> Result<(), String> {
 }
 
 #[test]
+fn a_reply_the_server_took_is_called_sent_though_its_copy_was_not_saved() -> Result<(), String> {
+    let mut app = released_reply()?;
+    app.send_host_event("reply-unfiled", nsh_core::JsonValue::Null)?;
+    app.wait_for("Sent!")?;
+    app.wait_for("Sent, but the sent copy could not be saved")
+}
+
+#[test]
 fn island_leaves_a_failed_reply_to_the_outbox() -> Result<(), String> {
     let mut app = released_reply()?;
     app.send_host_event("reply-failed", nsh_core::JsonValue::Null)?;
@@ -525,26 +545,27 @@ fn island_read_failure_survives_retraction_without_affecting_the_next_message() 
 }
 
 #[test]
-fn expired_grant_can_be_repaired_from_notice_and_account_without_a_password_prompt()
--> Result<(), String> {
+fn expired_grant_can_be_repaired_from_notice_and_account_without_a_password_prompt() {
     let mut app = start();
-    app.wait_for("Checking the mail server…")?;
-    app.send_host_event("expire-grant", nsh_core::JsonValue::Null)?;
-    app.wait_for("Sign in again to let FluxMail sync this account.")?;
+    app.wait_for("Checking the mail server…").unwrap();
+    app.send_host_event("expire-grant", nsh_core::JsonValue::Null)
+        .unwrap();
+    app.wait_for("Sign in again to let FluxMail sync this account.")
+        .unwrap();
     assert!(!app.screen().shows("The account needs its password again."));
-    app.press("role:button[Reauthorize]")?;
-    app.wait_for("Waiting for browser…")?;
-    app.run_for(Duration::from_millis(400))?;
-    app.wait_for("Couldn’t reauthorize account")?;
-    app.press(DISMISS)?;
-    app.press_key("Meta+,")?;
-    app.wait_for("Sign-in required")?;
-    app.press("role:button[Reauthorize]")?;
-    app.run_for(Duration::from_millis(400))?;
-    app.wait_for("Couldn’t reauthorize account")?;
-    app.press("Finish sync")?;
-    app.wait_for_gone(DISMISS, WINDOW_GONE)?;
-    app.wait_for("Up to date")
+    app.press("role:button[Reauthorize]").unwrap();
+    app.wait_for("Waiting for browser…").unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wait_for("Couldn’t reauthorize account").unwrap();
+    app.press(DISMISS).unwrap();
+    app.press_key("Meta+,").unwrap();
+    app.wait_for("Sign-in required").unwrap();
+    app.press("role:button[Reauthorize]").unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wait_for("Couldn’t reauthorize account").unwrap();
+    app.press("Finish sync").unwrap();
+    app.wait_for_gone(DISMISS, WINDOW_GONE).unwrap();
+    app.wait_for("Up to date").unwrap();
 }
 
 #[test]

@@ -6,6 +6,7 @@ use fluxmail_engine::{Error, RemoteError, RemoteFolder};
 use fluxmail_proto::{MailboxColor, MailboxRole};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use ureq::http::Method;
 
 use crate::http::{Http, protocol, segment};
 
@@ -151,6 +152,34 @@ pub(crate) fn user_labels(http: &Http) -> Result<Vec<(String, String)>, RemoteEr
         .collect())
 }
 
+/// How Gmail answered [`create_label`].
+pub(crate) enum NewLabel {
+    /// The id of the label it made.
+    Created(String),
+    /// The name is taken: another client made the label, or the answer to
+    /// an earlier request was lost. Carries the user labels there are now,
+    /// as `(id, name)`, and the refusal for when none of them will do.
+    Taken {
+        labels: Vec<(String, String)>,
+        refusal: RemoteError,
+    },
+}
+
+/// Creates the user label `name`, its full path.
+pub(crate) fn create_label(http: &Http, name: &str) -> Result<NewLabel, RemoteError> {
+    let answer = http.exchange(Method::POST, "/labels", Some(&json!({"name": name})))?;
+    if answer.status == 409 {
+        return Ok(NewLabel::Taken {
+            labels: user_labels(http)?,
+            refusal: answer.error(),
+        });
+    }
+    if !answer.is_success() {
+        return Err(answer.error());
+    }
+    Ok(NewLabel::Created(answer.json::<Id>()?.id))
+}
+
 #[cfg(test)]
 pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
     Ok(folders_and_labels(http)?.0)
@@ -171,7 +200,7 @@ fn mailbox_labels(http: &Http) -> Result<Vec<Label>, RemoteError> {
             break;
         }
         let paths: Vec<_> = group.iter().map(|label| label_path(&label.id)).collect();
-        let parts = crate::batch::request(http, ureq::http::Method::GET, &paths)?;
+        let parts = crate::batch::request(http, Method::GET, &paths)?;
         for (label, part) in group.into_iter().zip(parts) {
             // A label can disappear between the listing and the detail request.
             let Some(details) = part.optional::<Label>()? else {
@@ -296,7 +325,15 @@ pub(crate) fn create_folder(
         })
         .transpose()?;
     let name = full_name(parent.as_ref(), name)?;
-    Ok(http.post::<Id>("/labels", &json!({"name": name}))?.id)
+    match create_label(http, &name)? {
+        NewLabel::Created(id) => Ok(id),
+        // Gmail also refuses a name that differs from a label only in case.
+        // That label is another folder, so only the exact name is reused.
+        NewLabel::Taken { labels, refusal } => labels
+            .into_iter()
+            .find_map(|(id, taken)| (taken == name).then_some(id))
+            .ok_or(refusal),
+    }
 }
 
 pub(crate) fn rename_folder(
@@ -482,6 +519,80 @@ mod tests {
             fluxmail_engine::RemoteErrorKind::RateLimited
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn creating_a_label_that_already_exists_returns_its_id() {
+        let (http, server) = serve_checked(vec![
+            (
+                "GET",
+                "/labels/Label_1",
+                None,
+                200,
+                json!({"id": "Label_1", "name": "Projects", "type": "user"}),
+            ),
+            (
+                "POST",
+                "/labels",
+                Some(json!({"name": "Projects/Dec"})),
+                409,
+                json!({"error": {"message": "Label name exists or conflicts"}}),
+            ),
+            (
+                "GET",
+                "/labels",
+                None,
+                200,
+                json!({"labels": [
+                    {"id": "Label_1", "name": "Projects", "type": "user"},
+                    {"id": "Label_3", "name": "Dec", "type": "user"},
+                    {"id": "Label_2", "name": "Projects/Dec", "type": "user"}
+                ]}),
+            ),
+        ]);
+        assert_eq!(
+            create_folder(&http, Some("Label_1"), "Dec").unwrap(),
+            "Label_2"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_label_name_taken_by_another_folder_is_refused() {
+        let (http, server) = serve_checked(vec![
+            (
+                "POST",
+                "/labels",
+                Some(json!({"name": "work"})),
+                409,
+                json!({"error": {"message": "Label name exists or conflicts"}}),
+            ),
+            (
+                "GET",
+                "/labels",
+                None,
+                200,
+                json!({"labels": [
+                    {"id": "work", "name": "work", "type": "system"},
+                    {"id": "Label_1", "name": "Work", "type": "user"}
+                ]}),
+            ),
+        ]);
+        let error = create_folder(&http, None, "work").unwrap_err();
+        server.join().unwrap();
+        assert!(error.is_refusal());
+        assert!(error.message.contains("Label name exists or conflicts"));
+    }
+
+    #[test]
+    fn a_taken_label_name_is_not_refused_while_the_labels_cannot_be_read() {
+        let (http, server) = serve_checked(vec![
+            ("POST", "/labels", None, 409, json!({})),
+            ("GET", "/labels", None, 503, json!({})),
+        ]);
+        let error = create_folder(&http, None, "Work").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, fluxmail_engine::RemoteErrorKind::Unreachable);
     }
 
     #[test]

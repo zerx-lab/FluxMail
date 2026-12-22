@@ -102,6 +102,7 @@ fn sign(signer: &KeyMaterial) -> Vec<u8> {
             entity: &inner(),
             sign: Some(&stored),
             encrypt_to: &[],
+            hidden_to: &[],
             inline: false,
         })
         .unwrap()
@@ -240,6 +241,37 @@ fn a_certificate_the_person_trusts_is_valid_for_that_address_only() {
         status(&open(&sign(&other), ALICE, &trusted)),
         SignatureStatus::Untrusted
     );
+}
+
+#[test]
+fn a_certificate_is_trusted_to_encrypt_to_as_its_signature_would_be() {
+    let ca = ca();
+    let issued = person(&leaf_params(ALICE), Some(&ca)).public;
+    let own_word = person(&leaf_params(ALICE), None);
+    let trusted = |public: &[u8], address: &str, ring: &Ring| {
+        crypto().certificate_trusted(public, address, ring).unwrap()
+    };
+    let authority = Ring::new().authority(&ca.der);
+    assert!(trusted(&issued, ALICE, &authority));
+    assert!(trusted(&issued, "Alice@Example.com", &authority));
+    assert!(!trusted(&issued, "mallory@example.com", &authority));
+    assert!(!trusted(&issued, ALICE, &Ring::new()));
+    // A certificate that vouches for itself, held or not.
+    assert!(!trusted(&own_word.public, ALICE, &authority));
+    let held = Ring::new().held(&public_only(&own_word));
+    assert!(!trusted(&own_word.public, ALICE, &held));
+    let chosen = Ring::new().trusted(&public_only(&own_word));
+    assert!(trusted(&own_word.public, ALICE, &chosen));
+}
+
+#[test]
+fn a_certificate_for_key_agreement_only_receives_and_does_not_sign() {
+    let mut params = leaf_params(ALICE);
+    params.key_usages = vec![KeyUsagePurpose::KeyAgreement];
+    let usage = crypto()
+        .certificate_usage(&person(&params, None).public)
+        .unwrap();
+    assert!(usage.encrypt && !usage.sign);
 }
 
 /// A certificate that names a revocation list, issued by `ca`.

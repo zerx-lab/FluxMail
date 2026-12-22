@@ -1,9 +1,10 @@
 //! Emails and mailboxes as JMAP spells them, and their translation to the
 //! engine's values.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use fluxmail_engine::{RemoteFolder, RemoteItem, ServerIdentity, parse};
+use fluxmail_engine::{RemoteEdit, RemoteFolder, RemoteItem, ServerIdentity, parse};
 use fluxmail_proto::{
     Attachment, AttachmentLocation, Correspondent, EmailAddress, MailboxRights, MailboxRole,
     MessageBody, MessageFlags, MessageId, PartId,
@@ -11,7 +12,7 @@ use fluxmail_proto::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::api::nullable;
+use crate::api::{nullable, pointer_escape};
 
 /// What `Email/get` fetches for a listing: everything a [`RemoteItem`]
 /// holds, and the blob a later download needs.
@@ -153,9 +154,26 @@ pub(crate) struct EmailDoc {
 }
 
 impl EmailDoc {
+    /// Whether the email is marked as a draft.
+    pub(crate) fn is_draft(&self) -> bool {
+        self.keywords.get(DRAFT).copied().unwrap_or(false)
+    }
+
     /// Whether the email is in mailbox `folder`.
     pub(crate) fn in_folder(&self, folder: &str) -> bool {
         self.mailbox_ids.get(folder).copied().unwrap_or(false)
+    }
+
+    /// Whether a mailbox other than `folder` holds the email.
+    pub(crate) fn elsewhere(&self, folder: &str) -> bool {
+        self.mailbox_ids
+            .iter()
+            .any(|(id, member)| *member && id != folder)
+    }
+
+    /// When the server received the email.
+    pub(crate) fn received(&self) -> Option<i64> {
+        self.received_at.as_deref().and_then(parse_date)
     }
 
     pub(crate) fn into_item(self) -> RemoteItem {
@@ -164,7 +182,7 @@ impl EmailDoc {
             .sent_at
             .as_deref()
             .and_then(parse_date)
-            .or_else(|| self.received_at.as_deref().and_then(parse_date))
+            .or_else(|| self.received())
             .unwrap_or(0);
         let listing = if self.list_unsubscribe.is_some()
             || self.list_unsubscribe_post.is_some()
@@ -238,6 +256,28 @@ struct BodyPartDoc {
 }
 
 impl BodyPartDoc {
+    /// Adds the blobs of the parts that may hold a calendar to `out`, in
+    /// document order: iMIP's `text/calendar`, and the `application/ics`
+    /// some producers attach.
+    fn collect_calendars(&self, out: &mut Vec<String>) {
+        let is_calendar = self.mime_type.as_deref().is_some_and(|mime| {
+            mime.eq_ignore_ascii_case("text/calendar")
+                || mime.eq_ignore_ascii_case("application/ics")
+        });
+        if is_calendar && let Some(blob) = &self.blob_id {
+            out.push(blob.clone());
+        }
+        for part in self.sub_parts.iter().flatten() {
+            part.collect_calendars(out);
+        }
+    }
+
+    fn is_html(&self) -> bool {
+        self.mime_type
+            .as_deref()
+            .is_some_and(|mime| mime.eq_ignore_ascii_case("text/html"))
+    }
+
     fn has_protected(&self) -> bool {
         self.mime_type
             .as_deref()
@@ -350,6 +390,16 @@ pub(crate) struct EmailBodyDoc {
 }
 
 impl EmailBodyDoc {
+    /// The blobs of the parts that may hold the event of an invitation, in
+    /// document order.
+    pub(crate) fn calendar_blobs(&self) -> Vec<String> {
+        let mut blobs = Vec::new();
+        if let Some(structure) = &self.body_structure {
+            structure.collect_calendars(&mut blobs);
+        }
+        blobs
+    }
+
     pub(crate) fn into_body(self, message: MessageId) -> Option<MessageBody> {
         let structure = self.body_structure.as_ref()?;
         if structure.has_protected()
@@ -367,6 +417,9 @@ impl EmailBodyDoc {
             return None;
         }
         let mut body_part_ids = HashSet::new();
+        // `htmlBody` lists plain text too: a message with no HTML at all, or
+        // text shown beside the HTML (RFC 8621 section 4.1.4).
+        let has_html = self.html_body.iter().any(BodyPartDoc::is_html);
         let mut html_parts = Vec::with_capacity(self.html_body.len());
         for part in &self.html_body {
             if let Some(id) = &part.part_id {
@@ -377,7 +430,8 @@ impl EmailBodyDoc {
                 .as_deref()
                 .and_then(|id| self.body_values.get(id));
             match value {
-                Some(doc) => html_parts.push(doc.value.as_str()),
+                Some(doc) if part.is_html() => html_parts.push(Cow::Borrowed(doc.value.as_str())),
+                Some(doc) => html_parts.push(Cow::Owned(parse::text_as_html(&doc.value))),
                 None if part.size == Some(0) => {}
                 None => return None,
             }
@@ -393,11 +447,7 @@ impl EmailBodyDoc {
                 .and_then(|id| self.body_values.get(id));
             match value {
                 Some(doc) => {
-                    let is_html = part
-                        .mime_type
-                        .as_deref()
-                        .is_some_and(|mime| mime.eq_ignore_ascii_case("text/html"));
-                    if is_html {
+                    if part.is_html() {
                         text_parts.push(parse::html_to_text(&doc.value));
                     } else {
                         text_parts.push(doc.value.clone());
@@ -407,7 +457,9 @@ impl EmailBodyDoc {
                 None => return None,
             }
         }
-        let html = parse::join(html_parts.into_iter());
+        let html = has_html
+            .then(|| parse::join(html_parts.into_iter()))
+            .flatten();
         let mut text = parse::join(text_parts.into_iter());
         if text.is_none()
             && let Some(html_str) = html.as_deref()
@@ -714,6 +766,31 @@ pub(crate) fn split_keywords(map: &BTreeMap<String, bool>) -> (MessageFlags, Vec
         }
     }
     (flags, others)
+}
+
+/// The patch of an email that makes the edits of `change` and leaves its
+/// other keywords alone.
+pub(crate) fn keyword_patch(change: &RemoteEdit) -> Map<String, Value> {
+    let RemoteEdit { flags, edits, .. } = change;
+    let system = [
+        (SEEN, edits.flags.seen, flags.seen),
+        (FLAGGED, edits.flags.flagged, flags.flagged),
+        (ANSWERED, edits.flags.answered, flags.answered),
+        (DRAFT, edits.flags.draft, flags.draft),
+        (FORWARDED, edits.flags.forwarded, flags.forwarded),
+    ];
+    let removed = edits.removed.iter().map(|name| (name.as_str(), false));
+    let added = edits.added.iter().map(|name| (name.as_str(), true));
+    system
+        .into_iter()
+        .filter_map(|(name, edited, set)| edited.then_some((name, set)))
+        .chain(removed)
+        .chain(added)
+        .map(|(name, set)| {
+            let path = format!("keywords/{}", pointer_escape(&name.to_ascii_lowercase()));
+            (path, if set { Value::Bool(true) } else { Value::Null })
+        })
+        .collect()
 }
 
 /// The JMAP keyword set of `flags` and `others`.

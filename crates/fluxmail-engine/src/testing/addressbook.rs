@@ -36,6 +36,11 @@ struct Data {
     legacy: bool,
     silent_puts: bool,
     assign_hrefs: bool,
+    names_uids: bool,
+    /// Changes to a card that holds the text fail with the kind.
+    refusals: Vec<(String, RemoteErrorKind)>,
+    /// The next upload is saved in part, for a reason of this kind.
+    cut_short: Option<RemoteErrorKind>,
     down: bool,
     /// What each call was, in order.
     log: Vec<String>,
@@ -82,6 +87,24 @@ impl FakeAddressBook {
     /// does (JMAP, an API), and says where an upload put one.
     pub(crate) fn assign_hrefs(&self) {
         locked(&self.0).assign_hrefs = true;
+    }
+
+    /// Like [`assign_hrefs`](Self::assign_hrefs), and the name is the card's
+    /// `UID` too, as with Google and Microsoft Graph.
+    pub(crate) fn names_uids(&self) {
+        let mut data = locked(&self.0);
+        data.assign_hrefs = true;
+        data.names_uids = true;
+    }
+
+    /// Fails the upload and the removal of a card that holds `text`.
+    pub(crate) fn refuse(&self, text: &str, kind: RemoteErrorKind) {
+        locked(&self.0).refusals.push((text.to_owned(), kind));
+    }
+
+    /// Takes the next upload, and says a later step of it failed.
+    pub(crate) fn cut_next_put_short(&self, kind: RemoteErrorKind) {
+        locked(&self.0).cut_short = Some(kind);
     }
 
     /// Refuses every connection as an unreachable server does.
@@ -152,7 +175,18 @@ impl FakeAddressBook {
     }
 }
 
+/// The `UID` line of a card.
+fn uid_line(vcard: &str) -> Option<&str> {
+    vcard.lines().find(|line| line.starts_with("UID:"))
+}
+
 impl Data {
+    fn refusal(&self, vcard: &str) -> Option<RemoteError> {
+        self.refusals
+            .iter()
+            .find(|(text, _)| vcard.contains(text.as_str()))
+            .map(|(text, kind)| RemoteError::new(*kind, format!("no change to {text}")))
+    }
     fn book_mut(&mut self, href: &str) -> &mut Book {
         let index = self
             .books
@@ -303,6 +337,10 @@ impl AddressBookSession for Session {
         Ok(found)
     }
 
+    fn uid_of(&self, href: &str) -> Option<String> {
+        locked(&self.0).names_uids.then(|| href.to_owned())
+    }
+
     fn put(
         &mut self,
         href: &str,
@@ -315,6 +353,10 @@ impl AddressBookSession for Session {
             Condition::Create => format!("put {href} create"),
             Condition::Match(etag) => format!("put {href} match {etag}"),
         });
+        if let Some(error) = data.refusal(vcard) {
+            return Err(error);
+        }
+        let names_uids = data.names_uids;
         let Some(index) = data
             .books
             .iter()
@@ -332,20 +374,48 @@ impl AddressBookSession for Session {
             Condition::Match(etag) => held.as_ref() == Some(etag),
         };
         if !holds {
-            return Ok(Stored::Conflict);
+            return Ok(Stored::Conflict { href: None });
         }
-        let placed = (assign && matches!(condition, Condition::Create))
-            .then(|| format!("{}srv{}", book.href, book.revision + 1));
-        let etag = book.write(placed.as_deref().unwrap_or(href), vcard);
-        Ok(Stored::Saved {
-            href: placed,
-            etag: (!silent).then_some(etag),
+        let creates = assign && matches!(condition, Condition::Create);
+        // A server with its own names finds a card made earlier by its UID.
+        if creates
+            && let Some((held, _)) = book
+                .cards
+                .iter()
+                .find(|(_, card)| uid_line(&card.vcard) == uid_line(vcard))
+        {
+            return Ok(Stored::Conflict {
+                href: Some(held.clone()),
+            });
+        }
+        let placed = creates.then(|| format!("{}srv{}", book.href, book.revision + 1));
+        let place = placed.as_deref().unwrap_or(href);
+        let etag = match uid_line(vcard).filter(|_| names_uids) {
+            Some(line) => book.write(place, &vcard.replacen(line, &format!("UID:{place}"), 1)),
+            None => book.write(place, vcard),
+        };
+        let etag = (!silent).then_some(etag);
+        Ok(match data.cut_short.take() {
+            Some(kind) => Stored::Partial {
+                href: placed,
+                etag,
+                error: RemoteError::new(kind, "the picture did not go up"),
+            },
+            None => Stored::Saved { href: placed, etag },
         })
     }
 
     fn delete(&mut self, href: &str, etag: &str) -> Result<Removed, RemoteError> {
         let mut data = locked(&self.0);
         data.log.push(format!("delete {href} {etag}"));
+        let refusal = data
+            .books
+            .iter()
+            .find_map(|book| book.cards.get(href))
+            .and_then(|card| data.refusal(&card.vcard));
+        if let Some(error) = refusal {
+            return Err(error);
+        }
         let Some(index) = data
             .books
             .iter()

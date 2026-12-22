@@ -1,5 +1,6 @@
 //! Key storage and MIME protection for OpenPGP, Autocrypt and S/MIME.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -15,9 +16,9 @@ use crate::compose::{self, Outgoing};
 use crate::parse;
 use crate::shared::{Locked, Shared};
 use crate::{
-    AutocryptPeer, CertificateTrust, CryptoError, Error, Fetch, Generate, HeldKey, KeyLookup,
-    KeyMaterial, KeyQuery, NewKey, Protect, ProtectFile, Revocation, Revoke, SecretSlot, Storage,
-    StoredKey, Unprotected,
+    AutocryptPeer, CertificateTrust, CertificateUsage, CryptoError, Error, Fetch, Generate,
+    HeldKey, KeyLookup, KeyMaterial, KeyQuery, NewKey, Protect, ProtectFile, Revocation, Revoke,
+    SecretSlot, Storage, StoredKey, Unprotected,
 };
 
 mod autocrypt;
@@ -169,6 +170,24 @@ impl Engine {
         self.keep_keys(keys, import.account, KeyOrigin::Imported)
     }
 
+    /// Keeps the key of a backup. Unlike one the person hands over
+    /// ([`import_key`](Self::import_key)) it does not count as verified for
+    /// coming in: the backup says whether it was. The verdict on a key that
+    /// is here already stays.
+    pub(super) fn restore_key(&self, import: KeyImport) -> Result<(), Error> {
+        let keys = self
+            .shared
+            .crypto
+            .import(&import.data.0, import.passphrase.as_deref())?;
+        keep_each(
+            &self.shared,
+            keys,
+            import.account,
+            KeyOrigin::Imported,
+            false,
+        )
+    }
+
     pub(super) fn generate_key(
         &self,
         account: AccountId,
@@ -222,7 +241,7 @@ impl Engine {
             .key_changes
             .lock()
             .map_err(|_| Error::Poisoned)?;
-        store_key(&self.shared, new, secret)?;
+        store_key(&self.shared, new, secret, true)?;
         announce_keys(&self.shared.lock()?)
     }
 
@@ -522,6 +541,18 @@ fn keep_all(
     account: Option<AccountId>,
     origin: KeyOrigin,
 ) -> Result<(), Error> {
+    keep_each(shared, keys, account, origin, is_chosen(origin))
+}
+
+/// [`keep_all`], where `verified` says whether the keys count as verified by
+/// being kept.
+fn keep_each(
+    shared: &Shared,
+    keys: Vec<KeyMaterial>,
+    account: Option<AccountId>,
+    origin: KeyOrigin,
+    verified: bool,
+) -> Result<(), Error> {
     let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
     if let Some(account) = account
         && keys.iter().any(|key| key.secret.is_some())
@@ -531,7 +562,7 @@ fn keep_all(
     }
     let mut changed = false;
     let result = keys.into_iter().try_for_each(|key| {
-        keep_key(shared, key, account, origin)?;
+        place_key(shared, key, account, origin, verified)?;
         changed = true;
         Ok(())
     });
@@ -696,6 +727,22 @@ pub(super) fn keep_key(
     account: Option<AccountId>,
     origin: KeyOrigin,
 ) -> Result<(), Error> {
+    place_key(shared, material, account, origin, is_chosen(origin))
+}
+
+/// Whether the person chose a key of this origin, which verifies it. One the
+/// engine learned by itself is not verified.
+fn is_chosen(origin: KeyOrigin) -> bool {
+    matches!(origin, KeyOrigin::Imported | KeyOrigin::Generated)
+}
+
+fn place_key(
+    shared: &Shared,
+    material: KeyMaterial,
+    account: Option<AccountId>,
+    origin: KeyOrigin,
+    verified: bool,
+) -> Result<(), Error> {
     if material.scheme == CryptoScheme::Smime
         && material.secret.is_none()
         && let Some(binding) = shared.crypto.certificate_binding(&material.public)?
@@ -709,7 +756,7 @@ pub(super) fn keep_key(
         }
     }
     let (new, secret) = new_key(material, account, origin);
-    store_key(shared, new, secret)
+    store_key(shared, new, secret, verified)
 }
 
 /// Gives an S/MIME key pair that awaited its certificate the certificate the
@@ -730,11 +777,15 @@ fn attach_certificate(
     Ok(())
 }
 
-/// Keeps a key. One the person imported or generated is verified from the
-/// start: they chose it. One the engine learned by itself is not.
-fn store_key(shared: &Shared, new: NewKey, secret: Option<String>) -> Result<(), Error> {
-    let chosen = matches!(new.origin, KeyOrigin::Imported | KeyOrigin::Generated)
-        .then(|| (new.scheme, new.fingerprint.clone()));
+/// Keeps a key, and with `verified` records that the person vouches for it.
+/// Without, a key that is new is unverified and one held keeps its verdict.
+fn store_key(
+    shared: &Shared,
+    new: NewKey,
+    secret: Option<String>,
+    verified: bool,
+) -> Result<(), Error> {
+    let chosen = verified.then(|| (new.scheme, new.fingerprint.clone()));
     put_key_and_secret(shared, new, secret)?;
     if let Some((scheme, fingerprint)) = chosen {
         let now = shared.clock.now();
@@ -849,15 +900,152 @@ pub(super) fn restore_secret(shared: &Shared, slot: SecretSlot, secret: &str) {
     }
 }
 
-/// Builds the wire message or a draft copy, adding Autocrypt and applying requested protection.
-pub(super) fn render_outgoing(
+/// One text of an outgoing message, and who gets it.
+pub(super) struct OutgoingCopy {
+    pub(super) recipients: Vec<String>,
+    pub(super) raw: Vec<u8>,
+}
+
+/// An outgoing message as it is delivered.
+pub(super) struct Copies {
+    /// What the visible recipients get and the sender keeps. It goes to
+    /// nobody when every recipient has a copy of their own.
+    pub(super) main: OutgoingCopy,
+    /// The copies of recipients the others must not learn of, each to be
+    /// delivered on its own.
+    pub(super) hidden: Vec<OutgoingCopy>,
+}
+
+/// Builds the text a draft is stored as, adding Autocrypt and applying
+/// requested protection. It keeps its `Bcc` field.
+pub(super) fn render_draft(
     shared: &Shared,
     account: AccountId,
     outgoing: &Outgoing<'_>,
     protection: Option<Protection>,
-    with_bcc: bool,
 ) -> Result<Vec<u8>, Error> {
     let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+    let prepared = prepare(shared, account, outgoing, protection)?;
+    let (mut encrypt_to, mut hidden_to) = prepared.recipients();
+    // A draft reaches no recipient who could learn of another.
+    if prepared.names_recipients() {
+        encrypt_to.append(&mut hidden_to);
+    }
+    prepared.render(shared, outgoing, &encrypt_to, &hidden_to, true)
+}
+
+/// Builds the wire message as the texts to deliver. It is one, unless it is
+/// encrypted with S/MIME and has `Bcc` recipients: S/MIME names every
+/// certificate a message is encrypted to, so each of them gets a copy
+/// encrypted to them alone.
+pub(super) fn render_copies(
+    shared: &Shared,
+    account: AccountId,
+    outgoing: &Outgoing<'_>,
+    protection: Option<Protection>,
+) -> Result<Copies, Error> {
+    let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+    let prepared = prepare(shared, account, outgoing, protection)?;
+    let mut recipients = compose::envelope(outgoing).recipients;
+    let mut hidden = Vec::new();
+    let (encrypt_to, mut hidden_to) = prepared.recipients();
+    if prepared.names_recipients() {
+        hidden_to.clear();
+        for (address, public) in prepared.keys.iter().flat_map(|keys| &keys.hidden) {
+            recipients.retain(|known| known != address);
+            hidden.push(OutgoingCopy {
+                recipients: vec![address.clone()],
+                raw: prepared.render(shared, outgoing, &[public], &[], false)?,
+            });
+        }
+    }
+    Ok(Copies {
+        main: OutgoingCopy {
+            recipients,
+            raw: prepared.render(shared, outgoing, &encrypt_to, &hidden_to, false)?,
+        },
+        hidden,
+    })
+}
+
+/// What an outgoing message needs beside its own content.
+struct Prepared {
+    autocrypt: Option<String>,
+    /// `None` when the message is not protected.
+    keys: Option<ChosenKeys>,
+}
+
+/// The keys that protect an outgoing message.
+struct ChosenKeys {
+    option: Protection,
+    sign: Option<StoredKey>,
+    /// The sender's own key to encrypt to, so the sent copy stays readable;
+    /// `None` when the message is not encrypted.
+    own: Option<Vec<u8>>,
+    /// The keys of the `To` and `Cc` recipients, each once.
+    visible: Vec<(String, Vec<u8>)>,
+    /// The keys of the `Bcc` recipients that no visible one shares.
+    hidden: Vec<(String, Vec<u8>)>,
+    /// The key of each visible recipient, for Autocrypt-Gossip.
+    gossip: Vec<(String, Vec<u8>)>,
+    /// How many recipients there are beside the sender.
+    others: usize,
+}
+
+impl Prepared {
+    /// Encryption that shows each recipient who the others are.
+    fn names_recipients(&self) -> bool {
+        self.keys
+            .as_ref()
+            .is_some_and(|keys| keys.option.scheme == CryptoScheme::Smime)
+    }
+
+    /// The keys to encrypt to: those that may be named, and those that may not.
+    fn recipients(&self) -> (Vec<&[u8]>, Vec<&[u8]>) {
+        let Some(keys) = &self.keys else {
+            return (Vec::new(), Vec::new());
+        };
+        (
+            keys.visible
+                .iter()
+                .map(|(_, public)| public.as_slice())
+                .chain(keys.own.as_deref())
+                .collect(),
+            keys.hidden
+                .iter()
+                .map(|(_, public)| public.as_slice())
+                .collect(),
+        )
+    }
+
+    fn render(
+        &self,
+        shared: &Shared,
+        outgoing: &Outgoing<'_>,
+        encrypt_to: &[&[u8]],
+        hidden_to: &[&[u8]],
+        with_bcc: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let protected = self
+            .keys
+            .as_ref()
+            .map(|keys| protect(shared, outgoing, keys, encrypt_to, hidden_to))
+            .transpose()?;
+        Ok(compose::render_protected(
+            outgoing,
+            with_bcc,
+            self.autocrypt.as_deref().or(outgoing.autocrypt.as_deref()),
+            protected,
+        ))
+    }
+}
+
+fn prepare(
+    shared: &Shared,
+    account: AccountId,
+    outgoing: &Outgoing<'_>,
+    protection: Option<Protection>,
+) -> Result<Prepared, Error> {
     let from = &outgoing.from.address;
     let now = shared.clock.now();
     let pgp = shared
@@ -877,82 +1065,102 @@ pub(super) fn render_outgoing(
         Err(CryptoError::Unusable(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    let protected = protection
+    let keys = protection
         .filter(|option| option.sign || option.encrypt)
-        .map(|option| protect(shared, account, outgoing, option, pgp, now))
+        .map(|option| choose_keys(shared, account, outgoing, option, pgp, now))
         .transpose()?;
-    Ok(compose::render_protected(
-        outgoing,
-        with_bcc,
-        autocrypt.as_deref().or(outgoing.autocrypt.as_deref()),
-        protected,
-    ))
+    Ok(Prepared { autocrypt, keys })
 }
 
-fn protect(
+fn choose_keys(
     shared: &Shared,
     account: AccountId,
     outgoing: &Outgoing<'_>,
     option: Protection,
     pgp: Vec<HeldKey>,
     now: i64,
-) -> Result<compose::Protected, Error> {
+) -> Result<ChosenKeys, Error> {
     let scheme = option.scheme;
     let from = &outgoing.from.address;
-    let storage = shared.lock()?;
     let sender_keys = if scheme == CryptoScheme::OpenPgp {
         pgp
     } else {
-        storage.keys_for_address(from, Some(scheme))?
+        shared.lock()?.keys_for_address(from, Some(scheme))?
     };
-    let sender = own_key(&sender_keys, account, now).ok_or_else(|| missing_key(from))?;
-    let mut recipients: Vec<(String, Vec<u8>)> = Vec::new();
+    // The two are one key, or for S/MIME often two certificates.
+    let own = |purpose: Purpose| {
+        own_key_for(shared, &sender_keys, account, now, purpose)?
+            .ok_or_else(|| Error::from(missing_key(from)))
+    };
+    let signer = option.sign.then(|| own(|usage| usage.sign)).transpose()?;
+    let reader = option
+        .encrypt
+        .then(|| own(|usage| usage.encrypt))
+        .transpose()?;
+    let mut visible: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut hidden: Vec<(String, Vec<u8>)> = Vec::new();
     let mut gossip: Vec<(String, Vec<u8>)> = Vec::new();
     let mut others = 0_usize;
-    if option.encrypt {
-        let mut unique = HashSet::new();
-        unique.insert(sender.info.id);
+    if let Some(reader) = reader {
+        let mut named = HashSet::from([reader.info.id]);
+        // The visible recipients come first, so that a key one of them
+        // shares with a hidden one is known to be named already.
         for address in compose::envelope(outgoing).recipients {
             if address.eq_ignore_ascii_case(from) {
                 continue;
             }
-            let key = recipient_key(&*storage, account, &address, scheme, now)?
+            let key = recipient_key(shared, account, &address, scheme, now)?
                 .ok_or_else(|| missing_key(&address))?;
             others += 1;
-            if scheme == CryptoScheme::OpenPgp
-                && outgoing
-                    .to
-                    .iter()
-                    .chain(&outgoing.cc)
-                    .any(|person| person.address.eq_ignore_ascii_case(&address))
-            {
+            let shown = outgoing
+                .to
+                .iter()
+                .chain(&outgoing.cc)
+                .any(|person| compose::bare(&person.address).eq_ignore_ascii_case(&address));
+            if !shown {
+                if !named.contains(&key.info.id) {
+                    hidden.push((address, key.public));
+                }
+                continue;
+            }
+            if scheme == CryptoScheme::OpenPgp {
                 gossip.push((address.clone(), key.public.clone()));
             }
-            if unique.insert(key.info.id) {
-                recipients.push((address, key.public));
+            if named.insert(key.info.id) {
+                visible.push((address, key.public));
             }
         }
     }
-    drop(storage);
     if scheme == CryptoScheme::Smime {
-        refuse_revoked(shared, account, &recipients)?;
+        refuse_revoked(shared, account, visible.iter().chain(&hidden))?;
     }
-    let sign = if option.sign {
-        let secret = require_secret(shared, &sender.info)?;
-        Some(StoredKey {
-            public: sender.public.clone(),
-            secret: Some(secret),
+    let sign = signer
+        .map(|signer| {
+            Ok::<_, Error>(StoredKey {
+                public: signer.public.clone(),
+                secret: Some(require_secret(shared, &signer.info)?),
+            })
         })
-    } else {
-        None
-    };
-    let mut encrypt_to: Vec<&[u8]> = recipients
-        .iter()
-        .map(|(_, public)| public.as_slice())
-        .collect();
-    if option.encrypt && (!option.sign || encrypt_to.is_empty()) {
-        encrypt_to.push(&sender.public);
-    }
+        .transpose()?;
+    Ok(ChosenKeys {
+        option,
+        sign,
+        own: reader.map(|reader| reader.public.clone()),
+        visible,
+        hidden,
+        gossip,
+        others,
+    })
+}
+
+fn protect(
+    shared: &Shared,
+    outgoing: &Outgoing<'_>,
+    keys: &ChosenKeys,
+    encrypt_to: &[&[u8]],
+    hidden_to: &[&[u8]],
+) -> Result<compose::Protected, Error> {
+    let option = keys.option;
     // The text is all that inline OpenPGP protects; an invitation has no
     // place in it.
     if option.inline && outgoing.calendar.is_some() {
@@ -977,25 +1185,20 @@ fn protect(
     // Autocrypt-Gossip (section 2.3): the keys of the visible recipients,
     // for each of them to write to the others. Inline PGP has no header
     // block to put them in.
-    if option.encrypt && !option.inline && scheme == CryptoScheme::OpenPgp && others > 1 {
-        entity = autocrypt::with_gossip(entity, &autocrypt::gossip_headers(shared, &gossip)?);
+    if option.encrypt && !option.inline && option.scheme == CryptoScheme::OpenPgp && keys.others > 1
+    {
+        entity = autocrypt::with_gossip(entity, &autocrypt::gossip_headers(shared, &keys.gossip)?);
     }
     let entity = shared.crypto.protect(&Protect {
-        scheme,
+        scheme: option.scheme,
         entity: &entity,
-        sign: sign.as_ref(),
-        encrypt_to: &encrypt_to,
+        sign: keys.sign.as_ref(),
+        encrypt_to,
+        hidden_to,
         inline: option.inline,
     })?;
     let entity = if option.inline && !outgoing.files.is_empty() {
-        inline_files(
-            shared,
-            outgoing,
-            option,
-            sign.as_ref(),
-            &encrypt_to,
-            &entity,
-        )?
+        inline_files(shared, outgoing, keys, encrypt_to, hidden_to, &entity)?
     } else {
         entity
     };
@@ -1012,9 +1215,9 @@ fn protect(
 fn inline_files(
     shared: &Shared,
     outgoing: &Outgoing<'_>,
-    option: Protection,
-    sign: Option<&StoredKey>,
+    keys: &ChosenKeys,
     encrypt_to: &[&[u8]],
+    hidden_to: &[&[u8]],
     body: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let protected = outgoing
@@ -1022,10 +1225,11 @@ fn inline_files(
         .iter()
         .map(|file| {
             shared.crypto.protect_file(&ProtectFile {
-                scheme: option.scheme,
+                scheme: keys.option.scheme,
                 data: file.data,
-                sign,
+                sign: keys.sign.as_ref(),
                 encrypt_to,
+                hidden_to,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1036,7 +1240,7 @@ fn inline_files(
         } else {
             file.name.as_str()
         };
-        if option.encrypt {
+        if keys.option.encrypt {
             parts.push(compose::File {
                 name: format!("{name}.pgp"),
                 mime_type: "application/octet-stream".to_owned(),
@@ -1064,16 +1268,17 @@ fn inline_files(
 /// Mail is not encrypted to a certificate its issuer revoked. A certificate
 /// whose revocation cannot be asked is used: the person is not locked out of
 /// writing by a responder that is down.
-fn refuse_revoked(
+fn refuse_revoked<'a>(
     shared: &Shared,
     account: AccountId,
-    recipients: &[(String, Vec<u8>)],
+    recipients: impl Iterator<Item = &'a (String, Vec<u8>)>,
 ) -> Result<(), Error> {
     let lookup = Lookup {
         shared,
         account: Some(account),
     };
     for (address, public) in recipients {
+        // The log names no recipient: they may be in `Bcc`.
         match shared.crypto.certificate_revocation(public, &lookup)? {
             Revocation::Good => {}
             Revocation::Revoked(why) => {
@@ -1082,7 +1287,7 @@ fn refuse_revoked(
                 );
             }
             Revocation::Unknown(why) => {
-                log::info!("cannot tell whether the certificate for {address} is revoked: {why}");
+                log::info!("cannot tell whether a recipient's certificate is revoked: {why}");
             }
         }
     }
@@ -1138,8 +1343,76 @@ fn revoked_key(address: &str) -> CryptoError {
     ))
 }
 
-fn own_key(keys: &[HeldKey], account: AccountId, now: i64) -> Option<&HeldKey> {
-    keys.iter()
+fn untrusted_certificate(address: &str) -> CryptoError {
+    CryptoError::Unusable(format!(
+        "the certificate held for {address} only came with a signature and nothing vouches for \
+         it, so mail cannot be encrypted to it: trust it for the address first"
+    ))
+}
+
+/// What a certificate must be good for.
+type Purpose = fn(CertificateUsage) -> bool;
+
+/// Whether `key` serves `purpose`. An OpenPGP key has subkeys for each; a
+/// certificate may do only one, and a key pair that awaits its certificate
+/// does nothing yet.
+fn serves(shared: &Shared, key: &HeldKey, purpose: Purpose) -> Result<bool, Error> {
+    Ok(match key.info.scheme {
+        CryptoScheme::OpenPgp => true,
+        CryptoScheme::Smime => {
+            !key.info.pending && purpose(shared.crypto.certificate_usage(&key.public)?)
+        }
+    })
+}
+
+/// Whether mail for `address` may be encrypted to `key`. Anyone can sign a
+/// message with a certificate that names any address, so one that came with
+/// a signature must be trusted, or verified by the person. May ask the
+/// network for an issuer: not to be called with the storage locked.
+fn vouched_for(
+    shared: &Shared,
+    account: AccountId,
+    key: &HeldKey,
+    address: &str,
+) -> Result<bool, Error> {
+    if key.info.scheme != CryptoScheme::Smime
+        || key.info.origin != KeyOrigin::Signature
+        || key.info.verification.is_verified()
+    {
+        return Ok(true);
+    }
+    let lookup = Lookup {
+        shared,
+        account: Some(account),
+    };
+    Ok(shared
+        .crypto
+        .certificate_trusted(&key.public, address, &lookup)?)
+}
+
+/// [`own_key`] among those that serve `purpose`.
+fn own_key_for<'a>(
+    shared: &Shared,
+    keys: &'a [HeldKey],
+    account: AccountId,
+    now: i64,
+    purpose: Purpose,
+) -> Result<Option<&'a HeldKey>, Error> {
+    let mut serving = Vec::with_capacity(keys.len());
+    for key in keys {
+        if serves(shared, key, purpose)? {
+            serving.push(key);
+        }
+    }
+    Ok(own_key(serving, account, now))
+}
+
+fn own_key<'a>(
+    keys: impl IntoIterator<Item = &'a HeldKey>,
+    account: AccountId,
+    now: i64,
+) -> Option<&'a HeldKey> {
+    keys.into_iter()
         .filter(|key| {
             key.info.secret
                 && !key.info.pending
@@ -1149,37 +1422,54 @@ fn own_key(keys: &[HeldKey], account: AccountId, now: i64) -> Option<&HeldKey> {
         .max_by_key(|key| (key.info.account.is_some(), key.info.created, key.info.id))
 }
 
+/// The key to encrypt mail for `address` to. Not to be called with the
+/// storage locked.
 fn recipient_key(
-    storage: &dyn Storage,
+    shared: &Shared,
     account: AccountId,
     address: &str,
     scheme: CryptoScheme,
     now: i64,
 ) -> Result<Option<HeldKey>, Error> {
-    let held: Vec<HeldKey> = storage
+    let held: Vec<HeldKey> = shared
+        .lock()?
         .keys_for_address(address, Some(scheme))?
         .into_iter()
         .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
         .collect();
     let expired = held.iter().any(|key| has_expired(&key.info, now));
     let revoked = held.iter().any(|key| key.info.revoked);
-    let imported = held
-        .into_iter()
-        .filter(|key| active(&key.info, now))
-        .max_by_key(|key| {
-            (
-                key.info.origin != KeyOrigin::Signature,
-                key.info.created,
-                key.info.id,
-            )
-        });
-    if imported.is_some() || scheme != CryptoScheme::OpenPgp {
-        return match imported {
-            None if revoked => Err(revoked_key(address).into()),
-            None if expired => Err(expired_key(address).into()),
-            imported => Ok(imported),
+    let mut usable = Vec::with_capacity(held.len());
+    for key in held {
+        if active(&key.info, now) && serves(shared, &key, |usage| usage.encrypt)? {
+            usable.push(key);
+        }
+    }
+    usable.sort_by_key(|key| {
+        Reverse((
+            key.info.origin != KeyOrigin::Signature,
+            key.info.created,
+            key.info.id,
+        ))
+    });
+    let untrusted = !usable.is_empty();
+    for key in usable {
+        if vouched_for(shared, account, &key, address)? {
+            return Ok(Some(key));
+        }
+    }
+    if scheme != CryptoScheme::OpenPgp {
+        return if untrusted {
+            Err(untrusted_certificate(address).into())
+        } else if revoked {
+            Err(revoked_key(address).into())
+        } else if expired {
+            Err(expired_key(address).into())
+        } else {
+            Ok(None)
         };
     }
+    let storage = shared.lock()?;
     let Some(peer) = storage.autocrypt_peer(account, address)? else {
         return Ok(None);
     };
@@ -1355,7 +1645,8 @@ pub(super) fn received_part(
         .ok_or(Error::MessageGone(id))
 }
 
-fn open(
+/// Opens a message as it is stored, without learning anything from it.
+pub(super) fn open(
     shared: &Shared,
     account: AccountId,
     raw: &[u8],
@@ -1408,12 +1699,15 @@ fn learn_peer(
         .and_then(|value| shared.crypto.autocrypt_parse(value).ok())
         .filter(|header| header.address.eq_ignore_ascii_case(sender));
     let mut storage = shared.lock()?;
-    let mut added = false;
+    let mut changed = false;
     if let Some(header) = learned {
         let key = match storage.key_by_fingerprint(header.key.scheme, &header.key.fingerprint)? {
-            Some(held) => held,
+            Some(held) => {
+                changed = renew_key(shared, &mut *storage, &held, &header.key)?;
+                held
+            }
             None => {
-                added = true;
+                changed = true;
                 storage.put_key(new_key(header.key, None, KeyOrigin::Autocrypt).0)?
             }
         };
@@ -1424,10 +1718,31 @@ fn learn_peer(
     if old != (peer.last_seen, peer.autocrypt_timestamp, peer.key) {
         storage.put_autocrypt_peer(&peer)?;
     }
-    if added {
+    if changed {
         announce_keys(&storage)?;
     }
     Ok(())
+}
+
+/// Adds to a correspondent's key what `received`, a copy of it that came with
+/// a message, says that it does not: a later expiry, a new subkey, a
+/// revocation. Answers whether there was anything. The key keeps its id,
+/// origin and verdict. The person's own keys change only by their hand.
+fn renew_key(
+    shared: &Shared,
+    storage: &mut dyn Storage,
+    held: &HeldKey,
+    received: &KeyMaterial,
+) -> Result<bool, Error> {
+    if held.info.secret || held.public == received.public {
+        return Ok(false);
+    }
+    let renewed = shared.crypto.renew(&held.public, &received.public)?;
+    if renewed.public == held.public {
+        return Ok(false);
+    }
+    storage.put_key(new_key(renewed, None, held.info.origin).0)?;
+    Ok(true)
 }
 
 /// What the crypto library may ask the engine while it works: keys, the

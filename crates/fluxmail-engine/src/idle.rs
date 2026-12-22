@@ -26,6 +26,8 @@ pub(crate) struct IdleStop {
 
 struct StopState {
     stopped: bool,
+    /// A wait for news held on the current connection.
+    held: bool,
     /// The listener's connection while it has one: stopping interrupts it.
     connection: Option<Arc<dyn Interrupt>>,
     /// Listeners that end with this one.
@@ -37,6 +39,7 @@ impl IdleStop {
         Self {
             state: Mutex::new(StopState {
                 stopped: false,
+                held: false,
                 connection: None,
                 linked: Vec::new(),
             }),
@@ -96,6 +99,17 @@ impl IdleStop {
         self.state().connection = None;
     }
 
+    /// Notes that a wait for news held on the current connection: when it is
+    /// lost later, the failures before it are over.
+    pub(crate) fn wait_held(&self) {
+        self.state().held = true;
+    }
+
+    /// Whether a wait held on the connection that just ended.
+    fn take_held(&self) -> bool {
+        std::mem::take(&mut self.state().held)
+    }
+
     /// Waits up to `pause` for the stop; `true` when it came.
     fn sleep(&self, pause: Duration) -> bool {
         let state = self.state();
@@ -108,13 +122,14 @@ impl IdleStop {
 }
 
 /// Starts a listener for the account and registers it with `signals`, which
-/// end it with the account. Returns whether the thread started.
+/// end it with the account. Returns its handle, which counts as stopped once
+/// the thread has ended, for whatever reason; `None` when no thread started.
 pub(crate) fn start(
     shared: &Arc<Shared>,
     account: AccountId,
     signals: &Arc<Signals>,
     listen: Listen,
-) -> bool {
+) -> Option<Arc<IdleStop>> {
     let stop = Arc::new(IdleStop::new());
     let thread_shared = Arc::clone(shared);
     let thread_signals = Arc::clone(signals);
@@ -128,23 +143,25 @@ pub(crate) fn start(
                 &thread_signals,
                 &thread_stop,
                 listen,
-            )
+            );
+            thread_stop.stop();
         });
     match spawned {
         Ok(_detached) => {
-            signals.set_idler(stop);
-            true
+            signals.set_idler(Arc::clone(&stop));
+            Some(stop)
         }
         Err(error) => {
             log::error!("cannot start the listener thread of account {account}: {error}");
-            false
+            None
         }
     }
 }
 
 /// Listens until stopped or until the server refuses the credentials. A
-/// connection that fails is retried after a growing wait (see [`retry`]),
-/// one that ends cleanly after the poll interval.
+/// connection that fails is retried after a wait (see [`retry`]) that grows
+/// until a wait for news holds again (see [`IdleStop::wait_held`]); one that
+/// ends cleanly, after the poll interval.
 pub(crate) fn run(
     shared: &Shared,
     account: AccountId,
@@ -164,6 +181,7 @@ pub(crate) fn run(
         if stop.is_stopped() {
             return;
         }
+        let held = stop.take_held();
         let pause = match outcome {
             Ok(()) => {
                 failures = 0;
@@ -171,13 +189,16 @@ pub(crate) fn run(
             }
             Err(Error::SyncStopped) => return,
             Err(Error::Remote(refused)) if refused.kind == RemoteErrorKind::Rejected => {
-                // Retrying cannot succeed before new credentials arrive,
-                // and then the worker starts a new listener.
+                // The worker logs in with the same credentials: it starts a
+                // new listener after a round that they were good for.
                 log::warn!("account {account}: the server refused the listener login: {refused}");
                 return;
             }
             Err(error) => {
                 log::warn!("account {account}: listening failed: {error}");
+                if held {
+                    failures = 0;
+                }
                 failures = failures.saturating_add(1);
                 let seed = retry::seed(account, failures, shared.clock.now());
                 retry::delay(&shared.options, failures, retry::requested_by(&error), seed)

@@ -12,7 +12,6 @@ mod copy;
 
 pub(super) use copy::copy_with;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, Event, FlagChange, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, MailboxId,
@@ -27,6 +26,7 @@ use super::place::{
     role_mailbox, upsert,
 };
 use super::transfer::import_target;
+use crate::Filing;
 use crate::driver::Placement;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked, Shared};
@@ -267,7 +267,8 @@ impl Engine {
         account: AccountId,
         placed: Vec<Placed>,
     ) -> Result<(), Error> {
-        erase_placed(&self.shared, storage, account, placed, true)
+        let push = |account| self.shared.push_flags(account);
+        erase_placed(&self.shared, &push, storage, account, placed, true)
     }
 }
 
@@ -275,18 +276,46 @@ impl Engine {
 /// were copied just now (and checked with [`ensure_settled`] before): their
 /// queued copies do not hold the delete back, as the server carries out its
 /// operations in the order they were queued (see [`move_after_copies`]).
-pub(super) fn erase_after_copies(
-    shared: &Arc<Shared>,
+fn erase_after_copies(
+    shared: &Shared,
+    push: &dyn Fn(AccountId),
     storage: &mut Locked<'_>,
     account: AccountId,
     placed: Vec<Placed>,
 ) -> Result<(), Error> {
-    erase_placed(shared, storage, account, placed, false)
+    erase_placed(shared, push, storage, account, placed, false)
+}
+
+/// Files a message as a rule asked, now that it is copied and forwarded
+/// wherever the rules want it; its queued copies do not hold this back. One
+/// that left the folder the rule found it in is left alone.
+pub(super) fn carry_out(
+    shared: &Shared,
+    push: &dyn Fn(AccountId),
+    storage: &mut Locked<'_>,
+    filing: Filing,
+) -> Result<(), Error> {
+    let Some(location) = storage
+        .message_location(filing.message)?
+        .filter(|location| location.mailbox == filing.from)
+    else {
+        return Ok(());
+    };
+    let account = location.account;
+    let placed = vec![Placed {
+        id: filing.message,
+        location,
+    }];
+    match filing.to {
+        Some(to) => move_after_copies(shared, push, storage, placed, to, &FlagChange::default()),
+        None => erase_after_copies(shared, push, storage, account, placed),
+    }
 }
 
 /// `settled`: refuse messages a queued operation has yet to place.
 pub(super) fn erase_placed(
-    shared: &Arc<Shared>,
+    shared: &Shared,
+    push: &dyn Fn(AccountId),
     storage: &mut Locked<'_>,
     account: AccountId,
     placed: Vec<Placed>,
@@ -305,7 +334,7 @@ pub(super) fn erase_placed(
     }
     let placement = delete_placed(shared, storage, account, placed)?;
     if placement != Placement::Local {
-        shared.push_flags(account);
+        push(account);
     }
     Ok(())
 }
@@ -411,10 +440,16 @@ fn cancel_inverse(
         if *target != to || restore_keywords != had_keywords {
             continue;
         }
-        let Some(at) = items
-            .iter()
-            .position(|origin| origin.id == placed.id && origin.mailbox == from)
-        else {
+        let stored = storage
+            .mailbox(from)?
+            .and_then(|stored| stored.uid_validity);
+        // Since the server renumbered the mailbox, the uid the message had
+        // there is another one's: the worker takes the move back instead.
+        let Some(at) = items.iter().position(|origin| {
+            origin.id == placed.id
+                && origin.mailbox == from
+                && ops::current(origin.uid_validity, stored)
+        }) else {
             continue;
         };
         let origin = items.remove(at);
@@ -440,6 +475,8 @@ fn cancel_move(
     let from = origin.mailbox;
     let to = placed.location.mailbox;
     let account = placed.location.account;
+    // Emptied since, the mailbox gets the message back as it was.
+    ops::spare(&mut **storage, account, std::slice::from_ref(&origin))?;
     let restored = if retag.is_empty() {
         None
     } else {
@@ -449,7 +486,7 @@ fn cancel_move(
     let relocated = storage.relocate_messages(&[Relocation {
         id: placed.id,
         mailbox: from,
-        uid: Some(origin.uid),
+        uid: origin.uid_to_restore(),
         remote_id: origin.remote_id,
     }])?;
     let mut moved = relocated.moved;
@@ -695,7 +732,7 @@ fn delete_placed(
 }
 
 /// The account of mailbox `to`, which must be one messages can go into.
-fn target_account(storage: &dyn Storage, to: MailboxId) -> Result<AccountId, Error> {
+pub(super) fn target_account(storage: &dyn Storage, to: MailboxId) -> Result<AccountId, Error> {
     let target = storage.mailbox(to)?.ok_or(Error::MailboxNotFound(to))?;
     if !target.mailbox.selectable {
         return Err(Error::MailboxUnusable(to));

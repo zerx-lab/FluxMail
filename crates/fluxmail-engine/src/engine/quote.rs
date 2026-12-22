@@ -7,15 +7,17 @@
 //! sent.
 
 use fluxmail_proto::{
-    Account, Attachment, AttachmentContent, Correspondent, Draft, Identity, MessageSummary,
-    NewAttachment, QuoteKind, QuoteRequest,
+    Attachment, AttachmentContent, Correspondent, Draft, MessageSummary, NewAttachment, QuoteKind,
+    QuoteRequest,
 };
 
 use super::Engine;
-use super::outgoing::{choose_identity, configured, html_signature, text_signature};
-use crate::Error;
+use super::outgoing::{
+    addressed_identity, choose_identity, configured, html_signature, text_signature,
+};
 use crate::compose::quote::{self, Original};
 use crate::sanitize::{self, Remote};
+use crate::{Error, parse};
 
 impl Engine {
     /// A draft that answers or forwards the message as `request` asks.
@@ -32,7 +34,7 @@ impl Engine {
             let identity = if request.identity.is_some() {
                 choose_identity(&mut storage, &account, request.identity)?
             } else {
-                match addressed_identity(&mut storage, &account, &summary)? {
+                match addressed_identity(&storage, account.id, &summary)? {
                     Some(identity) => identity,
                     None => choose_identity(&mut storage, &account, None)?,
                 }
@@ -94,12 +96,21 @@ impl Engine {
                     html_signature.as_deref(),
                     position,
                 );
-                // The quote's inline images are the answer's too.
-                let attachments = if safe_html.is_some() {
-                    carried(message, body.attachments.iter().filter(|file| file.inline))
-                } else {
-                    Vec::new()
-                };
+                // The images the quote shows are the answer's too. One that
+                // is only marked inline is not: nothing in the answer names
+                // it, so it would go out as an attached file.
+                let shown = safe_html
+                    .as_deref()
+                    .map(parse::cid_references)
+                    .unwrap_or_default();
+                let attachments = carried(
+                    message,
+                    body.attachments.iter().filter(|file| {
+                        file.content_id.as_deref().is_some_and(|id| {
+                            shown.iter().any(|name| name.eq_ignore_ascii_case(id))
+                        })
+                    }),
+                );
                 (
                     to,
                     cc,
@@ -179,35 +190,12 @@ impl Engine {
     }
 }
 
-/// The identity of `account` that one of the message's recipients is: the
-/// answer goes out as the address the message was written to.
-fn addressed_identity(
-    storage: &mut crate::shared::Locked<'_>,
-    account: &Account,
-    summary: &MessageSummary,
-) -> Result<Option<Identity>, Error> {
-    // A message the account sent was written to others: it answers as the
-    // default identity.
-    let identities = storage.identities(Some(account.id))?;
-    Ok(summary
-        .to
-        .iter()
-        .chain(&summary.cc)
-        .find_map(|recipient| {
-            identities.iter().find(|identity| {
-                identity
-                    .address
-                    .as_str()
-                    .eq_ignore_ascii_case(recipient.address.trim())
-            })
-        })
-        .cloned())
-}
-
 /// The people an answer goes to (`to`) and, for everyone, the others the
 /// message went to (`cc`), none of them the account itself. An answer
-/// goes to the `Reply-To` addresses, else the sender; to the recipients of
-/// a message the account sent itself.
+/// goes to the `Reply-To` addresses, else the sender. One to a message the
+/// account sent to others goes to them: its `Reply-To` says where they
+/// answer, not where the account does. A message only to the account itself
+/// is what a web form sends, whose `Reply-To` names the visitor.
 fn recipients(
     everyone: bool,
     summary: &MessageSummary,
@@ -219,16 +207,23 @@ fn recipients(
             .any(|address| address.eq_ignore_ascii_case(person.address.trim()))
     };
     let sent_by_account = summary.from.as_ref().is_some_and(is_own);
-    let mut to: Vec<Correspondent> = if !reply_to.is_empty() {
-        reply_to.to_vec()
-    } else if sent_by_account {
+    let sent_to_others = sent_by_account
+        && summary
+            .to
+            .iter()
+            .chain(&summary.cc)
+            .any(|person| !is_own(person));
+    let to_recipients = sent_to_others || (sent_by_account && reply_to.is_empty());
+    let mut to: Vec<Correspondent> = if to_recipients {
         summary.to.clone()
+    } else if !reply_to.is_empty() {
+        reply_to.to_vec()
     } else {
         summary.from.iter().cloned().collect()
     };
     let mut cc = Vec::new();
     if everyone {
-        let others: Vec<&Correspondent> = if sent_by_account && reply_to.is_empty() {
+        let others: Vec<&Correspondent> = if to_recipients {
             summary.cc.iter().collect()
         } else {
             summary.to.iter().chain(&summary.cc).collect()
@@ -256,7 +251,8 @@ fn recipients(
 }
 
 /// `files` of the message as attachments the engine fetches when the draft
-/// is sent.
+/// is sent. Only a file shown in the body keeps its content id: many
+/// programs give one to ordinary attachments too.
 fn carried<'a>(
     message: fluxmail_proto::MessageId,
     files: impl Iterator<Item = &'a Attachment>,
@@ -265,7 +261,7 @@ fn carried<'a>(
         .map(|file| NewAttachment {
             name: file.name.clone().unwrap_or_else(|| "attachment".to_owned()),
             mime_type: file.mime_type.clone(),
-            content_id: file.content_id.clone(),
+            content_id: file.content_id.clone().filter(|_| file.inline),
             content: AttachmentContent::Part {
                 message,
                 part: file.part.clone(),
