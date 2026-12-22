@@ -77,7 +77,7 @@ Undo send, send later (held by the server when it can), templates, signatures an
 <td valign="top">
 
 ### Organized inbox
-Conversations, full-text search, saved searches, cross-account move and copy, Gmail categories, and a local junk filter that learns from you.
+Conversations, full-text search, saved searches and a local junk filter that learns from you. Pin, set aside or mute mail, screen new senders, group by category, sender or domain, and choose who may notify you.
 
 </td>
 </tr>
@@ -91,7 +91,7 @@ CardDAV, JMAP Contacts, Google People and Outlook contacts, kept in sync both wa
 <td valign="top">
 
 ### Your data, portable
-Export folders or accounts to mbox or Maildir, import Maildir back. Backups carry settings, rules and contacts, never passwords or tokens.
+Export folders or accounts to mbox or Maildir; import mbox, eml or Maildir. Backups carry settings, rules and contacts, and secret keys only if you ask, under a passphrase. Never passwords or tokens.
 
 </td>
 </tr>

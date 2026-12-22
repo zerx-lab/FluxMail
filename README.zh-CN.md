@@ -77,7 +77,7 @@ OpenPGP(PGP/MIME、Autocrypt、WKS)与 S/MIME,支持 LDAP 证书查询，全部�
 <td valign="top">
 
 ### 收件箱井然有序
-会话视图、全文搜索、保存的搜索、跨账户移动与复制、Gmail 分类，以及会向你学习的本地垃圾邮件过滤。
+会话视图、全文搜索、保存的搜索，以及会向你学习的本地垃圾邮件过滤。可置顶、暂放或静音邮件，筛选新发件人，按分类、发件人或域名分组，并决定谁的来信可以提醒你。
 
 </td>
 </tr>
@@ -91,7 +91,7 @@ CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
 <td valign="top">
 
 ### 数据随身带走
-将文件夹或账户导出为 mbox 或 Maildir,也可导入 Maildir。备份包含设置、规则与联系人，绝不包含密码或令牌。
+将文件夹或账户导出为 mbox 或 Maildir，也可导入 mbox、eml 或 Maildir。备份包含设置、规则与联系人；私钥只在你选择时加入，并用口令保护。绝不包含密码或令牌。
 
 </td>
 </tr>
