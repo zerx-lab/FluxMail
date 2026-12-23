@@ -1,9 +1,9 @@
-//! The notices about the message's own content: phishing, blocked remote
-//! content and the translation shown.
+//! What the reader says about the message's own content: the phishing and
+//! translation notices, and the corner mark for blocked remote content.
 
 use std::rc::Rc;
 
-use fluxmail_proto::{MessageId, RemoteContentRule, VerificationCode};
+use fluxmail_proto::{MessageId, RemoteContentRule};
 use nsh_core::prelude::*;
 
 use super::{
@@ -33,7 +33,7 @@ struct Blocked {
     can_inspect: bool,
 }
 
-/// What the notice about remote content reads and changes.
+/// What the mark for remote content reads and changes.
 #[derive(Clone, Copy)]
 pub(super) struct RemoteContent {
     pub(super) store: Store,
@@ -43,6 +43,8 @@ pub(super) struct RemoteContent {
     pub(super) body: BodyHandle,
     pub(super) prepared_html: Memo<Option<Rc<PreparedHtml>>>,
     pub(super) sender_address: Memo<Option<String>>,
+    /// Marked as phishing, or its sender is not who it claims to be.
+    pub(super) suspicious: Memo<bool>,
     pub(super) web_unavailable: Signal<bool>,
     pub(super) once_remote_html: Signal<Option<String>>,
     pub(super) loading: Signal<bool>,
@@ -50,34 +52,13 @@ pub(super) struct RemoteContent {
 }
 
 impl RemoteContent {
-    /// `code` shares the notice's line.
-    pub(super) fn notice(
-        self,
-        focus: Focus,
-        code: impl Fn() -> Option<VerificationCode> + 'static,
-    ) -> Notice {
+    /// Floats over the message while something is blocked or was stripped,
+    /// which the memo tells.
+    pub(super) fn mark(self, focus: Focus) -> (Memo<bool>, impl IntoElement) {
         let blocked = computed(move || self.blocked());
-        Notice::new(
-            Kind::Remote,
-            move || {
-                blocked.get().map(|blocked| {
-                    if blocked.remote > 0 {
-                        Weight::Offer
-                    } else {
-                        Weight::Fact
-                    }
-                })
-            },
-            {
-                let code = Rc::new(code);
-                move || {
-                    let code = Rc::clone(&code);
-                    dynamic(move || {
-                        let banner = self.banner(focus, blocked.get()?).into_element();
-                        Some(styled::notice_row(Some(banner), code()))
-                    })
-                }
-            },
+        (
+            computed(move || blocked.with(Option::is_some)),
+            dynamic(move || Some(self.styled_mark(focus, blocked.get()?).into_element())),
         )
     }
 
@@ -118,7 +99,7 @@ impl RemoteContent {
         (blocked.remote > 0 || blocked.trackers > 0 || blocked.hidden_images > 0).then_some(blocked)
     }
 
-    fn banner(self, focus: Focus, blocked: Blocked) -> impl IntoElement {
+    fn styled_mark(self, focus: Focus, blocked: Blocked) -> impl IntoElement {
         let Self {
             store,
             owner,
@@ -129,7 +110,8 @@ impl RemoteContent {
             ..
         } = self;
         let sender = self.sender_address.get();
-        styled::remote_content_banner(
+        styled::remote_content_mark(
+            self.suspicious.get(),
             blocked.remote,
             blocked.trackers,
             blocked.hidden_images,
@@ -142,14 +124,14 @@ impl RemoteContent {
                     return;
                 }
                 loading.set(true);
-                // Drawing the notice again must not cancel this request.
+                // Drawing the mark again must not cancel this request.
                 // Leaving the message still cancels it.
                 owner.run(|| {
                     spawn(async move {
                         match store.remote_html(id).await {
                             Ok(Some(html)) => batch(|| {
                                 once_remote_html.set(Some(html));
-                                focus.settled(Kind::Remote, Weight::Offer);
+                                focus.read_message();
                             }),
                             Ok(None) => {
                                 store.report("notifications.message_action", Message::MailOperation)
@@ -173,7 +155,7 @@ impl RemoteContent {
                         .allow_remote_content(RemoteContentRule::Sender(address))
                         .await
                     {
-                        Ok(()) => focus.settled(Kind::Remote, Weight::Offer),
+                        Ok(()) => focus.read_message(),
                         Err(error) => store.report("notifications.message_action", error),
                     }
                     loading.try_set(false);

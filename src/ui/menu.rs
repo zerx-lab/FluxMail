@@ -74,6 +74,12 @@ pub(crate) fn trailing_menu(trigger: impl IntoElement) -> MenuElement {
     anchored(trigger, false, Align::End)
 }
 
+/// A menu opening above `trigger` with its trailing edge on the trigger's:
+/// the menu of a trigger floating in a pane's bottom trailing corner.
+pub(crate) fn corner_menu(trigger: impl IntoElement) -> MenuElement {
+    anchored(trigger, true, Align::End)
+}
+
 fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElement {
     let reduced = reduce_motion();
     base_menu()

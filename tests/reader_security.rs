@@ -202,7 +202,8 @@ fn a_verified_sender_gets_a_quiet_mark_that_explains_itself_in_two_steps() {
 
 #[test]
 fn one_notice_shows_and_the_focus_follows_the_answers() {
-    const BLOCKED: &str = "Blocked 1 remote item";
+    const INVITATION: &str = "role:header[Planning session]";
+    const REMOTE: &str = "id:reader-remote-content";
     const MORE: &str = "id:reader-more-notices";
     let dir = tempdir().unwrap();
     seed(
@@ -212,13 +213,24 @@ fn one_notice_shows_and_the_focus_follows_the_answers() {
             1,
             "Sky chart",
             "",
-            "Return-Path: <grace@example.org>\r\nDisposition-Notification-To: grace@example.org\r\nContent-Type: text/html\r\n\r\n<p>Visible at sunset.</p><img src=\"https://pics.example/sky.png\" width=\"300\" height=\"200\">",
+            "Return-Path: <grace@example.org>\r\nDisposition-Notification-To: grace@example.org\r\n\
+             Content-Type: multipart/alternative; boundary=meeting\r\n\r\n\
+             --meeting\r\nContent-Type: text/html\r\n\r\n\
+             <p>Visible at sunset.</p><img src=\"https://pics.example/sky.png\" width=\"300\" height=\"200\">\r\n\
+             --meeting\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n\
+             BEGIN:VCALENDAR\r\nPRODID:-//FluxMail Integration Test//EN\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+             BEGIN:VEVENT\r\nUID:sky@example.org\r\nSEQUENCE:0\r\nDTSTAMP:20261210T120000Z\r\n\
+             DTSTART;VALUE=DATE:20261216\r\nDTEND;VALUE=DATE:20261217\r\nSUMMARY:Planning session\r\n\
+             ORGANIZER:mailto:grace@example.org\r\nATTENDEE;RSVP=TRUE:mailto:ada@example.org\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n",
         )],
     );
     let mut app = desktop(dir.path());
-    app.wait_for(RECEIPT).unwrap();
+    app.wait_for(INVITATION).unwrap();
     app.wait_for("1 more notice").unwrap();
-    assert!(!app.shows(BLOCKED));
+    assert!(!app.screen().matches(RECEIPT).unwrap());
+    app.press(MORE).unwrap();
+    app.wait_for(RECEIPT).unwrap();
     // A request that waits is no alarm.
     assert_eq!(
         app.screen()
@@ -226,10 +238,22 @@ fn one_notice_shows_and_the_focus_follows_the_answers() {
             .unwrap(),
         0
     );
+    // What the row unfolds comes below it, and the row stays where it was.
+    let top = |selector: &str| {
+        let layout = app.screen().layout(selector).unwrap().unwrap();
+        layout.bounds.origin.y
+    };
+    assert!(top(INVITATION) < top(MORE));
+    assert!(top(MORE) < top(RECEIPT));
+    // Blocked content takes no line: its mark floats in the bottom corner.
+    let bounds = |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let (pane, mark) = (bounds("id:reader-scroll"), bounds(REMOTE));
+    assert!(mark.center().x > pane.center().x && mark.center().y > pane.center().y);
+    assert!(mark.right() <= pane.right() && mark.bottom() <= pane.bottom());
     app.press(MORE).unwrap();
-    app.wait_for(BLOCKED).unwrap();
+    app.wait_for_gone(RECEIPT, GONE).unwrap();
     app.press(MORE).unwrap();
-    app.wait_for_gone(BLOCKED, GONE).unwrap();
+    app.wait_for(RECEIPT).unwrap();
 
     let focused = |app: &mut Headless, part: &str| {
         app.wait_until(part, GONE, |screen| {
@@ -239,19 +263,21 @@ fn one_notice_shows_and_the_focus_follows_the_answers() {
             screen
                 .commands()
                 .iter()
-                .any(|(target, command)| *target == id && matches!(command, Command::Focus))
+                .rfind(|(_, command)| matches!(command, Command::Focus))
+                .is_some_and(|(target, _)| *target == id)
         })
         .unwrap();
     };
     app.clear_commands();
     app.press(IGNORE).unwrap();
     app.wait_for_gone(RECEIPT, GONE).unwrap();
-    app.wait_for(BLOCKED).unwrap();
     assert!(!app.screen().matches(MORE).unwrap());
-    focused(&mut app, "role:group[Remote content]");
+    focused(&mut app, "role:group[Invitation]");
 
-    app.press("role:button[Load once]").unwrap();
-    app.wait_for_gone(BLOCKED, GONE).unwrap();
+    app.press(REMOTE).unwrap();
+    app.wait_for("role:menuitem[Load once]").unwrap();
+    app.press("role:menuitem[Load once]").unwrap();
+    app.wait_for_gone(REMOTE, GONE).unwrap();
     focused(&mut app, "role:group[Message text]");
 }
 

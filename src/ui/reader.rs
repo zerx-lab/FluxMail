@@ -22,7 +22,7 @@ use super::{
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
-    menu::{check_menu_item, menu_trigger, popover, trailing_menu},
+    menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
         FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
@@ -182,13 +182,15 @@ fn reading_column() -> View {
 /// One vertical scroll owner for the whole message. The sender's HTML and
 /// the history below it use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents,
-/// also when it reuses the previous message's scroll view.
+/// also when it reuses the previous message's scroll view. `corner` floats
+/// over the end of the message, which scrolls clear of it.
 pub(crate) fn message(
     hovered: Signal<Option<SharedString>>,
     envelope: impl IntoElement,
     notices: impl IntoElement,
     body: impl IntoElement,
     conversation: impl IntoElement,
+    corner: impl IntoElement,
 ) -> View {
     let scroller = element_ref();
     nsh_core::element::after_render(move || {
@@ -205,7 +207,7 @@ pub(crate) fn message(
                 .gap_4()
                 .px(GUTTER)
                 .pt_4()
-                .pb_safe_area_plus(px(32.0))
+                .pb_safe_area_plus(corner_mark_clearance())
                 .when(!reduce_motion(), |column| {
                     column.bind_motion(&motion().entering(fade_in(FAST_MS)))
                 })
@@ -225,6 +227,7 @@ pub(crate) fn message(
         .min_h(px(0.0))
         .child(reading)
         .child(link_hover_bar(hovered))
+        .child(corner)
 }
 
 /// Keep the indicator in view even when a cached document spans many screens.
@@ -641,30 +644,35 @@ pub(crate) fn phishing_banner() -> impl IntoElement {
         )
 }
 
-pub(crate) fn notice_row(
-    privacy: Option<AnyElement>,
-    verification: Option<fluxmail_proto::VerificationCode>,
-) -> impl IntoElement {
+/// How far above the message's bottom edge things stay clear of
+/// [`remote_content_mark`]: the end of the text, and notifications.
+pub(crate) fn corner_mark_clearance() -> Points {
+    GUTTER + control_height() + px(8.0)
+}
+
+/// The sign-in code the message carries, at the end of its own line.
+pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl IntoElement {
     let narrow = signal(true);
     view()
         .flex_row()
         .justify_end()
         .gap_2()
         .on_layout(move |bounds: &Bounds<Points>| narrow.set(bounds.size.width < px(400.0)))
-        .child(privacy)
-        .child(verification.map(|code| super::verification::card(code, narrow)))
+        .child(super::verification::card(code, narrow))
 }
 
-/// Compact, low-profile privacy bar sitting in the envelope header zone above
-/// the hairline trust boundary. Informs the user about blocked remote content
-/// or stripped tracking pixels, lets advanced users inspect the raw blocked
-/// source offline without leaking privacy, and offers one-time or persistent
-/// allow actions.
+/// The mark floating in the message's bottom trailing corner while remote
+/// content is blocked or tracking pixels were stripped: an icon in the color
+/// of the risk, and a menu that says what they are, loads them once or
+/// always for this sender, and shows the blocked source without loading
+/// anything. Red is a `suspicious` message, orange blocked tracking pixels,
+/// gray other blocked content, green nothing left to block.
 #[expect(
     clippy::too_many_arguments,
-    reason = "privacy bar combines blocked counts, loading state, sender capability, and three action callbacks"
+    reason = "the mark combines the risk, blocked counts, loading state, sender capability, and three action callbacks"
 )]
-pub(crate) fn remote_content_banner(
+pub(crate) fn remote_content_mark(
+    suspicious: bool,
     blocked: u32,
     trackers: u32,
     hidden_images: u32,
@@ -675,6 +683,19 @@ pub(crate) fn remote_content_banner(
     on_load_once: impl Fn() + 'static,
     on_always_allow: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let reduced = reduce_motion();
+    let risk = move || {
+        let color = if suspicious {
+            Some(theme().destructive)
+        } else if blocked == 0 {
+            theme().color("success")
+        } else if trackers > 0 {
+            theme().color("folder-orange")
+        } else {
+            None
+        };
+        color.unwrap_or(theme().muted_foreground)
+    };
     let summary = move || {
         if blocked == 1 {
             nsh_core::t!("mail.reader.remote_blocked_one")
@@ -701,6 +722,11 @@ pub(crate) fn remote_content_banner(
                 count = hidden_images
             ));
         }
+        // The color alone must not carry the warning.
+        if suspicious {
+            label.push_str(" · ");
+            label.push_str(&nsh_core::t!("mail.reader.trust.suspicious_label"));
+        }
         label
     };
     let once_label = move || {
@@ -710,58 +736,74 @@ pub(crate) fn remote_content_banner(
             nsh_core::t!("mail.reader.load_remote_once")
         }
     };
-    let actions = view()
+    let trigger = view()
+        .test_id("reader-remote-content")
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(description()))
+        .focusable(true)
         .flex_row()
         .items_center()
-        .gap_1()
-        .child(can_inspect.then(move || {
-            toolbar_button(
-                || (Icon::Code, theme().color("inspect")),
-                tr("mail.reader.inspect_blocked"),
-            )
-            .on_press(on_inspect)
-        }))
-        .child((blocked > 0).then(move || {
-            toolbar_button(
-                move || {
-                    let glyph = if loading() { Icon::Loader } else { Icon::Eye };
-                    (glyph, theme().color("success"))
-                },
-                once_label,
-            )
-            .disabled(loading)
-            .on_press(on_load_once)
-        }))
-        .child((blocked > 0 && can_allow_sender).then(move || {
-            toolbar_button(
-                || (Icon::ShieldCheck, theme().color("persistent-permission")),
-                tr("mail.reader.always_allow_sender"),
-            )
-            .disabled(loading)
-            .on_press(on_always_allow)
+        .justify_center()
+        .size(control_height())
+        .rounded_full()
+        .bg(move || theme().popover)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .shadow_sm()
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().accent),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .when(is_desktop(), |mark| {
+            mark.tooltip(tip(description, Placement::Top))
+        })
+        .child(dynamic(move || {
+            let loading = loading();
+            let glyph = if loading {
+                Icon::Loader
+            } else if suspicious {
+                Icon::ShieldAlert
+            } else if blocked > 0 {
+                Icon::Image
+            } else {
+                Icon::ShieldCheck
+            };
+            icon(glyph, IconSize::Md)
+                .text_color(risk)
+                .when(loading && !reduced, |glyph| {
+                    glyph.animation(spinner_animation())
+                })
         }));
-    view()
-        .test_id("reader-privacy-bar")
-        .flex_1()
-        .flex_row()
-        .items_center()
-        .px_1()
-        .py_1()
-        .min_h(control_height() + px(8.0))
-        .rounded(move || theme().radius)
-        .bg(move || theme().muted)
-        .child(
-            text(description)
-                .flex_1()
-                .truncate()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground)
-                .when(is_desktop(), |label| {
-                    label.tooltip(tip(description, Placement::Bottom))
-                }),
-        )
-        .child(scroll().horizontal().flex_shrink(1.0).child(actions))
+    let menu =
+        corner_menu(trigger)
+            .child(
+                text(description)
+                    .px_2()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child((blocked > 0).then(move || {
+                menu_item(Some(Icon::Eye), once_label, on_load_once).disabled(loading)
+            }))
+            .child((blocked > 0 && can_allow_sender).then(move || {
+                menu_item(
+                    Some(Icon::ShieldCheck),
+                    tr("mail.reader.always_allow_sender"),
+                    on_always_allow,
+                )
+                .disabled(loading)
+            }))
+            .child(can_inspect.then(move || {
+                menu_item(
+                    Some(Icon::Code),
+                    tr("mail.reader.inspect_blocked"),
+                    on_inspect,
+                )
+            }));
+    view().absolute().right(GUTTER).bottom(GUTTER).child(menu)
 }
 
 pub(crate) fn reading_options_trigger() -> View {
@@ -1263,6 +1305,10 @@ pub(crate) fn html_body(
         )
 }
 
+/// What the link preview leaves free at the pane's trailing edge, where
+/// [`remote_content_mark`] floats.
+const CORNER_MARK_ROOM: Points = px(56.0);
+
 /// Subtle floating URL preview pill shown while hovering a link in the reader.
 fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
     dynamic(move || {
@@ -1271,7 +1317,7 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                 .absolute()
                 .pointer_events(PointerEvents::None)
                 .left(GUTTER)
-                .right(GUTTER)
+                .right(GUTTER + CORNER_MARK_ROOM)
                 .bottom(px(4.0))
                 .child(
                     view().w_full().flex_row().items_center().child(
@@ -1839,6 +1885,7 @@ mod tests {
             ),
             view(),
             dynamic(|| loading_state("mail.reader.loading").into_element()),
+            view(),
             view(),
         ))
     }

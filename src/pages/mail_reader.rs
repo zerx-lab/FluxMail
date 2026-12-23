@@ -807,6 +807,20 @@ fn selected_message(
                 .and_then(|body| body.verification_code.as_deref().cloned())
         })
     };
+    let (remote_marked, remote_content) = notices::RemoteContent {
+        store,
+        owner: message_owner,
+        id,
+        body,
+        prepared_html,
+        sender_address,
+        suspicious: computed(move || is_phishing.get() || trust.suspicious()),
+        web_unavailable,
+        once_remote_html,
+        loading: loading_remote,
+        inspecting: inspecting_blocked,
+    }
+    .mark(focus);
     let notices = stack::stack(
         focus,
         vec![
@@ -827,19 +841,6 @@ fn selected_message(
                 trigger_translate,
                 dismiss_translation,
             ),
-            notices::RemoteContent {
-                store,
-                owner: message_owner,
-                id,
-                body,
-                prepared_html,
-                sender_address,
-                web_unavailable,
-                once_remote_html,
-                loading: loading_remote,
-                inspecting: inspecting_blocked,
-            }
-            .notice(focus, verification),
         ],
         verification,
     );
@@ -967,6 +968,15 @@ fn selected_message(
         })
     };
     let keep_notices_clear = store.notifications().pin_bottom_bar();
+    let reply_height = signal(0.0);
+    effect(move || {
+        let mark = if remote_marked.get() {
+            styled::corner_mark_clearance().0
+        } else {
+            0.0
+        };
+        keep_notices_clear(reply_height.get() + mark);
+    });
 
     view()
         .flex_1()
@@ -1046,14 +1056,15 @@ fn selected_message(
             view()
                 .style_when(move || body_loading.get(), |style| style.hidden())
                 .child(super::mail_list::conversation(store, nav, id, selected)),
+            remote_content,
         ))
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
-        // appear: they keep above it.
+        // appear: they keep above it, and above the mark in the corner.
         .child(
             view()
                 .on_layout(move |bounds: &Bounds<Points>| {
-                    keep_notices_clear(bounds.size.height.0);
+                    reply_height.set(bounds.size.height.0);
                 })
                 .child(extensions.render_surface_with(
                     SurfaceId::ReaderQuickReply,

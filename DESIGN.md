@@ -161,7 +161,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | `header_button(icon, name, spinning)` | 列页头的 Ghost 图标按钮。选择邮件、布局、同步、发件箱、写邮件按平台共用扁平工具组；桌面带提示；`spinning` 时图标旋转(减少动效时不转) |
 | `toolbar_group()` / `toolbar_button(glyph, name)` | 阅读栏工具栏靠左，组间留白，窄栏按组换行。回复 / 回复全部(收件人多于一位时) / 转发；绿色归档 / 移动 / 红色删除；读状态 / 星标；橙色垃圾邮件与钓鱼邮件举报 / 查看邮件原文。不支持的垃圾邮件操作隐藏；废纸篓内删除须确认。图标按钮带提示、焦点环和无障碍名称。 |
 | `envelope` / `envelope_fields` / `message` | 20pt 半粗主题，36pt 头像旁显示姓名和地址，日期在行尾，窄栏可换行。收件人等字段名与值分列对齐。信头、附件与快速回复占满栏宽(两侧 `GUTTER`),随侧栏收起展开的布局动画平滑伸缩;纯文本靠起始边，行宽不超过 `READING_MAX_WIDTH` 740pt。纯文本桌面 14pt、触屏 16pt。HTML 与正文下方的会话、发件人历史使用栏内全部可用宽度 |
-| `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作；卡片默认 248pt，窄栏内缩至可用宽度，手机上一行一张并占满整行)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截；原文和译文共用当前图片授权；被拦截的远程图(`BLOCKED_IMAGE_SRC`)邮件给了高度就保留占位，没给就不占位)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
+| `phishing_banner()` / `remote_content_mark(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截标记(浮在正文右下角的 `popover` 圆形图标，不显示数量；颜色随风险变化：可疑或钓鱼邮件 `destructive`(换盾牌警示图标)、含追踪像素 `folder-orange`、普通远程内容 `muted_foreground`、已全部处理 `success`(换盾牌对勾)，提示与菜单同时用文字说明；菜单向上展开，写明拦截内容，提供仅本次显示 / 始终允许此发件人 / 查看源内容；不占正文上方的行)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作；卡片默认 248pt，窄栏内缩至可用宽度，手机上一行一张并占满整行)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截；原文和译文共用当前图片授权；被拦截的远程图(`BLOCKED_IMAGE_SRC`)邮件给了高度就保留占位，没给就不占位)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
 | `splash(content, over)` / `centered_panel(content)` / `hero(title, lead, animate)` / `card(content)` | 没有分栏时的整窗或工作台标签中的居中栏，应用图标与问候下方是细边选择卡片 |
 | `pane_placeholder(icon, title, hint)` | 空栏的字形、标题和说明居中，切页时立即可读 |
 | `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC)，`currentColor` 随文字色。四档 `Sm` 14 / `Md` 16 / `Nav` 18 / `Lg` 28pt，24 单位画布上 1.75 线宽。图标对屏幕阅读器隐藏，名称在所属控件上 |
@@ -472,7 +472,7 @@ macOS 打开“降低透明度”时临时使用不透明窗口，关闭后恢�
 - **分组**:收件箱可按分类、发件人或域名分组。整组操作只处理读取数量时已有的邮件，实际数量更多时用实际数量再确认一次。
 - **滑动**(`ui::swipe`,只在触屏):左右各有短、长两个动作，可在设置里更换。移动 64pt 触发短动作，168pt 触发长动作；松手前移回即取消。
   状态按邮件 id 保存，不放在行里；动作失败时行回到原位。桌面没有滑动，同样的动作在右键菜单与快捷键里。
-- **阅读栏提示**(`mail_reader/stack.rs`):一次只展开最要紧的一条，其余收在「还有 N 条提示」后。回答一条后焦点移到下一条，没有时移到正文。
+- **阅读栏提示**(`mail_reader/stack.rs`):一次只展开最要紧的一条，其余收在「另有 N 条提示」后。这一行是单行紧凑按钮(`compact_disclosure_button`)，展开的提示排在它下方，收起前不换位置。被拦截的远程内容不进这一栈，由右下角的浮动标记处理；允许显示后焦点移到正文。回答一条后焦点移到下一条，没有时移到正文。
   可疑发件人说明原因，不在卡片里提供屏蔽：地址可能是伪造的，屏蔽会误伤真正的主人。
 - **设置分区**:收件处理、安全、网络、数据。危险或不可撤回的步骤先确认并写明后果；中途停止时说明已完成的部分与停止原因。
   设置码只显示一次，离开前确认已抄下。无法确认的结果如实写「无法确认」，不写成功。

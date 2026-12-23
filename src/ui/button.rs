@@ -398,6 +398,36 @@ pub(crate) fn disclosure_button(
         .child(super::disclosure_chevron(open))
 }
 
+/// [`disclosure_button`] on one quiet line, for a row among compact bars.
+pub(crate) fn compact_disclosure_button(
+    title: impl Fn() -> String + Copy + 'static,
+    detail: impl Fn() -> String + 'static,
+    open: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    styled(Variant::Ghost, ButtonSize::Sm)
+        .accessibility_label(move || Some(SharedString::from(title())))
+        .expanded(move || Some(open()))
+        .self_stretch()
+        .justify_start()
+        .gap_2()
+        .px_3()
+        .child(
+            text(title)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(detail)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(super::disclosure_chevron(open))
+}
+
 /// What opens the command palette from the title bar: a quiet compact
 /// button with a search glyph, `label` (tracked) and the shortcut `keys`
 /// (`keymap` notation) at its end. It keeps its width beside its

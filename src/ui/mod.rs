@@ -94,9 +94,9 @@ mod workbench;
 pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field, record_status};
 pub(crate) use band::{BandRows, PointerSelection, row_selection};
 pub(crate) use button::{
-    ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button, disclosure_button,
-    header_button, icon_label_button, option_button, search_button, sized_button,
-    sized_icon_label_button,
+    ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button,
+    compact_disclosure_button, disclosure_button, header_button, icon_label_button, option_button,
+    search_button, sized_button, sized_icon_label_button,
 };
 pub(crate) use certificate::{
     caution, certificate_button, certificate_facts, common_name, discovered_certificate,

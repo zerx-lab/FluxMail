@@ -759,18 +759,17 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
         "This message is marked as phishing. Avoid clicking links or opening attachments.",
     )
     .unwrap();
-    // The warning folds what matters less, once the body has been read.
-    app.wait_for("id:reader-more-notices").unwrap();
-    assert!(!app.shows("Blocked 2 remote items"));
-    app.press("id:reader-more-notices").unwrap();
-    app.wait_for("Blocked 2 remote items").unwrap();
+    app.wait_for("id:reader-remote-content").unwrap();
     app.wait_for("id:reader-html").unwrap();
     assert!(
         !app.screen()
             .matches("id:pane-reader >> text:/Plain text fallback body/")
             .unwrap()
     );
-    app.press("role:button[Inspect source]").unwrap();
+    app.press("id:reader-remote-content").unwrap();
+    app.wait_for("text:Blocked 2 remote items · Suspicious")
+        .unwrap();
+    app.press("role:menuitem[Inspect source]").unwrap();
     app.wait_for("Blocked content and raw HTML").unwrap();
     app.wait_for("text:https://cdn.example.org/banner.png")
         .unwrap();
@@ -804,9 +803,12 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
     .unwrap();
     app.press_key("escape").unwrap();
     app.wait_for_gone("Message source", GONE).unwrap();
-    app.wait_for("Blocked 2 remote items").unwrap();
-    app.press("role:button[Always allow]").unwrap();
-    app.wait_for_gone("Blocked 2 remote items", GONE).unwrap();
+    app.press("id:reader-remote-content").unwrap();
+    app.wait_for("role:menuitem[Always allow this sender]")
+        .unwrap();
+    app.press("role:menuitem[Always allow this sender]")
+        .unwrap();
+    app.wait_for_gone("id:reader-remote-content", GONE).unwrap();
 }
 
 #[test]
@@ -1464,23 +1466,26 @@ fn loading_remote_images_once_updates_the_translation_but_not_the_next_view() ->
         .unwrap();
     }
     let mut app = desktop_root(dir.path(), translation_root());
-    app.wait_for("role:button[Load once]")?;
+    app.wait_for("id:reader-remote-content")?;
     app.press("role:button[More reading options]")?;
     app.press("Translate this message")?;
     app.wait_for("id:pane-reader >> role:header[[en] Weekly chart]")?;
-    app.wait_for("id:reader-more-notices")?;
-    app.press("id:reader-more-notices")?;
-    app.press("role:button[Load once]")?;
+    app.wait_for_gone("id:reader-more-notices", GONE)?;
+    app.press("id:reader-remote-content")?;
+    app.wait_for("role:menuitem[Load once]")?;
+    app.press("role:menuitem[Load once]")?;
     // A translated copy of the blocked document would still contain only
     // placeholders. The authorized document must strip the real tracking pixel.
-    app.wait_for("Stripped 1 suspected tracking pixels")?;
-    app.wait_for_gone("role:button[Load once]", GONE)?;
+    app.wait_for("role:button[Stripped 1 suspected tracking pixels]")?;
+    app.wait_for_gone("role:menuitem[Load once]", GONE)?;
     app.press("role:button[Close translation]")?;
-    app.wait_for("Stripped 1 suspected tracking pixels")?;
+    app.wait_for("role:button[Stripped 1 suspected tracking pixels]")?;
     app.press("id:pane-mailbox >> text:Lens")?;
     app.wait_for("Clean the lens.")?;
     app.press("id:pane-mailbox >> text:Weekly chart")?;
-    app.wait_for("role:button[Load once]")
+    app.wait_for("id:reader-remote-content")?;
+    app.press("id:reader-remote-content")?;
+    app.wait_for("role:menuitem[Load once]")
 }
 
 #[test]

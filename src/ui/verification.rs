@@ -149,28 +149,12 @@ mod tests {
     }
 
     fn code_content() -> impl IntoElement {
-        let selected = signal("");
-        let privacy = crate::ui::reader::remote_content_banner(
-            2,
-            1,
-            0,
-            || false,
-            true,
-            true,
-            move || selected.set("inspect"),
-            move || selected.set("once"),
-            move || selected.set("always"),
-        );
         view()
             .flex_1()
-            .child(text(move || SharedString::from(selected.get())))
-            .child(crate::ui::reader::notice_row(
-                Some(privacy.into_element()),
-                Some(VerificationCode {
-                    code: "01aB23X9".into(),
-                    expires_at: None,
-                }),
-            ))
+            .child(crate::ui::reader::verification_row(VerificationCode {
+                code: "01aB23X9".into(),
+                expires_at: None,
+            }))
     }
 
     #[test]
@@ -203,35 +187,12 @@ mod tests {
             let code = screen.layout("text:01aB23X9").unwrap().unwrap().bounds;
             let button = screen.layout(&copy).unwrap().unwrap().bounds;
             assert_eq!(strip.origin.x + strip.size.width, px(width));
-            let privacy = screen
-                .layout("id:reader-privacy-bar")
-                .unwrap()
-                .unwrap()
-                .bounds;
-            assert!(privacy.origin.x + privacy.size.width <= strip.origin.x);
-            assert_eq!(privacy.origin.y, strip.origin.y);
-            assert_eq!(privacy.size.height, strip.size.height);
             assert!(code.origin.x + code.size.width <= button.origin.x);
             assert!(button.origin.x + button.size.width <= strip.origin.x + strip.size.width);
             assert!((code.center().y.0 - button.center().y.0).abs() < 1.0);
             if os == Os::MacOs {
                 assert!(strip.size.width < px(width / 2.0));
                 assert!(strip.size.height <= px(44.0));
-                for (label, result) in [
-                    ("查看源内容", "inspect"),
-                    ("仅本次显示", "once"),
-                    ("始终允许", "always"),
-                ] {
-                    let selector = format!("role:button[{label}]");
-                    let action = app.screen().layout(&selector).unwrap().unwrap().bounds;
-                    assert!(action.origin.x >= privacy.origin.x);
-                    assert!(
-                        action.origin.x + action.size.width
-                            <= privacy.origin.x + privacy.size.width
-                    );
-                    app.press(&selector).unwrap();
-                    app.wait_for(result).unwrap();
-                }
                 app.press(&copy).unwrap();
                 app.wait_for("role:button[已复制]").unwrap();
                 assert_eq!(app.screen().clipboard(), Some("01aB23X9"));

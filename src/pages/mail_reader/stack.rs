@@ -1,7 +1,9 @@
 //! The notices above a message, as one stack: warnings always show, of the
-//! rest only the one that matters most, and a row unfolds the others. Once a
-//! notice is dealt with, the keyboard focus goes on to the next one, or to
-//! the message.
+//! rest only the one that matters most, and a row unfolds the others below
+//! it. Once a notice is dealt with, the keyboard focus goes on to the next
+//! one, or to the message.
+
+use std::rc::Rc;
 
 use fluxmail_proto::VerificationCode;
 use nsh_core::{
@@ -41,10 +43,9 @@ pub(super) enum Kind {
     Receipt,
     Outcome,
     Translation,
-    Remote,
 }
 
-const KINDS: usize = Kind::Remote as usize + 1;
+const KINDS: usize = Kind::Translation as usize + 1;
 
 impl Kind {
     fn name(self) -> &'static str {
@@ -56,7 +57,6 @@ impl Kind {
             Self::Receipt => "mail.reader.notices.receipt",
             Self::Outcome => "mail.reader.notices.outcome",
             Self::Translation => "mail.reader.notices.translation",
-            Self::Remote => "mail.reader.notices.remote",
         }
     }
 }
@@ -66,7 +66,7 @@ impl Kind {
 pub(super) struct Notice {
     kind: Kind,
     weight: Memo<Option<Weight>>,
-    view: Box<dyn Fn() -> AnyElement>,
+    view: Rc<dyn Fn() -> AnyElement>,
 }
 
 impl Notice {
@@ -78,7 +78,7 @@ impl Notice {
         Self {
             kind,
             weight: computed(weight),
-            view: Box::new(move || view().into_element()),
+            view: Rc::new(move || view().into_element()),
         }
     }
 }
@@ -94,6 +94,8 @@ enum Target {
 pub(super) struct Focus {
     /// The notice the person settled, and its weight before that.
     settled: Signal<Option<(Kind, Weight)>>,
+    /// The person asked for more of the message itself.
+    reading: Signal<bool>,
     /// What takes the focus for now. Tab stops at nothing else of the stack
     /// but its controls.
     target: Signal<Option<Target>>,
@@ -105,6 +107,7 @@ impl Focus {
     pub(super) fn new() -> Self {
         Self {
             settled: signal(None),
+            reading: signal(false),
             target: signal(None),
             notices: std::array::from_fn(|_| element_ref()),
             body: element_ref(),
@@ -116,6 +119,12 @@ impl Focus {
     /// call once the message is left.
     pub(super) fn settled(self, kind: Kind, was: Weight) {
         self.settled.try_set(Some((kind, was)));
+    }
+
+    /// The person had the message show more: the focus goes to its text.
+    /// Safe to call once the message is left.
+    pub(super) fn read_message(self) {
+        self.reading.try_set(true);
     }
 
     /// Wraps the message's text, where the focus goes after the last notice.
@@ -151,7 +160,6 @@ impl Focus {
             receipt,
             outcome,
             translation,
-            remote,
         ] = self.notices;
         match kind {
             Kind::Phishing => phishing,
@@ -161,7 +169,6 @@ impl Focus {
             Kind::Receipt => receipt,
             Kind::Outcome => outcome,
             Kind::Translation => translation,
-            Kind::Remote => remote,
         }
     }
 
@@ -177,14 +184,18 @@ impl Focus {
     }
 }
 
-/// `code` is the sign-in code the message carries: it shares the line of the
-/// remote content notice, and shows by itself without it.
+/// `code` is the sign-in code the message carries.
 pub(super) fn stack(
     focus: Focus,
     notices: Vec<Notice>,
     code: impl Fn() -> Option<VerificationCode> + 'static,
 ) -> View {
-    let unfolded = signal(false);
+    // The notices the row unfolded, while it is open. They stay below it
+    // even if their weight changes, so none moves while it is being used.
+    let unfolded = signal(None::<Vec<Kind>>);
+    let below = move |kind: Kind| {
+        unfolded.with(|unfolded| unfolded.as_ref().is_some_and(|kinds| kinds.contains(&kind)))
+    };
     let weights: Vec<_> = notices
         .iter()
         .map(|notice| (notice.kind, notice.weight))
@@ -196,16 +207,20 @@ pub(super) fn stack(
             .collect::<Vec<_>>()
     });
     let folded = computed(move || present.with(|present| foldable(present)));
+    // From top to bottom.
     let open = computed(move || {
-        folded.with(|folded| {
+        let all = unfolded.with(Option::is_some);
+        let mut open = folded.with(|folded| {
             present.with(|present| {
                 present
                     .iter()
                     .map(|(kind, _)| *kind)
-                    .filter(|kind| unfolded.get() || !folded.contains(kind))
+                    .filter(|kind| all || !folded.contains(kind))
                     .collect::<Vec<_>>()
             })
-        })
+        });
+        open.sort_by_key(|kind| below(*kind));
+        open
     });
     effect(move || {
         let Some((kind, was)) = focus.settled.get() else {
@@ -228,6 +243,13 @@ pub(super) fn stack(
         focus.go(next.map_or(Target::Body, Target::Notice));
     });
 
+    effect(move || {
+        if focus.reading.get() {
+            focus.reading.set(false);
+            focus.go(Target::Body);
+        }
+    });
+
     let title = move || {
         folded.with(|folded| match folded.len() {
             1 => nsh_core::t!("mail.reader.notices.more_one"),
@@ -240,33 +262,45 @@ pub(super) fn stack(
             names.join(" · ")
         })
     };
+    let part = |under: bool| {
+        notices
+            .iter()
+            .map(|notice| {
+                let kind = notice.kind;
+                let view = Rc::clone(&notice.view);
+                when(
+                    move || open.with(|open| open.contains(&kind)) && below(kind) == under,
+                    move || {
+                        focus
+                            .region(Target::Notice(kind), focus.notice(kind), kind.name())
+                            .child(view())
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     view()
         .gap_2()
-        .children(notices.into_iter().map(|notice| {
-            let Notice { kind, view, .. } = notice;
-            when(
-                move || open.with(|open| open.contains(&kind)),
-                move || {
-                    focus
-                        .region(Target::Notice(kind), focus.notice(kind), kind.name())
-                        .child(view())
-                },
-            )
-        }))
-        .child(dynamic(move || {
-            if open.with(|open| open.contains(&Kind::Remote)) {
-                return None;
-            }
-            code().map(|code| styled::notice_row(None, Some(code)))
-        }))
+        .children(part(false))
+        .child(dynamic(move || code().map(styled::verification_row)))
         .child(when(
             move || folded.with(|folded| !folded.is_empty()),
             move || {
-                ui::disclosure_button(title, names, move || unfolded.get())
+                ui::compact_disclosure_button(title, names, move || unfolded.with(Option::is_some))
                     .test_id("reader-more-notices")
-                    .on_press(move || unfolded.update(|unfolded| *unfolded = !*unfolded))
+                    .on_press(move || {
+                        let kinds = folded.get_untracked();
+                        unfolded.update(|unfolded| {
+                            *unfolded = if unfolded.is_some() {
+                                None
+                            } else {
+                                Some(kinds)
+                            };
+                        });
+                    })
             },
         ))
+        .children(part(true))
 }
 
 /// The notices that make way: all but the warnings and what the person is
@@ -290,21 +324,31 @@ mod tests {
 
     #[test]
     fn only_the_weightiest_notice_stays_open_and_warnings_never_fold() {
-        use Kind::{Outcome, Phishing, Protection, Receipt, Remote, Translation};
+        use Kind::{Outcome, Phishing, Protection, Receipt, Translation};
         use Weight::{Active, Fact, Offer, Problem, Request, Warning};
         for (present, expected) in [
             (vec![], vec![]),
-            (vec![(Remote, Fact)], vec![]),
-            (vec![(Receipt, Request), (Remote, Offer)], vec![Remote]),
+            (vec![(Outcome, Fact)], vec![]),
+            (
+                vec![(Receipt, Request), (Translation, Offer)],
+                vec![Translation],
+            ),
             (
                 vec![(Protection, Problem), (Receipt, Request)],
                 vec![Receipt],
             ),
             // The first of two equals.
-            (vec![(Translation, Offer), (Remote, Offer)], vec![Remote]),
             (
-                vec![(Phishing, Warning), (Receipt, Request), (Remote, Offer)],
-                vec![Receipt, Remote],
+                vec![(Outcome, Offer), (Translation, Offer)],
+                vec![Translation],
+            ),
+            (
+                vec![
+                    (Phishing, Warning),
+                    (Receipt, Request),
+                    (Translation, Offer),
+                ],
+                vec![Receipt, Translation],
             ),
             (
                 vec![
