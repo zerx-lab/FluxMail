@@ -4,7 +4,9 @@
 //! therefore the same operation as closing its last live editor.
 use std::rc::Rc;
 
-use fluxmail_proto::{AttachmentContent, AttachmentRef, Bytes, Command, Query, Response};
+use fluxmail_proto::{
+    AttachmentContent, AttachmentRef, Bytes, Command, Query, Response, StagedProbe,
+};
 
 use super::{Message, Store};
 
@@ -16,6 +18,47 @@ struct StagedCopy {
     token: String,
     size: u64,
     source: Option<AttachmentRef>,
+    probe: Option<StagedProbe>,
+}
+
+/// Own the release guard from Begin, but expose no readable content until
+/// Finish succeeds. Cancellation at either await drops that same guard.
+pub(crate) struct PendingStage(StagedCopy);
+
+impl PendingStage {
+    pub(crate) async fn append(&mut self, offset: u64, bytes: Vec<u8>) -> Result<(), Message> {
+        match self
+            .0
+            .store
+            .request(Query::AppendAttachmentStage {
+                token: self.0.token.clone(),
+                offset,
+                bytes: Bytes(bytes),
+            })
+            .await?
+        {
+            Response::AppendAttachmentStage => Ok(()),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<StagedFile, Message> {
+        let Response::FinishAttachmentStage(probe) = self
+            .0
+            .store
+            .request(Query::FinishAttachmentStage {
+                token: self.0.token.clone(),
+            })
+            .await?
+        else {
+            return Err(Message::MailOperation);
+        };
+        if probe.size != self.0.size {
+            return Err(Message::MailOperation);
+        }
+        self.0.probe = Some(probe);
+        Ok(StagedFile(Rc::new(self.0)))
+    }
 }
 
 impl PartialEq for StagedFile {
@@ -27,6 +70,14 @@ impl PartialEq for StagedFile {
 impl Eq for StagedFile {}
 
 impl StagedFile {
+    pub(crate) fn matches_token(&self, token: &str) -> bool {
+        self.0.token == token
+    }
+
+    pub(crate) fn probe(&self) -> Option<&StagedProbe> {
+        self.0.probe.as_ref()
+    }
+
     pub(crate) fn content(&self) -> AttachmentContent {
         AttachmentContent::Staged {
             token: self.0.token.clone(),
@@ -121,9 +172,26 @@ impl Store {
                     token,
                     size,
                     source,
+                    probe: None,
                 })))
             },
         )
+        .await
+    }
+
+    pub(crate) async fn begin_attachment_stage(self, size: u64) -> Result<PendingStage, Message> {
+        self.acquire_attachment_resource(Query::BeginAttachmentStage { size }, move |reply| {
+            let Response::BeginAttachmentStage(token) = reply else {
+                return None;
+            };
+            Some(PendingStage(StagedCopy {
+                store: self,
+                token,
+                size,
+                source: None,
+                probe: None,
+            }))
+        })
         .await
     }
 

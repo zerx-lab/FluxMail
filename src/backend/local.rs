@@ -72,6 +72,10 @@ impl LocalBackend {
 }
 
 impl Backend for LocalBackend {
+    fn attachment_updates(&self) -> bool {
+        true
+    }
+
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let engine = Arc::clone(&self.engine);
         Box::pin(run_blocking(move || {

@@ -63,23 +63,6 @@ pub(crate) fn now_seconds() -> Option<i64> {
         .map(|at| at.as_second())
 }
 
-/// Local calendar days including today, even across a daylight-saving change.
-pub(crate) fn attachment_date_range(days: u8) -> Option<std::ops::Range<i64>> {
-    let zone = local_zone();
-    let today = now(zone.clone())?.date();
-    let midnight = |date: jiff::civil::Date| {
-        date.at(0, 0, 0, 0)
-            .to_zoned_datetime(zone.clone())
-            .ok()
-            .map(|at| at.timestamp().as_second())
-    };
-    let mut first = today;
-    for _ in 1..days {
-        first = first.yesterday().ok()?;
-    }
-    Some(midnight(first)?..midnight(today.tomorrow().ok()?)?)
-}
-
 /// Later today: three hours from now.
 pub(crate) fn snooze_later_today() -> Option<i64> {
     now_seconds()?.checked_add(3 * 3600)

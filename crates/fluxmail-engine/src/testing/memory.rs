@@ -125,6 +125,8 @@ struct StorageData {
     fail_settings_write: bool,
     #[cfg(test)]
     fail_history_write: bool,
+    #[cfg(test)]
+    fail_part_prune: bool,
 }
 
 /// The marks of a message. The screening is the one stored, which only counts
@@ -1296,6 +1298,11 @@ impl MemoryStorage {
     /// The next `set_account_settings` fails and changes nothing.
     pub(crate) fn fail_next_settings_write(&self) {
         locked(&self.0).fail_settings_write = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_part_prune(&self) {
+        locked(&self.0).fail_part_prune = true;
     }
 }
 
@@ -3573,6 +3580,10 @@ impl Storage for MemoryStorage {
 
     fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
         let mut data = locked(&self.0);
+        #[cfg(test)]
+        if std::mem::take(&mut data.fail_part_prune) {
+            return Err(failure("could not prune the attachment cache"));
+        }
         let mut held: Vec<(u64, MessageId, PartId, u64)> = data
             .messages
             .iter()

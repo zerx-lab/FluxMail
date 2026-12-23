@@ -221,6 +221,24 @@ pub enum Query {
         retained: bool,
         operation: u64,
     },
+    /// Start a private copy. The owner must release its token even on abort.
+    BeginAttachmentStage {
+        size: u64,
+    },
+    /// Append only at the current offset; no empty or oversized writes.
+    AppendAttachmentStage {
+        token: String,
+        offset: u64,
+        bytes: Bytes,
+    },
+    /// Publish a copy only once, at the exact declared length.
+    FinishAttachmentStage {
+        token: String,
+    },
+    /// Whole-file staging from older clients may not have a probe.
+    StagedAttachmentProbe {
+        token: String,
+    },
     /// Stage a private, immutable editor copy, returning its opaque token.
     StageAttachment {
         bytes: Bytes,
@@ -651,6 +669,10 @@ pub enum Response {
     SetAttachmentRetained,
     AttachmentStorageFull,
     AttachmentRetentionCanceled,
+    BeginAttachmentStage(String),
+    AppendAttachmentStage,
+    FinishAttachmentStage(crate::StagedProbe),
+    StagedAttachmentProbe(Option<crate::StagedProbe>),
     StageAttachment(String),
     StagedAttachment(Bytes),
     Search(SearchResult),
@@ -1874,14 +1896,28 @@ pub enum Command {
     },
 }
 
+impl Event {
+    pub fn attachment_change(&self) -> Option<crate::AttachmentChange> {
+        match self {
+            Self::AttachmentIndexChanged => Some(crate::AttachmentChange::Catalog),
+            Self::AttachmentUsageChanged => Some(crate::AttachmentChange::Results),
+            Self::AttachmentChanged { change } => Some(*change),
+            _ => None,
+        }
+    }
+}
+
 /// A change to the engine's state, in the order the engine applied it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
-    /// The visible attachment sources or their cached sizes have changed.
+    /// The visible attachment sources have changed and may need scanning.
     AttachmentIndexChanged,
-    /// History or retention changed. Refresh results, not the source scan.
+    /// Legacy combined notification for retention and history.
     AttachmentUsageChanged,
+    AttachmentChanged {
+        change: crate::AttachmentChange,
+    },
     AccountAdded(Account),
     /// The account's fields changed; replaces it.
     AccountUpdated(Account),
@@ -4163,6 +4199,49 @@ mod tests {
     fn the_revoked_status_and_directory_origin_round_trip() {
         round_trip(&SignatureStatus::Revoked);
         round_trip(&KeyOrigin::Directory);
+    }
+
+    #[test]
+    fn attachment_change_classifies_old_and_new_wire_events() {
+        use crate::AttachmentChange;
+        for (wire, expected) in [
+            ("attachment_index_changed", AttachmentChange::Catalog),
+            ("attachment_usage_changed", AttachmentChange::Results),
+        ] {
+            let event: Event = serde_json::from_value(serde_json::json!({"type": wire})).unwrap();
+            assert_eq!(event.attachment_change(), Some(expected));
+        }
+        for change in [
+            AttachmentChange::Availability,
+            AttachmentChange::Retention,
+            AttachmentChange::RecentUsage,
+        ] {
+            let event = Event::AttachmentChanged { change };
+            assert_eq!(event.attachment_change(), Some(change));
+            round_trip(&event);
+        }
+    }
+
+    #[test]
+    fn attachment_stage_preserves_binary_prefix_and_large_offset() {
+        let token = "test-stage".to_owned();
+        let probe = crate::StagedProbe {
+            size: 1 << 34,
+            prefix: Bytes(vec![0, 128, 255]),
+            sha256: "a".repeat(64),
+        };
+        round_trip(&Query::BeginAttachmentStage { size: probe.size });
+        round_trip(&Query::AppendAttachmentStage {
+            token: token.clone(),
+            offset: probe.size - 3,
+            bytes: probe.prefix.clone(),
+        });
+        round_trip(&Query::FinishAttachmentStage {
+            token: token.clone(),
+        });
+        round_trip(&Query::StagedAttachmentProbe { token });
+        round_trip(&Response::FinishAttachmentStage(probe.clone()));
+        round_trip(&Response::StagedAttachmentProbe(Some(probe)));
     }
 
     #[test]

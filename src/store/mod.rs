@@ -13,6 +13,7 @@ mod alert_rules;
 #[cfg(test)]
 mod alert_tests;
 mod attachment_leases;
+pub(crate) mod attachment_retention;
 pub(crate) use attachment_leases::{RetentionLease, StagedFile};
 mod attachments;
 #[cfg(test)]
@@ -498,10 +499,27 @@ impl Store {
             .map_err(|failure| message::failure(&failure))
     }
 
+    pub(crate) fn attachment_streaming(self) -> bool {
+        self.backend
+            .with(|backend| backend.as_ref().is_some_and(|b| b.attachment_updates()))
+    }
+
+    async fn dispatch(self, backend: SharedBackend, query: Query) -> Result<Response, Failure> {
+        // Even ranged previews may populate the full cache when a server
+        // cannot serve ranges. Only the current engine knows if it wrote.
+        if matches!(
+            query,
+            Query::Attachment { .. } | Query::IndexedAttachment { .. }
+        ) && !backend.attachment_updates()
+        {
+            return self.legacy_attachment(backend, query).await;
+        }
+        backend.request(query).await
+    }
+
     async fn request(self, query: Query) -> Result<Response, Message> {
         let backend = self.backend.get().ok_or(Message::NotReady)?;
-        backend
-            .request(query)
+        self.dispatch(backend, query)
             .await
             .map_err(|failure| describe(&failure))
     }
@@ -515,7 +533,7 @@ impl Store {
                 "the mail engine is not connected yet",
             )
         })?;
-        backend.request(query).await
+        self.dispatch(backend, query).await
     }
 
     /// Sends an arbitrary [`Command`] over the active backend for dynamic UI
@@ -842,12 +860,15 @@ impl Store {
                 self.mail_changed();
             }),
             Event::FollowUpNeeded { .. } => self.mail_changed(),
-            Event::AttachmentIndexChanged => self
-                .attachment_revision
-                .update(|revision| *revision = revision.wrapping_add(1)),
-            Event::AttachmentUsageChanged
-            | Event::KeyserversChanged(_)
-            | Event::KeyPublicationsChanged(_) => {}
+            Event::AttachmentIndexChanged
+            | Event::AttachmentUsageChanged
+            | Event::AttachmentChanged { .. } => match event.attachment_change() {
+                Some(fluxmail_proto::AttachmentChange::Catalog) => self
+                    .attachment_revision
+                    .update(|revision| *revision = revision.wrapping_add(1)),
+                _ => self.invalidate_attachment_results(),
+            },
+            Event::KeyserversChanged(_) | Event::KeyPublicationsChanged(_) => {}
             Event::RemoteContentRulesChanged(_) => {
                 self.body_cache.with(BodyCache::clear);
                 self.remote_rules_revision

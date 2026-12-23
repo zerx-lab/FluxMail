@@ -1,23 +1,20 @@
 //! Leases belong to the engine, not to workers (which can outlive it).
 
-use std::collections::{HashMap, hash_map::Entry};
-use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fluxmail_proto::{AttachmentRef, Bytes, Event, Response};
 
 use super::Engine;
-use crate::{CryptoError, Error, FileError, FileErrorKind, StorageError};
+use crate::{Error, StorageError};
 
+mod staging;
 #[cfg(test)]
 mod tests;
 
 #[derive(Default)]
 pub(in crate::engine) struct Leases {
-    staged: Mutex<HashMap<String, Arc<Mutex<File>>>>,
+    staged: Mutex<HashMap<String, Arc<Mutex<staging::Stage>>>>,
     retention: Mutex<Retention>,
 }
 
@@ -33,32 +30,6 @@ enum Phase {
 }
 
 impl Leases {
-    pub(in crate::engine) fn stage(&self, bytes: &[u8]) -> Result<String, Error> {
-        // Only publish a token after the entire write has succeeded. No path
-        // comes from the caller or survives the last reference to the file.
-        let mut file = tempfile::tempfile().map_err(StorageError::backend)?;
-        file.write_all(bytes).map_err(StorageError::backend)?;
-        loop {
-            let mut random = [0; 24];
-            getrandom::fill(&mut random)
-                .map_err(|error| CryptoError::Failed(format!("no random numbers: {error}")))?;
-            let token = URL_SAFE_NO_PAD.encode(random);
-            let mut files = self.staged.lock().map_err(|_| Error::Poisoned)?;
-            if let Entry::Vacant(entry) = files.entry(token.clone()) {
-                entry.insert(Arc::new(Mutex::new(file)));
-                return Ok(token);
-            }
-        }
-    }
-
-    pub(in crate::engine) fn release(&self, token: &str) -> Result<(), Error> {
-        self.staged
-            .lock()
-            .map_err(|_| Error::Poisoned)?
-            .remove(token);
-        Ok(())
-    }
-
     pub(in crate::engine) fn begin(&self) -> Result<u64, Error> {
         let mut state = self.retention.lock().map_err(|_| Error::Poisoned)?;
         let operation = state.last.checked_add(1).ok_or_else(|| {
@@ -89,25 +60,6 @@ impl Leases {
 }
 
 impl Engine {
-    pub(in crate::engine) fn staged_attachment(&self, token: &str) -> Result<Bytes, Error> {
-        let file = self
-            .attachments
-            .staged
-            .lock()
-            .map_err(|_| Error::Poisoned)?
-            .get(token)
-            .cloned()
-            .ok_or_else(|| FileError::new(FileErrorKind::NotFound, "staged attachment expired"))?;
-        // Inspection, template export and sending may read the same token.
-        // Serialize only that file's shared cursor, never other editor I/O.
-        let mut file = file.lock().map_err(|_| Error::Poisoned)?;
-        file.rewind().map_err(StorageError::backend)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(StorageError::backend)?;
-        Ok(Bytes(bytes))
-    }
-
     pub(in crate::engine) fn set_attachment_retained(
         &self,
         source: &AttachmentRef,
@@ -173,7 +125,9 @@ impl Engine {
         {
             log::warn!("could not prune the attachment cache after releasing a pin");
         }
-        storage.publish(Event::AttachmentUsageChanged);
+        storage.publish(Event::AttachmentChanged {
+            change: fluxmail_proto::AttachmentChange::Retention,
+        });
         Ok(Response::SetAttachmentRetained)
     }
 }

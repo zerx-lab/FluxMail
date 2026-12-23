@@ -21,6 +21,10 @@ use std::{
 
 use nsh_core::prelude::*;
 
+mod attachments;
+pub use attachments::{AttachmentContext, AttachmentSnapshot, use_attachment_context};
+pub(crate) use attachments::{attachment_toolbar, picker_toolbar};
+
 use crate::{
     commands::Group,
     ui::{self, Icon, UiLabel},
@@ -114,7 +118,8 @@ pub enum SlotId {
     ComposeFooter,
     /// Header action slot in the Contacts directory pane.
     ContactsHeader,
-    /// Actions in the attachment center toolbar.
+    /// Actions in the attachment center and picker. Only center contributions
+    /// receive a live [`use_attachment_context`] capability.
     AttachmentToolbar,
     /// Additional sections below the Accounts settings list.
     SettingsAccountsAfter,
@@ -1339,6 +1344,15 @@ impl Extensions {
         slot: SlotId,
         context: impl Fn() -> C + 'static,
     ) -> AnyElement {
+        self.render_scoped_slot(slot, context, None)
+    }
+
+    fn render_scoped_slot<C: IntoSlotContext + 'static>(
+        self,
+        slot: SlotId,
+        context: impl Fn() -> C + 'static,
+        center: Option<attachments::Source>,
+    ) -> AnyElement {
         let target = slot.key();
         let ctx_memo = computed(move || context().into_slot_context(target));
         let entries = move || {
@@ -1357,7 +1371,17 @@ impl Extensions {
                     ..
                 } = entry.get_untracked();
                 let name = id.as_str();
-                let base_key = format!("slot:{reg_id}:{name}");
+                let base_key = if slot == SlotId::AttachmentToolbar {
+                    // Renderer shares content (including its ambient context)
+                    // across placements with equal keys and props. A toolbar
+                    // capability must belong to exactly one mounted entry.
+                    static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
+                    let mount = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
+                    attachments::provide(center.clone());
+                    format!("toolbar:{mount}:{reg_id}:{name}")
+                } else {
+                    format!("slot:{reg_id}:{name}")
+                };
                 isolated(&name, move || {
                     let ctx = ctx_memo.get();
                     let render_key = match &ctx.scope {

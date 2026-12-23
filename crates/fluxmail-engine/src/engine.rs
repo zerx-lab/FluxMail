@@ -118,6 +118,26 @@ impl Engine {
                 let storage = self.shared.lock()?;
                 Ok(Response::Mailboxes(storage.shown_mailboxes(None)?))
             }
+            Query::BeginAttachmentStage { size } => self
+                .attachments
+                .begin_stage(size)
+                .map(Response::BeginAttachmentStage),
+            Query::AppendAttachmentStage {
+                token,
+                offset,
+                bytes,
+            } => {
+                self.attachments.append_stage(&token, offset, &bytes.0)?;
+                Ok(Response::AppendAttachmentStage)
+            }
+            Query::FinishAttachmentStage { token } => self
+                .attachments
+                .finish_stage(&token)
+                .map(Response::FinishAttachmentStage),
+            Query::StagedAttachmentProbe { token } => self
+                .attachments
+                .probe(&token)
+                .map(Response::StagedAttachmentProbe),
             Query::StageAttachment { bytes } => self
                 .attachments
                 .stage(&bytes.0)
@@ -433,7 +453,9 @@ impl Engine {
             Command::ClearAttachmentHistory { account } => {
                 let mut storage = self.shared.lock()?;
                 storage.clear_attachment_history(account, self.shared.clock.now())?;
-                storage.publish(Event::AttachmentUsageChanged);
+                storage.publish(Event::AttachmentChanged {
+                    change: fluxmail_proto::AttachmentChange::RecentUsage,
+                });
                 Ok(())
             }
             Command::AddAccount(account) => self.add_account(account),

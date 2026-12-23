@@ -2234,6 +2234,61 @@ fn structures_that_arrive_after_the_scan_gave_up_are_announced() {
     assert!(!announces_index(&events));
 }
 
+const AVAILABILITY: Event = Event::AttachmentChanged {
+    change: fluxmail_proto::AttachmentChange::Availability,
+};
+
+#[test]
+fn a_committed_download_announces_availability_even_if_eviction_fails() {
+    for fail in [false, true] {
+        let (fx, engine, account, id, _) = synced_with_a_listed_pdf(EngineOptions {
+            part_cache_bytes: 4,
+            ..manual_sync(50)
+        });
+        refresh_index(&engine, account, None, Vec::new());
+        let generation = indexed_files(&engine, account).groups[0].generation;
+        let other = fx.account("other@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(other, "INBOX", MailboxRole::Inbox, 1);
+        let old = fx.storage.seed_message(inbox, 1, "Old", 1).id;
+        let part = PartId("2".into());
+        let mut storage = fx.storage.clone();
+        storage
+            .set_message_part(old, &part, b"old".to_vec())
+            .unwrap();
+        if fail {
+            storage.fail_next_part_prune();
+        }
+        let events = engine.subscribe();
+        let download = || {
+            engine.query(Query::IndexedAttachment {
+                message: id,
+                generation,
+                part: part.clone(),
+                range: None,
+            })
+        };
+        let expected = Response::IndexedAttachment(fluxmail_proto::Bytes(b"%PDF".to_vec()));
+        if fail {
+            assert!(matches!(download(), Err(Error::Storage(_))));
+        } else {
+            assert_eq!(download().unwrap(), expected);
+        }
+        assert!(storage.part_cached(id, &part).unwrap());
+        assert_eq!(storage.part_cached(old, &part).unwrap(), fail);
+        assert_eq!(
+            pending(&events)
+                .iter()
+                .filter(|e| **e == AVAILABILITY)
+                .count(),
+            1
+        );
+        assert_eq!(download().unwrap(), expected);
+        assert!(!pending(&events).contains(&AVAILABILITY));
+    }
+}
+
 #[test]
 fn archiving_during_a_download_still_returns_the_listed_file() {
     let (fx, engine, account, id, archive) = synced_with_a_listed_pdf(manual_sync(50));
@@ -2278,6 +2333,7 @@ fn a_download_overtaken_by_another_source_is_returned_but_not_kept() {
         let (fx, engine, account, id, _) = synced_with_a_listed_pdf(manual_sync(50));
         refresh_index(&engine, account, None, Vec::new());
         let generation = indexed_files(&engine, account).groups[0].generation;
+        let events = engine.subscribe();
         let (release, reached) = fx.server.hold_next_fetch();
         let answer = std::thread::scope(|scope| {
             let download = scope.spawn(|| {
@@ -2311,6 +2367,7 @@ fn a_download_overtaken_by_another_source_is_returned_but_not_kept() {
             );
         }
         assert!(!fx.storage.part_cached(id, &part).unwrap());
+        assert!(!pending(&events).contains(&AVAILABILITY));
     }
 }
 
@@ -2761,7 +2818,9 @@ fn replacing_raw_redownloads_the_same_part_from_the_new_body() {
             })
             .unwrap()
     };
+    let events = engine.subscribe();
     replace("b2xk");
+    assert!(announces_index(&events));
     let snapshot = Query::IndexedAttachment {
         message: id,
         generation: fx.storage.attachment_generation(id).unwrap().unwrap(),
@@ -2773,11 +2832,14 @@ fn replacing_raw_redownloads_the_same_part_from_the_new_body() {
         Response::Attachment(fluxmail_proto::Bytes(b"old".to_vec()))
     );
     assert!(fx.storage.part_cached(id, &part).unwrap());
+    assert!(pending(&events).contains(&AVAILABILITY));
     assert_eq!(
         engine.query(snapshot.clone()).unwrap(),
         Response::IndexedAttachment(fluxmail_proto::Bytes(b"old".to_vec()))
     );
+    assert!(!pending(&events).contains(&AVAILABILITY));
     replace("bmV3");
+    assert!(announces_index(&events));
     assert!(matches!(engine.query(snapshot), Err(Error::MessageGone(gone)) if gone == id));
     assert_eq!(
         download(),

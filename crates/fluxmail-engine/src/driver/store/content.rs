@@ -304,8 +304,7 @@ fn part_reply(
         true
     };
     if cache {
-        storage.set_message_part(id, part, bytes.clone())?;
-        storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
+        storage.cache_part(id, part, &bytes)?;
     }
     Ok(Reply::Part(bytes))
 }

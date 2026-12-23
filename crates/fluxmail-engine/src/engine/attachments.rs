@@ -173,7 +173,9 @@ impl Engine {
             }
         }
         storage.record_attachment_use(source.message, &source.part, source.generation)?;
-        storage.publish(Event::AttachmentUsageChanged);
+        storage.publish(Event::AttachmentChanged {
+            change: fluxmail_proto::AttachmentChange::RecentUsage,
+        });
         Ok(())
     }
 

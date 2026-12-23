@@ -2,24 +2,19 @@ use std::rc::Rc;
 
 use fluxmail_proto::{
     Attachment, AttachmentAction, AttachmentContent, AttachmentLocation, NewAttachment, PartId,
+    Query, Response,
 };
 use nsh_core::{element::blocking, prelude::SharedString};
 
 use crate::{
-    attachment_security::{PolicyDecision, evaluate_action, inspect_attachment_bytes},
+    attachment_security::{
+        PolicyDecision, evaluate_action, inspect_attachment_bytes, inspect_staged_probe,
+    },
     extensions::{AttachmentInspectionInput, Extensions},
+    store::{StagedFile, Store},
 };
 
-/// Inspect the actual outgoing bytes, not the source's estimated size or a
-/// preview. Move the buffer onto the worker and back instead of cloning it.
-pub(crate) async fn inspect(
-    file: &NewAttachment,
-    bytes: Vec<u8>,
-    extensions: Extensions,
-) -> (PolicyDecision, Vec<u8>) {
-    let Ok(size) = u64::try_from(bytes.len()) else {
-        return (PolicyDecision::Deny, bytes);
-    };
+fn metadata(file: &NewAttachment, size: u64) -> (i64, Attachment) {
     let (message_id, part) = match &file.content {
         AttachmentContent::Part { message, part } => (message.get(), part.clone()),
         AttachmentContent::Staged {
@@ -37,6 +32,74 @@ pub(crate) async fn inspect(
         inline: file.content_id.is_some(),
         location: AttachmentLocation::LocalMessage,
     };
+    (message_id, attachment)
+}
+
+/// Re-evaluate current metadata and policy, never cache the previous decision.
+/// Only use a digest received from the engine for this exact immutable token.
+pub(crate) async fn inspect_staged(
+    file: &NewAttachment,
+    store: Store,
+    extensions: Extensions,
+    leases: &[StagedFile],
+) -> Option<PolicyDecision> {
+    let AttachmentContent::Staged { token, size, .. } = &file.content else {
+        return None;
+    };
+    if store.attachment_streaming() && !extensions.has_outgoing_inspectors() {
+        let queried;
+        let probe = if let Some(lease) = leases.iter().find(|lease| lease.matches_token(token)) {
+            lease.probe()
+        } else {
+            let Response::StagedAttachmentProbe(reply) = store
+                .query_raw(Query::StagedAttachmentProbe {
+                    token: token.clone(),
+                })
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            queried = reply;
+            queried.as_ref()
+        };
+        if let Some(probe) = probe {
+            if probe.size != *size {
+                return None;
+            }
+            if !extensions.has_outgoing_inspectors()
+                && let Some(report) = inspect_staged_probe(&metadata(file, *size).1, probe)
+            {
+                return Some(evaluate_action(&report, AttachmentAction::Forward));
+            }
+        }
+    }
+    let Response::StagedAttachment(bytes) = store
+        .query_raw(Query::StagedAttachment {
+            token: token.clone(),
+        })
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    if u64::try_from(bytes.0.len()) != Ok(*size) {
+        return None;
+    }
+    Some(inspect(file, bytes.0, extensions).await.0)
+}
+
+/// Inspect the actual outgoing bytes, not the source's estimated size or a
+/// preview. Move the buffer onto the worker and back instead of cloning it.
+pub(crate) async fn inspect(
+    file: &NewAttachment,
+    bytes: Vec<u8>,
+    extensions: Extensions,
+) -> (PolicyDecision, Vec<u8>) {
+    let Ok(size) = u64::try_from(bytes.len()) else {
+        return (PolicyDecision::Deny, bytes);
+    };
+    let (message_id, attachment) = metadata(file, size);
     let Ok((report, bytes, part)) = blocking(move || {
         let report = inspect_attachment_bytes(&attachment, &bytes, false);
         (report, bytes, attachment.part)

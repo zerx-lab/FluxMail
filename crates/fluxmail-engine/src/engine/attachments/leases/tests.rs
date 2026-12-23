@@ -8,6 +8,13 @@ use crate::engine::rig::Rig;
 use crate::testing::{Fixture, manual_sync};
 use crate::{Error, MessageText, Storage};
 
+const RECENT: Event = Event::AttachmentChanged {
+    change: fluxmail_proto::AttachmentChange::RecentUsage,
+};
+const RETENTION: Event = Event::AttachmentChanged {
+    change: fluxmail_proto::AttachmentChange::Retention,
+};
+
 fn stage(engine: &Engine, bytes: &[u8]) -> String {
     let Response::StageAttachment(token) = engine
         .query(Query::StageAttachment {
@@ -152,8 +159,9 @@ fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() 
     record(&rig, &text);
     assert!(recent(&rig).groups.is_empty());
     assert!(!rig.fx.storage.attachment_member(&source).unwrap());
+    assert!(!rig.drain().contains(&RECENT));
     record(&rig, &source);
-    assert!(rig.drain().contains(&Event::AttachmentUsageChanged));
+    assert!(rig.drain().contains(&RECENT));
     assert_eq!(
         recent(&rig).groups.first().unwrap().matched,
         std::slice::from_ref(&source.part)
@@ -170,7 +178,7 @@ fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() 
             account: Some(rig.account),
         })
         .unwrap();
-    assert!(rig.drain().contains(&Event::AttachmentUsageChanged));
+    assert!(rig.drain().contains(&RECENT));
     assert!(recent(&rig).groups.is_empty());
     assert!(rig.fx.storage.attachment_member(&source).unwrap());
 
@@ -206,7 +214,7 @@ fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() 
             .part_cached(source.message, &source.part)
             .unwrap()
     );
-    assert!(!rig.drain().contains(&Event::AttachmentUsageChanged));
+    assert!(!rig.drain().contains(&RECENT));
 }
 
 #[test]
@@ -264,7 +272,7 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
         canceled
     );
     assert!(recent(&rig).groups.first().unwrap().retained.is_empty());
-    assert!(!rig.drain().contains(&Event::AttachmentUsageChanged));
+    assert!(!rig.drain().contains(&RETENTION));
 
     let pin = begin(engine);
     assert_eq!(
@@ -273,7 +281,7 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
     );
     cancel(pin);
     assert_eq!(engine.query(set(&source, pin, false)).unwrap(), canceled);
-    assert!(rig.drain().contains(&Event::AttachmentUsageChanged));
+    assert!(rig.drain().contains(&RETENTION));
     assert_eq!(
         recent(&rig).groups.first().unwrap().retained,
         std::slice::from_ref(&source.part)
@@ -291,7 +299,7 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
         engine.query(set(&source, begin(engine), false)).unwrap(),
         Response::SetAttachmentRetained
     );
-    assert!(rig.drain().contains(&Event::AttachmentUsageChanged));
+    assert!(rig.drain().contains(&RETENTION));
     assert!(
         !rig.fx
             .storage

@@ -122,8 +122,8 @@ pub(crate) use composer::{
     recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{
-    attachment_date_range, clock_time, date_group, day_time, full_date, list_date, local_zone,
-    message_date, minute_of_day, now, now_seconds, relative_day, reminder_due, snooze_later_today,
+    clock_time, date_group, day_time, full_date, list_date, local_zone, message_date,
+    minute_of_day, now, now_seconds, relative_day, reminder_due, snooze_later_today,
     snooze_next_week, snooze_tomorrow_morning,
 };
 pub(crate) use date_time::date_time_field;

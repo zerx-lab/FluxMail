@@ -16,7 +16,7 @@ use self::{
 use crate::{
     attachment_actions::AttachmentActions,
     attachment_transfer::{ImportTarget, Transfer},
-    extensions::{SlotId, SurfaceId, ensure_extensions},
+    extensions::{self, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, Nav, Tab, ensure_nav},
     store::{Store, use_store},
@@ -392,7 +392,11 @@ fn center(
     };
     // Include membership even in the unified view: account removal must
     // cancel both requests and clear all displayed names immediately.
-    let scope = computed(move || (account.get(), store.account_ids()));
+    let scope = computed(move || {
+        let selected = account.get();
+        let members = selected.map_or_else(|| store.account_ids(), |id| vec![id]);
+        (selected, members)
+    });
     let question = computed(move || {
         // A manual refresh can cross a local calendar boundary.
         refresh.with(|_| ());
@@ -435,6 +439,16 @@ fn center(
             let account = scope.0;
             let retry = asked.replace(refresh) != refresh;
             if previous.with(|old| old.as_ref() != Some(&scope)) {
+                // Adding an account can expand the list without invalidating
+                // an ongoing transfer. Switching or losing its scope cannot.
+                if previous.with(|old| {
+                    old.as_ref().is_some_and(|(selected, members)| {
+                        *selected != account || members.iter().any(|id| !scope.1.contains(id))
+                    })
+                }) {
+                    center.retention.dismiss();
+                    center.transfer.cancel();
+                }
                 previous.replace(Some(scope));
                 center.unresolved.set(0);
                 scanned.replace(false);
@@ -508,12 +522,18 @@ fn center(
             center.load_results(false);
         }
     });
-    // A local fetch can change which files match a local-only search.
-    let fetches = stored(untracked(move || store.attachment_fetches()));
+    // The task may finish after the initiating page has gone. Every open
+    // catalog observes the same revision, including cross-account evictions.
+    let last = stored(untracked(move || store.attachment_results_revision()));
     effect(move || {
-        let now = store.attachment_fetches();
-        if fetches.get() != now {
-            fetches.replace(now);
+        // Observe the latest revision once at the end of a batch. This does
+        // not stall explicit searches or an unrelated source scan.
+        if !visible() || actions.saving_batch() || center.transfer.busy() || center.retention.busy()
+        {
+            return;
+        }
+        let now = store.attachment_results_revision();
+        if last.replace(now) != now {
             center.dirty.set(true);
         }
     });
@@ -552,9 +572,6 @@ fn center(
         });
     });
     let subscription = store.subscribe_events(move |event| {
-        if matches!(event, Event::AttachmentUsageChanged) {
-            center.dirty.set(true);
-        }
         if let Event::MessagesRemoved { ids } = event {
             let previewed = center.opened.get().map(|place| place.message());
             center.change_rows(|d| d.remove(ids));
@@ -615,17 +632,15 @@ fn center(
             center.handle(Action::ClearSelection);
         }
     });
+    let operating = computed(move || {
+        actions.saving_batch() || center.transfer.busy() || center.retention.busy()
+    });
     let status = Status {
         controls,
         selected: computed(move || display.with(|d| d.choices.selection.count)),
         all: computed(move || display.with(Display::all)),
         unready,
-        busy: computed(move || {
-            actions.saving_batch()
-                || center.transfer.busy()
-                || center.retention.busy()
-                || unready.get()
-        }),
+        busy: computed(move || operating.get() || unready.get()),
         stale,
         present,
         batch: computed(move || store.attachment_batch()),
@@ -693,7 +708,22 @@ fn center(
             filters, count, act, search, cursor, controls,
         ))
         .child(styled::advanced(filters, act, advanced_open))
-        .child(ensure_extensions().render_slot(SlotId::AttachmentToolbar))
+        .child(if picker {
+            extensions::picker_toolbar()
+        } else {
+            extensions::attachment_toolbar(
+                account,
+                move || question.with(|q| q.as_ref().map(|(_, filter)| filter.clone())),
+                status.selected,
+                controls.selected_bytes,
+                // Refresh must be available after an initial load failure,
+                // even though there are no selectable results yet.
+                computed(move || {
+                    loading.get() || operating.get() || center.pending.get().is_some()
+                }),
+                move || act(Action::Refresh),
+            )
+        })
         .child(ui::busy_edge(
             move || loading.get(),
             tr("attachments.scanning"),

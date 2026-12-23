@@ -104,6 +104,28 @@ fn a_changed_sender_cannot_queue_the_confirmed_attachment() {
 }
 
 #[test]
+fn delivery_announces_recent_usage_once_for_the_source_account() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let mut draft = draft(account);
+    draft
+        .attachments
+        .push(file(&engine, b"abc", Some(source(&fixture))));
+    let changes = engine.subscribe();
+    queue(&engine, draft);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    assert_eq!(recent(&fixture), 1);
+    assert_eq!(
+        std::iter::from_fn(|| changes.try_recv().ok())
+            .filter(|event| {
+                event.attachment_change() == Some(fluxmail_proto::AttachmentChange::RecentUsage)
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn queued_wire_survives_restart_and_history_waits_for_delivery() {
     let (fixture, account, smtp) = setup();
     fixture.clock.set(100);

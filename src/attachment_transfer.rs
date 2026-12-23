@@ -22,7 +22,7 @@ use crate::{
     store::{ComposeSender, StagedFile, Store, use_store},
 };
 
-pub(crate) use inspection::inspect;
+pub(crate) use inspection::{inspect, inspect_staged};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Imported {
@@ -200,7 +200,7 @@ impl Transfer {
         self.phase.set(Phase::Preparing);
     }
 
-    fn cancel(self) {
+    pub(crate) fn cancel(self) {
         batch(|| {
             self.phase.set(Phase::Closed);
             self.items.replace(Vec::new());

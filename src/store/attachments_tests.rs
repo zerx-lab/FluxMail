@@ -10,9 +10,9 @@ use std::{
 };
 
 use fluxmail_proto::{
-    Attachment, AttachmentFinding, AttachmentGroup, AttachmentLocation, AttachmentMatch,
-    AttachmentProgress, AttachmentResults, AttachmentRiskLevel, AttachmentSecurityReport,
-    AttachmentThreatKind, Bytes, GmailSettings, PartId, ServerSettings,
+    Attachment, AttachmentChange, AttachmentFinding, AttachmentGroup, AttachmentLocation,
+    AttachmentMatch, AttachmentProgress, AttachmentResults, AttachmentRiskLevel,
+    AttachmentSecurityReport, AttachmentThreatKind, Bytes, GmailSettings, PartId, ServerSettings,
 };
 use nsh_core::{
     Command as HostCommand,
@@ -56,6 +56,14 @@ struct Catalog {
     revision: u64,
     cached: Vec<(i64, String)>,
     offline: bool,
+    modern: bool,
+    /// Downloads from this message belong to a different account and
+    /// require the entire shared cache.
+    other_account_message: Option<i64>,
+    results: usize,
+    scans: usize,
+    delay_next_page: bool,
+    fail_results: bool,
     /// Mail arrives after this many more answers, between two pages.
     arrivals: Vec<usize>,
 }
@@ -94,7 +102,14 @@ impl Catalog {
         self.messages.insert(0, (id, vec![format!("new-{id}.txt")]));
     }
 
-    fn page(&mut self, query: &str, offset: u32, limit: u32) -> AttachmentResults {
+    fn page(
+        &mut self,
+        scope: Option<AccountId>,
+        query: &str,
+        offset: u32,
+        limit: u32,
+    ) -> AttachmentResults {
+        self.results += 1;
         if let Some(left) = self.arrivals.first_mut() {
             if *left == 0 {
                 self.arrivals.remove(0);
@@ -107,6 +122,14 @@ impl Catalog {
             .messages
             .iter()
             .filter_map(|(id, names)| {
+                let account = if self.other_account_message == Some(*id) {
+                    AccountId::new(2)
+                } else {
+                    ACCOUNT
+                };
+                if scope.is_some_and(|wanted| account != wanted) {
+                    return None;
+                }
                 let attachments: Vec<_> = names
                     .iter()
                     .enumerate()
@@ -121,7 +144,7 @@ impl Catalog {
                     generation: 1,
                     group: AttachmentGroup {
                         message: serde_json::from_value(serde_json::json!({
-                            "id": id, "account": ACCOUNT, "mailbox": 1, "thread": id,
+                            "id": id, "account": account, "mailbox": 1, "thread": id,
                             "subject": format!("Letter {id}"), "to": [], "cc": [], "date": id,
                             "flags": fluxmail_proto::MessageFlags::default(), "keywords": [],
                             "size": 42
@@ -152,10 +175,78 @@ impl Catalog {
 
 struct Scripted {
     events: Receiver<Event>,
-    _sender: Sender<Event>,
+    sender: Sender<Event>,
+}
+
+impl Scripted {
+    fn download(
+        &self,
+        message: MessageId,
+        part: PartId,
+        range: Option<(u64, u64)>,
+        response: fn(Bytes) -> Response,
+    ) -> BoxFuture<Result<Response, Failure>> {
+        let id = message.get();
+        let name = CATALOG.with_borrow(|catalog| {
+            if catalog.offline {
+                return None;
+            }
+            let (_, names) = catalog.messages.iter().find(|(m, _)| *m == id)?;
+            names.get(part.0.parse::<usize>().ok()?).cloned()
+        });
+        let Some(name) = name else {
+            return Box::pin(ready(Err(Failure::new(
+                FailureKind::Unavailable,
+                "offline",
+            ))));
+        };
+        // Like a native worker, finish writing and emitting events even if
+        // the task waiting for the answer is cancelled.
+        let (tx, rx) = async_channel::bounded(1);
+        let events = self.attachment_updates().then(|| self.sender.clone());
+        spawn(async move {
+            if name.starts_with("slow") {
+                timer(DOWNLOAD).await;
+            }
+            let changed = CATALOG.with_borrow_mut(|catalog| {
+                let key = (id, part.0);
+                if catalog.cached.contains(&key) {
+                    return false;
+                }
+                if catalog.other_account_message == Some(id) {
+                    catalog.cached.clear();
+                }
+                catalog.cached.push(key);
+                catalog.revision += 1;
+                true
+            });
+            if changed && let Some(events) = events {
+                drop(events.try_send(Event::AttachmentChanged {
+                    change: AttachmentChange::Availability,
+                }));
+            }
+            let mut bytes = content(&name);
+            if let Some((offset, length)) = range {
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                bytes.drain(..start);
+                bytes.truncate(usize::try_from(length).unwrap_or(usize::MAX));
+            }
+            drop(tx.try_send(response(Bytes(bytes))));
+        });
+        Box::pin(async move {
+            rx.recv()
+                .await
+                .map_err(|_| Failure::new(FailureKind::Unavailable, "worker stopped"))
+        })
+    }
 }
 
 impl Backend for Scripted {
+    fn attachment_updates(&self) -> bool {
+        CATALOG.with_borrow(|catalog| catalog.modern)
+    }
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let refused = || Failure::new(FailureKind::Unavailable, "not scripted");
         match query {
@@ -165,41 +256,48 @@ impl Backend for Scripted {
                 limit,
             } => {
                 return Box::pin(async move {
+                    if CATALOG.with_borrow(|catalog| catalog.fail_results) {
+                        return Err(Failure::new(
+                            FailureKind::Unavailable,
+                            "results unavailable",
+                        ));
+                    }
                     if !filter.query.is_empty() {
                         timer(SEARCH).await;
                     }
-                    Ok(Response::AttachmentResults(CATALOG.with_borrow_mut(
-                        |catalog| catalog.page(&filter.query, offset, limit),
-                    )))
+                    let (page, delay) = CATALOG.with_borrow_mut(|catalog| {
+                        (
+                            catalog.page(filter.account, &filter.query, offset, limit),
+                            std::mem::take(&mut catalog.delay_next_page),
+                        )
+                    });
+                    if delay {
+                        timer(SEARCH).await;
+                    }
+                    Ok(Response::AttachmentResults(page))
                 });
             }
-            Query::IndexedAttachment { message, part, .. } => {
-                return Box::pin(async move {
-                    let id = message.get();
-                    let name = CATALOG.with_borrow(|catalog| {
-                        if catalog.offline {
-                            return None;
-                        }
-                        let (_, names) = catalog.messages.iter().find(|(m, _)| *m == id)?;
-                        names.get(part.0.parse::<usize>().unwrap()).cloned()
-                    });
-                    let name = name.ok_or_else(refused)?;
-                    if name.starts_with("slow") {
-                        timer(DOWNLOAD).await;
-                    }
-                    // As the engine does: a new revision, and no event.
-                    CATALOG.with_borrow_mut(|catalog| {
-                        catalog.cached.push((id, part.0));
-                        catalog.revision += 1;
-                    });
-                    Ok(Response::IndexedAttachment(Bytes(content(&name))))
-                });
+            Query::IndexedAttachment {
+                message,
+                part,
+                range,
+                ..
+            } => {
+                return self.download(message, part, range, Response::IndexedAttachment);
+            }
+            Query::Attachment {
+                message,
+                part,
+                range,
+            } => {
+                return self.download(message, part, range, Response::Attachment);
             }
             _ => {}
         }
         Box::pin(ready(match query {
             // An account the page calls offline is not asked, as in the engine.
             Query::RefreshAttachmentIndex { cached_only, .. } => {
+                CATALOG.with_borrow_mut(|catalog| catalog.scans += 1);
                 let held =
                     !cached_only.is_empty() || CATALOG.with_borrow(|catalog| catalog.offline);
                 Ok(Response::RefreshAttachmentIndex(AttachmentProgress {
@@ -250,10 +348,7 @@ impl Backend for Scripted {
 fn Fixture() -> impl IntoElement {
     let store = Store::start(|| {
         let (sender, events) = async_channel::unbounded();
-        let backend: SharedBackend = Rc::new(Scripted {
-            events,
-            _sender: sender,
-        });
+        let backend: SharedBackend = Rc::new(Scripted { events, sender });
         Box::pin(ready(Ok(backend)))
     });
     let prefs = Preferences::load();
@@ -294,6 +389,104 @@ fn Fixture() -> impl IntoElement {
             catalog.revision += 1;
         });
         store.apply(Event::AttachmentIndexChanged);
+    });
+    let counts = signal(SharedString::default());
+    on_host_event("count-queries", move |_| {
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.results = 0;
+            catalog.scans = 0;
+        });
+    });
+    on_host_event("report-queries", move |_| {
+        counts.set(CATALOG.with_borrow(|catalog| {
+            SharedString::from(format!(
+                "Result pages: {}, scans: {}",
+                catalog.results, catalog.scans
+            ))
+        }));
+    });
+    on_host_event("modern", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.modern = true)
+    });
+    on_host_event("fail-results", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.fail_results = true);
+    });
+    on_host_event("install-refresh", move |_| {
+        extensions
+            .register_slot(
+                crate::extensions::SlotId::AttachmentToolbar,
+                ExtensionId::new("test.refresh"),
+                0,
+                move || {
+                    let context = crate::extensions::use_attachment_context().unwrap();
+                    on_host_event("retry-results", move |_| {
+                        CATALOG.with_borrow_mut(|catalog| catalog.fail_results = false);
+                        counts.set(
+                            if context.request_refresh() {
+                                "Dispatched"
+                            } else {
+                                "Busy"
+                            }
+                            .into(),
+                        );
+                    });
+                    view()
+                },
+            )
+            .leak();
+    });
+    on_host_event("delay-results", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.delay_next_page = true);
+        store.apply(Event::AttachmentChanged {
+            change: AttachmentChange::Retention,
+        });
+    });
+    on_host_event("usage", move |_| {
+        store.apply(Event::AttachmentChanged {
+            change: AttachmentChange::RecentUsage,
+        });
+    });
+    on_host_event("legacy-usage", move |_| {
+        store.apply(Event::AttachmentUsageChanged)
+    });
+    on_host_event("shared-cache", move |_| {
+        store.apply(Event::AccountAdded(Account {
+            id: AccountId::new(2),
+            display_name: "Other".to_owned(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+            settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+            sync_interval_secs: None,
+        }));
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.other_account_message = Some(2);
+            catalog.cached.push((1, "0".into()));
+            catalog.revision += 1;
+        });
+        nav.select_attachment_account(Some(ACCOUNT));
+    });
+    let preview = stored(None);
+    on_host_event("start-range", move |indexed| {
+        let message = MessageId::new(2);
+        let part = PartId("0".into());
+        let range = Some((0, 4));
+        let query = if indexed.as_bool() == Some(true) {
+            Query::IndexedAttachment {
+                message,
+                part,
+                generation: 1,
+                range,
+            }
+        } else {
+            Query::Attachment {
+                message,
+                part,
+                range,
+            }
+        };
+        preview.replace(Some(spawn(store.query_raw(query))));
+    });
+    on_host_event("cancel-range", move |_| {
+        preview.replace(None).unwrap().cancel();
     });
     let import = stored(None);
     on_host_event("start-import", move |_| {
@@ -346,6 +539,8 @@ fn Fixture() -> impl IntoElement {
             retry_at: None,
         }));
     });
+    on_host_event("hide-center", move |_| nav.activate(Tab::Mail));
+    on_host_event("show-center", move |_| nav.activate(Tab::Attachments));
     on_host_event("close-center", move |_| nav.close(Tab::Attachments));
     app_window()
         .id("main")
@@ -362,6 +557,10 @@ fn Fixture() -> impl IntoElement {
                             pages::attachment_center_with_picker(nav).into_element()
                         }
                     },
+                ))
+                .child(when(
+                    move || !counts.get().is_empty(),
+                    move || ui::caption(move || counts.get()),
                 ))
                 .child(ui::notification_layer(store.notifications(), None))
         })
@@ -783,13 +982,118 @@ fn a_previewed_file_is_saved_without_a_second_download() {
 
 #[test]
 fn cancelled_import_still_refreshes_an_in_flight_downloads_cache_state() {
-    let mut app = center(&[(1, &["slow-file.txt"])]).unwrap();
-    app.wait_for("Online only").unwrap();
-    send(&mut app, "start-import").unwrap();
-    app.run_for(DOWNLOAD / 2).unwrap();
-    send(&mut app, "cancel-import").unwrap();
-    app.wait_for("Cached").unwrap();
+    for modern in [false, true] {
+        let mut app = center(&[(1, &["slow-file.txt"])]).unwrap();
+        if modern {
+            send(&mut app, "modern").unwrap();
+        }
+        app.wait_for("Online only").unwrap();
+        send(&mut app, "start-import").unwrap();
+        app.run_for(DOWNLOAD / 2).unwrap();
+        send(&mut app, "cancel-import").unwrap();
+        assert!(!app.shows("Cached"));
+        app.wait_for("Cached").unwrap();
+        app.wait_for_gone("Online only", GONE).unwrap();
+    }
+}
+
+#[test]
+fn abandoned_legacy_range_refreshes_an_evicted_file_in_another_account() {
+    for indexed in [false, true] {
+        let mut app = center(&[(2, &["slow-other.txt"]), (1, &["mine.txt"])]).unwrap();
+        send(&mut app, "shared-cache").unwrap();
+        app.wait_for("Cached").unwrap();
+        app.wait_for_gone(&preview("slow-other.txt"), GONE).unwrap();
+        app.send_host_event("start-range", indexed.into()).unwrap();
+        app.run_for(DOWNLOAD / 2).unwrap();
+        send(&mut app, "cancel-range").unwrap();
+        assert!(app.shows("Cached"));
+        app.wait_for("Online only").unwrap();
+        app.wait_for_gone("Cached", GONE).unwrap();
+        app.wait_for(&preview("mine.txt")).unwrap();
+        assert!(!app.shows("slow-other.txt"));
+    }
+}
+
+#[test]
+fn slow_batch_refreshes_once_after_the_last_cache_event() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["slow-first.txt"]), (1, &["slow-last.txt"])]).unwrap();
+    send(&mut app, "modern").unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    // The selection has already been gathered. Count only automatic reloads.
+    send(&mut app, "count-queries").unwrap();
+    app.wait_for("Saved 1 of 2").unwrap();
+    send(&mut app, "usage").unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 0, scans: 0").unwrap();
+    app.wait_for("Saved 2 attachments").unwrap();
     app.wait_for_gone("Online only", GONE).unwrap();
+    app.wait_for("Cached").unwrap();
+    app.run_for(SEARCH).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 1, scans: 0").unwrap();
+}
+
+#[test]
+fn extension_refresh_retries_a_failed_open_but_does_not_interrupt_a_reload() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    send(&mut app, "close-center").unwrap();
+    app.wait_for_gone("id:attachment-center", GONE).unwrap();
+    send(&mut app, "install-refresh").unwrap();
+    send(&mut app, "fail-results").unwrap();
+    app.press(CENTER).unwrap();
+    app.wait_for("Couldn’t finish loading attachments").unwrap();
+    app.run_for(SEARCH).unwrap();
+    send(&mut app, "retry-results").unwrap();
+    app.wait_for("Dispatched").unwrap();
+    app.wait_for("note.txt").unwrap();
+    app.run_for(SEARCH).unwrap();
+    send(&mut app, "delay-results").unwrap();
+    app.run_for(SEARCH / 4).unwrap();
+    send(&mut app, "retry-results").unwrap();
+    app.wait_for("Busy").unwrap();
+}
+
+#[test]
+fn hidden_center_catches_up_once_when_reactivated() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    send(&mut app, "hide-center").unwrap();
+    app.wait_for_gone("id:attachment-select-all", GONE).unwrap();
+    send(&mut app, "count-queries").unwrap();
+    for event in ["usage", "legacy-usage", "usage"] {
+        send(&mut app, event).unwrap();
+        app.run_for(SEARCH).unwrap();
+    }
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 0, scans: 0").unwrap();
+    send(&mut app, "show-center").unwrap();
+    app.wait_for("id:attachment-select-all").unwrap();
+    app.run_for(SEARCH).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 1, scans: 0").unwrap();
+}
+
+#[test]
+fn changes_during_a_slow_results_read_trigger_one_fresh_page_not_a_scan() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    send(&mut app, "modern").unwrap();
+    send(&mut app, "count-queries").unwrap();
+    send(&mut app, "delay-results").unwrap();
+    app.run_for(SEARCH / 4).unwrap();
+    send(&mut app, "start-import").unwrap();
+    send(&mut app, "legacy-usage").unwrap();
+    send(&mut app, "usage").unwrap();
+    app.run_for(SEARCH / 4).unwrap();
+    assert!(app.shows("Online only"));
+    app.wait_for("Cached").unwrap();
+    app.run_for(SEARCH).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 2, scans: 0").unwrap();
 }
 
 #[test]

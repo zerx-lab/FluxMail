@@ -78,6 +78,26 @@ struct ScriptedBackend {
 
 impl Backend for ScriptedBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Query::BeginAttachmentStage { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Beginning copy");
+                timer(Duration::from_secs(2)).await;
+                Ok(Response::BeginAttachmentStage("copy-1".into()))
+            });
+        }
+        if let Query::AppendAttachmentStage { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Appending copy");
+                timer(Duration::from_secs(2)).await;
+                Ok(Response::AppendAttachmentStage)
+            });
+        }
+        if let Query::FinishAttachmentStage { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Sealing copy");
+                std::future::pending().await
+            });
+        }
         if let Query::StageAttachment { .. } = query {
             return Box::pin(async {
                 LEASE_STATUS.get().unwrap().set("Copying attachment");
@@ -394,6 +414,38 @@ fn closing_an_editor_releases_even_a_late_copy_but_preserves_a_handoff() -> Resu
         app.wait_for("Copy released")?;
     }
     Ok(())
+}
+
+#[component]
+fn PendingLeaseFixture() -> impl IntoElement {
+    let store = Store::start(|| open(None));
+    let status = signal("Waiting for backend");
+    LEASE_STATUS.set(Some(status));
+    cleanup(|| LEASE_STATUS.set(None));
+    let editor = signal(true);
+    on_host_event("close-editor", move |_| editor.set(false));
+    view().child(text(move || status.get())).child(when(
+        move || editor.get() && store.has_accounts(),
+        move || {
+            spawn(async move {
+                let mut stage = store.begin_attachment_stage(1).await.unwrap();
+                stage.append(0, vec![1]).await.unwrap();
+                drop(stage.finish().await);
+            });
+            text("Editor open")
+        },
+    ))
+}
+
+#[test]
+fn cancellation_releases_a_pending_copy_at_each_protocol_boundary() {
+    for phase in ["Beginning copy", "Appending copy", "Sealing copy"] {
+        let mut app = Headless::start(fixture_config(Root::of::<PendingLeaseFixture>())).unwrap();
+        app.wait_for(phase).unwrap();
+        app.send_host_event("close-editor", nsh_core::JsonValue::Null)
+            .unwrap();
+        app.wait_for("Copy released").unwrap();
+    }
 }
 
 #[component]

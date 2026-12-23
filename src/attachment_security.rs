@@ -18,7 +18,7 @@ use std::io::{Cursor, Read};
 
 use fluxmail_proto::{
     Attachment, AttachmentAction, AttachmentFinding, AttachmentRiskLevel, AttachmentSecurityReport,
-    AttachmentThreatKind,
+    AttachmentThreatKind, StagedProbe,
 };
 use sha2::{Digest, Sha256};
 
@@ -256,10 +256,79 @@ pub(crate) fn inspect_attachment_bytes(
     bytes: &[u8],
     is_partial: bool,
 ) -> AttachmentSecurityReport {
-    let mut report = inspect_attachment_metadata(attachment);
+    let Inspection {
+        mut report,
+        payload,
+        image,
+    } = classify(attachment, bytes);
     if !is_partial {
         report.sha256 = Some(sha256_hex(bytes));
     }
+    match payload {
+        Payload::Zip(ext) if !is_partial => {
+            inspect_zip_security(bytes, ext.as_deref(), &mut report)
+        }
+        Payload::Ole => inspect_ole2_macros(bytes, &mut report),
+        Payload::Pdf => inspect_pdf_security(bytes, &mut report),
+        Payload::Rtf => inspect_rtf_security(bytes, &mut report),
+        Payload::Svg => inspect_svg_security(bytes, &mut report),
+        Payload::Tar(gzip) if !is_partial => inspect_tar_security(bytes, gzip, &mut report),
+        Payload::Zip(_) | Payload::Tar(_) | Payload::OtherArchive | Payload::Simple => {}
+    }
+    if !is_partial && let Some(check) = image {
+        check(bytes, &mut report);
+    }
+    report
+}
+
+/// Only immutable engine snapshots carry a complete digest. Never pass a
+/// prefix to a payload detector or to an extension as the entire attachment.
+pub(crate) fn inspect_staged_probe(
+    attachment: &Attachment,
+    probe: &StagedProbe,
+) -> Option<AttachmentSecurityReport> {
+    if attachment.size != probe.size
+        || u64::try_from(probe.prefix.0.len()) != Ok(probe.size.min(512))
+        || probe.sha256.len() != 64
+        || !probe.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let Inspection {
+        mut report,
+        payload: Payload::Simple,
+        image: None,
+    } = classify(attachment, &probe.prefix.0)
+    else {
+        return None;
+    };
+    report.sha256 = Some(probe.sha256.clone());
+    Some(report)
+}
+
+enum Payload {
+    Simple,
+    Zip(Option<String>),
+    Ole,
+    Pdf,
+    Rtf,
+    Svg,
+    Tar(bool),
+    OtherArchive,
+}
+
+type ImageCheck = fn(&[u8], &mut AttachmentSecurityReport);
+
+struct Inspection {
+    report: AttachmentSecurityReport,
+    payload: Payload,
+    image: Option<ImageCheck>,
+}
+
+/// Magic sniffing needs at most 512 bytes. Keep independent image checks even
+/// if the extension or declaration also selects a different payload detector.
+fn classify(attachment: &Attachment, bytes: &[u8]) -> Inspection {
+    let mut report = inspect_attachment_metadata(attachment);
     let detected = sniff_magic_mime(bytes);
     report.detected_mime = detected.map(str::to_owned);
 
@@ -272,43 +341,47 @@ pub(crate) fn inspect_attachment_bytes(
     }
 
     // Macro / active payload checks by real or declared format.
-    if detected == Some("application/zip") || is_zip_based_ext(ext.as_deref()) {
-        if !is_partial {
-            inspect_zip_security(bytes, ext.as_deref(), &mut report);
-        }
+    let payload = if detected == Some("application/zip") || is_zip_based_ext(ext.as_deref()) {
+        Payload::Zip(ext)
     } else if detected == Some("application/x-ole-storage") || is_ole_ext(ext.as_deref()) {
-        inspect_ole2_macros(bytes, &mut report);
+        Payload::Ole
     } else if detected == Some("application/pdf")
         || declared_mime == "application/pdf"
         || ext.as_deref() == Some("pdf")
     {
-        inspect_pdf_security(bytes, &mut report);
+        Payload::Pdf
     } else if detected == Some("application/rtf") || ext.as_deref() == Some("rtf") {
-        inspect_rtf_security(bytes, &mut report);
+        Payload::Rtf
     } else if detected == Some("image/svg+xml")
         || declared_mime == "image/svg+xml"
         || ext.as_deref() == Some("svg")
     {
-        inspect_svg_security(bytes, &mut report);
-    } else if !is_partial
-        && (detected == Some("application/x-tar")
-            || detected == Some("application/gzip")
-            || matches!(ext.as_deref(), Some("tar" | "tgz" | "gz")))
+        Payload::Svg
+    } else if detected == Some("application/x-tar")
+        || detected == Some("application/gzip")
+        || matches!(ext.as_deref(), Some("tar" | "tgz" | "gz"))
     {
-        inspect_tar_security(bytes, detected == Some("application/gzip"), &mut report);
-    }
+        Payload::Tar(detected == Some("application/gzip"))
+    } else if matches!(
+        detected,
+        Some("application/x-7z-compressed" | "application/vnd.rar")
+    ) || matches!(ext.as_deref(), Some("7z" | "rar"))
+    {
+        Payload::OtherArchive
+    } else {
+        Payload::Simple
+    };
 
-    // Steganography & polyglot trailing-payload checks on complete images.
-    if !is_partial {
-        match detected {
-            Some("image/jpeg") => inspect_jpeg_stego(bytes, &mut report),
-            Some("image/png") => inspect_png_stego(bytes, &mut report),
-            Some("image/gif") => inspect_gif_stego(bytes, &mut report),
-            _ => {}
-        }
+    Inspection {
+        report,
+        payload,
+        image: match detected {
+            Some("image/jpeg") => Some(inspect_jpeg_stego),
+            Some("image/png") => Some(inspect_png_stego),
+            Some("image/gif") => Some(inspect_gif_stego),
+            _ => None,
+        },
     }
-
-    report
 }
 
 /// Evaluates whether `action` may proceed under the current security report.
@@ -1289,6 +1362,60 @@ mod tests {
             content_id: None,
             inline: false,
             location: AttachmentLocation::LocalMessage,
+        }
+    }
+
+    fn probe(bytes: &[u8]) -> StagedProbe {
+        StagedProbe {
+            size: u64::try_from(bytes.len()).unwrap(),
+            prefix: fluxmail_proto::Bytes(bytes.get(..512).unwrap_or(bytes).to_vec()),
+            sha256: sha256_hex(bytes),
+        }
+    }
+
+    #[test]
+    fn sealed_simple_reports_match_full_bytes_including_spoofs_and_mismatch() {
+        for (name, mime, head) in [
+            ("empty", "", ""),
+            ("readme.txt", "text/plain", "ordinary text"),
+            ("readme.txt.exe", "", "MZ"),
+            ("image.bmp", "image/bmp", "#!/bin/sh"),
+            ("clip.mp4", "video/mp4", "....ftypmp42"),
+            ("note.txt", "text/plain", "<html>"),
+        ] {
+            let mut bytes = head.as_bytes().to_vec();
+            if !bytes.is_empty() {
+                bytes.resize(1400, b'x');
+            }
+            let mut attachment = att(name, mime);
+            let mut sealed = probe(&bytes);
+            attachment.size = sealed.size;
+            let full = inspect_attachment_bytes(&attachment, &bytes, false);
+            assert_eq!(inspect_staged_probe(&attachment, &sealed), Some(full));
+            sealed.prefix.0.push(0);
+            assert!(inspect_staged_probe(&attachment, &sealed).is_none());
+        }
+    }
+
+    #[test]
+    fn payload_and_image_checks_require_the_complete_sealed_file() {
+        for (name, mime, head) in [
+            ("a", "", b"PK\x03\x04".as_slice()),
+            ("a.docx", "", b""),
+            ("a.xls", "", b""),
+            ("a", "APPLICATION/PDF", b""),
+            ("a", "", b"%PDF-1.7"),
+            ("a.rtf", "", b""),
+            ("a", "", b"<?xml?><svg"),
+            ("a.tgz", "", b""),
+            ("a", "", b"\xff\xd8\xff"),
+            ("a", "", b"\x89PNG\r\n\x1a\n"),
+            ("a", "", b"GIF89a"),
+            ("a", "", b"\x1f\x8b"),
+        ] {
+            let mut bytes = head.to_vec();
+            bytes.resize(1024, b' ');
+            assert!(inspect_staged_probe(&att(name, mime), &probe(&bytes)).is_none());
         }
     }
 

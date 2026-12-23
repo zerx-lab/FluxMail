@@ -1,13 +1,12 @@
 //! Attachment search shortcuts and a transactional advanced-filter editor.
-mod query;
 
 use fluxmail_proto::{AccountId, AttachmentFilter};
 use nsh_base::{sheet, theme};
 use nsh_core::{element::StyleRefinement, prelude::*};
 
-use self::query::Terms;
 use super::{Action, Direction, Kind, Period, Sort};
 use crate::{
+    attachment_search::{SearchError, Terms, Window as SearchWindow},
     i18n::tr,
     ui::{self, ButtonSize, Variant, sized_button},
 };
@@ -22,11 +21,49 @@ pub(crate) struct Filters {
     pub recent: bool,
 }
 
+fn error_key(error: SearchError) -> &'static str {
+    match error {
+        SearchError::InvalidSize => "attachment_filter.invalid_size",
+        SearchError::InvalidDate => "attachment_filter.invalid_date",
+        SearchError::DateOrder => "attachment_filter.date_order",
+        SearchError::InvalidValue => "attachment_filter.invalid_value",
+        SearchError::Duplicate => "attachment_filter.duplicate",
+        SearchError::InvalidLocal => "attachment_filter.invalid_local",
+        SearchError::InvalidExtension => "attachment_filter.invalid_extension",
+        SearchError::SizeOrder => "attachment_filter.size_order",
+        SearchError::PeriodConflict => "attachment_filter.period_conflict",
+    }
+}
+
+fn resolve_terms(terms: Terms, period: Period) -> Result<AttachmentFilter, &'static str> {
+    let days = match period {
+        Period::All => None,
+        Period::Today => Some(1),
+        Period::Week => Some(7),
+        Period::Month => Some(30),
+    };
+    let zone = if days.is_none() && terms.after.is_empty() && terms.before.is_empty() {
+        jiff::tz::TimeZone::UTC
+    } else {
+        ui::local_zone()
+    };
+    let window = days.and_then(|days| {
+        ui::now(zone.clone()).map(|now| SearchWindow {
+            today: now.date(),
+            days,
+        })
+    });
+    terms.resolve(zone, window).map_err(error_key)
+}
+
 pub(crate) fn resolve(
     account: Option<AccountId>,
     filters: &Filters,
 ) -> Result<AttachmentFilter, &'static str> {
-    let fields = Terms::parse(&filters.query)?.resolve(filters.period)?;
+    let fields = resolve_terms(
+        Terms::parse(&filters.query).map_err(error_key)?,
+        filters.period,
+    )?;
     Ok(AttachmentFilter {
         account,
         kind: filters.kind,
@@ -39,6 +76,30 @@ pub(crate) fn resolve(
         recent: filters.recent,
         ..fields
     })
+}
+
+#[test]
+fn search_keeps_keywords_and_existing_controls_with_advanced_terms() {
+    let account = Some(AccountId::new(7));
+    let filters = Filters {
+        query: r#" 报价 TYPE:.Pdf size:>10MB from:"Sam Lee" to:采购 is:local PO:42   "#.into(),
+        direction: Direction::Sent,
+        kind: Kind::Document,
+        sort: Sort::Largest,
+        recent: true,
+        ..Default::default()
+    };
+    let filter = resolve(account, &filters).unwrap();
+    assert_eq!(filter.account, account);
+    assert_eq!(filter.query, "报价 PO:42");
+    assert_eq!(filter.extension.as_deref(), Some("pdf"));
+    assert_eq!(filter.from.as_deref(), Some("Sam Lee"));
+    assert_eq!(filter.to.as_deref(), Some("采购"));
+    assert_eq!(filter.sent, Some(true));
+    assert_eq!(filter.kind, Kind::Document);
+    assert_eq!(filter.sort, Sort::Largest);
+    assert_eq!(filter.min_size, Some(10 * 1024 * 1024 + 1));
+    assert!(filter.local_only && filter.recent);
 }
 
 fn shortcut(filters: Signal<Filters>, recent: bool, local: bool) {
@@ -60,8 +121,12 @@ pub(crate) fn advanced(
 ) -> impl IntoElement {
     let summary = computed(move || {
         filters.with(|f| -> Result<_, &'static str> {
-            let terms = Terms::parse(&f.query)?;
-            Ok((terms.count(), terms.local, terms.resolve(f.period).err()))
+            let terms = Terms::parse(&f.query).map_err(error_key)?;
+            Ok((
+                terms.count(),
+                terms.local,
+                resolve_terms(terms, f.period).err(),
+            ))
         })
     });
     let malformed = move || summary.with(Result::is_err);
@@ -171,7 +236,7 @@ fn editor(filters: Signal<Filters>, open: Signal<bool>) -> AnyElement {
         before: before.with(|s| s.trim().to_owned()),
         local: local.get(),
     };
-    let error = computed(move || draft().resolve(filters.with(|f| f.period)).err());
+    let error = computed(move || resolve_terms(draft(), filters.with(|f| f.period)).err());
     let dismiss = move || open.set(false);
     let apply = move || {
         if error.get_untracked().is_none() {

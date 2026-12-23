@@ -1,22 +1,34 @@
-//! The search box is the sole committed copy of the advanced fields. The sheet
-//! edits their spelling (including size operators), not a second set of bounds.
+//! Attachment search grammar. Preserve field spelling for editing and resolve
+//! inclusive bounds against the caller's calendar, never the system clock.
 use fluxmail_proto::AttachmentFilter;
 use jiff::{civil::Date, tz::TimeZone};
 
-use super::Period;
-use crate::ui;
+use self::SearchError::*;
 
 #[cfg(test)]
 mod tests;
 
-const SIZE: &str = "attachment_filter.invalid_size";
-const DATE: &str = "attachment_filter.invalid_date";
-const ORDER: &str = "attachment_filter.date_order";
-const VALUE: &str = "attachment_filter.invalid_value";
-const DUPLICATE: &str = "attachment_filter.duplicate";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchError {
+    InvalidSize,
+    InvalidDate,
+    DateOrder,
+    InvalidValue,
+    Duplicate,
+    InvalidLocal,
+    InvalidExtension,
+    SizeOrder,
+    PeriodConflict,
+}
+
+/// Local calendar days including today, not multiples of 24 hours.
+pub(crate) struct Window {
+    pub today: Date,
+    pub days: u8,
+}
 
 #[derive(Default, Debug, PartialEq, Eq)]
-pub(super) struct Terms {
+pub(crate) struct Terms {
     pub words: String,
     pub extension: String,
     pub size: String,
@@ -36,11 +48,11 @@ fn append(text: &mut String, word: &str) {
 
 // Quoting belongs to named fields only. Ordinary text (including filenames
 // with colons and quote marks) keeps the catalog's existing token semantics.
-fn value(input: &str) -> Result<(String, &str), &'static str> {
+fn value(input: &str) -> Result<(String, &str), SearchError> {
     let Some(quoted) = input.strip_prefix('"') else {
         let (word, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
         return if word.is_empty() {
-            Err(VALUE)
+            Err(InvalidValue)
         } else {
             Ok((word.to_owned(), rest))
         };
@@ -54,19 +66,19 @@ fn value(input: &str) -> Result<(String, &str), &'static str> {
                 if word.trim().is_empty()
                     || (!rest.is_empty() && !rest.starts_with(char::is_whitespace))
                 {
-                    return Err(VALUE);
+                    return Err(InvalidValue);
                 }
                 return Ok((word, rest));
             }
-            '\\' => word.push(chars.next().ok_or(VALUE)?),
+            '\\' => word.push(chars.next().ok_or(InvalidValue)?),
             _ => word.push(c),
         }
     }
-    Err(VALUE)
+    Err(InvalidValue)
 }
 
 impl Terms {
-    pub fn parse(input: &str) -> Result<Self, &'static str> {
+    pub fn parse(input: &str) -> Result<Self, SearchError> {
         let mut input = input.trim_end();
         let mut terms = Self::default();
         while !input.is_empty() {
@@ -86,7 +98,7 @@ impl Terms {
                 "before" => &mut terms.before,
                 "is" => {
                     if !field.eq_ignore_ascii_case("local") {
-                        return Err("attachment_filter.invalid_local");
+                        return Err(InvalidLocal);
                     }
                     terms.local = true;
                     input = rest;
@@ -98,13 +110,13 @@ impl Terms {
                     continue;
                 }
             };
-            let (_, tail) = input.split_once(':').ok_or(VALUE)?;
+            let (_, tail) = input.split_once(':').ok_or(InvalidValue)?;
             let (word, rest) = value(tail)?;
             if target.is_empty() && word.trim() == word {
                 *target = word;
             } else {
                 if !target.is_empty() && !key.eq_ignore_ascii_case("size") {
-                    return Err(DUPLICATE);
+                    return Err(Duplicate);
                 }
                 append(target, word.trim());
             }
@@ -163,7 +175,11 @@ impl Terms {
         query
     }
 
-    pub fn resolve(self, period: Period) -> Result<AttachmentFilter, &'static str> {
+    pub fn resolve(
+        self,
+        zone: TimeZone,
+        window: Option<Window>,
+    ) -> Result<AttachmentFilter, SearchError> {
         let mut filter = AttachmentFilter {
             query: self.words,
             local_only: self.local,
@@ -178,7 +194,7 @@ impl Terms {
                     .chars()
                     .any(|c| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')))
             {
-                return Err("attachment_filter.invalid_extension");
+                return Err(InvalidExtension);
             }
             filter.extension = Some(ext.to_lowercase());
         }
@@ -188,22 +204,15 @@ impl Terms {
         if let (Some(min), Some(max)) = (filter.min_size, filter.max_size)
             && min > max
         {
-            return Err("attachment_filter.size_order");
+            return Err(SizeOrder);
         }
-        let window = match period {
-            Period::All => None,
-            Period::Today => ui::attachment_date_range(1),
-            Period::Week => ui::attachment_date_range(7),
-            Period::Month => ui::attachment_date_range(30),
-        };
-        let mut dates = window.map(|range| (range.start, range.end - 1));
+        let mut dates = window.map(|w| w.bounds(&zone)).transpose()?;
         if !self.after.is_empty() || !self.before.is_empty() {
-            let zone = ui::date::local_zone();
-            let (start, end) = calendar(&self.after, &self.before, zone)?;
+            let (start, end) = calendar(&self.after, &self.before, &zone)?;
             let (lo, hi) = dates.unwrap_or((i64::MIN, i64::MAX));
             let range = (lo.max(start), hi.min(end));
             if range.0 > range.1 {
-                return Err("attachment_filter.period_conflict");
+                return Err(PeriodConflict);
             }
             dates = Some(range);
         }
@@ -212,40 +221,55 @@ impl Terms {
     }
 }
 
-fn calendar(after: &str, before: &str, zone: TimeZone) -> Result<(i64, i64), &'static str> {
+impl Window {
+    fn bounds(self, zone: &TimeZone) -> Result<(i64, i64), SearchError> {
+        let mut first = self.today;
+        for _ in 1..self.days {
+            first = first.yesterday().map_err(|_| InvalidDate)?;
+        }
+        Ok((midnight(first, zone)?, end_of_day(self.today, zone)?))
+    }
+}
+
+fn midnight(day: Date, zone: &TimeZone) -> Result<i64, SearchError> {
+    day.to_zoned_datetime(zone.clone())
+        .map(|at| at.timestamp().as_second())
+        .map_err(|_| InvalidDate)
+}
+
+fn end_of_day(day: Date, zone: &TimeZone) -> Result<i64, SearchError> {
+    Ok(midnight(day.tomorrow().map_err(|_| InvalidDate)?, zone)? - 1)
+}
+
+fn calendar(after: &str, before: &str, zone: &TimeZone) -> Result<(i64, i64), SearchError> {
     let parse = |s: &str| {
         s.parse::<Date>()
             .ok()
             .filter(|d| d.to_string() == s)
-            .ok_or(DATE)
-    };
-    let midnight = |day: Date| {
-        day.to_zoned_datetime(zone.clone())
-            .map(|at| at.timestamp().as_second())
-            .map_err(|_| DATE)
+            .ok_or(InvalidDate)
     };
     let start = if after.is_empty() {
         i64::MIN
     } else {
-        midnight(parse(after)?)?
+        midnight(parse(after)?, zone)?
     };
     let end = if before.is_empty() {
         i64::MAX
     } else {
-        midnight(parse(before)?.tomorrow().map_err(|_| DATE)?)? - 1
+        end_of_day(parse(before)?, zone)?
     };
-    (start <= end).then_some((start, end)).ok_or(ORDER)
+    (start <= end).then_some((start, end)).ok_or(DateOrder)
 }
 
 // Match the binary units shown on file rows. Use integer arithmetic so even
 // large values keep strict comparisons and fractional bytes round inward.
-fn size(input: &str, filter: &mut AttachmentFilter) -> Result<(), &'static str> {
+fn size(input: &str, filter: &mut AttachmentFilter) -> Result<(), SearchError> {
     let amount = input.trim_start_matches(['<', '>', '=']);
-    let op = input.strip_suffix(amount).ok_or(SIZE)?;
+    let op = input.strip_suffix(amount).ok_or(InvalidSize)?;
     let number = amount.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let unit: u128 = match amount
         .strip_prefix(number)
-        .ok_or(SIZE)?
+        .ok_or(InvalidSize)?
         .to_ascii_lowercase()
         .as_str()
     {
@@ -253,7 +277,7 @@ fn size(input: &str, filter: &mut AttachmentFilter) -> Result<(), &'static str> 
         "kb" | "kib" => 1 << 10,
         "mb" | "mib" => 1 << 20,
         "gb" | "gib" => 1 << 30,
-        _ => return Err(SIZE),
+        _ => return Err(InvalidSize),
     };
     let (whole, decimal) = number.split_once('.').unwrap_or((number, ""));
     if whole.is_empty()
@@ -264,29 +288,29 @@ fn size(input: &str, filter: &mut AttachmentFilter) -> Result<(), &'static str> 
             .chain(decimal.bytes())
             .all(|b| b.is_ascii_digit())
     {
-        return Err(SIZE);
+        return Err(InvalidSize);
     }
-    let scale = 10_u128.pow(u32::try_from(decimal.len()).map_err(|_| SIZE)?);
-    let whole = whole.parse::<u64>().map_err(|_| SIZE)?;
+    let scale = 10_u128.pow(u32::try_from(decimal.len()).map_err(|_| InvalidSize)?);
+    let whole = whole.parse::<u64>().map_err(|_| InvalidSize)?;
     let fraction = if decimal.is_empty() {
         0
     } else {
-        decimal.parse::<u128>().map_err(|_| SIZE)?
+        decimal.parse::<u128>().map_err(|_| InvalidSize)?
     };
     let bytes = (u128::from(whole) * scale + fraction) * unit;
-    let floor = u64::try_from(bytes / scale).map_err(|_| SIZE)?;
-    let ceil = u64::try_from(bytes.div_ceil(scale)).map_err(|_| SIZE)?;
+    let floor = u64::try_from(bytes / scale).map_err(|_| InvalidSize)?;
+    let ceil = u64::try_from(bytes.div_ceil(scale)).map_err(|_| InvalidSize)?;
     let (min, max) = match op {
-        ">" => (Some(floor.checked_add(1).ok_or(SIZE)?), None),
+        ">" => (Some(floor.checked_add(1).ok_or(InvalidSize)?), None),
         ">=" => (Some(ceil), None),
-        "<" => (None, Some(ceil.checked_sub(1).ok_or(SIZE)?)),
+        "<" => (None, Some(ceil.checked_sub(1).ok_or(InvalidSize)?)),
         "<=" => (None, Some(floor)),
         "" | "=" if floor == ceil => (Some(floor), Some(floor)),
-        _ => return Err(SIZE),
+        _ => return Err(InvalidSize),
     };
     if (min.is_some() && filter.min_size.is_some()) || (max.is_some() && filter.max_size.is_some())
     {
-        return Err(DUPLICATE);
+        return Err(Duplicate);
     }
     filter.min_size = min.or(filter.min_size);
     filter.max_size = max.or(filter.max_size);

@@ -11,6 +11,7 @@
 
 mod attachment_actions;
 mod attachment_preview;
+mod attachment_search;
 mod attachment_security;
 mod attachment_transfer;
 mod backend;

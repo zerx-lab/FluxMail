@@ -383,8 +383,7 @@ impl Engine {
                     && !storage.part_cached(id, part)?
                     && storage.body_len(id)?.is_some_and(|len| len >= 1024 * 1024)
                 {
-                    storage.set_message_part(id, part, data.clone())?;
-                    storage.prune_parts(self.shared.options.part_cache_bytes)?;
+                    storage.cache_part(id, part, data)?;
                 }
                 return Ok(reply);
             }

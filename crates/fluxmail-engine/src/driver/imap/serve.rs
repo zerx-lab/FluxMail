@@ -489,8 +489,7 @@ fn fetch_part(
         .ok_or(Error::MessageGone(id))?;
     let mut storage = ctx.lock()?;
     if storage.attachment_generation(id)? == Some(generation) {
-        storage.set_message_part(id, part, data.clone())?;
-        storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
+        storage.cache_part(id, part, &data)?;
     }
     Ok(data)
 }

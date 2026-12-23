@@ -36,6 +36,12 @@ pub(crate) type SharedBackend = Rc<dyn Backend>;
 /// The futures own what they need (they do not borrow the backend), so a task
 /// may outlive the call that made it.
 pub(crate) trait Backend {
+    /// Supports the incremental attachment protocol, including notifications
+    /// for cache mutations. Older backends require store-side observation.
+    fn attachment_updates(&self) -> bool {
+        false
+    }
+
     /// Reads state. Exactly one [`Response`] variant answers each [`Query`].
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>>;
 

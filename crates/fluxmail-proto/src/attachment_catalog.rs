@@ -3,6 +3,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AccountId, Attachment, AttachmentGroup, MessageId, MessageSummary, PartId};
 
+/// Maximum payload of one sequential staging write (before JSON base64).
+pub const ATTACHMENT_CHUNK_BYTES: usize = 256 * 1024;
+
+/// A summary of the actual sealed copy, never a digest supplied by the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedProbe {
+    pub size: u64,
+    /// The first 512 bytes, or the entire file when shorter.
+    pub prefix: crate::Bytes,
+    /// Lowercase hexadecimal SHA-256 of the entire file.
+    pub sha256: String,
+}
+
+/// Only source changes require an index scan. All other changes invalidate
+/// result pages, including pages outside the account which caused eviction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentChange {
+    Catalog,
+    Availability,
+    Retention,
+    RecentUsage,
+    /// Older engines did not distinguish retention from recent use.
+    Results,
+}
+
 /// A specific file in the MIME tree shown to the user. Part numbers alone
 /// can be reused after a local message is replaced.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

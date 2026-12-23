@@ -9,15 +9,15 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AttachmentContent, AttachmentRef, Bytes, Draft, MessageId, NewAttachment, PartId, Query,
-    Response,
+    ATTACHMENT_CHUNK_BYTES, AttachmentContent, AttachmentRef, Bytes, Draft, MessageId,
+    NewAttachment, PartId, Query, Response,
 };
 use nsh_core::{element::blocking, prelude::*};
 
 use super::{AttachedFile, AttachmentOrigin, ComposeFields, ComposeSession, Issue};
 use crate::{
     attachment_security::PolicyDecision,
-    attachment_transfer::{ImportTarget, Imported, inspect},
+    attachment_transfer::{ImportTarget, Imported, inspect, inspect_staged},
     extensions::Extensions,
     nav::{ComposeRequest, Tab},
     store::{ComposeSender, StagedFile, Store},
@@ -215,7 +215,7 @@ pub(super) async fn confirm_sender(store: Store, next: &ComposeSender, sources: 
 fn read_snapshot(mut reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
     let len = usize::try_from(length).map_err(io::Error::other)?;
     let mut bytes = Vec::new();
-    // The complete snapshot is required by the outgoing security inspectors.
+    // Small files and legacy backends still need a complete snapshot.
     // Never initialize a file-sized buffer on the strength of metadata: an
     // empty or truncated source can still advertise a huge original length.
     bytes
@@ -231,7 +231,13 @@ fn read_snapshot(mut reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_local(path: &Path) -> io::Result<Vec<u8>> {
+#[derive(Debug)]
+enum LocalRead {
+    Snapshot(Vec<u8>),
+    Stream(File, u64),
+}
+
+fn read_local(path: &Path, streaming: bool) -> io::Result<LocalRead> {
     // Opening a FIFO can block even before the first read. Check the path
     // first, but only trust the open handle for file type, size and contents.
     if !path.metadata()?.is_file() {
@@ -242,11 +248,54 @@ fn read_local(path: &Path) -> io::Result<Vec<u8>> {
     if !metadata.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
+    if streaming && usize::try_from(metadata.len()).unwrap_or(usize::MAX) > INLINE_BYTES {
+        return Ok(LocalRead::Stream(file, metadata.len()));
+    }
     let bytes = read_snapshot(&file, metadata.len())?;
     if file.metadata()?.len() != metadata.len() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
-    Ok(bytes)
+    Ok(LocalRead::Snapshot(bytes))
+}
+
+/// Keep the original handle across worker calls. Never read ahead of a
+/// successful Append, even when the consumer cancels a slow import.
+fn read_chunk(mut file: File, remaining: u64, size: u64) -> io::Result<(File, Vec<u8>)> {
+    let count = usize::try_from(remaining)
+        .unwrap_or(usize::MAX)
+        .min(ATTACHMENT_CHUNK_BYTES);
+    let mut bytes = vec![0; count];
+    file.read_exact(&mut bytes)?;
+    if u64::try_from(count) == Ok(remaining)
+        && (file.read(&mut [0])? != 0 || file.metadata()?.len() != size)
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    Ok((file, bytes))
+}
+
+async fn stage_local(
+    mut file: File,
+    size: u64,
+    store: Store,
+    name: &str,
+) -> Result<StagedFile, Issue> {
+    let failed = |_| Issue::AttachmentStageFailed(name.to_owned().into());
+    let read_failed = || Issue::AttachmentReadFailed(name.to_owned().into());
+    let mut stage = store.begin_attachment_stage(size).await.map_err(failed)?;
+    let mut offset = 0;
+    while offset < size {
+        let (handle, bytes) = blocking(move || read_chunk(file, size - offset, size))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(read_failed)?;
+        file = handle;
+        let count = u64::try_from(bytes.len()).map_err(|_| read_failed())?;
+        stage.append(offset, bytes).await.map_err(failed)?;
+        offset += count;
+    }
+    stage.finish().await.map_err(failed)
 }
 
 pub(super) async fn read_import(
@@ -258,7 +307,8 @@ pub(super) async fn read_import(
         || nsh_core::t!("mail.reader.attachment_unnamed"),
         str::to_owned,
     );
-    let bytes = blocking(move || read_local(&path))
+    let streaming = store.attachment_streaming();
+    let input = blocking(move || read_local(&path, streaming))
         .await
         .ok()
         .and_then(Result::ok)
@@ -269,7 +319,21 @@ pub(super) async fn read_import(
         content_id: None,
         content: AttachmentContent::Bytes(Bytes(Vec::new())),
     };
-    let (decision, bytes) = inspect(&file, bytes, extensions).await;
+    let (decision, lease) = match input {
+        LocalRead::Snapshot(bytes) => {
+            let (decision, bytes) = inspect(&file, bytes, extensions).await;
+            file.content = AttachmentContent::Bytes(Bytes(bytes));
+            (decision, None)
+        }
+        LocalRead::Stream(handle, size) => {
+            let lease = stage_local(handle, size, store, &file.name).await?;
+            file.content = lease.content();
+            let decision = inspect_staged(&file, store, extensions, std::slice::from_ref(&lease))
+                .await
+                .ok_or_else(|| Issue::AttachmentReadFailed(file.name.clone().into()))?;
+            (decision, Some(lease))
+        }
+    };
     match decision {
         PolicyDecision::Deny => return Err(Issue::AttachmentImportBlocked(file.name.into())),
         PolicyDecision::Confirm | PolicyDecision::Warn => {
@@ -279,16 +343,18 @@ pub(super) async fn read_import(
         }
         PolicyDecision::Allow => {}
     }
-    if bytes.len() <= INLINE_BYTES {
-        file.content = AttachmentContent::Bytes(Bytes(bytes));
-        return Ok((file, None));
+    // Only a legacy backend can return a large unstaged snapshot.
+    if let AttachmentContent::Bytes(bytes) = &mut file.content
+        && bytes.0.len() > INLINE_BYTES
+    {
+        let lease = store
+            .stage_attachment(std::mem::take(&mut bytes.0), None)
+            .await
+            .map_err(|_| Issue::AttachmentStageFailed(file.name.clone().into()))?;
+        file.content = lease.content();
+        return Ok((file, Some(lease)));
     }
-    let lease = store
-        .stage_attachment(bytes, None)
-        .await
-        .map_err(|_| Issue::AttachmentStageFailed(file.name.clone().into()))?;
-    file.content = lease.content();
-    Ok((file, Some(lease)))
+    Ok((file, lease))
 }
 
 pub(super) fn apply_imports(
@@ -332,7 +398,7 @@ async fn confirm_risk(name: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Re-read immutable staged copies sequentially, never their original messages.
+/// Inspect immutable staged copies sequentially, never their original messages.
 /// Both ordinary and scheduled sends must run the current security policy.
 pub(super) async fn check_outgoing(
     draft: &mut Draft,
@@ -350,19 +416,11 @@ pub(super) async fn check_outgoing(
                 file.content = AttachmentContent::Bytes(Bytes(payload));
                 (decision, None)
             }
-            AttachmentContent::Staged { token, size, .. } => {
-                let result = store
-                    .query_raw(Query::StagedAttachment {
-                        token: token.clone(),
-                    })
-                    .await;
-                let Ok(Response::StagedAttachment(bytes)) = result else {
-                    return Err(Issue::AttachmentReadFailed(file.name.clone().into()));
-                };
-                if u64::try_from(bytes.0.len()) != Ok(*size) {
-                    return Err(Issue::AttachmentReadFailed(file.name.clone().into()));
-                }
-                (inspect(file, bytes.0, extensions).await.0, None)
+            AttachmentContent::Staged { .. } => {
+                let decision = inspect_staged(file, store, extensions, leases)
+                    .await
+                    .ok_or_else(|| Issue::AttachmentReadFailed(file.name.clone().into()))?;
+                (decision, None)
             }
             AttachmentContent::Part { message, part } => {
                 let bytes = store
@@ -468,11 +526,128 @@ mod tests {
         assert!(read_snapshot(io::empty(), 0).unwrap().is_empty());
     }
 
+    #[test]
+    fn streaming_uses_one_bounded_chunk_and_rejects_late_length_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let size = u64::try_from(ATTACHMENT_CHUNK_BYTES * 2 + 1).unwrap();
+        let writer = File::create(&path).unwrap();
+        for delta in [-1, 0, 1] {
+            writer.set_len(size).unwrap();
+            let input = read_local(&path, true).unwrap();
+            assert!(matches!(input, LocalRead::Stream(..)));
+            if let LocalRead::Stream(file, expected) = input {
+                let (file, first) = read_chunk(file, expected, expected).unwrap();
+                assert_eq!(first.len(), ATTACHMENT_CHUNK_BYTES);
+                let remaining = expected - u64::try_from(first.len()).unwrap();
+                let (file, second) = read_chunk(file, remaining, expected).unwrap();
+                assert_eq!(second.len(), ATTACHMENT_CHUNK_BYTES);
+                writer
+                    .set_len(size.checked_add_signed(delta).unwrap())
+                    .unwrap();
+                let last = read_chunk(file, 1, expected);
+                match delta {
+                    -1 => assert_eq!(last.unwrap_err().kind(), io::ErrorKind::UnexpectedEof),
+                    0 => assert_eq!(last.unwrap().1, [0]),
+                    _ => assert_eq!(last.unwrap_err().kind(), io::ErrorKind::InvalidData),
+                }
+            }
+        }
+    }
+
+    fn large_payload() -> Vec<u8> {
+        let mut payload = vec![b'x'; 2 * ATTACHMENT_CHUNK_BYTES];
+        payload.extend_from_slice(b"private");
+        payload
+    }
+
+    #[component]
+    fn LargeImport() -> impl IntoElement {
+        use crate::extensions::{AttachmentSecurityInspectorRegistration, ExtensionId};
+
+        let store = Store::start(crate::backend::open_ephemeral);
+        let extensions = Extensions::new();
+        let finished = signal(false);
+        effect(move || {
+            if store.load() != crate::store::Load::Ready {
+                return;
+            }
+            let path = data_dir().unwrap().join("large.txt");
+            spawn(async move {
+                let (mut file, lease) = read_import(path.clone(), store, extensions).await.unwrap();
+                let mut leases = vec![lease.unwrap()];
+                let expected = large_payload();
+                let probe = leases.first().unwrap().probe().unwrap();
+                assert_eq!(
+                    probe.sha256,
+                    crate::attachment_security::sha256_hex(&expected)
+                );
+                assert_eq!(probe.prefix.0, expected.split_at(512).0);
+                let mut draft = super::super::new_draft(
+                    fluxmail_proto::ComposeId(1),
+                    fluxmail_proto::AccountId::new(1),
+                );
+                draft.attachments.push(file.clone());
+                assert_eq!(
+                    check_outgoing(&mut draft, store, extensions, &mut leases).await,
+                    Ok(true)
+                );
+                if let AttachmentContent::Staged { size, .. } = &mut file.content {
+                    *size += 1;
+                }
+                assert_eq!(
+                    inspect_staged(&file, store, extensions, &leases).await,
+                    None
+                );
+
+                let token = extensions.register_security_inspector(
+                    AttachmentSecurityInspectorRegistration::new(
+                        ExtensionId::new("test.sealed"),
+                        "Policy",
+                        move |input| {
+                            let matches = !input.is_partial && &*input.bytes == expected.as_slice();
+                            async move {
+                                Ok(fluxmail_proto::AttachmentSecurityReport {
+                                    block_forward: matches,
+                                    ..Default::default()
+                                })
+                            }
+                        },
+                    ),
+                );
+                assert_eq!(
+                    check_outgoing(&mut draft, store, extensions, &mut leases).await,
+                    Err(Issue::AttachmentBlocked)
+                );
+                assert!(matches!(
+                    read_import(path, store, extensions).await,
+                    Err(Issue::AttachmentImportBlocked(_))
+                ));
+                token.unregister();
+                finished.set(true);
+            });
+        });
+        when(finished, || text("Large import checked"))
+    }
+
+    #[test]
+    fn large_local_import_and_resend_give_current_inspectors_the_exact_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("large.txt"), large_payload()).unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(nsh_core::element::Root::of::<
+                LargeImport,
+            >()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("Large import checked").unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_read_refuses_devices_even_when_they_report_zero_length() {
         assert_eq!(
-            read_local(Path::new("/dev/null")).unwrap_err().kind(),
+            read_local(Path::new("/dev/null"), true).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
     }

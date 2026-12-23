@@ -2193,7 +2193,9 @@ fn checkpoint(storage: &mut Locked<'_>, id: OutboxId, phase: &OutboxPhase) -> Re
 /// Storage atomically consumes the links, so a retry cannot undo a clear.
 pub(super) fn finish_attachment_send(storage: &mut Locked<'_>, id: OutboxId) {
     match storage.finish_attachment_send(id) {
-        Ok(true) => storage.publish(Event::AttachmentUsageChanged),
+        Ok(true) => storage.publish(Event::AttachmentChanged {
+            change: fluxmail_proto::AttachmentChange::RecentUsage,
+        }),
         Ok(false) => {}
         Err(_) => log::warn!("could not record sent attachments in recent use"),
     }

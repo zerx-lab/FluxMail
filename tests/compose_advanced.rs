@@ -232,6 +232,42 @@ fn custom_local_schedule_uses_alias_and_can_be_canceled_from_outbox() {
 }
 
 #[test]
+fn scheduled_attachment_uses_the_sealed_chunks_after_the_original_changes() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    let path = dir.path().join("sample.txt");
+    let mut original = vec![b'a'; fluxmail_proto::ATTACHMENT_CHUNK_BYTES];
+    original.extend(std::iter::repeat_n(
+        b'b',
+        fluxmail_proto::ATTACHMENT_CHUNK_BYTES,
+    ));
+    original.extend_from_slice(b"short last chunk");
+    std::fs::write(&path, &original).unwrap();
+    app.on_pick_paths(vec![path.clone()]).unwrap();
+    app.press("role:button[Attach]").unwrap();
+    app.wait_for("role:button[Remove sample.txt]").unwrap();
+    std::fs::write(&path, b"replaced after import").unwrap();
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Sealed attachment").unwrap();
+    app.press(SEND_LATER).unwrap();
+    replace(&mut app, DATE, "2090-01-19 22:17");
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+
+    let db = storage(dir.path());
+    let entries = db.outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    let raw = db
+        .outbox_raw(entries.first().unwrap().item.id)
+        .unwrap()
+        .unwrap();
+    let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let part = mail.attachments().next().unwrap();
+    assert_eq!(part.attachment_name(), Some("sample.txt"));
+    assert_eq!(part.decoded().as_ref(), original);
+}
+
+#[test]
 fn a_failed_outgoing_inspector_stops_the_send_and_preserves_the_draft() {
     let dir = tempdir().unwrap();
     let root = test_root_with_extensions(|extensions| {

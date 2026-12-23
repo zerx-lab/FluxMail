@@ -5,11 +5,14 @@ use fluxmail_proto::{
     Attachment, AttachmentCategory, AttachmentFilter, AttachmentGroup, AttachmentLocation,
     AttachmentMatch, AttachmentOrder, AttachmentResults, MailboxRole, MessageId, PartId,
 };
-use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, TransactionTrait, Value};
+use sea_orm::{DatabaseConnection, QueryResult, TransactionTrait, Value};
 
 use crate::convert::{Refused, encode, role_text};
 use crate::db::{backend, column, query};
 use crate::messages::summaries_of;
+
+#[cfg(test)]
+mod benchmark;
 
 pub(crate) fn attachment_results(
     db: &DatabaseConnection,
@@ -19,7 +22,8 @@ pub(crate) fn attachment_results(
 ) -> Result<AttachmentResults, StorageError> {
     // Keep the summaries and the versioned page in the same read snapshot.
     let tx = db.begin_with_options(Default::default()).map_err(backend)?;
-    let rows = page(&tx, filter, offset, limit)?;
+    let (sql, values) = page_statement(filter, offset, limit)?;
+    let rows = query(&tx, &sql, values)?;
     let stats = rows
         .first()
         .ok_or_else(|| StorageError::backend(Refused("missing attachment revision")))?;
@@ -97,12 +101,11 @@ fn attachment(row: &QueryResult) -> Result<Attachment, StorageError> {
     })
 }
 
-fn page(
-    db: &impl ConnectionTrait,
+fn page_statement(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
-) -> Result<Vec<QueryResult>, StorageError> {
+) -> Result<(String, Vec<Value>), StorageError> {
     // Number the bindings so the same predicates can both select groups and
     // mark their matching files without duplicating the search text.
     let mut values = Vec::new();
@@ -246,7 +249,7 @@ fn page(
             )"
         )
     };
-    query(db, &format!(
+    let sql = format!(
         "WITH {terms} {hits},
          page AS (
              SELECT * FROM hits p ORDER BY {order} LIMIT {take} OFFSET {skip}
@@ -269,5 +272,6 @@ fn page(
          {history}
          LEFT JOIN attachment_pins pin ON pin.message_id = c.message_id AND pin.part = c.part
          ORDER BY {order}, f.ordinal"
-    ), values)
+    );
+    Ok((sql, values))
 }
