@@ -30,10 +30,9 @@ use nsh_core::{JsonValue, prelude::*};
 use crate::{
     backend,
     extensions::{
-        ActivityPlacement, AttachmentInspectionInput, AttachmentSecurityInspectorRegistration,
-        CommandRegistration, ExtensionId, ExtensionToken, Extensions, SettingsSectionRegistration,
-        SlotContext, SlotId, SurfaceId, TranslationOutcome, TranslationPayload,
-        TranslatorRegistration, WorkspaceRegistration, ensure_extensions,
+        ActivityPlacement, CommandRegistration, ExtensionId, ExtensionToken, Extensions,
+        SettingsSectionRegistration, SlotContext, SlotId, SurfaceId, TranslationOutcome,
+        TranslationPayload, TranslatorRegistration, WorkspaceRegistration, ensure_extensions,
     },
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     pages,
@@ -42,6 +41,8 @@ use crate::{
     },
     ui::{self, Icon},
 };
+
+mod inspection;
 
 type JsEventListenerList = Rc<RefCell<Vec<(u64, Callback<JsonValue>)>>>;
 
@@ -61,10 +62,6 @@ thread_local! {
     static NEXT_TRANSLATION_REQUEST_ID: Cell<u64> = const { Cell::new(1) };
     static PENDING_TRANSLATIONS: RefCell<
         HashMap<u64, async_channel::Sender<Result<TranslationOutcome, String>>>,
-    > = RefCell::new(HashMap::new());
-    static NEXT_SECURITY_REQUEST_ID: Cell<u64> = const { Cell::new(1) };
-    static PENDING_SECURITY_INSPECTIONS: RefCell<
-        HashMap<u64, async_channel::Sender<Result<fluxmail_proto::AttachmentSecurityReport, String>>>,
     > = RefCell::new(HashMap::new());
 }
 /// Registers `(store, nav, prefs, extensions)` as the active host on this engine
@@ -740,49 +737,9 @@ pub fn AttachmentSecurityInspectorExt(
         let id = ExtensionId::new(id_str.as_ref());
         let label = props.label.get();
         let order = props.order.get();
-        let inspector_key = id_str.to_string();
-        let reg = AttachmentSecurityInspectorRegistration::new(
-            id,
-            label,
-            move |input: AttachmentInspectionInput| {
-                let inspector = inspector_key.clone();
-                async move {
-                    let request_id = NEXT_SECURITY_REQUEST_ID.with(|cell| {
-                        let current = cell.get();
-                        cell.set(current.saturating_add(1));
-                        current
-                    });
-                    let (tx, rx) = async_channel::bounded(1);
-                    PENDING_SECURITY_INSPECTIONS.with(|map| {
-                        map.borrow_mut().insert(request_id, tx);
-                    });
-                    let event_payload = serde_json::json!({
-                        "requestId": request_id,
-                        "inspector": inspector,
-                        "messageId": input.message_id,
-                        "part": input.part.as_ref(),
-                        "name": input.name.as_deref(),
-                        "declaredMime": input.declared_mime.as_ref(),
-                        "detectedMime": input.detected_mime.as_deref(),
-                        "sha256": input.sha256.as_deref(),
-                        "size": input.size,
-                        "isPartial": input.is_partial,
-                        "action": input.action,
-                    });
-                    scope.emit(AttachmentSecurityInspectorExtEvent::Inspect(event_payload));
-                    let result = rx
-                        .recv()
-                        .await
-                        .unwrap_or_else(|_| Err("security inspector did not respond".to_owned()));
-                    PENDING_SECURITY_INSPECTIONS.with(|map| {
-                        map.borrow_mut().remove(&request_id);
-                    });
-                    result
-                }
-            },
-        )
-        .order(order);
-        let next = extensions.register_security_inspector(reg);
+        let next = inspection::register(extensions, id, label, order, move |payload| {
+            scope.emit(AttachmentSecurityInspectorExtEvent::Inspect(payload));
+        });
         *slot_for_effect.borrow_mut() = Some(next);
     });
     cleanup(move || {
@@ -814,13 +771,16 @@ fn bridge_query(query: JsonValue) -> Result<ProtoQuery, String> {
     let parsed =
         serde_json::from_value(query).map_err(|err| format!("invalid Query JSON: {err}"))?;
     match parsed {
-        // Raw callbacks have no lease owner to collect unfinished writers
-        // if JS reloads or is disposed before the reply arrives.
-        ProtoQuery::BeginAttachmentStage { .. }
+        // Reject before dispatch: if JS reloads before the reply, no owner
+        // can release the anonymous file or cancel the retention operation.
+        // Native editors acquire both through the store's lease broker.
+        ProtoQuery::StageAttachment { .. }
+        | ProtoQuery::BeginAttachmentRetention
+        | ProtoQuery::BeginAttachmentStage { .. }
         | ProtoQuery::AppendAttachmentStage { .. }
         | ProtoQuery::FinishAttachmentStage { .. }
         | ProtoQuery::StagedAttachmentProbe { .. } => {
-            Err("incremental attachment staging requires a native editor session".to_owned())
+            Err("attachment leases require a native session".to_owned())
         }
         other => Ok(other),
     }
@@ -831,10 +791,14 @@ mod attachment_bridge_tests {
     use super::*;
 
     #[test]
-    fn reloading_extensions_cannot_abandon_an_incremental_file() {
+    fn raw_queries_cannot_acquire_attachment_leases_before_js_disposal() {
         use fluxmail_proto::Bytes;
         let token = "stage".to_owned();
         for query in [
+            ProtoQuery::StageAttachment {
+                bytes: Bytes(vec![3]),
+            },
+            ProtoQuery::BeginAttachmentRetention,
             ProtoQuery::BeginAttachmentStage { size: 1 },
             ProtoQuery::AppendAttachmentStage {
                 token: token.clone(),
@@ -848,12 +812,14 @@ mod attachment_bridge_tests {
         ] {
             assert!(bridge_query(serde_json::to_value(query).unwrap()).is_err());
         }
-        let legacy = ProtoQuery::StageAttachment {
-            bytes: Bytes(vec![3]),
+        let read = ProtoQuery::Attachment {
+            message: fluxmail_proto::MessageId::new(1),
+            part: fluxmail_proto::PartId("2".into()),
+            range: Some((0, 128)),
         };
         assert_eq!(
-            bridge_query(serde_json::to_value(&legacy).unwrap()).unwrap(),
-            legacy
+            bridge_query(serde_json::to_value(&read).unwrap()).unwrap(),
+            read
         );
     }
 
@@ -1170,10 +1136,7 @@ impl ExtensionHost {
     ) -> Result<(), String> {
         let parsed: fluxmail_proto::AttachmentSecurityReport = serde_json::from_value(report)
             .map_err(|err| format!("invalid AttachmentSecurityReport JSON: {err}"))?;
-        let sender = PENDING_SECURITY_INSPECTIONS.with(|map| map.borrow_mut().remove(&request_id));
-        if let Some(tx) = sender {
-            tx.try_send(Ok(parsed)).ok();
-        }
+        inspection::finish(request_id, Ok(parsed));
         Ok(())
     }
 
@@ -1182,10 +1145,7 @@ impl ExtensionHost {
         request_id: u64,
         message: SharedString,
     ) -> Result<(), String> {
-        let sender = PENDING_SECURITY_INSPECTIONS.with(|map| map.borrow_mut().remove(&request_id));
-        if let Some(tx) = sender {
-            tx.try_send(Err(message.to_string())).ok();
-        }
+        inspection::finish(request_id, Err(message.to_string()));
         Ok(())
     }
 

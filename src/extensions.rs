@@ -928,6 +928,21 @@ impl Drop for ExtensionToken {
     }
 }
 
+// Only the registry owns the lifetime of a mounted inspector. Snapshots taken
+// for async scans must not keep a removed component alive.
+struct RegisteredInspector {
+    registration: AttachmentSecurityInspectorRegistration,
+    on_remove: Option<Box<dyn FnOnce()>>,
+}
+
+impl Drop for RegisteredInspector {
+    fn drop(&mut self) {
+        if let Some(remove) = self.on_remove.take() {
+            remove();
+        }
+    }
+}
+
 struct RegistryTable {
     next_reg_id: u64,
     slots: HashMap<SlotId, Vec<SlotEntry>>,
@@ -936,7 +951,7 @@ struct RegistryTable {
     settings: Vec<SettingsSectionRegistration>,
     commands: Vec<CommandRegistration>,
     translators: Vec<TranslatorRegistration>,
-    security_inspectors: Vec<AttachmentSecurityInspectorRegistration>,
+    security_inspectors: Vec<RegisteredInspector>,
     attachment_viewers: Vec<AttachmentViewerRegistration>,
     notify_tx: async_channel::Sender<()>,
 }
@@ -1084,7 +1099,7 @@ impl Extensions {
             let before_sec_insp = table.security_inspectors.len();
             table
                 .security_inspectors
-                .retain(|entry| entry.reg_id != reg_id);
+                .retain(|entry| entry.registration.reg_id != reg_id);
             removed |= table.security_inspectors.len() != before_sec_insp;
 
             let before_viewers = table.attachment_viewers.len();
@@ -1281,7 +1296,15 @@ impl Extensions {
     /// `id` hot-replaces the prior inspector in place.
     pub fn register_security_inspector(
         self,
+        reg: AttachmentSecurityInspectorRegistration,
+    ) -> ExtensionToken {
+        self.register_scoped_security_inspector(reg, None)
+    }
+
+    pub(crate) fn register_scoped_security_inspector(
+        self,
         mut reg: AttachmentSecurityInspectorRegistration,
+        on_remove: Option<Box<dyn FnOnce()>>,
     ) -> ExtensionToken {
         let reg_id = self
             .with_table_mut(|table| {
@@ -1291,11 +1314,14 @@ impl Extensions {
                 let id = reg.id;
                 table
                     .security_inspectors
-                    .retain(|existing| existing.id != id);
-                table.security_inspectors.push(reg);
+                    .retain(|existing| existing.registration.id != id);
+                table.security_inspectors.push(RegisteredInspector {
+                    registration: reg,
+                    on_remove,
+                });
                 table
                     .security_inspectors
-                    .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.reg_id.cmp(&b.reg_id)));
+                    .sort_by_key(|entry| (entry.registration.order, entry.registration.reg_id));
                 reg_id
             })
             .unwrap_or(0);
@@ -1551,11 +1577,20 @@ impl Extensions {
             .flatten()
     }
 
+    fn inspector_snapshot(self) -> Option<Vec<AttachmentSecurityInspectorRegistration>> {
+        self.with_table(|table| {
+            table
+                .security_inspectors
+                .iter()
+                .map(|entry| entry.registration.clone())
+                .collect()
+        })
+    }
+
     /// Tracked list of registered attachment security inspectors.
     pub fn security_inspectors(self) -> Vec<AttachmentSecurityInspectorRegistration> {
         let _ = self.revision.get();
-        self.with_table(|table| table.security_inspectors.clone())
-            .unwrap_or_default()
+        self.inspector_snapshot().unwrap_or_default()
     }
 
     /// Runs every registered external security inspector over `input` and merges
@@ -1565,9 +1600,7 @@ impl Extensions {
         input: AttachmentInspectionInput,
         mut report: fluxmail_proto::AttachmentSecurityReport,
     ) -> fluxmail_proto::AttachmentSecurityReport {
-        let inspectors = self
-            .with_table(|table| table.security_inspectors.clone())
-            .unwrap_or_default();
+        let inspectors = self.inspector_snapshot().unwrap_or_default();
         for inspector in inspectors {
             match inspector.inspect(input.clone()).await {
                 Ok(extra) => report.merge(extra),
@@ -1596,9 +1629,7 @@ impl Extensions {
         input: AttachmentInspectionInput,
         mut report: fluxmail_proto::AttachmentSecurityReport,
     ) -> Result<fluxmail_proto::AttachmentSecurityReport, ()> {
-        let inspectors = self
-            .with_table(|table| table.security_inspectors.clone())
-            .ok_or(())?;
+        let inspectors = self.inspector_snapshot().ok_or(())?;
         for inspector in inspectors {
             report.merge(inspector.inspect(input.clone()).await.map_err(|_| ())?);
         }

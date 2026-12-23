@@ -401,8 +401,9 @@ fn center(
         // A manual refresh can cross a local calendar boundary.
         refresh.with(|_| ());
         scope.with(|(account, accounts)| {
-            let filter = filters.with(|f| styled::resolve(*account, f).ok())?;
-            Some((accounts.clone(), filter))
+            filters
+                .with(|f| styled::resolve(*account, f))
+                .map(|filter| (accounts.clone(), filter))
         })
     });
     let visible = move || picker || !nav.has_account_rail() || nav.active() == Tab::Attachments;
@@ -471,7 +472,7 @@ fn center(
     });
     let prior = stored(None::<Question>);
     let results = resource(
-        move || Some((question.get(), center.request.get())),
+        move || Some((question.get().ok(), center.request.get())),
         move |(question, (_, more)), _| {
             let (changed, typing) = prior.with(|old| {
                 (
@@ -538,7 +539,7 @@ fn center(
         }
     });
     let _pending = resource(
-        move || Some((center.pending.get()?, question.get()?)),
+        move || Some((center.pending.get()?, question.get().ok()?)),
         move |(operation, question), _| async move {
             center.select_failed.set(false);
             let result = match operation {
@@ -593,7 +594,11 @@ fn center(
         }
     });
     let stale = computed(move || {
-        display.with(|d| question.with(|asked| d.question.is_some() && d.question != *asked))
+        display.with(|d| {
+            d.question
+                .as_ref()
+                .is_some_and(|shown| question.with(|asked| asked.as_ref().ok() != Some(shown)))
+        })
     });
     let act = move |action| {
         let ignored = match action {
@@ -665,7 +670,7 @@ fn center(
             || (results.with_error(|e| e.is_some()) && !results.loading())
     });
     let nothing = computed(move || {
-        if question.with(Option::is_none) {
+        if question.with(Result::is_err) {
             return Blank::Invalid;
         }
         if failed.get() {
@@ -707,13 +712,15 @@ fn center(
         .child(styled::toolbar(
             filters, count, act, search, cursor, controls,
         ))
-        .child(styled::advanced(filters, act, advanced_open))
+        .child(styled::advanced(filters, act, advanced_open, move || {
+            question.with(|q| q.as_ref().err().copied())
+        }))
         .child(if picker {
             extensions::picker_toolbar()
         } else {
             extensions::attachment_toolbar(
                 account,
-                move || question.with(|q| q.as_ref().map(|(_, filter)| filter.clone())),
+                move || question.with(|q| q.as_ref().ok().map(|(_, filter)| filter.clone())),
                 status.selected,
                 controls.selected_bytes,
                 // Refresh must be available after an initial load failure,

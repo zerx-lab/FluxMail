@@ -823,6 +823,29 @@ fn passes_over_all_pages_start_again_when_mail_arrives_between_them() {
 }
 
 #[test]
+fn refreshing_today_after_midnight_explains_an_expired_end_date() {
+    let mut app = center(&[(1, &["quote.txt"])]).unwrap();
+    let conflict = "Dates don’t overlap the selected period. Choose All time or change the dates.";
+    app.press("role:button[Date range: All time]").unwrap();
+    app.press("role:menuitemradio[Today]").unwrap();
+    app.type_text("id:attachment-search", "before:1970-01-01")
+        .unwrap();
+    app.run_for(SEARCH).unwrap();
+    app.wait_for(&preview("quote.txt")).unwrap();
+    assert!(!app.shows(conflict));
+
+    app.fast_forward(Duration::from_secs(86_400)).unwrap();
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for(conflict).unwrap();
+    app.wait_for_gone(&preview("quote.txt"), GONE).unwrap();
+
+    app.press("role:button[Date range: Today]").unwrap();
+    app.press("role:menuitemradio[All time]").unwrap();
+    app.wait_for(&preview("quote.txt")).unwrap();
+    assert!(!app.shows(conflict));
+}
+
+#[test]
 fn a_search_keeps_the_old_rows_until_the_new_ones_are_here() {
     let mut app = center(&[(2, &["plan.txt"]), (1, &["quote.txt"])]).unwrap();
     app.type_text("id:attachment-search", "quote").unwrap();

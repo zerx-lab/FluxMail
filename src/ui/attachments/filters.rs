@@ -118,22 +118,12 @@ pub(crate) fn advanced(
     filters: Signal<Filters>,
     act: impl Fn(Action) + Copy + 'static,
     open: Signal<bool>,
+    error: impl Fn() -> Option<&'static str> + 'static,
 ) -> impl IntoElement {
     let summary = computed(move || {
-        filters.with(|f| -> Result<_, &'static str> {
-            let terms = Terms::parse(&f.query).map_err(error_key)?;
-            Ok((
-                terms.count(),
-                terms.local,
-                resolve_terms(terms, f.period).err(),
-            ))
-        })
+        filters.with(|f| Terms::parse(&f.query).map(|terms| (terms.count(), terms.local)))
     });
     let malformed = move || summary.with(Result::is_err);
-    let error = move || match summary.get() {
-        Ok((_, _, error)) => error,
-        Err(error) => Some(error),
-    };
     let buttons = view()
         .flex_row()
         .flex_wrap()
@@ -149,7 +139,7 @@ pub(crate) fn advanced(
             .map(move |(id, key, recent, local)| {
                 let active = move || {
                     let used = filters.with(|f| f.recent);
-                    let offline = summary.get().is_ok_and(|(_, local, _)| local);
+                    let offline = summary.get().is_ok_and(|(_, local)| local);
                     if recent {
                         used
                     } else if local {
@@ -171,7 +161,7 @@ pub(crate) fn advanced(
         .child(
             sized_button(Variant::Outline, ButtonSize::Sm, move || {
                 match summary.get() {
-                    Ok((count, _, _)) if count != 0 => {
+                    Ok((count, _)) if count != 0 => {
                         nsh_core::t!("attachment_filter.count", count = count)
                     }
                     _ => nsh_core::t!("attachment_filter.title"),

@@ -34,4 +34,3 @@ END;
 CREATE TRIGGER attachment_pin_delete AFTER DELETE ON message_parts BEGIN
     DELETE FROM attachment_pins WHERE message_id = OLD.message_id AND part = OLD.part;
 END;
-
