@@ -1,0 +1,7 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "react", "jsx-a11y", "import", "unicorn"],
+  "categories": { "correctness": "error", "suspicious": "error", "perf": "error" },
+  "rules": { "react/react-in-jsx-scope": "off", "import/no-unassigned-import": "off" },
+  "ignorePatterns": ["src/routeTree.gen.ts", ".output", ".nitro", "dist"]
+}

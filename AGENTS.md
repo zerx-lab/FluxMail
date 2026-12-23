@@ -61,6 +61,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 - `.config/nextest.toml`、`.cargo/config.toml`、`clippy.toml`:测试与 lint 配置。
 - `.nsh/`(gitignore,生成物):runner 源码、打包产物、TSX 类型声明。勿手改。
 - `assets/`:图标源文件与构建脚本。
+- `website/`:官网,独立的 Bun 工程(Vite + TanStack Start + Tailwind),不属于 Cargo workspace,也不参与 `nsh check`。命令在该目录运行:`bun run dev`、`bun run check`、`bun run build`。文案只写已落地的功能,页面内容在 `src/content/`;图片由 `bun run assets` 从 `assets/` 生成。
 
 ## Development Commands
 

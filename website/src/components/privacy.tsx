@@ -1,0 +1,59 @@
+import { useEffect, useRef, useState } from "react";
+import { securityPoints } from "~/content/features";
+import { ButtonLink } from "./button-link";
+import { MorphCanvas, MotionToggle } from "./particle-canvas";
+
+/** Particles that regroup into the point being read. */
+export function Privacy() {
+  const steps = useRef<HTMLOListElement>(null);
+  const [active, setActive] = useState(0);
+
+  useEffect(() => {
+    // Only a band across the middle of the screen counts, so one step is active at a time.
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) setActive(Number((entry.target as HTMLElement).dataset.step));
+        }
+      },
+      { rootMargin: "-50% 0px -49% 0px" },
+    );
+    for (const step of steps.current?.children ?? []) observer.observe(step);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <section aria-labelledby="privacy" className="night relative bg-paper text-ink">
+      {/* A grid only on wide screens: inside a grid row of its own the canvas could not stick. */}
+      <div className="shell lg:grid lg:grid-cols-2 lg:gap-16">
+        <div className="sticky top-16 z-10 h-[38svh] bg-paper lg:order-2 lg:h-[calc(100svh-4rem)]">
+          <MorphCanvas shape={(securityPoints[active] ?? securityPoints[0]).shape} />
+          <MotionToggle className="absolute right-0 bottom-4 lg:bottom-8" />
+        </div>
+        <div className="relative pb-20 lg:pb-0">
+          <h2 id="privacy" className="pt-16 text-title lg:pt-32">
+            你的信，只给你看
+          </h2>
+          <ol ref={steps}>
+            {securityPoints.map(({ shape, title, text }, index) => (
+              <li
+                key={shape}
+                data-step={index}
+                data-active={index === active || undefined}
+                className="step flex min-h-[52svh] flex-col justify-center lg:min-h-[78svh]"
+              >
+                <h3 className="text-2xl leading-snug md:text-3xl">{title}</h3>
+                <p className="mt-4 max-w-md text-lg text-muted">{text}</p>
+              </li>
+            ))}
+          </ol>
+          <div className="lg:pb-32">
+            <ButtonLink to="/security" look="quiet">
+              了解隐私与安全
+            </ButtonLink>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

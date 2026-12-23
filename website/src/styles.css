@@ -1,0 +1,314 @@
+@import "tailwindcss";
+
+/* The palette of the app (theme.json), so the site and the product look like one thing.
+   Particle scenes read --muted, --ink and --accent: keep those as #rrggbb. */
+:root {
+  color-scheme: light dark;
+  --paper: #f7f8fa;
+  --card: #ffffff;
+  --sunken: #eef0f4;
+  --ink: #17181c;
+  --muted: #5b5f69;
+  --line: #1717231a;
+  --accent: #2563eb;
+  --accent-strong: #1d4fd0;
+  --on-accent: #ffffff;
+  --wash: #edf3ff;
+  --shadow: 0 1px 2px #1018280a, 0 24px 60px -18px #1b2b5a33;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #0e0f12;
+    --card: #16171b;
+    --sunken: #1c1d22;
+    --ink: #f2f2f4;
+    --muted: #aaaab4;
+    --line: #ffffff1c;
+    --accent: #6b97ff;
+    --accent-strong: #8aadff;
+    --on-accent: #0b0f18;
+    --wash: #1a2440;
+    --shadow: 0 1px 2px #00000066, 0 24px 60px -18px #000000b3;
+  }
+}
+
+/* The privacy scene is a night scene in both appearances.
+   Redefine every color of :root here: a missing one falls back to the light page. */
+.night {
+  color-scheme: dark;
+  --paper: #0b0d14;
+  --card: #141722;
+  --sunken: #1f2433;
+  --ink: #f2f4fa;
+  --muted: #a7adbd;
+  --line: #ffffff1f;
+  --accent: #6b97ff;
+  --accent-strong: #8aadff;
+  --wash: #1a2440;
+  --shadow: 0 1px 2px #00000066, 0 24px 60px -18px #000000b3;
+  --on-accent: #0b0f18;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-card: var(--card);
+  --color-sunken: var(--sunken);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-on-accent: var(--on-accent);
+  --color-wash: var(--wash);
+  --shadow-window: var(--shadow);
+}
+
+@theme {
+  /* System fonts only: Chinese web fonts weigh megabytes and delay the first paint. */
+  --font-sans:
+    system-ui, -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI",
+    "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+  --text-display: clamp(2.625rem, 1.35rem + 5.4vw, 5.5rem);
+  --text-display--line-height: 1.12;
+  --text-display--letter-spacing: -0.025em;
+  --text-title: clamp(1.875rem, 1.3rem + 2.4vw, 3.25rem);
+  --text-title--line-height: 1.22;
+  --text-title--letter-spacing: -0.015em;
+  --ease-settle: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@layer base {
+  html {
+    scroll-padding-top: 5.5rem;
+    -webkit-text-size-adjust: 100%;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
+  }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    line-height: 1.75;
+    -webkit-font-smoothing: antialiased;
+  }
+  h1,
+  h2,
+  h3 {
+    font-weight: 600;
+    text-wrap: balance;
+  }
+  p,
+  li,
+  dd {
+    text-wrap: pretty;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+  main:focus {
+    outline: none;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@utility shell {
+  width: 100%;
+  max-width: 76rem;
+  margin-inline: auto;
+  padding-inline: clamp(1.25rem, 4vw, 2.5rem);
+}
+
+@utility press {
+  transition:
+    background-color 180ms,
+    border-color 180ms,
+    color 180ms,
+    scale 180ms var(--ease-settle);
+  @media (prefers-reduced-motion: no-preference) {
+    &:active {
+      scale: 0.97;
+    }
+  }
+}
+
+@layer components {
+  .site-header {
+    view-transition-name: site-header;
+  }
+
+  /* The window rises into place. It moves but is never transparent, so it paints at once. */
+  @media (prefers-reduced-motion: no-preference) {
+    .window-rise {
+      animation: window-rise 900ms var(--ease-settle) backwards;
+    }
+    .swap-in {
+      animation: swap-in 240ms var(--ease-settle);
+    }
+  }
+
+  .particles {
+    opacity: 0;
+    transition: opacity 900ms;
+    &[data-ready] {
+      opacity: 1;
+    }
+  }
+
+  /* A row folds away and the ones below close the gap. */
+  .fold {
+    display: grid;
+    grid-template-rows: 1fr;
+    > * {
+      min-height: 0;
+      overflow: hidden;
+    }
+    &[data-gone] {
+      grid-template-rows: 0fr;
+      opacity: 0;
+      visibility: hidden;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        grid-template-rows 320ms var(--ease-settle),
+        opacity 200ms,
+        visibility 320ms;
+    }
+  }
+
+  .step {
+    transition: opacity 400ms;
+    @media (min-width: 64rem) {
+      opacity: 0.4;
+      &[data-active] {
+        opacity: 1;
+      }
+    }
+  }
+
+  .faq {
+    summary {
+      list-style: none;
+      &::-webkit-details-marker {
+        display: none;
+      }
+      &::before {
+        content: "";
+        flex: none;
+        inline-size: 0.5em;
+        block-size: 0.5em;
+        border-right: 2px solid var(--accent);
+        border-bottom: 2px solid var(--accent);
+        rotate: -45deg;
+      }
+    }
+    &[open] summary::before {
+      rotate: 45deg;
+    }
+    &::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+    &:not([open])::details-content {
+      block-size: 0;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      summary::before {
+        transition: rotate 240ms var(--ease-settle);
+      }
+      &::details-content {
+        transition:
+          block-size 300ms var(--ease-settle),
+          content-visibility 300ms;
+        transition-behavior: allow-discrete;
+      }
+    }
+  }
+}
+
+/* Decoration only: without scroll timelines everything is simply in place. */
+@media (prefers-reduced-motion: no-preference) {
+  @supports ((animation-timeline: view()) and (animation-range: entry)) {
+    .reveal {
+      animation: reveal linear backwards;
+      animation-timeline: view();
+      animation-range: entry 0% entry 70%;
+    }
+    .thread-fill {
+      animation: thread linear both;
+      animation-timeline: --day;
+      animation-range: contain 0% contain 100%;
+    }
+    .day {
+      view-timeline: --day;
+    }
+    .fan > * {
+      animation: fan linear both;
+      animation-timeline: view();
+      animation-range: entry 20% cover 45%;
+    }
+  }
+}
+
+@keyframes window-rise {
+  from {
+    translate: 0 3rem;
+    scale: 0.985;
+  }
+}
+@keyframes swap-in {
+  from {
+    opacity: 0;
+    translate: 0 0.5rem;
+  }
+}
+@keyframes reveal {
+  from {
+    opacity: 0;
+    translate: 0 2.25rem;
+  }
+}
+@keyframes thread {
+  from {
+    scale: 1 0;
+  }
+}
+@keyframes fan {
+  from {
+    translate: 0 0;
+    rotate: 0deg;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-old(root) {
+    animation: 140ms ease-in both page-out;
+  }
+  ::view-transition-new(root) {
+    animation: 320ms var(--ease-settle) 80ms both page-in;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+@keyframes page-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes page-in {
+  from {
+    opacity: 0;
+    translate: 0 0.75rem;
+  }
+}
