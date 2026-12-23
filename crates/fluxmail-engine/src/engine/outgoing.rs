@@ -15,6 +15,7 @@ use fluxmail_proto::{
 };
 use mail_parser::html_to_text;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::authentication::receiving_hosts;
@@ -402,6 +403,19 @@ impl Engine {
         self.queue_with_header(draft, replaces, kind, hold, None)
     }
 
+    /// The declared size is not authoritative: never render a partial file.
+    pub(super) fn staged_bytes(
+        &self,
+        token: &str,
+        size: u64,
+    ) -> Result<fluxmail_proto::Bytes, Error> {
+        let bytes = self.staged_attachment(token)?;
+        if usize::try_from(size).ok() != Some(bytes.len()) {
+            return Err(invalid("staged attachment size does not match"));
+        }
+        Ok(bytes)
+    }
+
     fn queue_with_header(
         &self,
         draft: Draft,
@@ -447,6 +461,8 @@ impl Engine {
         };
 
         let mut attachments = Vec::with_capacity(draft.attachments.len());
+        let mut staged = BTreeMap::new();
+        let mut sources = Vec::new();
         // The files taken from a message of a server, by their place among
         // the attachments.
         let mut taken = Vec::new();
@@ -456,6 +472,26 @@ impl Engine {
             }
             let bytes = match file.content {
                 AttachmentContent::Bytes(bytes) => bytes,
+                AttachmentContent::Staged {
+                    token,
+                    size,
+                    source,
+                    expected_sender,
+                } => {
+                    if expected_sender
+                        .as_deref()
+                        .is_some_and(|address| address != identity.address.as_str())
+                    {
+                        return Err(invalid("the confirmed sender has changed"));
+                    }
+                    if sending && let Some(source) = source {
+                        sources.push(source);
+                    }
+                    // Only metadata is needed to order the MIME parts.
+                    // Resolve the payload at the point of serialization.
+                    staged.insert(attachments.len(), (token, size));
+                    fluxmail_proto::Bytes::default()
+                }
                 AttachmentContent::Part { message, part } => {
                     self.attachment(message, part, None)?
                 }
@@ -580,9 +616,20 @@ impl Engine {
         }
         let protected = draft.protection.is_some();
         let mut copies = Vec::new();
+        let resolve = |index: usize| {
+            staged
+                .get(&index)
+                .map(|(token, size)| self.staged_bytes(token, *size))
+                .transpose()
+        };
         let raw = if sending {
-            let rendered =
-                keys::render_copies(&self.shared, draft.account, &outgoing, draft.protection)?;
+            let rendered = keys::render_copies(
+                &self.shared,
+                draft.account,
+                &outgoing,
+                draft.protection,
+                &resolve,
+            )?;
             if !rendered.hidden.is_empty() {
                 let account = configured(&*self.shared.lock()?, draft.account)?;
                 if !account.settings.as_ref().is_some_and(delivers_copies) {
@@ -591,19 +638,32 @@ impl Engine {
             }
             envelope.recipients = rendered.main.recipients;
             for copy in rendered.hidden {
-                copies.extend(copy.recipients.into_iter().map(|recipient| NewCopy {
-                    recipient,
-                    raw: copy.raw.clone(),
-                }));
+                let mut recipients = copy.recipients.into_iter();
+                if let Some(last) = recipients.next_back() {
+                    copies.extend(recipients.map(|recipient| NewCopy {
+                        recipient,
+                        raw: copy.raw.clone(),
+                    }));
+                    copies.push(NewCopy {
+                        recipient: last,
+                        raw: copy.raw,
+                    });
+                }
             }
             rendered.main.raw
         } else {
-            keys::render_draft(&self.shared, draft.account, &outgoing, draft.protection)?
+            keys::render_draft(
+                &self.shared,
+                draft.account,
+                &outgoing,
+                draft.protection,
+                &resolve,
+            )?
         };
         // A message that goes out in the clear carries the files of the one
         // it answers or forwards as they are on that message's server, which
         // can then store the sent copy from its own bytes of them.
-        if sending && !protected {
+        if sending && !protected && !taken.is_empty() {
             let files: Vec<_> = taken
                 .iter()
                 .filter_map(|(at, message, part)| {
@@ -643,6 +703,7 @@ impl Engine {
                 queued_at: date,
             },
             copies,
+            &sources,
         )
         .map(|_| ())
     }
@@ -1005,14 +1066,14 @@ pub(super) fn receipt_pending(storage: &dyn Storage, id: MessageId) -> Result<bo
 /// Puts `new` in the outbox and has the account's worker send it. A message
 /// that goes out ([`OutboxKind::Send`]) is signed with its sender's DKIM key
 /// first, when it has one, and refused when it exceeds the size the account's
-/// SMTP server has announced. Takes the storage lock itself.
+/// submission server has announced. Takes the storage lock itself.
 pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error> {
     enqueue_entry(shared, new).map(|_| ())
 }
 
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
-    enqueue_copies(shared, new, Vec::new())
+    enqueue_copies(shared, new, Vec::new(), &[])
 }
 
 /// As [`enqueue_entry`], with the copies of the recipients the others must
@@ -1021,6 +1082,7 @@ fn enqueue_copies(
     shared: &Arc<Shared>,
     mut new: NewOutbox,
     mut copies: Vec<NewCopy>,
+    sources: &[fluxmail_proto::AttachmentRef],
 ) -> Result<OutboxId, Error> {
     let account = new.account;
     // The message is final here, protection included: sign last.
@@ -1038,10 +1100,12 @@ fn enqueue_copies(
         }
         // A message the server has said it will not take is refused now,
         // not after a round in the outbox.
-        let known = shared
+        let limit = shared
             .submissions
-            .smtp_features(account, shared.clock.now());
-        if let Some(limit) = known.and_then(|features| features.max_size) {
+            .smtp_features(account, shared.clock.now())
+            .and_then(|features| features.max_size)
+            .or_else(|| shared.submissions.store_features(account)?.max_upload);
+        if let Some(limit) = limit {
             let largest = copies
                 .iter()
                 .map(|copy| copy.raw.len())
@@ -1062,6 +1126,15 @@ fn enqueue_copies(
     }
     let receipt_for = new.receipt_for;
     let entry = storage.enqueue_outbox_copies(new, copies)?;
+    // Link under the same lock as enqueue: even a worker already draining
+    // this account cannot claim the message before the links are recorded.
+    if !sources.is_empty()
+        && storage
+            .track_attachment_send(entry.item.id, sources)
+            .is_err()
+    {
+        log::warn!("could not link outgoing attachments to recent use");
+    }
     // At once: the message may have moved, or have another id, by the time
     // the receipt is out.
     if let Some(id) = receipt_for {

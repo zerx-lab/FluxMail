@@ -7,7 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use fluxmail_proto::{Attachment, AttachmentKind, MessageId, PartId, attachment_kind};
+use fluxmail_proto::{
+    Attachment, AttachmentKind, AttachmentLocation, MessageId, PartId, attachment_kind,
+};
 pub(crate) use fluxmail_proto::{AttachmentCategory as Kind, AttachmentOrder as Sort};
 use nsh_base::{ButtonElement, CheckboxElement, button, checkbox, input, theme};
 use nsh_core::{
@@ -18,12 +20,12 @@ use nsh_core::{
 };
 
 use super::{
-    ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, Variant,
+    ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, ModalPlacement, Variant,
     appearance::content_surface,
     button::{column_button, sized_icon_button},
-    check_menu_item, cross_fade, disclosure_chevron, icon,
+    check_menu_item, cross_fade, dialog_body, dialog_header, disclosure_chevron, icon,
     kbd::kbd,
-    list_date, menu_button, progress_bar, settle, sized_button, sized_icon_label_button,
+    list_date, menu_button, modal, progress_bar, settle, sized_button, sized_icon_label_button,
     tokens::{DISABLED_OPACITY, RING_WIDTH, control_height},
     tooltip::tip,
     trailing_menu,
@@ -52,13 +54,15 @@ pub(crate) enum Period {
     Month,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Filters {
-    pub query: String,
-    pub kind: Kind,
-    pub direction: Direction,
-    pub period: Period,
-    pub sort: Sort,
+mod filters;
+pub(crate) use filters::{Filters, advanced, resolve};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Controls {
+    pub picker: bool,
+    pub selecting: Signal<bool>,
+    pub selected_bytes: Memo<u64>,
+    pub retained: Memo<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +72,7 @@ pub(crate) enum Line {
         files: Rc<[Attachment]>,
         index: usize,
         nested: bool,
+        retained: bool,
     },
     More {
         count: usize,
@@ -85,6 +90,7 @@ pub(crate) struct Row {
     pub date: i64,
     pub bytes: u64,
     pub count: usize,
+    pub filtered: bool,
     pub selected: bool,
     pub partial: bool,
     pub collapsed: bool,
@@ -118,6 +124,7 @@ struct Marks {
 /// What the whole list goes by.
 #[derive(Clone, Copy)]
 pub(crate) struct Status {
+    pub controls: Controls,
     pub selected: Memo<usize>,
     pub all: Memo<bool>,
     /// What a batch would save is not settled yet.
@@ -366,6 +373,10 @@ pub(crate) enum Action {
     SelectAll,
     SaveSelected,
     CancelSave,
+    SendSelected,
+    RetainSelected,
+    ReleaseSelected,
+    ClearHistory,
     LoadMore,
     ClearSelection,
     Refresh,
@@ -462,6 +473,7 @@ pub(crate) fn toolbar(
     act: impl Fn(Action) + Copy + 'static,
     search: ElementRef,
     cursor: Cursor,
+    controls: Controls,
 ) -> impl IntoElement {
     let desktop = is_desktop();
     let kinds = view().flex_row().items_center().gap_1().children(
@@ -531,7 +543,20 @@ pub(crate) fn toolbar(
                         .test_id("attachment-refresh")
                         .when(desktop, |b| b.tooltip(tip(refresh, Placement::Bottom)))
                         .on_press(move || act(Action::Refresh)),
-                ),
+                )
+                .child((!desktop && !controls.picker).then(|| {
+                    dynamic(move || {
+                        let selecting = controls.selecting.get();
+                        let (id, key) = if selecting {
+                            ("attachment-cancel-selection", "attachment_list.cancel")
+                        } else {
+                            ("attachment-select-mode", "attachment_list.select")
+                        };
+                        sized_button(Variant::Ghost, ButtonSize::Sm, tr(key))
+                            .test_id(id)
+                            .on_press(move || controls.selecting.set(!selecting))
+                    })
+                })),
         )
         .child(
             view()
@@ -607,7 +632,11 @@ fn selection(
         .indeterminate(partial)
         .accessibility_label(move || Some(SharedString::from(name())))
         .on_change(move |_: &bool| toggle())
-        .w(COMMAND)
+        .w(if is_desktop() {
+            COMMAND
+        } else {
+            control_height()
+        })
         .min_h(ButtonSize::Sm.height())
         .flex_shrink_0()
         .items_center()
@@ -664,28 +693,26 @@ fn sort_column(filters: Signal<Filters>, by_size: bool) -> ButtonElement {
             Sort::Oldest => "attachments.oldest",
         })()
     };
-    column_button(tr(key), move || {
-        filters.with(|f| f.sort == high || f.sort == low)
-    })
-    .test_id(if by_size {
-        "attachment-sort-size"
-    } else {
-        "attachment-sort-date"
-    })
-    .w(width)
-    // The label ends where the figures below it end; the arrow goes
-    // before it.
-    .flex_row_reverse()
-    .justify_start()
-    .accessibility_label(move || Some(SharedString::from(name())))
-    .tooltip(tip(name, Placement::Bottom))
-    .on_press(move || {
-        let order = next();
-        filters.update(|f| f.sort = order);
-    })
-    .child(when(
-        move || filters.with(|f| f.sort == high || f.sort == low),
-        move || {
+    let active = move || filters.with(|f| !f.recent && (f.sort == high || f.sort == low));
+    column_button(tr(key), active)
+        .disabled(move || filters.with(|f| f.recent))
+        .test_id(if by_size {
+            "attachment-sort-size"
+        } else {
+            "attachment-sort-date"
+        })
+        .w(width)
+        // The label ends where the figures below it end; the arrow goes
+        // before it.
+        .flex_row_reverse()
+        .justify_start()
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .tooltip(tip(name, Placement::Bottom))
+        .on_press(move || {
+            let order = next();
+            filters.update(|f| f.sort = order);
+        })
+        .child(when(active, move || {
             dynamic(move || {
                 let glyph = if filters.with(|f| f.sort == high) {
                     Icon::ChevronDown
@@ -694,8 +721,7 @@ fn sort_column(filters: Signal<Filters>, by_size: bool) -> ButtonElement {
                 };
                 icon(glyph, IconSize::Sm).text_color(move || theme().primary)
             })
-        },
-    ))
+        }))
 }
 
 /// What the header shows between the select-all box and the sort columns.
@@ -723,10 +749,20 @@ fn titles() -> View {
 
 fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View {
     let Status {
-        selected, unready, ..
+        selected,
+        controls,
+        busy,
+        unready,
+        ..
     } = status;
+    let (id, key) = if controls.picker {
+        ("attachment-add-selected", "attachment_list.add")
+    } else {
+        ("attachment-send-selected", "attachment_list.compose")
+    };
     view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .ps_2()
@@ -737,28 +773,54 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().primary),
         )
+        .child(muted(move || format_file_size(controls.selected_bytes.get())).tabular_nums())
         .child(
+            sized_button(Variant::Primary, ButtonSize::Sm, tr(key))
+                .test_id(id)
+                .disabled(move || selected.get() == 0 || busy.get())
+                .on_press(move || act(Action::SendSelected)),
+        )
+        .child((!controls.picker).then(|| {
+            dynamic(move || {
+                let release = controls.retained.get();
+                let (id, key) = if release {
+                    ("attachment-release-selected", "attachment_list.release")
+                } else {
+                    ("attachment-retain-selected", "attachment_list.retain")
+                };
+                sized_button(Variant::Outline, ButtonSize::Sm, tr(key))
+                    .test_id(id)
+                    .disabled(move || selected.get() == 0 || busy.get())
+                    .on_press(move || {
+                        act(if release {
+                            Action::ReleaseSelected
+                        } else {
+                            Action::RetainSelected
+                        })
+                    })
+            })
+        }))
+        .child((is_desktop() && !controls.picker).then(|| {
             sized_icon_label_button(
-                Variant::Primary,
+                Variant::Outline,
                 ButtonSize::Sm,
                 Icon::Download,
                 tr("attachments.save_selected"),
             )
             .test_id("attachment-save-selected")
-            // Not while the folder dialog is open: a control that is
-            // disabled loses the focus, and the dialog may be cancelled.
+            // A disabled control would lose focus if the folder dialog is cancelled.
             .disabled(unready)
-            .on_press(move || act(Action::SaveSelected)),
-        )
-        .child(
+            .on_press(move || act(Action::SaveSelected))
+        }))
+        .child(is_desktop().then(|| {
             sized_button(
                 Variant::Ghost,
                 ButtonSize::Sm,
                 tr("attachments.clear_selection"),
             )
             .test_id("attachment-clear-selection")
-            .on_press(move || act(Action::ClearSelection)),
-        )
+            .on_press(move || act(Action::ClearSelection))
+        }))
 }
 
 fn batch_bar(
@@ -836,26 +898,55 @@ pub(crate) fn columns(
         .bg(move || theme().foreground.opacity(0.035))
         .border_b_1()
         .border_color(move || theme().border);
+    let select = move || {
+        selection(
+            "attachment-select-all",
+            tr("attachments.select_all"),
+            move || all.get(),
+            move || selected.get() > 0 && !all.get(),
+            move || act(Action::SelectAll),
+        )
+        .disabled(move || !present.get())
+    };
     if !is_desktop() {
         return head
+            .min_h(control_height())
             .justify_between()
-            .child(title("attachments.filename"))
-            .child(choices(
-                "attachments.sort",
-                &[
-                    (Sort::Newest, "attachments.newest"),
-                    (Sort::Oldest, "attachments.oldest"),
-                    (Sort::Largest, "attachments.largest"),
-                    (Sort::Smallest, "attachments.smallest"),
-                ],
-                move || filters.with(|f| f.sort),
-                move |v| filters.update(|f| f.sort = v),
+            .child(
+                when(
+                    move || status.controls.selecting.get(),
+                    move || {
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .child(select())
+                            .child(selection_bar(status, act).flex_1())
+                    },
+                )
+                .otherwise(move || title("attachments.filename")),
+            )
+            .child(when(
+                move || !filters.with(|f| f.recent),
+                move || {
+                    choices(
+                        "attachments.sort",
+                        &[
+                            (Sort::Newest, "attachments.newest"),
+                            (Sort::Oldest, "attachments.oldest"),
+                            (Sort::Largest, "attachments.largest"),
+                            (Sort::Smallest, "attachments.smallest"),
+                        ],
+                        move || filters.with(|f| f.sort),
+                        move |v| filters.update(|f| f.sort = v),
+                    )
+                },
             ));
     }
     let head_kind = computed(move || {
         if batch.with(Option::is_some) {
             Head::Saving
-        } else if selected.get() > 0 {
+        } else if status.controls.picker || selected.get() > 0 {
             Head::Selection
         } else {
             Head::Titles
@@ -870,17 +961,7 @@ pub(crate) fn columns(
         within.replace(false);
     });
     head.py_1()
-        .child(
-            selection(
-                "attachment-select-all",
-                tr("attachments.select_all"),
-                move || all.get(),
-                move || selected.get() > 0 && !all.get(),
-                move || act(Action::SelectAll),
-            )
-            .element_ref(&select_all)
-            .disabled(move || !present.get()),
-        )
+        .child(select().element_ref(&select_all))
         .child(
             view()
                 .element_ref(&bar)
@@ -910,10 +991,22 @@ pub(crate) fn columns(
         )
         .child(sort_column(filters, true))
         .child(sort_column(filters, false))
-        .child(view().w(ACTIONS).flex_shrink_0())
+        .child((!status.controls.picker).then(|| view().w(ACTIONS).flex_shrink_0()))
 }
 
 impl Row {
+    fn file_name(&self) -> SharedString {
+        match self.file() {
+            Some(file) => sanitize_filename(
+                file.name.as_deref(),
+                &nsh_core::t!("mail.reader.attachment_unnamed"),
+            )
+            .name
+            .into(),
+            None => self.subject.clone(),
+        }
+    }
+
     fn file(&self) -> Option<&Attachment> {
         match &self.line {
             Line::File { files, index, .. } => files.get(*index),
@@ -1142,6 +1235,90 @@ fn save(
         .on_press(move || act(Action::Save(id, part.clone())))
 }
 
+fn availability(row: &Row, file: &Attachment) -> &'static str {
+    if matches!(row.line, Line::File { retained: true, .. }) {
+        return "attachment_list.kept";
+    }
+    match file.location {
+        AttachmentLocation::Remote => "attachment_list.online",
+        AttachmentLocation::LocalMessage => "attachment_list.local_message",
+        AttachmentLocation::Cached => "attachment_list.cached",
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Details {
+    name: SharedString,
+    person: SharedString,
+    subject: SharedString,
+    date: i64,
+    size: String,
+    status: &'static str,
+}
+
+fn detail_modal(
+    rows: Signal<impl Rows + 'static>,
+    details: Signal<Option<Place>>,
+    selecting: Signal<bool>,
+) -> impl IntoElement {
+    let current = computed(move || {
+        let place = details.get()?;
+        rows.with(|rows| {
+            let row = rows.get(rows.position(&place)?)?;
+            let file = row.file()?;
+            Some(Details {
+                name: row.file_name(),
+                person: row.person(),
+                subject: row.subject.clone(),
+                date: row.date,
+                size: format_file_size(row.bytes),
+                status: availability(row, file),
+            })
+        })
+    });
+    effect(move || {
+        if details.with(Option::is_some) && (!selecting.get() || current.with(Option::is_none)) {
+            details.set(None);
+        }
+    });
+    dynamic(move || {
+        let Some(file) = current.get() else {
+            return view().into_element();
+        };
+        let title = tr("attachment_list.details");
+        let close = move || details.set(None);
+        let content = dialog_body()
+            .gap_3()
+            .child(
+                text(file.name)
+                    .text_base()
+                    .font_weight(FontWeight::MEDIUM)
+                    .selectable(true),
+            )
+            .child(text(file.subject).text_sm().selectable(true))
+            .child(text(file.person).text_sm().selectable(true))
+            .child(text(list_date(file.date)).text_sm())
+            .child(text(file.size).text_sm().tabular_nums())
+            .child(text(tr(file.status)).text_sm());
+        modal(
+            title,
+            px(440.0),
+            ModalPlacement::Center,
+            close,
+            view()
+                .min_h(px(0.0))
+                .child(dialog_header(title, close))
+                .child(
+                    scroll()
+                        .flex_shrink(1.0)
+                        .max_h(move || px((window().height.0 * 0.65).min(560.0)))
+                        .child(content),
+                ),
+        )
+        .into_element()
+    })
+}
+
 fn item(
     row: &Row,
     marks: Memo<Marks>,
@@ -1149,6 +1326,7 @@ fn item(
     cursor: Cursor,
     saving: impl Fn(MessageId, &PartId) -> bool + Copy + 'static,
     act: impl Fn(Action) + Copy + 'static,
+    details: Signal<Option<Place>>,
 ) -> View {
     let id = row.id;
     let selected = move || marks.with(|m| m.selected);
@@ -1165,17 +1343,12 @@ fn item(
     let nested = matches!(row.line, Line::File { nested: true, .. });
     let group = matches!(row.line, Line::Header);
     let count = row.count;
+    let filtered = row.filtered;
     let size = format_file_size(row.bytes);
-    let name = match row.file() {
-        Some(file) => SharedString::from(
-            sanitize_filename(
-                file.name.as_deref(),
-                &nsh_core::t!("mail.reader.attachment_unnamed"),
-            )
-            .name,
-        ),
-        None => row.subject.clone(),
-    };
+    let location = row.file().map(|file| availability(row, file));
+    let picker = status.controls.picker;
+    let choosing = status.controls.selecting.get();
+    let name = row.file_name();
     let title = text(name.clone())
         .min_w(px(0.0))
         .truncate()
@@ -1211,26 +1384,53 @@ fn item(
         (true, true) => GUIDE,
         (true, false) => px(12.0),
     };
-    let main = if desktop {
-        row_button(GUTTER + guide + COMMAND, ACTIONS + GUTTER)
-    } else if nested {
-        row_button(GUTTER + guide, GUTTER)
-    } else {
-        row_button(GUTTER, ButtonSize::Sm.height() + GUTTER)
-    };
+    let before = GUTTER
+        + guide
+        + if desktop {
+            COMMAND
+        } else if choosing {
+            control_height()
+        } else {
+            px(0.0)
+        };
+    let after = GUTTER
+        + if desktop && !picker {
+            ACTIONS
+        } else if !desktop && !nested && !choosing {
+            ButtonSize::Sm.height()
+        } else {
+            px(0.0)
+        };
+    let main = row_button(before, after);
     let label = name.clone();
     let (main, mark) = if let Some(file) = row.file() {
         let part = file.part.clone();
         let main = main
-            .test_id("attachment-preview")
+            .test_id(if choosing {
+                "attachment-choose"
+            } else {
+                "attachment-preview"
+            })
             .accessibility_label(move || {
-                Some(SharedString::from(if caution {
+                Some(SharedString::from(if choosing {
+                    nsh_core::t!("attachments.select_file", name = label.as_ref())
+                } else if caution {
                     nsh_core::t!("attachments.preview_caution", name = label.as_ref())
                 } else {
                     nsh_core::t!("mail.reader.attachment_preview", name = label.as_ref())
                 }))
             })
-            .on_press(move || act(Action::Preview(id, part.clone())));
+            .when(desktop, |b| {
+                let full_name = name.clone();
+                b.tooltip(tip(move || full_name.to_string(), Placement::Top))
+            })
+            .on_press(move || {
+                act(if choosing {
+                    Action::Select(id, Some(part.clone()))
+                } else {
+                    Action::Preview(id, part.clone())
+                })
+            });
         (main, file_icon(file, caution).into_element())
     } else {
         let bytes = size.clone();
@@ -1248,12 +1448,24 @@ fn item(
             .on_press(move || act(Action::ToggleGroup(id)));
         (main, disclosure_chevron(open).into_element())
     };
+    let group_count = move || {
+        if filtered {
+            nsh_core::t!("attachment_list.matches", count = count)
+        } else {
+            count_label(count)
+        }
+    };
     // The label names the file or the letter alone; the columns follow.
     let columns: Vec<SharedString> = (!nested)
         .then(|| row.person())
         .into_iter()
         .chain((!nested && !group).then(|| row.subject.clone()))
         .chain((!group).then(|| size.clone().into()))
+        .chain(location.map(|key| SharedString::from(tr(key)())))
+        .chain(
+            (choosing && caution)
+                .then(|| SharedString::from(tr("mail.reader.attachment_caution")())),
+        )
         .collect();
     let main = main.element_ref(&main_ref).accessibility_value(move || {
         let mut columns = columns.clone();
@@ -1278,11 +1490,19 @@ fn item(
         // would read as part of the next column. The name gives way for
         // them, and for a gap that sets them apart from the person.
         what.pe_4()
-            .child(title.flex_shrink(1.0))
+            .child(
+                view()
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
+                    .child(title)
+                    .child(location.map(|key| muted(tr(key)))),
+            )
             .child(warning)
-            .child(group.then(|| muted(move || count_label(count)).flex_shrink_0()))
+            .child(group.then(|| muted(group_count).flex_shrink_0()))
     } else {
-        let detail = if group {
+        let detail = if group && filtered {
+            group_count()
+        } else if group {
             nsh_core::t!(
                 "mail.reader.attachments_many",
                 count = count,
@@ -1299,7 +1519,8 @@ fn item(
                     .gap_2()
                     .child((!nested).then(|| muted(row.person()).flex_1()))
                     .child(warning)
-                    .child(muted(detail).tabular_nums()),
+                    .child(muted(detail).tabular_nums().flex_shrink(1.0))
+                    .child(location.map(|key| muted(tr(key)).flex_shrink(1.0))),
             ),
         )
     };
@@ -1331,7 +1552,7 @@ fn item(
                     .child(view().w(HAIRLINE).flex_1().bg(move || theme().border)),
             )
         });
-    if desktop {
+    if desktop || choosing {
         let choice = name.clone();
         let part = row.file().map(|f| f.part.clone());
         line = line.child(selection(
@@ -1342,7 +1563,12 @@ fn item(
             },
             move || {
                 if group {
-                    nsh_core::t!("attachments.select_group", subject = choice.as_ref())
+                    let key = if filtered {
+                        "attachment_list.select_matches"
+                    } else {
+                        "attachment_list.select_group"
+                    };
+                    nsh_core::t!(key, count = count, subject = choice.as_ref())
                 } else {
                     nsh_core::t!("attachments.select_file", name = choice.as_ref())
                 }
@@ -1368,6 +1594,23 @@ fn item(
                 .pe_2()
                 .child((!group).then(|| muted(row.subject.clone())))
         }));
+    let detail_button = location.filter(|_| !desktop && choosing).map(|_| {
+        let place = row.place();
+        let label = name.clone();
+        sized_button(
+            Variant::Ghost,
+            ButtonSize::Sm,
+            tr("attachment_list.details"),
+        )
+        .test_id("attachment-details")
+        .accessibility_label(move || {
+            Some(SharedString::from(nsh_core::t!(
+                "attachment_list.details_label",
+                name = label.as_ref()
+            )))
+        })
+        .on_press(move || details.set(Some(place.clone())))
+    });
     let main = main
         .child(context)
         .child(desktop.then(|| {
@@ -1376,12 +1619,16 @@ fn item(
                 .pe_1()
                 .child(muted(size).tabular_nums().text_right())
         }))
-        .child((desktop || !nested).then(|| {
+        .child((desktop || (!nested && !choosing)).then(|| {
             view().when(desktop, |v| v.w(DATE).pe_1()).child(
                 (!nested).then(|| muted(move || list_date(date)).tabular_nums().text_right()),
             )
         }));
-    line.child(main).child(if desktop {
+    let line = line.child(main);
+    if choosing {
+        return line.child(detail_button);
+    }
+    line.child(if desktop {
         let part = row.file().map(|f| f.part.clone());
         let busy = move || match &part {
             Some(part) => saving(id, part),
@@ -1416,6 +1663,7 @@ pub(crate) fn results(
     saving: impl Fn(MessageId, &PartId) -> bool + Copy + 'static,
     act: impl Fn(Action) + Copy + 'static,
 ) -> impl IntoElement {
+    let details = signal(None);
     let list = nsh_core::element::list(
         move || rows.with(|items| items.len()),
         move |at| {
@@ -1445,7 +1693,7 @@ pub(crate) fn results(
             });
             dynamic(move || {
                 content.with(|row| match row {
-                    Some(row) => item(row, marks, status, cursor, saving, act),
+                    Some(row) => item(row, marks, status, cursor, saving, act, details),
                     None => view(),
                 })
             })
@@ -1457,7 +1705,9 @@ pub(crate) fn results(
     .estimated_item_size(row_height())
     .element_ref(&cursor.list)
     .flex_1();
-    subdued(status.stale).child(list)
+    subdued(status.stale)
+        .child(list)
+        .child((!is_desktop()).then(|| detail_modal(rows, details, status.controls.selecting)))
 }
 
 /// Room for content that dims while it answers the previous search.

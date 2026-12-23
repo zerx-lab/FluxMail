@@ -66,6 +66,7 @@ mod trust;
 /// `sieve`, `junk`, `keys` and `network`.
 pub struct Engine {
     shared: Arc<Shared>,
+    attachments: attachments::Leases,
 }
 
 impl Engine {
@@ -95,7 +96,10 @@ impl Engine {
             Err(error) => log::error!("cannot list the accounts to sync: {error}"),
         }
         shared.start_snooze_timer();
-        Self { shared }
+        Self {
+            shared,
+            attachments: attachments::Leases::default(),
+        }
     }
 
     /// Answers `query`.
@@ -113,6 +117,34 @@ impl Engine {
             Query::Mailboxes => {
                 let storage = self.shared.lock()?;
                 Ok(Response::Mailboxes(storage.shown_mailboxes(None)?))
+            }
+            Query::StageAttachment { bytes } => self
+                .attachments
+                .stage(&bytes.0)
+                .map(Response::StageAttachment),
+            Query::StagedAttachment { token } => self
+                .staged_attachment(&token)
+                .map(Response::StagedAttachment),
+            Query::BeginAttachmentRetention => self
+                .attachments
+                .begin()
+                .map(Response::BeginAttachmentRetention),
+            Query::SetAttachmentRetained {
+                source,
+                retained,
+                operation,
+            } => self.set_attachment_retained(&source, retained, operation),
+            Query::AttachmentGeneration { message } => Ok(Response::AttachmentGeneration(
+                self.shared.lock()?.attachment_generation(message)?,
+            )),
+            Query::ValidateAttachments { files } => {
+                let storage = self.shared.lock()?;
+                Ok(Response::ValidateAttachments(
+                    files
+                        .iter()
+                        .map(|source| storage.attachment_member(source))
+                        .collect::<Result<_, _>>()?,
+                ))
             }
             Query::RefreshAttachmentIndex {
                 account,
@@ -395,6 +427,15 @@ impl Engine {
     /// logs in to verify the settings) block on it.
     pub fn execute(&self, command: Command) -> Result<(), Error> {
         match command {
+            Command::ReleaseStagedAttachment { token } => self.attachments.release(&token),
+            Command::CancelAttachmentRetention { operation } => self.attachments.cancel(operation),
+            Command::RecordAttachmentUse { source } => self.record_attachment_use(&source),
+            Command::ClearAttachmentHistory { account } => {
+                let mut storage = self.shared.lock()?;
+                storage.clear_attachment_history(account, self.shared.clock.now())?;
+                storage.publish(Event::AttachmentUsageChanged);
+                Ok(())
+            }
             Command::AddAccount(account) => self.add_account(account),
             Command::ConfigureAccount {
                 id,
@@ -618,8 +659,8 @@ impl Engine {
                 add,
                 remove,
             } => self.set_tags(messages, add, remove),
-            Command::AddTemplate { name, draft } => self.add_template(&name, &draft),
-            Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, &draft),
+            Command::AddTemplate { name, draft } => self.add_template(&name, draft),
+            Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
             Command::SendMerge { request } => self.send_merge(request),
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),

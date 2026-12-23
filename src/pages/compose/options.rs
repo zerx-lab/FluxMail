@@ -15,6 +15,25 @@ use crate::{
     ui::{self, ButtonSize, Icon, IconSize, Variant},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeNotice {
+    Unknown,
+    Advertised(u64),
+}
+
+fn size_notice(bytes: u64, limit: Option<u64>) -> Option<SizeNotice> {
+    match limit {
+        // MIME base64 wraps every 76 characters. Headers, body, signature and
+        // encryption add more; only the final encoded message is authoritative.
+        Some(limit) => {
+            let base64 = bytes.div_ceil(3).saturating_mul(4);
+            let encoded = base64.saturating_add(base64.div_ceil(76).saturating_mul(2));
+            (encoded > limit).then_some(SizeNotice::Advertised(limit))
+        }
+        None => (bytes > 20 * 1024 * 1024).then_some(SizeNotice::Unknown),
+    }
+}
+
 const HOUR: u32 = 3_600;
 /// The deadlines offered, in seconds.
 const DEADLINES: [(u32, &str); 3] = [
@@ -92,11 +111,15 @@ impl<E: Fn() + Copy + 'static> Options<E> {
         };
         let account = computed(move || sender.with(|sender| sender.account));
         effect(move || {
-            options.asked.get();
+            let revision = options.asked.get();
             let account = account.get();
             spawn(async move {
                 let answer = store.submission_capabilities(account).await;
-                options.answer.set(Some((account, answer)));
+                if options.asked.get_untracked() == revision
+                    && sender.with_untracked(|current| current.account == account)
+                {
+                    options.answer.set(Some((account, answer)));
+                }
             });
         });
         options
@@ -226,11 +249,7 @@ impl<E: Fn() + Copy + 'static> Options<E> {
                 .unwrap_or(false)
         });
         let limit = computed(move || {
-            // Attachments travel as base64: four bytes for every three.
-            let encoded = size().saturating_add(size() / 3);
-            self.offers(|offered| offered.max_size)
-                .flatten()
-                .filter(|limit| encoded > *limit)
+            size_notice(size(), self.offers(|offered| offered.max_size).flatten())
         });
         view()
             .child(when(unsupported, move || {
@@ -278,15 +297,38 @@ impl<E: Fn() + Copy + 'static> Options<E> {
                                 ui::icon(Icon::CircleAlert, IconSize::Sm)
                                     .text_color(move || nsh_base::theme().muted_foreground),
                             )
-                            .child(ui::note(move || {
-                                nsh_core::t!(
+                            .child(ui::note(move || match limit.get() {
+                                Some(SizeNotice::Advertised(bytes)) => nsh_core::t!(
                                     "compose.options.too_large",
-                                    limit = format_file_size(limit.get().unwrap_or_default())
-                                )
+                                    limit = format_file_size(bytes)
+                                ),
+                                Some(SizeNotice::Unknown) => {
+                                    nsh_core::t!("compose.files.unknown_limit")
+                                }
+                                None => String::new(),
                             })),
                         None,
                     )
                 },
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SizeNotice, size_notice};
+
+    #[test]
+    fn warning_uses_wire_overhead_and_only_falls_back_when_unknown() {
+        let large = 20 * 1024 * 1024;
+        assert_eq!(size_notice(large, None), None);
+        assert_eq!(size_notice(large + 1, None), Some(SizeNotice::Unknown));
+        assert_eq!(size_notice(large + 1, Some(40 * 1024 * 1024)), None);
+        assert_eq!(size_notice(57, Some(78)), None);
+        assert_eq!(size_notice(58, Some(78)), Some(SizeNotice::Advertised(78)));
+        assert_eq!(
+            size_notice(u64::MAX, Some(100)),
+            Some(SizeNotice::Advertised(100))
+        );
     }
 }

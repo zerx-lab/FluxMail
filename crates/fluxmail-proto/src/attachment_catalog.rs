@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AccountId, Attachment, AttachmentGroup, MessageId, MessageSummary, PartId};
 
+/// A specific file in the MIME tree shown to the user. Part numbers alone
+/// can be reused after a local message is replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub message: MessageId,
+    pub generation: u64,
+    pub part: PartId,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentCategory {
@@ -62,6 +71,17 @@ pub struct AttachmentFilter {
     /// Inclusive UTC seconds, converted by the client from its local calendar.
     pub dates: Option<(i64, i64)>,
     pub sort: AttachmentOrder,
+    /// Case-insensitive filename suffix without the leading dot.
+    pub extension: Option<String>,
+    /// Inclusive decoded-byte bounds on each matching file.
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub from: Option<String>,
+    /// Searches To and Cc, not the sender.
+    pub to: Option<String>,
+    pub local_only: bool,
+    /// Only successfully used files, newest use first, grouped by message.
+    pub recent: bool,
 }
 
 impl AttachmentFilter {
@@ -94,6 +114,9 @@ pub struct AttachmentMatch {
     /// All siblings in MIME order, including those hidden by the filter.
     pub group: AttachmentGroup,
     pub matched: Vec<PartId>,
+    /// Includes retained siblings hidden by the current filter.
+    #[serde(default)]
+    pub retained: Vec<PartId>,
     pub sent: bool,
 }
 

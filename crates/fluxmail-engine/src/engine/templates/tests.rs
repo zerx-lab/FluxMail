@@ -183,6 +183,56 @@ fn a_template_needs_a_name_and_keeps_only_attachments_that_hold_their_bytes() {
 }
 
 #[test]
+fn staged_templates_keep_bytes_after_release_and_expired_updates_are_atomic() {
+    let rig = Rig::new(rig::server());
+    let bytes = fluxmail_proto::Bytes(b"abc".to_vec());
+    let Response::StageAttachment(token) = rig
+        .engine
+        .query(Query::StageAttachment {
+            bytes: bytes.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("missing stage token");
+    };
+    let mut draft = greeting();
+    draft.attachments.push(NewAttachment {
+        name: "report.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        content_id: None,
+        content: AttachmentContent::Staged {
+            token: token.clone(),
+            size: 3,
+            expected_sender: None,
+            source: Some(fluxmail_proto::AttachmentRef {
+                message: fluxmail_proto::MessageId::new(1),
+                generation: 1,
+                part: fluxmail_proto::PartId("2".into()),
+            }),
+        },
+    });
+    add(&rig, "original", &draft).unwrap();
+    let id = templates(&rig).first().unwrap().id;
+    let update = |name: &str| Command::UpdateTemplate {
+        id,
+        name: name.into(),
+        draft: draft.clone(),
+    };
+    rig.engine.execute(update("materialized")).unwrap();
+    rig.engine
+        .execute(Command::ReleaseStagedAttachment { token })
+        .unwrap();
+    assert!(rig.engine.execute(update("expired")).is_err());
+    let kept = templates(&rig);
+    let template = kept.first().unwrap();
+    assert_eq!(template.name, "materialized");
+    assert_eq!(
+        template.draft.attachments.first().unwrap().content,
+        AttachmentContent::Bytes(bytes)
+    );
+}
+
+#[test]
 fn a_draft_from_a_template_fills_the_subject_and_both_bodies() {
     let rig = Rig::new(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();

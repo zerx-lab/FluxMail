@@ -10,7 +10,8 @@ use std::{
 };
 
 use fluxmail_proto::{
-    Attachment, AttachmentAction, AttachmentLocation, AttachmentSecurityReport, MessageId, PartId,
+    Attachment, AttachmentAction, AttachmentLocation, AttachmentRef, AttachmentSecurityReport,
+    Command, MessageId, PartId, Query, Response,
 };
 use nsh_core::{
     cache_dir,
@@ -21,8 +22,9 @@ use nsh_core::{
 
 use crate::{
     attachment_preview::{
-        ArchiveFormat, AttachmentFormat, FetchStrategy, classify_format, extract_archive_entry,
-        parse_attachment_preview, parse_zip_central_directory_from_tail, plan_fetch_strategy,
+        ArchiveFormat, AttachmentFormat, FetchStrategy, ParsedPreview, classify_format,
+        extract_archive_entry, parse_attachment_preview, parse_zip_central_directory_from_tail,
+        plan_fetch_strategy,
     },
     attachment_security::{
         PolicyDecision, evaluate_action, inspect_attachment_bytes, inspect_attachment_metadata,
@@ -103,7 +105,7 @@ impl AttachmentPreviewState {
 #[derive(Default)]
 struct PartCache {
     message: Option<MessageId>,
-    parts: HashMap<PartId, (Option<u64>, Arc<Vec<u8>>)>,
+    parts: HashMap<PartId, (u64, Arc<Vec<u8>>)>,
 }
 
 impl PartCache {
@@ -114,34 +116,22 @@ impl PartCache {
         }
     }
 
-    fn get(
-        &self,
-        message: MessageId,
-        generation: Option<u64>,
-        part: &PartId,
-    ) -> Option<Arc<Vec<u8>>> {
+    fn snapshot(&self, message: MessageId, part: &PartId) -> Option<(u64, Arc<Vec<u8>>)> {
         if self.message != Some(message) {
             return None;
         }
-        let (source, bytes) = self.parts.get(part)?;
-        (*source == generation).then(|| Arc::clone(bytes))
+        self.parts.get(part).cloned()
     }
 
-    fn insert(
-        &mut self,
-        message: MessageId,
-        generation: Option<u64>,
-        part: PartId,
-        bytes: &Arc<Vec<u8>>,
-    ) {
+    fn get(&self, message: MessageId, generation: u64, part: &PartId) -> Option<Arc<Vec<u8>>> {
+        let (cached, bytes) = self.snapshot(message, part)?;
+        (cached == generation).then_some(bytes)
+    }
+
+    fn insert(&mut self, message: MessageId, generation: u64, part: PartId, bytes: &Arc<Vec<u8>>) {
         if self.message == Some(message) {
             self.parts.insert(part, (generation, Arc::clone(bytes)));
         }
-    }
-
-    /// Drops what was read from whatever source was current then.
-    fn forget_unversioned(&mut self) {
-        self.parts.retain(|_, (generation, _)| generation.is_some());
     }
 }
 
@@ -150,7 +140,50 @@ struct BatchFile {
     message: MessageId,
     generation: Option<u64>,
     attachment: Attachment,
-    cached: Option<Arc<Vec<u8>>>,
+    cached: Option<(u64, Arc<Vec<u8>>)>,
+}
+
+// A reader may show material that has no catalog entry. In the absence of
+// a token still allow direct reads, but never reuse bytes or record history.
+pub(crate) async fn reader_generation(store: Store, message: MessageId) -> Option<u64> {
+    match store
+        .query_raw(Query::AttachmentGeneration { message })
+        .await
+    {
+        Ok(Response::AttachmentGeneration(generation)) => generation,
+        _ => None,
+    }
+}
+
+fn history_source(
+    message: MessageId,
+    generation: Option<u64>,
+    file: &Attachment,
+) -> Option<AttachmentRef> {
+    if file.inline || file.part.0.starts_with("secure:") {
+        return None;
+    }
+    Some(AttachmentRef {
+        message,
+        generation: generation?,
+        part: file.part.clone(),
+    })
+}
+
+fn record_use(store: Store, source: Option<AttachmentRef>) {
+    if let Some(source) = source {
+        // The engine validates membership (including opaque MIME envelopes)
+        // and the original generation again at commit.
+        store.run_operation(async move {
+            if store
+                .send_raw(Command::RecordAttachmentUse { source })
+                .await
+                .is_err()
+            {
+                log::warn!("could not record recent attachment use");
+            }
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -179,13 +212,6 @@ impl AttachmentActions {
         let cache = stored(PartCache {
             message,
             ..PartCache::default()
-        });
-        // A replacement body may reuse the same part numbers. A page that
-        // stays mounted must not serve previously decoded bytes after a change,
-        // unless they name the source they came from.
-        effect(move || {
-            store.attachment_revision();
-            cache.with(PartCache::forget_unversioned);
         });
         Self {
             store,
@@ -241,9 +267,27 @@ impl AttachmentActions {
         })
     }
 
-    pub(crate) fn cached(self, message: MessageId, part: &PartId) -> Option<Arc<Vec<u8>>> {
+    /// Printing outlives the page owner. Take the stamped snapshot now and
+    /// check the stamp asynchronously before including an image.
+    pub(crate) fn cached(self, message: MessageId, part: &PartId) -> Option<(u64, Arc<Vec<u8>>)> {
+        self.cache.with(|cache| cache.snapshot(message, part))
+    }
+
+    async fn bind(self, message: MessageId) -> Result<Self, Message> {
+        if self.original.is_some() {
+            return Ok(self);
+        }
+        let generation = reader_generation(self.store, message).await;
+        if self.generation.is_some() && generation != self.generation {
+            return Err(Message::Label("attachments.selection_failed"));
+        }
+        Ok(Self { generation, ..self })
+    }
+
+    fn cached_part(self, message: MessageId, part: &PartId) -> Option<Arc<Vec<u8>>> {
+        let generation = self.generation?;
         self.cache
-            .with(|cache| cache.get(message, self.generation, part))
+            .with(|cache| cache.get(message, generation, part))
     }
 
     pub(crate) async fn fetch(
@@ -251,18 +295,21 @@ impl AttachmentActions {
         message: MessageId,
         part: PartId,
     ) -> Result<Arc<Vec<u8>>, Message> {
-        if let Some(bytes) = self.cached(message, &part) {
+        self.bind(message).await?.full(message, part).await
+    }
+
+    async fn full(self, message: MessageId, part: PartId) -> Result<Arc<Vec<u8>>, Message> {
+        if let Some(bytes) = self.cached_part(message, &part) {
             return Ok(bytes);
         }
-        let revision = untracked(|| self.store.attachment_revision());
         let bytes = Arc::new(
             self.store
                 .attachment(message, part.clone(), self.generation, None)
                 .await?,
         );
-        if self.generation.is_some() || untracked(|| self.store.attachment_revision()) == revision {
+        if let Some(generation) = self.generation {
             self.cache
-                .with(|cache| cache.insert(message, self.generation, part, &bytes));
+                .with(|cache| cache.insert(message, generation, part, &bytes));
         }
         self.store.attachments_fetched();
         Ok(bytes)
@@ -434,6 +481,18 @@ impl AttachmentActions {
         });
     }
 
+    async fn bind_source(
+        self,
+        message: MessageId,
+        source: &AttachmentSource,
+    ) -> Result<Self, Message> {
+        match source {
+            AttachmentSource::Part(_) => self.bind(message).await,
+            // The entry is already extracted and does not name a MIME part.
+            AttachmentSource::Entry(_) => Ok(self),
+        }
+    }
+
     async fn load(
         self,
         message: MessageId,
@@ -442,8 +501,12 @@ impl AttachmentActions {
         match source {
             AttachmentSource::Entry(data) => Ok(data),
             AttachmentSource::Part(attachment) => {
-                let bytes = self.fetch(message, attachment.part.clone()).await?;
-                Ok(AttachmentData { attachment, bytes })
+                let bytes = self.full(message, attachment.part.clone()).await?;
+                Ok(AttachmentData {
+                    source: history_source(message, self.generation, &attachment),
+                    attachment,
+                    bytes,
+                })
             }
         }
     }
@@ -458,6 +521,8 @@ impl AttachmentActions {
         }
         let part = source.attachment().part.clone();
         self.run(message, part, async move {
+            // Bind the original before the system dialog can outlive its source.
+            let actions = self.bind_source(message, &source).await?;
             let name = attachment_filename(source.attachment());
             let Some(dest) = pick_save_path(SaveDialog::new().file_name(&name))
                 .await
@@ -465,7 +530,7 @@ impl AttachmentActions {
             else {
                 return Ok(());
             };
-            let data = self.load(message, source).await?;
+            let data = actions.load(message, source).await?;
             match policy(self.extensions, message, &data, AttachmentAction::Save).await? {
                 PolicyDecision::Deny => {
                     return Err(Message::Label(
@@ -483,6 +548,7 @@ impl AttachmentActions {
             blocking(move || write_file(&dest, &data.bytes))
                 .await
                 .map_err(|e| Message::Internal(e.to_string()))??;
+            record_use(self.store, data.source);
             self.store.notifications().done(nsh_core::t!(
                 "mail.reader.attachment_saved",
                 name = saved_name
@@ -497,7 +563,8 @@ impl AttachmentActions {
         }
         let part = source.attachment().part.clone();
         self.run(message, part, async move {
-            let data = self.load(message, source).await?;
+            let actions = self.bind_source(message, &source).await?;
+            let data = actions.load(message, source).await?;
             match policy(
                 self.extensions,
                 message,
@@ -609,7 +676,7 @@ impl AttachmentActions {
         let files: Vec<_> = self.cache.with(|cache| {
             files
                 .map(|(message, generation, attachment)| BatchFile {
-                    cached: cache.get(message, generation, &attachment.part),
+                    cached: cache.snapshot(message, &attachment.part),
                     message,
                     generation,
                     attachment,
@@ -629,7 +696,12 @@ impl AttachmentActions {
 
 /// Asks for a folder and saves `files` there. With nothing left to save it
 /// only says so.
-async fn run_batch(store: Store, extensions: Extensions, files: Vec<BatchFile>, missing: usize) {
+async fn run_batch(
+    store: Store,
+    extensions: Extensions,
+    mut files: Vec<BatchFile>,
+    missing: usize,
+) {
     let total = files.len().saturating_add(missing);
     if files.is_empty() {
         store.report(
@@ -642,6 +714,16 @@ async fn run_batch(store: Store, extensions: Extensions, files: Vec<BatchFile>, 
             )),
         );
         return;
+    }
+    // Only a reader group can be unbound. Stamp the entire message once,
+    // before the folder picker, without reaching back into the page.
+    if let Some(first) = files.first()
+        && first.generation.is_none()
+    {
+        let generation = reader_generation(store, first.message).await;
+        for file in &mut files {
+            file.generation = generation;
+        }
     }
     match pick_paths(OpenDialog::folders()).await {
         Ok(dirs) => {
@@ -734,8 +816,8 @@ async fn save_batch_file(
         cached,
     } = file;
     let bytes = match cached {
-        Some(bytes) => bytes,
-        None => match store
+        Some((stamp, bytes)) if Some(stamp) == generation => bytes,
+        _ => match store
             .attachment(message, attachment.part.clone(), generation, None)
             .await
         {
@@ -743,7 +825,11 @@ async fn save_batch_file(
             Err(_) => return 0,
         },
     };
-    let data = AttachmentData { attachment, bytes };
+    let data = AttachmentData {
+        source: history_source(message, generation, &attachment),
+        attachment,
+        bytes,
+    };
     match policy(extensions, message, &data, AttachmentAction::Save).await {
         Ok(PolicyDecision::Deny) | Err(_) => 0,
         Ok(PolicyDecision::Confirm) => {
@@ -762,7 +848,7 @@ async fn save_batch_file(
             saved
         }
         Ok(PolicyDecision::Allow | PolicyDecision::Warn) => {
-            usize::from(save_in_folder(dir, data).await)
+            usize::from(save_in_folder(store, dir, data).await)
         }
     }
 }
@@ -818,7 +904,7 @@ impl PendingSaves {
         }
         let mut saved = 0;
         for file in self.files.drain(..) {
-            saved += usize::from(save_in_folder(dir, file).await);
+            saved += usize::from(save_in_folder(store, dir, file).await);
         }
         saved
     }
@@ -846,12 +932,14 @@ async fn confirm_save(name: &str, count: usize) -> Result<bool, Message> {
     .await
 }
 
-async fn save_in_folder(dir: &Path, data: AttachmentData) -> bool {
+async fn save_in_folder(store: Store, dir: &Path, data: AttachmentData) -> bool {
     let dir = dir.to_owned();
     let name = attachment_filename(&data.attachment);
-    blocking(move || write_unique(&dir, &name, &data.bytes))
-        .await
-        .is_ok_and(|result| result.is_ok())
+    let Ok(Ok((_, source))) = blocking(move || data.save(&dir, &name)).await else {
+        return false;
+    };
+    record_use(store, source);
+    true
 }
 
 /// Reserve the name atomically. A collision must never replace another file
@@ -995,11 +1083,16 @@ impl PreviewJob {
         request: PreviewRequest,
     ) -> Result<(), Message> {
         let message = self.message;
-        let store = self.actions.store;
+        let actions = self.actions.bind(message).await?;
+        if !self.current() {
+            return Ok(());
+        }
+        let store = actions.store;
+        self.update(|state| state.generation = actions.generation);
         let protected = attachment.part.0.starts_with("secure:");
         let mut partial = false;
         let mut tail = false;
-        let cached = self.actions.cached(message, &attachment.part);
+        let cached = actions.cached_part(message, &attachment.part);
         let bytes = match (cached, strategy) {
             (Some(bytes), _) => bytes,
             (_, FetchStrategy::PrefixRange(limit))
@@ -1009,7 +1102,7 @@ impl PreviewJob {
                     .attachment(
                         message,
                         attachment.part.clone(),
-                        self.actions.generation,
+                        actions.generation,
                         Some((0, limit)),
                     )
                     .await?;
@@ -1025,7 +1118,7 @@ impl PreviewJob {
                     .attachment(
                         message,
                         attachment.part.clone(),
-                        self.actions.generation,
+                        actions.generation,
                         Some((offset, window)),
                     )
                     .await
@@ -1036,12 +1129,16 @@ impl PreviewJob {
                         partial = true;
                         Arc::new(bytes)
                     }
-                    Err(_) => self.actions.fetch(message, attachment.part.clone()).await?,
+                    Err(_) => actions.full(message, attachment.part.clone()).await?,
                 }
             }
-            _ => self.actions.fetch(message, attachment.part.clone()).await?,
+            _ => actions.full(message, attachment.part.clone()).await?,
         };
-        let mut data = AttachmentData { attachment, bytes };
+        let mut data = AttachmentData {
+            source: history_source(message, actions.generation, &attachment),
+            attachment,
+            bytes,
+        };
         // Tail metadata, full archives and extracted entries all pass through
         // the same policy, including extension security inspectors.
         let Some(mut report) = self.inspect(&data, partial).await? else {
@@ -1051,17 +1148,10 @@ impl PreviewJob {
             if let Some(parsed) =
                 parse_zip_central_directory_from_tail(&data.bytes, data.attachment.size)
             {
-                self.update(|state| {
-                    state.security = report;
-                    state.can_load_full = true;
-                    state.stage = Rc::new(PreviewStage::Parsed(Box::new(parsed)));
-                });
+                self.parsed(parsed, report, true, data.source);
                 return Ok(());
             }
-            data.bytes = self
-                .actions
-                .fetch(message, data.attachment.part.clone())
-                .await?;
+            data.bytes = actions.full(message, data.attachment.part.clone()).await?;
             partial = false;
             let Some(full) = self.inspect(&data, false).await? else {
                 return Ok(());
@@ -1124,6 +1214,23 @@ impl PreviewJob {
         Ok(None)
     }
 
+    fn parsed(
+        self,
+        parsed: ParsedPreview,
+        report: AttachmentSecurityReport,
+        is_partial: bool,
+        source: Option<AttachmentRef>,
+    ) {
+        self.update(|state| {
+            if !matches!(parsed, ParsedPreview::Unsupported { .. }) {
+                record_use(self.actions.store, source);
+            }
+            state.security = report;
+            state.can_load_full = is_partial;
+            state.stage = Rc::new(PreviewStage::Parsed(Box::new(parsed)));
+        });
+    }
+
     async fn render(
         self,
         data: AttachmentData,
@@ -1153,10 +1260,16 @@ impl PreviewJob {
                 self.update(|state| {
                     state.security = report;
                     state.can_load_full = is_partial;
+                    let source = std::cell::Cell::new(data.source);
                     state.stage = Rc::new(PreviewStage::Custom(Rc::new(move || {
-                        extensions
-                            .render_attachment_viewer(&ctx_for_render)
-                            .unwrap_or_else(|| view().into_element())
+                        let Some(viewer) = extensions.render_attachment_viewer(&ctx_for_render)
+                        else {
+                            return view().into_element();
+                        };
+                        if self.current() {
+                            record_use(self.actions.store, source.take());
+                        }
+                        viewer
                     })));
                 });
                 return;
@@ -1177,13 +1290,7 @@ impl PreviewJob {
         }
 
         match parsed {
-            Ok(parsed) => {
-                self.update(|state| {
-                    state.security = report;
-                    state.can_load_full = is_partial;
-                    state.stage = Rc::new(PreviewStage::Parsed(Box::new(parsed)));
-                });
-            }
+            Ok(parsed) => self.parsed(parsed, report, is_partial, data.source),
             Err(err) => {
                 log::warn!("attachment preview parse failed: {err}");
                 self.update(|state| {
@@ -1221,6 +1328,7 @@ async fn extract_entry(
             .map_err(|e| Message::Internal(e.to_string()))?
             .map_err(Message::Unavailable)?;
     Ok(AttachmentData {
+        source: None,
         attachment: Attachment {
             part,
             name: Some(entry_name),
@@ -1252,11 +1360,17 @@ impl AttachmentSource {
 
 #[derive(Clone, PartialEq)]
 struct AttachmentData {
+    source: Option<AttachmentRef>,
     attachment: Attachment,
     bytes: Arc<Vec<u8>>,
 }
 
 impl AttachmentData {
+    fn save(self, dir: &Path, name: &str) -> std::io::Result<(PathBuf, Option<AttachmentRef>)> {
+        let path = write_unique(dir, name, &self.bytes)?;
+        Ok((path, self.source))
+    }
+
     async fn inspect(
         &self,
         extensions: Extensions,
@@ -1295,6 +1409,7 @@ mod tests {
     #[test]
     fn attachment_confirmation_batches_bound_actual_allocations_and_tiny_files() {
         let file = |bytes| AttachmentData {
+            source: None,
             attachment: Attachment {
                 part: PartId("2".into()),
                 name: Some("report.bin".into()),
@@ -1345,34 +1460,17 @@ mod tests {
         let a = Arc::new(vec![1]);
         let b = Arc::new(vec![2]);
         cache.select(Some(first));
-        cache.insert(first, None, part.clone(), &a);
-        assert_eq!(cache.get(first, None, &part), Some(Arc::clone(&a)));
-        assert!(cache.get(second, None, &part).is_none());
+        cache.insert(first, 5, part.clone(), &a);
+        assert_eq!(cache.get(first, 5, &part), Some(Arc::clone(&a)));
+        assert!(cache.get(first, 6, &part).is_none());
+        assert!(cache.get(second, 5, &part).is_none());
         cache.select(Some(second));
-        cache.insert(second, None, part.clone(), &b);
-        cache.insert(first, None, part.clone(), &a);
-        assert_eq!(cache.get(second, None, &part), Some(b));
-        assert!(cache.get(first, None, &part).is_none());
+        cache.insert(second, 5, part.clone(), &b);
+        cache.insert(first, 5, part.clone(), &a);
+        assert_eq!(cache.get(second, 5, &part), Some(b));
+        assert!(cache.get(first, 5, &part).is_none());
         cache.select(Some(first));
-        assert!(cache.get(first, None, &part).is_none());
-    }
-
-    #[test]
-    fn a_new_source_never_gets_the_bytes_of_the_old_one() {
-        let mut cache = PartCache::default();
-        let id = MessageId::new(1);
-        let part = PartId("2".into());
-        let bytes = Arc::new(vec![1]);
-        cache.select(Some(id));
-        cache.insert(id, Some(7), part.clone(), &bytes);
-        // Other mail arriving leaves what names its source in place.
-        cache.forget_unversioned();
-        assert_eq!(cache.get(id, Some(7), &part), Some(Arc::clone(&bytes)));
-        assert!(cache.get(id, Some(8), &part).is_none());
-        assert!(cache.get(id, None, &part).is_none());
-        cache.insert(id, None, part.clone(), &bytes);
-        cache.forget_unversioned();
-        assert!(cache.get(id, None, &part).is_none());
+        assert!(cache.get(first, 5, &part).is_none());
     }
 
     #[test]
@@ -1458,6 +1556,68 @@ mod tests {
         for path in &left {
             assert_eq!(std::fs::read(path).unwrap(), b"other");
         }
+    }
+
+    #[test]
+    fn only_successful_exports_return_history_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = |id: &str| {
+            let attachment = Attachment {
+                part: PartId(id.into()),
+                name: None,
+                mime_type: "text/plain".into(),
+                size: 1,
+                content_id: None,
+                inline: false,
+                location: AttachmentLocation::Cached,
+            };
+            AttachmentData {
+                source: history_source(MessageId::new(1), Some(42), &attachment),
+                attachment,
+                bytes: Arc::new(vec![1]),
+            }
+        };
+        let used: Vec<_> = [("1", "a.txt"), ("2", "../b.txt"), ("secure:3", "c.txt")]
+            .into_iter()
+            .filter_map(|(id, name)| export(id).save(dir.path(), name).ok()?.1)
+            .collect();
+        assert_eq!(
+            used,
+            [AttachmentRef {
+                message: MessageId::new(1),
+                generation: 42,
+                part: PartId("1".into()),
+            }]
+        );
+        assert_eq!(std::fs::read(dir.path().join("c.txt")).unwrap(), [1]);
+    }
+
+    #[test]
+    fn recent_files_require_a_bound_non_inline_unprotected_source() {
+        let message = MessageId::new(7);
+        let mut file = Attachment {
+            part: PartId("1.2".into()),
+            name: None,
+            mime_type: "text/plain".into(),
+            size: 4,
+            content_id: None,
+            inline: false,
+            location: AttachmentLocation::Cached,
+        };
+        assert!(history_source(message, None, &file).is_none());
+        assert_eq!(
+            history_source(message, Some(9), &file),
+            Some(AttachmentRef {
+                message,
+                generation: 9,
+                part: file.part.clone(),
+            })
+        );
+        file.inline = true;
+        assert!(history_source(message, Some(9), &file).is_none());
+        file.inline = false;
+        file.part = PartId("secure:1.2".into());
+        assert!(history_source(message, Some(9), &file).is_none());
     }
 
     #[test]

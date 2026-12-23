@@ -25,6 +25,10 @@ pub(crate) enum ComposeRequest {
     New,
     NewTo(String),
     NewToMany(Vec<fluxmail_proto::Correspondent>),
+    WithAttachments {
+        sender: crate::store::ComposeSender,
+        files: Rc<[crate::attachment_transfer::Imported]>,
+    },
     Reply(MessageId, Option<SharedString>),
     /// Answers the sender and everyone else the message went to.
     ReplyAll(MessageId, Option<SharedString>),
@@ -34,7 +38,9 @@ pub(crate) enum ComposeRequest {
 impl ComposeRequest {
     pub(crate) fn fallback_title_key(&self) -> &'static str {
         match self {
-            Self::New | Self::NewTo(_) | Self::NewToMany(_) => "compose.new",
+            Self::New | Self::NewTo(_) | Self::NewToMany(_) | Self::WithAttachments { .. } => {
+                "compose.new"
+            }
             Self::Reply(_, _) => "compose.reply",
             Self::ReplyAll(_, _) => "compose.reply_all",
             Self::Forward(_) => "compose.forward",
@@ -635,6 +641,7 @@ pub(crate) struct Nav {
     mail_target: Signal<MailTarget>,
     attachment_account: Signal<Option<AccountId>>,
     attachment_page: Signal<bool>,
+    pub(crate) attachment_selecting: Signal<bool>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     /// Whether `columns` was last chosen for a compact window.
@@ -678,6 +685,7 @@ impl Nav {
             mail_target: signal(MailTarget::Unified(Mailbox::Inbox)),
             attachment_account: signal(None),
             attachment_page: signal(false),
+            attachment_selecting: signal(false),
             mail_sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
             // list, the sidebar a back away.
@@ -751,7 +759,10 @@ impl Nav {
     }
 
     pub(crate) fn close_attachment_page(self) {
-        self.attachment_page.set(false);
+        batch(|| {
+            self.attachment_selecting.set(false);
+            self.attachment_page.set(false);
+        });
     }
 
     pub(crate) fn folder(self, store: Store) -> Option<MailboxId> {
@@ -1226,6 +1237,7 @@ impl Nav {
     /// message already being written waits under the new one, its work
     /// kept; one left untouched gives way to it.
     pub(crate) fn open_compose(self, request: ComposeRequest) {
+        let dirty = matches!(request, ComposeRequest::WithAttachments { .. });
         if !is_desktop() {
             let id = next_compose_id().0;
             batch(|| {
@@ -1235,7 +1247,7 @@ impl Nav {
                     let compose = MobileCompose {
                         id,
                         request,
-                        dirty: false,
+                        dirty,
                         busy: false,
                         importing: false,
                     };
@@ -1246,7 +1258,7 @@ impl Nav {
                             let under = stack.len().saturating_sub(1);
                             stack.insert(under, compose);
                         }
-                        Some(top) if !top.dirty => {
+                        Some(top) if !top.dirty && !dirty => {
                             stack.pop();
                             stack.push(compose);
                         }
@@ -1260,7 +1272,7 @@ impl Nav {
         let meta = ComposeTabMeta {
             request,
             title: None,
-            dirty: false,
+            dirty,
             busy: false,
         };
         batch(|| {
@@ -1272,6 +1284,24 @@ impl Nav {
             self.tabs.update(|tabs| tabs.push(tab));
             self.active.set(tab);
         });
+    }
+
+    /// The mounted editor now owns the files. Keeping a second copy in the
+    /// navigation would hold removed attachments until the tab is closed.
+    pub(crate) fn finish_attachment_handoff(self, id: u64) {
+        if is_desktop() {
+            self.compose_tabs.update(|tabs| {
+                if let Some(tab) = tabs.get_mut(&id) {
+                    tab.request = ComposeRequest::New;
+                }
+            });
+        } else {
+            self.mobile_compose.update(|stack| {
+                if let Some(entry) = stack.iter_mut().find(|entry| entry.id == id) {
+                    entry.request = ComposeRequest::New;
+                }
+            });
+        }
     }
 
     /// Looks up the metadata for an open desktop compose tab (tracked).

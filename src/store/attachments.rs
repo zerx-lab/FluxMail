@@ -4,7 +4,7 @@
 //! started it: closing the attachment center or the message neither stops it
 //! nor loses its result.
 
-use fluxmail_proto::{AccountId, FailureKind, SyncState};
+use fluxmail_proto::{AccountId, FailureKind, MessageId, PartId, Query, Response, SyncState};
 use nsh_core::prelude::*;
 
 use super::Store;
@@ -126,6 +126,47 @@ impl Store {
     pub(crate) fn end_attachment_batch(self) {
         self.attachment_saves.saving.set(Saving::Idle);
         self.attachments_fetched();
+    }
+
+    /// A dismissed picker can abandon its copy, but the backend may already
+    /// be caching the part and evicting others. Finish observing that request
+    /// under the store so open catalogs refresh even after cancellation.
+    pub(crate) async fn fetch_for_compose(
+        self,
+        message: MessageId,
+        part: PartId,
+        generation: Option<u64>,
+    ) -> Result<Vec<u8>, FailureKind> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.run_operation(async move {
+            if tx.is_closed() {
+                return;
+            }
+            let query = match generation {
+                Some(generation) => Query::IndexedAttachment {
+                    message,
+                    part,
+                    generation,
+                    range: None,
+                },
+                None => Query::Attachment {
+                    message,
+                    part,
+                    range: None,
+                },
+            };
+            let result = match self.query_raw(query).await {
+                Ok(Response::IndexedAttachment(bytes)) if generation.is_some() => Ok(bytes.0),
+                Ok(Response::Attachment(bytes)) if generation.is_none() => Ok(bytes.0),
+                Err(error) => Err(error.kind),
+                _ => Err(FailureKind::Unavailable),
+            };
+            if result.is_ok() {
+                self.attachments_fetched();
+            }
+            drop(tx.try_send(result));
+        });
+        rx.recv().await.map_err(|_| FailureKind::Unavailable)?
     }
 
     /// Notes that the app downloaded a part. The engine sends no event for

@@ -130,6 +130,7 @@ impl Catalog {
                         attachments,
                     },
                     matched,
+                    retained: Vec::new(),
                     sent: false,
                 })
             })
@@ -294,6 +295,17 @@ fn Fixture() -> impl IntoElement {
         });
         store.apply(Event::AttachmentIndexChanged);
     });
+    let import = stored(None);
+    on_host_event("start-import", move |_| {
+        import.replace(Some(spawn(store.fetch_for_compose(
+            MessageId::new(1),
+            PartId("0".into()),
+            Some(1),
+        ))));
+    });
+    on_host_event("cancel-import", move |_| {
+        import.replace(None).unwrap().cancel();
+    });
     on_host_event("arrive", move |_| CATALOG.with_borrow_mut(Catalog::arrive));
     on_host_event("arrive-between-pages", move |_| {
         CATALOG.with_borrow_mut(|catalog| catalog.arrivals = vec![1, 1]);
@@ -343,7 +355,13 @@ fn Fixture() -> impl IntoElement {
                 .flex_1()
                 .child(when(
                     move || store.load() == Load::Ready,
-                    pages::workbench_surface,
+                    move || {
+                        if is_desktop() {
+                            pages::workbench_surface().into_element()
+                        } else {
+                            pages::attachment_center_with_picker(nav).into_element()
+                        }
+                    },
                 ))
                 .child(ui::notification_layer(store.notifications(), None))
         })
@@ -396,6 +414,29 @@ fn focused(app: &mut Headless, selector: &str) -> Result<(), String> {
 
 fn preview(name: &str) -> String {
     format!("role:button[Preview {name}]")
+}
+
+#[test]
+fn phone_details_close_when_sync_removes_the_file_but_another_row_remains() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<Fixture>().translations(crate::i18n::translations()))
+    };
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:attachment-select-mode").unwrap();
+    app.send_host_event("mail", r#"[[2, ["gone.txt"]], [1, ["kept.txt"]]]"#.into())
+        .unwrap();
+    app.wait_for("gone.txt").unwrap();
+    app.press("id:attachment-select-mode").unwrap();
+    app.press("role:button[Details for gone.txt]").unwrap();
+    app.wait_for("role:dialog[Details]").unwrap();
+    app.send_host_event("remove", 2.into()).unwrap();
+    app.wait_for_gone("role:dialog[Details]", GONE).unwrap();
+    app.wait_for_gone("gone.txt", GONE).unwrap();
+    app.wait_for("kept.txt").unwrap();
 }
 
 #[test]
@@ -664,8 +705,9 @@ fn space_forgets_a_file_that_left_with_the_focus() {
         .unwrap();
     app.wait_for(&preview("b.txt")).unwrap();
     app.press_key("ctrl+f").unwrap();
-    // Past the size and date to sort by, which are the 10th and the 11th.
-    for _ in 0..12 {
+    // Tab through the toolbar, including the four filter controls, and
+    // the sortable columns without using Down to set the list cursor.
+    for _ in 0..16 {
         app.press_key("tab").unwrap();
     }
     app.press_key("space").unwrap();
@@ -737,6 +779,17 @@ fn a_previewed_file_is_saved_without_a_second_download() {
     app.press("role:button[Save as…]").unwrap();
     app.wait_for("Saved copy.txt").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), content("note.txt"));
+}
+
+#[test]
+fn cancelled_import_still_refreshes_an_in_flight_downloads_cache_state() {
+    let mut app = center(&[(1, &["slow-file.txt"])]).unwrap();
+    app.wait_for("Online only").unwrap();
+    send(&mut app, "start-import").unwrap();
+    app.run_for(DOWNLOAD / 2).unwrap();
+    send(&mut app, "cancel-import").unwrap();
+    app.wait_for("Cached").unwrap();
+    app.wait_for_gone("Online only", GONE).unwrap();
 }
 
 #[test]

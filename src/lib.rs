@@ -12,6 +12,7 @@
 mod attachment_actions;
 mod attachment_preview;
 mod attachment_security;
+mod attachment_transfer;
 mod backend;
 pub mod bridge;
 mod commands;

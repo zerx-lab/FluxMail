@@ -1558,6 +1558,29 @@ impl Extensions {
         report
     }
 
+    /// Avoid copying complete files into extension inputs when no inspector
+    /// is installed. A disposed registry must not bypass outbound policy.
+    pub(crate) fn has_outgoing_inspectors(self) -> bool {
+        self.with_table(|table| !table.security_inspectors.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Unlike viewing an existing message, sending a copy must fail closed
+    /// when an installed security policy cannot inspect it.
+    pub(crate) async fn inspect_outgoing(
+        self,
+        input: AttachmentInspectionInput,
+        mut report: fluxmail_proto::AttachmentSecurityReport,
+    ) -> Result<fluxmail_proto::AttachmentSecurityReport, ()> {
+        let inspectors = self
+            .with_table(|table| table.security_inspectors.clone())
+            .ok_or(())?;
+        for inspector in inspectors {
+            report.merge(inspector.inspect(input.clone()).await.map_err(|_| ())?);
+        }
+        Ok(report)
+    }
+
     /// Tracked list of registered custom attachment viewers.
     pub fn attachment_viewers(self) -> Vec<AttachmentViewerRegistration> {
         let _ = self.revision.get();

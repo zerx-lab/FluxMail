@@ -6,40 +6,17 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, Attachment, AttachmentFilter, AttachmentGroup, AttachmentMatch, MessageId, PartId,
+    AccountId, Attachment, AttachmentFilter, AttachmentGroup, AttachmentMatch, AttachmentRef,
+    MessageId, PartId,
 };
 use nsh_core::prelude::SharedString;
 
-use crate::ui::{
-    self,
-    attachments::{Direction, Filters, Line, Period, Place, Row, Rows},
-};
+use crate::ui::attachments::{Line, Place, Row, Rows};
 
 #[cfg(test)]
 mod tests;
 
 const FOLDED_FILES: usize = 3;
-
-pub(super) fn filter(account: Option<AccountId>, filters: &Filters) -> AttachmentFilter {
-    let window = match filters.period {
-        Period::All => None,
-        Period::Today => ui::attachment_date_range(1),
-        Period::Week => ui::attachment_date_range(7),
-        Period::Month => ui::attachment_date_range(30),
-    };
-    AttachmentFilter {
-        account,
-        query: filters.query.clone(),
-        kind: filters.kind,
-        sent: match filters.direction {
-            Direction::All => None,
-            Direction::Received => Some(false),
-            Direction::Sent => Some(true),
-        },
-        dates: window.map(|range| (range.start, range.end - 1)),
-        sort: filters.sort,
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Group {
@@ -47,6 +24,7 @@ pub(super) struct Group {
     pub generation: u64,
     pub files: Rc<[Attachment]>,
     matched: HashSet<PartId>,
+    retained: HashSet<PartId>,
     subject: SharedString,
     person: SharedString,
     sent: bool,
@@ -66,6 +44,7 @@ impl Group {
             generation,
             sent,
             matched,
+            retained,
         } = hit;
         let person = if sent {
             message.to.first().or(message.cc.first())
@@ -90,6 +69,7 @@ impl Group {
             subject: message.subject.into(),
             files: attachments.into(),
             matched: matched.into_iter().collect(),
+            retained: retained.into_iter().collect(),
             rows: Vec::new(),
             end: 0,
         }
@@ -126,6 +106,7 @@ impl Group {
             },
             person: self.person.clone(),
             count,
+            filtered: count < self.files.len(),
             selected: false,
             partial: false,
             collapsed,
@@ -152,6 +133,7 @@ impl Group {
                     files: Rc::clone(&self.files),
                     index,
                     nested,
+                    retained: self.retained.contains(&file.part),
                 },
                 bytes: file.size,
                 ..row.clone()
@@ -171,14 +153,14 @@ impl Group {
 
     fn check_rows(&mut self, selection: &Selection) {
         let parts = selection.parts(self.id, self.generation);
-        let selected = parts.map_or(0, HashSet::len);
+        let selected = parts.map_or(0, HashMap::len);
         let mut in_sight = 0;
         for row in &mut self.rows {
             match &row.line {
                 Line::File { files, index, .. } => {
                     row.selected = files
                         .get(*index)
-                        .is_some_and(|file| parts.is_some_and(|s| s.contains(&file.part)));
+                        .is_some_and(|file| parts.is_some_and(|s| s.contains_key(&file.part)));
                     in_sight += usize::from(row.selected);
                 }
                 Line::Header => {
@@ -200,16 +182,26 @@ impl Group {
     }
 }
 
-/// Part IDs repeat across messages. Keep only scoped IDs, never the unloaded
-/// message summaries or attachment metadata, for a cross-page selection.
+/// Only these two properties are needed for the selection bar across pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Selected {
+    bytes: u64,
+    retained: bool,
+}
+
+type Parts = HashMap<PartId, Selected>;
+
 #[derive(Clone, Default)]
 pub(super) struct Selection {
-    parts: HashMap<MessageId, (u64, HashSet<PartId>)>,
+    parts: HashMap<MessageId, (u64, Parts)>,
     pub count: usize,
+    // Keep the exact sum even when removing a file after display saturation.
+    bytes: u128,
+    retained: usize,
 }
 
 impl Selection {
-    pub fn parts(&self, id: MessageId, generation: u64) -> Option<&HashSet<PartId>> {
+    pub fn parts(&self, id: MessageId, generation: u64) -> Option<&Parts> {
         let (selected, parts) = self.parts.get(&id)?;
         (*selected == generation).then_some(parts)
     }
@@ -217,6 +209,10 @@ impl Selection {
     fn remove(&mut self, id: MessageId) {
         if let Some((_, parts)) = self.parts.remove(&id) {
             self.count -= parts.len();
+            for file in parts.into_values() {
+                self.bytes -= u128::from(file.bytes);
+                self.retained -= usize::from(file.retained);
+            }
         }
     }
 
@@ -225,34 +221,107 @@ impl Selection {
         let Some((selected, parts)) = self.parts.get_mut(&id) else {
             return false;
         };
-        if *selected != generation || !parts.remove(part) {
+        if *selected != generation {
             return false;
         }
+        let Some(old) = parts.remove(part) else {
+            return false;
+        };
         self.count -= 1;
+        self.bytes -= u128::from(old.bytes);
+        self.retained -= usize::from(old.retained);
         if parts.is_empty() {
             self.parts.remove(&id);
         }
         true
     }
 
-    pub fn insert(
-        &mut self,
-        id: MessageId,
-        generation: u64,
-        parts: impl IntoIterator<Item = PartId>,
-    ) {
-        let (selected, entry) = self
+    fn insert(&mut self, id: MessageId, generation: u64, part: PartId, bytes: u64, retained: bool) {
+        if self.parts.get(&id).is_some_and(|(g, _)| *g != generation) {
+            self.remove(id);
+        }
+        let (_, parts) = self
             .parts
             .entry(id)
-            .or_insert_with(|| (generation, HashSet::new()));
-        if *selected != generation {
-            self.count -= entry.len();
-            entry.clear();
-            *selected = generation;
+            .or_insert_with(|| (generation, Parts::new()));
+        if let Some(old) = parts.insert(part, Selected { bytes, retained }) {
+            self.bytes -= u128::from(old.bytes);
+            self.retained -= usize::from(old.retained);
+        } else {
+            self.count += 1;
         }
-        let old = entry.len();
-        entry.extend(parts);
-        self.count += entry.len() - old;
+        self.bytes += u128::from(bytes);
+        self.retained += usize::from(retained);
+    }
+
+    fn select_files<'a>(&mut self, group: &Group, files: impl Iterator<Item = &'a Attachment>) {
+        for file in files {
+            self.insert(
+                group.id,
+                group.generation,
+                file.part.clone(),
+                file.size,
+                group.retained.contains(&file.part),
+            );
+        }
+    }
+
+    pub fn insert_hit(&mut self, hit: AttachmentMatch, expanded: bool) {
+        let matched = (!expanded && hit.group.attachments.len() != hit.matched.len())
+            .then(|| hit.matched.into_iter().collect::<HashSet<_>>());
+        let retained: HashSet<_> = hit.retained.into_iter().collect();
+        for file in hit.group.attachments {
+            if matched
+                .as_ref()
+                .is_none_or(|parts| parts.contains(&file.part))
+            {
+                let kept = retained.contains(&file.part);
+                self.insert(
+                    hit.group.message.id,
+                    hit.generation,
+                    file.part,
+                    file.size,
+                    kept,
+                );
+            }
+        }
+    }
+
+    fn reconcile(&mut self, group: &Group, expanded: bool) {
+        let Some((generation, parts)) = self.parts.get_mut(&group.id) else {
+            return;
+        };
+        if *generation != group.generation {
+            self.remove(group.id);
+            return;
+        }
+        let available = (expanded && group.matched.len() != group.files.len())
+            .then(|| group.files.iter().map(|f| &f.part).collect::<HashSet<_>>());
+        parts.retain(|part, old| {
+            if available
+                .as_ref()
+                .map_or_else(|| group.matched.contains(part), |all| all.contains(part))
+            {
+                return true;
+            }
+            self.count -= 1;
+            self.bytes -= u128::from(old.bytes);
+            self.retained -= usize::from(old.retained);
+            false
+        });
+        if parts.is_empty() {
+            self.parts.remove(&group.id);
+            return;
+        }
+        for file in group.targets(expanded) {
+            if let Some(old) = parts.get_mut(&file.part) {
+                self.bytes = self.bytes - u128::from(old.bytes) + u128::from(file.size);
+                old.bytes = file.size;
+                self.retained -= usize::from(old.retained);
+                old.retained = group.retained.contains(&file.part);
+                self.retained += usize::from(old.retained);
+            }
+        }
     }
 }
 
@@ -276,24 +345,7 @@ impl Choices {
         if let Some(extra) = self.expanded.get_mut(&id) {
             *extra = group.files.len() - group.matched.len();
         }
-        let expanded = self.expanded(id);
-        if let Some((generation, parts)) = self.selection.parts.get_mut(&id) {
-            if *generation != group.generation {
-                self.selection.remove(id);
-                return;
-            }
-            let old = parts.len();
-            if expanded && group.matched.len() != group.files.len() {
-                let available: HashSet<_> = group.files.iter().map(|f| &f.part).collect();
-                parts.retain(|part| available.contains(part));
-            } else {
-                parts.retain(|part| group.matched.contains(part));
-            }
-            self.selection.count -= old - parts.len();
-            if parts.is_empty() {
-                self.selection.parts.remove(&id);
-            }
-        }
+        self.selection.reconcile(group, self.expanded(id));
     }
 }
 
@@ -332,6 +384,52 @@ impl Rows for Display {
 }
 
 impl Display {
+    pub fn selected_bytes(&self) -> u64 {
+        u64::try_from(self.choices.selection.bytes).unwrap_or(u64::MAX)
+    }
+
+    pub fn all_retained(&self) -> bool {
+        let selection = &self.choices.selection;
+        selection.count != 0 && selection.retained == selection.count
+    }
+
+    pub fn set_retained(&mut self, source: &AttachmentRef, retained: bool) {
+        let selection = &mut self.choices.selection;
+        if let Some((generation, parts)) = selection.parts.get_mut(&source.message)
+            && *generation == source.generation
+            && let Some(file) = parts.get_mut(&source.part)
+        {
+            selection.retained -= usize::from(file.retained);
+            file.retained = retained;
+            selection.retained += usize::from(retained);
+        }
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == source.message && g.generation == source.generation)
+        {
+            if retained {
+                group.retained.insert(source.part.clone());
+            } else {
+                group.retained.remove(&source.part);
+            }
+            for row in &mut group.rows {
+                if let Line::File {
+                    files,
+                    index,
+                    retained: kept,
+                    ..
+                } = &mut row.line
+                    && files
+                        .get(*index)
+                        .is_some_and(|file| file.part == source.part)
+                {
+                    *kept = retained;
+                }
+            }
+        }
+    }
+
     pub fn group(&self, id: MessageId) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
     }
@@ -360,17 +458,18 @@ impl Display {
             || !self.choices.collapsed.is_empty()
         {
             let ids: HashSet<_> = self.groups.iter().map(|g| g.id).collect();
-            self.choices
-                .selection
-                .parts
-                .retain(|id, _| ids.contains(id));
-            self.choices.selection.count = self
-                .choices
-                .selection
-                .parts
-                .values()
-                .map(|(_, parts)| parts.len())
-                .sum();
+            let selection = &mut self.choices.selection;
+            selection.parts.retain(|id, (_, parts)| {
+                if ids.contains(id) {
+                    return true;
+                }
+                selection.count -= parts.len();
+                for file in parts.values() {
+                    selection.bytes -= u128::from(file.bytes);
+                    selection.retained -= usize::from(file.retained);
+                }
+                false
+            });
             self.choices.expanded.retain(|id, _| ids.contains(id));
             self.choices.collapsed.retain(|id| ids.contains(id));
         }
@@ -488,11 +587,13 @@ impl Display {
                 .filter(|f| part.is_none_or(|part| *part == f.part));
             let selection = &mut self.choices.selection;
             let selected = selection.parts(id, group.generation);
-            if selected.is_some_and(|parts| files.clone().all(|f| parts.contains(&f.part))) {
+            if selected.is_some_and(|parts| files.clone().all(|f| parts.contains_key(&f.part))) {
                 if let Some((_, parts)) = selection.parts.get_mut(&id) {
                     for file in files {
-                        if parts.remove(&file.part) {
+                        if let Some(old) = parts.remove(&file.part) {
                             selection.count -= 1;
+                            selection.bytes -= u128::from(old.bytes);
+                            selection.retained -= usize::from(old.retained);
                         }
                     }
                     if parts.is_empty() {
@@ -500,7 +601,7 @@ impl Display {
                     }
                 }
             } else {
-                selection.insert(id, group.generation, files.map(|f| f.part.clone()));
+                selection.select_files(group, files);
             }
         }
         group.check_rows(&self.choices.selection);
@@ -521,7 +622,7 @@ impl Display {
     pub fn forget(&mut self, revision: u64, gone: &Selection) {
         let mut selection = self.choices.selection.clone();
         for (id, (generation, parts)) in &gone.parts {
-            for part in parts {
+            for part in parts.keys() {
                 selection.take(*id, *generation, part);
             }
         }
@@ -542,13 +643,7 @@ impl Display {
         }
         let mut selection = Selection::default();
         for group in &self.groups {
-            selection.insert(
-                group.id,
-                group.generation,
-                group
-                    .targets(self.choices.expanded(group.id))
-                    .map(|f| f.part.clone()),
-            );
+            selection.select_files(group, group.targets(self.choices.expanded(group.id)));
         }
         self.set_selection(selection);
     }

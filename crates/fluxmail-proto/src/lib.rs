@@ -74,7 +74,7 @@ pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
 pub use attachment_catalog::{
     AttachmentCategory, AttachmentFilter, AttachmentKind, AttachmentMatch, AttachmentOrder,
-    AttachmentProgress, AttachmentResults, attachment_kind,
+    AttachmentProgress, AttachmentRef, AttachmentResults, attachment_kind,
 };
 pub use attachment_security::{
     AttachmentAction, AttachmentFinding, AttachmentLocation, AttachmentRiskLevel,

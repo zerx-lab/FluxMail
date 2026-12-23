@@ -3,8 +3,8 @@
 use fluxmail_engine::{AttachmentListing, MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
     AccountId, Attachment, AttachmentCategory, AttachmentFilter, AttachmentLocation,
-    AttachmentOrder, AttachmentResults, Correspondent, EmailAddress, MailboxId, MailboxRole,
-    MessageId, NewAccount, PartId,
+    AttachmentOrder, AttachmentRef, AttachmentResults, Correspondent, EmailAddress, MailboxId,
+    MailboxRole, MessageId, NewAccount, PartId,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 
@@ -66,6 +66,14 @@ fn index(
                 uid,
                 date,
                 subject: "Überblick".to_owned(),
+                from: Some(Correspondent {
+                    name: Some("Élodie".into()),
+                    address: "sender@example.com".into(),
+                }),
+                to: vec![Correspondent {
+                    name: None,
+                    address: "buyer@example.com".into(),
+                }],
                 cc: vec![Correspondent {
                     name: Some("ΟΣ".into()),
                     address: "Ada@example.com".to_owned(),
@@ -251,4 +259,150 @@ fn size_sort_uses_only_matching_parts_and_tracks_cache_without_reindexing() {
     assert_eq!(ids(&evicted), [single, pair]);
     assert_eq!(evicted.groups.last(), initial.groups.first());
     assert!(db.attachment_pending(None, None, 10).unwrap().is_empty());
+}
+
+fn source(db: &SqliteStorage, message: MessageId, part: &str) -> AttachmentRef {
+    AttachmentRef {
+        message,
+        generation: db.attachment_generation(message).unwrap().unwrap(),
+        part: PartId(part.to_owned()),
+    }
+}
+
+#[test]
+fn advanced_filters_match_one_file_and_distinguish_sender_from_recipients() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (_, inbox, _) = folders(&mut db, "one@example.com");
+    let files = [
+        file("1", "a.PdF", 5),
+        file("2", "a.pdf.exe", 5),
+        file("3", "b.pdf", 6),
+        file("4", "notpdf", 5),
+        file("5", "pdf", 5),
+        file("6", "a.pdf\0.exe", 5),
+    ];
+    let message = index(&mut db, inbox, 1, 1, &files, false);
+    let mut filter = AttachmentFilter {
+        from: Some("ÉLO".into()),
+        to: Some("ΟΣ".into()),
+        extension: Some("PDF".into()),
+        min_size: Some(5),
+        max_size: Some(5),
+        ..Default::default()
+    };
+    let page = db.attachment_results(&filter, 0, 1).unwrap();
+    assert_eq!(ids(&page), [message]);
+    assert_eq!(page.total, 1);
+    let hit = page.groups.first().unwrap();
+    assert_eq!(hit.matched, [PartId("1".into())]);
+    assert_eq!(hit.group.attachments, files);
+
+    filter.from = Some("SENDER@".into());
+    for (to, total) in [("BUYER@", 1), ("ADA@", 1), ("sender@", 0), ("Überblick", 0)] {
+        filter.to = Some(to.into());
+        assert_eq!(db.attachment_results(&filter, 0, 1).unwrap().total, total);
+    }
+    filter.to = None;
+    filter.from = Some("Ada@".into());
+    assert_eq!(db.attachment_results(&filter, 0, 1).unwrap().total, 0);
+    filter.from = None;
+    filter.query = "b.pdf".into();
+    assert_eq!(db.attachment_results(&filter, 0, 1).unwrap().total, 0);
+    filter.max_size = Some(u64::MAX);
+    assert_eq!(db.attachment_results(&filter, 0, 1).unwrap().total, 1);
+    filter.min_size = Some(u64::MAX);
+    assert_eq!(db.attachment_results(&filter, 0, 1).unwrap().total, 0);
+}
+
+#[test]
+fn offline_filter_uses_live_sizes_and_reports_retention_even_on_hidden_siblings() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (_, inbox, _) = folders(&mut db, "one@example.com");
+    let mut local = file("1", "body.pdf", 4);
+    local.location = AttachmentLocation::LocalMessage;
+    let files = [
+        local,
+        file("2", "cached.pdf", 99),
+        file("3", "pin.png", 99),
+        file("4", "remote.pdf", 4),
+    ];
+    let id = index(&mut db, inbox, 1, 1, &files, false);
+    let pin = source(&db, id, "3");
+    assert!(db.retain_attachment(&pin, Some(b"data")).unwrap());
+    assert!(
+        db.set_message_part(id, &PartId("2".into()), vec![0; 4])
+            .unwrap()
+    );
+    let mut filter = AttachmentFilter {
+        local_only: true,
+        extension: Some("pdf".into()),
+        max_size: Some(4),
+        ..Default::default()
+    };
+    let page = db.attachment_results(&filter, 0, 1).unwrap();
+    let hit = page.groups.first().unwrap();
+    assert_eq!(hit.matched, [PartId("1".into()), PartId("2".into())]);
+    assert_eq!(hit.retained, std::slice::from_ref(&pin.part));
+    filter.extension = None;
+    assert_eq!(db.attachment_results(&filter, 0, 1).unwrap().total, 3);
+    db.prune_parts(0).unwrap();
+    let page = db.attachment_results(&filter, 0, 1).unwrap();
+    let hit = page.groups.first().unwrap();
+    assert_eq!(hit.matched, [PartId("1".into()), pin.part.clone()]);
+    assert_eq!(hit.retained, std::slice::from_ref(&pin.part));
+    assert!(db.retain_attachment(&pin, None).unwrap());
+    db.prune_parts(0).unwrap();
+    let page = db.attachment_results(&filter, 0, 1).unwrap();
+    let hit = page.groups.first().unwrap();
+    assert_eq!(hit.matched, [PartId("1".into())]);
+    assert!(hit.retained.is_empty());
+}
+
+#[test]
+fn recent_pages_rank_by_last_matching_use_not_date_size_or_unmatched_siblings() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (account, inbox, _) = folders(&mut db, "one@example.com");
+    let (_, other, _) = folders(&mut db, "two@example.com");
+    let files = [
+        file("1", "a.pdf", 10),
+        file("2", "b.png", 10),
+        file("3", "unused.pdf", 10),
+    ];
+    let first = index(&mut db, inbox, 1, 10, &files, false);
+    let second = index(&mut db, other, 1, 1, &[file("1", "c.pdf", 1)], false);
+    for (message, part) in [(first, "1"), (second, "1"), (first, "2")] {
+        let item = source(&db, message, part);
+        db.record_attachment_use(item.message, &item.part, item.generation)
+            .unwrap();
+    }
+    let mut filter = AttachmentFilter {
+        recent: true,
+        sort: AttachmentOrder::Largest,
+        ..Default::default()
+    };
+    let page = db.attachment_results(&filter, 0, 1).unwrap();
+    assert_eq!(ids(&page), [first]);
+    assert_eq!((page.total, page.next), (3, Some(1)));
+    let hit = page.groups.first().unwrap();
+    assert_eq!(hit.matched, [PartId("1".into()), PartId("2".into())]);
+    assert_eq!(hit.group.attachments, files);
+
+    filter.extension = Some("pdf".into());
+    let page = db.attachment_results(&filter, 0, 1).unwrap();
+    assert_eq!(ids(&page), [second]);
+    assert_eq!((page.total, page.next), (2, Some(1)));
+    assert_eq!(ids(&db.attachment_results(&filter, 1, 1).unwrap()), [first]);
+    let item = source(&db, first, "1");
+    db.record_attachment_use(item.message, &item.part, item.generation)
+        .unwrap();
+    let page = db.attachment_results(&filter, 0, 2).unwrap();
+    assert_eq!(ids(&page), [first, second]);
+    assert_eq!(page.total, 2);
+    db.clear_attachment_history(Some(account), 0).unwrap();
+    assert_eq!(
+        ids(&db.attachment_results(&filter, 0, 2).unwrap()),
+        [second]
+    );
+    db.clear_attachment_history(None, 0).unwrap();
+    assert_eq!(db.attachment_results(&filter, 0, 2).unwrap().total, 0);
 }

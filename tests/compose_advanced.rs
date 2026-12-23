@@ -146,16 +146,26 @@ fn start_phone(path: &Path, root: Root) -> Headless {
     app
 }
 
-fn make_fifo(dir: &Path, name: &str) -> std::path::PathBuf {
-    let fifo = dir.join(name);
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fifo
+fn gated_import(dir: &Path, name: &str) -> (Root, std::path::PathBuf, async_channel::Sender<()>) {
+    let file = dir.join(name);
+    std::fs::write(&file, b"import in progress").unwrap();
+    let (release, gate) = async_channel::bounded(1);
+    let root = test_root_with_extensions(move |extensions| {
+        extensions
+            .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+                ExtensionId::new("compose.import.gate"),
+                "Import inspector",
+                move |_| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.recv().await.unwrap();
+                        Ok(AttachmentSecurityReport::default())
+                    }
+                },
+            ))
+            .leak();
+    });
+    (root, file, release)
 }
 
 fn replace(app: &mut Headless, selector: &str, text: &str) {
@@ -219,6 +229,55 @@ fn custom_local_schedule_uses_alias_and_can_be_canceled_from_outbox() {
     app.press("role:button[Cancel…]").unwrap();
     app.wait_for("Canceled").unwrap();
     assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_outgoing_inspector_stops_the_send_and_preserves_the_draft() {
+    let dir = tempdir().unwrap();
+    let root = test_root_with_extensions(|extensions| {
+        let checked_once = std::cell::Cell::new(false);
+        extensions
+            .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+                ExtensionId::new("compose.unavailable"),
+                "Unavailable inspector",
+                move |file| {
+                    let sending = checked_once.replace(true);
+                    async move {
+                        assert!(!file.is_partial);
+                        assert_eq!(file.bytes.len(), 300 * 1024);
+                        assert!(file.bytes.iter().all(|byte| *byte == b'x'));
+                        if sending {
+                            Err("inspection unavailable".to_owned())
+                        } else {
+                            Ok(AttachmentSecurityReport::default())
+                        }
+                    }
+                },
+            ))
+            .leak();
+    });
+    let mut app = start_with_root(dir.path(), "UTC", root);
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    let file = dir.path().join("report.txt");
+    std::fs::write(&file, vec![b'x'; 300 * 1024]).unwrap();
+    app.on_pick_paths(vec![file.clone()]).unwrap();
+    app.press("role:button[Attach]").unwrap();
+    app.wait_for("report.txt").unwrap();
+    std::fs::remove_file(file).unwrap();
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Keep this draft").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for(
+        "Sending blocked: remove attachments flagged as blocked by security policy first.",
+    )
+    .unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Keep this draft")
+    );
+    assert!(app.screen().matches("report.txt").unwrap());
 }
 
 #[test]
@@ -535,6 +594,8 @@ fn a_failed_send_finishing_after_the_tab_returns_still_updates_the_editor() {
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, b"note").unwrap();
     app.on_pick_paths(vec![file]).unwrap();
+    // Pass import inspection; hold the separate check at submission.
+    gate_tx.try_send(()).unwrap();
     app.press("Attach").unwrap();
     app.wait_for("notes.txt").unwrap();
     app.type_text(TO, "grace@example.org").unwrap();
@@ -567,73 +628,43 @@ fn a_failed_send_finishing_after_the_tab_returns_still_updates_the_editor() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn attachment_import_survives_switching_away_from_the_compose_tab() {
-    use std::sync::mpsc;
-
     let dir = tempdir().unwrap();
-    let fifo = make_fifo(dir.path(), "import.txt");
-    let mut app = start(dir.path(), "UTC");
-    app.on_pick_paths(vec![fifo.clone()]).unwrap();
+    let (root, file, release) = gated_import(dir.path(), "import.txt");
+    let mut app = start_with_root(dir.path(), "UTC", root);
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.on_pick_paths(vec![file]).unwrap();
     app.press("Attach").unwrap();
-
-    // The file has no writer yet, so the read blocks. Leave the compose tab
-    // while it is still reading.
+    app.wait_for("Loading attachments…").unwrap();
     app.press("role:tab[Mail] >> nth=0").unwrap();
     app.wait_for("Observation request").unwrap();
 
-    let (done_tx, done_rx) = mpsc::channel();
-    let writer_path = fifo.clone();
-    let writer = std::thread::spawn(move || {
-        let result = std::fs::write(&writer_path, b"imported while away");
-        match done_tx.send(result) {
-            Ok(()) | Err(_) => {}
-        }
-    });
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the import should still be reading the file")
-        .unwrap();
-    writer.join().unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-
+    release.try_send(()).unwrap();
     app.press("role:tab[New message]").unwrap();
     app.wait_for("import.txt").unwrap();
 }
 
-#[cfg(unix)]
 #[test]
 fn attachment_import_finishing_in_an_inactive_tab_marks_the_draft_dirty() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     };
 
     let dir = tempdir().unwrap();
-    let fifo = make_fifo(dir.path(), "late.txt");
-    let mut app = start(dir.path(), "UTC");
-    app.on_pick_paths(vec![fifo.clone()]).unwrap();
+    let (root, file, release) = gated_import(dir.path(), "late.txt");
+    let mut app = start_with_root(dir.path(), "UTC", root);
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.on_pick_paths(vec![file]).unwrap();
     app.press("Attach").unwrap();
     app.wait_for("Loading attachments…").unwrap();
 
     app.press("role:tab[Mail] >> nth=0").unwrap();
     app.wait_for("Observation request").unwrap();
-
-    let (done_tx, done_rx) = mpsc::channel();
-    let writer_path = fifo.clone();
-    let writer = std::thread::spawn(move || {
-        let result = std::fs::write(&writer_path, b"imported while away");
-        match done_tx.send(result) {
-            Ok(()) | Err(_) => {}
-        }
-    });
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the import should still be reading the file")
-        .unwrap();
-    writer.join().unwrap();
+    release.try_send(()).unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
 
     let asked = Arc::new(AtomicBool::new(false));
@@ -654,14 +685,10 @@ fn attachment_import_finishing_in_an_inactive_tab_marks_the_draft_dirty() {
     app.wait_for("late.txt").unwrap();
 }
 
-#[cfg(unix)]
 #[test]
 fn a_phone_blocks_switching_replacing_and_sending_while_importing_attachments() {
-    use std::sync::mpsc;
-
     let dir = tempdir().unwrap();
-    let root = test_root();
-    let fifo = make_fifo(dir.path(), "phone.txt");
+    let (root, file, release) = gated_import(dir.path(), "phone.txt");
     let mut app = start_phone(dir.path(), root);
 
     app.press_key("Control+n").unwrap();
@@ -677,8 +704,9 @@ fn a_phone_blocks_switching_replacing_and_sending_while_importing_attachments() 
         "the first message should be in front"
     );
 
-    app.on_pick_paths(vec![fifo.clone()]).unwrap();
+    app.on_pick_paths(vec![file]).unwrap();
     app.press("role:button[Attach]").unwrap();
+    app.press("role:menuitem[From this device]").unwrap();
     app.wait_for("Loading attachments…").unwrap();
     assert!(
         !app.screen().enabled("role:button[Send]").unwrap(),
@@ -698,22 +726,9 @@ fn a_phone_blocks_switching_replacing_and_sending_while_importing_attachments() 
         "the importing draft must stay in front"
     );
 
-    let (done_tx, done_rx) = mpsc::channel();
-    let writer_path = fifo.clone();
-    let writer = std::thread::spawn(move || {
-        let result = std::fs::write(&writer_path, b"imported on phone");
-        match done_tx.send(result) {
-            Ok(()) | Err(_) => {}
-        }
-    });
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the import should still be reading the file")
-        .unwrap();
-    writer.join().unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-
+    release.try_send(()).unwrap();
     app.wait_for_gone("Loading attachments…", GONE).unwrap();
+    app.wait_for("phone.txt").unwrap();
     assert_eq!(
         app.screen().input_text(SUBJECT).unwrap(),
         Some("Holding"),
@@ -774,6 +789,7 @@ fn a_phone_composer_keeps_send_attach_and_the_menu_in_one_row() {
     std::fs::write(&file, b"note").unwrap();
     app.on_pick_paths(vec![file]).unwrap();
     app.press(ATTACH).unwrap();
+    app.press("role:menuitem[From this device]").unwrap();
     app.wait_for("notes.txt").unwrap();
     app.type_text(TO, "grace@example.org").unwrap();
     app.type_text(SUBJECT, "Phone message").unwrap();

@@ -3,7 +3,8 @@
 
 use fluxmail_engine::{AttachmentListing, StorageError};
 use fluxmail_proto::{
-    AccountId, AttachmentFilter, AttachmentLocation, MessageId, MessageSummary, PartId,
+    AccountId, AttachmentFilter, AttachmentLocation, Correspondent, MessageId, MessageSummary,
+    PartId,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
 
@@ -118,14 +119,17 @@ pub(crate) fn refresh_context(
     db: &impl ConnectionTrait,
     message: &MessageSummary,
 ) -> Result<(), StorageError> {
-    exec(
+    if exec(
         db,
         "UPDATE attachment_index SET context = ? WHERE message_id = ? AND file_count > 0",
         vec![
             AttachmentFilter::context(message).into(),
             message.id.get().into(),
         ],
-    )?;
+    )? != 0
+    {
+        write_contacts(db, message)?;
+    }
     Ok(())
 }
 
@@ -176,6 +180,64 @@ pub(crate) fn retry(
         }
         Ok(())
     })
+}
+
+fn folded<'a>(contacts: impl Iterator<Item = &'a Correspondent>) -> String {
+    let mut result = String::new();
+    for contact in contacts {
+        for value in contact.name.iter().chain(std::iter::once(&contact.address)) {
+            if !result.is_empty() {
+                result.push('\n');
+            }
+            result.push_str(&value.to_lowercase());
+        }
+    }
+    result
+}
+
+/// A reader may have published files without saving a body or structure
+/// from which a scanner could reconstruct them. Only read their headers.
+pub(super) fn backfill_contacts(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut select = db.prepare(
+        "SELECT m.id, m.sender, m.recipients, m.cc
+         FROM attachment_index i JOIN messages m ON m.id = i.message_id
+         WHERE i.file_count > 0",
+    )?;
+    let mut insert = db.prepare(
+        "INSERT INTO attachment_contacts (message_id, sender, recipients) VALUES (?, ?, ?)",
+    )?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        // A damaged header should not prevent opening the entire mailbox.
+        let sender: Option<Correspondent> = row
+            .get_ref(1)?
+            .as_str_or_null()?
+            .and_then(|json| serde_json::from_str(json).ok());
+        let to: Vec<Correspondent> =
+            serde_json::from_str(row.get_ref(2)?.as_str()?).unwrap_or_default();
+        let cc: Vec<Correspondent> =
+            serde_json::from_str(row.get_ref(3)?.as_str()?).unwrap_or_default();
+        insert.execute(rusqlite::params![
+            row.get::<_, i64>(0)?,
+            folded(sender.iter()),
+            folded(to.iter().chain(&cc)),
+        ])?;
+    }
+    Ok(())
+}
+
+fn write_contacts(db: &impl ConnectionTrait, message: &MessageSummary) -> Result<(), StorageError> {
+    exec(
+            db,
+            "INSERT INTO attachment_contacts (message_id, sender, recipients) VALUES (?, ?, ?)
+             ON CONFLICT (message_id) DO UPDATE SET sender = excluded.sender, recipients = excluded.recipients",
+            vec![
+                message.id.get().into(),
+                folded(message.from.iter()).into(),
+                folded(message.to.iter().chain(&message.cc)).into(),
+            ],
+        )?;
+    Ok(())
 }
 
 pub(crate) fn publish(
@@ -268,10 +330,12 @@ pub(crate) fn publish(
         let context = if files.is_empty() {
             String::new()
         } else {
-            summaries_of(txn, &[message.get()])?
+            let summaries = summaries_of(txn, &[message.get()])?;
+            let summary = summaries
                 .get(&message)
-                .map(AttachmentFilter::context)
-                .unwrap_or_default()
+                .ok_or_else(|| StorageError::backend(rusqlite::Error::QueryReturnedNoRows))?;
+            write_contacts(txn, summary)?;
+            AttachmentFilter::context(summary)
         };
         exec(
             txn,

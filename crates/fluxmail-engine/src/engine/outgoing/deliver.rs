@@ -77,6 +77,15 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
         }
         _ => {}
     }
+    // Resume across the crash window between a durable acceptance and its
+    // auxiliary history write. An irrevocable server hold counts only once
+    // its release time has passed, even if filing the copy then fails.
+    if entry.item.accepted
+        || (entry.item.kind == OutboxKind::Send
+            && (entry.delivered || matches!(entry.phase, OutboxPhase::ServerHeld { .. })))
+    {
+        finish_attachment_send(&mut storage, id);
+    }
     // One copy that ran into a rate limit holds the others back too.
     if entry
         .copies
@@ -416,7 +425,17 @@ fn send_copy(
     envelope.recipients = vec![recipient.to_owned()];
     envelope.stored_parts.clear();
     let record = |state: CopyState| -> Result<(), Error> {
-        ctx.lock()?.set_outbox_copy(id, recipient, &state)?;
+        let mut storage = ctx.lock()?;
+        let current = storage.set_outbox_copy(id, recipient, &state)?;
+        // A Bcc-only send has no main submission. Record its first actual
+        // delivery before the separate phase checkpoint.
+        if state == CopyState::Delivered
+            && only_copies(entry)
+            && !entry.item.accepted
+            && current.is_some_and(|current| current.item.accepted)
+        {
+            finish_attachment_send(&mut storage, id);
+        }
         Ok(())
     };
     let sent = if let Some(endpoint) = settings.smtp() {
@@ -1735,7 +1754,7 @@ fn sent_folder(ctx: &Ctx<'_>, session: &mut dyn StoreSession) -> Result<String, 
 
 /// Refuses a message over the server's size limit before any of it is sent,
 /// so the failure is final instead of a retry of a certain refusal.
-fn within_limit(raw: &[u8], limit: Option<u64>) -> Result<(), Error> {
+pub(super) fn within_limit(raw: &[u8], limit: Option<u64>) -> Result<(), Error> {
     let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
     match limit {
         Some(limit) if size > limit => Err(Error::TooLarge { size, limit }),
@@ -2170,6 +2189,16 @@ fn checkpoint(storage: &mut Locked<'_>, id: OutboxId, phase: &OutboxPhase) -> Re
     Ok(())
 }
 
+/// Recent use is ancillary: failure here must never replay a submission.
+/// Storage atomically consumes the links, so a retry cannot undo a clear.
+pub(super) fn finish_attachment_send(storage: &mut Locked<'_>, id: OutboxId) {
+    match storage.finish_attachment_send(id) {
+        Ok(true) => storage.publish(Event::AttachmentUsageChanged),
+        Ok(false) => {}
+        Err(_) => log::warn!("could not record sent attachments in recent use"),
+    }
+}
+
 fn mark_submitted(
     ctx: &Ctx<'_>,
     entry: &OutboxEntry,
@@ -2177,9 +2206,12 @@ fn mark_submitted(
     state: Option<&OutboxState>,
 ) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
-    storage
+    let current = storage
         .set_outbox_progress(entry.item.id, state, Some(phase))?
         .ok_or(Error::OutboxNotFound(entry.item.id))?;
+    if current.item.accepted && !only_copies(entry) {
+        finish_attachment_send(&mut storage, entry.item.id);
+    }
     mark_receipt(&mut storage, entry)?;
     mark_originals(&mut storage, entry)?;
     file_forwarded(ctx, &mut storage, entry)?;

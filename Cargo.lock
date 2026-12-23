@@ -2227,6 +2227,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "stringprep",
+ "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
  "unicode-properties",

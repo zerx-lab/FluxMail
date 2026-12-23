@@ -57,6 +57,21 @@ pub(super) fn scrim() -> AdaptiveColor {
         .unwrap_or_else(|| theme().foreground.opacity(0.4))
 }
 
+/// UIKit may route a hardware Escape through the window keymap instead of
+/// the presented dialog's native cancel callback. Never bind a hidden page.
+pub(super) fn ios_escape(id: u64, dismiss: impl Fn() + 'static) {
+    if os() == nsh_core::platform::Os::Ios {
+        let notices = use_store().notifications();
+        let dismiss = Rc::new(dismiss);
+        effect(move || {
+            if notices.top_dialog() == Some(id) {
+                let dismiss = Rc::clone(&dismiss);
+                on_key("escape", move |_| dismiss());
+            }
+        });
+    }
+}
+
 /// A panel `width` wide at most over the window, holding `content`, named
 /// `name` (tracked) for screen readers. The window dims behind it; Escape
 /// and a press on the dimmed window run `on_close`, which can go back a
@@ -76,6 +91,8 @@ pub(crate) fn modal(
     let cancel = Rc::clone(&on_close);
     let notifications = use_store().notifications();
     let notice_dialog = notifications.enter_dialog();
+    let escape = Rc::clone(&cancel);
+    ios_escape(notice_dialog, move || escape());
     let scrim = view()
         .absolute()
         .inset_0()

@@ -93,6 +93,44 @@ fn imap_settings() -> ServerSettings {
 }
 
 #[test]
+fn full_database_rolls_back_the_pin_together_with_its_bytes() {
+    let mut storage = SqliteStorage::open_in_memory_with(SchemaMode::Migrate).unwrap();
+    storage.worker.run(|db| {
+        db.execute_unprepared(
+            r#"INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+               INSERT INTO mailboxes (id, account_id, remote, path, role)
+                 VALUES (1, 1, 'Inbox', '["Inbox"]', 'inbox');
+               INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen, flagged,
+                                     answered, draft, size, has_attachments)
+                 VALUES (1, 1, 1, 'Document', '[]', 10, 0, 0, 0, 0, 8, 1);
+               UPDATE attachment_index SET pending = 0, listed = 1, file_count = 1 WHERE message_id = 1;
+               INSERT INTO attachment_files VALUES
+                 (1, 0, '1', 'a.txt', 'text/plain', 3, NULL, 0, 0, 1, 'a.txt');
+               PRAGMA max_page_count = 1;"#,
+        ).map_err(backend)?;
+        Ok(())
+    }).unwrap();
+    let message = fluxmail_proto::MessageId::new(1);
+    let source = fluxmail_proto::AttachmentRef {
+        message,
+        generation: storage.attachment_generation(message).unwrap().unwrap(),
+        part: fluxmail_proto::PartId("1".into()),
+    };
+    assert!(matches!(
+        storage.retain_attachment(&source, Some(&vec![0; 1024 * 1024])),
+        Err(StorageError::Full)
+    ));
+    assert!(!storage.part_cached(message, &source.part).unwrap());
+    let pins = storage
+        .worker
+        .run(|db| {
+            crate::db::query(db, "SELECT 1 FROM attachment_pins", vec![]).map(|rows| rows.len())
+        })
+        .unwrap();
+    assert_eq!(pins, 0);
+}
+
+#[test]
 fn attachment_catalog_upgrade_queues_only_visible_candidates_including_old_imap_negatives() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
@@ -148,6 +186,59 @@ fn attachment_catalog_upgrade_queues_only_visible_candidates_including_old_imap_
         storage.message_body(pending[2].id).unwrap().unwrap(),
         b"file"
     );
+}
+
+#[test]
+fn attachment_usage_upgrade_preserves_reader_listings_and_backfills_contacts_without_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let step = MIGRATIONS
+        .iter()
+        .position(|sql| *sql == ATTACHMENT_USAGE_STEP)
+        .unwrap();
+    {
+        let mut db = Connection::open(&path).unwrap();
+        prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+               INSERT INTO mailboxes (id, account_id, remote, path, role)
+                 VALUES (1, 1, 'Inbox', '["Inbox"]', 'inbox');
+               INSERT INTO messages (id, mailbox_id, uid, remote_id, subject, sender, recipients, cc,
+                                     date, seen, flagged, answered, draft, size, has_attachments)
+                 VALUES (1, 1, 1, 'gmail-1', 'Document', '{"name":"ÉVA","address":"eva@example.com"}',
+                         '[{"name":"Bob","address":"bob@example.com"}]',
+                         '[{"name":"ÅSA","address":"asa@example.com"}]', 10, 0, 0, 0, 0, 8000000, 1),
+                        (2, 1, 2, 'gmail-2', 'Pending', NULL, '[]', '[]', 20, 0, 0, 0, 0, 8, 1);
+               INSERT INTO message_parts (message_id, part, data) VALUES (1, '1', X'616263');
+               UPDATE attachment_index SET pending = 0, listed = 1, file_count = 1 WHERE message_id = 1;
+               INSERT INTO attachment_files VALUES
+                 (1, 0, '1', 'a.txt', 'text/plain', 3, NULL, 0, 0, 1, 'a.txt');"#,
+        )
+        .unwrap();
+        let settings = ServerSettings::Gmail(fluxmail_proto::GmailSettings::default());
+        db.execute(
+            "UPDATE accounts SET settings = ? WHERE id = 1",
+            [serde_json::to_string(&settings).unwrap()],
+        )
+        .unwrap();
+    }
+    let db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let pending = db.attachment_pending(None, None, 10).unwrap();
+    assert_eq!(pending.iter().map(|m| m.id.get()).collect::<Vec<_>>(), [2]);
+    let message = fluxmail_proto::MessageId::new(1);
+    let part = fluxmail_proto::PartId("1".into());
+    assert_eq!(db.message_part(message, &part).unwrap().unwrap(), b"abc");
+    for recipient in ["bob@example.com", "åsa"] {
+        let filter = fluxmail_proto::AttachmentFilter {
+            from: Some("éva".into()),
+            to: Some(recipient.into()),
+            local_only: true,
+            ..Default::default()
+        };
+        let page = db.attachment_results(&filter, 0, 10).unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.groups[0].retained.is_empty());
+    }
 }
 
 #[test]

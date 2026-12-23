@@ -36,6 +36,9 @@ use rusqlite::Connection;
 #[path = "../../fluxmail-engine/src/testing/unused.rs"]
 mod unused;
 
+#[path = "storage/attachment_usage.rs"]
+mod attachment_usage;
+
 // What the engine's in-memory storage does with marks, this one does too.
 #[path = "../../fluxmail-engine/src/testing/mark_semantics.rs"]
 mod mark_semantics;
@@ -10065,9 +10068,19 @@ fn a_first_body_keeps_the_generation_only_with_the_files_listed_before() {
         .index_attachments(id, None, listing(std::slice::from_ref(&file), true))
         .unwrap();
     let generation = storage.attachment_generation(id).unwrap();
+    let source = fluxmail_proto::AttachmentRef {
+        message: id,
+        generation: generation.unwrap(),
+        part: file.part.clone(),
+    };
+    assert!(storage.retain_attachment(&source, Some(&[1; 7])).unwrap());
     storage
-        .set_message_part(id, &file.part, vec![1; 7])
+        .record_attachment_use(id, &file.part, source.generation)
         .unwrap();
+    let recent = fluxmail_proto::AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
     storage
         .set_message_body(id, b"whole".to_vec(), String::new())
         .unwrap();
@@ -10082,6 +10095,10 @@ fn a_first_body_keeps_the_generation_only_with_the_files_listed_before() {
         .attachment_results(&Default::default(), 0, 1)
         .unwrap();
     assert_eq!((results.total, results.incomplete), (1, 0));
+    assert_eq!(
+        storage.attachment_results(&recent, 0, 1).unwrap().groups[0].retained,
+        std::slice::from_ref(&file.part)
+    );
 
     local.name = Some("other.txt".into());
     storage
@@ -10089,6 +10106,7 @@ fn a_first_body_keeps_the_generation_only_with_the_files_listed_before() {
         .unwrap();
     assert_ne!(storage.attachment_generation(id).unwrap(), generation);
     assert!(!storage.part_cached(id, &file.part).unwrap());
+    assert_eq!(storage.attachment_results(&recent, 0, 1).unwrap().total, 0);
     let results = storage
         .attachment_results(&Default::default(), 0, 1)
         .unwrap();

@@ -75,7 +75,25 @@ fn mobile_attachment_button(nav: Nav) -> impl IntoElement {
 pub(crate) fn attachment_center_with_picker(nav: Nav) -> impl IntoElement {
     let store = use_store();
     let scope = computed(move || nav.attachment_account(store));
-    let account = dynamic(move || {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(attachment_scope(scope, move |id| {
+            nav.select_attachment_account(id)
+        }))
+        .child(attachment_center())
+}
+
+fn attachment_picker(target: crate::attachment_transfer::ImportTarget) -> AnyElement {
+    attachments::picker(target).into_element()
+}
+
+fn attachment_scope(
+    scope: Memo<Option<fluxmail_proto::AccountId>>,
+    select: impl Fn(Option<fluxmail_proto::AccountId>) + Copy + 'static,
+) -> impl IntoElement {
+    let store = use_store();
+    dynamic(move || {
         let accounts = store.accounts();
         if accounts.len() < 2 {
             return None;
@@ -97,7 +115,7 @@ pub(crate) fn attachment_center_with_picker(nav: Nav) -> impl IntoElement {
         .child(ui::check_menu_item(
             tr("mail.all_accounts"),
             move || scope.get().is_none(),
-            move || nav.select_attachment_account(None),
+            move || select(None),
         ))
         .children(accounts.into_iter().map(move |account| {
             let id = account.id;
@@ -105,16 +123,11 @@ pub(crate) fn attachment_center_with_picker(nav: Nav) -> impl IntoElement {
             ui::check_menu_item(
                 move || address.to_string(),
                 move || scope.get() == Some(id),
-                move || nav.select_attachment_account(Some(id)),
+                move || select(Some(id)),
             )
         }));
         Some(view().px_4().child(picker))
-    });
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(account)
-        .child(attachment_center())
+    })
 }
 
 /// Marks every message of each of `scopes` that has unread mail read, at

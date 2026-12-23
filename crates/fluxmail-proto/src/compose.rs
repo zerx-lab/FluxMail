@@ -360,6 +360,17 @@ pub struct NewAttachment {
 pub enum AttachmentContent {
     /// The bytes themselves.
     Bytes(Bytes),
+    /// An immutable, session-local copy. The token is opaque and must not
+    /// be written into MIME, a saved template or a persisted draft.
+    Staged {
+        token: String,
+        size: u64,
+        source: Option<crate::AttachmentRef>,
+        /// At submission, bind the imported files to the address the user
+        /// confirmed. The identity's address can change without its ID changing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sender: Option<String>,
+    },
     /// A part of a stored message (forwarding, editing a draft): the engine
     /// fetches it, so the client need not hold it.
     Part { message: MessageId, part: PartId },

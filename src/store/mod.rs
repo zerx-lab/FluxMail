@@ -12,6 +12,8 @@ mod account_tools_tests;
 mod alert_rules;
 #[cfg(test)]
 mod alert_tests;
+mod attachment_leases;
+pub(crate) use attachment_leases::{RetentionLease, StagedFile};
 mod attachments;
 #[cfg(test)]
 mod attachments_tests;
@@ -843,7 +845,9 @@ impl Store {
             Event::AttachmentIndexChanged => self
                 .attachment_revision
                 .update(|revision| *revision = revision.wrapping_add(1)),
-            Event::KeyserversChanged(_) | Event::KeyPublicationsChanged(_) => {}
+            Event::AttachmentUsageChanged
+            | Event::KeyserversChanged(_)
+            | Event::KeyPublicationsChanged(_) => {}
             Event::RemoteContentRulesChanged(_) => {
                 self.body_cache.with(BodyCache::clear);
                 self.remote_rules_revision

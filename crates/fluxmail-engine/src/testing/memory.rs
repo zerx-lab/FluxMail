@@ -3,7 +3,7 @@
 
 mod attachments;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,7 @@ struct StorageData {
     mailboxes: Vec<StoredMailbox>,
     messages: Vec<StoredMessage>,
     catalog: attachments::Clock,
+    recent: VecDeque<(MessageId, PartId)>,
     identities: Vec<Identity>,
     dkim_setups: Vec<DkimSetup>,
     outbox: Vec<OutboxRow>,
@@ -122,6 +123,8 @@ struct StorageData {
     writes: usize,
     /// The next `set_account_settings` fails.
     fail_settings_write: bool,
+    #[cfg(test)]
+    fail_history_write: bool,
 }
 
 /// The marks of a message. The screening is the one stored, which only counts
@@ -355,6 +358,7 @@ impl JunkRow {
 struct CachedPart {
     part: PartId,
     data: Vec<u8>,
+    retained: bool,
     /// When it was first cached: the order parts are pruned in.
     seq: u64,
 }
@@ -364,6 +368,7 @@ struct OutboxRow {
     raw: Vec<u8>,
     /// The texts of `entry.copies`, in their order.
     copies: Vec<Vec<u8>>,
+    sources: Vec<(MessageId, PartId)>,
 }
 
 fn failure(message: &'static str) -> StorageError {
@@ -603,6 +608,7 @@ impl StorageData {
                 continue;
             };
             let old = self.messages.remove(at);
+            self.forget_usage(id);
             let marks = old.marks();
             let Some(name) = old.name().filter(|_| marks != Marks::default()) else {
                 continue;
@@ -1969,6 +1975,117 @@ impl Storage for MemoryStorage {
         Ok(locked(&self.0).catalog.source)
     }
 
+    fn attachment_member(
+        &self,
+        source: &fluxmail_proto::AttachmentRef,
+    ) -> Result<bool, StorageError> {
+        Ok(locked(&self.0).member(source.message, &source.part, source.generation))
+    }
+
+    fn retain_attachment(
+        &mut self,
+        source: &fluxmail_proto::AttachmentRef,
+        data: Option<&[u8]>,
+    ) -> Result<bool, StorageError> {
+        Ok(locked(&self.0).retain_file(source, data))
+    }
+
+    fn record_attachment_use(
+        &mut self,
+        message: MessageId,
+        part: &PartId,
+        generation: u64,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.member(message, part, generation) {
+            data.record_use(message, part.clone());
+        }
+        Ok(())
+    }
+
+    fn clear_attachment_history(
+        &mut self,
+        account: Option<AccountId>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let StorageData {
+            messages,
+            recent,
+            outbox,
+            ..
+        } = &mut *data;
+        let keep = |(id, _): &(MessageId, PartId)| {
+            account.is_some_and(|account| {
+                !messages
+                    .iter()
+                    .any(|m| m.summary.id == *id && m.summary.account == account)
+            })
+        };
+        let before = recent.len();
+        recent.retain(keep);
+        let changed = recent.len() != before;
+        let mut removed_links = false;
+        for row in outbox {
+            if row.entry.delivered
+                || row.entry.item.accepted
+                || matches!(row.entry.phase, OutboxPhase::ServerHeld { until } if until <= now)
+            {
+                let before = row.sources.len();
+                row.sources.retain(keep);
+                removed_links |= row.sources.len() != before;
+            }
+        }
+        if changed {
+            data.catalog.revision += 1;
+        }
+        data.writes += usize::from(changed || removed_links);
+        Ok(())
+    }
+
+    fn track_attachment_send(
+        &mut self,
+        id: OutboxId,
+        files: &[fluxmail_proto::AttachmentRef],
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        for source in files {
+            if !data.member(source.message, &source.part, source.generation) {
+                continue;
+            }
+            let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
+                return Err(failure("no such outbox entry"));
+            };
+            if !row
+                .sources
+                .iter()
+                .any(|(message, part)| *message == source.message && *part == source.part)
+            {
+                row.sources.push((source.message, source.part.clone()));
+                data.writes += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_attachment_send(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        #[cfg(test)]
+        if std::mem::take(&mut data.fail_history_write) {
+            return Err(failure("could not record attachment history"));
+        }
+        let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
+            return Ok(false);
+        };
+        let sources = std::mem::take(&mut row.sources);
+        let changed = !sources.is_empty();
+        // A move may have invalidated publication, not the original files.
+        for (message, part) in sources {
+            data.record_use(message, part);
+        }
+        Ok(changed)
+    }
+
     fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
         Ok(locked(&self.0)
             .location(message)
@@ -3191,6 +3308,7 @@ impl Storage for MemoryStorage {
             };
             let moves = message.summary.mailbox != target;
             let renamed = message.remote_id != relocation.remote_id;
+            let generation = message.generation;
             if moves || renamed || message.uid != uid {
                 // A move, or the server's answer to one, gives the message
                 // another place. A settled row that changes its name without
@@ -3211,6 +3329,9 @@ impl Storage for MemoryStorage {
                 written = true;
             }
             written |= std::mem::take(&mut message.pending);
+            if message.generation != generation {
+                data.forget_usage(id);
+            }
             moved.push(id);
         }
         data.show_screening();
@@ -3238,8 +3359,9 @@ impl Storage for MemoryStorage {
         let Some((message, clock)) = data.message_and_clock(id) else {
             return Ok(None);
         };
-        if message.raw.as_ref() != Some(&raw) {
-            if message.raw.is_some() {
+        let replacing = message.raw.is_some() && message.raw.as_ref() != Some(&raw);
+        if replacing || message.raw.is_none() {
+            if replacing {
                 clock.replaced(message);
             } else {
                 clock.changed();
@@ -3249,6 +3371,9 @@ impl Storage for MemoryStorage {
         }
         message.summary.preview = Some(preview);
         let summary = message.summary.clone();
+        if replacing {
+            data.forget_usage(id);
+        }
         data.writes += 1;
         Ok(Some(summary))
     }
@@ -3388,6 +3513,7 @@ impl Storage for MemoryStorage {
             return Ok(false);
         }
         let first = message.structure.is_none();
+        let replacing = !first && message.raw.is_none();
         let settled = !message.waiting && message.raw.is_none();
         // A whole body says more than its structure.
         if message.raw.is_some() {
@@ -3401,6 +3527,8 @@ impl Storage for MemoryStorage {
         // The index asks for those of waiting messages itself.
         if first && (settled || !eligible) && data.eligible(id) {
             data.catalog.source += 1;
+        } else if replacing {
+            data.forget_usage(id);
         }
         data.writes += 1;
         Ok(true)
@@ -3428,12 +3556,13 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         match message.parts.iter_mut().find(|cached| cached.part == *part) {
-            Some(cached) if cached.data == data => return Ok(true),
+            Some(cached) if cached.retained || cached.data == data => return Ok(true),
             Some(cached) => cached.data = data,
             None => message.parts.push(CachedPart {
                 part: part.clone(),
                 data,
                 seq,
+                retained: false,
             }),
         }
         store.last_part = seq;
@@ -3448,14 +3577,18 @@ impl Storage for MemoryStorage {
             .messages
             .iter()
             .flat_map(|message| {
-                message.parts.iter().map(|cached| {
-                    (
-                        cached.seq,
-                        message.summary.id,
-                        cached.part.clone(),
-                        u64::try_from(cached.data.len()).unwrap(),
-                    )
-                })
+                message
+                    .parts
+                    .iter()
+                    .filter(|cached| !cached.retained)
+                    .map(|cached| {
+                        (
+                            cached.seq,
+                            message.summary.id,
+                            cached.part.clone(),
+                            u64::try_from(cached.data.len()).unwrap(),
+                        )
+                    })
             })
             .collect();
         let mut total: u64 = held.iter().map(|(_, _, _, size)| size).sum();
@@ -4633,6 +4766,7 @@ impl Storage for MemoryStorage {
             })
             .unzip();
         let entry = OutboxEntry {
+            delivered: false,
             item: OutboxItem {
                 id: OutboxId::new(data.last_outbox),
                 compose: new.compose,
@@ -4663,6 +4797,7 @@ impl Storage for MemoryStorage {
             entry: entry.clone(),
             raw: new.raw,
             copies: texts,
+            sources: Vec::new(),
         });
         data.writes += 1;
         Ok(entry)
@@ -4755,6 +4890,7 @@ impl Storage for MemoryStorage {
             row.entry.item.state = state.clone();
             if *state == OutboxState::Working {
                 row.entry.attempts += 1;
+                row.entry.delivered |= matches!(row.entry.phase, OutboxPhase::ServerHeld { .. });
             }
             row.entry.item.undelivered = undelivered(&row.entry.copies, state);
             changed = true;
@@ -4782,6 +4918,7 @@ impl Storage for MemoryStorage {
         let changed = row.entry.envelope.recipients != recipients;
         if changed {
             row.entry.envelope.recipients = recipients.to_vec();
+            row.entry.delivered = true;
         }
         let entry = row.entry.clone();
         data.writes += usize::from(changed);

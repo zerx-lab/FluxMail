@@ -6,12 +6,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::{mem, slice};
 
 use fluxmail_proto::{
-    AccountId, AttachmentProgress, MailboxId, MessageId, MessageSummary, ServerSettings,
+    AccountId, AttachmentProgress, AttachmentRef, Event, MailboxId, MessageId, MessageSummary,
+    ServerSettings,
 };
 
 use super::Engine;
 use crate::driver::{Reply, Request, StructureOf, Structures, imap::structure};
 use crate::{AttachmentListing, Error, MessageLocation, ops, parse};
+
+mod leases;
+pub(super) use leases::Leases;
 
 /// Yield a continuation rather than monopolizing the sync worker once a page
 /// has required this many network lookups. The worker answers other requests
@@ -122,7 +126,7 @@ impl Engine {
         let mut failed = Vec::new();
         let mut wanted = Vec::new();
         for (position, message) in candidates.iter().take(limit).enumerate() {
-            match self.list_local(message.id, message.has_attachments == Some(true))? {
+            match self.list_local(message.id, message.has_attachments == Some(true), None)? {
                 Local::Listed => {}
                 Local::Changed => failed.push(position),
                 Local::Missing => match self.locate(position, message, &mut scan)? {
@@ -148,10 +152,45 @@ impl Engine {
         })
     }
 
+    pub(super) fn record_attachment_use(&self, source: &AttachmentRef) -> Result<(), Error> {
+        if source.part.0.starts_with(super::keys::PROTECTED_PART) {
+            return Ok(());
+        }
+        let mut storage = self.shared.lock()?;
+        if !storage.attachment_member(source)? {
+            // Reader actions can precede the first scan. Never fetch from the
+            // server or publish a listing for a non-attachment reader part.
+            drop(storage);
+            if !matches!(
+                self.list_local(source.message, true, Some(source))?,
+                Local::Listed
+            ) {
+                return Ok(());
+            }
+            storage = self.shared.lock()?;
+            if !storage.attachment_member(source)? {
+                return Ok(());
+            }
+        }
+        storage.record_attachment_use(source.message, &source.part, source.generation)?;
+        storage.publish(Event::AttachmentUsageChanged);
+        Ok(())
+    }
+
     /// Lists the files from what is stored of the message.
-    fn list_local(&self, id: MessageId, has_files: bool) -> Result<Local, Error> {
+    fn list_local(
+        &self,
+        id: MessageId,
+        has_files: bool,
+        required: Option<&AttachmentRef>,
+    ) -> Result<Local, Error> {
         let (token, raw, cached) = {
             let storage = self.shared.lock()?;
+            if let Some(source) = required
+                && storage.attachment_generation(id)? != Some(source.generation)
+            {
+                return Ok(Local::Changed);
+            }
             let Some(token) = storage.attachment_token(id)? else {
                 return Ok(Local::Changed);
             };
@@ -170,6 +209,10 @@ impl Engine {
         } else {
             return Ok(Local::Missing);
         };
+        if required.is_some_and(|source| !listing.files.iter().any(|file| file.part == source.part))
+        {
+            return Ok(Local::Changed);
+        }
         self.publish(id, token, listing)
     }
 
@@ -383,7 +426,7 @@ impl Engine {
                 let listed = if omitted.contains(&message.id) {
                     self.publish(message.id, message.token, AttachmentListing::refused())?
                 } else {
-                    self.list_local(message.id, message.has_files)?
+                    self.list_local(message.id, message.has_files, None)?
                 };
                 if !matches!(listed, Local::Listed) {
                     failed.push(message.position);

@@ -72,7 +72,7 @@ pub(crate) enum Submission {
     },
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ComposeSender {
     pub(crate) account: AccountId,
     pub(crate) identity: IdentityId,
@@ -133,9 +133,22 @@ impl Store {
     /// Acceptance means the work is in the outbox.
     pub(crate) async fn queue_composition(
         self,
-        draft: Draft,
+        mut draft: Draft,
         submission: Submission,
+        sender: &ComposeSender,
     ) -> Result<(), Message> {
+        // One constraint binds the whole submission, including delayed sends.
+        for file in &mut draft.attachments {
+            if let fluxmail_proto::AttachmentContent::Staged {
+                source: Some(_),
+                expected_sender,
+                ..
+            } = &mut file.content
+            {
+                *expected_sender = Some(sender.address.to_string());
+                break;
+            }
+        }
         let compose = draft.compose;
         let saved = self
             .session_drafts

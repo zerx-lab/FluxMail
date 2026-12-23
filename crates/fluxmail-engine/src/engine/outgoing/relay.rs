@@ -130,6 +130,12 @@ impl Relay {
                 error,
                 safe_to_retry: true,
             })?;
+            // Splitting a delivery or retrying a smaller recipient group
+            // can open a different session with a different SIZE limit.
+            super::deliver::within_limit(raw, kept.features.max_size).map_err(|error| Failed {
+                error,
+                safe_to_retry: true,
+            })?;
             let take = kept.features.group_len(rest);
             let (group, later) = rest.split_at_checked(take).unwrap_or((rest, &[]));
             let outcome = if group.len() == envelope.recipients.len() {
@@ -175,7 +181,8 @@ impl Relay {
             if later.is_empty() {
                 return Ok(());
             }
-            narrow(route, id, later).map_err(|error| Failed {
+            let first = rest.len() == envelope.recipients.len();
+            narrow(route, id, later, first).map_err(|error| Failed {
                 error,
                 safe_to_retry: false,
             })?;
@@ -238,13 +245,17 @@ impl Drop for Relay {
 
 /// Leaves the entry only the recipients in `later`, so that a new try does
 /// not send the message again to those it has already reached.
-fn narrow(route: &Route<'_, '_>, id: OutboxId, later: &[String]) -> Result<(), Error> {
-    route
-        .ctx
-        .lock()?
+fn narrow(route: &Route<'_, '_>, id: OutboxId, later: &[String], first: bool) -> Result<(), Error> {
+    let mut storage = route.ctx.lock()?;
+    storage
         .set_outbox_recipients(id, later)?
-        .map(|_| ())
-        .ok_or(Error::OutboxNotFound(id))
+        .ok_or(Error::OutboxNotFound(id))?;
+    // Even if the remaining groups are refused or discarded, the first
+    // group already has the attachments. A retry consumes no links twice.
+    if first {
+        super::deliver::finish_attachment_send(&mut storage, id);
+    }
+    Ok(())
 }
 
 /// Apple's IMAP preset uses the local part; SMTP requires the full address

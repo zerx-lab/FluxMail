@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod burl;
+mod staged;
 
 #[derive(Clone, Default)]
 struct Smtp(Arc<Mutex<SmtpState>>);
@@ -2644,6 +2645,38 @@ fn recipient_domains_are_counted_per_transaction() {
 }
 
 #[test]
+fn restart_recovers_attachment_use_between_smtp_narrow_and_history_write() {
+    let (fixture, account, smtp) = setup();
+    let mut storage = fixture.storage.clone();
+    let id = queued_send(
+        &mut storage,
+        account,
+        1,
+        &["first@example.org", "later@example.org"],
+    );
+    storage
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
+    storage
+        .set_outbox_progress(
+            id,
+            Some(&OutboxState::Working),
+            Some(&OutboxPhase::Submitting),
+        )
+        .unwrap();
+    storage
+        .set_outbox_recipients(id, &["later@example.org".into()])
+        .unwrap();
+    assert_eq!(staged::recent(&fixture), 0);
+
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::Conflict);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert_eq!(staged::recent(&fixture), 1);
+}
+
+#[test]
 fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
     let (fixture, account, smtp) = setup();
     {
@@ -2653,9 +2686,17 @@ fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
     }
     let mut storage = fixture.storage.clone();
     let id = queued_send(&mut storage, account, 1, &FIVE[..4]);
+    storage
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
     let (engine, events) = start(&fixture, &smtp, Http::default());
     // The first group went through; the second was refused.
     assert_eq!(failure_of(&engine, id).kind, FailureKind::InvalidInput);
+    assert_eq!(staged::recent(&fixture), 1);
+    engine
+        .execute(Command::ClearAttachmentHistory { account: None })
+        .unwrap();
+    assert_eq!(staged::recent(&fixture), 0);
     assert_eq!(
         storage
             .outbox_entry(id)
@@ -2681,6 +2722,31 @@ fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
         ]
     );
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    assert_eq!(
+        staged::recent(&fixture),
+        0,
+        "retry must not restore cleared use"
+    );
+}
+
+#[test]
+fn discarding_the_rest_of_a_split_send_keeps_the_first_groups_attachment_use() {
+    let (fixture, account, smtp) = setup();
+    {
+        let mut state = smtp.0.lock().unwrap();
+        state.max_recipients = Some(2);
+        state.refuse_at = Some((1, RemoteErrorKind::InvalidInput));
+    }
+    let mut storage = fixture.storage.clone();
+    let id = queued_send(&mut storage, account, 1, &FIVE);
+    storage
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::InvalidInput);
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(staged::recent(&fixture), 1);
 }
 
 #[test]

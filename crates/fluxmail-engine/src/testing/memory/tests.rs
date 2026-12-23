@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     Attachment, AttachmentCategory, AttachmentFilter, AttachmentLocation, AttachmentOrder,
-    EmailAddress, MessageFlags, MessageId,
+    AttachmentRef, ComposeId, EmailAddress, MessageFlags, MessageId, MessageSummary, OutboxKind,
 };
 
 use super::{
@@ -9,6 +9,7 @@ use super::{
 };
 use crate::AttachmentListing;
 use crate::testing::person;
+use crate::{CopyState, Envelope, NewCopy, NewOutbox, OutboxPhase};
 
 fn account(storage: &mut MemoryStorage, address: &str) -> AccountId {
     storage
@@ -288,6 +289,7 @@ fn attachment_results_page_matching_siblings_by_live_cache_size() {
         query: "résumé 100%".into(),
         sent: Some(true),
         sort: AttachmentOrder::Largest,
+        ..Default::default()
     };
     let first = store.attachment_results(&filter, 0, 1).unwrap();
     assert_eq!((first.total, first.next), (3, Some(1)));
@@ -330,6 +332,337 @@ fn attachment_results_page_matching_siblings_by_live_cache_size() {
     };
     let empty = store.attachment_results(&split, 0, 1).unwrap();
     assert_eq!((empty.total, empty.incomplete), (0, 1));
+}
+
+fn publish_files(
+    store: &mut MemoryStorage,
+    message: &MessageSummary,
+    files: &[Attachment],
+) -> AttachmentRef {
+    let generation = store.attachment_generation(message.id).unwrap().unwrap();
+    assert!(
+        store
+            .index_attachments(message.id, None, listing(files, false))
+            .unwrap()
+    );
+    AttachmentRef {
+        generation,
+        message: message.id,
+        part: files.first().unwrap().part.clone(),
+    }
+}
+
+#[test]
+fn offline_filters_match_one_file_and_pins_survive_ordinary_eviction() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let folder = inbox(&store, owner);
+    let message = store
+        .insert_messages(
+            folder,
+            vec![NewMessage {
+                uid: 1,
+                from: Some(person(Some("Éva"), "sender@example.com")),
+                cc: vec![person(Some("李"), "reader@example.com")],
+                ..Default::default()
+            }],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    let files = [file("1", "report.PDF", 90), file("2", "other.txt", 4)];
+    let source = publish_files(&mut store, &message, &files);
+    let other = PartId("2".into());
+    store
+        .set_message_part(message.id, &other, vec![1; 4])
+        .unwrap();
+    let mut filter = AttachmentFilter {
+        from: Some("éVA".into()),
+        to: Some("READER".into()),
+        extension: Some("pdf".into()),
+        min_size: Some(4),
+        max_size: Some(4),
+        local_only: true,
+        ..Default::default()
+    };
+    let before = store.attachment_results(&filter, 0, 1).unwrap();
+    assert_eq!(before.total, 0);
+    let clock = store.attachment_revision().unwrap();
+    assert!(store.retain_attachment(&source, Some(b"data")).unwrap());
+    assert_eq!(store.attachment_revision().unwrap(), clock);
+    let after = store.attachment_results(&filter, 0, 1).unwrap();
+    assert!(after.revision > before.revision);
+    let group = after.groups.first().unwrap();
+    assert_eq!(group.matched, std::slice::from_ref(&source.part));
+    assert_eq!(group.retained, group.matched);
+    filter.to = Some("sender".into());
+    assert_eq!(store.attachment_results(&filter, 0, 1).unwrap().total, 0);
+    filter.to = None;
+    filter.extension = Some("txt".into());
+    let siblings = store.attachment_results(&filter, 0, 1).unwrap();
+    let group = siblings.groups.first().unwrap();
+    assert_eq!(group.matched, [other]);
+    assert_eq!(group.retained, std::slice::from_ref(&source.part));
+
+    store
+        .set_message_part(message.id, &source.part, vec![0])
+        .unwrap();
+    assert_eq!(store.prune_parts(4).unwrap(), 0);
+    assert_eq!(store.prune_parts(0).unwrap(), 4);
+    assert_eq!(
+        store
+            .message_part(message.id, &source.part)
+            .unwrap()
+            .unwrap(),
+        b"data"
+    );
+    assert!(store.retain_attachment(&source, None).unwrap());
+    assert_eq!(store.prune_parts(0).unwrap(), 4);
+    assert!(!store.part_cached(message.id, &source.part).unwrap());
+}
+
+#[test]
+fn recent_ranks_matching_parts_globally_and_clears_only_the_chosen_account() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let other = account(&mut store, "other@example.com");
+    let a = store.seed_message(inbox(&store, owner), 1, "older", 1);
+    let b = store.seed_message(inbox(&store, other), 1, "newer", 2);
+    let files: Vec<_> = (1..=50)
+        .map(|n| file(&n.to_string(), "item.pdf", 1))
+        .collect();
+    let first = publish_files(&mut store, &a, &files);
+    let second = publish_files(&mut store, &b, &[file("1", "b.pdf", 4)]);
+    let clock = store.attachment_revision().unwrap();
+    for file in files.iter().rev() {
+        store
+            .record_attachment_use(a.id, &file.part, first.generation)
+            .unwrap();
+    }
+    store
+        .record_attachment_use(b.id, &second.part, second.generation)
+        .unwrap();
+    store
+        .record_attachment_use(a.id, &first.part, first.generation)
+        .unwrap();
+    let recent = AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
+    let page = store.attachment_results(&recent, 0, 1).unwrap();
+    assert_eq!((page.total, page.next), (50, Some(1)));
+    let group = page.groups.first().unwrap();
+    assert_eq!(group.group.message.id, a.id);
+    assert_eq!(group.group.attachments, files);
+    assert!(!group.matched.contains(&PartId("50".into())));
+    store.clear_attachment_history(Some(owner), 0).unwrap();
+    let page = store.attachment_results(&recent, 0, 1).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.groups.first().unwrap().group.message.id, b.id);
+    assert_eq!(store.attachment_revision().unwrap(), clock);
+    store.delete_account(other).unwrap();
+    assert_eq!(store.attachment_results(&recent, 0, 1).unwrap().total, 0);
+}
+
+#[test]
+fn replaced_mime_cannot_inherit_an_old_pin_or_history() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let message = store.seed_message(inbox(&store, owner), 1, "source", 1);
+    let id = message.id;
+    store.set_message_structure(id, vec![1]).unwrap();
+    let files = [file("1", "same.pdf", 4)];
+    let recent = AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
+    for replace_body in [false, true] {
+        if replace_body {
+            store.set_message_body(id, vec![1], String::new()).unwrap();
+        }
+        let source = publish_files(&mut store, &message, &files);
+        assert!(store.retain_attachment(&source, Some(b"data")).unwrap());
+        store
+            .record_attachment_use(id, &source.part, source.generation)
+            .unwrap();
+        assert_eq!(store.attachment_results(&recent, 0, 1).unwrap().total, 1);
+        if replace_body {
+            // A changed IMAP structure cannot replace an authoritative whole body.
+            store.set_message_structure(id, vec![3]).unwrap();
+            assert!(store.attachment_member(&source).unwrap());
+            assert_eq!(
+                store.attachment_results(&recent, 0, 1).unwrap().groups[0].retained,
+                std::slice::from_ref(&source.part)
+            );
+            store.set_message_body(id, vec![2], String::new()).unwrap();
+        } else {
+            store.set_message_structure(id, vec![2]).unwrap();
+        }
+        let current = publish_files(&mut store, &message, &files);
+        assert!(store.attachment_member(&current).unwrap());
+        assert!(!store.attachment_member(&source).unwrap());
+        assert!(!store.retain_attachment(&source, Some(b"late")).unwrap());
+        assert!(!store.part_cached(id, &source.part).unwrap());
+        store
+            .record_attachment_use(id, &source.part, source.generation)
+            .unwrap();
+        assert_eq!(store.attachment_results(&recent, 0, 1).unwrap().total, 0);
+    }
+}
+
+#[test]
+fn scoped_clear_counts_server_release_even_before_worker_claims_it() {
+    let recent = AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
+    for (now, expected) in [(99, 1), (100, 0), (101, 0)] {
+        let mut store = MemoryStorage::default();
+        let owner = account(&mut store, "owner@example.com");
+        let message = store.seed_message(inbox(&store, owner), 1, "source", 1);
+        let source = publish_files(&mut store, &message, &[file("1", "report.pdf", 4)]);
+        let mut send = report(owner, 1);
+        send.phase = OutboxPhase::ServerHeld { until: 100 };
+        let id = store.enqueue_outbox(send).unwrap().item.id;
+        store.track_attachment_send(id, &[source]).unwrap();
+
+        store.clear_attachment_history(Some(owner), now).unwrap();
+        store
+            .set_outbox_state(id, &fluxmail_proto::OutboxState::Working)
+            .unwrap();
+        store.finish_attachment_send(id).unwrap();
+        let page = store.attachment_results(&recent, 0, 1).unwrap();
+        assert_eq!(page.total, expected, "cleared at {now}");
+    }
+}
+
+#[test]
+fn clear_after_failed_history_forgets_accepted_sources_but_not_future_deliveries() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let sender = account(&mut store, "sender@example.com");
+    let mut source = |account| {
+        let message = store.seed_message(inbox(&store, account), 1, "source", 1);
+        publish_files(&mut store, &message, &[file("1", "report.pdf", 4)])
+    };
+    let original = source(owner);
+    let other = source(sender);
+    let mut link = |compose, files: &[AttachmentRef]| {
+        let id = store
+            .enqueue_outbox(report(sender, compose))
+            .unwrap()
+            .item
+            .id;
+        store.track_attachment_send(id, files).unwrap();
+        id
+    };
+    let submitted = link(1, &[original.clone(), other.clone()]);
+    let files = std::slice::from_ref(&original);
+    let partial = link(2, files);
+    let future = link(3, files);
+    let blind = store
+        .enqueue_outbox_copies(
+            report(sender, 4),
+            vec![NewCopy {
+                recipient: "blind@example.com".into(),
+                raw: vec![],
+            }],
+        )
+        .unwrap()
+        .item
+        .id;
+    store.track_attachment_send(blind, files).unwrap();
+    store
+        .set_outbox_progress(submitted, None, Some(&OutboxPhase::Submitted))
+        .unwrap();
+    store
+        .set_outbox_recipients(partial, &["later@example.com".into()])
+        .unwrap();
+    store
+        .set_outbox_copy(blind, "blind@example.com", &CopyState::Delivered)
+        .unwrap();
+    for id in [submitted, partial, blind] {
+        super::locked(&store.0).fail_history_write = true;
+        assert!(store.finish_attachment_send(id).is_err());
+    }
+    store.clear_attachment_history(Some(owner), 0).unwrap();
+    assert!(!store.finish_attachment_send(partial).unwrap());
+    assert!(!store.finish_attachment_send(blind).unwrap());
+    assert!(store.finish_attachment_send(submitted).unwrap());
+    let recent = AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
+    let page = store.attachment_results(&recent, 0, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.groups[0].group.message.id, other.message);
+    store.clear_attachment_history(None, 0).unwrap();
+    store
+        .set_outbox_progress(future, None, Some(&OutboxPhase::Submitted))
+        .unwrap();
+    assert!(store.finish_attachment_send(future).unwrap());
+    let page = store.attachment_results(&recent, 0, 10).unwrap();
+    assert_eq!(page.groups[0].group.message.id, original.message);
+}
+
+#[test]
+fn accepted_copy_records_an_original_once_even_across_republication() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let message = store.seed_message(inbox(&store, owner), 1, "source", 1);
+    let files = [file("1", "report.pdf", 4)];
+    let source = publish_files(&mut store, &message, &files);
+    let recent = AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
+    let queued = report(owner, 1);
+    let copy = NewCopy {
+        recipient: "blind@example.com".into(),
+        raw: Vec::new(),
+    };
+    let id = store
+        .enqueue_outbox_copies(queued, vec![copy])
+        .unwrap()
+        .item
+        .id;
+    store
+        .track_attachment_send(id, std::slice::from_ref(&source))
+        .unwrap();
+    assert_eq!(store.attachment_results(&recent, 0, 1).unwrap().total, 0);
+    store.set_snoozed(&[message.id], Some(10)).unwrap();
+    assert!(!store.attachment_member(&source).unwrap());
+    let accepted = store
+        .set_outbox_copy(id, "blind@example.com", &CopyState::Delivered)
+        .unwrap()
+        .unwrap();
+    assert!(accepted.item.accepted);
+    store.finish_attachment_send(id).unwrap();
+    store.set_snoozed(&[message.id], None).unwrap();
+    publish_files(&mut store, &message, &files);
+    assert_eq!(store.attachment_results(&recent, 0, 1).unwrap().total, 1);
+    store.clear_attachment_history(None, 0).unwrap();
+    store.finish_attachment_send(id).unwrap();
+    assert_eq!(store.attachment_results(&recent, 0, 1).unwrap().total, 0);
+}
+
+fn report(account: AccountId, compose: u64) -> NewOutbox {
+    NewOutbox {
+        compose: ComposeId(compose),
+        account,
+        kind: OutboxKind::Send,
+        phase: OutboxPhase::Ready,
+        raw: Vec::new(),
+        envelope: Envelope::new("owner@example.com", vec!["reader@example.com".into()]),
+        subject: "report".into(),
+        to: Vec::new(),
+        replaces: None,
+        reply_of: None,
+        forward_of: None,
+        receipt_for: None,
+        queued_at: 0,
+        schedule: None,
+    }
 }
 
 #[test]

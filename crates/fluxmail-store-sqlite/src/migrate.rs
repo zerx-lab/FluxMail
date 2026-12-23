@@ -45,6 +45,8 @@ const MESSAGE_CONTENT_STEP: &str = "ALTER TABLE messages ADD COLUMN priority INT
         PRIMARY KEY (kind, value)
     ) STRICT, WITHOUT ROWID;";
 
+const ATTACHMENT_USAGE_STEP: &str = include_str!("migrate/attachment_usage.sql");
+
 /// Schema steps; the database's `user_version` is the number applied.
 /// Append only: a released step never changes, and an entity edit comes with
 /// the step that makes the same change.
@@ -619,6 +621,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CALENDAR_STEP,
     CALENDAR_REMINDER_STEP,
     include_str!("migrate/attachment_index.sql"),
+    ATTACHMENT_USAGE_STEP,
 ];
 
 /// Schema step of the calendar reminders already announced, so a restart
@@ -1118,6 +1121,7 @@ fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Res
     let backfill: Option<fn(&Connection) -> rusqlite::Result<()>> = match step {
         CONTACT_FIELDS_STEP => Some(backfill_contact_vcards),
         CATEGORY_STEP => Some(categories::backfill),
+        ATTACHMENT_USAGE_STEP => Some(crate::attachment_index::backfill_contacts),
         _ => None,
     };
     let mut action = MigrationStep::Schema;

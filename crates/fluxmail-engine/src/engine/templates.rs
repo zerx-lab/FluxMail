@@ -26,12 +26,12 @@ impl Engine {
         Ok(self.shared.lock()?.templates()?)
     }
 
-    pub(super) fn add_template(&self, name: &str, draft: &TemplateDraft) -> Result<(), Error> {
+    pub(super) fn add_template(&self, name: &str, mut draft: TemplateDraft) -> Result<(), Error> {
         let name = checked_name(name)?;
-        checked_draft(draft)?;
+        self.materialize_template(&mut draft)?;
         self.shared
             .lock()?
-            .insert_template(name, draft)
+            .insert_template(name, &draft)
             .map_err(|error| named(error, name))?;
         announce(&self.shared)
     }
@@ -40,13 +40,13 @@ impl Engine {
         &self,
         id: TemplateId,
         name: &str,
-        draft: &TemplateDraft,
+        mut draft: TemplateDraft,
     ) -> Result<(), Error> {
         let name = checked_name(name)?;
-        checked_draft(draft)?;
+        self.materialize_template(&mut draft)?;
         self.shared
             .lock()?
-            .update_template(id, name, draft)
+            .update_template(id, name, &draft)
             .map_err(|error| named(error, name))?
             .ok_or(Error::TemplateNotFound(id))?;
         announce(&self.shared)
@@ -288,19 +288,26 @@ fn checked_name(name: &str) -> Result<&str, Error> {
     Ok(name)
 }
 
-/// Refuses a template that holds what is not its own: a template belongs to
-/// no account, so its attachments cannot name a stored message.
-fn checked_draft(draft: &TemplateDraft) -> Result<(), Error> {
-    if draft
-        .attachments
-        .iter()
-        .any(|file| !matches!(file.content, AttachmentContent::Bytes(_)))
-    {
-        return Err(invalid(
-            "a template keeps attachments that hold their bytes only",
-        ));
+impl Engine {
+    /// Templates outlive the editor and belong to no account. Resolve
+    /// staged files before taking the storage lock; never persist a token,
+    /// source identity or a reference to a stored message.
+    fn materialize_template(&self, draft: &mut TemplateDraft) -> Result<(), Error> {
+        for file in &mut draft.attachments {
+            match &file.content {
+                AttachmentContent::Bytes(_) => {}
+                AttachmentContent::Staged { token, size, .. } => {
+                    file.content = AttachmentContent::Bytes(self.staged_bytes(token, *size)?);
+                }
+                AttachmentContent::Message(_) | AttachmentContent::Part { .. } => {
+                    return Err(invalid(
+                        "a template keeps attachments that hold their bytes only",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn invalid(message: &str) -> Error {

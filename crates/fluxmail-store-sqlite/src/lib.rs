@@ -10,6 +10,7 @@
 mod accounts;
 mod attachment_index;
 mod attachment_results;
+mod attachment_usage;
 mod bodies;
 mod calendar;
 mod categories;
@@ -67,15 +68,15 @@ use fluxmail_engine::{
     ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, AttachmentFilter, AttachmentResults, Calendar, CalendarEvent,
-    CalendarEventId, CalendarId, CalendarKind, CardDavSettings, CertificatePin, ContactId,
-    CryptoScheme, Directory, DirectoryId, Failure, FailureKind, Identity, IdentityFields,
-    IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue, MailboxId, MailboxRole,
-    MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState,
-    PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId,
-    ScreenedSender, Screening, Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup,
-    SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId, ThreadId,
-    ThreadSummary, TrustedCertificate,
+    Account, AccountId, AttachmentFilter, AttachmentRef, AttachmentResults, Calendar,
+    CalendarEvent, CalendarEventId, CalendarId, CalendarKind, CardDavSettings, CertificatePin,
+    ContactId, CryptoScheme, Directory, DirectoryId, Failure, FailureKind, Identity,
+    IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue, MailboxId,
+    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
+    OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch,
+    SavedSearchId, ScreenedSender, Screening, Search, SearchCriteria, SearchScope, SenderDecision,
+    SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId,
+    ThreadId, ThreadSummary, TrustedCertificate,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use rusqlite::Connection;
@@ -520,6 +521,62 @@ impl Storage for SqliteStorage {
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {
         self.worker.run(attachment_index::source)
+    }
+
+    fn attachment_member(&self, source: &AttachmentRef) -> Result<bool, StorageError> {
+        let source = source.clone();
+        self.worker
+            .run(move |db| attachment_usage::member(db, &source))
+    }
+
+    fn retain_attachment(
+        &mut self,
+        source: &AttachmentRef,
+        data: Option<&[u8]>,
+    ) -> Result<bool, StorageError> {
+        let source = source.clone();
+        let data = data.map(<[u8]>::to_vec);
+        self.worker
+            .run(move |db| attachment_usage::retain(db, source, data))
+    }
+
+    fn record_attachment_use(
+        &mut self,
+        message: MessageId,
+        part: &PartId,
+        generation: u64,
+    ) -> Result<(), StorageError> {
+        let source = AttachmentRef {
+            message,
+            part: part.clone(),
+            generation,
+        };
+        self.worker
+            .run(move |db| attachment_usage::record_use(db, source))
+    }
+
+    fn clear_attachment_history(
+        &mut self,
+        account: Option<AccountId>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| attachment_usage::clear(db, account, now))
+    }
+
+    fn track_attachment_send(
+        &mut self,
+        id: OutboxId,
+        files: &[AttachmentRef],
+    ) -> Result<(), StorageError> {
+        let files = files.to_vec();
+        self.worker
+            .run(move |db| attachment_usage::track_send(db, id, files))
+    }
+
+    fn finish_attachment_send(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| attachment_usage::finish_send(db, id))
     }
 
     fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
