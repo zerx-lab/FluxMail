@@ -1364,9 +1364,10 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
             };
             let list = Rc::clone(&for_cards);
             let download = Rc::clone(&for_cards);
+            let part = att.part.clone();
             styled::attachment_card(
                 card_data,
-                move || actions.busy(),
+                move || actions.busy(id, &part),
                 move || actions.preview(id, Rc::clone(&list), idx),
                 styled::can_save_files().then_some(move || {
                     if let Some(file) = download.get(idx) {
@@ -1379,7 +1380,7 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
         column = column.child(styled::attachments_section(
             visible.len(),
             total_bytes,
-            move || actions.busy(),
+            move || actions.saving_batch(),
             styled::can_save_files().then_some(move || actions.save_group(id, &all)),
             cards,
         ));

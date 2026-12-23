@@ -1,7 +1,10 @@
 //! Motion tokens: how long things take, how they ease, how far they move.
 //! Components take every duration, curve and distance from here.
 
-use nsh_core::{element::StyleRefinement, prelude::*};
+use nsh_core::{
+    element::{LayoutAnimation, LayoutCurve, LayoutTransition, StyleRefinement, animate_layout},
+    prelude::*,
+};
 
 /// A hover wash or a color change.
 pub(crate) const INSTANT_MS: f32 = 120.0;
@@ -164,6 +167,32 @@ pub(crate) fn cross_fade(content: impl IntoElement) -> View {
 pub(crate) fn wave_delay_ms(index: usize) -> f32 {
     let step = u16::try_from(index).map_or(WAVE_ROWS, |index| index.min(WAVE_ROWS));
     f32::from(step) * WAVE_STEP_MS
+}
+
+/// Lets the rows a disclosure adds or takes away fade while their neighbours
+/// move over [`BASE_MS`], in the commit this is called in. Call it with the
+/// person's own press only: scrolling, filtering and paging stay still.
+pub(crate) fn unfold_rows() {
+    if reduce_motion() {
+        return;
+    }
+    let transition = LayoutTransition::new(LayoutCurve::Bezier(SOFT_SETTLE), BASE_MS);
+    animate_layout(LayoutAnimation {
+        create: Some(transition),
+        update: Some(transition),
+        ..LayoutAnimation::default()
+    });
+}
+
+/// The slow breath of a line that says work of unknown extent goes on, once
+/// per [`PULSE_RING_MS`].
+pub(crate) fn breathe() -> MotionSpec {
+    MotionSpec::new(
+        KeyframeTiming::new(PULSE_RING_MS)
+            .easing(Easing::EASE)
+            .infinite(),
+    )
+    .values(MotionChannel::Opacity, [0.2, 0.7, 0.2])
 }
 
 /// Smooth continuous rotation for the loading arc.

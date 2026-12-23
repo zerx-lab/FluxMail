@@ -52,6 +52,8 @@ fn filtered_siblings_never_silently_join_a_save() {
     ));
     display.select_all_loaded();
     assert!(display.all());
+    // The files the search left out are not selected with the others.
+    assert!(!display.get(1).unwrap().selected);
     assert_eq!(
         display
             .group(id)
@@ -113,6 +115,14 @@ fn folding_a_group_shifts_following_rows_without_conflating_equal_parts() {
             related: false
         }
     ));
+    // The files behind "Show more" are part of the selection, or not.
+    assert!(display.get(4).unwrap().selected);
+    display.select(id, Some(&PartId("3".to_owned())));
+    assert!(!display.get(4).unwrap().selected);
+    display.select(id, Some(&PartId("3".to_owned())));
+    display.select(id, Some(&PartId("0".to_owned())));
+    assert!(display.get(4).unwrap().selected);
+    display.select(id, Some(&PartId("0".to_owned())));
     assert!(!display.get(5).unwrap().selected);
     display.toggle(id);
     assert_eq!(display.len(), 2);
@@ -203,7 +213,7 @@ fn an_offpage_snooze_cannot_mask_a_deselected_visible_file() {
 }
 
 #[test]
-fn failed_export_prunes_missing_offpage_parts_but_keeps_disclosed_siblings() {
+fn an_export_prunes_missing_offpage_parts_but_keeps_disclosed_siblings() {
     let mut display = Display {
         total: 53,
         revision: Some(1),
@@ -222,19 +232,11 @@ fn failed_export_prunes_missing_offpage_parts_but_keeps_disclosed_siblings() {
     display.revision = Some(2);
     display.total = 52;
     display.replace((1..=50).map(|i| group(i, &["hit.pdf"])).collect());
-    let mut files = Vec::new();
-    for hit in (1..=51)
-        .map(|i| group(i, &["hit.pdf"]))
-        .chain([group(52, &["hit.pdf", "related.png"])])
-    {
-        files.extend(
-            hit.files
-                .iter()
-                .cloned()
-                .map(|file| (hit.id, hit.generation, file)),
-        );
-    }
-    display.recover_selection(files, HashMap::from([(id, 1)]));
+    let mut gone = Selection::default();
+    gone.insert(MessageId::new(53), 1, [PartId("0".into())]);
+    // Another source of the same message is not what went missing.
+    gone.insert(MessageId::new(51), 9, [PartId("0".into())]);
+    display.forget(2, &gone);
     assert!(display.all());
     assert_eq!(display.choices.selection.count, 53);
     assert!(
@@ -282,4 +284,47 @@ fn refreshed_groups_reconcile_changed_parts_and_removed_messages() {
             .unwrap()
             .contains(&PartId("1".into()))
     );
+}
+
+#[test]
+fn showing_more_names_the_first_new_file_and_finds_every_row_again() {
+    let mut bundle = group(2, &["cover.png", "a.pdf", "b.pdf", "c.pdf", "d.pdf"]);
+    let id = bundle.id;
+    // The search hides the first file, folding hides the last one.
+    bundle.matched.remove(&PartId("0".into()));
+    let mut display = Display::default();
+    display.append([group(1, &["one.pdf"]), bundle]);
+    assert_eq!(display.expand(id), Some(PartId("0".into())));
+    assert_eq!(display.expand(id), None);
+    for index in 0..display.len() {
+        let place = display.get(index).unwrap().place();
+        assert_eq!(display.position(&place), Some(index));
+    }
+    assert_eq!(display.position(&Place::More(id)), None);
+}
+
+#[test]
+fn another_order_keeps_the_choices_and_another_search_does_not() {
+    let question = |query: &str, sort| {
+        (
+            Vec::new(),
+            AttachmentFilter {
+                account: None,
+                query: query.into(),
+                kind: Default::default(),
+                sent: None,
+                dates: None,
+                sort,
+            },
+        )
+    };
+    let mut display = Display::default();
+    assert!(display.ask(question("plan", ui::attachments::Sort::Newest)));
+    display.append([group(1, &["plan.pdf"])]);
+    display.select(MessageId::new(1), None);
+    assert!(!display.ask(question("plan", ui::attachments::Sort::Newest)));
+    assert!(display.ask(question("plan", ui::attachments::Sort::Largest)));
+    assert_eq!(display.choices.selection.count, 1);
+    assert!(display.ask(question("plane", ui::attachments::Sort::Largest)));
+    assert_eq!(display.choices.selection.count, 0);
 }

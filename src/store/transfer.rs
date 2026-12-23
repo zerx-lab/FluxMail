@@ -23,7 +23,7 @@ use nsh_core::{platform::Os, prelude::*};
 use super::{Message, Store, describe, message};
 use crate::mail_security::sanitize_filename;
 
-pub(crate) use files::{BackupFile, write_private};
+pub(crate) use files::{BackupFile, write_file, write_private};
 
 /// How often the size of a running export is read.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);

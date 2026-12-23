@@ -562,14 +562,10 @@ pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> imp
         )
 }
 
-/// A muted disclosure chevron (down when expanded, right when collapsed).
+/// A muted disclosure chevron that turns from right (collapsed) to down
+/// (expanded).
 pub(crate) fn disclosure_chevron(open: impl Fn() -> bool + 'static) -> impl IntoElement {
-    dynamic(move || {
-        let glyph = if open() {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        icon(glyph, IconSize::Sm).text_color(move || theme().muted_foreground)
-    })
+    settle(icon(Icon::ChevronRight, IconSize::Sm), reduce_motion())
+        .rotate(move || deg(if open() { 90.0 } else { 0.0 }))
+        .text_color(move || theme().muted_foreground)
 }

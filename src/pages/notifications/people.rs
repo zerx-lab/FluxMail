@@ -1,7 +1,7 @@
 //! The important contacts: whose mail always alerts, and the dialog that
 //! picks them from the address book.
 
-use std::{collections::HashSet, rc::Rc, time::Duration};
+use std::{collections::HashSet, rc::Rc};
 
 use fluxmail_proto::{ContactPageRequest, ContactScope, ContactSort, EmailAddress};
 use nsh_core::prelude::*;
@@ -17,7 +17,6 @@ use crate::{
 /// Contacts shown at once; the search finds the others.
 const SHOWN: u32 = 50;
 const WIDTH: Points = px(480.0);
-const TYPING_PAUSE: Duration = Duration::from_millis(125);
 
 pub(super) fn section(store: Store, engine: EngineSettings) -> impl IntoElement {
     ui::section(
@@ -186,7 +185,7 @@ fn picker(editor: Editor, close: impl Fn() + Copy + 'static) -> impl IntoElement
         let term = term.get();
         spawn(async move {
             if !term.is_empty() {
-                timer(TYPING_PAUSE).await;
+                timer(ui::TYPING_PAUSE).await;
             }
             let found = find(store, term.clone()).await;
             answer.set(Some((term, found)));

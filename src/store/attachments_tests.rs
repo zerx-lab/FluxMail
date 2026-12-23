@@ -1,0 +1,765 @@
+//! The attachment center over a scripted engine: slow downloads, mail that
+//! arrives in the middle, and the keyboard's place among rebuilt rows.
+
+use std::{
+    cell::RefCell,
+    future::ready,
+    path::Path,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use fluxmail_proto::{
+    Attachment, AttachmentFinding, AttachmentGroup, AttachmentLocation, AttachmentMatch,
+    AttachmentProgress, AttachmentResults, AttachmentRiskLevel, AttachmentSecurityReport,
+    AttachmentThreatKind, Bytes, GmailSettings, PartId, ServerSettings,
+};
+use nsh_core::{
+    Command as HostCommand,
+    element::desktop::window as app_window,
+    platform::{Idiom, Os},
+};
+use nsh_engine::{Clock, EngineConfig, Root};
+use nsh_testing::Headless;
+use tempfile::tempdir;
+
+use super::*;
+use crate::{
+    backend::Backend,
+    extensions::{
+        AttachmentInspectionInput, AttachmentSecurityInspectorRegistration, ExtensionId, Extensions,
+    },
+    nav::{Nav, Tab},
+    pages, ui,
+};
+
+const ACCOUNT: AccountId = AccountId::new(1);
+const GONE: Duration = Duration::from_secs(3);
+/// How long a file whose name starts with `slow` downloads.
+const DOWNLOAD: Duration = Duration::from_millis(900);
+/// How long the engine looks for a query.
+const SEARCH: Duration = Duration::from_millis(400);
+const CENTER: &str = "role:tab[Attachment Center]";
+const PROGRESS: &str = "id:attachment-save-progress";
+const UNRESOLVED: &str =
+    "Attachment details unavailable for 1 messages, such as encrypted or not yet downloaded mail";
+
+/// What a file holds, so a test can tell whose bytes were written.
+fn content(name: &str) -> Vec<u8> {
+    format!("Contents of {name}").into_bytes()
+}
+
+#[derive(Default)]
+struct Catalog {
+    /// Messages by id, newest first, with the names of their files.
+    messages: Vec<(i64, Vec<String>)>,
+    revision: u64,
+    cached: Vec<(i64, String)>,
+    offline: bool,
+    /// Mail arrives after this many more answers, between two pages.
+    arrivals: Vec<usize>,
+}
+
+thread_local! {
+    static CATALOG: RefCell<Catalog> = RefCell::default();
+}
+
+impl Catalog {
+    fn file(&self, message: i64, index: usize, name: &str) -> Attachment {
+        let part = index.to_string();
+        let cached = self.cached.contains(&(message, part.clone()));
+        Attachment {
+            part: PartId(part),
+            name: Some(name.to_owned()),
+            mime_type: "text/plain".into(),
+            // The server's estimate, until the part itself is here.
+            size: if cached {
+                content(name).len().try_into().unwrap()
+            } else {
+                9
+            },
+            content_id: None,
+            inline: false,
+            location: if cached {
+                AttachmentLocation::Cached
+            } else {
+                AttachmentLocation::Remote
+            },
+        }
+    }
+
+    fn arrive(&mut self) {
+        self.revision += 1;
+        let id = 1000 + i64::try_from(self.revision).unwrap();
+        self.messages.insert(0, (id, vec![format!("new-{id}.txt")]));
+    }
+
+    fn page(&mut self, query: &str, offset: u32, limit: u32) -> AttachmentResults {
+        if let Some(left) = self.arrivals.first_mut() {
+            if *left == 0 {
+                self.arrivals.remove(0);
+                self.arrive();
+            } else {
+                *left -= 1;
+            }
+        }
+        let hits: Vec<_> = self
+            .messages
+            .iter()
+            .filter_map(|(id, names)| {
+                let attachments: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| self.file(*id, index, name))
+                    .collect();
+                let matched: Vec<_> = attachments
+                    .iter()
+                    .filter(|file| file.name.as_ref().unwrap().contains(query))
+                    .map(|file| file.part.clone())
+                    .collect();
+                (!matched.is_empty()).then(|| AttachmentMatch {
+                    generation: 1,
+                    group: AttachmentGroup {
+                        message: serde_json::from_value(serde_json::json!({
+                            "id": id, "account": ACCOUNT, "mailbox": 1, "thread": id,
+                            "subject": format!("Letter {id}"), "to": [], "cc": [], "date": id,
+                            "flags": fluxmail_proto::MessageFlags::default(), "keywords": [],
+                            "size": 42
+                        }))
+                        .unwrap(),
+                        attachments,
+                    },
+                    matched,
+                    sent: false,
+                })
+            })
+            .collect();
+        let end = offset + limit;
+        AttachmentResults {
+            total: u32::try_from(hits.iter().map(|hit| hit.matched.len()).sum::<usize>()).unwrap(),
+            next: (hits.len() > end as usize).then_some(end),
+            groups: hits
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect(),
+            revision: self.revision,
+            ..Default::default()
+        }
+    }
+}
+
+struct Scripted {
+    events: Receiver<Event>,
+    _sender: Sender<Event>,
+}
+
+impl Backend for Scripted {
+    fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        let refused = || Failure::new(FailureKind::Unavailable, "not scripted");
+        match query {
+            Query::AttachmentResults {
+                filter,
+                offset,
+                limit,
+            } => {
+                return Box::pin(async move {
+                    if !filter.query.is_empty() {
+                        timer(SEARCH).await;
+                    }
+                    Ok(Response::AttachmentResults(CATALOG.with_borrow_mut(
+                        |catalog| catalog.page(&filter.query, offset, limit),
+                    )))
+                });
+            }
+            Query::IndexedAttachment { message, part, .. } => {
+                return Box::pin(async move {
+                    let id = message.get();
+                    let name = CATALOG.with_borrow(|catalog| {
+                        if catalog.offline {
+                            return None;
+                        }
+                        let (_, names) = catalog.messages.iter().find(|(m, _)| *m == id)?;
+                        names.get(part.0.parse::<usize>().unwrap()).cloned()
+                    });
+                    let name = name.ok_or_else(refused)?;
+                    if name.starts_with("slow") {
+                        timer(DOWNLOAD).await;
+                    }
+                    // As the engine does: a new revision, and no event.
+                    CATALOG.with_borrow_mut(|catalog| {
+                        catalog.cached.push((id, part.0));
+                        catalog.revision += 1;
+                    });
+                    Ok(Response::IndexedAttachment(Bytes(content(&name))))
+                });
+            }
+            _ => {}
+        }
+        Box::pin(ready(match query {
+            // An account the page calls offline is not asked, as in the engine.
+            Query::RefreshAttachmentIndex { cached_only, .. } => {
+                let held =
+                    !cached_only.is_empty() || CATALOG.with_borrow(|catalog| catalog.offline);
+                Ok(Response::RefreshAttachmentIndex(AttachmentProgress {
+                    next: None,
+                    unavailable: u32::from(held),
+                    cached_only: if held { vec![ACCOUNT] } else { Vec::new() },
+                }))
+            }
+            Query::Accounts => Ok(Response::Accounts(vec![Account {
+                id: ACCOUNT,
+                display_name: "Example".to_owned(),
+                address: EmailAddress::parse("reader@example.org").unwrap(),
+                settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+                sync_interval_secs: None,
+            }])),
+            Query::Mailboxes => Ok(Response::Mailboxes(Vec::new())),
+            Query::SyncStates => Ok(Response::SyncStates(Vec::new())),
+            Query::Outbox => Ok(Response::Outbox(Vec::new())),
+            Query::Tags => Ok(Response::Tags(Vec::new())),
+            Query::SavedSearches => Ok(Response::SavedSearches(Vec::new())),
+            Query::Identities => Ok(Response::Identities(Vec::new())),
+            Query::SenderLogos => Ok(Response::SenderLogos(Vec::new())),
+            Query::SiteIcons => Ok(Response::SiteIcons(Vec::new())),
+            Query::ReplyReminders => Ok(Response::ReplyReminders(Vec::new())),
+            Query::SenderPolicies => Ok(Response::SenderPolicies(Default::default())),
+            Query::ScreenedSenders => Ok(Response::ScreenedSenders(Vec::new())),
+            Query::PendingOperations => Ok(Response::PendingOperations(Vec::new())),
+            Query::ScopePage(_) => Ok(Response::ScopePage(fluxmail_proto::ScopePage {
+                messages: Vec::new(),
+                next: None,
+                counts: None,
+            })),
+            Query::Messages { .. } => Ok(Response::Messages(Vec::new())),
+            _ => Err(refused()),
+        }))
+    }
+
+    fn send(&self, _: Command) -> BoxFuture<Result<(), Failure>> {
+        Box::pin(ready(Ok(())))
+    }
+
+    fn subscribe(&self) -> Receiver<Event> {
+        self.events.clone()
+    }
+}
+
+#[component]
+fn Fixture() -> impl IntoElement {
+    let store = Store::start(|| {
+        let (sender, events) = async_channel::unbounded();
+        let backend: SharedBackend = Rc::new(Scripted {
+            events,
+            _sender: sender,
+        });
+        Box::pin(ready(Ok(backend)))
+    });
+    let prefs = Preferences::load();
+    let nav = Nav::new();
+    provide_context(store);
+    provide_context(prefs);
+    provide_context(nav);
+    let extensions = Extensions::new();
+    // Saving a file that an inspector blocks takes a consent.
+    extensions
+        .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+            ExtensionId::new("test.scanner"),
+            "Scanner",
+            |input: AttachmentInspectionInput| async move {
+                let mut report = AttachmentSecurityReport::default();
+                if input.bytes.windows(8).any(|bytes| bytes == b"infected") {
+                    report.push(AttachmentFinding {
+                        kind: AttachmentThreatKind::MalwareDetected,
+                        level: AttachmentRiskLevel::Blocked,
+                        detector: "test.scanner".to_owned(),
+                        summary: "Infected".to_owned(),
+                        detail: None,
+                    });
+                }
+                Ok(report)
+            },
+        ))
+        .leak();
+    provide_context(extensions);
+    ui::appearance::apply(prefs);
+    provide_context(Residency::start(store, prefs, nav));
+    provide_context(MailAlerts::start(store, prefs, nav));
+    // The catalog lives on the engine's thread, not on the test's.
+    on_host_event("mail", move |letters| {
+        let messages = serde_json::from_str(letters.as_str().unwrap()).unwrap();
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.messages = messages;
+            catalog.revision += 1;
+        });
+        store.apply(Event::AttachmentIndexChanged);
+    });
+    on_host_event("arrive", move |_| CATALOG.with_borrow_mut(Catalog::arrive));
+    on_host_event("arrive-between-pages", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.arrivals = vec![1, 1]);
+    });
+    on_host_event("lose", move |id| {
+        let id = id.as_i64().unwrap();
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.messages.retain(|(message, _)| *message != id);
+            catalog.revision += 1;
+        });
+    });
+    on_host_event("remove", move |id| {
+        let id = id.as_i64().unwrap();
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.messages.retain(|(message, _)| *message != id);
+            catalog.revision += 1;
+        });
+        store.apply(Event::MessagesRemoved {
+            ids: vec![MessageId::new(id)],
+        });
+    });
+    on_host_event("offline", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.offline = true);
+    });
+    on_host_event("online", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.offline = false);
+    });
+    on_host_event("sync", move |outcome| {
+        let failed = |kind| SyncState::Failed(Failure::new(kind, "scripted"));
+        let state = match outcome.as_str().unwrap() {
+            "refused" => failed(FailureKind::Unauthenticated),
+            "offline" => failed(FailureKind::Unavailable),
+            _ => SyncState::Idle,
+        };
+        store.apply(Event::SyncStateChanged(AccountSync {
+            account: ACCOUNT,
+            state,
+            retry_at: None,
+        }));
+    });
+    on_host_event("close-center", move |_| nav.close(Tab::Attachments));
+    app_window()
+        .id("main")
+        .attributes(ui::appearance::window_attributes(prefs))
+        .content(move || {
+            view()
+                .flex_1()
+                .child(when(
+                    move || store.load() == Load::Ready,
+                    pages::workbench_surface,
+                ))
+                .child(ui::notification_layer(store.notifications(), None))
+        })
+}
+
+/// The attachment center over `letters`, each a message's id and files.
+fn center(letters: &[(i64, &[&str])]) -> Result<Headless, String> {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1400.0), px(800.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<Fixture>().translations(crate::i18n::translations()))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(CENTER)?;
+    app.send_host_event("mail", serde_json::to_string(letters).unwrap().into())?;
+    app.press(CENTER)?;
+    app.wait_for("id:attachment-select-all")?;
+    app.run_for(Duration::from_millis(500))?;
+    Ok(app)
+}
+
+fn send(app: &mut Headless, event: &str) -> Result<(), String> {
+    app.send_host_event(event, nsh_core::JsonValue::Null)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Waits until the last thing the app focused is `selector`.
+fn focused(app: &mut Headless, selector: &str) -> Result<(), String> {
+    app.wait_until(selector, GONE, |screen| {
+        let Ok(id) = screen.id(selector) else {
+            return false;
+        };
+        screen
+            .commands()
+            .iter()
+            .rfind(|(_, command)| matches!(command, HostCommand::Focus))
+            .is_some_and(|(target, _)| *target == id)
+    })
+}
+
+fn preview(name: &str) -> String {
+    format!("role:button[Preview {name}]")
+}
+
+#[test]
+fn a_batch_outlives_the_tab_it_was_started_in() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["slow-notes.txt"])]).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    send(&mut app, "close-center").unwrap();
+    app.wait_for_gone("id:attachment-center", GONE).unwrap();
+    app.wait_for("Saved 2 attachments").unwrap();
+    assert_eq!(names(output.path()), ["slow-notes.txt", "slow-plan.txt"]);
+}
+
+#[test]
+fn cancelling_a_batch_keeps_the_files_that_are_done() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[
+        (3, &["first.txt"]),
+        (2, &["slow-second.txt"]),
+        (1, &["third.txt"]),
+    ])
+    .unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Saved 1 of 3").unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    app.wait_for("Stopping after this file…").unwrap();
+    app.wait_for("Stopped. Attachments saved: 2 of 3.").unwrap();
+    app.wait_for_gone(PROGRESS, GONE).unwrap();
+    // The selection is back in the place the progress had.
+    app.wait_for("3 selected").unwrap();
+    assert_eq!(names(output.path()), ["first.txt", "slow-second.txt"]);
+}
+
+#[test]
+fn a_cancelled_batch_asks_about_no_more_files() {
+    let output = tempdir().unwrap();
+    // As many as one question covers. The last one is still on its way.
+    let files: Vec<_> = (0..16)
+        .map(|i| format!("{}infected-{i}.txt", if i == 15 { "slow-" } else { "" }))
+        .collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let mut app = center(&[(1, &files)]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    app.wait_for("Stopped. Attachments saved: 0 of 16.")
+        .unwrap();
+    assert!(app.pending_dialog().is_none());
+    assert!(names(output.path()).is_empty());
+}
+
+#[test]
+fn a_batch_can_be_followed_and_cancelled_while_nothing_matches() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["slow-notes.txt"])]).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.type_text("id:attachment-search", "zebra").unwrap();
+    app.wait_for("No matching attachments").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    app.wait_for("Stopped. Attachments saved: 1 of 2.").unwrap();
+    app.wait_for_gone(PROGRESS, GONE).unwrap();
+    assert_eq!(names(output.path()), ["slow-plan.txt"]);
+}
+
+#[test]
+fn single_saves_and_a_batch_do_not_wait_for_each_other() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[
+        (3, &["slow-film.txt"]),
+        (2, &["note.txt"]),
+        (1, &["slow-a.txt", "b.txt"]),
+    ])
+    .unwrap();
+    let film = output.path().join("film.txt");
+    let note = output.path().join("note.txt");
+    app.on_pick_save_path(Some(film.clone())).unwrap();
+    app.press("role:button[Save slow-film.txt]").unwrap();
+    app.on_pick_save_path(Some(note.clone())).unwrap();
+    app.press("role:button[Save note.txt]").unwrap();
+    app.wait_for("Saved note.txt").unwrap();
+    assert_eq!(std::fs::read(&note).unwrap(), content("note.txt"));
+    assert!(!film.exists(), "the short file waited for the long one");
+    let batch = tempdir().unwrap();
+    app.on_pick_paths(vec![batch.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-group").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.wait_for("Saved 2 attachments").unwrap();
+    assert_eq!(names(batch.path()), ["b.txt", "slow-a.txt"]);
+    assert_eq!(std::fs::read(&film).unwrap(), content("slow-film.txt"));
+}
+
+#[test]
+fn saving_over_a_file_replaces_it() {
+    let output = tempdir().unwrap();
+    let path = output.path().join("note.txt");
+    std::fs::write(&path, "An older note that is longer than the new one").unwrap();
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.press("role:button[Save note.txt]").unwrap();
+    app.wait_for("Saved note.txt").unwrap();
+    assert_eq!(names(output.path()), ["note.txt"]);
+    assert_eq!(std::fs::read(&path).unwrap(), content("note.txt"));
+}
+
+#[test]
+fn new_mail_does_not_fail_a_batch_and_lost_files_are_counted() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(3, &["a.txt"]), (2, &["slow-b.txt"]), (1, &["c.txt"])]).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("3 selected").unwrap();
+    send(&mut app, "arrive").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Saved 1 of 3").unwrap();
+    send(&mut app, "arrive").unwrap();
+    app.wait_for("Saved 3 attachments").unwrap();
+    assert_eq!(names(output.path()), ["a.txt", "c.txt", "slow-b.txt"]);
+
+    let rest = tempdir().unwrap();
+    app.send_host_event("lose", 1.into()).unwrap();
+    app.on_pick_paths(vec![rest.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Attachments saved: 2 of 3. No longer available: 1.")
+        .unwrap();
+    assert_eq!(names(rest.path()), ["a.txt", "slow-b.txt"]);
+    app.wait_for("2 selected").unwrap();
+}
+
+#[test]
+fn passes_over_all_pages_start_again_when_mail_arrives_between_them() {
+    let output = tempdir().unwrap();
+    let files: Vec<_> = (0..60).map(|i| format!("file-{i}.txt")).collect();
+    let files: Vec<[&str; 1]> = files.iter().map(|name| [name.as_str()]).collect();
+    let letters: Vec<(i64, &[&str])> = (1..).zip(files.iter().map(|f| f.as_slice())).collect();
+    let mut app = center(&letters).unwrap();
+    send(&mut app, "arrive-between-pages").unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    // Mail came twice, and all of it is part of what "all" means now.
+    app.wait_for("62 selected").unwrap();
+    send(&mut app, "arrive-between-pages").unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Saved 62 attachments").unwrap();
+    assert_eq!(names(output.path()).len(), 62);
+}
+
+#[test]
+fn a_search_keeps_the_old_rows_until_the_new_ones_are_here() {
+    let mut app = center(&[(2, &["plan.txt"]), (1, &["quote.txt"])]).unwrap();
+    app.type_text("id:attachment-search", "quote").unwrap();
+    app.run_for(SEARCH / 2).unwrap();
+    app.wait_for(&preview("plan.txt")).unwrap();
+    assert!(app.shows("2 attachments"));
+    app.wait_for_gone(&preview("plan.txt"), GONE).unwrap();
+    assert!(app.shows("1 attachment"));
+    app.wait_for(&preview("quote.txt")).unwrap();
+    // No match is an answer too: it stays while the next one is looked up.
+    app.type_text("id:attachment-search", "zebra").unwrap();
+    app.wait_for("No matching attachments").unwrap();
+    app.type_text("id:attachment-search", "s").unwrap();
+    app.run_for(SEARCH / 2).unwrap();
+    assert!(app.shows("No matching attachments"));
+    app.clear("id:attachment-search").unwrap();
+    app.wait_for(&preview("plan.txt")).unwrap();
+}
+
+#[test]
+fn the_keyboard_walks_selects_and_previews() {
+    let mut app = center(&[
+        (3, &["a.txt"]),
+        (2, &["b1.txt", "b2.txt", "b3.txt", "b4.txt", "b5.txt"]),
+        (1, &["c.txt"]),
+    ])
+    .unwrap();
+    app.press_key("ctrl+f").unwrap();
+    app.press_key("down").unwrap();
+    focused(&mut app, &preview("a.txt")).unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("1 selected").unwrap();
+    app.press_key("down").unwrap();
+    focused(&mut app, "id:attachment-collapse").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("6 selected").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("6 selected", GONE).unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("up").unwrap();
+    focused(&mut app, &preview("b1.txt")).unwrap();
+
+    app.press("id:attachment-more").unwrap();
+    focused(&mut app, &preview("b4.txt")).unwrap();
+
+    // The download changes the row behind the preview.
+    app.press_key("enter").unwrap();
+    app.wait_for("Contents of b4.txt").unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.clear_commands();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Contents of b4.txt", GONE).unwrap();
+    focused(&mut app, &preview("b4.txt")).unwrap();
+    // The rebuilt row is the one that Space goes to.
+    app.press_key("space").unwrap();
+    app.wait_for("1 selected").unwrap();
+    app.press_key("down").unwrap();
+    focused(&mut app, &preview("b5.txt")).unwrap();
+
+    // The focused row's message goes: its neighbour takes over.
+    app.press_key("down").unwrap();
+    focused(&mut app, &preview("c.txt")).unwrap();
+    app.send_host_event("remove", 1.into()).unwrap();
+    app.wait_for_gone(&preview("c.txt"), GONE).unwrap();
+    focused(&mut app, &preview("b5.txt")).unwrap();
+}
+
+#[test]
+fn space_forgets_a_file_that_left_with_the_focus() {
+    let mut app = center(&[(1, &["a.txt"])]).unwrap();
+    app.press_key("ctrl+f").unwrap();
+    app.press_key("down").unwrap();
+    focused(&mut app, &preview("a.txt")).unwrap();
+    // No neighbour is left to take the focus.
+    app.send_host_event("remove", 1.into()).unwrap();
+    app.wait_for_gone(&preview("a.txt"), GONE).unwrap();
+    app.send_host_event("mail", r#"[[2, ["b.txt"]]]"#.into())
+        .unwrap();
+    app.wait_for(&preview("b.txt")).unwrap();
+    app.press_key("ctrl+f").unwrap();
+    // Past the size and date to sort by, which are the 10th and the 11th.
+    for _ in 0..12 {
+        app.press_key("tab").unwrap();
+    }
+    app.press_key("space").unwrap();
+    app.wait_for("1 selected").unwrap();
+    app.wait_for("role:checkbox[Select b.txt]").unwrap();
+}
+
+#[test]
+fn the_header_keeps_the_keyboard_through_a_batch() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["slow-notes.txt"])]).unwrap();
+    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.press_key("ctrl+f").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("1 selected").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("2 selected").unwrap();
+    app.press_key("up").unwrap();
+    // Checkbox, two columns to sort by, Clear, Save selected.
+    for _ in 0..5 {
+        app.press_key("shift+tab").unwrap();
+    }
+    app.press_key("enter").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    focused(&mut app, "id:attachment-save-cancel").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Stopped. Attachments saved: 1 of 2.").unwrap();
+    focused(&mut app, "id:attachment-select-all").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for_gone("2 selected", GONE).unwrap();
+}
+
+#[test]
+fn a_row_keeps_the_keyboard_while_its_file_is_saved() {
+    let output = tempdir().unwrap();
+    let path = output.path().join("plan.txt");
+    let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["b.txt"])]).unwrap();
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.press_key("ctrl+f").unwrap();
+    app.press_key("down").unwrap();
+    focused(&mut app, &preview("slow-plan.txt")).unwrap();
+    // Open original message, Save.
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    // Pressed again while it runs, it saves nothing more.
+    app.press_key("enter").unwrap();
+    app.press_key("down").unwrap();
+    focused(&mut app, &preview("b.txt")).unwrap();
+    assert!(!path.exists(), "the file was saved before the arrow key");
+    app.wait_for("Saved plan.txt").unwrap();
+    assert_eq!(names(output.path()), ["plan.txt"]);
+}
+
+#[test]
+fn a_previewed_file_is_saved_without_a_second_download() {
+    let output = tempdir().unwrap();
+    let path = output.path().join("copy.txt");
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.wait_for("9 B").unwrap();
+    app.press(&preview("note.txt")).unwrap();
+    app.wait_for("Contents of note.txt").unwrap();
+    // The row learns the real size from the download.
+    app.wait_for("id:attachment-center >> text:20 B").unwrap();
+    send(&mut app, "offline").unwrap();
+    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.press("role:button[Save as…]").unwrap();
+    app.wait_for("Saved copy.txt").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), content("note.txt"));
+}
+
+#[test]
+fn a_scan_asks_again_an_account_the_last_one_found_offline() {
+    let letters: &[(i64, &[&str])] = &[(1, &["note.txt"])];
+    let mail = serde_json::to_string(letters).unwrap();
+    let mut app = center(letters).unwrap();
+    send(&mut app, "offline").unwrap();
+    app.send_host_event("mail", mail.clone().into()).unwrap();
+    app.wait_for(UNRESOLVED).unwrap();
+    send(&mut app, "online").unwrap();
+    app.send_host_event("mail", mail.into()).unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+#[test]
+fn an_account_that_recovers_is_scanned_without_new_mail() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    send(&mut app, "offline").unwrap();
+    app.send_host_event("sync", "offline".into()).unwrap();
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for(UNRESOLVED).unwrap();
+    send(&mut app, "online").unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+/// The scripted engine resolves everything once it is asked, so the note
+/// stays only while no scan asks the account.
+#[test]
+fn only_a_refresh_asks_an_account_that_refused_the_sign_in() {
+    let letters: &[(i64, &[&str])] = &[(1, &["note.txt"])];
+    let mail = serde_json::to_string(letters).unwrap();
+    let mut app = center(letters).unwrap();
+    app.send_host_event("sync", "refused".into()).unwrap();
+    for _ in 0..3 {
+        app.send_host_event("mail", mail.clone().into()).unwrap();
+        app.run_for(Duration::from_millis(500)).unwrap();
+        app.wait_for(UNRESOLVED).unwrap();
+    }
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+#[test]
+fn a_macro_document_is_marked_in_words() {
+    let mut app = center(&[(2, &["minutes.docm"]), (1, &["minutes.txt"])]).unwrap();
+    app.wait_for("Caution").unwrap();
+    app.wait_for("role:button[Preview minutes.docm, caution]")
+        .unwrap();
+    app.wait_for(&preview("minutes.txt")).unwrap();
+    assert_eq!(app.screen().count("Caution").unwrap(), 1);
+}

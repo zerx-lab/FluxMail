@@ -96,6 +96,23 @@ fn label(variant: Variant, size: ButtonSize, label: impl IntoReactive<SharedStri
     }
 }
 
+/// A quiet button for a column title: as light as the titles that do not
+/// sort, and as dark as a label while its column orders the rows.
+pub(super) fn column_button(
+    title: impl IntoReactive<SharedString>,
+    active: impl Fn() -> bool + 'static,
+) -> ButtonElement {
+    styled(Variant::Ghost, ButtonSize::Sm).px_1().child(
+        text(title).truncate().text_xs().text_color(move || {
+            if active() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        }),
+    )
+}
+
 fn glyph(variant: Variant, size: ButtonSize, glyph: Icon) -> Svg {
     icon(glyph, size.icon()).text_color(move || content_color(variant))
 }

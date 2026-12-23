@@ -23,7 +23,7 @@ use nsh_core::{
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button, sized_icon_label_button},
-    dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
+    dialog::{ModalPlacement, dialog_footer, dialog_header_with_detail, modal},
     icon::{Icon, IconSize, icon},
     state::{loading_state, retry_state},
     tokens::{GUTTER, HAIRLINE, small_radius},
@@ -110,6 +110,7 @@ pub(crate) fn attachment_preview_modal(
     on_original: Option<impl Fn() + Copy + 'static>,
     on_save_all: Option<impl Fn() + Copy + 'static>,
     busy: impl Fn() -> bool + Copy + 'static,
+    saving_all: impl Fn() -> bool + Copy + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
     let extensions = ensure_extensions();
@@ -128,24 +129,30 @@ pub(crate) fn attachment_preview_modal(
     let modal_close = Rc::clone(&on_close);
     let show_sec_details = signal(false);
 
-    let header_title = move || {
+    let header_name = move || {
         let snap = snapshot();
-        let loc = if snap.location.is_local() {
+        match snap.archive_entry {
+            Some(entry) => format!("{} / {}", snap.name, entry),
+            None => snap.name.to_string(),
+        }
+    };
+    let header_detail = move || {
+        let snap = snapshot();
+        // The size is the entry's own, which is known once it is read.
+        if snap.archive_entry.is_some()
+            && matches!(
+                snap.stage.as_ref(),
+                PreviewStage::Loading | PreviewStage::Failed
+            )
+        {
+            return String::new();
+        }
+        let location = if snap.location.is_local() {
             nsh_core::t!("mail.reader.attachment_local")
         } else {
             nsh_core::t!("mail.reader.attachment_remote")
         };
-        if let Some(entry) = snap.archive_entry {
-            if matches!(
-                snap.stage.as_ref(),
-                PreviewStage::Loading | PreviewStage::Failed
-            ) {
-                return format!("{} / {}", snap.name, entry);
-            }
-            format!("{} / {} · {} · {loc}", snap.name, entry, snap.size_text)
-        } else {
-            format!("{} · {} · {loc}", snap.name, snap.size_text)
-        }
+        format!("{} · {location}", snap.size_text)
     };
 
     let selected = computed(move || snapshot().index);
@@ -257,7 +264,7 @@ pub(crate) fn attachment_preview_modal(
                         Icon::Download,
                         tr("mail.reader.attachment_save_all"),
                     )
-                    .disabled(busy)
+                    .disabled(saving_all)
                     .on_press(save_all)
                 })
             }))
@@ -394,7 +401,11 @@ pub(crate) fn attachment_preview_modal(
     let panel = view()
         // The room `ModalPlacement::Center` leaves inside its gutters.
         .max_h(move || px((window().height - GUTTER - GUTTER).0.max(0.0)))
-        .child(dialog_header(header_title, move || header_close()))
+        .child(dialog_header_with_detail(
+            header_name,
+            header_detail,
+            move || header_close(),
+        ))
         .child(nav_bar)
         .child(siblings)
         .child(

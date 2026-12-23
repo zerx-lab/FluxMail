@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use nsh_base::{alert_dialog, dialog, theme};
-use nsh_core::prelude::*;
+use nsh_core::{EllipsizeMode, prelude::*};
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button},
@@ -139,6 +139,66 @@ pub(crate) fn dialog_header_with_disabled_close(
     disabled: impl Fn() -> bool + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
+    header(
+        header_title(title).flex_1().role(AccessibilityRole::Header),
+        disabled,
+        on_close,
+    )
+}
+
+/// A header for a file: its `name`, and quieter after it a `detail` (tracked;
+/// may be empty). Screen readers hear both as the dialog's heading. A long
+/// name gives way in the middle, so its extension stays.
+pub(crate) fn dialog_header_with_detail(
+    name: impl Fn() -> String + Copy + 'static,
+    detail: impl Fn() -> String + Copy + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    let heading = move || {
+        let detail = detail();
+        if detail.is_empty() {
+            name()
+        } else {
+            format!("{} · {detail}", name())
+        }
+    };
+    let title = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_baseline()
+        .gap_2()
+        .accessible(true)
+        .role(AccessibilityRole::Header)
+        .label(move || SharedString::from(heading()))
+        .child(
+            header_title(name)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .text_overflow(EllipsizeMode::Middle),
+        )
+        .child(
+            text(detail)
+                .flex_shrink_0()
+                .text_xs()
+                .tabular_nums()
+                .text_color(move || theme().muted_foreground),
+        );
+    header(title, || false, on_close)
+}
+
+fn header_title(title: impl Fn() -> String + 'static) -> Text {
+    text(title)
+        .truncate()
+        .text_base()
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+fn header(
+    title: impl IntoElement,
+    disabled: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -148,14 +208,7 @@ pub(crate) fn dialog_header_with_disabled_close(
         .py_3()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
-        .child(
-            text(title)
-                .flex_1()
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD),
-        )
+        .child(title)
         .child(
             sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close"))
                 .disabled(disabled)
