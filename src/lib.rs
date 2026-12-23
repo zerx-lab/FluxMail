@@ -9,6 +9,7 @@
 //! (tokens, theme, chrome and styled controls), [`pages`] (independent
 //! context-driven feature modules), and [`bridge`] (`#[native_module]` exports).
 
+mod attachment_actions;
 mod attachment_preview;
 mod attachment_security;
 mod backend;
@@ -35,21 +36,22 @@ pub use crate::{
     bridge::{
         AccountsSettingsModule, AddAccountDialogModule, AppProvider, AppProviderProps,
         AppearanceSettingsModule, AttachmentSecurityInspectorExt,
-        AttachmentSecurityInspectorExtEvent, AttachmentSecurityInspectorExtProps, CommandExt,
-        CommandExtEvent, CommandExtProps, ComposeModule, ComposeModuleEvent, ComposeModuleProps,
-        ContactsModule, ExtensionHost, ExtensionSlot, ExtensionSlotProps, FluxMailNav,
-        FluxMailPrefs, FluxMailStore, GeneralSettingsModule, MailListModule, MailModule,
-        MailReaderModule, MailSidebarModule, NotificationsSettingsModule, SettingsModule,
-        SettingsSectionExt, SettingsSectionExtProps, SurfaceOverride, SurfaceOverrideProps,
-        TaskBellModule, TranslationSettingsModule, TranslatorProviderExt,
-        TranslatorProviderExtEvent, TranslatorProviderExtProps, WelcomeModule, WorkbenchModule,
-        WorkspacePlace, WorkspacePlaceProps, accounts_settings_module, add_account_dialog_module,
-        app_provider, appearance_settings_module, attachment_security_inspector_ext, command_ext,
-        compose_module, contacts_module, extension_slot, general_settings_module, mail_list_module,
-        mail_module, mail_reader_module, mail_sidebar_module, notifications_settings_module,
-        settings_module, settings_section_ext, surface_override, task_bell_module,
-        translation_settings_module, translator_provider_ext, welcome_module, workbench_module,
-        workspace_place,
+        AttachmentSecurityInspectorExtEvent, AttachmentSecurityInspectorExtProps,
+        AttachmentsModule, CommandExt, CommandExtEvent, CommandExtProps, ComposeModule,
+        ComposeModuleEvent, ComposeModuleProps, ContactsModule, ExtensionHost, ExtensionSlot,
+        ExtensionSlotProps, FluxMailNav, FluxMailPrefs, FluxMailStore, GeneralSettingsModule,
+        MailListModule, MailModule, MailReaderModule, MailSidebarModule,
+        NotificationsSettingsModule, SettingsModule, SettingsSectionExt, SettingsSectionExtProps,
+        SurfaceOverride, SurfaceOverrideProps, TaskBellModule, TranslationSettingsModule,
+        TranslatorProviderExt, TranslatorProviderExtEvent, TranslatorProviderExtProps,
+        WelcomeModule, WorkbenchModule, WorkspacePlace, WorkspacePlaceProps,
+        accounts_settings_module, add_account_dialog_module, app_provider,
+        appearance_settings_module, attachment_security_inspector_ext, attachments_module,
+        command_ext, compose_module, contacts_module, extension_slot, general_settings_module,
+        mail_list_module, mail_module, mail_reader_module, mail_sidebar_module,
+        notifications_settings_module, settings_module, settings_section_ext, surface_override,
+        task_bell_module, translation_settings_module, translator_provider_ext, welcome_module,
+        workbench_module, workspace_place,
     },
     extensions::{
         ActivityPlacement, AttachmentInspectionFuture, AttachmentInspectionInput,
@@ -83,6 +85,7 @@ fn native(registry: &mut Registry) {
         .register::<MailListModule>()
         .register::<MailReaderModule>()
         .register::<ContactsModule>()
+        .register::<AttachmentsModule>()
         .register::<SettingsModule>()
         .register::<AccountsSettingsModule>()
         .register::<GeneralSettingsModule>()

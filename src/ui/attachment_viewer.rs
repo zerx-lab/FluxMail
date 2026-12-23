@@ -22,7 +22,7 @@ use nsh_core::{
 };
 
 use super::{
-    button::{ButtonSize, Variant, sized_button, sized_icon_label_button},
+    button::{ButtonSize, Variant, sized_button, sized_icon_button, sized_icon_label_button},
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
     state::{loading_state, retry_state},
@@ -75,9 +75,11 @@ pub(crate) struct AttachmentPreviewSnapshot {
     pub index: usize,
     pub total: usize,
     pub archive_entry: Option<SharedString>,
+    /// The archive itself passed inspection and the entry has bytes.
+    pub entry_ready: bool,
     pub can_load_full: bool,
     pub security: AttachmentSecurityReport,
-    pub stage: PreviewStage,
+    pub stage: Rc<PreviewStage>,
 }
 
 /// Lets `area` give way in a window too short for its full height, so the
@@ -103,6 +105,11 @@ pub(crate) fn attachment_preview_modal(
     on_retry: impl Fn() + 'static,
     on_open: Option<impl Fn() + 'static>,
     on_save: Option<impl Fn() + 'static>,
+    names: Vec<SharedString>,
+    on_select: impl Fn(usize) + Copy + 'static,
+    on_original: Option<impl Fn() + Copy + 'static>,
+    on_save_all: Option<impl Fn() + Copy + 'static>,
+    busy: impl Fn() -> bool + Copy + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
     let extensions = ensure_extensions();
@@ -129,7 +136,10 @@ pub(crate) fn attachment_preview_modal(
             nsh_core::t!("mail.reader.attachment_remote")
         };
         if let Some(entry) = snap.archive_entry {
-            if matches!(snap.stage, PreviewStage::Loading | PreviewStage::Failed) {
+            if matches!(
+                snap.stage.as_ref(),
+                PreviewStage::Loading | PreviewStage::Failed
+            ) {
                 return format!("{} / {}", snap.name, entry);
             }
             format!("{} / {} · {} · {loc}", snap.name, entry, snap.size_text)
@@ -138,12 +148,37 @@ pub(crate) fn attachment_preview_modal(
         }
     };
 
+    let selected = computed(move || snapshot().index);
+    let siblings = (!names.is_empty()).then(|| {
+        scroll().horizontal().w_full().child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .px_5()
+                .py_1p5()
+                .children(names.into_iter().enumerate().map(move |(index, name)| {
+                    let active = move || selected.get() == index;
+                    sized_button(Variant::Ghost, ButtonSize::Xs, name)
+                        .max_w(px(200.0))
+                        .selected(active)
+                        .bg(move || {
+                            if active() {
+                                theme().primary.opacity(0.12)
+                            } else {
+                                theme().background.opacity(0.0)
+                            }
+                        })
+                        .on_press(move || on_select(index))
+                })),
+        )
+    });
     let nav_prev = Rc::clone(&on_prev);
     let nav_next = Rc::clone(&on_next);
     let nav_back = Rc::clone(&on_back_to_archive);
     let has_nav_bar = computed(move || {
         let snap = snapshot();
-        snap.total > 1 || snap.archive_entry.is_some()
+        snap.total > 1 || snap.archive_entry.is_some() || on_original.is_some()
     });
     let has_archive_back = computed(move || snapshot().archive_entry.is_some());
     let has_multi_attachments = computed(move || snapshot().total > 1);
@@ -155,11 +190,21 @@ pub(crate) fn attachment_preview_modal(
             .flex_row()
             .items_center()
             .justify_between()
+            .flex_wrap()
             .gap_2()
             .px_5()
             .py_1p5()
             .border_b(HAIRLINE)
             .border_color(move || theme().border)
+            .child(on_original.map(|original| {
+                sized_icon_label_button(
+                    Variant::Ghost,
+                    ButtonSize::Xs,
+                    Icon::MailOpen,
+                    tr("mail.reader.attachment_original"),
+                )
+                .on_press(original)
+            }))
             .child(when(has_archive_back, move || {
                 let back = Rc::clone(&back);
                 sized_icon_label_button(
@@ -178,13 +223,10 @@ pub(crate) fn attachment_preview_modal(
                     .items_center()
                     .gap_1p5()
                     .child(
-                        sized_icon_label_button(
-                            Variant::Ghost,
-                            ButtonSize::Xs,
-                            Icon::ChevronLeft,
-                            tr("mail.reader.attachment_prev"),
-                        )
-                        .disabled(move || snapshot().index == 0)
+                        sized_icon_button(ButtonSize::Xs, Icon::ChevronLeft, || {
+                            nsh_core::t!("mail.reader.attachment_prev")
+                        })
+                        .disabled(move || selected.get() == 0)
                         .on_press(move || prev()),
                     )
                     .child(
@@ -197,18 +239,27 @@ pub(crate) fn attachment_preview_modal(
                         .text_color(move || theme().muted_foreground),
                     )
                     .child(
-                        sized_icon_label_button(
-                            Variant::Ghost,
-                            ButtonSize::Xs,
-                            Icon::ChevronRight,
-                            tr("mail.reader.attachment_next"),
-                        )
+                        sized_icon_button(ButtonSize::Xs, Icon::ChevronRight, || {
+                            nsh_core::t!("mail.reader.attachment_next")
+                        })
                         .disabled(move || {
                             let snap = snapshot();
                             snap.index + 1 >= snap.total
                         })
                         .on_press(move || next()),
                     )
+            }))
+            .child(on_save_all.map(move |save_all| {
+                when(has_multi_attachments, move || {
+                    sized_icon_label_button(
+                        Variant::Ghost,
+                        ButtonSize::Xs,
+                        Icon::Download,
+                        tr("mail.reader.attachment_save_all"),
+                    )
+                    .disabled(busy)
+                    .on_press(save_all)
+                })
             }))
     });
 
@@ -224,7 +275,7 @@ pub(crate) fn attachment_preview_modal(
         .h(px(PREVIEW_STAGE_HEIGHT))
         .justify_center()
         .child(dynamic(move || {
-            let stage = stage_memo.get();
+            let stage = Rc::unwrap_or_clone(stage_memo.get());
             let retry = Rc::clone(&on_retry);
             let load_full = Rc::clone(&on_load_full_stage);
             let open_entry = Rc::clone(&on_open_archive_entry);
@@ -258,7 +309,11 @@ pub(crate) fn attachment_preview_modal(
         let open_policy = evaluate_action(&snap.security, AttachmentAction::OpenExternal);
         let open_denied = open_policy == PolicyDecision::Deny;
         let entry_unavailable = snap.archive_entry.is_some()
-            && matches!(snap.stage, PreviewStage::Loading | PreviewStage::Failed);
+            && (!snap.entry_ready
+                || matches!(
+                    snap.stage.as_ref(),
+                    PreviewStage::Loading | PreviewStage::Failed
+                ));
         let can_load_full = snap.can_load_full;
         let load_full = Rc::clone(&on_load_full);
         let open_cb = on_open.clone();
@@ -318,7 +373,7 @@ pub(crate) fn attachment_preview_modal(
                                 },
                                 tr("mail.reader.attachment_open"),
                             )
-                            .disabled(open_denied || entry_unavailable)
+                            .disabled(move || open_denied || entry_unavailable || busy())
                             .on_press(move || open_cb())
                         }))
                         .child(save_cb.map(|save_cb| {
@@ -328,7 +383,7 @@ pub(crate) fn attachment_preview_modal(
                                 Icon::Download,
                                 tr("mail.reader.attachment_save_as"),
                             )
-                            .disabled(entry_unavailable)
+                            .disabled(move || entry_unavailable || busy())
                             .on_press(move || save_cb())
                         })),
                 ),
@@ -341,6 +396,7 @@ pub(crate) fn attachment_preview_modal(
         .max_h(move || px((window().height - GUTTER - GUTTER).0.max(0.0)))
         .child(dialog_header(header_title, move || header_close()))
         .child(nav_bar)
+        .child(siblings)
         .child(
             shrinks(view())
                 .overflow_hidden()

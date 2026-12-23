@@ -1,0 +1,285 @@
+use super::*;
+
+fn group(id: i64, names: &[&str]) -> Group {
+    let files: Rc<[Attachment]> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Attachment {
+            name: Some((*name).to_owned()),
+            part: PartId(index.to_string()),
+            mime_type: "application/octet-stream".to_owned(),
+            size: 100,
+            location: Default::default(),
+            content_id: None,
+            inline: false,
+        })
+        .collect();
+    Group {
+        id: MessageId::new(id),
+        generation: 1,
+        matched: files.iter().map(|f| f.part.clone()).collect(),
+        files,
+        subject: "Purchase".into(),
+        person: "张三".into(),
+        sent: id == 2,
+        date: id,
+        rows: Vec::new(),
+        end: 0,
+    }
+}
+
+#[test]
+fn filtered_siblings_never_silently_join_a_save() {
+    let mut group = group(9, &["contract.pdf", "报价.xlsx", "terms.docx", "报价.png"]);
+    let id = group.id;
+    group.matched = HashSet::from([PartId("1".into())]);
+    let mut display = Display {
+        total: 1,
+        revision: Some(1),
+        ..Display::default()
+    };
+    display.append([group]);
+    assert!(matches!(
+        display.get(0).unwrap().line,
+        Line::File { nested: false, .. }
+    ));
+    assert!(matches!(
+        display.get(1).unwrap().line,
+        Line::More {
+            count: 3,
+            related: true
+        }
+    ));
+    display.select_all_loaded();
+    assert!(display.all());
+    assert_eq!(
+        display
+            .group(id)
+            .unwrap()
+            .targets(display.choices.expanded(id))
+            .map(|a| a.name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("报价.xlsx")]
+    );
+    display.expand(id);
+    assert_eq!(
+        (
+            display.total,
+            display.len(),
+            display.choices.selection.count
+        ),
+        (1, 5, 1)
+    );
+    assert!(!display.all());
+    assert!(display.get(0).unwrap().partial);
+    assert_eq!(
+        display
+            .group(id)
+            .unwrap()
+            .targets(true)
+            .filter(|f| display
+                .choices
+                .selection
+                .parts(id, 1)
+                .unwrap()
+                .contains(&f.part))
+            .map(|a| a.name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("报价.xlsx")]
+    );
+    display.select_all_loaded();
+    assert!(display.all());
+    assert_eq!(display.choices.selection.count, 4);
+}
+
+#[test]
+fn folding_a_group_shifts_following_rows_without_conflating_equal_parts() {
+    let bundle = group(2, &["report.pdf", "table.xlsx", "cover.png", "notes.txt"]);
+    let single = group(1, &["report.pdf"]);
+    let id = bundle.id;
+    let mut display = Display {
+        total: 5,
+        revision: Some(1),
+        ..Display::default()
+    };
+    display.append([bundle]);
+    display.select(id, None);
+    display.append([single]);
+    assert_eq!(display.choices.selection.count, 4);
+    assert!(matches!(
+        display.get(4).unwrap().line,
+        Line::More {
+            count: 1,
+            related: false
+        }
+    ));
+    assert!(!display.get(5).unwrap().selected);
+    display.toggle(id);
+    assert_eq!(display.len(), 2);
+    assert_eq!(display.get(1).unwrap().id, MessageId::new(1));
+    assert!(display.get(2).is_none());
+    assert!(display.get(0).unwrap().selected);
+    display.select(id, Some(&PartId("0".to_owned())));
+    assert_eq!(display.choices.selection.count, 3);
+    assert!(display.get(0).unwrap().partial);
+    display.select_all_loaded();
+    assert_eq!(display.choices.selection.count, 5);
+    display.toggle(id);
+    display.expand(id);
+    assert_eq!(display.len(), 6);
+    assert!(display.get(4).unwrap().selected);
+    assert_eq!(display.get(5).unwrap().id, MessageId::new(1));
+}
+
+#[test]
+fn deletion_drops_unloaded_selections_and_invalidates_the_page_offset() {
+    let mut display = Display {
+        total: 4,
+        next: Some(2),
+        revision: Some(7),
+        ..Display::default()
+    };
+    display.append([group(1, &["one", "two"]), group(2, &["three"])]);
+    display.expand(MessageId::new(1));
+    display.select(MessageId::new(1), None);
+    display.select(MessageId::new(2), None);
+    display
+        .choices
+        .selection
+        .insert(MessageId::new(3), 1, [PartId("0".into())]);
+    display.remove(&[MessageId::new(1), MessageId::new(3)]);
+    assert_eq!(display.choices.selection.count, 1);
+    assert_eq!(display.len(), 1);
+    assert_eq!(display.get(0).unwrap().id, MessageId::new(2));
+    assert!(display.get(0).unwrap().selected);
+    assert!(!display.choices.expanded(MessageId::new(1)));
+    assert_eq!((display.next, display.revision), (None, None));
+    display.select(MessageId::new(2), None);
+    display.select_all_loaded();
+    assert_eq!(display.choices.selection.count, 0);
+}
+
+#[test]
+fn a_replaced_message_cannot_reuse_the_selection_of_the_same_part() {
+    let mut display = Display::default();
+    let original = group(1, &["old.pdf"]);
+    let id = original.id;
+    display.append([original]);
+    display.select(id, None);
+    let mut replacement = group(1, &["new.pdf"]);
+    replacement.generation = 2;
+    assert!(display.choices.selection.parts(id, 2).is_none());
+    display.replace(vec![replacement]);
+    assert_eq!(display.choices.selection.count, 0);
+    assert!(!display.get(0).unwrap().selected);
+    display.select(id, None);
+    assert!(display.choices.selection.parts(id, 1).is_none());
+    assert!(display.choices.selection.parts(id, 2).is_some());
+}
+
+#[test]
+fn an_offpage_snooze_cannot_mask_a_deselected_visible_file() {
+    let mut display = Display {
+        total: 52,
+        revision: Some(1),
+        ..Display::default()
+    };
+    display.append((1..=52).map(|i| group(i, &["hit.pdf"])));
+    display.select_all_loaded();
+    display.next = Some(50);
+    display.revision = Some(2);
+    display.total = 51;
+    display.replace((1..=50).map(|i| group(i, &["hit.pdf"])).collect());
+    display.select(MessageId::new(1), None);
+    assert_eq!(display.choices.selection.count, display.total);
+    assert!(!display.all());
+
+    display.next = None;
+    display.append([group(51, &["hit.pdf"])]);
+    assert_eq!(display.choices.selection.count, 50);
+    display.select_all_loaded();
+    assert!(display.all());
+    assert!(display.get(0).unwrap().selected);
+}
+
+#[test]
+fn failed_export_prunes_missing_offpage_parts_but_keeps_disclosed_siblings() {
+    let mut display = Display {
+        total: 53,
+        revision: Some(1),
+        ..Display::default()
+    };
+    let mut sibling = group(52, &["hit.pdf", "related.png"]);
+    let id = sibling.id;
+    sibling.matched.remove(&PartId("1".into()));
+    display.append((1..=51).map(|i| group(i, &["hit.pdf"])));
+    display.append([sibling, group(53, &["snoozed.pdf"])]);
+    display.expand(id);
+    display.select_all_loaded();
+    assert_eq!(display.choices.selection.count, 54);
+
+    display.next = Some(50);
+    display.revision = Some(2);
+    display.total = 52;
+    display.replace((1..=50).map(|i| group(i, &["hit.pdf"])).collect());
+    let mut files = Vec::new();
+    for hit in (1..=51)
+        .map(|i| group(i, &["hit.pdf"]))
+        .chain([group(52, &["hit.pdf", "related.png"])])
+    {
+        files.extend(
+            hit.files
+                .iter()
+                .cloned()
+                .map(|file| (hit.id, hit.generation, file)),
+        );
+    }
+    display.recover_selection(files, HashMap::from([(id, 1)]));
+    assert!(display.all());
+    assert_eq!(display.choices.selection.count, 53);
+    assert!(
+        display
+            .choices
+            .selection
+            .parts(MessageId::new(53), 1)
+            .is_none()
+    );
+    assert!(display.choices.expanded(id));
+    assert!(
+        display
+            .choices
+            .selection
+            .parts(id, 1)
+            .unwrap()
+            .contains(&PartId("1".into()))
+    );
+}
+
+#[test]
+fn refreshed_groups_reconcile_changed_parts_and_removed_messages() {
+    let mut display = Display {
+        total: 4,
+        revision: Some(1),
+        ..Display::default()
+    };
+    display.append([
+        group(1, &["one", "two"]),
+        group(2, &["three"]),
+        group(3, &["four"]),
+    ]);
+    display.select_all_loaded();
+    display.total = 2;
+    display.replace(vec![group(3, &["four"]), group(1, &["one"])]);
+    assert!(display.all());
+    assert_eq!(display.choices.selection.count, 2);
+    assert_eq!(display.get(0).unwrap().id, MessageId::new(3));
+    assert!(display.get(1).unwrap().selected);
+    assert!(
+        !display
+            .choices
+            .selection
+            .parts(MessageId::new(1), 1)
+            .unwrap()
+            .contains(&PartId("1".into()))
+    );
+}

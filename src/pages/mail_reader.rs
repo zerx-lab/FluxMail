@@ -11,22 +11,19 @@ mod stack;
 mod trust;
 
 use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    collections::HashSet,
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
 use fluxmail_proto::{
-    AbuseKind, AccountId, Attachment, AttachmentAction, AttachmentLocation,
-    AttachmentSecurityReport, Correspondent, FlagChange, JunkState, Mailbox, MailboxId,
+    AbuseKind, AccountId, Attachment, Correspondent, FlagChange, JunkState, Mailbox, MailboxId,
     MailboxRole, MessageBody, MessageId, MessageSummary, PartId, TranslationProvider,
-    TranslationRequest,
+    TranslationRequest, attachment_kind,
 };
 use nsh_core::{
-    cache_dir,
-    element::{blocking, open_path, open_url, pick_paths, pick_save_path, set_clipboard_text},
-    file_dialog::{OpenDialog, SaveDialog},
+    element::{blocking, open_url, pick_save_path, set_clipboard_text},
+    file_dialog::SaveDialog,
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -40,25 +37,17 @@ use super::{
     },
 };
 use crate::{
-    attachment_preview::{
-        ArchiveFormat, AttachmentFormat, FetchStrategy, classify_format, extract_archive_entry,
-        parse_attachment_preview, parse_zip_central_directory_from_tail, plan_fetch_strategy,
-    },
-    attachment_security::{
-        PolicyDecision, evaluate_action, inspect_attachment_bytes, inspect_attachment_metadata,
-    },
+    attachment_actions::AttachmentActions,
+    attachment_security::inspect_attachment_metadata,
     commands::{MailTargets, MessageAction, MessageTarget},
-    extensions::{
-        AttachmentInspectionInput, AttachmentViewerContext, Extensions, MessageContext, SlotId,
-        SurfaceId, TranslationPayload, ensure_extensions,
-    },
+    extensions::{MessageContext, SlotId, SurfaceId, TranslationPayload, ensure_extensions},
     i18n::tr,
     mail_html_translate::{HtmlTranslationPlan, needs_translation},
     mail_security::{
-        BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, attachment_kind,
-        build_safe_html_document, clean_invisible_text, decode_cid_request_part, format_file_size,
-        inspect_blocked_content, inspect_link, is_dangerous_attachment, parse_bridge_message,
-        sanitize_filename, truncate_source_preview, visible_attachments,
+        BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, build_safe_html_document,
+        clean_invisible_text, decode_cid_request_part, format_file_size, inspect_blocked_content,
+        inspect_link, is_dangerous_attachment, parse_bridge_message, sanitize_filename,
+        truncate_source_preview, visible_attachments,
     },
     nav::{ComposeRequest, Nav, ensure_nav},
     store::{
@@ -68,7 +57,7 @@ use crate::{
     },
     ui::{
         self, CopyDone, CopyState, Icon, PaneSurface,
-        reader::{self as styled, AttachmentCardData, PreviewSnapshot, PreviewStage},
+        reader::{self as styled, AttachmentCardData},
     },
 };
 
@@ -201,9 +190,7 @@ fn selected_message(
     let loading_remote = signal(false);
     let hovered_link = signal(None::<SharedString>);
     let pending_link = signal(None::<(SharedString, Vec<LinkWarning>)>);
-    let downloading = signal(HashSet::<String>::new());
-    let saving_all = signal(false);
-    let preview = signal(None::<AttachmentPreviewState>);
+    let actions = AttachmentActions::for_reader(store, id);
     let inspecting_blocked = signal(false);
     let prefs = use_preferences();
     let message_owner = Owner::current();
@@ -303,8 +290,6 @@ fn selected_message(
             }
         });
     });
-    let part_cache: Stored<HashMap<String, Vec<u8>>> = stored(HashMap::new());
-
     let (cid_tx, cid_rx) = async_channel::unbounded::<WebResourceRequest>();
     cid_route.connect(cid_tx);
     spawn(async move {
@@ -327,23 +312,12 @@ fn selected_message(
                 })
             })
             .unwrap_or_else(|| "application/octet-stream".to_owned());
-            let cached = part_cache.with(|cache| cache.get(&part_key).cloned());
-            let bytes = match cached {
-                Some(bytes) => Ok(bytes),
-                None => store
-                    .attachment(id, PartId(part_key.clone()))
-                    .await
-                    .inspect(|b| {
-                        part_cache.with(|cache| {
-                            cache.insert(part_key, b.clone());
-                        });
-                    }),
-            };
+            let bytes = actions.fetch(id, PartId(part_key)).await;
             if request.is_cancelled() {
                 continue;
             }
             match bytes {
-                Ok(bytes) => request.respond(WebResource::new(mime, bytes)),
+                Ok(bytes) => request.respond(WebResource::new(mime, Arc::unwrap_or_clone(bytes))),
                 Err(_) => request.fail(),
             }
         }
@@ -448,7 +422,7 @@ fn selected_message(
         once_remote_html,
         translated,
         show_translated,
-        part_cache,
+        actions,
         working: signal(false),
     };
     let moving = signal(false);
@@ -1018,7 +992,6 @@ fn selected_message(
                         .gap_4()
                         .child(dynamic(move || {
                             message_content(ReaderContentCtx {
-                                store,
                                 id,
                                 body,
                                 prepared_html,
@@ -1026,11 +999,7 @@ fn selected_message(
                                 translated,
                                 show_translated,
                                 web_unavailable,
-                                downloading,
-                                saving_all,
-                                preview,
-                                part_cache,
-                                message_owner,
+                                actions,
                             })
                         }))
                         // Outside the region above: the pane's next message
@@ -1130,102 +1099,7 @@ fn selected_message(
                 .into_element()
             })
         }))
-        .child(when(
-            move || preview.with(Option::is_some),
-            move || {
-                let actions = AttachmentActions {
-                    store,
-                    extensions,
-                    message: id,
-                    downloading,
-                    cache: part_cache,
-                    owner: message_owner,
-                };
-                let navigate = move |command| {
-                    let next = preview.with_untracked(|cur| {
-                        let state = cur.as_ref()?;
-                        let (index, request) = state.navigate(command)?;
-                        Some((state.attachments.clone(), index, request))
-                    });
-                    if let Some((list, index, request)) = next {
-                        open_preview(
-                            store,
-                            extensions,
-                            id,
-                            list,
-                            index,
-                            request,
-                            preview,
-                            part_cache,
-                            message_owner,
-                        );
-                    }
-                };
-                let active_file = move || preview.with_untracked(|cur| cur.as_ref()?.active_file());
-                styled::attachment_preview_modal(
-                    move || {
-                        preview
-                            .with(|current| {
-                                current.as_ref().and_then(|state| {
-                                    let att = state.active_attachment()?;
-                                    let safe = sanitize_filename(
-                                        att.name.as_deref(),
-                                        &nsh_core::t!("mail.reader.attachment_unnamed"),
-                                    );
-                                    let displayed = state
-                                        .extracted
-                                        .as_ref()
-                                        .map_or(att, |file| &file.attachment);
-                                    Some(PreviewSnapshot {
-                                        name: SharedString::from(safe.name),
-                                        size_text: format_file_size(displayed.size).into(),
-                                        location: displayed.location,
-                                        index: state.index,
-                                        total: state.attachments.len(),
-                                        archive_entry: match &state.request {
-                                            PreviewRequest::Entry(path) => {
-                                                Some(path.clone().into())
-                                            }
-                                            _ => None,
-                                        },
-                                        can_load_full: state.can_load_full,
-                                        security: state.security.clone(),
-                                        stage: state.stage.clone(),
-                                    })
-                                })
-                            })
-                            .unwrap_or_else(|| PreviewSnapshot {
-                                name: SharedString::default(),
-                                size_text: SharedString::default(),
-                                location: AttachmentLocation::Remote,
-                                index: 0,
-                                total: 1,
-                                archive_entry: None,
-                                can_load_full: false,
-                                security: AttachmentSecurityReport::default(),
-                                stage: PreviewStage::Loading,
-                            })
-                    },
-                    move || navigate(PreviewCommand::Previous),
-                    move || navigate(PreviewCommand::Next),
-                    move || navigate(PreviewCommand::Full),
-                    move |path| navigate(PreviewCommand::Entry(path)),
-                    move || navigate(PreviewCommand::BackToArchive),
-                    move || navigate(PreviewCommand::Retry),
-                    styled::can_open_files().then_some(move || {
-                        if let Some(file) = active_file() {
-                            actions.open_external(file);
-                        }
-                    }),
-                    styled::can_save_files().then_some(move || {
-                        if let Some(file) = active_file() {
-                            actions.save_single(file);
-                        }
-                    }),
-                    move || preview.set(None),
-                )
-            },
-        ))
+        .child(actions.modal(|_, _| true))
         .child(dynamic(move || {
             if !inspecting_blocked.get() {
                 return None;
@@ -1322,60 +1196,6 @@ fn copy_to_clipboard(text: String, done: CopyDone) {
     });
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PreviewRequest {
-    Automatic,
-    Full,
-    Entry(String),
-}
-
-enum PreviewCommand {
-    Previous,
-    Next,
-    Full,
-    Entry(String),
-    BackToArchive,
-    Retry,
-}
-
-#[derive(Clone, PartialEq)]
-struct AttachmentPreviewState {
-    attachments: Vec<Attachment>,
-    index: usize,
-    request: PreviewRequest,
-    extracted: Option<AttachmentData>,
-    can_load_full: bool,
-    security: AttachmentSecurityReport,
-    stage: PreviewStage,
-    stage_seq: u64,
-    request_seq: u64,
-}
-
-impl AttachmentPreviewState {
-    fn active_attachment(&self) -> Option<&Attachment> {
-        self.attachments.get(self.index)
-    }
-
-    fn active_file(&self) -> Option<AttachmentSource> {
-        match self.request {
-            PreviewRequest::Entry(_) => self.extracted.clone().map(AttachmentSource::Entry),
-            _ => Some(AttachmentSource::Part(self.active_attachment()?.clone())),
-        }
-    }
-
-    fn navigate(&self, command: PreviewCommand) -> Option<(usize, PreviewRequest)> {
-        let next = match command {
-            PreviewCommand::Previous => (self.index.checked_sub(1)?, PreviewRequest::Automatic),
-            PreviewCommand::Next => (self.index + 1, PreviewRequest::Automatic),
-            PreviewCommand::Full => (self.index, PreviewRequest::Full),
-            PreviewCommand::Entry(path) => (self.index, PreviewRequest::Entry(path)),
-            PreviewCommand::BackToArchive => (self.index, PreviewRequest::Automatic),
-            PreviewCommand::Retry => (self.index, self.request.clone()),
-        };
-        (next.0 < self.attachments.len()).then_some(next)
-    }
-}
-
 #[derive(Clone, PartialEq, Eq)]
 struct TranslatedMessage {
     provider_label: SharedString,
@@ -1387,7 +1207,6 @@ struct TranslatedMessage {
 }
 
 struct ReaderContentCtx {
-    store: Store,
     id: MessageId,
     body: BodyHandle,
     prepared_html: Memo<Option<Rc<PreparedHtml>>>,
@@ -1395,11 +1214,7 @@ struct ReaderContentCtx {
     translated: Signal<Option<Rc<TranslatedMessage>>>,
     show_translated: Signal<bool>,
     web_unavailable: Signal<bool>,
-    downloading: Signal<HashSet<String>>,
-    saving_all: Signal<bool>,
-    preview: Signal<Option<AttachmentPreviewState>>,
-    part_cache: Stored<HashMap<String, Vec<u8>>>,
-    message_owner: Owner,
+    actions: AttachmentActions,
 }
 
 /// What the message's web view reads and reports to.
@@ -1518,7 +1333,7 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
     let no_parts = HashSet::new();
     let referenced_parts = prepared.as_ref().map_or(&no_parts, |p| &p.referenced_parts);
 
-    let visible: Vec<Attachment> =
+    let visible: Rc<[Attachment]> =
         visible_attachments(&body_data.attachments, referenced_parts, show_plain)
             .into_iter()
             .cloned()
@@ -1533,66 +1348,39 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
             .iter()
             .map(|att| att.size)
             .fold(0u64, u64::saturating_add);
-        let all_attachments = visible.clone();
-        let store = ctx.store;
         let id = ctx.id;
-        let saving_all = ctx.saving_all;
-        let part_cache = ctx.part_cache;
-        let downloading = ctx.downloading;
-        let preview = ctx.preview;
-        let message_owner = ctx.message_owner;
-        let extensions = ensure_extensions();
-        let actions = AttachmentActions {
-            store,
-            extensions,
-            message: id,
-            downloading,
-            cache: part_cache,
-            owner: message_owner,
-        };
-        let all_for_cards = all_attachments.clone();
-        let cards = visible.into_iter().enumerate().map(move |(idx, att)| {
+        let actions = ctx.actions;
+        let for_cards = Rc::clone(&visible);
+        let cards = visible.iter().enumerate().map(move |(idx, att)| {
             let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
             let safe = sanitize_filename(att.name.as_deref(), &unnamed);
-            let meta_report = inspect_attachment_metadata(&att);
+            let meta_report = inspect_attachment_metadata(att);
             let card_data = AttachmentCardData {
                 name: SharedString::from(safe.name),
                 size_text: SharedString::from(format_file_size(att.size)),
-                kind: attachment_kind(&att),
+                kind: attachment_kind(att),
                 location: att.location,
-                dangerous: is_dangerous_attachment(&att) || meta_report.has_warnings(),
+                dangerous: is_dangerous_attachment(att) || meta_report.has_warnings(),
             };
-            let part_key = att.part.0.clone();
-            let list_for_preview = all_for_cards.clone();
-            let download_att = att;
+            let list = Rc::clone(&for_cards);
+            let download = Rc::clone(&for_cards);
             styled::attachment_card(
                 card_data,
-                move || downloading.with(|set| set.contains(&part_key)),
-                move || {
-                    open_preview(
-                        store,
-                        extensions,
-                        id,
-                        list_for_preview.clone(),
-                        idx,
-                        PreviewRequest::Automatic,
-                        preview,
-                        part_cache,
-                        message_owner,
-                    );
-                },
+                move || actions.busy(),
+                move || actions.preview(id, Rc::clone(&list), idx),
                 styled::can_save_files().then_some(move || {
-                    actions.save_single(AttachmentSource::Part(download_att.clone()));
+                    if let Some(file) = download.get(idx) {
+                        actions.save(id, file.clone());
+                    }
                 }),
             )
         });
+        let all = Rc::clone(&visible);
         column = column.child(styled::attachments_section(
-            all_attachments.len(),
+            visible.len(),
             total_bytes,
-            move || saving_all.get(),
-            styled::can_save_files().then_some(move || {
-                actions.save_all_attachments(all_attachments.clone(), saving_all);
-            }),
+            move || actions.busy(),
+            styled::can_save_files().then_some(move || actions.save_group(id, &all)),
             cards,
         ));
     }
@@ -1649,820 +1437,6 @@ fn handle_link_click(
             );
         }
     }
-}
-
-async fn fetch_part_cached(
-    store: Store,
-    message: MessageId,
-    part: PartId,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-) -> Result<Vec<u8>, Message> {
-    if let Some(bytes) = cache.with(|map| map.get(&part.0).cloned()) {
-        return Ok(bytes);
-    }
-    let key = part.0.clone();
-    let bytes = store.attachment(message, part).await?;
-    cache.with(|map| {
-        map.insert(key, bytes.clone());
-    });
-    Ok(bytes)
-}
-
-// Closing the modal clears its state but not the message owner's in-flight
-// tasks. Reopening must never let an older result supply the active bytes.
-fn next_preview_request() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "preview loader coordinates store, extensions, message, attachment list, fetch mode, and UI signals"
-)]
-fn open_preview(
-    store: Store,
-    extensions: Extensions,
-    message: MessageId,
-    attachments: Vec<Attachment>,
-    index: usize,
-    request: PreviewRequest,
-    preview: Signal<Option<AttachmentPreviewState>>,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-    owner: Owner,
-) {
-    if let PreviewRequest::Entry(path) = request {
-        open_archive_entry_preview(
-            store,
-            extensions,
-            message,
-            attachments,
-            index,
-            path,
-            preview,
-            cache,
-            owner,
-        );
-        return;
-    }
-    let Some(attachment) = attachments.get(index).cloned() else {
-        return;
-    };
-    let seq = next_preview_request();
-    let meta_report = inspect_attachment_metadata(&attachment);
-    let strategy = plan_fetch_strategy(&attachment, request == PreviewRequest::Full);
-
-    if strategy == FetchStrategy::MetadataOnly {
-        let mime = attachment.mime_type.clone();
-        preview.set(Some(AttachmentPreviewState {
-            attachments,
-            index,
-            request,
-            extracted: None,
-            can_load_full: false,
-            security: meta_report,
-            stage: PreviewStage::Parsed(Box::new(
-                crate::attachment_preview::ParsedPreview::Unsupported { mime },
-            )),
-            stage_seq: seq,
-            request_seq: seq,
-        }));
-        return;
-    }
-
-    let was_open = preview.with_untracked(Option::is_some);
-    if !was_open {
-        preview.set(Some(AttachmentPreviewState {
-            attachments: attachments.clone(),
-            index,
-            request,
-            extracted: None,
-            can_load_full: false,
-            security: meta_report,
-            stage: PreviewStage::Loading,
-            request_seq: seq,
-            stage_seq: seq,
-        }));
-    } else {
-        // Keep the current stage mounted briefly when switching attachments so
-        // fast local/cached loads never flash a Loading spinner; if still pending
-        // after 120ms, promote to Loading.
-        preview.update(|current| {
-            if let Some(state) = current {
-                state.attachments = attachments.clone();
-                state.index = index;
-                state.request = request;
-                state.extracted = None;
-                state.can_load_full = false;
-                state.security = meta_report;
-                state.request_seq = seq;
-            }
-        });
-        let loading_preview = preview;
-        owner.run(|| {
-            spawn(async move {
-                timer(std::time::Duration::from_millis(120)).await;
-                if !owner.is_live() {
-                    return;
-                }
-                update_preview_if_current(loading_preview, seq, |state| {
-                    if state.stage_seq != seq {
-                        state.stage = PreviewStage::Loading;
-                        state.stage_seq = seq;
-                    }
-                });
-            });
-        });
-    }
-
-    let is_protected = attachment.part.0.starts_with("secure:");
-    let cache_root = (!is_protected).then(cache_dir).flatten();
-
-    owner.run(|| {
-        spawn(async move {
-            let (fetched, is_partial, zip_tail_only) = match strategy {
-                FetchStrategy::PrefixRange(limit) => {
-                    let cached_full = cache.with(|map| map.get(&attachment.part.0).cloned());
-                    match cached_full {
-                        Some(bytes) => (Ok(bytes), false, false),
-                        None => {
-                            let res = store
-                                .attachment_range(message, attachment.part.clone(), 0, limit)
-                                .await;
-                            let partial = res.as_ref().is_ok_and(|b| {
-                                u64::try_from(b.len()).unwrap_or(0) < attachment.size
-                            });
-                            (res, partial, false)
-                        }
-                    }
-                }
-                FetchStrategy::ZipTailRange(window) => {
-                    let cached_full = cache.with(|map| map.get(&attachment.part.0).cloned());
-                    match cached_full {
-                        Some(bytes) => (Ok(bytes), false, false),
-                        None => {
-                            let offset = attachment.size.saturating_sub(window);
-                            let tail_res = store
-                                .attachment_range(message, attachment.part.clone(), offset, window)
-                                .await;
-                            match tail_res {
-                                Ok(tail) => (Ok(tail), true, true),
-                                Err(_) => (
-                                    fetch_part_cached(
-                                        store,
-                                        message,
-                                        attachment.part.clone(),
-                                        cache,
-                                    )
-                                    .await,
-                                    false,
-                                    false,
-                                ),
-                            }
-                        }
-                    }
-                }
-                FetchStrategy::Full | FetchStrategy::MetadataOnly => (
-                    fetch_part_cached(store, message, attachment.part.clone(), cache).await,
-                    false,
-                    false,
-                ),
-            };
-
-            if !owner.is_live() {
-                return;
-            }
-
-            let bytes = match fetched {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    store.report("notifications.attachment", error);
-                    update_preview_if_current(preview, seq, |state| {
-                        state.stage = PreviewStage::Failed;
-                        state.stage_seq = seq;
-                    });
-                    return;
-                }
-            };
-
-            if zip_tail_only {
-                if let Some(parsed) = parse_zip_central_directory_from_tail(&bytes, attachment.size)
-                {
-                    update_preview_if_current(preview, seq, |state| {
-                        state.can_load_full = true;
-                        state.stage = PreviewStage::Parsed(Box::new(parsed));
-                        state.stage_seq = seq;
-                    });
-                    return;
-                }
-                match fetch_part_cached(store, message, attachment.part.clone(), cache).await {
-                    Ok(full_bytes) => {
-                        finish_attachment_preview(
-                            extensions, message, attachment, full_bytes, false, cache_root,
-                            preview, seq, owner,
-                        )
-                        .await;
-                    }
-                    Err(error) => {
-                        store.report("notifications.attachment", error);
-                        update_preview_if_current(preview, seq, |state| {
-                            state.stage = PreviewStage::Failed;
-                            state.stage_seq = seq;
-                        });
-                    }
-                }
-                return;
-            }
-
-            finish_attachment_preview(
-                extensions, message, attachment, bytes, is_partial, cache_root, preview, seq, owner,
-            )
-            .await;
-        });
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "archive entry recursion threads store, extensions, message, attachment list, entry path, and UI signals"
-)]
-fn open_archive_entry_preview(
-    store: Store,
-    extensions: Extensions,
-    message: MessageId,
-    attachments: Vec<Attachment>,
-    index: usize,
-    entry_path: String,
-    preview: Signal<Option<AttachmentPreviewState>>,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-    owner: Owner,
-) {
-    let Some(parent) = attachments.get(index).cloned() else {
-        return;
-    };
-    let seq = next_preview_request();
-    let archive_kind = match classify_format(&parent, None) {
-        AttachmentFormat::Archive { kind } => kind,
-        _ => ArchiveFormat::Zip,
-    };
-    let is_protected = parent.part.0.starts_with("secure:");
-    let cache_root = (!is_protected).then(cache_dir).flatten();
-
-    preview.set(Some(AttachmentPreviewState {
-        attachments,
-        index,
-        request: PreviewRequest::Entry(entry_path.clone()),
-        extracted: None,
-        can_load_full: false,
-        security: AttachmentSecurityReport::default(),
-        stage: PreviewStage::Loading,
-        stage_seq: seq,
-        request_seq: seq,
-    }));
-
-    owner.run(|| {
-        spawn(async move {
-            let archive_bytes =
-                match fetch_part_cached(store, message, parent.part.clone(), cache).await {
-                    Ok(b) => b,
-                    Err(error) => {
-                        store.report("notifications.attachment", error);
-                        update_preview_if_current(preview, seq, |state| {
-                            state.stage = PreviewStage::Failed;
-                            state.stage_seq = seq;
-                        });
-                        return;
-                    }
-                };
-            let entry_name = entry_path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            let part = PartId(format!("{}!{entry_path}", parent.part.0));
-            let extracted =
-                blocking(move || extract_archive_entry(&archive_bytes, archive_kind, &entry_path))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r);
-            if !owner.is_live() {
-                return;
-            }
-            let entry_bytes = match extracted {
-                Ok(b) => b,
-                Err(err) => {
-                    store.report("notifications.attachment", Message::Unavailable(err));
-                    update_preview_if_current(preview, seq, |state| {
-                        state.stage = PreviewStage::Failed;
-                        state.stage_seq = seq;
-                    });
-                    return;
-                }
-            };
-            let virtual_att = Attachment {
-                part,
-                name: Some(entry_name),
-                mime_type: "application/octet-stream".to_owned(),
-                size: u64::try_from(entry_bytes.len()).unwrap_or(u64::MAX),
-                content_id: None,
-                inline: false,
-                location: AttachmentLocation::Cached,
-            };
-            finish_attachment_preview(
-                extensions,
-                message,
-                virtual_att,
-                entry_bytes,
-                false,
-                cache_root,
-                preview,
-                seq,
-                owner,
-            )
-            .await;
-        });
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "finalizes static + plugin security inspection and renders either plugin viewer or built-in parser"
-)]
-async fn finish_attachment_preview(
-    extensions: Extensions,
-    message: MessageId,
-    attachment: Attachment,
-    bytes: Vec<u8>,
-    is_partial: bool,
-    cache_root: Option<PathBuf>,
-    preview: Signal<Option<AttachmentPreviewState>>,
-    seq: u64,
-    owner: Owner,
-) {
-    let data = AttachmentData {
-        attachment,
-        bytes: Arc::new(bytes),
-    };
-    let report = match data
-        .inspect(extensions, message, AttachmentAction::Preview, is_partial)
-        .await
-    {
-        Ok(report) => report,
-        Err(error) => {
-            log::warn!("attachment preview inspection failed: {error:?}");
-            update_preview_if_current(preview, seq, |state| {
-                state.stage = PreviewStage::Failed;
-                state.stage_seq = seq;
-            });
-            return;
-        }
-    };
-    let attachment = &data.attachment;
-
-    if !owner.is_live() {
-        return;
-    }
-
-    // Keep extracted bytes only for this entry and this preview request. An
-    // entry's synthetic part id must never reach the message-part backend.
-    if preview.with_untracked(|cur| {
-        cur.as_ref().is_some_and(|state| {
-            state.request_seq == seq && matches!(state.request, PreviewRequest::Entry(_))
-        })
-    }) {
-        update_preview_if_current(preview, seq, |state| state.extracted = Some(data.clone()));
-    }
-
-    if evaluate_action(&report, AttachmentAction::Preview) == PolicyDecision::Deny {
-        let reason = report
-            .findings
-            .first()
-            .map(|f| SharedString::from(f.summary.clone()))
-            .unwrap_or_else(|| {
-                SharedString::from(nsh_core::t!(
-                    "mail.reader.attachment_security_blocked_preview"
-                ))
-            });
-        update_preview_if_current(preview, seq, |state| {
-            state.security = report;
-            state.can_load_full = false;
-            state.stage = PreviewStage::Blocked { reason };
-            state.stage_seq = seq;
-        });
-        return;
-    }
-
-    let viewers = extensions.attachment_viewers();
-    if !viewers.is_empty() {
-        let safe_name = sanitize_filename(
-            attachment.name.as_deref(),
-            &nsh_core::t!("mail.reader.attachment_unnamed"),
-        );
-        let ctx_for_render = AttachmentViewerContext {
-            message_id: message.get(),
-            part: SharedString::from(attachment.part.0.clone()),
-            name: SharedString::from(safe_name.name),
-            mime_type: SharedString::from(attachment.mime_type.clone()),
-            detected_mime: report.detected_mime.clone().map(SharedString::from),
-            size: attachment.size,
-            bytes: Rc::from(data.bytes.as_slice()),
-        };
-        if viewers.iter().any(|v| (v.matcher)(&ctx_for_render)) {
-            update_preview_if_current(preview, seq, |state| {
-                state.security = report;
-                state.can_load_full = is_partial;
-                state.stage = PreviewStage::Custom(Rc::new(move || {
-                    extensions
-                        .render_attachment_viewer(&ctx_for_render)
-                        .unwrap_or_else(|| view().into_element())
-                }));
-                state.stage_seq = seq;
-            });
-            return;
-        }
-    }
-
-    let att_for_parse = attachment.clone();
-    let bytes = data.bytes;
-    let parsed = blocking(move || {
-        parse_attachment_preview(&att_for_parse, &bytes, is_partial, cache_root.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r);
-
-    if !owner.is_live() {
-        return;
-    }
-
-    match parsed {
-        Ok(parsed) => {
-            update_preview_if_current(preview, seq, |state| {
-                state.security = report;
-                state.can_load_full = is_partial;
-                state.stage = PreviewStage::Parsed(Box::new(parsed));
-                state.stage_seq = seq;
-            });
-        }
-        Err(err) => {
-            log::warn!("attachment preview parse failed: {err}");
-            update_preview_if_current(preview, seq, |state| {
-                state.security = report;
-                state.can_load_full = is_partial;
-                state.stage = PreviewStage::Parsed(Box::new(
-                    crate::attachment_preview::ParsedPreview::Unsupported {
-                        mime: attachment.mime_type.clone(),
-                    },
-                ));
-                state.stage_seq = seq;
-            });
-        }
-    }
-}
-
-fn update_preview_if_current(
-    preview: Signal<Option<AttachmentPreviewState>>,
-    seq: u64,
-    f: impl FnOnce(&mut AttachmentPreviewState),
-) {
-    preview.update(|current| {
-        if let Some(state) = current
-            && state.request_seq == seq
-        {
-            f(state);
-        }
-    });
-}
-
-/// A real MIME part can be fetched on demand. An extracted entry is already
-/// complete; its synthetic part id is only for viewers and inspectors.
-enum AttachmentSource {
-    Part(Attachment),
-    Entry(AttachmentData),
-}
-
-impl AttachmentSource {
-    fn attachment(&self) -> &Attachment {
-        match self {
-            Self::Part(attachment) => attachment,
-            Self::Entry(data) => &data.attachment,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq)]
-struct AttachmentData {
-    attachment: Attachment,
-    bytes: Arc<Vec<u8>>,
-}
-
-impl AttachmentData {
-    async fn inspect(
-        &self,
-        extensions: Extensions,
-        message: MessageId,
-        action: AttachmentAction,
-        is_partial: bool,
-    ) -> Result<AttachmentSecurityReport, Message> {
-        let attachment = self.attachment.clone();
-        let bytes = Arc::clone(&self.bytes);
-        let base = blocking(move || inspect_attachment_bytes(&attachment, &bytes, is_partial))
-            .await
-            .map_err(|error| Message::Internal(error.to_string()))?;
-        if extensions.security_inspectors().is_empty() {
-            return Ok(base);
-        }
-        let input = AttachmentInspectionInput {
-            message_id: message.get(),
-            part: self.attachment.part.0.clone().into(),
-            name: self.attachment.name.clone().map(SharedString::from),
-            declared_mime: self.attachment.mime_type.clone().into(),
-            detected_mime: base.detected_mime.clone().map(SharedString::from),
-            sha256: base.sha256.clone().map(SharedString::from),
-            size: self.attachment.size,
-            is_partial,
-            bytes: Rc::from(self.bytes.as_slice()),
-            action,
-        };
-        Ok(extensions.run_security_inspectors(input, base).await)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AttachmentActions {
-    store: Store,
-    extensions: Extensions,
-    message: MessageId,
-    downloading: Signal<HashSet<String>>,
-    cache: Stored<HashMap<String, Vec<u8>>>,
-    owner: Owner,
-}
-
-impl AttachmentActions {
-    fn run(self, part: String, action: impl Future<Output = Result<(), Message>> + 'static) {
-        if self.downloading.with_untracked(|set| set.contains(&part)) {
-            return;
-        }
-        self.downloading.update(|set| {
-            set.insert(part.clone());
-        });
-        self.owner.run(|| {
-            spawn(async move {
-                if let Err(error) = action.await {
-                    self.store.report("notifications.attachment", error);
-                }
-                if self.owner.is_live() {
-                    self.downloading.update(|set| {
-                        set.remove(&part);
-                    });
-                }
-            });
-        });
-    }
-
-    async fn load(self, source: AttachmentSource) -> Result<AttachmentData, Message> {
-        match source {
-            AttachmentSource::Entry(data) => Ok(data),
-            AttachmentSource::Part(attachment) => {
-                let bytes = fetch_part_cached(
-                    self.store,
-                    self.message,
-                    attachment.part.clone(),
-                    self.cache,
-                )
-                .await?;
-                Ok(AttachmentData {
-                    attachment,
-                    bytes: Arc::new(bytes),
-                })
-            }
-        }
-    }
-
-    async fn policy(
-        self,
-        data: &AttachmentData,
-        action: AttachmentAction,
-    ) -> Result<PolicyDecision, Message> {
-        let report = data
-            .inspect(self.extensions, self.message, action, false)
-            .await?;
-        Ok(evaluate_action(&report, action))
-    }
-
-    fn save_single(self, source: AttachmentSource) {
-        self.run(source.attachment().part.0.clone(), async move {
-            let name = attachment_filename(source.attachment());
-            let Some(dest) = pick_save_path(SaveDialog::new().file_name(&name))
-                .await
-                .map_err(Message::Unavailable)?
-            else {
-                return Ok(());
-            };
-            let data = self.load(source).await?;
-            match self.policy(&data, AttachmentAction::Save).await? {
-                PolicyDecision::Deny => {
-                    return Err(Message::Label(
-                        "mail.reader.attachment_security_blocked_save",
-                    ));
-                }
-                PolicyDecision::Confirm if !confirm_save(&name, 1).await? => return Ok(()),
-                _ => {}
-            }
-            let saved_name = dest
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map_or(name, str::to_owned);
-            blocking(move || std::fs::write(dest, data.bytes.as_slice()))
-                .await
-                .map_err(|e| Message::Internal(e.to_string()))?
-                .map_err(|e| Message::Unavailable(e.to_string()))?;
-            self.store.notifications().done(nsh_core::t!(
-                "mail.reader.attachment_saved",
-                name = saved_name
-            ));
-            Ok(())
-        });
-    }
-
-    fn open_external(self, source: AttachmentSource) {
-        self.run(source.attachment().part.0.clone(), async move {
-            let data = self.load(source).await?;
-            match self.policy(&data, AttachmentAction::OpenExternal).await? {
-                PolicyDecision::Deny => {
-                    return Err(Message::Label(
-                        "mail.reader.attachment_security_blocked_open",
-                    ));
-                }
-                PolicyDecision::Confirm => {
-                    if !ui::confirm_destructive(
-                        nsh_core::t!("mail.reader.attachment_security_confirm_title"),
-                        "mail.reader.attachment_security_confirm_body",
-                        "mail.reader.attachment_security_confirm_action",
-                    )
-                    .await?
-                    {
-                        return Ok(());
-                    }
-                }
-                PolicyDecision::Allow | PolicyDecision::Warn => {}
-            }
-            let file_name = attachment_filename(&data.attachment);
-            let message = self.message;
-            let path = blocking(move || {
-                let dir = std::env::temp_dir()
-                    .join("fluxmail-attachments")
-                    .join(format!("msg-{}", message.get()));
-                std::fs::create_dir_all(&dir)?;
-                write_unique(&dir, &file_name, &data.bytes)
-            })
-            .await
-            .map_err(|e| Message::Internal(e.to_string()))?
-            .map_err(|e| Message::Unavailable(e.to_string()))?;
-            open_path(path).await.map_err(Message::Unavailable)
-        });
-    }
-
-    fn save_all_attachments(self, attachments: Vec<Attachment>, saving_all: Signal<bool>) {
-        if saving_all.get_untracked() || attachments.is_empty() {
-            return;
-        }
-        saving_all.set(true);
-        self.owner.run(|| {
-            spawn(async move {
-                match pick_paths(OpenDialog::folders()).await {
-                    Ok(Some(dirs)) => {
-                        if let Some(dir) = dirs.into_iter().next() {
-                            self.save_to_folder(dir, attachments).await;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => self
-                        .store
-                        .report("notifications.attachment", Message::Unavailable(error)),
-                }
-                saving_all.try_set(false);
-            });
-        });
-    }
-
-    async fn save_to_folder(self, dir: PathBuf, attachments: Vec<Attachment>) {
-        let total = attachments.len();
-        let mut saved = 0;
-        let mut pending = Vec::new();
-        for attachment in attachments {
-            // Do not retain every file in the preview cache for a bulk export.
-            let bytes = match self.cache.with(|map| map.get(&attachment.part.0).cloned()) {
-                Some(bytes) => bytes,
-                None => match self
-                    .store
-                    .attachment(self.message, attachment.part.clone())
-                    .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue,
-                },
-            };
-            let data = AttachmentData {
-                attachment,
-                bytes: Arc::new(bytes),
-            };
-            match self.policy(&data, AttachmentAction::Save).await {
-                Ok(PolicyDecision::Deny) | Err(_) => continue,
-                Ok(PolicyDecision::Confirm) => pending.push(data),
-                Ok(PolicyDecision::Allow | PolicyDecision::Warn) => {
-                    saved += usize::from(save_in_folder(&dir, data).await);
-                }
-            }
-        }
-        if let Some(first) = pending.first() {
-            match confirm_save(&attachment_filename(&first.attachment), pending.len()).await {
-                Ok(true) => {
-                    for data in pending {
-                        saved += usize::from(save_in_folder(&dir, data).await);
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => self.store.report("notifications.attachment", error),
-            }
-        }
-        if saved == total {
-            let text = if total == 1 {
-                nsh_core::t!("mail.reader.attachment_saved_one")
-            } else {
-                nsh_core::t!("mail.reader.attachment_saved_all", count = saved)
-            };
-            self.store.notifications().done(text);
-        } else {
-            self.store.report(
-                "notifications.attachment",
-                Message::Invalid(nsh_core::t!(
-                    "mail.reader.attachment_saved_partial",
-                    saved = saved,
-                    total = total
-                )),
-            );
-        }
-    }
-}
-
-fn attachment_filename(attachment: &Attachment) -> String {
-    sanitize_filename(
-        attachment.name.as_deref(),
-        &nsh_core::t!("mail.reader.attachment_unnamed"),
-    )
-    .name
-}
-
-async fn confirm_save(name: &str, count: usize) -> Result<bool, Message> {
-    let title = if count == 1 {
-        nsh_core::t!("mail.reader.attachment_security_save_title", name = name)
-    } else {
-        nsh_core::t!("mail.reader.attachment_security_save_many", count = count)
-    };
-    ui::confirm_destructive(
-        title,
-        "mail.reader.attachment_security_save_body",
-        "mail.reader.attachment_security_save_action",
-    )
-    .await
-}
-
-async fn save_in_folder(dir: &Path, data: AttachmentData) -> bool {
-    let dir = dir.to_owned();
-    let name = attachment_filename(&data.attachment);
-    blocking(move || write_unique(&dir, &name, &data.bytes))
-        .await
-        .is_ok_and(|result| result.is_ok())
-}
-
-/// Reserve the name atomically. A collision must never replace another file
-/// (including one already counted as saved).
-fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    use std::io::Write;
-
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
-        _ => (name, None),
-    };
-    let mut path = dir.join(name);
-    for index in 1_u32..=u32::MAX {
-        match std::fs::File::create_new(&path) {
-            Ok(mut file) => {
-                file.write_all(bytes)?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                path.set_file_name(match ext {
-                    Some(ext) => format!("{stem} ({index}).{ext}"),
-                    None => format!("{stem} ({index})"),
-                });
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 #[derive(Clone)]
@@ -3176,43 +2150,6 @@ fn decode_html_entity(entity: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retry_repeats_full_download_or_entry_without_exposing_the_archive() {
-        let mut state = AttachmentPreviewState {
-            attachments: vec![Attachment {
-                part: PartId("2".into()),
-                name: Some("bundle.zip".into()),
-                mime_type: "application/zip".into(),
-                size: 2_000_000,
-                content_id: None,
-                inline: false,
-                location: AttachmentLocation::Remote,
-            }],
-            index: 0,
-            request: PreviewRequest::Full,
-            extracted: None,
-            can_load_full: false,
-            security: AttachmentSecurityReport::default(),
-            stage: PreviewStage::Failed,
-            stage_seq: 1,
-            request_seq: 1,
-        };
-        assert_eq!(
-            state.navigate(PreviewCommand::Retry),
-            Some((0, PreviewRequest::Full))
-        );
-        state.request = PreviewRequest::Entry("reports/march.txt".into());
-        assert_eq!(
-            state.navigate(PreviewCommand::Retry),
-            Some((0, PreviewRequest::Entry("reports/march.txt".into())))
-        );
-        assert!(state.active_file().is_none());
-        assert_eq!(
-            state.navigate(PreviewCommand::BackToArchive),
-            Some((0, PreviewRequest::Automatic))
-        );
-    }
 
     fn folder(id: i64, account: i64, role: MailboxRole, selectable: bool) -> Mailbox {
         Mailbox {

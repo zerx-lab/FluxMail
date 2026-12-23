@@ -568,6 +568,7 @@ impl SettingsSection {
 pub(crate) enum Tab {
     Mail,
     Contacts,
+    Attachments,
     Settings,
     Compose(u64),
     MailPage(u64),
@@ -581,7 +582,11 @@ impl Tab {
         match self {
             Tab::Mail => false,
             Tab::Extension(id) => extensions.workspace_closable(id),
-            Tab::Contacts | Tab::Settings | Tab::Compose(_) | Tab::MailPage(_) => true,
+            Tab::Contacts
+            | Tab::Attachments
+            | Tab::Settings
+            | Tab::Compose(_)
+            | Tab::MailPage(_) => true,
         }
     }
 }
@@ -626,6 +631,8 @@ type SettingsGuard = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 #[derive(Clone, Copy)]
 pub(crate) struct Nav {
     mail_target: Signal<MailTarget>,
+    attachment_account: Signal<Option<AccountId>>,
+    attachment_page: Signal<bool>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     /// Whether `columns` was last chosen for a compact window.
@@ -667,6 +674,8 @@ impl Nav {
     pub(crate) fn new() -> Self {
         Self {
             mail_target: signal(MailTarget::Unified(Mailbox::Inbox)),
+            attachment_account: signal(None),
+            attachment_page: signal(false),
             mail_sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
             // list, the sidebar a back away.
@@ -716,6 +725,31 @@ impl Nav {
             MailTarget::Account(id) => Some(id),
             MailTarget::Folder(id, _) => store.folder_account(id),
         }
+    }
+
+    /// Opening the center takes a snapshot of the rail's scope. The mail
+    /// and attachment tabs can then change accounts independently.
+    fn inherit_attachment_account(self) {
+        let store = crate::store::use_store();
+        self.select_attachment_account(untracked(|| self.mail_account(store)));
+    }
+
+    pub(crate) fn attachment_account(self, store: Store) -> Option<AccountId> {
+        self.attachment_account
+            .get()
+            .filter(|id| store.folder_support(*id).is_some())
+    }
+
+    pub(crate) fn select_attachment_account(self, account: Option<AccountId>) {
+        self.attachment_account.set(account);
+    }
+
+    pub(crate) fn attachment_page_open(self) -> bool {
+        self.attachment_page.get()
+    }
+
+    pub(crate) fn close_attachment_page(self) {
+        self.attachment_page.set(false);
     }
 
     pub(crate) fn folder(self, store: Store) -> Option<MailboxId> {
@@ -827,6 +861,10 @@ impl Nav {
 
     pub(crate) fn open_reader(self, id: MessageId, title: SharedString) {
         self.open_mail_page(MailPage::Reader(id), Some(title));
+    }
+
+    pub(crate) fn open_attachment_message(self, id: MessageId) {
+        self.open_mail_page(MailPage::Reader(id), None);
     }
 
     pub(crate) fn open_search(self, addresses: Rc<[String]>) {
@@ -1042,6 +1080,10 @@ impl Nav {
         self.tabs.get()
     }
 
+    pub(crate) fn tab_open(self, tab: Tab) -> bool {
+        self.tabs.with(|tabs| tabs.contains(&tab))
+    }
+
     /// The tab shown (tracked).
     pub(crate) fn active(self) -> Tab {
         self.active.get()
@@ -1052,11 +1094,23 @@ impl Nav {
     /// mail, and the mail stays the place shown under it.
     pub(crate) fn activate(self, tab: Tab) {
         if !is_desktop() {
-            if let Tab::Extension(id) = tab {
-                batch(|| {
+            match tab {
+                Tab::Attachments => self.leave_settings_page(move || {
+                    batch(|| {
+                        self.open_over_page();
+                        self.settings_page.set(SettingsPage::Closed);
+                        self.extension_page.set(None);
+                        if !self.attachment_page.get_untracked() {
+                            self.inherit_attachment_account();
+                            self.attachment_page.set(true);
+                        }
+                    });
+                }),
+                Tab::Extension(id) => batch(|| {
                     self.open_over_page();
                     self.extension_page.set(Some(id));
-                });
+                }),
+                _ => {}
             }
             return;
         }
@@ -1067,7 +1121,10 @@ impl Nav {
             if tab != Tab::Mail {
                 self.clear_pending_message();
             }
-            if !self.tabs.with(|tabs| tabs.contains(&tab)) {
+            if !self.tab_open(tab) {
+                if tab == Tab::Attachments {
+                    self.inherit_attachment_account();
+                }
                 self.tabs.update(|tabs| tabs.push(tab));
             }
             self.active.set(tab);

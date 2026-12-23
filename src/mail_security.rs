@@ -176,22 +176,6 @@ pub(crate) enum BridgeMessage {
     Hover(Option<String>),
 }
 
-/// Coarse visual category for an attachment card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttachmentKind {
-    Pdf,
-    Image,
-    Video,
-    Audio,
-    Spreadsheet,
-    Document,
-    Archive,
-    Email,
-    Calendar,
-    Text,
-    Other,
-}
-
 /// Sanitized filename with whether spoofing characters were removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SafeFileName {
@@ -1435,98 +1419,6 @@ pub(crate) fn visible_attachments<'a>(
         .iter()
         .filter(|att| !att.inline || plain_mode || !referenced_parts.contains(&att.part.0))
         .collect()
-}
-
-/// Categorizes an attachment by MIME type and filename extension.
-pub(crate) fn attachment_kind(attachment: &Attachment) -> AttachmentKind {
-    if let Some(ext) = extension(attachment.name.as_deref()) {
-        let by_ext = match ext.as_str() {
-            "pdf" => Some(AttachmentKind::Pdf),
-            "ofd" | "docx" | "docm" | "odt" | "pptx" | "pptm" | "epub" => {
-                Some(AttachmentKind::Document)
-            }
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "heif" | "avif"
-            | "tif" | "tiff" | "ico" => Some(AttachmentKind::Image),
-            "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" => Some(AttachmentKind::Video),
-            "mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" | "opus" => Some(AttachmentKind::Audio),
-            "csv" | "tsv" | "xlsx" | "xlsm" | "ods" => Some(AttachmentKind::Spreadsheet),
-            "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" => {
-                Some(AttachmentKind::Archive)
-            }
-            "eml" => Some(AttachmentKind::Email),
-            "ics" => Some(AttachmentKind::Calendar),
-            "txt" | "md" | "markdown" | "json" | "xml" | "yaml" | "yml" | "toml" | "rs" | "py"
-            | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "swift" | "c" | "cpp" | "diff"
-            | "patch" | "log" | "html" | "htm" | "vcf" => Some(AttachmentKind::Text),
-            _ => None,
-        };
-        if let Some(kind) = by_ext {
-            return kind;
-        }
-    }
-    let mime = attachment.mime_type.to_ascii_lowercase();
-    if mime == "application/pdf" {
-        return AttachmentKind::Pdf;
-    }
-    if mime == "application/ofd" {
-        return AttachmentKind::Document;
-    }
-    if mime.starts_with("image/") {
-        return AttachmentKind::Image;
-    }
-    if mime.starts_with("video/") {
-        return AttachmentKind::Video;
-    }
-    if mime.starts_with("audio/") {
-        return AttachmentKind::Audio;
-    }
-    if mime == "message/rfc822" {
-        return AttachmentKind::Email;
-    }
-    if matches!(mime.as_str(), "text/calendar" | "application/ics") {
-        return AttachmentKind::Calendar;
-    }
-    if matches!(
-        mime.as_str(),
-        "text/csv"
-            | "text/tab-separated-values"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.ms-excel.sheet.macroenabled.12"
-            | "application/vnd.oasis.opendocument.spreadsheet"
-    ) {
-        return AttachmentKind::Spreadsheet;
-    }
-    if matches!(
-        mime.as_str(),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.ms-word.document.macroenabled.12"
-            | "application/vnd.oasis.opendocument.text"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            | "application/epub+zip"
-    ) {
-        return AttachmentKind::Document;
-    }
-    if matches!(
-        mime.as_str(),
-        "application/zip"
-            | "application/x-zip-compressed"
-            | "application/gzip"
-            | "application/x-tar"
-            | "application/x-7z-compressed"
-            | "application/vnd.rar"
-            | "application/x-rar-compressed"
-    ) {
-        return AttachmentKind::Archive;
-    }
-    if mime.starts_with("text/")
-        || matches!(
-            mime.as_str(),
-            "application/json" | "application/xml" | "application/javascript"
-        )
-    {
-        return AttachmentKind::Text;
-    }
-    AttachmentKind::Other
 }
 
 /// Whether an attachment has an executable or script extension that warrants a

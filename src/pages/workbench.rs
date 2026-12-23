@@ -1,7 +1,7 @@
 //! The main window on the desktops: the borderless title bar holds the
 //! mailbox sidebar toggle, the open workspace tabs, and the compact command
 //! search button. The slim activity rail down the start edge holds
-//! mail/contacts navigation, every account's mail and each account's own
+//! mail, contacts and attachments, every account's mail and each account's own
 //! (folded past a few), a light/dark theme toggle pill, appearance shortcut
 //! and settings. The active tab fills the rest.
 
@@ -80,6 +80,7 @@ fn workbench_view() -> impl IntoElement {
         let mut list = vec![
             activity(Tab::Mail, Icon::Mail, "workbench.mail"),
             activity(Tab::Contacts, Icon::Contacts, "contacts.title"),
+            activity(Tab::Attachments, Icon::Paperclip, "attachments.title"),
         ];
         for ws in extensions.workspaces() {
             if ws.placement == ActivityPlacement::Top {
@@ -196,7 +197,11 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let unfolded = signal(false);
     // `Some(None)`: every account's mail shows; `Some(Some(id))`: one
     // account's; `None`: another tab shows.
-    let scope = computed(move || (nav.active() == Tab::Mail).then(|| nav.mail_account(store)));
+    let scope = computed(move || match nav.active() {
+        Tab::Mail => Some(nav.mail_account(store)),
+        Tab::Attachments => Some(nav.attachment_account(store)),
+        _ => None,
+    });
     let shown = computed(move || {
         let accounts = store.accounts();
         if accounts.len() <= RAIL_ACCOUNTS || unfolded.get() {
@@ -243,7 +248,7 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
                                 move || scope.get() == Some(None),
                                 all_unread,
                             )
-                            .on_press(move || nav.select_mailbox(Mailbox::Inbox)),
+                            .on_press(move || choose_account(nav, None)),
                         )
                         .child(super::mark_all_read_item(store, || {
                             vec![MessageScope::Role(MailboxRole::Inbox)]
@@ -269,6 +274,16 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
         )
 }
 
+fn choose_account(nav: Nav, account: Option<AccountId>) {
+    if nav.active() == Tab::Attachments {
+        nav.select_attachment_account(account);
+    } else if let Some(id) = account {
+        nav.select_mail_account(id);
+    } else {
+        nav.select_mailbox(Mailbox::Inbox);
+    }
+}
+
 /// One account of the rail; its context menu holds what can be done with
 /// the account.
 fn rail_account(
@@ -288,7 +303,7 @@ fn rail_account(
             move || store.inbox_unread(id),
             move || preferences.account_color(id).map(ui::hue_color),
         )
-        .on_press(move || nav.select_mail_account(id)),
+        .on_press(move || choose_account(nav, Some(id))),
     )
     .children(account_actions(store, nav, account, management))
 }
@@ -308,6 +323,14 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
             value: tab,
             glyph: Icon::Contacts,
             label: UiLabel::Key("contacts.title"),
+            title: None,
+            busy: false,
+            closable: tab.closable_with(extensions),
+        }),
+        Tab::Attachments => Some(StripTab {
+            value: tab,
+            glyph: Icon::Paperclip,
+            label: UiLabel::Key("attachments.title"),
             title: None,
             busy: false,
             closable: tab.closable_with(extensions),
@@ -389,7 +412,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     super::contacts::provide_book();
     let shown = computed(move || match nav.active() {
         Tab::Mail if !store.has_accounts() => Shown::Welcome,
-        Tab::Mail | Tab::MailPage(_) | Tab::Settings => Shown::Mounted,
+        Tab::Mail | Tab::MailPage(_) | Tab::Settings | Tab::Attachments => Shown::Mounted,
         Tab::Contacts => Shown::Contacts,
         Tab::Compose(id) => Shown::Compose(id),
         Tab::Extension(id) => Shown::Extension(id),
@@ -412,6 +435,19 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
                     .style_when(hidden, |style| style.hidden())
                     .accessibility_elements_hidden(hidden)
                     .child(mail_surface())
+            },
+        ))
+        .child(when(
+            move || nav.tab_open(Tab::Attachments),
+            move || {
+                let hidden = move || nav.active() != Tab::Attachments;
+                provide_surface_shown(move || !hidden());
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .style_when(hidden, |style| style.hidden())
+                    .accessibility_elements_hidden(hidden)
+                    .child(super::attachment_center())
             },
         ))
         .child(super::correspondence::mail_pages(store, nav, true))

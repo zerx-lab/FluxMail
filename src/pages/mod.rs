@@ -12,8 +12,9 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    store::Store,
-    ui::{self, Icon},
+    nav::{Nav, Tab},
+    store::{Store, use_store},
+    ui::{self, Icon, Variant},
 };
 
 mod account_form;
@@ -21,6 +22,7 @@ mod accounts;
 mod add_account;
 mod appearance;
 mod archive;
+mod attachments;
 mod command_keys;
 mod compose;
 mod contact_editor;
@@ -43,6 +45,7 @@ mod workbench;
 pub(crate) use accounts::accounts_settings_surface;
 pub(crate) use add_account::add_account_dialog;
 pub(crate) use appearance::appearance_settings_surface;
+use attachments::attachment_center;
 pub(crate) use command_keys::mobile_commands;
 pub(crate) use compose::{compose_standalone, ensure_compose_cache, mobile_compose_dialog};
 pub(crate) use contacts::{contact_editor_overlay, contacts_surface, open_contacts, provide_book};
@@ -59,6 +62,59 @@ pub(crate) use tasks::task_bell;
 pub(crate) use translation::translation_settings_surface;
 pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};
 pub(crate) use workbench::workbench_surface;
+
+fn mobile_attachment_button(nav: Nav) -> impl IntoElement {
+    ui::icon_label_button(Variant::Ghost, Icon::Paperclip, tr("attachments.title"))
+        .justify_start()
+        .on_press(move || nav.activate(Tab::Attachments))
+}
+
+/// Mobile and standalone layouts have no account rail. Keep the picker
+/// separate from the page body so switching accounts never remounts it.
+pub(crate) fn attachment_center_with_picker(nav: Nav) -> impl IntoElement {
+    let store = use_store();
+    let scope = computed(move || nav.attachment_account(store));
+    let account = dynamic(move || {
+        let accounts = store.accounts();
+        if accounts.len() < 2 {
+            return None;
+        }
+        let label = move || {
+            scope.get().map_or_else(
+                || nsh_core::t!("mail.all_accounts"),
+                |id| store.folder_account_address(id),
+            )
+        };
+        let picker = ui::menu(
+            ui::dropdown_field_trigger(
+                move || label().into(),
+                move || nsh_core::t!("attachments.account", account = label()),
+                || true,
+            ),
+            false,
+        )
+        .child(ui::check_menu_item(
+            tr("mail.all_accounts"),
+            move || scope.get().is_none(),
+            move || nav.select_attachment_account(None),
+        ))
+        .children(accounts.into_iter().map(move |account| {
+            let id = account.id;
+            let address = account.address;
+            ui::check_menu_item(
+                move || address.to_string(),
+                move || scope.get() == Some(id),
+                move || nav.select_attachment_account(Some(id)),
+            )
+        }));
+        Some(view().px_4().child(picker))
+    });
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(account)
+        .child(attachment_center())
+}
 
 /// Marks every message of each of `scopes` that has unread mail read, at
 /// once and without asking: nothing is lost, and the badges show what it

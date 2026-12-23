@@ -5,6 +5,7 @@
 //!    and extension registry for custom shells or standalone module trees.
 //! 2. Standalone low-coupled UI surface modules (`WorkbenchModule`, `MailModule`,
 //!    `MailSidebarModule`, `MailListModule`, `MailReaderModule`, `ContactsModule`,
+//!    `AttachmentsModule`,
 //!    `SettingsModule`, `AccountsSettingsModule`, `AppearanceSettingsModule`,
 //!    `WelcomeModule`, `ComposeModule`, `TaskBellModule`, `AddAccountDialogModule`).
 //! 3. Declarative hot-swappable extension components (`ExtensionSlot`,
@@ -276,6 +277,12 @@ pub fn MailReaderModule() -> impl IntoElement {
 #[component]
 pub fn ContactsModule() -> impl IntoElement {
     pages::contacts_surface()
+}
+
+/// Standalone attachment center, including previews and original-message navigation.
+#[component]
+pub fn AttachmentsModule() -> impl IntoElement {
+    pages::attachment_center_with_picker(ensure_nav())
 }
 
 /// Standalone multi-section settings module.
@@ -911,6 +918,11 @@ impl FluxMailNav {
             Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
         };
         with_active_app(|app| app.nav.open_settings(target))
+    }
+
+    /// Shows the attachment center in the workbench or over the mobile sidebar.
+    pub async fn open_attachments() -> Result<(), String> {
+        with_active_app(|app| app.nav.activate(Tab::Attachments))
     }
 
     /// Activates a registered custom workspace place by extension ID.

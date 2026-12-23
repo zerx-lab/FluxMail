@@ -1173,11 +1173,16 @@ fn attachments_render_caution_badge_and_preview_text_attachment() -> Result<(), 
 }
 
 fn message_with_files(dir: &Path, subject: &str, files: &[(&str, &[u8])]) {
-    use base64::Engine as _;
-
     let mut storage = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
     let ada = account(&mut storage, "Ada", "ada@example.org");
     let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+    storage
+        .insert_messages(inbox, vec![bundle(subject, files)])
+        .unwrap();
+}
+
+fn bundle(subject: &str, files: &[(&str, &[u8])]) -> NewMessage {
+    use base64::Engine as _;
     let mut raw = format!(
         "From: Observatory <observatory@example.org>\r\n\
          To: Ada <ada@example.org>\r\n\
@@ -1197,11 +1202,293 @@ fn message_with_files(dir: &Path, subject: &str, files: &[(&str, &[u8])]) {
     raw.push_str("--files--\r\n");
     let mut message = cached_message(1, subject, "");
     message.raw = Some(raw.into_bytes());
-    storage.insert_messages(inbox, vec![message]).unwrap();
+    message
+}
+
+#[test]
+fn attachment_center_filters_expand_without_changing_the_selected_files() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    message_with_files(
+        dir.path(),
+        "Purchase order",
+        &[
+            ("quote.txt", b"Quarterly quotation"),
+            ("terms.txt", b"Terms of purchase"),
+            ("contract.txt", b"Purchase contract"),
+            ("address.txt", b"Delivery address"),
+        ],
+    );
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("Purchase order")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("id:attachment-more")?;
+    if app.shows("address.txt") {
+        return Err("The fourth attachment should start folded".into());
+    }
+    app.press("id:attachment-collapse")?;
+    app.wait_for_gone("id:attachment-more", GONE)?;
+    app.press("id:attachment-collapse")?;
+    app.press("id:attachment-more")?;
+    app.wait_for("address.txt")?;
+    app.type_text("id:attachment-search", "Observatory quote")?;
+    app.wait_for_gone("address.txt", GONE)?;
+    app.wait_for("quote.txt")?;
+    app.press("role:button[Preview quote.txt]")?;
+    app.wait_for("Quarterly quotation")?;
+    if app.screen().matches("role:button[Save all]")? {
+        return Err("A filtered preview must not export hidden siblings".into());
+    }
+    app.press_key("escape")?;
+    app.press("id:attachment-select-all")?;
+    app.press("id:attachment-more")?;
+    app.wait_for("address.txt")?;
+    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.press("id:attachment-save-selected")?;
+    app.wait_for("Saved 1 attachment")?;
+    if std::fs::read(output.path().join("quote.txt")).unwrap() != b"Quarterly quotation"
+        || std::fs::read_dir(output.path()).unwrap().count() != 1
+    {
+        return Err("Expanding the group changed the files exported".into());
+    }
+    app.press("role:button[Preview quote.txt]")?;
+    app.wait_for("Quarterly quotation")?;
+    app.press("role:button[Next attachment]")?;
+    app.wait_for("Terms of purchase")?;
+    app.press_key("escape")?;
+    app.press("id:attachment-original")?;
+    app.wait_for("See attached.")?;
+    app.press("role:tab[Attachment Center] >> nth=0")?;
+    app.wait_for("address.txt")?;
+    Ok(())
+}
+
+#[test]
+fn attachment_center_selects_and_saves_unloaded_matches_across_a_sort() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let messages = (1..=53)
+            .map(|uid| {
+                let name = format!("report-{uid}.txt");
+                let mut message = bundle(&format!("Purchase {uid}"), &[(&name, name.as_bytes())]);
+                message.uid = uid;
+                message.date += i64::from(uid);
+                message
+            })
+            .collect();
+        storage.insert_messages(inbox, messages).unwrap();
+    }
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("Purchase 53")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("report-53.txt")?;
+    app.wait_for("53 attachments")?;
+    app.wait_for("id:attachment-load-more")?;
+    app.press("id:attachment-select-all")?;
+    app.wait_for("53 selected")?;
+    app.press("id:attachment-sort-date")?;
+    app.wait_for("report-1.txt")?;
+    app.wait_for("53 selected")?;
+    app.wait_for("id:attachment-load-more")?;
+    app.press("id:attachment-select-all")?;
+    app.wait_for_gone("id:attachment-save-selected", GONE)?;
+    app.press("id:attachment-select-all")?;
+    app.wait_for("53 selected")?;
+    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.press("id:attachment-save-selected")?;
+    app.wait_for("Saved 53 attachments")?;
+    app.press("role:button[Dismiss notification]")?;
+    app.wait_for_gone("Saved 53 attachments", GONE)?;
+    for uid in 1..=53 {
+        let name = format!("report-{uid}.txt");
+        let content =
+            std::fs::read_to_string(output.path().join(&name)).map_err(|e| e.to_string())?;
+        if content != name {
+            return Err(format!("Unexpected content in {name}: {content:?}"));
+        }
+    }
+    app.press("id:attachment-load-more")?;
+    app.wait_for_gone("id:attachment-load-more", GONE)?;
+    app.press("id:attachment-refresh")?;
+    app.wait_for("text:/Synced mail/")?;
+    if app.screen().matches("id:attachment-load-more")? {
+        return Err("Refresh discarded the requested attachment pages".into());
+    }
+    app.type_text("id:attachment-search", "report-52")?;
+    app.wait_for("report-52.txt")?;
+    app.wait_for_gone("id:attachment-save-selected", GONE)?;
+    Ok(())
+}
+
+#[test]
+fn attachment_center_does_not_match_search_terms_across_siblings() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    message_with_files(
+        dir.path(),
+        "Accounts",
+        &[("March.pdf", b"March"), ("budget.xlsx", b"Budget")],
+    );
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("Accounts")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("budget.xlsx")?;
+    app.type_text("id:attachment-search", "March budget")?;
+    app.wait_for("No matching attachments")?;
+    app.press("role:button[Clear search and filters]")?;
+    app.wait_for("March.pdf")?;
+    app.wait_for("budget.xlsx")?;
+    Ok(())
+}
+
+#[test]
+fn attachment_center_on_phone_previews_siblings_and_returns_to_the_sidebar() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    message_with_files(
+        dir.path(),
+        "Observation",
+        &[("star.txt", b"Morning star"), ("sky.txt", b"Night sky")],
+    );
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.data_dir = Some(dir.path().to_owned());
+    config.environment.os = Os::Android;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail")?;
+    app.press("role:button[Back] >> nth=0")?;
+    app.wait_for("role:button[Attachment Center]")?;
+    app.press("role:button[Attachment Center]")?;
+    app.wait_for("role:button[Preview star.txt]")?;
+    if app.screen().matches("id:attachment-select-all")? {
+        return Err("Phone must not show desktop bulk controls".into());
+    }
+    app.press("role:button[Preview star.txt]")?;
+    app.wait_for("Morning star")?;
+    app.press("role:button[Next attachment]")?;
+    app.wait_for("Night sky")?;
+    if app.shows("Save as…") {
+        return Err("Save as is unavailable on phones".into());
+    }
+    app.back()?;
+    app.wait_for("id:attachment-center")?;
+    app.back()?;
+    app.wait_for("role:tab[Inbox]")?;
+    Ok(())
+}
+
+#[test]
+fn attachment_center_saves_two_distinct_parts_with_the_same_filename() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    message_with_files(
+        dir.path(),
+        "Two revisions",
+        &[("plan.txt", b"Draft"), ("plan.txt", b"Final")],
+    );
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("Two revisions")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("id:attachment-select-file >> nth=1")?;
+    app.press("id:attachment-select-file >> nth=0")?;
+    app.press("id:attachment-select-file >> nth=1")?;
+    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.press("id:attachment-save-selected")?;
+    app.wait_for("Saved 2 attachments")?;
+    let mut payloads: Vec<_> = std::fs::read_dir(output.path())
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    payloads.sort();
+    if payloads != ["Draft", "Final"] {
+        return Err(format!(
+            "Two parts with one name were confused: {payloads:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn attachment_center_shows_unavailable_metadata_alongside_cached_results() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let mut remote = summary(2, "Unavailable");
+        remote.has_attachments = Some(true);
+        storage
+            .insert_messages(
+                inbox,
+                vec![
+                    bundle("Local copy", &[("local.txt", b"Read offline")]),
+                    remote,
+                ],
+            )
+            .unwrap();
+    }
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("Local copy")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("local.txt")?;
+    app.wait_for("text:/Attachment details unavailable/")?;
+    app.press("role:button[Refresh attachments]")?;
+    app.wait_for("text:/Attachment details unavailable/")?;
+    app.press("role:button[Preview local.txt]")?;
+    app.wait_for("Read offline")?;
+    Ok(())
+}
+
+#[test]
+fn attachment_center_saves_same_named_parts_from_different_accounts() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    message_with_files(dir.path(), "North report", &[("report.txt", b"North")]);
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ben = account(&mut storage, "Ben", "ben@example.org");
+        let inbox = mailbox(&mut storage, ben, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![bundle("South report", &[("report.txt", b"South")])],
+            )
+            .unwrap();
+    }
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("North report")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("id:attachment-center >> text:South report")?;
+    app.wait_for("id:attachment-center >> text:North report")?;
+    app.press("id:attachment-select-all")?;
+    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.press("id:attachment-save-selected")?;
+    app.wait_for("Saved 2 attachments")?;
+    let mut payloads: Vec<_> = std::fs::read_dir(output.path())
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    payloads.sort();
+    if payloads != ["North", "South"] {
+        return Err(format!("Unexpected cross-account export: {payloads:?}"));
+    }
+    Ok(())
 }
 
 #[test]
 fn declining_one_bulk_confirmation_saves_only_unflagged_files() {
+    check_bulk_confirmation(2, 0);
+}
+
+#[test]
+fn attachment_export_asks_again_at_the_batch_limit_and_stops_prompting_after_cancel() {
+    // Approve the first batch, refuse the next, then encounter more restricted
+    // files and a public one. The refusal must not override the public file.
+    check_bulk_confirmation(35, 1);
+}
+
+fn check_bulk_confirmation(restricted: usize, approvals: usize) {
     use fluxmail_proto::{AttachmentAction, AttachmentRiskLevel, AttachmentSecurityReport};
     use nsh_app_fluxmail::{
         AttachmentSecurityInspectorRegistration, ExtensionId, test_root_with_extensions,
@@ -1214,15 +1501,13 @@ fn declining_one_bulk_confirmation_saves_only_unflagged_files() {
     let dir = tempdir().unwrap();
     let output = tempdir().unwrap();
     let subject = "Field reports";
-    message_with_files(
-        dir.path(),
-        subject,
-        &[
-            ("first.txt", b"restricted 1"),
-            ("second.txt", b"restricted 2"),
-            ("public.txt", b"published"),
-        ],
-    );
+    let names: Vec<_> = (0..restricted).map(|i| format!("report-{i}.txt")).collect();
+    let mut files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), b"restricted".as_slice()))
+        .collect();
+    files.push(("public.txt", b"published"));
+    message_with_files(dir.path(), subject, &files);
     let root = test_root_with_extensions(|extensions| {
         extensions
             .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
@@ -1244,30 +1529,35 @@ fn declining_one_bulk_confirmation_saves_only_unflagged_files() {
     let prompts = Arc::new(AtomicUsize::new(0));
     let shown = Arc::clone(&prompts);
     app.on_dialog(move |_| {
-        shown.fetch_add(1, Ordering::Relaxed);
-        DialogAnswer::Press("Cancel".to_owned())
+        let choice = if shown.fetch_add(1, Ordering::Relaxed) < approvals {
+            "Save anyway"
+        } else {
+            "Cancel"
+        };
+        DialogAnswer::Press(choice.to_owned())
     });
     app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
     app.wait_for(subject).unwrap();
     app.press(subject).unwrap();
     app.wait_for("Save all").unwrap();
     app.press("Save all").unwrap();
-    // Only a step answers a dialog, and this one comes once the files have
-    // loaded, which takes real time: the wait spends it, the step answers.
-    let saved = "Attachments saved: 1 of 3.";
+    // Each native dialog needs a step to answer it after the downloads finish.
+    let approved = approvals * 16;
+    let saved = format!("Attachments saved: {} of {}.", approved + 1, files.len());
     for _ in 0..100 {
         if app
-            .wait_for_within(saved, Duration::from_millis(50))
+            .wait_for_within(&saved, Duration::from_millis(50))
             .is_ok()
         {
             break;
         }
         app.run_for(Duration::from_millis(20)).unwrap();
     }
-    app.wait_for(saved).unwrap();
-    assert_eq!(prompts.load(Ordering::Relaxed), 1);
-    assert!(!output.path().join("first.txt").exists());
-    assert!(!output.path().join("second.txt").exists());
+    app.wait_for(&saved).unwrap();
+    assert_eq!(prompts.load(Ordering::Relaxed), approvals + 1);
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(output.path().join(name).exists(), i < approved, "{name}");
+    }
     assert_eq!(
         std::fs::read(output.path().join("public.txt")).unwrap(),
         b"published"

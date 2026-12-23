@@ -222,6 +222,7 @@ pub(crate) struct Store {
     recent_tasks: Signal<Vec<TaskRecord>>,
     next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
+    attachment_revision: Signal<u64>,
     contacts_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     /// The brand logos sender domains earned, by domain.
@@ -302,6 +303,7 @@ impl Store {
             recent_tasks: signal(Vec::new()),
             next_task_id: stored(1),
             mail_revision: signal(0),
+            attachment_revision: signal(0),
             contacts_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             sender_logos: signal(HashMap::new()),
@@ -427,6 +429,12 @@ impl Store {
     /// The accounts, in the order they were added (tracked where it is read).
     pub(crate) fn accounts(self) -> Vec<Account> {
         self.accounts.get()
+    }
+
+    /// Account membership without cloning settings or credentials.
+    pub(crate) fn account_ids(self) -> Vec<AccountId> {
+        self.accounts
+            .with(|accounts| accounts.iter().map(|a| a.id).collect())
     }
 
     /// A first account still signing in keeps the welcome form visible.
@@ -811,6 +819,9 @@ impl Store {
                 self.mail_changed();
             }),
             Event::FollowUpNeeded { .. } => self.mail_changed(),
+            Event::AttachmentIndexChanged => self
+                .attachment_revision
+                .update(|revision| *revision = revision.wrapping_add(1)),
             Event::KeyserversChanged(_) | Event::KeyPublicationsChanged(_) => {}
             Event::RemoteContentRulesChanged(_) => {
                 self.body_cache.with(BodyCache::clear);
@@ -924,6 +935,10 @@ impl Store {
             self.pending_failures
                 .with(|known| known.insert(account, failures));
         }
+    }
+
+    pub(crate) fn attachment_revision(self) -> u64 {
+        self.attachment_revision.get()
     }
 
     fn mail_changed(self) {

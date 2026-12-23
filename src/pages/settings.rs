@@ -23,6 +23,7 @@ use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, SettingsSection, ensure_nav},
+    store::provide_surface_shown,
     ui::{self, Icon, TabItem, TabsVariant, UiLabel, tab_item},
 };
 
@@ -115,6 +116,7 @@ enum MobileOver {
     SettingsSection,
     Contacts,
     ContactDetail,
+    Attachments,
     Extension(ExtensionId),
 }
 
@@ -150,8 +152,12 @@ pub(crate) fn provide_over_pages() -> OverPages {
     let nav = ensure_nav();
     let book = super::contacts::provide_book();
     let extensions = ensure_extensions();
-    let open =
-        move || book.open.get() || nav.settings_page_open() || nav.extension_page().is_some();
+    let open = move || {
+        book.open.get()
+            || nav.attachment_page_open()
+            || nav.settings_page_open()
+            || nav.extension_page().is_some()
+    };
     let over = OverPages {
         wide: computed(move || open().then(ui::is_regular_mobile)),
     };
@@ -194,6 +200,7 @@ pub(crate) fn provide_over_pages() -> OverPages {
                 batch(|| {
                     book.close();
                     nav.close_settings_page();
+                    nav.close_attachment_page();
                     nav.close_extension_page();
                 });
             }
@@ -213,6 +220,9 @@ fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> Vec<MobileOv
             stack.push(MobileOver::ContactDetail);
         }
     }
+    if nav.attachment_page_open() {
+        stack.push(MobileOver::Attachments);
+    }
     if nav.settings_page_open() {
         stack.push(MobileOver::Settings);
         if nav.settings_section_page_open() {
@@ -230,6 +240,7 @@ fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver) {
     match item {
         MobileOver::Contacts => book.close(),
         MobileOver::ContactDetail => book.selected.set(None),
+        MobileOver::Attachments => nav.close_attachment_page(),
         MobileOver::Settings => nav.close_settings_page(),
         MobileOver::SettingsSection => nav.close_settings_section_page(),
         MobileOver::Extension(_) => nav.close_extension_page(),
@@ -280,6 +291,16 @@ fn workspace_content(extensions: Extensions, id: ExtensionId) -> AnyElement {
     .into_element()
 }
 
+fn mobile_attachments(nav: Nav) -> impl IntoElement {
+    provide_surface_shown(move || {
+        nav.attachment_page_open()
+            && !nav.settings_page_open()
+            && nav.extension_page().is_none()
+            && nav.standalone_page().is_none()
+    });
+    super::attachment_center_with_picker(nav)
+}
+
 /// The compact pages pushed onto the sidebar's or the welcome's own
 /// navigation stack, bottom first: the settings, the contacts and a
 /// contact's card, and extension workspaces. Empty where the regular
@@ -305,6 +326,10 @@ pub(crate) fn compact_over_pages() -> AnyElement {
                 .back(move || book.selected.set(None))
                 .fill(super::contacts::mobile_detail(book))
                 .on_dismiss(move || book.selected.set(None)),
+            MobileOver::Attachments => ui::page(tr("attachments.title"))
+                .back(move || nav.close_attachment_page())
+                .fill(mobile_attachments(nav))
+                .on_dismiss(move || nav.close_attachment_page()),
             MobileOver::Settings => ui::page(tr("settings.title"))
                 .back(move || nav.close_settings_page())
                 .fill(ui::reading_column(settings_home(nav, extensions)))
@@ -343,6 +368,9 @@ fn wide_over_page(
         MobileOver::ContactDetail => ui::page(tr("book.detail"))
             .back(move || book.selected.set(None))
             .overlay(super::contacts::mobile_detail(book)),
+        MobileOver::Attachments => ui::page(tr("attachments.title"))
+            .back(move || nav.close_attachment_page())
+            .overlay(mobile_attachments(nav)),
         MobileOver::Settings => ui::page(tr("settings.title"))
             .back(move || nav.close_settings_page())
             .overlay(ui::reading_column(settings_home(nav, extensions))),

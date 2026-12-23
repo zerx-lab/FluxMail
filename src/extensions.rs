@@ -114,6 +114,8 @@ pub enum SlotId {
     ComposeFooter,
     /// Header action slot in the Contacts directory pane.
     ContactsHeader,
+    /// Actions in the attachment center toolbar.
+    AttachmentToolbar,
     /// Additional sections below the Accounts settings list.
     SettingsAccountsAfter,
     /// Additional sections below the General settings controls (desktops).
@@ -149,6 +151,7 @@ impl SlotId {
             Self::ComposeToolbar => "composeToolbar",
             Self::ComposeFooter => "composeFooter",
             Self::ContactsHeader => "contactsHeader",
+            Self::AttachmentToolbar => "attachmentToolbar",
             Self::SettingsAccountsAfter => "settingsAccountsAfter",
             Self::SettingsGeneralAfter => "settingsGeneralAfter",
             Self::SettingsAppearanceAfter => "settingsAppearanceAfter",
@@ -188,6 +191,8 @@ pub enum SurfaceId {
     Compose,
     /// Contacts directory surface.
     Contacts,
+    /// Attachment center across the selected accounts.
+    Attachments,
     /// Settings container surface.
     Settings,
     /// Accounts management settings section.
@@ -223,6 +228,7 @@ impl SurfaceId {
     pub const MAIL_READER: Self = Self::MailReader;
     pub const COMPOSE: Self = Self::Compose;
     pub const CONTACTS: Self = Self::Contacts;
+    pub const ATTACHMENTS: Self = Self::Attachments;
     pub const SETTINGS: Self = Self::Settings;
     pub const SETTINGS_ACCOUNTS: Self = Self::SettingsAccounts;
     pub const SETTINGS_GENERAL: Self = Self::SettingsGeneral;
@@ -249,6 +255,7 @@ impl SurfaceId {
             Self::ReaderQuickReply => "readerQuickReply",
             Self::Compose => "compose",
             Self::Contacts => "contacts",
+            Self::Attachments => "attachments",
             Self::Settings => "settings",
             Self::SettingsAccounts => "settingsAccounts",
             Self::SettingsGeneral => "settingsGeneral",

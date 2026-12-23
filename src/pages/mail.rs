@@ -339,6 +339,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .p_2()
                 .on_layout(move |bounds: &Bounds<Points>| height.set(bounds.size.height.0))
                 .child(super::contacts::mobile_button())
+                .child(super::mobile_attachment_button(nav))
                 .child(
                     ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                         .justify_start()
