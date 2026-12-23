@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ammonia::Builder;
+use cssparser::{ParseError, Parser, SourcePosition, Token};
 /// What a blocked image becomes: an image of one transparent pixel, so the
 /// page loads nothing.
 pub(crate) use fluxmail_proto::BLOCKED_IMAGE_SRC as PLACEHOLDER;
@@ -444,35 +445,27 @@ const LOADING_FUNCTIONS: [&str; 8] = [
 /// or cannot be read with certainty (CSS escapes can spell anything).
 fn style<'u>(value: Cow<'u, str>, remote: Remote, blocked: &AtomicU32) -> Option<Cow<'u, str>> {
     let mut kept = Vec::new();
-    let mut changed = false;
     for declaration in declarations(&value) {
-        if declaration.trim().is_empty() {
-            changed = true;
+        if !keep_declaration(&declaration, Surface::StyleAttribute, remote, blocked) {
             continue;
         }
-        if keep_declaration(declaration, Surface::StyleAttribute, remote, blocked) {
-            // CSS property names are ASCII case-insensitive, but Ammonia's
-            // allowlist is case-sensitive. Values (notably URLs) are not.
-            let decl = declaration.trim();
-            if let Some((key, val)) = decl.split_once(':')
-                && key.bytes().any(|c| c.is_ascii_uppercase())
-            {
-                changed = true;
-                kept.push(Cow::Owned(format!("{}:{val}", key.to_ascii_lowercase())));
-            } else {
-                kept.push(Cow::Borrowed(decl));
+        // CSS property names are ASCII case-insensitive, but Ammonia's
+        // allowlist is case-sensitive. Values (notably URLs) are not.
+        kept.push(match declaration.split_once(':') {
+            Some((key, val)) if key.bytes().any(|c| c.is_ascii_uppercase()) => {
+                format!("{}:{val}", key.to_ascii_lowercase())
             }
-        } else {
-            changed = true;
-        }
+            _ => declaration,
+        });
     }
     if kept.is_empty() {
         return None;
     }
-    if changed {
-        Some(Cow::Owned(kept.join(";")))
-    } else {
+    let kept = kept.join(";");
+    if kept == value {
         Some(value)
+    } else {
+        Some(Cow::Owned(kept))
     }
 }
 
@@ -534,31 +527,144 @@ fn declaration_target(declaration: &str) -> Target {
     combined
 }
 
-/// The declarations of a `style` attribute: split at the semicolons that
-/// are neither in a string nor in parentheses (`url(data:image/png;base64,
-/// ...)`).
-fn declarations(style: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    let mut depth = 0u32;
-    let mut quote: Option<char> = None;
-    let mut ends = Vec::new();
-    for (at, ch) in style.char_indices() {
-        match (quote, ch) {
-            (Some(open), _) if ch == open => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '(') => depth = depth.saturating_add(1),
-            (None, ')') => depth = depth.saturating_sub(1),
-            (None, ';') if depth == 0 => ends.push(at),
-            _ => {}
+/// The declarations of a `style` attribute or a rule's block, split where an
+/// engine splits them, without those it would discard for a broken string,
+/// address or bracket. Each stands on its own: nothing in it is left open, so
+/// none can hide another from the checks that follow.
+///
+/// Lengths that follow the viewport (`100vh`) drop their declaration. The
+/// reader makes its web view as large as the message, so such a length would
+/// grow with every layout it causes. A width becomes the same share of its
+/// container instead: mail made for phones sets `100vw`.
+fn declarations(style: &str) -> Vec<String> {
+    let mut input = Parser::new(style);
+    let mut found = Vec::new();
+    let mut declaration = String::new();
+    let mut across = None;
+    let mut sound = true;
+    loop {
+        let start = input.position();
+        let token = input.next_including_whitespace_and_comments().cloned();
+        if matches!(token, Ok(Token::Semicolon) | Err(_)) {
+            let piece = std::mem::take(&mut declaration);
+            if sound && !piece.trim().is_empty() {
+                found.push(piece.trim().to_owned());
+            }
+            if token.is_err() {
+                return found;
+            }
+            across = None;
+            sound = true;
+            continue;
         }
+        let Ok(token) = token else { continue };
+        if across.is_none()
+            && let Token::Ident(property) = &token
+        {
+            across = Some(
+                ["width", "min-width", "max-width"]
+                    .iter()
+                    .any(|width| property.eq_ignore_ascii_case(width)),
+            );
+        }
+        let whole = copy_token(
+            &mut input,
+            start,
+            &token,
+            across == Some(true),
+            0,
+            &mut declaration,
+        );
+        sound &= whole.is_some();
     }
-    ends.push(style.len());
-    ends.into_iter().filter_map(move |end| {
-        let piece = style.get(start..end);
-        start = end.saturating_add(1);
-        piece
-    })
+}
+
+/// Copies `token`, with what it encloses, closing what the text ends inside
+/// of. `None` when an engine discards the declaration, or it follows the
+/// viewport.
+fn copy_token<'i>(
+    input: &mut Parser<'i>,
+    start: SourcePosition,
+    token: &Token<'i>,
+    across: bool,
+    depth: u8,
+    out: &mut String,
+) -> Option<()> {
+    const MAX_DEPTH: u8 = 32;
+    let text = input.slice_from(start);
+    let close = match token {
+        Token::Comment(_) => {
+            out.push(' ');
+            return Some(());
+        }
+        Token::Dimension { unit, .. } => {
+            let unit = unit.to_ascii_lowercase();
+            let plain = match unit.strip_prefix(['s', 'l', 'd']) {
+                Some(plain) if plain.starts_with('v') => plain,
+                _ => unit.as_str(),
+            };
+            match plain {
+                "vw" if across => {
+                    // An escaped unit is longer than its name, and refused
+                    // later for its backslash.
+                    out.push_str(text.get(..text.len().checked_sub(unit.len())?)?);
+                    out.push('%');
+                }
+                "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" => return None,
+                _ => out.push_str(text),
+            }
+            return Some(());
+        }
+        Token::QuotedString(_) => {
+            out.push_str(text);
+            let quote = text.chars().next()?;
+            if text.len() < 2 || !text.ends_with(quote) {
+                out.push(quote);
+            }
+            return Some(());
+        }
+        Token::UnquotedUrl(_) => {
+            out.push_str(text);
+            if !text.ends_with(')') {
+                out.push(')');
+            }
+            return Some(());
+        }
+        Token::BadString(_)
+        | Token::BadUrl(_)
+        | Token::CloseParenthesis
+        | Token::CloseSquareBracket
+        | Token::CloseCurlyBracket
+        | Token::CurlyBracketBlock
+        | Token::CDO
+        | Token::CDC => return None,
+        Token::Function(_) | Token::ParenthesisBlock => ')',
+        Token::SquareBracketBlock => ']',
+        _ => {
+            out.push_str(text);
+            return Some(());
+        }
+    };
+    if depth == MAX_DEPTH {
+        return None;
+    }
+    out.push_str(text);
+    let whole = input
+        .parse_nested_block(|input| {
+            let mut whole = Some(());
+            loop {
+                let start = input.position();
+                let Ok(token) = input.next_including_whitespace_and_comments().cloned() else {
+                    return Ok::<_, ParseError<()>>(whole);
+                };
+                let copied = copy_token(input, start, &token, across, depth + 1, out);
+                whole = whole.and(copied);
+            }
+        })
+        .ok()
+        .flatten();
+    out.push(close);
+    whole
 }
 
 /// How many `<link rel="stylesheet">` tags on remote servers the HTML asks
@@ -942,6 +1048,78 @@ mod tests {
             "\\",
         ] {
             assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+    }
+
+    #[test]
+    fn styles_drop_lengths_that_follow_the_viewport() {
+        let out = block(
+            r#"<style>.a{min-height:100vh;width:50%}.b{height:calc(100DVH - 10px);width:min(80vw, 600px);color:red}</style>
+<p class="a b" style="Max-Width:90VW;font-size:14px;line-height:3vw">a</p>
+<p style="background-image:url(cid:x5vh.png);padding:.5svmin 4px;margin:-2vw">b</p>
+<p style="min-height:1e2vh;font:4vw/1.4 'Helvetica 5vh';font-family:'Face 7vh';color:#5vh">c</p>"#,
+        );
+        let hidden = block(
+            "<p style=\"min-height:/*'*/100vh;color:red\">a</p>\n<p style=\"font-family:'x\n;min-height:100vh;color:blue\">b</p>\n<style>.c{font-family:'x\n;position:fixed;top:0;color:green}</style><p class=\"c\">c</p>",
+        );
+        for gone in ["vh", "position", "font-family"] {
+            assert!(!hidden.html.contains(gone), "{gone} in {}", hidden.html);
+        }
+        for kept in ["color:red", "color:blue", "color:green"] {
+            assert!(
+                hidden.html.contains(kept),
+                "{kept} missing from {}",
+                hidden.html
+            );
+        }
+        // Text that a scanner and an engine could split differently.
+        for css in [
+            "font-family:'a;font-family:\"\n;position:fixed;min-height:100vh;color:\";y:\";font-family:'b\"\n",
+            "font-family:\"a\\\";font-family:\"\n;position:fixed;min-height:100vh;color:\";y:\"",
+            "background:url(cid:x'y);position:fixed;min-height:100vh;color:')",
+        ] {
+            let out = block(&format!("<style>.a{{{css}}}</style><p class=\"a\">a</p>"));
+            for gone in ["position", "vh"] {
+                assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+            }
+        }
+        for css in [
+            "color:\\\";font-family:x/*\"z\";color:b\"}.b{font-family:\"*/;position:fixed;min-height:100vh;color:red\"",
+            "background:1.url(cid:x'y);position:fixed;min-height:100vh;color:')",
+        ] {
+            let out = block(&format!(
+                "<style>.a{{{css}}}</style><p class=\"a\" style='{}'>a</p>",
+                css.replace('\'', "&#39;")
+            ));
+            for gone in ["position", "vh"] {
+                assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+            }
+        }
+        // What the text ends inside of is closed, as engines close it.
+        assert_eq!(
+            declarations("color:red;font-family:'Arial"),
+            ["color:red", "font-family:'Arial'"]
+        );
+        assert_eq!(
+            declarations("width:calc((100VW - 1px"),
+            ["width:calc((100% - 1px))"]
+        );
+        // Neither length nor nesting costs more than one pass.
+        assert_eq!(declarations(&"-5".repeat(200_000)).len(), 1);
+        assert!(declarations(&"a(".repeat(200_000)).is_empty());
+        for gone in ["100vh", "DVH", "vw", "VW", "svmin", "1e2", "Helvetica"] {
+            assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+        for kept in [
+            "width:50%",
+            "width:min(80%, 600px)",
+            "max-width:90%",
+            "color:red",
+            "font-size:14px",
+            "cid:x5vh.png",
+            "Face 7vh",
+        ] {
+            assert!(out.html.contains(kept), "{kept} missing from {}", out.html);
         }
     }
 

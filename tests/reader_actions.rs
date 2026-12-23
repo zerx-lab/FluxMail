@@ -737,3 +737,149 @@ fn opening_a_cancellation_updates_the_previously_read_invitation() {
     app.wait_for("Meeting cancelled").unwrap();
     assert!(!app.screen().matches("role:button[Accept]").unwrap());
 }
+
+#[test]
+fn zooming_the_body_keeps_its_focal_point_and_offers_the_way_back() {
+    use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
+
+    const HTML: &str = "id:reader-html";
+    const MORE: &str = "role:button[More reading options]";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(
+            1,
+            "Sky chart",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n<table width=\"800\"><tr><td>Visible at sunset.</td></tr></table>",
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    let web = app.screen().id(HTML).unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::Load, EventPayload::None);
+    let layout = |app: &mut Headless, height: u32, zoom: &str| {
+        let data = format!(
+            r#"{{"type":"layout","width":0,"height":{height},"complete":true,"zoom":{zoom}}}"#
+        );
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))]),
+        );
+        app.settle();
+    };
+    let top = |app: &Headless| app.screen().layout(HTML).unwrap().unwrap().bounds.origin.y;
+    // A step right after another waits for it to land.
+    let wait_posted = |app: &mut Headless, word: &str| {
+        app.wait_until("a zoom step sent to the page", GONE, |screen| {
+            screen.commands().iter().any(|(node, command)| {
+                *node == web
+                    && matches!(command, Command::PostMessage(value) if value.starts_with(word))
+            })
+        })
+        .unwrap();
+    };
+
+    layout(
+        &mut app,
+        2000,
+        r#"{"scale":0.75,"fitted":true,"gesture":0,"x":0,"y":0}"#,
+    );
+    let start = top(&app);
+    app.press(MORE).unwrap();
+    app.wait_for("Actual size").unwrap();
+    app.press("Actual size").unwrap();
+    wait_posted(&mut app, "actual ");
+
+    // One zoom reports how far its focal point moved in all, not per frame.
+    layout(
+        &mut app,
+        2300,
+        r#"{"scale":0.86,"fitted":false,"gesture":1,"x":0,"y":60}"#,
+    );
+    assert_eq!(top(&app), start - px(60.0));
+    layout(
+        &mut app,
+        2667,
+        r#"{"scale":1,"fitted":false,"gesture":1,"x":0,"y":130}"#,
+    );
+    assert_eq!(top(&app), start - px(130.0));
+    // The next one starts from where that left the message.
+    layout(
+        &mut app,
+        2000,
+        r#"{"scale":0.75,"fitted":false,"gesture":2,"x":0,"y":-50}"#,
+    );
+    assert_eq!(top(&app), start - px(80.0));
+
+    // Loaded again while enlarged, the page takes its fitted height back
+    // before its images are there, and the reader stays at the same part.
+    layout(
+        &mut app,
+        4000,
+        r#"{"scale":1.5,"fitted":false,"gesture":3,"x":0,"y":1000}"#,
+    );
+    let above = |app: &Headless| {
+        let pane = app.screen().layout("id:reader-scroll").unwrap().unwrap();
+        pane.bounds.origin.y - top(app)
+    };
+    let part = above(&app).0 / 4000.0;
+    assert!(part > 0.1);
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::LoadStart, EventPayload::None);
+    app.settle();
+    let height = app
+        .screen()
+        .layout(HTML)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert_eq!(height, px(2000.0));
+    assert!((above(&app).0 / 2000.0 - part).abs() < 0.01);
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::Load, EventPayload::None);
+    let kept = top(&app);
+    layout(
+        &mut app,
+        2000,
+        r#"{"scale":0.75,"fitted":true,"gesture":0,"x":0,"y":0}"#,
+    );
+    // A page that opens shrunk has not zoomed: nothing scrolls.
+    assert_eq!(top(&app), kept);
+    layout(
+        &mut app,
+        2667,
+        r#"{"scale":1,"fitted":false,"gesture":1,"x":0,"y":0}"#,
+    );
+
+    app.press(MORE).unwrap();
+    app.wait_for("Fit width").unwrap();
+    assert!(!app.screen().matches("Actual size").unwrap());
+    app.press("Fit width").unwrap();
+    wait_posted(&mut app, "fit ");
+
+    // Wider than the pane it gets paging buttons above it, whose row must
+    // not push away what the zoom is around.
+    let before = top(&app);
+    let data = r#"{"type":"layout","width":2400,"height":8000,"complete":true,"zoom":{"scale":3,"fitted":false,"gesture":2,"x":200,"y":300}}"#;
+    app.engine().control().dispatch_event(
+        web,
+        EventKind::Message,
+        EventPayload::Map(vec![("data", PayloadValue::Str(data.into()))]),
+    );
+    app.settle();
+    assert!(app.screen().matches("id:reader-pager").unwrap());
+    assert_eq!(top(&app), before - px(300.0));
+    let bounds = |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert_eq!(
+        bounds("id:reader-html-viewport").origin.x - bounds(HTML).origin.x,
+        px(200.0)
+    );
+}

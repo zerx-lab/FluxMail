@@ -44,7 +44,7 @@ use crate::{
     i18n::tr,
     mail_html_translate::{HtmlTranslationPlan, needs_translation},
     mail_security::{
-        BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, build_safe_html_document,
+        BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, ZoomStep, build_safe_html_document,
         clean_invisible_text, decode_cid_request_part, format_file_size, inspect_blocked_content,
         inspect_link, is_dangerous_attachment, parse_bridge_message, sanitize_filename,
         truncate_source_preview, visible_attachments,
@@ -199,6 +199,7 @@ fn selected_message(
     let viewing_source = signal(false);
     let web_unavailable = signal(false);
     let web_height = signal(store.cached_body_height(id).unwrap_or(260.0_f32));
+    let zoom = styled::BodyZoom::new();
     let once_remote_html = signal(None::<String>);
     let loading_remote = signal(false);
     let hovered_link = signal(None::<SharedString>);
@@ -687,6 +688,15 @@ fn selected_message(
                 MessageAction::ReplyAll => Some("mail.reader.reply_all"),
                 MessageAction::Forward => Some("mail.reader.forward"),
                 MessageAction::Print => printing.ready().then_some("mail.reader.print.action"),
+                MessageAction::ZoomIn => {
+                    (shows_html.get() && zoom.can(ZoomStep::In)).then_some("mail.reader.zoom_in")
+                }
+                MessageAction::ZoomOut => {
+                    (shows_html.get() && zoom.can(ZoomStep::Out)).then_some("mail.reader.zoom_out")
+                }
+                MessageAction::ZoomFit => {
+                    (shows_html.get() && zoom.can(ZoomStep::Fit)).then_some("mail.reader.zoom_fit")
+                }
                 MessageAction::Archive => {
                     (!busy() && can_archive()).then_some("mail.reader.archive")
                 }
@@ -712,6 +722,9 @@ fn selected_message(
                 MessageAction::ReplyAll => answer(true),
                 MessageAction::Forward => forward(),
                 MessageAction::Print => printing.start(),
+                MessageAction::ZoomIn => zoom.zoom(ZoomStep::In),
+                MessageAction::ZoomOut => zoom.zoom(ZoomStep::Out),
+                MessageAction::ZoomFit => zoom.zoom(ZoomStep::Fit),
                 MessageAction::Archive => file_away(),
                 MessageAction::Move => moving.set(true),
                 MessageAction::Delete => delete(),
@@ -910,6 +923,24 @@ fn selected_message(
         .child(phone.then(ui::menu_separator))
         .child(message_actions::menu(store, action_targets))
         .child(ui::menu_separator())
+        .child(when(
+            move || shows_html.get() && zoom.can(ZoomStep::Actual),
+            move || {
+                ui::menu_item(
+                    Some(Icon::ZoomIn),
+                    tr("mail.reader.zoom_actual"),
+                    move || zoom.zoom(ZoomStep::Actual),
+                )
+            },
+        ))
+        .child(when(
+            move || shows_html.get() && zoom.can(ZoomStep::Fit),
+            move || {
+                ui::menu_item(Some(Icon::ZoomOut), tr("mail.reader.zoom_fit"), move || {
+                    zoom.zoom(ZoomStep::Fit)
+                })
+            },
+        ))
         .child(print::can_print().then(|| {
             ui::menu_item(
                 Some(Icon::Printer),
@@ -1236,6 +1267,7 @@ fn selected_message(
         // into the warm WebView instead of a new one (process, data store and
         // a few frames). `styled::message` resets the scroll offset.
         .child(styled::message(
+            zoom,
             hovered_link,
             extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
                 dynamic(move || {
@@ -1279,6 +1311,7 @@ fn selected_message(
                             is_phishing,
                             web_unavailable,
                             web_height,
+                            zoom,
                             web_ready,
                             hovered_link,
                             pending_link,
@@ -1496,6 +1529,7 @@ struct MessageWeb {
     is_phishing: Memo<bool>,
     web_unavailable: Signal<bool>,
     web_height: Signal<f32>,
+    zoom: styled::BodyZoom,
     web_ready: Signal<bool>,
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
@@ -1516,12 +1550,12 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
         is_phishing,
         web_unavailable,
         web_height,
+        zoom,
         web_ready,
         hovered_link,
         pending_link,
         cid_route,
     } = web;
-    let extent = signal(0.0_f32);
     let document = move || {
         prepared_html.with(|prepared| {
             prepared
@@ -1533,7 +1567,7 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
         .style_when(move || !shows_html.get(), |style| style.hidden())
         .child(styled::html_body(
             document,
-            extent,
+            zoom,
             web_height,
             web_ready,
             move |raw: &str| {
@@ -1545,26 +1579,31 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
                         width,
                         height,
                         complete,
+                        zoom: report,
                     } => {
                         // A page whose images are still loading only grows.
                         // Until it completes, keep the taller height shown
                         // (a reopened message's last one, a reload's
                         // previous page): shrinking first would pull a
                         // reader already scrolled into it back.
-                        let height = if complete {
+                        // A zoom changes the height on purpose.
+                        let zoomed = report.is_some_and(|report| report.gesture > 0);
+                        let height = if complete || zoomed {
                             height
                         } else {
                             height.max(web_height.get_untracked())
                         };
                         batch(|| {
-                            extent.set(width);
                             web_height.set(height);
+                            zoom.follow(width, height, report);
                             web_ready.set(true);
                         });
-                        if complete {
+                        // It opens fitted again, whatever the zoom now.
+                        if complete && report.is_none_or(|report| report.fitted) {
                             store.remember_body_height(id, height);
                         }
                     }
+                    BridgeMessage::Zoom(step) => zoom.zoom_from_page(step),
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
                         handle_link_click(

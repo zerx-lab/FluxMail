@@ -159,7 +159,21 @@ pub(crate) enum LinkDecision {
     Blocked,
 }
 
-/// Messages posted by [`READER_BRIDGE_JS`] through `window.nsh.postMessage`.
+/// How the page is zoomed, sent with the size it has there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ZoomReport {
+    pub scale: f32,
+    /// The page follows the pane's width; the reader chose no scale.
+    pub fitted: bool,
+    /// Counts zooms, so each one's shift starts from the offsets it found.
+    pub gesture: u32,
+    /// How far this zoom has moved its focal point: the native scroll views
+    /// follow by as much, which keeps it under the finger or pointer.
+    pub shift_x: f32,
+    pub shift_y: f32,
+}
+
+/// Messages posted by [`reader_bridge`] through `window.nsh.postMessage`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BridgeMessage {
     /// `complete`: the document and its images finished loading. Before
@@ -168,12 +182,39 @@ pub(crate) enum BridgeMessage {
         width: f32,
         height: f32,
         complete: bool,
+        /// None while the page shows at its own size and never zoomed.
+        zoom: Option<ZoomReport>,
     },
     Link {
         href: String,
         text: String,
     },
     Hover(Option<String>),
+    /// A zoom chord pressed while the page has the keyboard.
+    Zoom(ZoomStep),
+}
+
+/// A change of the body's zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomStep {
+    In,
+    Out,
+    /// Follows the pane's width again.
+    Fit,
+    /// The size the sender gave it.
+    Actual,
+}
+
+impl ZoomStep {
+    /// Its name in the messages to and from [`reader_bridge`].
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Fit => "fit",
+            Self::Actual => "actual",
+        }
+    }
 }
 
 /// Sanitized filename with whether spoofing characters were removed.
@@ -184,11 +225,22 @@ pub(crate) struct SafeFileName {
 }
 
 /// Host-injected script that runs in the WebView to:
-/// 1. Fit the sender's layout and report its rendered size to the native scroll views.
+/// 1. Fit the sender's layout to the pane, zoom it, and report its rendered
+///    size to the native scroll views.
 /// 2. Intercept every link click in the capture phase so the WebView never
 ///    navigates on its own.
 /// 3. Report hovered link destinations for the floating URL preview bar.
-pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
+///
+/// With `touch` the page takes double taps and pinches and pans sideways
+/// itself: its web view stays as wide as the pane, because Android scales a
+/// page anew when its web view grows wider than the page was laid out.
+/// Otherwise a native scroll view pans a web view as wide as the page.
+/// A zoom that is not under a finger takes `motion_ms` (0: none).
+pub(crate) fn reader_bridge(touch: bool, motion_ms: f32) -> String {
+    format!("{READER_BRIDGE_JS}({touch}, {motion_ms});")
+}
+
+const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MOTION) {
   if (window.__fluxmailBridge) return;
   window.__fluxmailBridge = true;
   function post(payload) {
@@ -200,54 +252,343 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
   }
   var root = document.getElementById('fluxmail-root');
   if (!root) return;
+  var box = root.parentElement, pan = box.parentElement;
+  // The least a wide page shrinks to on its own. A phone shows it whole, as
+  // a double tap enlarges it; a desktop keeps it readable and scrolls.
+  var FLOOR = TOUCH ? 0.4 : 0.7;
+  var MOST = 3;
+  var STEPS = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
   // The native viewport stays narrow even when it scrolls a wider WebView.
   // Never feed that expanded WebView width back into the fit calculation.
   var viewport = document.documentElement.clientWidth;
-  var minScale = 'zoom' in root.style ? 0.8 : 1;
-  var extent = 0, scale = 1, lastWidth = -1, lastHeight = 0, lastComplete = false, pending = false;
+  // `chosen` is the reader's own scale (null: fit the pane). `wrapped` is the
+  // scale the text wraps for after a zoom step (null: it wraps at the pane's
+  // width, and a pinch only enlarges it).
+  var natural = 0, fitted = 1, scale = 1, chosen = null, wrapped = null;
+  var start = null, frame = 0, resting = 0, pending = false, lastSent = '';
+  var zoom = { gesture: 0, x: 0, y: 0 };
+  function bodyHeight() {
+    return Math.ceil(Math.max(1, root.getBoundingClientRect().height, root.scrollHeight * scale));
+  }
   function reportSize() {
-    if (pending || !viewport) return;
-    var height = Math.ceil(Math.max(1, root.getBoundingClientRect().height, root.scrollHeight * scale));
-    // Until its images load, the page is shorter than it will be.
-    var complete = document.readyState === 'complete';
-    if (height !== lastHeight || extent !== lastWidth || complete !== lastComplete) {
-      lastHeight = height;
-      lastWidth = extent;
-      lastComplete = complete;
-      post({ type: 'layout', width: extent, height: height, complete: complete });
+    if (!viewport) return;
+    var height = bodyHeight();
+    var width = Math.round(natural * scale);
+    var wide = width > viewport;
+    // The box is what pans: engines count a child's size from before its
+    // transform as overflow too, so the root itself would pan too far.
+    box.style.width = Math.max(width, viewport) + 'px';
+    box.style.height = pan.style.height = height + 'px';
+    pan.style.overflowX = TOUCH && wide ? 'auto' : 'hidden';
+    if (pending) return;
+    var payload = {
+      type: 'layout',
+      width: wide && !TOUCH ? width : 0,
+      height: height,
+      // Until its images load, the page is shorter than it will be.
+      complete: document.readyState === 'complete'
+    };
+    if (scale !== 1 || zoom.gesture) {
+      payload.zoom = {
+        scale: scale, fitted: chosen === null && !start, gesture: zoom.gesture, x: zoom.x, y: zoom.y
+      };
     }
+    var key = JSON.stringify(payload);
+    if (key !== lastSent) {
+      lastSent = key;
+      post(payload);
+    }
+  }
+  // Styles for narrow screens go by the pane's width. The web view's own is
+  // that of a zoomed page, which would switch them back and forth.
+  var queries = [];
+  function collect(rules) {
+    Array.prototype.forEach.call(rules, function (rule) {
+      if (rule.media) queries.push({ media: rule.media, text: rule.media.mediaText });
+      if (rule.cssRules) collect(rule.cssRules);
+    });
+  }
+  // `max-width: 600px`, `width <= 600px`, `400px < width < 700px`.
+  var LENGTH = '([\\d.]+)(px|r?em|pt|pc|in|cm|mm)';
+  var WIDTH_FEATURE = new RegExp(
+    '\\(\\s*(?:(min|max)-width\\s*:\\s*' + LENGTH
+      + '|(?:' + LENGTH + '\\s*([<>]=?)\\s*)?width(?:\\s*([<>]=?)\\s*' + LENGTH + ')?)\\s*\\)',
+    'gi'
+  );
+  var UNITS = { px: 1, em: 16, rem: 16, pt: 4 / 3, pc: 16, 'in': 96, cm: 96 / 2.54, mm: 96 / 25.4 };
+  var TURNED = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
+  function holds(relation, size, unit) {
+    var limit = Number(size) * UNITS[unit.toLowerCase()];
+    switch (relation) {
+      case 'max': case '<=': return viewport <= limit;
+      case 'min': case '>=': return viewport >= limit;
+      case '<': return viewport < limit;
+      default: return viewport > limit;
+    }
+  }
+  function pinQueries() {
+    queries.forEach(function (query) {
+      var text = query.text.replace(
+        WIDTH_FEATURE,
+        function (_, side, size, unit, below, belowUnit, belowSign, sign, above, aboveUnit) {
+          var held = side
+            ? holds(side.toLowerCase(), size, unit)
+            : (!belowSign || holds(TURNED[belowSign], below, belowUnit))
+              && (!sign || holds(sign, above, aboveUnit));
+          return held ? '(min-width: 0px)' : '(max-width: 0px)';
+        }
+      );
+      if (query.media.mediaText !== text) query.media.mediaText = text;
+    });
+  }
+  // Lays the page out for `width` and returns the width it takes.
+  function measure(width) {
+    root.style.width = width + 'px';
+    var taken = root.scrollWidth;
+    if (taken > width) {
+      // Give fixed tables their full background. A percentage wider than
+      // 100% must not recursively enlarge its own containing block.
+      root.style.width = taken + 'px';
+      if (root.scrollWidth > taken) root.style.width = width + 'px';
+    }
+    return taken;
+  }
+  function paint() {
+    // Not CSS `zoom`: that wraps text anew at every scale, and Android
+    // enforces a minimum font size on what it shrinks.
+    root.style.transform = scale === 1 ? '' : 'scale(' + scale + ')';
+  }
+  function layOut() {
+    natural = measure(viewport);
+    fitted = Math.max(FLOOR, Math.min(1, viewport / natural));
+    if (wrapped) natural = measure(Math.floor(viewport / wrapped));
+    if (!start) {
+      if (TOUCH && chosen !== null && chosen <= fitted) chosen = null;
+      scale = chosen === null ? fitted : chosen;
+    }
+    paint();
   }
   function fit() {
     pending = false;
     if (!viewport) return;
-    if (minScale < 1) root.style.zoom = '1';
-    root.style.width = viewport + 'px';
-    var natural = root.scrollWidth;
-    scale = 1;
-    extent = 0;
-    if (natural > viewport) {
-      // Give fixed tables their full background. A percentage wider than
-      // 100% must not recursively enlarge its own containing block.
-      root.style.width = natural + 'px';
-      if (root.scrollWidth > natural) root.style.width = viewport + 'px';
-      scale = Math.max(minScale, viewport / natural);
-      if (scale < 1) root.style.zoom = String(scale);
-      if (natural * minScale > viewport) extent = Math.ceil(natural * minScale);
-    }
+    var left = pan.scrollLeft;
+    layOut();
     reportSize();
+    if (left) pan.scrollLeft = left;
   }
   function scheduleFit() {
     if (pending) return;
     pending = true;
     requestAnimationFrame(fit);
   }
+  // A zoom around `x`, `y` in the page's viewport: `begin`, any number of
+  // `apply`, `end`. Everything is relative to where it began, so the native
+  // side may lag behind without the error adding up.
+  function begin(x, y) {
+    cancelAnimationFrame(frame);
+    clearTimeout(resting);
+    resting = 0;
+    if (pending) fit();
+    start = { scale: scale, left: pan.scrollLeft, x: x, y: y, at: x };
+    zoom = { gesture: zoom.gesture + 1, x: 0, y: 0 };
+  }
+  function apply(next, x) {
+    scale = next;
+    start.at = x;
+    var grown = scale / start.scale;
+    if (!TOUCH) zoom.x = start.x * (grown - 1);
+    zoom.y = start.y * (grown - 1);
+    paint();
+    reportSize();
+    if (TOUCH) pan.scrollLeft = (start.left + start.x) * grown - x;
+  }
+  // Keeps the scale reached, or with `fits` follows the pane again.
+  function end(fits) {
+    cancelAnimationFrame(frame);
+    if (!start) return;
+    var y = start.y, before = bodyHeight(), rewraps = fits && wrapped;
+    start = null;
+    chosen = fits ? null : scale;
+    if (fits) wrapped = null;
+    if (rewraps) {
+      layOut();
+      zoom.y = (y + zoom.y) * bodyHeight() / before - y;
+    }
+    fit();
+  }
+  function endPinch() {
+    if (!start) return;
+    var near = Math.abs(scale / fitted - 1) < 0.03;
+    if (near) apply(fitted, start.at);
+    end(near);
+  }
+  function pinched(factor) {
+    return Math.min(MOST, Math.max(Math.min(fitted, start.scale), start.scale * factor));
+  }
+  // Zooms to `to`, or to the pane's width when null.
+  function glide(to, x, y) {
+    begin(x, y);
+    var from = scale, target = to === null ? fitted : to, began = null;
+    function step(now) {
+      if (began === null) began = now;
+      var t = MOTION > 0 ? Math.min(1, (now - began) / MOTION) : 1;
+      if (t < 1) {
+        apply(from * Math.pow(target / from, 1 - Math.pow(1 - t, 3)), x);
+        frame = requestAnimationFrame(step);
+      } else {
+        apply(target, x);
+        end(to === null);
+      }
+    }
+    frame = requestAnimationFrame(step);
+  }
+  // A desktop zoom step wraps the text anew, as a browser's does.
+  function wrapAt(next, x, y) {
+    begin(x, y);
+    start = null;
+    var height = bodyHeight(), width = natural * scale;
+    chosen = next;
+    wrapped = next;
+    layOut();
+    zoom.x = x * (natural * scale / width - 1);
+    zoom.y = y * (bodyHeight() / height - 1);
+    reportSize();
+  }
+  function zoomStep(up, x, y) {
+    var least = TOUCH ? fitted : STEPS[0];
+    var stops = STEPS.concat(fitted).filter(function (stop) {
+      return stop >= least && (up ? stop > scale + 0.01 : stop < scale - 0.01);
+    });
+    if (!stops.length) return;
+    var next = up ? Math.min.apply(null, stops) : Math.max.apply(null, stops);
+    if (Math.abs(next - fitted) < 0.01) next = null;
+    if (TOUCH) glide(next, x, y);
+    else wrapAt(next, x, y);
+  }
   window.addEventListener('message', function (event) {
-    var width = Math.floor(Number(event.data));
+    var words = String(event.data).split(' ');
+    var x = Number(words[1]) || 0, y = Number(words[2]) || 0;
+    switch (words[0]) {
+      case 'in': zoomStep(true, x, y); return;
+      case 'out': zoomStep(false, x, y); return;
+      case 'actual': glide(1, x, y); return;
+      // A step of a pinch or a turn of the wheel, by the factor `x`.
+      case 'scale':
+        if (!resting) begin(y, Number(words[3]) || 0);
+        clearTimeout(resting);
+        apply(pinched(scale / start.scale * x), start.x);
+        resting = setTimeout(function () {
+          resting = 0;
+          endPinch();
+        }, 200);
+        return;
+      case 'fit':
+        if (wrapped) wrapAt(null, x, y);
+        else glide(null, x, y);
+        return;
+    }
+    var width = Math.floor(Number(words[0]));
     if (Number.isFinite(width) && width > 0 && width !== viewport) {
       viewport = width;
+      pinQueries();
+      // A turned phone starts over; a desktop pane keeps the chosen scale.
+      if (TOUCH) {
+        cancelAnimationFrame(frame);
+        start = chosen = null;
+      }
       scheduleFit();
     }
   });
+  if (TOUCH) {
+    var spread = 0, tap = null, lastTap = null;
+    var between = function (touches) {
+      var a = touches[0], b = touches[1];
+      return {
+        x: (a.clientX + b.clientX) / 2,
+        y: (a.clientY + b.clientY) / 2,
+        spread: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY))
+      };
+    };
+    // Other fingers hold the page now: it goes on from where it is.
+    var regrip = function (touches) {
+      if (!start) return;
+      var fingers = between(touches), grown = scale / start.scale;
+      spread = fingers.spread / grown;
+      start.left = (pan.scrollLeft + fingers.x) / grown - start.x;
+      start.at = fingers.x;
+    };
+    document.addEventListener('touchstart', function (e) {
+      tap = null;
+      if (spread) {
+        regrip(e.touches);
+      } else if (e.touches.length > 1) {
+        var fingers = between(e.touches);
+        lastTap = null;
+        spread = fingers.spread;
+        begin(fingers.x, fingers.y);
+      } else if (e.touches.length === 1) {
+        tap = { x: e.touches[0].clientX, y: e.touches[0].clientY, at: e.timeStamp };
+      }
+    }, { passive: true });
+    document.addEventListener('touchmove', function (e) {
+      if (spread && e.touches.length > 1) {
+        if (e.cancelable) e.preventDefault();
+        var fingers = between(e.touches);
+        if (start) apply(pinched(fingers.spread / spread), fingers.x);
+      } else if (tap && Math.hypot(e.touches[0].clientX - tap.x, e.touches[0].clientY - tap.y) > 10) {
+        tap = null;
+      }
+    }, { passive: false });
+    var lifted = function (e) {
+      if (spread) {
+        if (e.touches.length > 1) {
+          regrip(e.touches);
+        } else {
+          spread = 0;
+          endPinch();
+        }
+        return;
+      }
+      var done = tap;
+      tap = null;
+      // A link opens at its first tap; holding selects text.
+      if (e.type !== 'touchend' || !done || e.timeStamp - done.at > 250 || e.target.closest('a')) {
+        lastTap = null;
+        return;
+      }
+      var twice = lastTap && done.at - lastTap.at < 350
+        && Math.hypot(done.x - lastTap.x, done.y - lastTap.y) < 32;
+      lastTap = twice ? null : done;
+      if (!twice) return;
+      e.preventDefault();
+      glide(scale > fitted * 1.03 ? null : Math.max(1, fitted * 1.5), done.x, done.y);
+    };
+    document.addEventListener('touchend', lifted, { passive: false });
+    document.addEventListener('touchcancel', lifted);
+  } else {
+    // A trackpad's pinch on macOS; elsewhere NSH hears it (`scale` above).
+    document.addEventListener('gesturestart', function (e) {
+      e.preventDefault();
+      begin(e.clientX, e.clientY);
+    });
+    document.addEventListener('gesturechange', function (e) {
+      e.preventDefault();
+      if (start) apply(pinched(e.scale), start.x);
+    });
+    document.addEventListener('gestureend', function (e) {
+      e.preventDefault();
+      endPinch();
+    });
+    // With the keyboard in the page, a browser engine would take these for
+    // a zoom of its own.
+    document.addEventListener('keydown', function (e) {
+      if (!e.ctrlKey || e.metaKey || e.altKey) return;
+      var step = { '+': 'in', '=': 'in', '-': 'out', '_': 'out', '0': 'fit' }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      post({ type: 'zoom', step: step });
+    });
+  }
   // A late image can change scrollWidth without changing the root's height.
   function imageChanged(event) {
     if (event.target.tagName === 'IMG') scheduleFit();
@@ -292,17 +633,25 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
   }
   window.addEventListener('load', reportSize);
   window.addEventListener('resize', function () {
-    if (!viewport) {
-      viewport = document.documentElement.clientWidth;
-      scheduleFit();
-    } else {
+    if (viewport) {
       reportSize();
+      return;
     }
+    viewport = document.documentElement.clientWidth;
+    pinQueries();
+    scheduleFit();
   });
+  // A touch screen's web view is always as wide as the pane.
+  if (!TOUCH) {
+    Array.prototype.forEach.call(document.styleSheets, function (sheet) {
+      collect(sheet.cssRules);
+    });
+    if (viewport) pinQueries();
+  }
   fit();
-})();"#;
+})"#;
 
-/// Parses a JSON payload emitted by [`READER_BRIDGE_JS`].
+/// Parses a JSON payload emitted by [`reader_bridge`].
 pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let kind = value.get("type")?.as_str()?;
@@ -323,6 +672,7 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
                 width: width.min(200_000.0) as f32,
                 height: height.clamp(24.0, 200_000.0) as f32,
                 complete,
+                zoom: value.get("zoom").and_then(parse_zoom),
             };
             Some(layout)
         }
@@ -342,8 +692,30 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
                 .and_then(link_destination);
             Some(BridgeMessage::Hover(href))
         }
+        "zoom" => {
+            let word = value.get("step")?.as_str()?;
+            [ZoomStep::In, ZoomStep::Out, ZoomStep::Fit]
+                .into_iter()
+                .find(|step| step.word() == word)
+                .map(BridgeMessage::Zoom)
+        }
         _ => None,
     }
+}
+
+fn parse_zoom(value: &serde_json::Value) -> Option<ZoomReport> {
+    let number = |key: &str| value.get(key)?.as_f64().filter(|number| number.is_finite());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped scales and offsets fit safely in f32"
+    )]
+    Some(ZoomReport {
+        scale: number("scale")?.clamp(0.1, 10.0) as f32,
+        fitted: value.get("fitted")?.as_bool()?,
+        gesture: u32::try_from(value.get("gesture")?.as_u64()?).ok()?,
+        shift_x: number("x")?.clamp(-200_000.0, 200_000.0) as f32,
+        shift_y: number("y")?.clamp(-200_000.0, 200_000.0) as f32,
+    })
 }
 
 /// Show the actual origin without credentials, tracking parameters or tokens.
@@ -638,22 +1010,24 @@ pub(crate) fn build_safe_html_document(
 <html>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no">
 <meta http-equiv="Content-Security-Policy" content="{csp}">
 <style>
 body {{ margin: 0; }}
-#fluxmail-root {{ display: flow-root; }}
+#fluxmail-pan {{ overflow: hidden; touch-action: pan-x pan-y; }}
+#fluxmail-box {{ overflow: hidden; overflow: clip; }}
+#fluxmail-root {{ display: flow-root; transform-origin: 0 0; }}
 fluxmail-html, fluxmail-body {{ display: block; }}
 img[src="{blocked}"]:not([height]) {{ display: none; }}
 </style>
 </head>
 <body>
-<div id="fluxmail-root">"#
+<div id="fluxmail-pan"><div id="fluxmail-box"><div id="fluxmail-root">"#
     );
     let start = document.len();
     document.push_str(&processed_body);
     let message = start..document.len();
-    document.push_str("</div>\n</body>\n</html>");
+    document.push_str("</div></div></div>\n</body>\n</html>");
 
     PreparedHtml {
         document,
@@ -1679,6 +2053,7 @@ mod tests {
                 width: 0.0,
                 height: 420.0,
                 complete: false,
+                zoom: None,
             })
         );
         assert_eq!(
@@ -1687,6 +2062,24 @@ mod tests {
                 width: 200_000.0,
                 height: 24.0,
                 complete: true,
+                zoom: None,
+            })
+        );
+        assert_eq!(
+            parse_bridge_message(
+                r#"{"type":"layout","width":0,"height":900,"complete":true,"zoom":{"scale":0.5,"fitted":false,"gesture":2,"x":0,"y":120.5}}"#
+            ),
+            Some(BridgeMessage::Layout {
+                width: 0.0,
+                height: 900.0,
+                complete: true,
+                zoom: Some(ZoomReport {
+                    scale: 0.5,
+                    fitted: false,
+                    gesture: 2,
+                    shift_x: 0.0,
+                    shift_y: 120.5,
+                }),
             })
         );
         assert_eq!(
@@ -1707,6 +2100,10 @@ mod tests {
         assert_eq!(
             parse_bridge_message(r#"{"type":"hover","href":null}"#),
             Some(BridgeMessage::Hover(None))
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"zoom","step":"out"}"#),
+            Some(BridgeMessage::Zoom(ZoomStep::Out))
         );
     }
 

@@ -158,15 +158,24 @@ impl TokenSink for Collector<'_> {
 
 /// Removes `/* ... */` comments and legacy HTML `<!--` / `-->` wrappers
 /// (CSS CDO/CDC tokens) outside quoted strings, replacing each with a space
-/// so adjacent tokens never merge.
+/// so adjacent tokens never merge. A line break ends a string and spoils its
+/// declaration: a backslash takes its place, which [`keep_declaration`]
+/// rejects, so what follows is read as an engine reads it.
 fn strip_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut chars = css.char_indices().peekable();
     let mut quote: Option<char> = None;
+    let mut opened = 0;
 
     while let Some((idx, ch)) = chars.next() {
         match (quote, ch) {
-            (Some(_), '\\') => {
+            (Some(_), '\n' | '\r' | '\u{c}') => {
+                quote = None;
+                out.truncate(opened);
+                out.push('\\');
+                out.push(ch);
+            }
+            (_, '\\') => {
                 out.push(ch);
                 if let Some((_, next_ch)) = chars.next() {
                     out.push(next_ch);
@@ -179,6 +188,7 @@ fn strip_comments(css: &str) -> String {
             (Some(_), _) => out.push(ch),
             (None, '"' | '\'') => {
                 quote = Some(ch);
+                opened = out.len();
                 out.push(ch);
             }
             (None, '/') if chars.peek().is_some_and(|&(_, next)| next == '*') => {
@@ -376,7 +386,8 @@ fn parse_media_prelude(prelude: &str) -> Option<&str> {
 
 fn is_safe_media_query(query: &str) -> bool {
     if query.is_empty()
-        || query.contains('\\')
+        || query.contains(['\\', '"', '\''])
+        || query.contains("/*")
         || query.contains('<')
         || query.contains(';')
         || query.contains('{')
@@ -428,11 +439,7 @@ fn sanitize_qualified_rule(
     let mut all_decls = Vec::new();
     let mut root_decls = Vec::new();
 
-    for raw_decl in declarations(block) {
-        let decl = raw_decl.trim();
-        if decl.is_empty() {
-            continue;
-        }
+    for decl in declarations(block) {
         let Some((raw_prop, raw_val)) = decl.split_once(':') else {
             continue;
         };
@@ -442,7 +449,7 @@ fn sanitize_qualified_rule(
             continue;
         }
         let allowed_prop = STYLE_PROPERTIES.contains(&prop.as_str());
-        if !keep_declaration(decl, Surface::Stylesheet, remote, blocked) {
+        if !keep_declaration(&decl, Surface::Stylesheet, remote, blocked) {
             continue;
         }
         if !allowed_prop {
@@ -517,6 +524,7 @@ fn scope_selector(raw: &str) -> Option<(String, bool)> {
         || sel.contains('{')
         || sel.contains('}')
         || sel.contains(';')
+        || sel.contains("/*")
     {
         return None;
     }

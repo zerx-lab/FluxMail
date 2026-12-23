@@ -24,7 +24,7 @@ use super::{
     icon::{Icon, IconSize, icon},
     menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
-        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
+        BASE_MS, FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
     },
     phone::{Bars, foot_room},
@@ -40,8 +40,8 @@ use super::{
 use crate::{
     i18n::tr,
     mail_security::{
-        BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, READER_BRIDGE_JS,
-        RemoteResourcePolicy, format_file_size,
+        BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, RemoteResourcePolicy,
+        ZoomReport, ZoomStep, format_file_size, reader_bridge,
     },
 };
 use fluxmail_proto::AttachmentKind;
@@ -185,8 +185,10 @@ fn reading_column() -> View {
 /// the history below it use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents,
 /// also when it reuses the previous message's scroll view. `corner` floats
-/// over the end of the message, which scrolls clear of it.
+/// over the end of the message, which scrolls clear of it. `zoom` moves the
+/// message along as its body grows around a focal point.
 pub(crate) fn message(
+    zoom: BodyZoom,
     hovered: Signal<Option<SharedString>>,
     envelope: impl IntoElement,
     notices: impl IntoElement,
@@ -194,7 +196,7 @@ pub(crate) fn message(
     conversation: impl IntoElement,
     corner: impl IntoElement,
 ) -> View {
-    let scroller = element_ref();
+    let scroller = zoom.reader;
     nsh_core::element::after_render(move || {
         scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
     });
@@ -209,6 +211,9 @@ pub(crate) fn message(
         .test_id("reader-scroll")
         .element_ref(&scroller)
         .flex_1()
+        .on_scroll(move |event: &ScrollEvent| {
+            zoom.read_to.replace(event.offset.y.0);
+        })
         .child(
             view()
                 .w_full()
@@ -1213,24 +1218,257 @@ pub(crate) fn attachment_card(
         .child(download_btn)
 }
 
-/// WebKit passes both wheel axes to NSH with scrolling disabled. Give just
-/// the HTML its own horizontal scroll view, not a second vertical one.
+/// The message body's size and zoom. The page scales itself
+/// ([`reader_bridge`]); this side gives it the room it reports and moves the
+/// scroll views so that what it zoomed around stays in place.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyZoom {
+    /// The message's: a menu item's own ends as its menu closes.
+    owner: Owner,
+    web: ElementRef,
+    /// Scrolls the whole message.
+    reader: ElementRef,
+    /// Pans a body wider than the pane, on the desktops.
+    frame: ElementRef,
+    /// The width the page takes where it is wider than the pane, else 0.
+    extent: Signal<f32>,
+    viewport: Signal<f32>,
+    offset: Signal<f32>,
+    report: Signal<Option<ZoomReport>>,
+    /// How far the message is scrolled.
+    read_to: Stored<f32>,
+    /// What the zoom under way started from.
+    base: Stored<ZoomBase>,
+    /// The body's height while it follows the pane's width.
+    fitted_height: Stored<f32>,
+    /// A step is on its way to the page, and the one to take after it.
+    stepping: Stored<bool>,
+    queued: Stored<Option<ZoomStep>>,
+    /// The bars floating over the message's top.
+    bars: Option<Bars>,
+}
+
+/// Where the message was as a zoom began.
+#[derive(Debug, Clone, Copy, Default)]
+struct ZoomBase {
+    across: f32,
+    down: f32,
+    /// The paging buttons' row was above the body.
+    paged: bool,
+}
+
+/// How long a zoom step takes to reach the page and come back as a size and
+/// a scroll offset, which the next one builds on.
+const ZOOM_STEP_ROUND: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl BodyZoom {
+    pub(crate) fn new() -> Self {
+        Self {
+            owner: Owner::current(),
+            web: element_ref(),
+            reader: element_ref(),
+            frame: element_ref(),
+            extent: signal(0.0),
+            viewport: signal(0.0),
+            offset: signal(0.0),
+            report: signal(None),
+            read_to: stored(0.0),
+            base: stored(ZoomBase::default()),
+            fitted_height: stored(0.0),
+            stepping: stored(false),
+            queued: stored(None),
+            bars: Bars::current(),
+        }
+    }
+
+    /// Whether `step` would change the body's size (tracked).
+    pub(crate) fn can(self, step: ZoomStep) -> bool {
+        let (scale, fitted) = self
+            .report
+            .get()
+            .map_or((1.0, true), |report| (report.scale, report.fitted));
+        match step {
+            ZoomStep::In => scale < 2.99,
+            // A touch screen shows a page no smaller than whole.
+            ZoomStep::Out if is_desktop() => scale > 0.51,
+            ZoomStep::Out | ZoomStep::Fit => !fitted,
+            ZoomStep::Actual => fitted && scale < 0.97,
+        }
+    }
+
+    /// Zooms around the first line in view, which stays where it is.
+    pub(crate) fn zoom(self, step: ZoomStep) {
+        if self.stepping.replace(true) {
+            self.queued.replace(Some(step));
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let mut next = Some(step);
+                while let Some(step) = next {
+                    let Some(above) = self.above().await else {
+                        break;
+                    };
+                    let (word, across) = (step.word(), self.offset.get_untracked());
+                    self.web.post_message(format!("{word} {across} {above}"));
+                    let gesture = || {
+                        self.report
+                            .get_untracked()
+                            .map_or(0, |report| report.gesture)
+                    };
+                    let before = gesture();
+                    // A long page lays out for longer; a step that changes
+                    // nothing never answers.
+                    for _ in 0..5 {
+                        timer(ZOOM_STEP_ROUND).await;
+                        if gesture() != before {
+                            break;
+                        }
+                    }
+                    next = self.queued.replace(None);
+                }
+                self.stepping.replace(false);
+            });
+        });
+    }
+
+    /// Takes a zoom chord the page heard. Except on Windows, where a web view
+    /// keeps its keys, the app may have heard it too.
+    pub(crate) fn zoom_from_page(self, step: ZoomStep) {
+        if os() == Os::Windows || !self.stepping.get() {
+            self.zoom(step);
+        }
+    }
+
+    /// Whether the body is wider than the pane (tracked).
+    fn wide(self) -> bool {
+        let viewport = self.viewport.get();
+        viewport > 0.0 && self.extent.get() > viewport
+    }
+
+    /// How much of the body is above the part in view.
+    async fn above(self) -> Option<f32> {
+        let (web, reader) = (self.web.measure(), self.reader.measure());
+        let (web, reader) = (web.await?, reader.await?);
+        let covered = self.bars.map_or(0.0, |bars| bars.top.get_untracked());
+        let height = web.frame.size.height.0;
+        let above = reader.page.y.0 + covered - web.page.y.0;
+        Some(above.clamp(0.0, height))
+    }
+
+    /// Takes the size the page reports, with the zoom it has there. Batch it
+    /// with the page's height, which the offsets below need.
+    pub(crate) fn follow(self, extent: f32, height: f32, report: Option<ZoomReport>) {
+        let paged = untracked(|| self.wide());
+        self.extent.set(extent);
+        if report.is_none_or(|report| report.fitted) {
+            self.fitted_height.replace(height);
+        }
+        let last = self.report.get_untracked();
+        self.report.set(report);
+        let Some(report) = report else { return };
+        let shift = (report.shift_x, report.shift_y);
+        let started = last.map_or(0, |last| last.gesture) != report.gesture;
+        if started {
+            self.base.replace(ZoomBase {
+                across: self.offset.get_untracked(),
+                down: self.read_to.get(),
+                paged,
+            });
+        }
+        let moved = last
+            .filter(|_| !started)
+            .map_or((0.0, 0.0), |last| (last.shift_x, last.shift_y));
+        if shift == moved {
+            return;
+        }
+        let base = self.base.get();
+        if is_desktop() {
+            let x = px((base.across + shift.0).max(0.0));
+            self.frame.scroll_to(point(x, Points::ZERO), false);
+        }
+        // The paging buttons' row pushes the body as it comes and goes.
+        let row = match (base.paged, untracked(|| self.wide())) {
+            _ if shift.1 == 0.0 => 0.0,
+            (false, true) => pager_height().0,
+            (true, false) => -pager_height().0,
+            _ => 0.0,
+        };
+        let y = px((base.down + shift.1 + row).max(0.0));
+        self.reader.scroll_to(point(Points::ZERO, y), false);
+    }
+
+    /// The page loads anew, fitted. After a zoom the body takes its fitted
+    /// `height` back at once, and the reader stays at the same part of it:
+    /// a page only grows while its images load.
+    fn reload(self, height: Signal<f32>) {
+        let zoomed = self
+            .report
+            .get_untracked()
+            .is_some_and(|report| !report.fitted);
+        batch(|| {
+            self.extent.set(0.0);
+            self.offset.set(0.0);
+            self.report.set(None);
+        });
+        self.base.replace(ZoomBase::default());
+        self.frame
+            .scroll_to(point(Points::ZERO, Points::ZERO), false);
+        if !zoomed {
+            return;
+        }
+        let shown = height.get_untracked();
+        let fitted = self.fitted_height.get();
+        self.owner.run(|| {
+            spawn(async move {
+                let Some(above) = self.above().await else {
+                    return;
+                };
+                // The new page reported its size first.
+                if height.get_untracked().to_bits() != shown.to_bits() || shown <= 0.0 {
+                    return;
+                }
+                let down = self.read_to.get() - above * (1.0 - fitted / shown);
+                height.set(fitted);
+                self.reader
+                    .scroll_to(point(Points::ZERO, px(down.max(0.0))), false);
+            });
+        });
+    }
+}
+
+/// How far the paging buttons keep from the pane's top.
+const PAGER_INSET: Points = px(8.0);
+
+/// The paging buttons' row, with the gap under them.
+fn pager_height() -> Points {
+    strip_button(GROUP_BUTTON) + GROUP_INSET + GROUP_INSET + px(6.0)
+}
+
+/// The sender's HTML. A touch screen pans a wide page inside the web view,
+/// which stays as wide as the pane. A desktop's WebKit passes both wheel axes
+/// to NSH with scrolling disabled: give just the HTML its own horizontal
+/// scroll view, not a second vertical one.
 pub(crate) fn html_body(
     html_doc: impl IntoReactive<String>,
-    extent: Signal<f32>,
+    zoom: BodyZoom,
     height: Signal<f32>,
     ready: Signal<bool>,
     on_message: impl Fn(&str) + 'static,
     on_unavailable: impl Fn(&str) + Copy + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
-    let web = element_ref();
-    let scroller = element_ref();
-    let viewport = signal(0.0_f32);
-    let offset = signal(0.0_f32);
+    let BodyZoom {
+        web,
+        frame,
+        extent,
+        viewport,
+        offset,
+        ..
+    } = zoom;
     let limit = computed(move || (extent.get() - viewport.get()).max(0.0));
-    let wide = computed(move || viewport.get() > 0.0 && limit.get() > 0.0);
-    let animated = !reduce_motion();
+    let wide = computed(move || zoom.wide());
+    let reduced = reduce_motion();
     let page = move |direction: f32| {
         // Keep some context between pages, but don't require a separate
         // press for a last sliver narrower than the reading margin.
@@ -1247,8 +1485,30 @@ pub(crate) fn html_body(
         } else {
             current + direction * step
         };
-        scroller.scroll_to(point(px(x), Points::ZERO), animated);
+        frame.scroll_to(point(px(x), Points::ZERO), !reduced);
     };
+    let pinched = move |event: &PinchEvent| {
+        if event.delta.0 != 0.0 {
+            let (x, y) = (event.position.x.0, event.position.y.0);
+            web.post_message(format!("scale {} {x} {y}", 1.0 + event.delta.0));
+        }
+    };
+    // Windows tells a trackpad's pinch as this too. On Linux a trackpad's
+    // scroll moves the message also with Control held.
+    let wheeled = move |event: &WheelEvent| {
+        if !event.modifiers.ctrl || (os() == Os::Linux && event.delta.precise()) {
+            return;
+        }
+        let turn = event.delta.points(px(20.0)).y.0.clamp(-15.0, 15.0);
+        if turn != 0.0 {
+            let x = event.position.x.0 + offset.get_untracked();
+            let factor = (-turn * 0.01).exp();
+            web.post_message(format!("scale {factor} {x} {}", event.position.y.0));
+        }
+    };
+    // WebKit gives the page a trackpad's pinch itself. Other engines never
+    // hear one over a page that does not scroll.
+    let outside = is_desktop() && os() != Os::MacOs;
     let document = web_view_html(html_doc, None)
         .test_id("reader-html")
         .element_ref(&web)
@@ -1257,13 +1517,14 @@ pub(crate) fn html_body(
         .incognito(true)
         .scrollable(false)
         .allow_navigation::<&str>([])
-        .injected_java_script(READER_BRIDGE_JS)
+        .injected_java_script(reader_bridge(
+            !is_desktop(),
+            if reduced { 0.0 } else { BASE_MS },
+        ))
         .url_scheme(CID_SCHEME, cid_handler)
         .on_load_start(move |_: &WebNavigation| {
             ready.set(false);
-            extent.set(0.0);
-            offset.set(0.0);
-            scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
+            zoom.reload(height);
         })
         .on_load(move |_: &WebNavigation| {
             ready.set(true);
@@ -1277,53 +1538,77 @@ pub(crate) fn html_body(
                 on_unavailable(message);
             }
         });
-    view()
-        .gap_1()
-        .child(when(wide, move || {
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    toolbar_button(|| (Icon::ChevronLeft, None), tr("mail.reader.scroll_left"))
-                        .disabled(move || offset.get() <= 0.0)
-                        .on_press(move || page(-1.0)),
-                )
-                .child(
-                    text(tr("mail.reader.wide_message"))
-                        .flex_1()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    toolbar_button(
-                        || (Icon::ChevronRight, None),
-                        tr("mail.reader.scroll_right"),
+    let pager = move || {
+        // In a row of its own above the body, whose corner it would cover
+        // for good; floating at the pane's top as the body scrolls by.
+        view()
+            .sticky()
+            .top(PAGER_INSET)
+            .z_index(1)
+            .h(pager_height())
+            .flex_row()
+            .items_start()
+            .justify_end()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                toolbar_group()
+                    .test_id("reader-pager")
+                    .mr_2()
+                    .rounded(small_radius)
+                    .bg(move || theme().popover)
+                    .border(HAIRLINE)
+                    .border_color(move || theme().border)
+                    .shadow_sm()
+                    .when(!reduced, |pager| {
+                        pager.bind_motion(&motion().entering(fade_in(FAST_MS)))
+                    })
+                    .child(
+                        toolbar_button(|| (Icon::ChevronLeft, None), tr("mail.reader.scroll_left"))
+                            .disabled(move || offset.get() <= 0.0)
+                            .on_press(move || page(-1.0)),
                     )
-                    .disabled(move || offset.get() >= limit.get())
-                    .on_press(move || page(1.0)),
-                )
-        }))
+                    .child(
+                        toolbar_button(
+                            || (Icon::ChevronRight, None),
+                            tr("mail.reader.scroll_right"),
+                        )
+                        .disabled(move || offset.get() >= limit.get())
+                        .on_press(move || page(1.0)),
+                    ),
+            )
+    };
+    let panned = scroll()
+        .test_id("reader-html-viewport")
+        .element_ref(&frame)
+        .horizontal()
+        .w_full()
+        .h(move || px(height.get()))
+        .scrollable(wide)
+        .on_scroll(move |event: &ScrollEvent| offset.set(event.offset.x.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let width = bounds.size.width.0;
+            if width > 0.0 && (width - viewport.get_untracked()).abs() > f32::EPSILON {
+                viewport.set(width);
+                if ready.get_untracked() {
+                    web.post_message(width.to_string());
+                }
+            }
+        })
         .child(
-            scroll()
-                .test_id("reader-html-viewport")
-                .element_ref(&scroller)
-                .horizontal()
-                .w_full()
-                .h(move || px(height.get()))
-                .scrollable(wide)
-                .on_scroll(move |event: &ScrollEvent| offset.set(event.offset.x.0))
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let width = bounds.size.width.0;
-                    if width > 0.0 && (width - viewport.get_untracked()).abs() > f32::EPSILON {
-                        viewport.set(width);
-                        if ready.get_untracked() {
-                            web.post_message(width.to_string());
-                        }
-                    }
+            view()
+                .when(outside, |page| {
+                    // Listening for a pinch's start takes Control and the
+                    // wheel from the scroll views; `wheeled` zooms by it.
+                    page.on_pinch(pinched).on_pinch_start(|_: &GestureEvent| {})
                 })
                 .child(document),
-        )
+        );
+    view().child(when(wide, pager)).child(
+        // Around the scroll view it only listens: plain wheels still scroll.
+        view()
+            .when(outside, |body| body.on_wheel(wheeled))
+            .child(panned),
+    )
 }
 
 /// What the link preview leaves free at the pane's trailing edge, where
@@ -1889,12 +2174,13 @@ mod tests {
     use nsh_engine::{EngineConfig, Root};
     use nsh_testing::Headless;
 
-    use super::{envelope, message};
+    use super::{BodyZoom, envelope, message};
     use crate::ui::state::loading_state;
 
     #[component]
     fn ReaderLoadingFixture() -> impl IntoElement {
         view().flex_1().child(message(
+            BodyZoom::new(),
             signal(None),
             envelope(
                 SharedString::from("Subject line"),

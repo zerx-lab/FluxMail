@@ -29,10 +29,15 @@ pub(crate) enum MessageAction {
     ToggleRead,
     ToggleStar,
     Print,
+    /// Enlarges the message's body.
+    ZoomIn,
+    ZoomOut,
+    /// Lets the body follow the pane's width again.
+    ZoomFit,
 }
 
 impl MessageAction {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::Reply,
         Self::ReplyAll,
         Self::Forward,
@@ -42,6 +47,9 @@ impl MessageAction {
         Self::ToggleRead,
         Self::ToggleStar,
         Self::Print,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomFit,
     ];
 
     /// Its locale key while no message says which way it goes.
@@ -56,6 +64,9 @@ impl MessageAction {
             Self::ToggleRead => "mail.reader.mark_read",
             Self::ToggleStar => "mail.reader.star",
             Self::Print => "mail.reader.print.action",
+            Self::ZoomIn => "mail.reader.zoom_in",
+            Self::ZoomOut => "mail.reader.zoom_out",
+            Self::ZoomFit => "mail.reader.zoom_fit",
         }
     }
 
@@ -71,6 +82,9 @@ impl MessageAction {
             Self::ToggleRead => Some("mod+shift+u"),
             Self::ToggleStar => Some("mod+shift+l"),
             Self::Print => Some("mod+p"),
+            Self::ZoomIn => Some("mod+plus"),
+            Self::ZoomOut => Some("mod+-"),
+            Self::ZoomFit => Some("mod+0"),
         }
     }
 
@@ -79,7 +93,13 @@ impl MessageAction {
     pub(crate) fn changes_message(self) -> bool {
         !matches!(
             self,
-            Self::Reply | Self::ReplyAll | Self::Forward | Self::Print
+            Self::Reply
+                | Self::ReplyAll
+                | Self::Forward
+                | Self::Print
+                | Self::ZoomIn
+                | Self::ZoomOut
+                | Self::ZoomFit
         )
     }
 
@@ -87,6 +107,8 @@ impl MessageAction {
     pub(crate) fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Delete => &["delete", "mod+backspace"],
+            // `+` typed with Shift.
+            Self::ZoomIn => &["mod+shift+plus"],
             _ => &[],
         }
     }
