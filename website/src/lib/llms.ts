@@ -1,80 +1,96 @@
-import { faq } from "~/content/faq";
-import { featureGroups, securityPoints } from "~/content/features";
-import { checkedOn, providers } from "~/content/providers";
-import { absolute, platforms, site } from "~/content/site";
+import { checkedOn, providerFacts } from "~/content/providers";
+import { absolute, site } from "~/content/site";
+import { copyFor } from "./copy";
+import { DEFAULT_LOCALE, type Locale, localeOfPath, localizePath } from "./locale";
 
-const summary = [
-  `# ${site.name}`,
-  "",
-  `> ${site.description}`,
-  "",
-  `- 类型：邮箱客户端`,
-  `- 系统：${platforms.map(({ name }) => name).join("、")}`,
-  "- 界面语言：简体中文、英文",
-  "- 状态：开发中，安装包会在下载页发布",
-];
+/** `/en/llms.txt` is English; without a language the file is in the default one. */
+export const localeOfRequest = (request: Request) =>
+  localeOfPath(new URL(request.url).pathname) ?? DEFAULT_LOCALE;
+
+const summary = (locale: Locale) => {
+  const { home, llms } = copyFor(locale);
+  return [
+    `# ${site.name}`,
+    "",
+    `> ${home.meta.description}`,
+    "",
+    ...llms.facts.map((fact) => `- ${fact}`),
+  ];
+};
 
 /** The llms.txt index: what the product is and where each answer lives. */
-export function llmsIndex() {
+export function llmsIndex(locale: Locale) {
+  const { nav, features, security, download, help, guides, guide, llms } = copyFor(locale);
+  const link = (path: string) => absolute(localizePath(locale, path));
   return [
-    ...summary,
+    ...summary(locale),
     "",
-    "## 页面",
+    `## ${llms.pages}`,
     "",
-    `- [功能](${absolute("/features")})：收信、整理、发信和保存`,
-    `- [隐私与安全](${absolute("/security")})：数据存放位置、拦截跟踪、端到端加密`,
-    `- [下载](${absolute("/download")})：各系统的发布状态`,
-    `- [帮助](${absolute("/help")})：添加邮箱和常见问题`,
+    `- [${nav.features}](${link("/features")}): ${features.meta.description}`,
+    `- [${nav.security}](${link("/security")}): ${security.meta.description}`,
+    `- [${nav.download}](${link("/download")}): ${download.meta.description}`,
+    `- [${nav.help}](${link("/help")}): ${help.meta.description}`,
     "",
-    "## 添加邮箱",
+    `## ${nav.addMailbox}`,
     "",
-    ...providers.map(
-      ({ slug, title, covers }) => `- [${title}](${absolute(`/help/${slug}`)})：适用于 ${covers}`,
+    ...guides.map(
+      ({ slug, title, covers }) =>
+        `- [${title}](${link(`/help/${slug}`)}): ${guide.covers(covers)}`,
     ),
     "",
-    "## 完整内容",
+    "## Optional",
     "",
-    `- [llms-full.txt](${absolute("/llms-full.txt")})：以上页面的全文`,
+    `- [llms-full.txt](${link("/llms-full.txt")}): ${llms.full}`,
     "",
   ].join("\n");
 }
 
 /** Every page's content in one Markdown document. */
-export function llmsFull() {
+export function llmsFull(locale: Locale) {
+  const { nav, features, security, help, guides, guide } = copyFor(locale);
   return [
-    ...summary,
+    ...summary(locale),
     "",
-    "## 功能",
-    ...featureGroups.flatMap(({ title, lead, items }) => [
+    `## ${features.title}`,
+    ...features.groups.flatMap(({ title, lead, items }) => [
       "",
       `### ${title}`,
       "",
       lead,
       "",
-      ...items.map((item) => `- **${item.title}**：${item.text}`),
+      ...items.map((item) => `- **${item.title}**: ${item.text}`),
     ]),
     "",
-    "## 隐私与安全",
+    `## ${security.title}`,
     "",
-    ...securityPoints.map(({ title, text }) => `- **${title}**：${text}`),
+    ...[...security.points, ...security.details].map(
+      ({ title, text }) => `- **${title}**: ${text}`,
+    ),
     "",
-    `## 添加邮箱（核对于 ${checkedOn}）`,
-    ...providers.flatMap(({ slug, title, answer, steps, servers, notes, source }) => [
-      "",
-      `### ${title}？`,
-      "",
-      answer,
-      "",
-      ...steps.map((step, index) => `${index + 1}. **${step.title}**：${step.text}`),
-      "",
-      ...(servers ? [`- 收信：${servers.imap}`, `- 发信：${servers.smtp}`] : []),
-      ...notes.map((note) => `- ${note}`),
-      `- 页面：${absolute(`/help/${slug}`)}`,
-      `- 参考：[${source.label}](${source.url})`,
-    ]),
+    `## ${nav.addMailbox}`,
     "",
-    "## 常见问题",
-    ...faq.flatMap(({ question, answer }) => ["", `### ${question}`, "", answer]),
+    `${guide.checked}: ${checkedOn}`,
+    ...guides.flatMap((entry) => {
+      const { servers, source } = providerFacts(entry, locale);
+      return [
+        "",
+        `### ${entry.title}`,
+        "",
+        entry.answer,
+        "",
+        ...entry.steps.map((step, index) => `${index + 1}. **${step.title}**: ${step.text}`),
+        "",
+        ...(servers
+          ? [`- ${guide.imap}: ${servers.imap}`, `- ${guide.smtp}: ${servers.smtp}`]
+          : []),
+        ...entry.notes.map((note) => `- ${note}`),
+        `- ${guide.source}: [${entry.source}](${source})`,
+      ];
+    }),
+    "",
+    `## ${help.faqTitle}`,
+    ...help.faq.flatMap(({ question, answer }) => ["", `### ${question}`, "", answer]),
     "",
   ].join("\n");
 }

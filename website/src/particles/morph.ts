@@ -1,4 +1,3 @@
-import type { Shape } from "~/content/features";
 import { motionPaused } from "~/lib/motion";
 import {
   attribute,
@@ -9,7 +8,7 @@ import {
   mountScene,
   type Scene,
 } from "./scene";
-import { sampleShape } from "./shapes";
+import { sampleShape, type Shape } from "./shapes";
 
 const SECONDS = 1.5;
 /** Share of a change that is spent waiting for the last particles to leave. */

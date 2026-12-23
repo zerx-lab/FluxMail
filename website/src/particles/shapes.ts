@@ -1,4 +1,4 @@
-import type { Shape } from "~/content/features";
+export type Shape = "lock" | "shield" | "envelope" | "mark" | "plane";
 
 const SIZE = 240;
 
@@ -30,6 +30,25 @@ const drawings: Record<Shape, Draw> = {
     face(pen, body);
     pen.stroke(new Path2D("M30 68 108 128Q120 137 132 128L210 68"));
     pen.stroke(new Path2D("M32 178 92 124M208 178 148 124"));
+  },
+  /** The folded M of the logo, from `public/logo.svg`. */
+  mark(pen) {
+    const scale = 0.27;
+    pen.translate(120 - 510 * scale, 120 - 512 * scale);
+    pen.scale(scale, scale);
+    pen.lineWidth /= scale;
+    for (const fold of [
+      "M228 352 142 749Q136 776 163 776H224C291 776 326 746 340 683L379 506Z",
+      "M878 343 802 685C788 748 753 776 686 776H625Q598 776 604 749L685 384Z",
+      "M228 352C244 278 310 258 362 310L532 480 413 644 390 638 270 518C226 474 211 429 225 366Z",
+      "M430 518 762 269C826 221 896 262 878 343 869 383 844 415 804 445L534 647C486 683 434 682 390 638 365 613 381 555 430 518Z",
+    ]) {
+      face(pen, new Path2D(fold));
+    }
+  },
+  plane(pen) {
+    face(pen, new Path2D("M218 28 24 100 100 138Z"));
+    face(pen, new Path2D("M218 28 100 138 140 216Z"));
   },
 };
 

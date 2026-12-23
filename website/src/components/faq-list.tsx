@@ -1,6 +1,6 @@
-import type { Question } from "~/content/faq";
+import type { Copy } from "~/content/copy";
 
-export function FaqList({ items }: { items: readonly Question[] }) {
+export function FaqList({ items }: { items: Copy["help"]["faq"] }) {
   return (
     <div className="divide-y divide-line border-y border-line">
       {items.map(({ question, answer }) => (

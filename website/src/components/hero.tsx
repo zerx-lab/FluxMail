@@ -1,45 +1,46 @@
+import { platformLine } from "~/content/site";
+import { useCopy } from "~/lib/copy";
 import { ButtonLink } from "./button-link";
 import { MailDemo } from "./mail-demo";
 import { MotionToggle, StreamCanvas } from "./particle-canvas";
 
 /** Where each mailbox sits beside the headline on wide screens. */
 const sources = [
-  { icon: "qq", name: "QQ 邮箱", place: "lg:left-[4%] lg:top-[5.5rem]" },
-  { icon: "netease", name: "网易邮箱", place: "lg:left-[13%] lg:top-[13.5rem]" },
-  { icon: "aliyun", name: "阿里邮箱", place: "lg:left-[3%] lg:top-[21rem]" },
-  { icon: "outlook", name: "Outlook", place: "lg:right-[4%] lg:top-[5.5rem]" },
-  { icon: "gmail", name: "Gmail", place: "lg:right-[13%] lg:top-[13.5rem]" },
-  { icon: "icloud", name: "iCloud 邮件", place: "lg:right-[3%] lg:top-[21rem]" },
-];
+  { icon: "qq", place: "lg:left-[4%] lg:top-[5.5rem]" },
+  { icon: "netease", place: "lg:left-[13%] lg:top-[13.5rem]" },
+  { icon: "aliyun", place: "lg:left-[3%] lg:top-[21rem]" },
+  { icon: "outlook", place: "lg:right-[4%] lg:top-[5.5rem]" },
+  { icon: "gmail", place: "lg:right-[13%] lg:top-[13.5rem]" },
+  { icon: "icloud", place: "lg:right-[3%] lg:top-[21rem]" },
+] as const;
 
 export function Hero() {
+  const { home } = useCopy();
   return (
     <section className="relative isolate overflow-hidden pb-20 md:pb-28">
       <StreamCanvas />
       <div className="shell relative pt-16 text-center md:pt-24">
         <h1 className="text-display">
-          所有邮箱，
+          {home.headline[0]}
           <br />
-          一处处理。
+          {home.headline[1]}
         </h1>
         <p className="mx-auto mt-6 max-w-xl text-lg text-muted md:text-xl md:leading-8">
-          QQ、163、Outlook 和公司邮箱，放在一个窗口里收发。
-          <br className="max-sm:hidden" />
-          不用来回切换，也不会漏掉要紧的信。
+          {home.lead}
         </p>
         <div className="mt-9 flex flex-wrap justify-center gap-3">
-          <ButtonLink to="/download">获取 FluxMail</ButtonLink>
+          <ButtonLink to="/download">{home.get}</ButtonLink>
           <ButtonLink to="/features" look="quiet">
-            看看能做什么
+            {home.explore}
           </ButtonLink>
         </div>
-        <p className="mt-5 text-sm text-muted">macOS、Windows、Linux、Android 和 iOS</p>
+        <p className="mt-5 text-sm text-muted">{platformLine}</p>
 
         <ul
-          aria-label="支持的邮箱"
+          aria-label={home.mailboxes}
           className="mt-12 flex justify-center gap-3 sm:gap-5 lg:mt-0 lg:block"
         >
-          {sources.map(({ icon, name, place }) => (
+          {sources.map(({ icon, place }) => (
             <li
               key={icon}
               data-stream-source=""
@@ -47,7 +48,7 @@ export function Hero() {
             >
               <img
                 src={`/providers/${icon}.svg`}
-                alt={name}
+                alt={home.sources[icon]}
                 width={28}
                 height={28}
                 fetchPriority="low"
@@ -58,11 +59,11 @@ export function Hero() {
         </ul>
       </div>
       <div className="shell relative mt-20 lg:mt-24">
-        <div data-stream-target="" className="window-rise mx-auto max-w-5xl">
+        <div data-stream-target="" className="window-rise">
           <MailDemo />
         </div>
-        <div className="mx-auto mt-5 flex max-w-5xl flex-wrap items-center justify-between gap-3">
-          <p className="text-sm text-muted">这是可以操作的演示，邮件内容是虚构的。</p>
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm text-muted">{home.demoNote}</p>
           <MotionToggle />
         </div>
       </div>

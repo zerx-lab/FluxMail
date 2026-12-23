@@ -1,288 +1,766 @@
 import { useState } from "react";
-import { type AccountId, demoAccounts, type DemoMail, demoMails } from "~/content/demo";
+import {
+  accountPlaces,
+  type DemoMail,
+  type Folder,
+  type PlaceId,
+  unifiedPlaces,
+} from "~/content/demo";
+import { useCopy } from "~/lib/copy";
+import { AppIcon, type AppIconName } from "./app-icon";
 
-type Outcome = "later" | "archived";
-const outcomeText: Record<Outcome, string> = {
-  later: "明天上午会再提醒你",
-  archived: "已归档",
+const filters = ["all", "unread", "starred"] as const;
+
+type Filter = (typeof filters)[number];
+
+/** Places that count their unread mail. */
+const counted: Partial<Record<PlaceId, true>> = {
+  inbox: true,
+  archive: true,
+  junk: true,
+  trash: true,
+  all: true,
 };
 
-const accountIcon = (id: AccountId) =>
-  `/providers/${demoAccounts.find((account) => account.id === id)?.icon}.svg`;
+function toggled(set: ReadonlySet<string>, id: string): ReadonlySet<string> {
+  const next = new Set(set);
+  if (!next.delete(id)) next.add(id);
+  return next;
+}
 
-/** A working miniature of the app's main window, filled with made-up mail. */
+/** The app's rule (`ui::avatar_color`): a name keeps one of six colors everywhere. */
+function avatarColor(name: string) {
+  let hash = 5381;
+  for (const byte of new TextEncoder().encode(name)) hash = (Math.imul(hash, 33) + byte) >>> 0;
+  return `var(--avatar-${(hash % 6) + 1})`;
+}
+
+/** First characters of the first two words, as the app's avatars show them. */
+const initials = (name: string) =>
+  name
+    .split(" ")
+    .slice(0, 2)
+    .map((word) => word[0])
+    .join("");
+
+/**
+ * The app's main window with made-up mail. Sizes, colors and glyphs follow `src/ui` of the app:
+ * change them there first. Controls the demo cannot act on are drawn, but are not buttons.
+ */
 export function MailDemo() {
-  const [account, setAccount] = useState<AccountId>();
+  const { demo } = useCopy();
+  const { accounts, mails } = demo;
+  const [mode, setMode] = useState<"light" | "dark">();
+  const [sidebar, setSidebar] = useState(true);
+  const [account, setAccount] = useState<string>();
+  const [place, setPlace] = useState<PlaceId>("inbox");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("expense");
   const [reading, setReading] = useState(false);
-  const [read, setRead] = useState<ReadonlySet<string>>(new Set(["expense"]));
-  const [handled, setHandled] = useState<Readonly<Record<string, Outcome>>>({});
-  const [last, setLast] = useState<{ id: string; outcome: Outcome }>();
+  const [unread, setUnread] = useState<ReadonlySet<string>>(
+    () => new Set(mails.filter((mail) => mail.unread).map(({ id }) => id)),
+  );
+  const [starred, setStarred] = useState<ReadonlySet<string>>(
+    () => new Set(mails.filter((mail) => mail.starred).map(({ id }) => id)),
+  );
+  const [folders, setFolders] = useState<Readonly<Record<string, Folder>>>({});
+  const [last, setLast] = useState<{ id: string; from: Folder; to: Folder }>();
 
-  const listed = (mail: DemoMail) => !handled[mail.id] && (!account || mail.account === account);
-  const visible = demoMails.filter(listed);
+  const folderOf = (mail: DemoMail) => folders[mail.id] ?? "inbox";
+
+  function mailsIn(id: PlaceId) {
+    return mails.filter((mail) => {
+      if (account && mail.account !== account) return false;
+      const folder = folderOf(mail);
+      if (id === "starred") return starred.has(mail.id) && folder !== "trash";
+      if (id === "all") return folder !== "junk" && folder !== "trash";
+      return folder === id || (folder === "inbox" && mail.category === id);
+    });
+  }
+  const unreadIn = (some: readonly DemoMail[]) => some.filter(({ id }) => unread.has(id)).length;
+
+  const here = mailsIn(place);
+  const term = query.trim().toLowerCase();
+  const visible = here.filter(
+    (mail) =>
+      (filter === "all" || (filter === "unread" ? unread : starred).has(mail.id)) &&
+      [mail.from, mail.address, mail.subject, ...mail.body].some((text) =>
+        text.toLowerCase().includes(term),
+      ),
+  );
   const current = visible.find((mail) => mail.id === selected) ?? visible[0];
+  const groups = account
+    ? [
+        {
+          title: accounts.find(({ id }) => id === account)?.name ?? "",
+          places: accountPlaces,
+        },
+      ]
+    : unifiedPlaces.map(({ group, places }) => ({ title: demo.groups[group], places }));
+  const nameOf = (id: PlaceId) => (account && id === "archive" ? demo.archive : demo.places[id]);
+
+  function go(nextPlace: PlaceId, nextAccount: string | undefined) {
+    setPlace(nextPlace);
+    setAccount(nextAccount);
+    setFilter("all");
+    setQuery("");
+    setReading(false);
+  }
 
   function open(id: string) {
     setSelected(id);
     setReading(true);
-    setRead((before) => new Set(before).add(id));
+    if (unread.has(id)) setUnread(toggled(unread, id));
   }
 
-  function finish(outcome: Outcome) {
+  function move(to: Folder) {
     if (!current) return;
     const index = visible.indexOf(current);
     const next = visible[index + 1] ?? visible[index - 1];
-    setHandled({ ...handled, [current.id]: outcome });
-    setLast({ id: current.id, outcome });
+    setLast({ id: current.id, from: folderOf(current), to });
+    setFolders({ ...folders, [current.id]: to });
     if (next) setSelected(next.id);
     setReading(false);
   }
 
   function undo() {
     if (!last) return;
-    const { [last.id]: _, ...rest } = handled;
-    setHandled(rest);
+    setFolders({ ...folders, [last.id]: last.from });
     setSelected(last.id);
     setLast(undefined);
   }
 
+  function restart() {
+    setFolders({});
+    setLast(undefined);
+    go("inbox", account);
+  }
+
   return (
     <section
-      aria-label="FluxMail 界面演示，内容为示例"
+      aria-label={demo.label}
       data-nosnippet=""
-      className="relative grid h-[34rem] grid-cols-[3.5rem_1fr] grid-rows-[2.75rem_1fr] overflow-hidden rounded-2xl border border-line bg-card text-left text-sm leading-normal shadow-window md:grid-cols-[3.5rem_20rem_1fr]"
+      data-mode={mode}
+      className="app-window relative flex h-[38rem] flex-col overflow-hidden rounded-xl border border-line bg-paper text-left text-sm text-ink shadow-window lg:h-[42rem]"
     >
-      <div className="col-span-full flex items-center gap-2 border-b border-line bg-paper px-4">
-        <span aria-hidden="true" className="flex gap-2">
+      <div className="flex h-9.5 flex-none items-center gap-2 border-b border-line pr-2 pl-3.5">
+        <span aria-hidden="true" className="mr-2 flex gap-2">
           {["#ff5f57", "#febc2e", "#28c840"].map((color) => (
             <span key={color} className="size-3 rounded-full" style={{ background: color }} />
           ))}
         </span>
-        <p className="mx-auto pr-13 font-medium">
-          {account ? demoAccounts.find(({ id }) => id === account)?.name : "全部邮箱"}
-        </p>
+        <button
+          type="button"
+          onClick={() => setSidebar(!sidebar)}
+          aria-expanded={sidebar}
+          aria-label={demo.sidebar}
+          title={sidebar ? demo.hideSidebar : demo.showSidebar}
+          className="press grid size-6.5 place-items-center rounded-[10px] text-glyph hover:bg-sunken max-lg:hidden"
+        >
+          <AppIcon name="panelLeft" size={14} />
+        </button>
+        <span
+          aria-hidden="true"
+          className="flex h-6.5 items-center gap-2 rounded-[10px] bg-ink/6 pr-3 pl-2.5 font-medium"
+        >
+          <AppIcon name="mail" />
+          {demo.mail}
+        </span>
+        <span
+          aria-hidden="true"
+          className="ml-auto flex h-6.5 w-50 items-center gap-2 rounded-[10px] border border-line bg-card pr-1 pl-2.5 text-muted max-md:hidden"
+        >
+          <AppIcon name="search" size={14} />
+          {demo.commands}
+          <span className="ml-auto rounded-lg bg-ink/5 px-1 py-px text-xs">⌘K</span>
+        </span>
+        <span
+          aria-hidden="true"
+          className="grid size-6.5 place-items-center text-glyph max-md:ml-auto"
+        >
+          <AppIcon name="bell" />
+        </span>
       </div>
 
-      <fieldset
-        aria-label="切换邮箱"
-        className="flex flex-col items-center gap-2 border-r border-line bg-paper pt-3"
-      >
-        <AccountButton label="全部邮箱" active={!account} onPress={() => setAccount(undefined)}>
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path
-              d="M3 11.5 5 4h10l2 7.5V16H3zM3 11.5h4l1 2h4l1-2h4"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </AccountButton>
-        {demoAccounts.map(({ id, name }) => (
-          <AccountButton
-            key={id}
-            label={name}
-            active={account === id}
-            onPress={() => {
-              setAccount(id);
-              setReading(false);
-            }}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex w-14 flex-none flex-col items-center gap-1 overflow-y-auto border-r border-line bg-sidebar py-3 [scrollbar-width:none]">
+          <span
+            aria-hidden="true"
+            className="grid size-8 flex-none place-items-center rounded-[10px] bg-accent text-on-accent"
           >
-            <img
-              src={accountIcon(id)}
-              alt=""
-              width={20}
-              height={20}
-              fetchPriority="low"
-              className="size-5"
-            />
-          </AccountButton>
-        ))}
-      </fieldset>
-
-      <div
-        className={`min-h-0 overflow-y-auto border-r border-line ${reading ? "max-md:hidden" : ""}`}
-      >
-        <ul>
-          {demoMails.map((mail) => (
-            <li
-              key={mail.id}
-              className="fold"
-              data-gone={!listed(mail) || undefined}
-              inert={!listed(mail)}
+            <AppIcon name="compose" />
+          </span>
+          <RailDivider />
+          <RailGlyph name="mail" active />
+          <RailGlyph name="calendar" />
+          <RailGlyph name="contacts" />
+          <RailDivider />
+          <fieldset aria-label={demo.switchAccount} className="flex flex-col gap-1">
+            <RailAccount
+              label={demo.allAccounts}
+              active={!account}
+              unread={mails.filter((m) => folderOf(m) === "inbox" && unread.has(m.id)).length}
+              onPress={() => go("inbox", undefined)}
             >
-              <div>
-                <button
-                  type="button"
-                  onClick={() => open(mail.id)}
-                  aria-current={mail === current || undefined}
-                  className={`flex w-full gap-3 border-b border-line px-4 py-3 text-left -outline-offset-2 transition-colors ${mail === current ? "md:bg-wash" : "hover:bg-sunken"}`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className="grid size-9 flex-none place-items-center rounded-lg font-medium text-[#2d3046]"
-                    style={{ background: mail.tint }}
-                  >
-                    {mail.from.split(" ").at(-1)?.[0]}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-baseline gap-2">
-                      <span className="truncate font-medium">{mail.from}</span>
-                      <span className="ml-auto flex-none text-xs text-muted">{mail.time}</span>
-                    </span>
-                    <span className="mt-0.5 flex items-center gap-2">
-                      <span className="truncate">{mail.subject}</span>
-                      {mail.unread && !read.has(mail.id) && (
-                        <span className="ml-auto size-2 flex-none rounded-full bg-accent">
-                          <span className="sr-only">未读</span>
-                        </span>
-                      )}
-                    </span>
-                    <span className="mt-0.5 block truncate text-xs text-muted">
-                      {mail.body.find((line) => !line.endsWith("："))}
-                    </span>
-                  </span>
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-        {visible.length === 0 && (
-          <div className="swap-in px-6 py-16 text-center">
-            <p className="text-base font-medium">都处理完了</p>
-            <button
-              type="button"
-              onClick={() => {
-                setHandled({});
-                setLast(undefined);
-              }}
-              className="press mt-3 rounded-lg px-3 py-1.5 text-accent hover:bg-wash"
-            >
-              再来一遍
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className={`min-h-0 flex-col ${reading ? "flex" : "hidden md:flex"}`}>
-        {current && (
-          <>
-            <div className="flex items-center gap-1 border-b border-line px-3 py-2">
-              <button
-                type="button"
-                onClick={() => setReading(false)}
-                className="press mr-auto rounded-lg px-3 py-1.5 text-muted hover:bg-sunken md:hidden"
+              <AppIcon name="inbox" size={14} className={account ? "text-muted" : "text-accent"} />
+            </RailAccount>
+            {accounts.map(({ id, name, icon }) => (
+              <RailAccount
+                key={id}
+                label={name}
+                active={account === id}
+                unread={
+                  mails.filter(
+                    (m) => m.account === id && folderOf(m) === "inbox" && unread.has(m.id),
+                  ).length
+                }
+                onPress={() => go("inbox", id)}
               >
-                返回
-              </button>
-              <ToolButton onPress={() => finish("later")}>稍后处理</ToolButton>
-              <ToolButton onPress={() => finish("archived")}>归档</ToolButton>
-            </div>
-            <article key={current.id} className="swap-in flex-1 overflow-y-auto px-6 py-5 md:px-8">
-              <p className="text-xl font-semibold">{current.subject}</p>
-              <p className="mt-2 flex items-center gap-2 text-muted">
                 <img
-                  src={accountIcon(current.account)}
-                  fetchPriority="low"
+                  src={`/providers/${icon}.svg`}
                   alt=""
                   width={16}
                   height={16}
+                  fetchPriority="low"
                   className="size-4"
                 />
-                {current.from}，{current.time}
-              </p>
-              {current.code && <CopyCode code={current.code} />}
-              <div className="mt-5 space-y-3 text-[0.9375rem] leading-7">
-                {current.body.map((line) => (
-                  <p key={line}>{line}</p>
-                ))}
+              </RailAccount>
+            ))}
+          </fieldset>
+          <RailGlyph name="plus" />
+          <fieldset
+            aria-label={demo.appearance}
+            className="mt-auto flex flex-none flex-col gap-0.5 rounded-full bg-ink/6 p-0.5"
+          >
+            {(["light", "dark"] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setMode(value)}
+                aria-pressed={mode === value}
+                aria-label={demo[value]}
+                title={demo[value]}
+                className={`press grid size-6 place-items-center rounded-full ${mode === value ? "bg-card shadow-xs" : "text-muted hover:bg-card/70"}`}
+              >
+                <AppIcon name={value === "light" ? "sun" : "moon"} size={14} />
+              </button>
+            ))}
+          </fieldset>
+          <RailGlyph name="palette" />
+          <RailGlyph name="settings" />
+        </div>
+
+        <div
+          inert={!sidebar}
+          className={`flex-none overflow-hidden bg-sidebar ease-settle motion-safe:transition-[width] motion-safe:duration-300 max-lg:hidden ${sidebar ? "w-50" : "w-0"}`}
+        >
+          <nav
+            aria-label={demo.folders}
+            className="h-full w-50 overflow-y-auto border-r border-line px-2 pb-3"
+          >
+            {groups.map(({ title, places }) => (
+              <div key={title}>
+                <p className="truncate px-2 pt-4 pb-1.5 text-xs font-medium text-muted">{title}</p>
+                <ul className="flex flex-col gap-0.5">
+                  {places.map((item) => (
+                    <li key={item.id}>
+                      <PlaceButton
+                        icon={item.icon}
+                        name={nameOf(item.id)}
+                        active={item.id === place}
+                        unread={counted[item.id] ? unreadIn(mailsIn(item.id)) : 0}
+                        onPress={() => go(item.id, account)}
+                      />
+                    </li>
+                  ))}
+                </ul>
               </div>
-              {current.attachment && (
-                <p className="mt-6 inline-flex items-center gap-3 rounded-xl border border-line px-4 py-3">
-                  <svg width="18" height="20" viewBox="0 0 18 20" fill="none" aria-hidden="true">
-                    <path
-                      d="M2 1.5h9l5 5v12H2zM11 1.5v5h5"
-                      stroke="currentColor"
-                      strokeWidth="1.4"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  {current.attachment.name}
-                  <span className="text-xs text-muted">{current.attachment.size}</span>
-                </p>
-              )}
-            </article>
-          </>
-        )}
+            ))}
+          </nav>
+        </div>
+
+        <div
+          className={`flex min-w-0 flex-col max-md:flex-1 md:w-80 md:flex-none ${reading ? "max-md:hidden" : ""}`}
+        >
+          <div className="flex min-h-14 flex-none items-center gap-2 px-4 py-2">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-lg font-semibold">{nameOf(place)}</p>
+              <p className="truncate text-xs text-muted">{demo.updated}</p>
+            </div>
+            <div className="flex items-center gap-0.5 text-glyph">
+              <StillGlyph name="checkCircle" />
+              <StillGlyph name="rows" className="max-sm:hidden" />
+              <StillGlyph name="list" className="max-sm:hidden" />
+              <button
+                type="button"
+                onClick={() => {
+                  const listed = new Set(here.map(({ id }) => id));
+                  setUnread(new Set([...unread].filter((id) => !listed.has(id))));
+                }}
+                disabled={unreadIn(here) === 0}
+                aria-label={demo.markAllRead}
+                title={demo.markAllRead}
+                className="press grid size-6.5 place-items-center rounded-[10px] enabled:hover:bg-sunken disabled:opacity-50"
+              >
+                <AppIcon name="mailCheck" size={14} />
+              </button>
+              <StillGlyph name="refresh" />
+            </div>
+          </div>
+          <div className="flex flex-none flex-col gap-2 border-b border-line px-4 pb-2">
+            <label className="flex h-7 items-center gap-2 rounded-[10px] border border-field bg-card/70 pr-1 pl-2.5 focus-within:bg-card focus-within:outline-2 focus-within:outline-accent">
+              <AppIcon name="search" className="text-muted" />
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                aria-label={demo.search}
+                placeholder={demo.search}
+                autoComplete="off"
+                className="min-w-0 flex-1 outline-none placeholder:text-muted max-md:text-base"
+              />
+            </label>
+            <fieldset aria-label={demo.filter} className="flex gap-1">
+              {filters.map((id) => {
+                const count =
+                  id === "unread"
+                    ? unreadIn(here)
+                    : id === "starred"
+                      ? here.filter((mail) => starred.has(mail.id)).length
+                      : 0;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setFilter(id)}
+                    aria-pressed={filter === id}
+                    className={`press flex h-7 items-center gap-1 rounded-[10px] px-1.5 font-medium ${filter === id ? "bg-ink/6" : "text-muted hover:bg-sunken"}`}
+                  >
+                    {demo.filters[id]}
+                    {count > 0 && (
+                      <span className="text-xs font-normal text-muted tabular-nums">{count}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </fieldset>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {visible.length > 0 && (
+              <p className="px-4 pt-3.5 pb-1 text-xs font-medium text-muted">{demo.thisWeek}</p>
+            )}
+            <ul>
+              {mails.map((mail) => {
+                const index = visible.indexOf(mail);
+                const next = visible[index + 1];
+                return (
+                  <li
+                    key={mail.id}
+                    className="fold"
+                    data-gone={index < 0 || undefined}
+                    inert={index < 0}
+                  >
+                    <div>
+                      <MailRow
+                        mail={mail}
+                        active={mail === current}
+                        separated={mail !== current && next !== undefined && next !== current}
+                        unread={unread.has(mail.id)}
+                        starred={starred.has(mail.id)}
+                        showAccount={!account}
+                        onPress={() => open(mail.id)}
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            {visible.length === 0 && (
+              <div className="swap-in flex flex-col items-center px-6 py-16 text-center">
+                <AppIcon name="inbox" size={18} className="text-muted" />
+                <p className="mt-3 font-medium">{term ? demo.noMatch : demo.empty}</p>
+                {Object.keys(folders).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={restart}
+                    className="press mt-3 rounded-[10px] border border-field bg-card px-3 py-1 font-medium text-glyph hover:bg-sunken"
+                  >
+                    {demo.restart}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div
+          className={`min-w-0 flex-1 flex-col bg-card md:border-l md:border-line ${reading ? "flex" : "hidden md:flex"}`}
+        >
+          {current ? (
+            <>
+              <div className="flex min-h-14 flex-none flex-wrap content-center items-center gap-2 border-b border-line px-4 py-2 text-glyph">
+                <div className="md:hidden">
+                  <ToolButton icon="back" label={demo.back} onPress={() => setReading(false)} />
+                </div>
+                <ToolGroup>
+                  <StillTool name="reply" />
+                  <StillTool name="forward" />
+                </ToolGroup>
+                <ToolGroup>
+                  <ToolButton
+                    icon="archive"
+                    label={demo.archive}
+                    className="text-success"
+                    disabled={folderOf(current) === "archive"}
+                    onPress={() => move("archive")}
+                  />
+                  <StillTool name="moveTo" />
+                  <ToolButton
+                    icon="trash"
+                    label={demo.delete}
+                    className="text-danger"
+                    disabled={folderOf(current) === "trash"}
+                    onPress={() => move("trash")}
+                  />
+                </ToolGroup>
+                <ToolGroup>
+                  <ToolButton
+                    icon={unread.has(current.id) ? "mailOpen" : "mail"}
+                    label={unread.has(current.id) ? demo.markRead : demo.markUnread}
+                    onPress={() => {
+                      setSelected(current.id);
+                      setUnread(toggled(unread, current.id));
+                    }}
+                  />
+                  <ToolButton
+                    icon={starred.has(current.id) ? "starFilled" : "star"}
+                    label={starred.has(current.id) ? demo.unstar : demo.star}
+                    className={starred.has(current.id) ? "text-star" : ""}
+                    onPress={() => {
+                      setSelected(current.id);
+                      setStarred(toggled(starred, current.id));
+                    }}
+                  />
+                </ToolGroup>
+                <ToolGroup>
+                  <ToolButton
+                    icon="junk"
+                    label={demo.markJunk}
+                    className="text-caution"
+                    disabled={folderOf(current) === "junk"}
+                    onPress={() => move("junk")}
+                  />
+                  <StillTool name="code" />
+                  <StillTool name="more" />
+                </ToolGroup>
+              </div>
+              <Message key={current.id} mail={current} />
+              <div aria-hidden="true" className="flex-none px-4 pt-2 pb-4">
+                <div className="flex items-center gap-2 rounded-[14px] border border-field py-1 pr-1 pl-3 text-muted">
+                  <AppIcon name="reply" size={14} />
+                  {demo.quickReply}
+                  <span className="ml-auto grid size-6 place-items-center rounded-lg bg-accent text-on-accent">
+                    <AppIcon name="arrowRight" size={14} />
+                  </span>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="m-auto flex flex-col items-center px-6 text-center">
+              <AppIcon name="mailOpen" size={18} className="text-muted" />
+              <p className="mt-3 font-medium">{demo.noSelection}</p>
+              <p className="mt-1 text-xs text-muted">{demo.noSelectionHint}</p>
+            </div>
+          )}
+        </div>
       </div>
 
-      <output className="absolute inset-x-0 bottom-4 flex justify-center px-4">
+      <output className="absolute right-4 bottom-17 left-4 flex justify-end sm:left-auto sm:w-80">
         {last && (
-          <p
-            key={last.id}
-            className="swap-in flex items-center gap-3 rounded-xl bg-ink py-2 pr-2 pl-4 text-paper shadow-window"
+          <span
+            key={`${last.id}-${last.to}`}
+            className="swap-in flex w-full items-center gap-2 rounded-[10px] border border-line bg-popover p-3 shadow-lg"
           >
-            {outcomeText[last.outcome]}
+            <span className="min-w-0 flex-1">{demo.moved[last.to]}</span>
             <button
               type="button"
               onClick={undo}
-              className="press rounded-lg px-3 py-1.5 font-medium underline underline-offset-4"
+              className="press h-6.5 rounded-[10px] border border-field bg-card px-2 text-xs font-medium text-glyph hover:bg-sunken"
             >
-              撤销
+              {demo.undo}
             </button>
-          </p>
+            <button
+              type="button"
+              onClick={() => setLast(undefined)}
+              aria-label={demo.dismiss}
+              className="press grid size-6.5 place-items-center rounded-[10px] text-glyph hover:bg-sunken"
+            >
+              <AppIcon name="close" size={14} />
+            </button>
+          </span>
         )}
       </output>
     </section>
   );
 }
 
-function AccountButton(props: {
-  label: string;
+function MailRow(props: {
+  mail: DemoMail;
   active: boolean;
+  separated: boolean;
+  unread: boolean;
+  starred: boolean;
+  showAccount: boolean;
   onPress: () => void;
-  children: React.ReactNode;
 }) {
+  const { mail, active, separated, unread, starred, showAccount, onPress } = props;
+  const { demo } = useCopy();
   return (
-    <button
-      type="button"
-      onClick={props.onPress}
-      aria-label={props.label}
-      aria-pressed={props.active}
-      title={props.label}
-      className={`press grid size-10 place-items-center rounded-xl ${props.active ? "bg-card text-accent shadow-sm ring-1 ring-line" : "text-muted hover:bg-sunken"}`}
-    >
-      {props.children}
-    </button>
+    <div className="px-2 py-0.5">
+      <button
+        type="button"
+        onClick={onPress}
+        aria-current={active || undefined}
+        className={`relative flex min-h-21 w-full items-start gap-3 rounded-[10px] px-2 py-2.5 text-left -outline-offset-2 transition-colors ${active ? "md:bg-accent/10 md:hover:bg-accent/14" : "hover:bg-ink/5"}`}
+      >
+        <span aria-hidden="true" className="relative flex-none">
+          <Avatar name={mail.from} className="size-8 rounded-lg text-xs" />
+          {unread && (
+            <span className="absolute -top-0.5 -left-0.5 size-2 rounded-full border-[1.5px] border-card bg-accent" />
+          )}
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex items-baseline gap-2">
+            <span className={`flex-1 truncate ${unread ? "font-semibold" : "font-medium"}`}>
+              {mail.from}
+            </span>
+            <span className="flex-none text-xs text-muted tabular-nums">{mail.time}</span>
+          </span>
+          <span className="flex items-center gap-1">
+            <span className={`flex-1 truncate ${unread ? "font-medium" : ""}`}>{mail.subject}</span>
+            {unread && <AppIcon name="reply" size={14} className="text-glyph" />}
+            {mail.attachment && <AppIcon name="paperclip" size={14} className="text-muted" />}
+            {starred && <AppIcon name="starFilled" size={14} className="text-star" />}
+            {unread && <span className="sr-only">{demo.filters.unread}</span>}
+            {starred && <span className="sr-only">{demo.filters.starred}</span>}
+          </span>
+          <span className="flex items-center gap-2 text-xs text-muted">
+            <span className="flex-1 truncate">{mail.body.join(" ")}</span>
+            {showAccount && (
+              <span className="max-w-24 flex-none truncate font-medium">
+                {demo.accounts.find(({ id }) => id === mail.account)?.name}
+              </span>
+            )}
+          </span>
+        </span>
+        {separated && (
+          <span aria-hidden="true" className="absolute right-2 bottom-0 left-13 h-px bg-line" />
+        )}
+      </button>
+    </div>
   );
 }
 
-function ToolButton({ onPress, children }: { onPress: () => void; children: string }) {
+function Message({ mail }: { mail: DemoMail }) {
+  const { demo } = useCopy();
+  return (
+    <article className="swap-in flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pt-4 pb-4">
+      <div className="flex flex-col gap-3">
+        <p className="text-xl font-semibold">{mail.subject}</p>
+        <div className="flex items-center gap-3">
+          <Avatar name={mail.from} className="size-9 rounded-[9px] text-sm" />
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+            <div className="min-w-0 grow">
+              <p className="truncate font-semibold">{mail.from}</p>
+              <p className="truncate text-xs text-muted">{mail.address}</p>
+            </div>
+            <p className="text-xs text-muted tabular-nums">{mail.date}</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3">
+          <span className="min-w-9 text-xs text-muted">{demo.to}</span>
+          <span>{demo.recipient}</span>
+        </div>
+        {mail.code && <VerificationCode code={mail.code} />}
+      </div>
+      <div className="h-px flex-none bg-line" />
+      {mail.attachment && (
+        <div className="flex flex-col gap-2">
+          <p className="flex items-center gap-1.5 text-xs font-medium text-muted tabular-nums">
+            <AppIcon name="paperclip" size={14} />
+            {demo.attachment(mail.attachment.size)}
+          </p>
+          <div className="flex w-62 max-w-full items-center gap-2 rounded-[10px] border border-line px-3 py-2 text-glyph">
+            <AppIcon name={mail.attachment.icon} size={18} />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium text-ink">{mail.attachment.name}</p>
+              <p className="text-xs text-muted tabular-nums">{mail.attachment.size}</p>
+            </div>
+            <AppIcon name="download" />
+          </div>
+        </div>
+      )}
+      <div className="max-w-185 space-y-3 leading-[1.6] max-md:text-base">
+        {mail.body.map((line) => (
+          <p key={line}>{line}</p>
+        ))}
+      </div>
+    </article>
+  );
+}
+
+function VerificationCode({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+  const { demo } = useCopy();
+  return (
+    <div className="flex items-center gap-2 self-end rounded-[10px] bg-tile px-2 py-1">
+      <span className="text-xs font-medium text-muted">{demo.code}</span>
+      <span className="font-mono text-xl font-semibold">{code}</span>
+      <button
+        type="button"
+        onClick={() => {
+          void navigator.clipboard.writeText(code).then(() => setCopied(true));
+        }}
+        aria-label={demo.copyCode}
+        title={demo.copyCode}
+        className="press grid size-7 place-items-center rounded-[10px] text-glyph hover:bg-sunken"
+      >
+        <AppIcon name={copied ? "check" : "copy"} />
+      </button>
+      <span aria-live="polite" className="sr-only">
+        {copied && demo.copied}
+      </span>
+    </div>
+  );
+}
+
+function Avatar({ name, className }: { name: string; className: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`app-avatar grid flex-none place-items-center font-semibold ${className}`}
+      style={{ backgroundColor: avatarColor(name) }}
+    >
+      {initials(name)}
+    </span>
+  );
+}
+
+function PlaceButton(props: {
+  icon: AppIconName;
+  name: string;
+  active: boolean;
+  unread: number;
+  onPress: () => void;
+}) {
+  const { icon, name, active, unread, onPress } = props;
+  const { demo } = useCopy();
   return (
     <button
       type="button"
       onClick={onPress}
-      className="press rounded-lg px-3 py-1.5 text-muted hover:bg-sunken hover:text-ink"
+      aria-current={active || undefined}
+      className={`flex h-7 w-full items-center gap-2.5 rounded-[10px] px-2 text-left -outline-offset-2 transition-colors ${active ? "bg-ink/6" : "text-sidebar-ink hover:bg-ink/4"}`}
     >
-      {children}
+      <AppIcon name={icon} className={active ? "" : "text-muted"} />
+      <span className="flex-1 truncate">{name}</span>
+      {unread > 0 && (
+        <span className="grid h-4.5 min-w-4.5 place-items-center rounded-full bg-ink/6 px-1.5 text-xs font-medium text-glyph tabular-nums">
+          {unread}
+          <span className="sr-only"> {demo.unreadSuffix}</span>
+        </span>
+      )}
     </button>
   );
 }
 
-function CopyCode({ code }: { code: string }) {
-  const [copied, setCopied] = useState(false);
+function RailAccount(props: {
+  label: string;
+  active: boolean;
+  unread: number;
+  onPress: () => void;
+  children: React.ReactNode;
+}) {
+  const { label, active, unread, onPress, children } = props;
+  const { demo } = useCopy();
   return (
     <button
       type="button"
-      onClick={() => {
-        void navigator.clipboard.writeText(code.replace(" ", "")).then(() => setCopied(true));
-      }}
-      className="press mt-5 flex items-center gap-4 rounded-xl bg-wash px-5 py-3 text-ink"
+      onClick={onPress}
+      aria-label={unread > 0 ? demo.accountUnread(label, unread) : label}
+      aria-pressed={active}
+      title={label}
+      className={`press relative grid size-9 flex-none place-items-center rounded-[10px] -outline-offset-2 ${active ? "bg-accent/12" : "hover:bg-ink/4"}`}
     >
-      <span className="text-2xl font-semibold tracking-wider tabular-nums">{code}</span>
-      <span className="text-accent" aria-live="polite">
-        {copied ? "已复制" : "复制验证码"}
+      <span
+        className={`grid size-6.5 place-items-center rounded-lg border bg-card shadow-xs ${active ? "border-accent/50" : "border-line"}`}
+      >
+        {children}
       </span>
+      {unread > 0 && (
+        <span className="absolute top-px right-0 grid h-3.5 min-w-3.5 place-items-center rounded-full border-[1.5px] border-sidebar bg-accent px-[3px] text-[9px] leading-[11px] font-semibold text-on-accent tabular-nums">
+          {unread}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function RailGlyph({ name, active = false }: { name: AppIconName; active?: boolean }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`grid size-9 flex-none place-items-center rounded-[10px] ${active ? "bg-accent/12 text-accent" : "text-muted"}`}
+    >
+      <AppIcon name={name} size={18} />
+    </span>
+  );
+}
+
+function RailDivider() {
+  return <span aria-hidden="true" className="my-1 h-px w-6 flex-none bg-line" />;
+}
+
+function StillGlyph({ name, className = "" }: { name: AppIconName; className?: string }) {
+  return (
+    <span aria-hidden="true" className={`grid size-6.5 place-items-center ${className}`}>
+      <AppIcon name={name} size={14} />
+    </span>
+  );
+}
+
+function StillTool({ name }: { name: AppIconName }) {
+  return (
+    <span aria-hidden="true" className="grid size-6 place-items-center max-md:size-9">
+      <AppIcon name={name} />
+    </span>
+  );
+}
+
+function ToolGroup({ children }: { children: React.ReactNode }) {
+  return <div className="flex items-center gap-0.5 p-0.5">{children}</div>;
+}
+
+function ToolButton(props: {
+  icon: AppIconName;
+  label: string;
+  className?: string;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const { icon, label, className = "", disabled, onPress } = props;
+  return (
+    <button
+      type="button"
+      onClick={onPress}
+      disabled={disabled}
+      aria-label={label}
+      title={label}
+      className={`press grid size-6 place-items-center rounded-lg enabled:hover:bg-sunken disabled:opacity-50 max-md:size-9 ${className}`}
+    >
+      <AppIcon name={icon} />
     </button>
   );
 }

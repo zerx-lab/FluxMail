@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import type { Shape } from "~/content/features";
+import { useCopy } from "~/lib/copy";
 import { toggleMotion, useMotionPaused } from "~/lib/motion";
 import type { Morph } from "~/particles/morph";
+import type { Shape } from "~/particles/shapes";
 
 const canvasClass = "particles pointer-events-none absolute inset-0 size-full";
 
@@ -104,6 +105,7 @@ export function MorphCanvas({ shape }: { shape: Shape }) {
 /** Stops and resumes the particles. Hidden when the system already asks for less motion. */
 export function MotionToggle({ className = "" }: { className?: string }) {
   const paused = useMotionPaused();
+  const { motion } = useCopy();
   return (
     <button
       type="button"
@@ -113,7 +115,7 @@ export function MotionToggle({ className = "" }: { className?: string }) {
       <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
         <path d={paused ? "M2 0.5v9l7-4.5z" : "M1.5 0.5h2.5v9H1.5zM6 0.5h2.5v9H6z"} />
       </svg>
-      {paused ? "播放动效" : "暂停动效"}
+      {paused ? motion.play : motion.pause}
     </button>
   );
 }

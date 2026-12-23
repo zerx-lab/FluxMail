@@ -6,15 +6,18 @@ import { FaqList } from "~/components/faq-list";
 import { Hero } from "~/components/hero";
 import { Privacy } from "~/components/privacy";
 import { ProviderLinks } from "~/components/provider-links";
-import { faq } from "~/content/faq";
 import { absolute, platforms, site } from "~/content/site";
+import { copyFor, useCopy } from "~/lib/copy";
 import { pageHead } from "~/lib/head";
+import { languageTag, localizePath } from "~/lib/locale";
 
 export const Route = createFileRoute("/")({
-  head: () =>
-    pageHead({
-      title: site.title,
-      description: site.description,
+  head: ({ match: { context } }) => {
+    const { meta } = copyFor(context.locale).home;
+    const url = absolute(localizePath(context.locale, "/"));
+    return pageHead({
+      locale: context.locale,
+      meta,
       path: "/",
       graph: [
         {
@@ -27,15 +30,15 @@ export const Route = createFileRoute("/")({
         {
           "@type": "WebSite",
           name: site.name,
-          url: absolute("/"),
-          inLanguage: "zh-CN",
+          url,
+          inLanguage: languageTag[context.locale],
           publisher: { "@id": `${absolute("/")}#organization` },
         },
         {
           "@type": "SoftwareApplication",
           name: site.name,
-          description: site.description,
-          url: absolute("/"),
+          description: meta.description,
+          url,
           image: absolute("/icon-512.png"),
           applicationCategory: "CommunicationApplication",
           operatingSystem: platforms.map(({ name }) => name).join(", "),
@@ -43,11 +46,13 @@ export const Route = createFileRoute("/")({
           publisher: { "@id": `${absolute("/")}#organization` },
         },
       ],
-    }),
+    });
+  },
   component: Home,
 });
 
 function Home() {
+  const { home, help } = useCopy();
   return (
     <>
       <Hero />
@@ -55,25 +60,23 @@ function Home() {
       <Privacy />
       <section aria-labelledby="providers" className="shell py-24 md:py-36">
         <h2 id="providers" className="text-title">
-          你在用的邮箱，都能加进来
+          {home.providers.title}
         </h2>
-        <p className="mt-5 mb-12 max-w-2xl text-lg text-muted">
-          选择你的邮箱，查看添加步骤。没有列出的邮箱，只要支持 IMAP、POP3 或 JMAP 也可以使用。
-        </p>
+        <p className="mt-5 mb-12 max-w-2xl text-lg text-muted">{home.providers.text}</p>
         <ProviderLinks />
       </section>
       <section aria-labelledby="faq" className="shell grid gap-10 pb-12 lg:grid-cols-[1fr_2fr]">
         <div>
           <h2 id="faq" className="text-title">
-            常见问题
+            {help.faqTitle}
           </h2>
           <div className="mt-6">
             <ButtonLink to="/help" look="quiet">
-              打开帮助
+              {home.moreHelp}
             </ButtonLink>
           </div>
         </div>
-        <FaqList items={faq.slice(0, 5)} />
+        <FaqList items={help.faq.slice(0, 5)} />
       </section>
       <Closing />
     </>

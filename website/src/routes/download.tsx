@@ -1,12 +1,14 @@
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
-import { ButtonLink, buttonClass } from "~/components/button-link";
+import { buttonClass } from "~/components/button-link";
+import { ComingSoon } from "~/components/coming-soon";
 import { PageTitle } from "~/components/page-title";
-import { type PlatformId, platforms } from "~/content/site";
+import { platforms } from "~/content/site";
+import { copyFor, useCopy } from "~/lib/copy";
 import { getRelease, getVisitorPlatform } from "~/lib/downloads";
 import { pageHead } from "~/lib/head";
-import { formatSize, type ReleaseState } from "~/lib/release";
+import { formatSize, type Release } from "~/lib/release";
 
 export const Route = createFileRoute("/download")({
   loader: async () => {
@@ -14,14 +16,15 @@ export const Route = createFileRoute("/download")({
     return { release, platform };
   },
   headers: () => ({ "cache-control": "private, no-cache", vary: "user-agent" }),
-  head: () =>
-    pageHead({
-      title: "下载 FluxMail：macOS、Windows、Linux、Android 和 iOS",
-      description:
-        "查看 FluxMail 在 macOS、Windows、Linux、Android 和 iOS 上的发布状态，并下载适合你的版本。",
+  head: ({ match: { context } }) => {
+    const { download, nav } = copyFor(context.locale);
+    return pageHead({
+      locale: context.locale,
+      meta: download.meta,
       path: "/download",
-      trail: [{ name: "下载", path: "/download" }],
-    }),
+      trail: [{ name: nav.download, path: "/download" }],
+    });
+  },
   component: DownloadPage,
 });
 
@@ -35,13 +38,8 @@ function DownloadPage() {
   );
 }
 
-const leads: Record<ReleaseState["state"], string> = {
-  unreleased: "FluxMail 还在开发中，安装包尚未公开。第一个版本发布后，会出现在这个页面。",
-  unavailable: "暂时读不到版本信息。请过几分钟再打开这个页面。",
-  ready: "选择你的系统。已经替你把当前设备排在最前面。",
-};
-
 function Download() {
+  const { download } = useCopy();
   const loaded = Route.useLoaderData();
   const { data } = useQuery({
     queryKey: ["release"],
@@ -49,53 +47,52 @@ function Download() {
     initialData: loaded.release,
     staleTime: 5 * 60_000,
   });
-  const ordered = platforms.toSorted(
-    (a, b) => Number(b.id === loaded.platform) - Number(a.id === loaded.platform),
-  );
-
-  return (
-    <>
-      <PageTitle title="下载 FluxMail" lead={leads[data.state]} />
-      <section aria-label="各系统版本" className="shell pb-28 md:pb-40">
-        <ul className="divide-y divide-line border-y border-line">
-          {ordered.map(({ id, name }) => (
-            <li key={id} className="flex flex-wrap items-center gap-x-6 gap-y-3 py-6">
-              <h2 className="text-2xl">{name}</h2>
-              {id === loaded.platform && (
-                <span className="rounded-full bg-wash px-3 py-1 text-sm text-accent">当前设备</span>
-              )}
-              <div className="ml-auto">
-                <PlatformStatus id={id} name={name} data={data} />
-              </div>
-            </li>
-          ))}
-        </ul>
-        {data.state === "ready" ? (
-          <p className="mt-6 text-muted">
-            版本 {data.release.version}，发布于{" "}
-            <time dateTime={data.release.date}>{data.release.date}</time>
-          </p>
-        ) : (
-          <div className="mt-10 flex flex-wrap gap-3">
-            <ButtonLink to="/features">先看看功能</ButtonLink>
-            <ButtonLink to="/help" look="quiet">
-              查看怎么添加邮箱
-            </ButtonLink>
-          </div>
-        )}
-      </section>
-    </>
-  );
+  switch (data.state) {
+    case "unreleased":
+      return <ComingSoon />;
+    case "unavailable":
+      return <PageTitle title={download.title} lead={download.unavailable} />;
+    case "ready":
+      return <Versions release={data.release} current={loaded.platform} />;
+  }
 }
 
-function PlatformStatus({ id, name, data }: { id: PlatformId; name: string; data: ReleaseState }) {
-  const file = data.state === "ready" ? data.release.files[id] : undefined;
-  if (!file) {
-    return <p className="text-muted">{data.state === "unavailable" ? "暂时未知" : "尚未发布"}</p>;
-  }
+function Versions({ release, current }: { release: Release; current: string | null }) {
+  const { download } = useCopy();
+  const ordered = platforms.toSorted((a, b) => Number(b.id === current) - Number(a.id === current));
   return (
-    <a href={file.url} className={buttonClass()}>
-      下载 {name} 版<span className="ml-2 text-sm opacity-80">{formatSize(file.size)}</span>
-    </a>
+    <>
+      <PageTitle title={download.title} lead={download.ready} />
+      <section aria-label={download.platforms} className="shell pb-28 md:pb-40">
+        <ul className="divide-y divide-line border-y border-line">
+          {ordered.map(({ id, name }) => {
+            const file = release.files[id];
+            return (
+              <li key={id} className="flex flex-wrap items-center gap-x-6 gap-y-3 py-6">
+                <h2 className="text-2xl">{name}</h2>
+                {id === current && (
+                  <span className="rounded-full bg-wash px-3 py-1 text-sm text-accent">
+                    {download.current}
+                  </span>
+                )}
+                <div className="ml-auto">
+                  {file ? (
+                    <a href={file.url} className={buttonClass()}>
+                      {download.button(name)}
+                      <span className="ml-2 text-sm opacity-80">{formatSize(file.size)}</span>
+                    </a>
+                  ) : (
+                    <p className="text-muted">{download.missing}</p>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        <p className="mt-6 text-muted">
+          {download.version(release.version)} · <time dateTime={release.date}>{release.date}</time>
+        </p>
+      </section>
+    </>
   );
 }

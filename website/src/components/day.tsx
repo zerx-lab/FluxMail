@@ -1,11 +1,16 @@
 import type { ReactNode } from "react";
+import type { Copy, TextItem } from "~/content/copy";
+import { useCopy } from "~/lib/copy";
+
+type DayCopy = Copy["day"];
 
 /** One working day, told through the mail that arrives in it. */
 export function Day() {
+  const { day } = useCopy();
   return (
     <section aria-labelledby="day" className="shell py-24 md:py-36">
       <h2 id="day" className="max-w-3xl text-title">
-        从早上第一封信，到下班前最后一封
+        {day.title}
       </h2>
       <div className="day relative mt-16 md:mt-24">
         <div
@@ -15,35 +20,17 @@ export function Day() {
           <div className="thread-fill size-full origin-top rounded-full bg-accent" />
         </div>
         <ol className="space-y-24 md:space-y-36">
-          <Moment
-            time="9:00"
-            title="三个邮箱，一次看完"
-            text="公司邮箱、QQ 和 163 的新邮件排在同一个列表里。想单独看某一个邮箱，点一下就能切换。"
-          >
-            <Merged />
+          <Moment time="9:00" copy={day.merged}>
+            <Merged rows={day.merged.rows} />
           </Moment>
-          <Moment
-            flip
-            time="10:20"
-            title="现在没空，就让它明天再来"
-            text="报销周五才截止，不用一直占着收件箱。选一个时间，到时候它会重新回到收件箱。"
-          >
-            <Later />
+          <Moment flip time="10:20" copy={day.later}>
+            <Later copy={day.later} />
           </Moment>
-          <Moment
-            time="14:00"
-            title="一份通知，三十个称呼"
-            text="写好一封模板，再放进收件人表格。每个人收到的都是写着自己名字的单独邮件，看不到别人的地址。"
-          >
-            <Letters />
+          <Moment time="14:00" copy={day.letters}>
+            <Letters copy={day.letters} />
           </Moment>
-          <Moment
-            flip
-            time="17:50"
-            title="现在写好，明早八点再发"
-            text="下班前写完的邮件，不必在晚上打扰别人。定好时间就可以走，发送之前随时能取消。"
-          >
-            <Scheduled />
+          <Moment flip time="17:50" copy={day.scheduled}>
+            <Scheduled copy={day.scheduled} />
           </Moment>
         </ol>
       </div>
@@ -51,13 +38,7 @@ export function Day() {
   );
 }
 
-function Moment(props: {
-  time: string;
-  title: string;
-  text: string;
-  flip?: boolean;
-  children: ReactNode;
-}) {
+function Moment(props: { time: string; copy: TextItem; flip?: boolean; children: ReactNode }) {
   return (
     <li className="relative grid items-center gap-8 pl-8 lg:grid-cols-2 lg:gap-28 lg:pl-0">
       <span
@@ -66,8 +47,8 @@ function Moment(props: {
       />
       <div className={`reveal ${props.flip ? "lg:order-2" : ""}`}>
         <p className="text-lg font-medium text-accent tabular-nums">{props.time}</p>
-        <h3 className="mt-1 text-2xl leading-snug md:text-3xl">{props.title}</h3>
-        <p className="mt-4 max-w-md text-lg text-muted">{props.text}</p>
+        <h3 className="mt-1 text-2xl leading-snug md:text-3xl">{props.copy.title}</h3>
+        <p className="mt-4 max-w-md text-lg text-muted">{props.copy.text}</p>
       </div>
       <div aria-hidden="true" className="reveal min-w-0">
         {props.children}
@@ -78,14 +59,10 @@ function Moment(props: {
 
 const panel = "rounded-2xl border border-line bg-card shadow-window";
 
-function Merged() {
+function Merged({ rows }: { rows: DayCopy["merged"]["rows"] }) {
   return (
     <div className={`${panel} divide-y divide-line px-5`}>
-      {[
-        ["aliyun", "财务部 林珊", "十二月报销，周五前交", "09:42"],
-        ["netease", "周远", "回复：场地合同盖好章了", "09:31"],
-        ["qq", "云桥办公", "你的登录验证码", "08:58"],
-      ].map(([icon, from, subject, time]) => (
+      {rows.map(({ icon, from, subject, time }) => (
         <div key={from} className="flex items-center gap-4 py-4">
           <img
             src={`/providers/${icon}.svg`}
@@ -106,18 +83,18 @@ function Merged() {
   );
 }
 
-function Later() {
+function Later({ copy }: { copy: DayCopy["later"] }) {
   return (
     <div className="relative pb-20">
       <div className={`${panel} px-5 py-5`}>
-        <p className="font-medium">十二月报销，周五前交</p>
-        <p className="mt-1 text-sm text-muted">财务部 林珊</p>
+        <p className="font-medium">{copy.subject}</p>
+        <p className="mt-1 text-sm text-muted">{copy.from}</p>
       </div>
       <div className={`${panel} absolute top-14 right-4 w-52 p-1.5 md:right-8`}>
-        {["今天晚些时候", "明天上午", "下周"].map((choice) => (
+        {copy.choices.map((choice, index) => (
           <p
             key={choice}
-            className={`rounded-xl px-4 py-2.5 leading-6 ${choice === "明天上午" ? "bg-accent text-on-accent" : ""}`}
+            className={`rounded-xl px-4 py-2.5 leading-6 ${index === 1 ? "bg-accent text-on-accent" : ""}`}
           >
             {choice}
           </p>
@@ -127,45 +104,44 @@ function Later() {
   );
 }
 
-const letters = [
-  { name: "王老师", pose: "-translate-x-6 -rotate-6 md:-translate-x-14" },
-  { name: "李经理", pose: "translate-x-6 rotate-5 md:translate-x-14" },
-  { name: "赵姐", pose: "translate-y-6 -rotate-1" },
+const poses = [
+  "-translate-x-6 -rotate-6 md:-translate-x-14",
+  "translate-x-6 rotate-5 md:translate-x-14",
+  "translate-y-6 -rotate-1",
 ];
 
-function Letters() {
+function Letters({ copy }: { copy: DayCopy["letters"] }) {
   return (
     <div className="fan grid place-items-center py-8">
-      {letters.map(({ name, pose }) => (
+      {copy.names.map((name, index) => (
         <div
           key={name}
-          className={`${panel} col-start-1 row-start-1 w-64 px-6 py-6 md:w-72 ${pose}`}
+          className={`${panel} col-start-1 row-start-1 w-64 px-6 py-6 md:w-72 ${poses[index]}`}
         >
           <p>
+            {copy.greeting[0]}
             <span className="rounded-md bg-wash px-1.5 py-0.5 font-medium text-accent">{name}</span>
-            ，您好：
+            {copy.greeting[1]}
           </p>
-          <p className="mt-3 text-sm leading-6 text-muted">
-            年终答谢会定在本月 30 日下午两点，地点在一楼礼堂，请您准时参加。
-          </p>
+          <p className="mt-3 text-sm leading-6 text-muted">{copy.body}</p>
         </div>
       ))}
     </div>
   );
 }
 
-function Scheduled() {
+function Scheduled({ copy }: { copy: DayCopy["scheduled"] }) {
   return (
     <div className={`${panel} p-6`}>
-      <p className="font-medium">周报：第 52 周</p>
-      <p className="mt-1 text-sm text-muted">收件人：陈主任</p>
+      <p className="font-medium">{copy.subject}</p>
+      <p className="mt-1 text-sm text-muted">{copy.to}</p>
       <div className="mt-6 flex items-center justify-between gap-4 rounded-xl bg-sunken px-5 py-4">
         <div>
-          <p className="text-sm text-muted">明天</p>
-          <p className="text-3xl leading-tight font-semibold tabular-nums">08:00</p>
+          <p className="text-sm text-muted">{copy.day}</p>
+          <p className="text-3xl leading-tight font-semibold tabular-nums">{copy.time}</p>
         </div>
         <p className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent">
-          定时发送
+          {copy.button}
         </p>
       </div>
     </div>

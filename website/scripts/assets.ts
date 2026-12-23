@@ -1,6 +1,9 @@
 // Derives the website's images from the app's own artwork in /assets.
 import { cp, mkdir } from "node:fs/promises";
 import sharp from "sharp";
+import { en } from "../src/content/en";
+import { platformLine } from "../src/content/site";
+import { zh } from "../src/content/zh";
 
 const assets = new URL("../../assets/", import.meta.url).pathname;
 const out = new URL("../public/", import.meta.url).pathname;
@@ -45,17 +48,22 @@ const dots = Array.from({ length: 420 }, (_, i) => {
   return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${(1.2 + ((i * 7) % 5) * 0.45).toFixed(2)}" fill="#2563EB" opacity="${(0.25 + t * 0.6).toFixed(2)}"/>`;
 }).join("");
 
-const card = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630">
+const logo = await icon.clone().resize(250).png().toBuffer();
+await Promise.all(
+  Object.entries({ zh, en }).map(([locale, { home }]) => {
+    const { headline } = home;
+    const card = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630">
   <rect width="1200" height="630" fill="#F7F8FA"/>${dots}
   <g font-family="PingFang SC, Hiragino Sans GB, Noto Sans CJK SC, sans-serif">
     <text x="80" y="150" font-size="34" font-weight="600" fill="#17181C">FluxMail</text>
-    <text x="76" y="318" font-size="86" font-weight="600" fill="#17181C">所有邮箱，</text>
-    <text x="76" y="426" font-size="86" font-weight="600" fill="#17181C">一处处理。</text>
-    <text x="80" y="520" font-size="30" fill="#5B5F69">QQ、163、Outlook 和公司邮箱，放在一起收发</text>
+    <text x="76" y="318" font-size="86" font-weight="600" fill="#17181C">${headline[0]}</text>
+    <text x="76" y="426" font-size="86" font-weight="600" fill="#17181C">${headline[1]}</text>
+    <text x="80" y="520" font-size="28" fill="#5B5F69">${platformLine}</text>
   </g>
 </svg>`;
-
-await sharp(Buffer.from(card))
-  .composite([{ input: await icon.clone().resize(250).png().toBuffer(), left: 745, top: 190 }])
-  .png({ palette: true })
-  .toFile(`${out}og.png`);
+    return sharp(Buffer.from(card))
+      .composite([{ input: logo, left: 745, top: 190 }])
+      .png({ palette: true })
+      .toFile(`${out}og-${locale}.png`);
+  }),
+);

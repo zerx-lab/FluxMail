@@ -19,12 +19,22 @@ export default defineConfig(({ mode }) => ({
           nitro({
             preset: "bun",
             // Every page is static except /download, which reads the visitor's system per request.
+            // Addresses without a language are answered per request too, by `src/start.ts`.
             // Nitro renders them, not Start: its pages are compressed and served as files.
             prerender: {
-              routes: ["/", "/robots.txt", "/sitemap.xml", "/llms.txt", "/llms-full.txt"],
+              routes: [
+                "/zh",
+                "/en",
+                "/robots.txt",
+                "/sitemap.xml",
+                "/llms.txt",
+                "/llms-full.txt",
+                "/en/llms.txt",
+                "/en/llms-full.txt",
+              ],
               crawlLinks: true,
               failOnError: true,
-              ignore: ["/download"],
+              ignore: [/\/download$/],
             },
             compressPublicAssets: { gzip: true, brotli: true },
             routeRules: {

@@ -50,6 +50,43 @@
   --on-accent: #0b0f18;
 }
 
+/* The demo window wears the app's own theme (theme.json), not the site's softer one.
+   Its sun and moon buttons set data-mode; until then it follows the system. */
+.app-window {
+  --paper: light-dark(#f5f6f8, #0e0f12);
+  --card: light-dark(#ffffff, #121214);
+  --popover: light-dark(#ffffff, #1b1b1f);
+  --sidebar: light-dark(#f8f9fb, #15161a);
+  --sidebar-ink: light-dark(#42454d, #c0c0c8);
+  --sunken: light-dark(#eef1f6, #222227);
+  --tile: light-dark(#f3f4f7, #1c1c20);
+  --ink: light-dark(#17181c, #f2f2f4);
+  --muted: light-dark(#5b5f69, #aaaab4);
+  --glyph: light-dark(#3c3f46, #d2d2da);
+  --line: light-dark(#17172314, #ffffff19);
+  --field: light-dark(#17172329, #ffffff30);
+  --accent: light-dark(#2563eb, #4d82ff);
+  --on-accent: light-dark(#ffffff, #0b0f18);
+  --danger: light-dark(#bb243b, #ff8592);
+  --caution: light-dark(#a46a21, #ffd6a2);
+  --success: light-dark(#15803d, #4ade80);
+  --star: light-dark(#c77a05, #ffb340);
+  --avatar-ink: light-dark(#2d3046, #f6f5ff);
+  --avatar-sheen: light-dark(#fff6ea8c, #e0e4ff21);
+  --avatar-1: light-dark(#a6e2d2, #18564d);
+  --avatar-2: light-dark(#adc9ff, #2d4b78);
+  --avatar-3: light-dark(#cebbff, #4c3c77);
+  --avatar-4: light-dark(#ffd39d, #69411f);
+  --avatar-5: light-dark(#a7e0f1, #1d506b);
+  --avatar-6: light-dark(#f9bfd3, #69344d);
+  &[data-mode="light"] {
+    color-scheme: light;
+  }
+  &[data-mode="dark"] {
+    color-scheme: dark;
+  }
+}
+
 @theme inline {
   --color-paper: var(--paper);
   --color-card: var(--card);
@@ -61,6 +98,17 @@
   --color-accent-strong: var(--accent-strong);
   --color-on-accent: var(--on-accent);
   --color-wash: var(--wash);
+  /* Set only inside .app-window. */
+  --color-popover: var(--popover);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-ink: var(--sidebar-ink);
+  --color-tile: var(--tile);
+  --color-glyph: var(--glyph);
+  --color-field: var(--field);
+  --color-danger: var(--danger);
+  --color-caution: var(--caution);
+  --color-success: var(--success);
+  --color-star: var(--star);
   --shadow-window: var(--shadow);
 }
 
@@ -158,6 +206,11 @@
     &[data-ready] {
       opacity: 1;
     }
+  }
+
+  .app-avatar {
+    color: var(--avatar-ink);
+    background-image: linear-gradient(145deg, var(--avatar-sheen), transparent);
   }
 
   /* A row folds away and the ones below close the gap. */

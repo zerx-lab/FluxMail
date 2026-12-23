@@ -1,22 +1,24 @@
 import { createFileRoute, Link, notFound } from "@tanstack/react-router";
-import { checkedOn, findProvider } from "~/content/providers";
+import { checkedOn, providerFacts } from "~/content/providers";
+import { copyFor, useCopy } from "~/lib/copy";
 import { pageHead } from "~/lib/head";
+import { languageTag } from "~/lib/locale";
 
 export const Route = createFileRoute("/help/$provider")({
-  loader: ({ params }) => {
-    const provider = findProvider(params.provider);
+  loader: ({ params, context: { locale } }) => {
+    const provider = copyFor(locale).guides.find(({ slug }) => slug === params.provider);
     if (!provider) throw notFound();
-    return provider;
+    return { ...provider, ...providerFacts(provider, locale), sourceName: provider.source };
   },
-  head: ({ loaderData: provider }) => {
+  head: ({ loaderData: provider, match: { context } }) => {
     if (!provider) return {};
     const path = `/help/${provider.slug}`;
     return pageHead({
-      title: `${provider.title}${provider.credential ? `？${provider.credential}获取步骤` : "？"} | FluxMail`,
-      description: provider.answer,
+      locale: context.locale,
+      meta: { title: provider.metaTitle, description: provider.answer },
       path,
       trail: [
-        { name: "帮助", path: "/help" },
+        { name: copyFor(context.locale).help.title, path: "/help" },
         { name: provider.name, path },
       ],
       graph: [
@@ -24,7 +26,7 @@ export const Route = createFileRoute("/help/$provider")({
           "@type": "HowTo",
           name: provider.title,
           description: provider.answer,
-          inLanguage: "zh-CN",
+          inLanguage: languageTag[context.locale],
           step: provider.steps.map(({ title, text }, index) => ({
             "@type": "HowToStep",
             position: index + 1,
@@ -40,11 +42,12 @@ export const Route = createFileRoute("/help/$provider")({
 
 function Guide() {
   const provider = Route.useLoaderData();
+  const { guide, help } = useCopy();
   return (
     <article className="shell max-w-4xl pt-10 pb-28 md:pt-16">
-      <nav aria-label="当前位置" className="text-muted">
+      <nav aria-label={guide.breadcrumb} className="text-muted">
         <Link to="/help" className="hover:text-ink">
-          帮助
+          {help.title}
         </Link>
         <span aria-hidden="true" className="mx-2">
           /
@@ -58,11 +61,11 @@ function Guide() {
         height={56}
         className="mt-10 size-14"
       />
-      <h1 className="mt-6 text-title">{provider.title}？</h1>
+      <h1 className="mt-6 text-title">{provider.title}</h1>
       <p className="mt-6 text-lg leading-8">{provider.answer}</p>
-      <p className="mt-3 text-muted">适用于 {provider.covers}</p>
+      <p className="mt-3 text-muted">{guide.covers(provider.covers)}</p>
 
-      <h2 className="mt-16 text-2xl">操作步骤</h2>
+      <h2 className="mt-16 text-2xl">{guide.steps}</h2>
       <ol className="mt-8">
         {provider.steps.map(({ title, text }, index) => (
           <li key={title} className="group relative flex gap-5 pb-10 last:pb-0">
@@ -86,15 +89,15 @@ function Guide() {
 
       {provider.servers && (
         <>
-          <h2 className="mt-16 text-2xl">服务器设置</h2>
-          <p className="mt-3 text-muted">FluxMail 会自动填好，只有手动设置时才用得到。</p>
+          <h2 className="mt-16 text-2xl">{guide.servers}</h2>
+          <p className="mt-3 text-muted">{guide.serversLead}</p>
           <dl className="mt-6 divide-y divide-line rounded-2xl border border-line bg-card">
             {[
-              ["收信（IMAP）", provider.servers.imap],
-              ["发信（SMTP）", provider.servers.smtp],
+              [guide.imap, provider.servers.imap],
+              [guide.smtp, provider.servers.smtp],
             ].map(([label, value]) => (
               <div key={label} className="flex flex-wrap gap-x-8 gap-y-1 px-6 py-4">
-                <dt className="w-32 text-muted">{label}</dt>
+                <dt className="w-36 text-muted">{label}</dt>
                 <dd className="font-medium break-all">{value}</dd>
               </div>
             ))}
@@ -102,7 +105,7 @@ function Guide() {
         </>
       )}
 
-      <h2 className="mt-16 text-2xl">注意</h2>
+      <h2 className="mt-16 text-2xl">{guide.notes}</h2>
       <ul className="mt-4 list-disc space-y-2 pl-5 text-muted marker:text-accent">
         {provider.notes.map((note) => (
           <li key={note}>{note}</li>
@@ -110,13 +113,13 @@ function Guide() {
       </ul>
 
       <p className="mt-16 border-t border-line pt-6 text-sm text-muted">
-        步骤核对于 <time dateTime={checkedOn}>{checkedOn}</time>，以邮箱服务商的页面为准。参考：
+        {guide.checked} <time dateTime={checkedOn}>{checkedOn}</time> · {guide.source}{" "}
         <a
-          href={provider.source.url}
+          href={provider.source}
           rel="noopener"
           className="text-accent underline underline-offset-4"
         >
-          {provider.source.label}
+          {provider.sourceName}
         </a>
       </p>
     </article>

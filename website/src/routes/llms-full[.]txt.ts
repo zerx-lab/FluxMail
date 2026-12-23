@@ -1,6 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { llmsFull, textResponse } from "~/lib/llms";
+import { llmsFull, localeOfRequest, textResponse } from "~/lib/llms";
 
 export const Route = createFileRoute("/llms-full.txt")({
-  server: { handlers: { GET: () => textResponse(llmsFull()) } },
+  server: {
+    handlers: { GET: ({ request }) => textResponse(llmsFull(localeOfRequest(request))) },
+  },
 });

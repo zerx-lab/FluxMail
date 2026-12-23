@@ -1,26 +1,28 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Closing } from "~/components/closing";
 import { PageTitle } from "~/components/page-title";
-import { featureGroups } from "~/content/features";
+import { copyFor, useCopy } from "~/lib/copy";
 import { pageHead } from "~/lib/head";
 
 export const Route = createFileRoute("/features")({
-  head: () =>
-    pageHead({
-      title: "功能：收信、整理、定时发送和邮件合并 | FluxMail",
-      description:
-        "FluxMail 能把多个邮箱放在一起收信，支持稍后处理、全文搜索、定时发送、邮件模板、邮件合并、通讯录同步，以及 mbox 和 Maildir 导出。",
+  head: ({ match: { context } }) => {
+    const { features } = copyFor(context.locale);
+    return pageHead({
+      locale: context.locale,
+      meta: features.meta,
       path: "/features",
-      trail: [{ name: "功能", path: "/features" }],
-    }),
+      trail: [{ name: features.title, path: "/features" }],
+    });
+  },
   component: Features,
 });
 
 function Features() {
+  const { features } = useCopy();
   return (
     <>
-      <PageTitle title="每天都用得上的功能" lead="收信、整理、发信、保存。按你做事的顺序来看。" />
-      {featureGroups.map(({ id, title, lead, items }) => (
+      <PageTitle title={features.title} lead={features.lead} />
+      {features.groups.map(({ id, title, lead, items }) => (
         <section key={id} id={id} aria-labelledby={`${id}-title`} className="border-t border-line">
           <div className="shell grid gap-10 py-16 md:py-24 lg:grid-cols-[1fr_2fr]">
             <div className="lg:sticky lg:top-28 lg:self-start">

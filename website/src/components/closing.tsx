@@ -1,6 +1,8 @@
+import { useCopy } from "~/lib/copy";
 import { ButtonLink } from "./button-link";
 
 export function Closing() {
+  const { home } = useCopy();
   return (
     <section className="shell flex flex-col items-center py-28 text-center md:py-40">
       <img
@@ -11,12 +13,10 @@ export function Closing() {
         loading="lazy"
         className="reveal size-20 md:size-24"
       />
-      <h2 className="mt-8 text-title">把邮箱都放到一起</h2>
-      <p className="mt-4 max-w-md text-lg text-muted">
-        电脑和手机都能用，换一台设备也是熟悉的界面。
-      </p>
+      <h2 className="mt-8 text-title">{home.closing.title}</h2>
+      <p className="mt-4 max-w-md text-lg text-muted">{home.closing.text}</p>
       <div className="mt-8">
-        <ButtonLink to="/download">获取 FluxMail</ButtonLink>
+        <ButtonLink to="/download">{home.get}</ButtonLink>
       </div>
     </section>
   );

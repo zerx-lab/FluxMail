@@ -1,9 +1,10 @@
 import { Link } from "@tanstack/react-router";
-import { providers } from "~/content/providers";
+import { useCopy } from "~/lib/copy";
 
 const linkClass = "text-muted hover:text-ink";
 
 export function SiteFooter() {
+  const { nav, slogan, guides } = useCopy();
   return (
     <footer className="border-t border-line">
       <div className="shell grid gap-10 py-14 text-[0.9375rem] md:grid-cols-[1.4fr_1fr_2fr]">
@@ -12,32 +13,32 @@ export function SiteFooter() {
             <img src="/logo.svg" alt="" width={28} height={28} loading="lazy" />
             FluxMail
           </p>
-          <p className="mt-3 text-muted">所有邮箱，一处处理。</p>
+          <p className="mt-3 text-muted">{slogan}</p>
         </div>
-        <nav aria-label="产品">
-          <p className="font-medium">产品</p>
+        <nav aria-label={nav.product}>
+          <p className="font-medium">{nav.product}</p>
           <ul className="mt-3 space-y-2">
             <li>
               <Link to="/features" className={linkClass}>
-                功能
+                {nav.features}
               </Link>
             </li>
             <li>
               <Link to="/security" className={linkClass}>
-                隐私与安全
+                {nav.security}
               </Link>
             </li>
             <li>
               <Link to="/download" className={linkClass}>
-                下载
+                {nav.download}
               </Link>
             </li>
           </ul>
         </nav>
-        <nav aria-label="添加邮箱">
-          <p className="font-medium">添加邮箱</p>
+        <nav aria-label={nav.addMailbox}>
+          <p className="font-medium">{nav.addMailbox}</p>
           <ul className="mt-3 grid grid-cols-2 gap-x-6 gap-y-2">
-            {providers.map(({ slug, name }) => (
+            {guides.map(({ slug, name }) => (
               <li key={slug}>
                 <Link to="/help/$provider" params={{ provider: slug }} className={linkClass}>
                   {name}
@@ -47,9 +48,7 @@ export function SiteFooter() {
           </ul>
         </nav>
       </div>
-      <p className="shell pb-10 text-sm text-muted">
-        © FluxMail。文中提到的邮箱名称和标志归各自所有者所有。
-      </p>
+      <p className="shell pb-10 text-sm text-muted">© FluxMail · {nav.trademarks}</p>
     </footer>
   );
 }
