@@ -1,0 +1,56 @@
+[package]
+name = "fluxmail-host"
+description = "Assembles FluxMail's mail engine with the native services of this machine, for every program that hosts one"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency: the app and the MCP server share this crate.
+[dependencies]
+fluxmail-autoconfig.workspace = true
+fluxmail-carddav.workspace = true
+fluxmail-crypto.workspace = true
+fluxmail-engine.workspace = true
+fluxmail-gmail.workspace = true
+fluxmail-graph.workspace = true
+fluxmail-imap.workspace = true
+fluxmail-jmap.workspace = true
+fluxmail-ldap.workspace = true
+fluxmail-mailauth.workspace = true
+fluxmail-net.workspace = true
+fluxmail-oauth.workspace = true
+fluxmail-pop3.workspace = true
+fluxmail-proto.workspace = true
+fluxmail-sieve.workspace = true
+fluxmail-smtp.workspace = true
+fluxmail-store-sqlite.workspace = true
+fluxmail-translate.workspace = true
+keyring-core = "1.1"
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+url = "2.5"
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["pem"] }
+rustls.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["protected"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2"
+
+[lints]
+workspace = true

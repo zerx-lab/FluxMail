@@ -88,7 +88,7 @@ impl Authorizer for NativeAuthorizer {
 fn load_clients() -> OAuthClients {
     let local_file = cfg!(debug_assertions).then_some(Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/oauth.local.json"
+        "/../../oauth.local.json"
     )));
     load_from(env::var(CLIENTS_ENV), EMBEDDED_CLIENTS, local_file)
 }

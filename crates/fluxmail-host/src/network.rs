@@ -148,7 +148,7 @@ impl EngineNetwork for SharedNetwork {
 
 /// The authorities `pem` holds, read as the engine reads them when they are
 /// added, so that a person can judge them before that.
-pub(crate) fn read_certificates(pem: &str) -> Result<Vec<CertificateInfo>, String> {
+pub fn read_certificates(pem: &str) -> Result<Vec<CertificateInfo>, String> {
     Ok(authorities(pem)?
         .into_iter()
         .map(|authority| authority.info)

@@ -14,27 +14,9 @@ use fluxmail_proto::{Command, Event, Failure, Query, Response};
 mod local;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod files;
-
+pub(crate) use fluxmail_host::{read_certificates, read_smime_authorities};
 #[cfg(not(target_arch = "wasm32"))]
-mod certificates;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod keychain;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod network;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod oauth;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod unsubscribe;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use local::{open_default, open_ephemeral, read_smime_authorities};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use network::read_certificates;
+pub(crate) use local::{open_default, open_ephemeral};
 
 #[cfg(target_arch = "wasm32")]
 compile_error!(

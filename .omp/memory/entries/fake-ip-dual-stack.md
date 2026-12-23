@@ -2,7 +2,7 @@
 id: fake-ip-dual-stack
 kind: gotcha
 summary: 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
-anchors: [src/backend/unsubscribe.rs, src/backend/certificates.rs]
+anchors: [crates/fluxmail-host/src/unsubscribe.rs, crates/fluxmail-host/src/certificates.rs]
 verified: 2026-12-19
 ---
 结论：本机系统解析 github.com 得到 `198.18.0.233` 和 `2001:2::e0`,两者都是基准测试段,`is_public_ip` 拒绝。`is_fake_ip` 必须同时认这两个段，再用 DoH 拿真实地址并锁定拨号。

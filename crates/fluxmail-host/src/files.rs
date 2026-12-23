@@ -1,4 +1,4 @@
-//! The native app's file system for the engine's exports and Maildir
+//! This machine's file system for the engine's exports and Maildir
 //! imports.
 
 use std::fs::{self, File, OpenOptions};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{FileEntry, FileError, FileErrorKind, FileWriter, Files};
 
-/// Files of the machine the app runs on.
+/// Files of the machine the program runs on.
 pub(crate) struct NativeFiles;
 
 fn error(error: io::Error) -> FileError {
