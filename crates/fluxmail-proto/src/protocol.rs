@@ -50,6 +50,33 @@ pub enum Query {
     },
     /// Every account's folders, by account in the order they were added.
     Mailboxes,
+    /// Populate missing metadata only. Pass `next` as `before` even when no
+    /// files were found; no network lookups are performed by AttachmentResults.
+    RefreshAttachmentIndex {
+        account: Option<AccountId>,
+        before: Option<MessageId>,
+        limit: u32,
+        #[serde(default)]
+        cached_only: Vec<AccountId>,
+    },
+    /// A page of complete groups in a stable order. Restart at zero if the
+    /// revision differs from the preceding page.
+    AttachmentResults {
+        filter: crate::AttachmentFilter,
+        offset: u32,
+        limit: u32,
+    },
+    /// Scan up to `limit` possible attachment-bearing messages in Everything,
+    /// optionally restricted to one account. Continue with the page's `next`.
+    AttachmentPage {
+        account: Option<AccountId>,
+        before: Option<MessageId>,
+        limit: u32,
+        /// Carry the previous page's failures. An explicit refresh starts
+        /// with an empty list so a recovered account can be queried again.
+        #[serde(default)]
+        cached_only: Vec<AccountId>,
+    },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
     /// when given (the last message of the previous page).
     Messages {
@@ -161,6 +188,13 @@ pub enum Query {
         message: MessageId,
         part: PartId,
         #[serde(default)]
+        range: Option<(u64, u64)>,
+    },
+    /// Like `Attachment`, but reject reused part numbers after a source change.
+    IndexedAttachment {
+        message: MessageId,
+        generation: u64,
+        part: PartId,
         range: Option<(u64, u64)>,
     },
     /// Messages matching a search, newest first, with what asking the
@@ -464,6 +498,9 @@ pub enum Response {
     ServerCertificate(Vec<CertificateInfo>),
     Mailboxes(Vec<Mailbox>),
     Messages(Vec<MessageSummary>),
+    AttachmentPage(crate::AttachmentPage),
+    RefreshAttachmentIndex(crate::AttachmentProgress),
+    AttachmentResults(crate::AttachmentResults),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),
@@ -480,6 +517,7 @@ pub enum Response {
     SiteIcons(Vec<DomainIcon>),
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
+    IndexedAttachment(Bytes),
     Search(SearchResult),
     Correspondence(crate::CorrespondencePage),
     CorrespondenceStats(Vec<crate::CorrespondenceStats>),
@@ -1656,6 +1694,8 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    /// The visible attachment sources or their cached sizes have changed.
+    AttachmentIndexChanged,
     AccountAdded(Account),
     /// The account's fields changed; replaces it.
     AccountUpdated(Account),
@@ -3919,6 +3959,36 @@ mod tests {
     fn the_revoked_status_and_directory_origin_round_trip() {
         round_trip(&SignatureStatus::Revoked);
         round_trip(&KeyOrigin::Directory);
+    }
+
+    #[test]
+    fn attachment_catalog_round_trips() {
+        round_trip(&Query::AttachmentResults {
+            filter: crate::AttachmentFilter {
+                query: "成本 budget".into(),
+                dates: Some((-1, 1)),
+                sent: Some(false),
+                sort: crate::AttachmentOrder::Smallest,
+                kind: crate::AttachmentCategory::Document,
+                ..Default::default()
+            },
+            offset: 100,
+            limit: 10,
+        });
+        round_trip(&Query::RefreshAttachmentIndex {
+            account: None,
+            before: None,
+            limit: 50,
+            cached_only: vec![AccountId::new(1)],
+        });
+        round_trip(&Response::AttachmentResults(crate::AttachmentResults {
+            revision: 42,
+            next: Some(50),
+            total: 77,
+            incomplete: 2,
+            groups: Vec::new(),
+        }));
+        round_trip(&Event::AttachmentIndexChanged);
     }
 
     #[test]

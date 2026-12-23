@@ -614,6 +614,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ANSWERED_RECEIPTS_STEP,
     PARKED_MESSAGES_STEP,
     CATEGORY_STEP,
+    include_str!("migrate/attachment_index.sql"),
 ];
 
 /// Schema step of switching mailboxes: `accounts.opened_mailbox` names the

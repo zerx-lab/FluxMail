@@ -68,6 +68,13 @@ pub(crate) type Listen = fn(&Ctx<'_>, &IdleStop) -> Result<(), Error>;
 /// variant is answered with the [`Reply`] of the same name.
 #[derive(Debug)]
 pub(crate) enum Request {
+    /// Cache IMAP metadata only and reply with `Done`. Never fetch a body,
+    /// header or file as a fallback, or overwrite a newer source.
+    Structure {
+        id: MessageId,
+        location: MessageLocation,
+        generation: u64,
+    },
     /// A message's content. The driver keeps what it downloads: the whole
     /// message ([`BodyState::Complete`](crate::BodyState)) or, for one with
     /// heavy attachments, its text ([`BodyState::Partial`](crate::BodyState)).
@@ -665,7 +672,8 @@ pub(crate) fn stored_reply(
             };
             Ok(whole.map(|whole| Reply::Range(cut(whole, *offset, *length))))
         }
-        Request::Older { .. }
+        Request::Structure { .. }
+        | Request::Older { .. }
         | Request::Search { .. }
         | Request::Quota
         | Request::QuotaRoots

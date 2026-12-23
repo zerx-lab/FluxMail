@@ -332,6 +332,54 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// As `messages` for Everything, optionally in one account, excluding
+    /// negative hints unless a cached structure can correct an older IMAP
+    /// classification. Filter before limiting.
+    fn attachment_candidates(
+        &self,
+        account: Option<AccountId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Only unindexed candidates, in the same order as `attachment_candidates`.
+    /// Each token identifies the exact source to which a parse belongs.
+    fn attachment_pending(
+        &self,
+        account: Option<AccountId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<Vec<(MessageSummary, u64)>, StorageError>;
+
+    fn attachment_generation(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
+
+    /// Atomically publish a parse if its source still exists and is unchanged.
+    /// An empty successful parse is distinct from a transient failure.
+    /// True also means this generation was already published by another scan;
+    /// in that case the first result is retained without writing again.
+    fn index_attachments(
+        &mut self,
+        message: &MessageSummary,
+        generation: u64,
+        files: &[fluxmail_proto::Attachment],
+        incomplete: bool,
+    ) -> Result<bool, StorageError>;
+
+    fn attachment_results(
+        &self,
+        filter: &fluxmail_proto::AttachmentFilter,
+        offset: u32,
+        limit: u32,
+    ) -> Result<fluxmail_proto::AttachmentResults, StorageError>;
+
+    /// Source changes only. Filling a derived entry changes the result
+    /// revision but must not start another indexing pass.
+    fn attachment_revision(&self) -> Result<u64, StorageError>;
+
+    /// Metadata probes must not transfer attachment or message bytes.
+    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError>;
+    fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
+
     /// Up to `limit` messages of `account` with id greater than `after`,
     /// oldest first. Drafts (message flag or folder) and messages in junk,
     /// trash, scheduled and memo folders are left out.
@@ -807,6 +855,9 @@ pub trait Storage: Send {
         id: MessageId,
         structure: Vec<u8>,
     ) -> Result<bool, StorageError>;
+
+    /// Decoded byte lengths by cached part id, without reading the payloads.
+    fn cached_parts(&self, id: MessageId) -> Result<HashMap<PartId, u64>, StorageError>;
 
     /// A cached part of the message, decoded.
     fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError>;

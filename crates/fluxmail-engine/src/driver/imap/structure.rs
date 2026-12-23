@@ -95,7 +95,7 @@ pub(crate) fn find<'a>(root: &'a BodyPart, section: &str) -> Option<&'a BodyPart
 /// The structure the parser reads. The parts named by `decoded` are the
 /// ones whose content will be handed over already decoded: their transfer
 /// encoding is dropped so it is not undone twice.
-pub(super) fn structure(root: &BodyPart, decoded: &dyn Fn(&str) -> bool) -> Structure {
+pub(crate) fn structure(root: &BodyPart, decoded: &dyn Fn(&str) -> bool) -> Structure {
     let (media_type, subtype) = root
         .mime_type
         .split_once('/')

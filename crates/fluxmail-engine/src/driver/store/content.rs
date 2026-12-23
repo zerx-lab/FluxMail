@@ -10,8 +10,10 @@ use super::{
     throttled, unsupported, usable,
 };
 use crate::driver::text_of;
-use crate::shared::Ctx;
-use crate::{BodyState, Error, MessageLocation, RemoteItem, StoreSession, ThreadLinks, parse};
+use crate::shared::{Ctx, Locked};
+use crate::{
+    BodyState, Error, MessageLocation, MessageText, RemoteItem, StoreSession, ThreadLinks, parse,
+};
 
 pub(super) fn answer(
     session: &mut dyn StoreSession,
@@ -19,6 +21,7 @@ pub(super) fn answer(
     request: &Request,
 ) -> Result<Reply, Error> {
     match request {
+        Request::Structure { .. } => Err(unsupported("only IMAP serves BODYSTRUCTURE")),
         Request::Body { id, location } => body(session, ctx, *id, location),
         Request::Source { id, location } => {
             let raw = download(session, *id, location)?;
@@ -26,16 +29,14 @@ pub(super) fn answer(
             save(ctx, *id, raw.clone(), &body)?;
             Ok(Reply::Source(raw))
         }
-        Request::Part { id, location, part } => {
-            part_bytes(session, ctx, *id, location, part).map(Reply::Part)
-        }
+        Request::Part { id, location, part } => part_reply(session, ctx, *id, location, part, None),
         Request::PartRange {
             id,
             location,
             part,
             offset,
             length,
-        } => part_range(session, ctx, *id, location, part, (*offset, *length)),
+        } => part_reply(session, ctx, *id, location, part, Some((*offset, *length))),
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count)?;
             Ok(Reply::Done)
@@ -188,14 +189,22 @@ fn save(
     // Preserve raw MIME for cryptographic verification and use MIME section
     // numbers for the attachments the parser advertises.
     let text = text_of(body);
-    let mut storage = ctx.lock()?;
+    save_locked(&mut ctx.lock()?, id, raw, &text)
+}
+
+fn save_locked(
+    storage: &mut Locked<'_>,
+    id: MessageId,
+    raw: Vec<u8>,
+    text: &MessageText,
+) -> Result<(), Error> {
     storage
         .set_message_body(id, raw, text.preview.clone())?
         .ok_or(Error::MessageGone(id))?;
     let summary = storage
-        .set_message_text(id, &text)?
+        .set_message_text(id, text)?
         .ok_or(Error::MessageGone(id))?;
-    announce_upserts(&storage, vec![summary]);
+    announce_upserts(storage, vec![summary]);
     Ok(())
 }
 
@@ -210,93 +219,73 @@ fn is_mime_section(part: &PartId) -> bool {
             .all(|node| node.parse::<usize>().is_ok_and(|number| number > 0))
 }
 
-enum LocalPart {
-    Remote,
-    Cached(Vec<u8>),
-    DownloadMime,
-}
-
-fn classify_part(ctx: &Ctx<'_>, id: MessageId, part: &PartId) -> Result<LocalPart, Error> {
-    if !is_mime_section(part) {
-        return Ok(LocalPart::Remote);
-    }
-    let storage = ctx.lock()?;
-    if let Some(raw) = storage.message_body(id)? {
-        return Ok(LocalPart::Cached(raw));
-    }
-    if storage.body_state(id)? == Some(BodyState::Partial) {
-        return Ok(LocalPart::Remote);
-    }
-    Ok(LocalPart::DownloadMime)
-}
-
-/// The bytes `range` (offset, length) of a part: cut by the server when it
-/// can and the part is not a local MIME section, else the whole part, which
-/// the caller cuts.
-fn part_range(
+/// A range is cut remotely where possible; otherwise the caller cuts
+/// the returned whole part. Only full downloads populate the part cache.
+fn part_reply(
     session: &mut dyn StoreSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
     part: &PartId,
-    range: (u64, u64),
+    range: Option<(u64, u64)>,
 ) -> Result<Reply, Error> {
-    if !session.features().part_ranges {
-        return part_bytes(session, ctx, id, location, part).map(Reply::Part);
-    }
-    match classify_part(ctx, id, part)? {
-        LocalPart::Remote => {
-            let (offset, length) = range;
-            session
-                .fetch_part_range(remote(id, location)?, &part.0, offset, length)?
+    let missing = || protocol(format!("message {id} has no part {}", part.0));
+    let (download_mime, generation) = {
+        let storage = ctx.lock()?;
+        let download_mime = if is_mime_section(part) {
+            if let Some(raw) = storage.message_body(id)? {
+                drop(storage);
+                return parse::part(&raw, part).map(Reply::Part).ok_or_else(missing);
+            }
+            storage.body_state(id)? != Some(BodyState::Partial)
+        } else {
+            false
+        };
+        (
+            download_mime,
+            storage
+                .attachment_generation(id)?
+                .ok_or(Error::MessageGone(id))?,
+        )
+    };
+
+    let (bytes, body) = if download_mime {
+        let raw = download(session, id, location)?;
+        let data = parse::part(&raw, part).ok_or_else(missing)?;
+        let text = text_of(&parse::body(id, &raw));
+        (data, Some((raw, text)))
+    } else {
+        let remote = remote(id, location)?;
+        if let Some((offset, length)) = range
+            && session.features().part_ranges
+        {
+            return session
+                .fetch_part_range(remote, &part.0, offset, length)?
                 .map(Reply::Range)
-                .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))
+                .ok_or_else(missing);
         }
-        LocalPart::Cached(raw) => parse::part(&raw, part)
-            .map(Reply::Part)
-            .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0))),
-        LocalPart::DownloadMime => {
-            download_mime_part(session, ctx, id, location, part).map(Reply::Part)
-        }
-    }
-}
+        (
+            session.fetch_part(remote, &part.0)?.ok_or_else(missing)?,
+            None,
+        )
+    };
 
-fn part_bytes(
-    session: &mut dyn StoreSession,
-    ctx: &Ctx<'_>,
-    id: MessageId,
-    location: &MessageLocation,
-    part: &PartId,
-) -> Result<Vec<u8>, Error> {
-    match classify_part(ctx, id, part)? {
-        LocalPart::Cached(raw) => parse::part(&raw, part)
-            .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0))),
-        LocalPart::DownloadMime => download_mime_part(session, ctx, id, location, part),
-        LocalPart::Remote => {
-            let bytes = session
-                .fetch_part(remote(id, location)?, &part.0)?
-                .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
-            let mut storage = ctx.lock()?;
-            storage.set_message_part(id, part, bytes.clone())?;
-            storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
-            Ok(bytes)
-        }
+    let mut storage = ctx.lock()?;
+    if storage.attachment_generation(id)? != Some(generation) {
+        return Err(Error::MessageGone(id));
     }
-}
-
-fn download_mime_part(
-    session: &mut dyn StoreSession,
-    ctx: &Ctx<'_>,
-    id: MessageId,
-    location: &MessageLocation,
-    part: &PartId,
-) -> Result<Vec<u8>, Error> {
-    let raw = download(session, id, location)?;
-    let body = parse::body(id, &raw);
-    let data = parse::part(&raw, part)
-        .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
-    save(ctx, id, raw, &body)?;
-    Ok(data)
+    let cache = if let Some((raw, text)) = body {
+        let cache = range.is_none() && raw.len() >= 1024 * 1024;
+        save_locked(&mut storage, id, raw, &text)?;
+        cache
+    } else {
+        true
+    };
+    if cache {
+        storage.set_message_part(id, part, bytes.clone())?;
+        storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
+    }
+    Ok(Reply::Part(bytes))
 }
 
 fn older(

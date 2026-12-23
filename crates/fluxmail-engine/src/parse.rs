@@ -430,6 +430,37 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
     }
 }
 
+/// Cataloging never opens cryptographic envelopes or expands TNEF streams.
+/// Use the reader's numbering, encoded-file extraction and HTML CID rules,
+/// without running any of the engine's reader side effects.
+pub(crate) fn catalog_files(id: MessageId, raw: &[u8]) -> Option<Vec<Attachment>> {
+    let message = PARSER.parse(raw)?;
+    if opaque_part(message.root().root_part()) {
+        return None;
+    }
+    let body = assemble(id, Some(&message), &message, true);
+    (!inline_openpgp(&body)).then_some(body.attachments)
+}
+
+pub(crate) fn catalog_from_structure(
+    id: MessageId,
+    structure: &Structure,
+) -> Option<Vec<Attachment>> {
+    let mut files = catalog_files(id, &skeleton(structure, &|_| None))?;
+    for file in &mut files {
+        file.location = AttachmentLocation::Remote;
+        file.size = structure.find(&file.part.0)?.decoded_size();
+    }
+    Some(files)
+}
+
+fn opaque_part(part: MessagePart<'_>) -> bool {
+    let mime = mime_type(&part);
+    is_protected_mime_type(&mime)
+        || tnef::is_tnef_part(&mime, part.attachment_name())
+        || (part.is_multipart() && part.children().any(opaque_part))
+}
+
 /// The address a message says abuse is reported to (`X-Report-Abuse`,
 /// `X-Report-Abuse-To`, `Abuse-Reports-To`, `List-Abuse`); `None` when it
 /// names none.
@@ -599,7 +630,13 @@ impl Structure {
             level = if selected.is_multipart() {
                 &selected.children
             } else if selected.is_message() {
-                selected.children.first()?.entities()
+                // An IMAP server may describe the attachment but omit its
+                // embedded body. Only a deeper section needs that body.
+                selected
+                    .children
+                    .first()
+                    .map(Self::entities)
+                    .unwrap_or_default()
             } else {
                 &[]
             };

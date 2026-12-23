@@ -1,4 +1,7 @@
-use fluxmail_proto::{EmailAddress, MessageFlags, MessageId};
+use fluxmail_proto::{
+    Attachment, AttachmentCategory, AttachmentFilter, AttachmentLocation, AttachmentOrder,
+    EmailAddress, MessageFlags, MessageId,
+};
 
 use super::{
     AccountId, MailboxId, MailboxRole, MemoryStorage, MessageScope, MessageText, NewAccount,
@@ -18,6 +21,244 @@ fn account(storage: &mut MemoryStorage, address: &str) -> AccountId {
 
 fn inbox(storage: &MemoryStorage, account: AccountId) -> MailboxId {
     storage.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1)
+}
+
+fn file(part: &str, name: &str, size: u64) -> Attachment {
+    Attachment {
+        part: PartId(part.into()),
+        name: Some(name.into()),
+        mime_type: "application/octet-stream".into(),
+        size,
+        content_id: None,
+        inline: false,
+        location: AttachmentLocation::Remote,
+    }
+}
+
+#[test]
+fn attachment_tokens_follow_even_hidden_sources_and_reject_replaced_parses() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let mailbox = inbox(&store, owner);
+    let message = store.seed_message(mailbox, 1, "subject", 10);
+    let id = message.id;
+    let first = store.attachment_generation(id).unwrap().unwrap();
+    store.set_snoozed(&[id], Some(20)).unwrap();
+    assert!(store.attachment_pending(None, None, 1).unwrap().is_empty());
+    let hidden = store.attachment_generation(id).unwrap().unwrap();
+    assert!(
+        !store
+            .index_attachments(&message, hidden, &[], false)
+            .unwrap()
+    );
+    store.set_snoozed(&[id], None).unwrap();
+    assert!(
+        !store
+            .index_attachments(&message, first, &[], false)
+            .unwrap()
+    );
+
+    let (_, token) = store.attachment_pending(None, None, 1).unwrap().remove(0);
+    let source = store.attachment_revision().unwrap();
+    let filter = AttachmentFilter::default();
+    let before = store.attachment_results(&filter, 0, 1).unwrap();
+    assert!(store.index_attachments(&message, token, &[], true).unwrap());
+    let published = store.attachment_results(&filter, 0, 1).unwrap();
+    assert!(
+        store
+            .index_attachments(&message, token, &[], false)
+            .unwrap()
+    );
+    assert_eq!(store.attachment_results(&filter, 0, 1).unwrap(), published);
+    assert!(store.attachment_pending(None, None, 1).unwrap().is_empty());
+    let after = store.attachment_results(&filter, 0, 1).unwrap();
+    assert_eq!(after.incomplete, 1);
+    assert!(after.revision > before.revision);
+    store
+        .set_flags(
+            &[(
+                id,
+                MessageFlags {
+                    seen: true,
+                    flagged: true,
+                    ..message.flags
+                },
+            )],
+            false,
+        )
+        .unwrap();
+    assert_eq!(source, store.attachment_revision().unwrap());
+
+    store
+        .set_message_body(id, vec![0; 4], String::new())
+        .unwrap();
+    assert_eq!(store.body_len(id).unwrap(), Some(4));
+    assert_eq!(
+        store.attachment_results(&filter, 0, 1).unwrap().incomplete,
+        0
+    );
+    let (_, raw) = store.attachment_pending(None, None, 1).unwrap().remove(0);
+    assert_ne!(token, raw);
+    store.set_message_structure(id, vec![2]).unwrap();
+    assert!(!store.index_attachments(&message, raw, &[], false).unwrap());
+    let current = store.attachment_generation(id).unwrap().unwrap();
+    store.delete_account(owner).unwrap();
+    assert!(
+        !store
+            .index_attachments(&message, current, &[], false)
+            .unwrap()
+    );
+    assert_eq!(store.attachment_generation(id).unwrap(), None);
+    assert_eq!(store.body_len(id).unwrap(), None);
+}
+
+#[test]
+fn attachment_contact_matches_contextual_lowercase() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let folder = inbox(&store, owner);
+    let message = store
+        .insert_messages(
+            folder,
+            vec![NewMessage {
+                uid: 1,
+                from: Some(person(Some("ΟΣ"), "contact@example.com")),
+                has_attachments: Some(true),
+                ..Default::default()
+            }],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    let generation = store.attachment_generation(message.id).unwrap().unwrap();
+    assert!(
+        store
+            .index_attachments(&message, generation, &[file("1", "x.pdf", 4)], false)
+            .unwrap()
+    );
+    let filter = AttachmentFilter {
+        query: "ΟΣ".into(),
+        ..Default::default()
+    };
+    assert_eq!(store.attachment_results(&filter, 0, 1).unwrap().total, 1);
+}
+
+#[test]
+fn attachment_results_page_matching_siblings_by_live_cache_size() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let sent = store.seed_mailbox(owner, "Sent", MailboxRole::Sent, 1);
+    let a = store.seed_message(sent, 1, "RÉSUMÉ", 10);
+    let b = store.seed_message(sent, 2, "résumé", 10);
+    let (_, token_b) = store.attachment_pending(None, None, 1).unwrap().remove(0);
+    let mut local = file("1", "100%.pdf", 5);
+    local.location = AttachmentLocation::LocalMessage;
+    assert!(
+        store
+            .index_attachments(&b, token_b, &[local], false)
+            .unwrap()
+    );
+    let (_, token_a) = store
+        .attachment_pending(None, Some(b.id), 1)
+        .unwrap()
+        .remove(0);
+    let files = [
+        file("1", "100%.pdf", 3),
+        file("2", "photo.png", 99),
+        file("3", "100%.txt", 1),
+    ];
+    assert!(store.index_attachments(&a, token_a, &files, true).unwrap());
+    let filter = AttachmentFilter {
+        account: Some(owner),
+        kind: AttachmentCategory::Document,
+        dates: Some((10, 10)),
+        query: "résumé 100%".into(),
+        sent: Some(true),
+        sort: AttachmentOrder::Largest,
+    };
+    let first = store.attachment_results(&filter, 0, 1).unwrap();
+    assert_eq!((first.total, first.next), (3, Some(1)));
+    let group = first.groups.first().unwrap();
+    assert!(group.sent);
+    assert_eq!(group.group.message.id, b.id);
+    assert_eq!(
+        group.group.attachments.first().unwrap().location,
+        AttachmentLocation::LocalMessage
+    );
+    let second = store.attachment_results(&filter, 1, 1).unwrap();
+    assert_eq!(second.next, None);
+    let group = second.groups.first().unwrap();
+    assert_eq!(group.group.attachments, files);
+    let part = PartId("1".into());
+    assert_eq!(group.matched, [part.clone(), PartId("3".into())]);
+
+    store.set_message_part(a.id, &part, vec![0; 5]).unwrap();
+    assert!(store.part_cached(a.id, &part).unwrap());
+    let cached = store.attachment_results(&filter, 0, 1).unwrap();
+    assert!(cached.revision > first.revision);
+    let group = cached.groups.first().unwrap();
+    assert_eq!(group.group.message.id, a.id);
+    let cached_file = group.group.attachments.first().unwrap();
+    assert_eq!(
+        (cached_file.location, cached_file.size),
+        (AttachmentLocation::Cached, 5)
+    );
+    store.prune_parts(0).unwrap();
+    assert!(!store.part_cached(a.id, &part).unwrap());
+    assert_eq!(store.attachment_generation(a.id).unwrap(), Some(token_a));
+    assert_eq!(
+        store.attachment_results(&filter, 1, 1).unwrap().groups,
+        second.groups
+    );
+    let split = AttachmentFilter {
+        query: "photo 100%".into(),
+        kind: AttachmentCategory::All,
+        ..filter
+    };
+    let empty = store.attachment_results(&split, 0, 1).unwrap();
+    assert_eq!((empty.total, empty.incomplete), (0, 1));
+}
+
+#[test]
+fn hidden_copy_does_not_mask_all_mail_and_old_negative_hints_can_be_corrected() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let inbox = inbox(&store, owner);
+    let all = store.seed_mailbox(owner, "All", MailboxRole::All, 1);
+    let insert = |store: &mut MemoryStorage, mailbox, hint| {
+        store
+            .insert_messages(
+                mailbox,
+                vec![NewMessage {
+                    uid: 1,
+                    remote_id: Some("same".into()),
+                    has_attachments: Some(hint),
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap()
+            .added
+            .remove(0)
+    };
+    let alternate = insert(&mut store, all, true);
+    let primary = insert(&mut store, inbox, false);
+    assert!(store.attachment_pending(None, None, 1).unwrap().is_empty());
+    store.set_message_structure(primary.id, vec![1]).unwrap();
+    let (candidate, _) = store.attachment_pending(None, None, 1).unwrap().remove(0);
+    assert_eq!(candidate.id, primary.id);
+    store.set_snoozed(&[primary.id], Some(5)).unwrap();
+    let (candidate, token) = store.attachment_pending(None, None, 1).unwrap().remove(0);
+    assert_eq!(candidate.id, alternate.id);
+    assert!(
+        store
+            .index_attachments(&alternate, token, &[file("1", "saved.txt", 1)], false)
+            .unwrap()
+    );
+    store.set_snoozed(&[primary.id], None).unwrap();
+    let filter = AttachmentFilter::default();
+    assert_eq!(store.attachment_results(&filter, 0, 1).unwrap().total, 0);
+    store.delete_mailbox(inbox).unwrap();
+    assert_eq!(store.attachment_results(&filter, 0, 1).unwrap().total, 1);
 }
 
 #[test]
