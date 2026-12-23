@@ -78,6 +78,7 @@ Undo send, send later (held by the server when it can), templates, signatures an
 
 ### Organized inbox
 Conversations, full-text search, saved searches and a local junk filter that learns from you. Pin, set aside or mute mail, screen new senders, group by category, sender or domain, and choose who may notify you.
+Search Attachment Center by filename, contact or subject. Previously indexed attachments remain searchable offline. Refresh to retry missing details. Expand related files from the same message, preview them together, open the original email or save a selection on desktop. Large selections of files that require confirmation are reviewed in batches.
 
 </td>
 </tr>
