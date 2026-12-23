@@ -1,0 +1,38 @@
+[package]
+name = "fluxmail-mcp"
+description = "An MCP server over FluxMail's mail engine: reads, searches and sends mail for AI agents, apart from the app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency. The async runtime serves the MCP transport only; the
+# engine blocks, so its calls run on blocking threads.
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-host.workspace = true
+fluxmail-proto.workspace = true
+async-channel.workspace = true
+base64.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+dirs = "7"
+env_logger = "0.11"
+form_urlencoded = "1.2"
+getrandom.workspace = true
+httparse = "1.10"
+jiff = { workspace = true, features = ["tz-system"] }
+log.workspace = true
+open = "5.4"
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
+rpassword = "7.5"
+schemars = "1"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+fluxmail-store-sqlite.workspace = true
+rmcp = { version = "3.17", default-features = false, features = ["client"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
