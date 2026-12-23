@@ -12,7 +12,9 @@ crates/fluxmail-store-sqlite  SeaORM(sea-orm-sync)实现的 Storage:只增迁移
 crates/fluxmail-imap   IMAP 实现的 Connector(TLS / STARTTLS)
 crates/fluxmail-autoconfig  服务器设置发现(内置预设 + Mozilla autoconfig)
 
-src/backend/   Backend trait(协议级,与传输无关)+ LocalBackend(进程内引擎)+ Keychain(系统钥匙串里的账户密码)
+crates/fluxmail-host   用本机服务(SQLite、系统钥匙串、网络、文件)组装 Engine,供 App 与 fluxmail-mcp 共用
+
+src/backend/   Backend trait(协议级,与传输无关)+ LocalBackend(进程内引擎)
 src/store/     Store:唯一的共享状态所有者(signal 私有);Preferences:外观与语言偏好;ColumnLayout:桌面分栏宽度(均存本机 NSH storage)
 src/ui/        令牌、主题分层、标题栏、窗口玻璃、工作台外壳(标签条、活动栏)与带样式的控件(nsh_base 行为 + theme() 颜色)
 src/pages/     页面:桌面工作台(邮件 / 联系人 / 设置标签)、邮件分栏、欢迎、设置(账户 / 外观分区)、添加账户对话框;只用 ui 控件,只经 Store / Preferences 读写

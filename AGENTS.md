@@ -14,7 +14,7 @@ UI 页面 (src/pages) ─▶ store (src/store,私有 signal) ─▶ dyn Backend 
                                                          ├─ LocalBackend(原生):进程内 Arc<Engine>,调用经 nsh `blocking`
                                                          └─ 远程后端(未实现):WebSocket 传同一套 proto 枚举
 Engine (crates/fluxmail-engine) ─┬▶ dyn Storage   ─▶ SqliteStorage (crates/fluxmail-store-sqlite)
-                                 ├▶ dyn Secrets   ─▶ Keychain (src/backend/keychain.rs,系统钥匙串)
+                                 ├▶ dyn Secrets   ─▶ Keychain (crates/fluxmail-host/src/keychain.rs,系统钥匙串)
                                  ├▶ 账户驱动：IMAP、POP3、JMAP、Gmail REST 或 Microsoft Graph
                                  └▶ 宿主服务：SMTP、ManageSieve、OAuth、加密、退订、服务器发现与文件读写(`Files`,导出/导入/备份)
 每个已配置账户有独立 worker。worker 通过 Driver 同步，轮次间处理正文、附件和搜索请求。支持推送的驱动可开启独立监听连接。
@@ -35,7 +35,9 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-autoconfig`|服务商预设、Mozilla autoconfig 与 ISPDB、JMAP 探测、DNS SRV/MX 和 Microsoft Autodiscover|验证端点与传输安全，区分密码与 OAuth 登录|
 |`crates/fluxmail-mailauth`|DKIM 验证与签名、SPF(RFC 7208)、DMARC、ARC、BIMI 与 Authentication-Results 信任判定|DNS 经注入的解析器;只信任接收方自己的 Authentication-Results|
 |`crates/fluxmail-ldap`|最小 LDAPv3 客户端(BER、简单 bind 与 SASL EXTERNAL、分页 search、RFC 4515 过滤模板、引用追随),供 S/MIME 证书目录与地址查询|实现引擎的 `DirectoryConnector`;明文连接拒绝发送密码与客户端证书;引用只对同主机携带凭据,异主机仅匿名目录追随,最多 3 跳|
-|`src/backend/`|`Backend` trait(非 Send 的 boxed future + 事件 receiver);`local.rs` 仅原生,组装 `Services`;`keychain.rs` 是 `Secrets` 的系统钥匙串实现(各平台 keyring-core 存储)|唯一认识引擎实现的 app 层|
+|`crates/fluxmail-host`|组装 `Services` 并打开 `Engine`,供 App 与 `fluxmail-mcp` 共用;`Keychain` 是 `Secrets` 的系统钥匙串实现(各平台 keyring-core 存储),服务名由宿主程序给出|禁止依赖 NSH;一个数据库同时只能有一个引擎(worker 只在进程内互斥领取发件),各程序用自己的数据库与钥匙串服务名|
+|`crates/fluxmail-mcp`|独立的 MCP 服务程序:`serve` 走 stdio 提供账户、查询、搜索、发信工具,`account` 在终端管理账户,二者共用 `accounts.rs`,密码经 `Person` 由终端或本机回环网页(`page.rs`)输入,隐藏的 `daemon` 持有唯一引擎,各会话经回环 socket + 令牌用 proto 与它通信(`ipc.rs`)|禁止依赖 NSH;标准输出只写协议;账户、数据库(`fluxmail-mcp/mail.sqlite`)与钥匙串(`FluxMail MCP`)同 App 分开;凭据不得出现在工具参数或结果里|
+|`src/backend/`|`Backend` trait(非 Send 的 boxed future + 事件 receiver);`local.rs` 仅原生,经 `fluxmail-host` 打开引擎|唯一认识引擎实现的 app 层|
 |`src/store/`|跨页共享状态唯一所有者;事件是修改列表的唯一路径(命令不做乐观更新);提供原始协议桥(`query_raw`/`send_raw`/`subscribe_events`)|只经 `Backend`|
 |`src/extensions.rs`|模块化 UI 注册表:命名插槽(`SlotId`)、整面热替换(`SurfaceId`)、动态工作区标签页、动态设置分区、动态命令面板项与 `catch_error` 故障隔离|纯响应式注册表,不耦合具体页面实现|
 |`src/ui/`|主题/动效 token、styled 控件与可扩展标签(`UiLabel`)|只用 `nsh_base` 行为 + `theme()`|
@@ -92,7 +94,7 @@ cargo fmt
 - 新 API 先查依赖源码(`cargo metadata --format-version 1` 找路径)或 `.nsh/types`,禁止凭其他框架类推。NSH 规则见 skill `nsh` 与 `nsh-design-guides`。
 - 键盘与无障碍是硬性要求:每个操作可键盘完成,控件有 role/name。
 - 不写 TODO、桩模块或"预留"空 crate;只落地真实、被使用、有测试的代码。
-- 提交:Conventional Commits,主题用简体中文;scope 取 `app`/`ui`/`engine`/`imap`/`autoconfig`/`store`/`assets`/`omp`,纯文档用 `docs:`。
+- 提交:Conventional Commits,主题用简体中文;scope 取 `app`/`ui`/`engine`/`imap`/`autoconfig`/`store`/`mcp`/`assets`/`omp`,纯文档用 `docs:`。
 
 ## Important Files
 

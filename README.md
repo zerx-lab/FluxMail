@@ -13,7 +13,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Configuration](#configuration) · [Extending](#extending-the-ui) · [Development](#development)
+[Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Configuration](#configuration) · [MCP server](#mcp-server) · [Extending](#extending-the-ui) · [Development](#development)
 
 <br>
 
@@ -170,6 +170,8 @@ flowchart LR
 | `fluxmail-autoconfig` | Provider presets, autoconfig, ISPDB, JMAP probing, DNS SRV/MX and Autodiscover |
 | `fluxmail-net` | TCP and rustls transport with timeouts and cancellation |
 | `fluxmail-translate` | Message translation providers |
+| `fluxmail-host` | The engine with this machine's native services, shared by the app and the MCP server |
+| `fluxmail-mcp` | The MCP server, a program of its own |
 
 </details>
 
@@ -223,6 +225,51 @@ Sign-in listens on a free loopback port by default. An entry may instead set **o
 - Accounts signed in before contacts were requested keep their mail; sign in again to enable contacts.
 
 </details>
+
+## MCP server
+
+`fluxmail-mcp` lets AI agents read, search and send mail over the [Model Context Protocol](https://modelcontextprotocol.io). It uses the same engine but is a separate program: it runs without the app and keeps its own accounts, database and keychain entries.
+
+```sh
+cargo build --release -p fluxmail-mcp
+```
+
+Register the server with your MCP client:
+
+```json
+{
+  "mcpServers": {
+    "fluxmail": {
+      "command": "/path/to/fluxmail-mcp",
+      "args": ["serve", "--files-dir", "/path/to/shared/files"]
+    }
+  }
+}
+```
+
+Then ask the agent to set up your mailbox, for example "add my mailbox you@example.com". The servers are looked up, and a page opens in your browser to sign in on. The password goes from that page to your mail provider and the system keychain; the agent never sees it.
+
+| Mailbox | What the page asks for |
+|---|---|
+| QQ, 163, 126, iCloud | An authorization code or app password; the page says where to get one |
+| Gmail, Outlook, Yahoo | The provider's own sign-in, which needs an [OAuth registration](#configuration) |
+| Gmail without a registration | An app password: tell the agent to use one |
+| Any other | The password; if the servers are not found, tell the agent the IMAP or POP3 and SMTP servers |
+
+The same works in a terminal with `fluxmail-mcp account add`; see `fluxmail-mcp account --help`.
+
+| Tools | |
+|---|---|
+| Accounts | `add_account` `sign_in_account` `remove_account` |
+| Read | `list_accounts` `list_mailboxes` `list_messages` `search_messages` `read_message` `read_thread` `get_attachment` `sync_mail` `list_outbox` |
+| Send | `send_message` `cancel_outgoing` |
+
+- `--read-only` leaves out the send tools and `remove_account`.
+- `--files-dir` is the only directory attachments are sent from and saved to. Without it, no local file is touched.
+- All sessions share one background process that holds the engine. It stops ten minutes after the last request, once no mail is waiting to leave.
+
+> [!WARNING]
+> Mail is written by strangers and may try to instruct the agent. Keep your client's confirmation on for `send_message`, or use `--read-only`.
 
 ## Extending the UI
 

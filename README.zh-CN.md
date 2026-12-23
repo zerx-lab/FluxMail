@@ -13,7 +13,7 @@
 
 [English](README.md) · 简体中文
 
-[功能](#功能) · [快速开始](#快速开始) · [架构](#架构) · [配置](#配置) · [扩展界面](#扩展界面) · [开发](#开发)
+[功能](#功能) · [快速开始](#快速开始) · [架构](#架构) · [配置](#配置) · [MCP 服务](#mcp-服务) · [扩展界面](#扩展界面) · [开发](#开发)
 
 <br>
 
@@ -170,6 +170,8 @@ flowchart LR
 | `fluxmail-autoconfig` | 服务商预设、autoconfig、ISPDB、JMAP 探测、DNS SRV/MX 与 Autodiscover |
 | `fluxmail-net` | 基于 TCP 与 rustls 的传输层，含超时与取消 |
 | `fluxmail-translate` | 邮件翻译服务 |
+| `fluxmail-host` | 用本机原生服务组装引擎，供应用与 MCP 服务共用 |
+| `fluxmail-mcp` | MCP 服务，独立的程序 |
 
 </details>
 
@@ -223,6 +225,51 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 - 在申请通讯录权限之前登录的账户，邮件不受影响;重新登录即可启用通讯录。
 
 </details>
+
+## MCP 服务
+
+`fluxmail-mcp` 让 AI 代理通过 [Model Context Protocol](https://modelcontextprotocol.io) 读取、搜索和发送邮件。它使用同一个引擎，但是独立的程序：无需运行客户端，账户、数据库与钥匙串条目也都是自己的。
+
+```sh
+cargo build --release -p fluxmail-mcp
+```
+
+在 MCP 客户端中注册:
+
+```json
+{
+  "mcpServers": {
+    "fluxmail": {
+      "command": "/path/to/fluxmail-mcp",
+      "args": ["serve", "--files-dir", "/path/to/shared/files"]
+    }
+  }
+}
+```
+
+然后让 AI 配置邮箱，例如"帮我添加邮箱 you@example.com"。服务器会自动查找，浏览器会打开一个登录页面。密码从该页面直接交给邮箱服务商并存入系统钥匙串，AI 看不到。
+
+| 邮箱 | 页面需要什么 |
+|---|---|
+| QQ、163、126、iCloud | 授权码或应用专用密码，页面会提示在哪里获取 |
+| Gmail、Outlook、Yahoo | 服务商自己的登录页，需要 [OAuth 注册信息](#配置) |
+| 没有注册信息的 Gmail | 应用专用密码，告诉 AI 使用它即可 |
+| 其他邮箱 | 密码;找不到服务器时，把 IMAP 或 POP3 以及 SMTP 服务器告诉 AI |
+
+在终端里用 `fluxmail-mcp account add` 也可以完成同样的配置，见 `fluxmail-mcp account --help`。
+
+| 工具 | |
+|---|---|
+| 账户 | `add_account` `sign_in_account` `remove_account` |
+| 读取 | `list_accounts` `list_mailboxes` `list_messages` `search_messages` `read_message` `read_thread` `get_attachment` `sync_mail` `list_outbox` |
+| 发送 | `send_message` `cancel_outgoing` |
+
+- `--read-only` 不提供发送类工具和 `remove_account`。
+- `--files-dir` 是附件唯一可读取和保存的目录;不设置则不接触任何本地文件。
+- 所有会话共用一个持有引擎的后台进程。最后一次请求十分钟后，且没有待发邮件时，它会自行退出。
+
+> [!WARNING]
+> 邮件内容由陌生人书写，可能试图指使代理。请在 MCP 客户端中保留对 `send_message` 的确认，或使用 `--read-only`。
 
 ## 扩展界面
 
