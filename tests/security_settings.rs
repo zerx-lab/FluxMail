@@ -969,10 +969,9 @@ fn on_a_phone_back_leaves_a_step_then_the_key_then_the_section() {
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
     app.wait_for("role:button[Dismiss notification]").unwrap();
     app.press("role:button[Dismiss notification]").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Security]").unwrap();
     app.wait_for(ADD).unwrap();
     create(&mut app).unwrap();

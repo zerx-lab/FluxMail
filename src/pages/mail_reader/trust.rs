@@ -266,6 +266,7 @@ impl Trust {
                 protected,
                 verdict.map(Verdict::glyph),
                 suspicious.then_some("mail.reader.trust.suspicious_label"),
+                move || self.open.get(),
                 move || {
                     let sender = verdict
                         .map(|verdict| nsh_core::t!(verdict.title(), domain = self.domain()));

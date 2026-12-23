@@ -167,9 +167,7 @@ fn a_phone_reaches_every_tool_from_the_accounts_card() -> Outcome {
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
-    app.wait_for("role:button[Settings]")?;
-    app.press("role:button[Settings]")?;
+    app.press("role:tab[Settings]")?;
     app.wait_for("role:button[Accounts]")?;
     app.press("role:button[Accounts]")?;
     app.wait_for(EDIT)?;

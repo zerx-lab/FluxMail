@@ -197,7 +197,7 @@ fn phone_tag_editor_keeps_create_above_the_keyboard() {
     config.data_dir = Some(dir.path().to_owned());
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
+    app.press("role:button[Mailboxes]").unwrap();
     app.wait_for(INBOX).unwrap();
     app.press("role:button[New tag]").unwrap();
     app.type_text("label:Name", "Work").unwrap();

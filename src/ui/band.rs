@@ -330,18 +330,22 @@ pub(crate) fn row_selection(
                 .on_change(move |_: &bool| toggle())
                 .items_center()
                 .justify_center()
-                .w(if is_desktop() { px(32.0) } else { px(48.0) })
+                .w(if is_desktop() { px(32.0) } else { px(44.0) })
                 .flex_shrink(0.0)
                 .rounded(move || theme().radius)
                 .hover(|style| style.bg(move || theme().accent))
                 .active(|style| style.bg(move || theme().secondary))
                 .focus_visible(|style| style.ring(RING_WIDTH).ring_color(move || theme().ring))
                 .indicator_style(|style| {
+                    // The platforms' lists mark picked rows with a disc.
+                    let style = if is_desktop() {
+                        style.size(px(16.0)).rounded_sm()
+                    } else {
+                        style.size(px(22.0)).rounded_full()
+                    };
                     style
-                        .size(px(16.0))
                         .items_center()
                         .justify_center()
-                        .rounded_sm()
                         .border_1()
                         .border_color(move || theme().input)
                         .checked(|style| {

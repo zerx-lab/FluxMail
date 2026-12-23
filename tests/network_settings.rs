@@ -83,8 +83,7 @@ fn desktop(dir: &Path) -> Headless {
 fn phone(dir: &Path) -> Headless {
     let mut app = start(Os::Android, Idiom::Phone, dir);
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Network]").unwrap();
     app.wait_for("role:radio[Direct]").unwrap();
     app
@@ -535,7 +534,8 @@ fn a_change_the_server_refuses_is_explained_and_given_up_after_asking() {
     }
     let mut app = start(Os::Android, Idiom::Phone, dir.path());
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Outbox…]").unwrap();
+    app.press("role:button[More mailbox actions]").unwrap();
+    app.press("role:menuitem[Outbox…]").unwrap();
     app.wait_for("Waiting for the server").unwrap();
     app.wait_for("text:/quota exceeded/").unwrap();
     app.wait_for("Will be sent when the server is reachable.")

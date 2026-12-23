@@ -9,6 +9,7 @@ use nsh_core::{element::NavPage, prelude::*};
 use super::{
     button::{Variant, button},
     pane::system_header,
+    phone::under_bars,
     rows::group_heading,
     tokens::{CONTENT_MAX_WIDTH, GUTTER, HAIRLINE, surface_radius},
 };
@@ -69,16 +70,19 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
 /// `content` in a scrolling column centered in the space there is, as wide
 /// as reading stays comfortable.
 pub(crate) fn reading_column(content: impl IntoElement) -> impl IntoElement {
-    scroll().flex_1().child(
-        view()
-            .w_full()
-            .max_w(px(CONTENT_MAX_WIDTH.0 * 1.25))
-            .self_center()
-            .gap_6()
-            .p(GUTTER)
-            .pb_safe_area_plus(GUTTER)
-            .child(content),
-    )
+    let scroller = element_ref();
+    under_bars(scroll().element_ref(&scroller), scroller)
+        .flex_1()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(CONTENT_MAX_WIDTH.0 * 1.25))
+                .self_center()
+                .gap_6()
+                .p(GUTTER)
+                .pb_safe_area_plus(GUTTER)
+                .child(content),
+        )
 }
 
 fn page_header<T: Fn() -> String + Copy + 'static>(

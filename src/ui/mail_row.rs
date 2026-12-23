@@ -13,7 +13,7 @@ use super::{
     split::drag_card,
     tag_color::TagChip,
     tokens::{
-        GUTTER, HAIRLINE, LIST_AVATAR_SIZE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT,
+        GUTTER, HAIRLINE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT, list_avatar_size,
         small_radius, surface_radius,
     },
     tooltip::tip,
@@ -96,10 +96,9 @@ fn row_min_height(height: Points) -> Points {
 }
 const AVATAR_GAP: Points = px(12.0);
 
-/// A message's row. On the desktop mailbox it is compact: the correspondent
-/// and date on one line, the subject on the next, and one line of its text
-/// with an inline account label in unified mailboxes. Touch rows keep the
-/// roomier avatar-led layout with up to two lines of text. The hairline under
+/// A message's row: the correspondent and date on one line, the subject on
+/// the next, and one line of its text with an inline account label in
+/// unified mailboxes. Touch rows have larger text and avatars. The hairline under
 /// it runs from the texts' edge while `separated` holds (no neighbour is
 /// selected). With `drag`, its avatar is a handle: dragging it carries the
 /// message, a card naming it following the pointer, while a drag from the
@@ -175,35 +174,28 @@ pub(crate) fn message_row(
         move || {
             let snippet = text(move || data.with(|data| data.preview.clone().unwrap_or_default()))
                 .text_xs()
+                .when(!desktop, |snippet| snippet.text_sm())
                 .text_color(move || theme().muted_foreground);
-            if desktop {
-                // Reserve at least half the line even for a long account address.
-                snippet.flex_1().min_w(percentage(0.5)).truncate()
-            } else {
-                snippet.number_of_lines(2u32)
-            }
+            // Reserve at least half the line even for a long account address.
+            snippet.flex_1().min_w(percentage(0.5)).truncate()
         },
     );
     let account = when(
         move || data.with(|data| data.account.is_some()),
-        move || account_label(data).when(desktop, |label| label.max_w(ACCOUNT_WIDTH)),
+        move || account_label(data).max_w(ACCOUNT_WIDTH),
     );
     // Keep the first two lines in place when a cached preview arrives.
-    let lines = if desktop {
-        lines.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(preview)
-                .child(account),
-        )
-    } else {
-        lines.child(preview).child(account)
-    };
+    let lines = lines.child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(preview)
+            .child(account),
+    );
     row.child(lines)
-        .child(mail_row_divider(separated, LIST_AVATAR_SIZE + AVATAR_GAP))
+        .child(mail_row_divider(separated, list_avatar_size() + AVATAR_GAP))
 }
 
 fn correspondent(data: Memo<MessageRowData>) -> Text {
@@ -225,7 +217,7 @@ fn subject(data: Memo<MessageRowData>) -> Text {
         .min_w(px(1.0))
         .truncate()
         .text_sm()
-        .when(!is_desktop(), |s| s.text_base())
+        .when(!is_desktop(), |s| s.text_size(px(15.0)))
         .font_weight(FontWeight::NORMAL)
         .style_when(
             move || data.with(|data| data.unread),
@@ -306,7 +298,12 @@ fn account_label(data: Memo<MessageRowData>) -> Text {
         .number_of_lines(1u32)
         .text_overflow(nsh_core::EllipsizeMode::Middle)
         .text_xs()
-        .font_weight(FontWeight::MEDIUM)
+        .text_right()
+        .font_weight(if is_desktop() {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(move || theme().muted_foreground)
 }
 

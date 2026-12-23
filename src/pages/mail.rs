@@ -1,24 +1,23 @@
 //! The mail: the sidebar of mailboxes and accounts, the mailbox's messages
 //! and the message being read, as the app's columns (`ui::columns`):
-//! widths the person drags and the app keeps on the desktops, iOS's
-//! `UISplitViewController` there. Where the window is compact one column
-//! shows at a time.
+//! widths the person drags and the app keeps on the desktops, the
+//! platform's split view on tablets. A phone has its own shell (`phone`).
 
 mod folders;
 pub(super) mod labels;
+mod phone;
 pub(super) mod screening;
 
 use fluxmail_proto::{
     Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole, MessageScope,
 };
 use nsh_base::ColumnVisibility;
-use nsh_core::{platform::Os, prelude::*};
+use nsh_core::prelude::*;
 
 use super::{
     confirm_remove_account,
     mail_list::{
-        MailWorkspace, ensure_mail_workspace, mail_list_surface, provide_mail_workspace,
-        split_reader_surface,
+        ensure_mail_workspace, mail_list_surface, provide_mail_workspace, split_reader_surface,
     },
     mail_reader::mail_reader_surface,
     tasks::outbox_dialog,
@@ -82,67 +81,24 @@ fn mail_view() -> impl IntoElement {
             split_reader_surface,
         )
     } else {
-        ui::compact_columns(
-            move || nav.columns(),
-            move |next| nav.set_columns(next),
-            mail_sidebar_surface,
-            mail_list_surface,
-            mail_reader_surface,
-        )
+        when(ui::is_compact, move || phone::shell(store, nav, ws))
+            .otherwise(move || {
+                ui::tablet_columns(
+                    move || nav.columns(),
+                    move |next| nav.set_columns(next),
+                    mail_sidebar_surface,
+                    mail_list_surface,
+                    mail_reader_surface,
+                )
+            })
+            .into_element()
     };
     view()
         .flex_1()
         .min_h(px(0.0))
         .child(columns)
-        .child((os() == Os::Android).then(|| column_back(nav, ws)))
         .child(outbox_dialog(ws.outbox))
         .child(labels::dialogs(store))
-}
-
-/// Android's Back through a phone's columns: the reader, the list, the
-/// sidebar, then out of the app. It listens only while the column in front
-/// has one to go back to, so Back leaves from the sidebar and stays with
-/// the pages, dialogs and composer over the mail.
-fn column_back(nav: Nav, ws: MailWorkspace) -> impl IntoElement {
-    let over = super::provide_over_pages();
-    let book = super::contacts::provide_book();
-    when(
-        move || {
-            ui::is_compact()
-                && matches!(
-                    nav.columns(),
-                    ColumnVisibility::DetailOnly | ColumnVisibility::DoubleColumn
-                )
-                && !over.open()
-                && nav.standalone_page().is_none()
-                && !nav.modal_owns_keyboard()
-                && !book.editing()
-        },
-        move || {
-            on_back_press(move || {
-                untracked(|| match nav.columns() {
-                    ColumnVisibility::DetailOnly => nav.show_message_list(),
-                    _ => ws.list.back_to_mailboxes(nav),
-                });
-                true
-            });
-            view()
-        },
-    )
-}
-
-/// Keeps notices above the sidebar's footer while the sidebar is the one
-/// column a phone shows: `height` is the footer's.
-fn footer_clearance(store: Store, nav: Nav, height: Signal<f32>) -> impl IntoElement {
-    let over = super::provide_over_pages();
-    when(
-        move || ui::is_compact() && nav.columns() == ColumnVisibility::All && !over.open(),
-        move || {
-            let keep_clear = store.notifications().pin_bottom_bar();
-            effect(move || keep_clear(height.get()));
-            view()
-        },
-    )
 }
 
 /// The extension workspaces off the desktops, where the activity rail's
@@ -271,7 +227,9 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
     // chosen account's folders otherwise. Without the rail (a phone, a
     // tablet, a standalone sidebar) it shows the unified places and every
     // account's folders, the one way back to every account's mail.
-    let scoped = nav.has_account_rail();
+    // A phone's drawer has the accounts across its head for a rail.
+    let phone = ui::phone::in_phone_shell();
+    let scoped = nav.has_account_rail() || phone;
     let selected = computed(move || nav.mail_account(store));
     let prefs = use_preferences();
     let unified = when(
@@ -330,27 +288,30 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         },
     );
     let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"));
-    let pane = if is_desktop() {
+    // The phone's shell has these places along its foot instead.
+    let pane = if is_desktop() || ui::phone::in_phone_shell() {
         pane
     } else {
-        let height = signal(0.0_f32);
         pane.footer(
             view()
                 .p_2()
-                .on_layout(move |bounds: &Bounds<Points>| height.set(bounds.size.height.0))
                 .child(super::contacts::mobile_button())
                 .child(super::mobile_attachment_button(nav))
                 .child(
                     ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                         .justify_start()
                         .on_press(move || nav.open_settings_home()),
-                )
-                .child(footer_clearance(store, nav, height)),
+                ),
         )
         .over(super::settings::compact_over_pages())
     };
+    let accounts = phone.then(|| {
+        phone::accounts(store, nav, selected, move || {
+            unread(store, prefs, Mailbox::Inbox)
+        })
+    });
     let content = pane.content(
-        view().flex_1().min_h(px(0.0)).child(
+        view().flex_1().min_h(px(0.0)).child(accounts).child(
             scroll().flex_1().child(
                 view()
                     .px_2()

@@ -185,7 +185,8 @@ fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     app.press(CLOSE).unwrap();
     app.wait_for_gone(OPEN, GONE).unwrap();
 
-    app.press("role:button[View message source]").unwrap();
+    app.press("role:button[More reading options]").unwrap();
+    app.press("role:menuitem[View message source]").unwrap();
     app.wait_for("role:button[Copy source]").unwrap();
     assert_eq!(app.screen().count(EXPORT).unwrap(), 0);
 }

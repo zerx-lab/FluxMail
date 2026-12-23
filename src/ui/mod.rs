@@ -62,6 +62,7 @@ mod date_time;
 mod dialog;
 mod dynamic_island;
 mod field;
+mod glass;
 mod icon;
 mod kbd;
 mod keys;
@@ -75,6 +76,7 @@ mod page;
 mod palette;
 mod pane;
 mod pane_grid;
+pub(crate) mod phone;
 mod progress;
 mod provider;
 pub(crate) mod reader;
@@ -113,13 +115,13 @@ pub(crate) use certificate::{
 };
 pub(crate) use choice::{choice, option, option_label};
 pub(crate) use columns::{
-    compact_columns, desktop_columns, desktop_mail_columns, list_beside_detail,
+    desktop_columns, desktop_mail_columns, list_beside_detail, tablet_columns,
 };
 pub(crate) use composer::{
     BodyHeight, RichDocSession, attachment_chip, compose_header_row, escape_plain_html,
     format_toolbar, inline_header_input, markdown_preview, markdown_source_editor,
     markdown_to_html_and_text, recipient_chip, recipient_suggestion_option,
-    recipient_suggestions_popover, rich_text_editor,
+    recipient_suggestions_popover, rich_text_editor, writing_surface,
 };
 pub(crate) use date::{
     attachment_date_range, clock_time, date_group, day_time, full_date, list_date, local_zone,

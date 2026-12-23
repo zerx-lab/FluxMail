@@ -902,21 +902,89 @@ fn delete_row(store: Store, list: MailList, pane: Owner, id: MessageId) {
 }
 
 pub(super) fn select_button(list: MailList) -> impl IntoElement {
+    let phone = ui::phone::in_phone_shell();
     let selection = list.batch;
     when(
         move || !selection.active.get() && list.grouped.with(Option::is_none),
         move || {
-            ui::header_button(Icon::CheckCircle, "mail.batch.select", || false)
+            let button = if phone {
+                ui::phone::bar_button(|| (Icon::CheckCircle, None), tr("mail.batch.select"))
+            } else {
+                ui::header_button(Icon::CheckCircle, "mail.batch.select", || false)
+            };
+            button
                 .disabled(move || selection.busy.get() || list.visible.with(Vec::is_empty))
-                .on_press(move || {
-                    selection.explicit.replace(true);
-                    selection.active.set(true);
-                })
+                .on_press(move || start_picking(list))
         },
     )
 }
 
+pub(super) fn start_picking(list: MailList) {
+    list.batch.explicit.replace(true);
+    list.batch.active.set(true);
+}
+
+/// How many of the listed messages are picked (tracked).
+fn picked(list: MailList) -> usize {
+    list.visible.with(|rows| {
+        rows.iter()
+            .filter(|row| list.batch.contains(row.id))
+            .count()
+    })
+}
+
+fn all_picked(list: MailList) -> bool {
+    let shown = list.visible.with(Vec::len);
+    shown > 0 && picked(list) == shown
+}
+
+/// What a phone's bar says while messages are picked (tracked).
+pub(super) fn picked_title(list: MailList) -> String {
+    if list.batch.busy.get() {
+        nsh_core::t!("mail.batch.working")
+    } else {
+        nsh_core::t!("mail.batch.count", count = picked(list))
+    }
+}
+
+/// The name of [`pick_all`] (tracked).
+pub(super) fn pick_all_label(list: MailList) -> String {
+    nsh_core::t!(if all_picked(list) {
+        "mail.batch.clear"
+    } else {
+        "mail.batch.select_all"
+    })
+}
+
+/// Picks every listed message, or lets them all go once they are picked.
+pub(super) fn pick_all(list: MailList) {
+    let ids = if untracked(|| all_picked(list)) {
+        HashSet::new()
+    } else {
+        list.visible
+            .with_untracked(|rows| rows.iter().map(|row| row.id).collect())
+    };
+    list.batch.ids.set(ids);
+}
+
+/// The bar over a phone's list while messages are picked: the way out, how
+/// many there are, and all of them at once. Their commands are at the
+/// screen's foot ([`controls`]).
+pub(super) fn phone_bar(list: MailList) -> impl IntoElement {
+    let selection = list.batch;
+    ui::phone::top_bar(
+        ui::phone::bar_button(|| (Icon::Close, None), tr("mail.batch.done"))
+            .disabled(selection.busy)
+            .on_press(move || selection.clear()),
+        ui::phone::bar_title(move || picked_title(list), None),
+        ui::phone::bar_text_button(move || pick_all_label(list))
+            .disabled(move || selection.busy.get() || list.visible.with(Vec::is_empty))
+            .on_press(move || pick_all(list)),
+    )
+}
+
 pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
+    let phone = ui::phone::in_phone_shell();
     let selection = list.batch;
     let outcome = Owner::current();
     let prefs = use_preferences();
@@ -1212,11 +1280,11 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                     ));
                     view()
                         .flex_row()
-                        .flex_wrap()
+                        .when(!phone, |tools| tools.flex_wrap().gap_0p5())
+                        .when(phone, |tools| tools.justify_around().px_3())
                         .items_center()
                         .min_w(px(0.0))
                         .flex_shrink(1.0)
-                        .gap_0p5()
                         .child(
                             toolbar::read_button(move || seen.get(), None)
                                 .disabled(move || unavailable(Action::Seen(!seen.get())))
@@ -1252,6 +1320,17 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         .child(more)
                 },
             );
+            if phone {
+                let none = move || count.get() == 0 && !selection.busy.get();
+                return ui::phone::bottom_bar(
+                    crate::pages::pinned_bar(store),
+                    view().child(tools).child(when(none, || {
+                        view()
+                            .items_center()
+                            .child(ui::phone::bar_hint(tr("phone.pick_hint")))
+                    })),
+                );
+            }
             view()
                 .px_4()
                 .pb_2()

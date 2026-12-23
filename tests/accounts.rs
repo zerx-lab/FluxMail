@@ -44,12 +44,10 @@ fn start(data_dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-/// Back from the inbox list the app opens on to the mailbox sidebar.
-fn to_sidebar(app: &mut Headless) -> Result<(), String> {
+/// From the inbox list the app opens on to the settings' tab.
+fn to_settings(app: &mut Headless) -> Result<(), String> {
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
-    app.wait_for(INBOX)?;
-    Ok(())
+    app.press("role:tab[Settings]")
 }
 
 fn remove_button(address: &str) -> String {
@@ -99,8 +97,7 @@ fn settings_with(data_dir: &Path, accounts: &[(&str, &str)]) -> Headless {
         }
     }
     let mut app = start(data_dir);
-    to_sidebar(&mut app).unwrap();
-    app.press("role:button[Settings]").unwrap();
+    to_settings(&mut app).unwrap();
     app.press(ACCOUNTS_ROW).unwrap();
     for (_, address) in accounts {
         app.wait_for(&remove_button(address)).unwrap();
@@ -513,8 +510,7 @@ fn each_account_has_its_own_persisted_sync_interval_in_settings() {
     drop(app);
 
     let mut reopened = start(dir.path());
-    to_sidebar(&mut reopened).unwrap();
-    reopened.press("role:button[Settings]").unwrap();
+    to_settings(&mut reopened).unwrap();
     reopened.press(ACCOUNTS_ROW).unwrap();
     reopened.wait_for("Every 30 seconds").unwrap();
     reopened.wait_for("Every 5 minutes").unwrap();

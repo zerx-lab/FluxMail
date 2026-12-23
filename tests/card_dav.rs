@@ -31,11 +31,9 @@ fn start(data_dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-fn to_sidebar(app: &mut Headless) -> Result<(), String> {
+fn to_settings(app: &mut Headless) -> Result<(), String> {
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
-    app.wait_for("role:tab[Inbox]")?;
-    Ok(())
+    app.press("role:tab[Settings]")
 }
 
 #[test]
@@ -52,8 +50,7 @@ fn saving_card_dav_keeps_the_url_even_when_sync_fails() {
         account.id
     };
     let mut app = start(dir.path());
-    to_sidebar(&mut app).unwrap();
-    app.press("role:button[Settings]").unwrap();
+    to_settings(&mut app).unwrap();
     app.press(ACCOUNTS_ROW).unwrap();
     app.wait_for(CARD_DAV_ROW).unwrap();
 

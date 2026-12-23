@@ -193,8 +193,7 @@ fn phone_security() -> Headless {
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Security]").unwrap();
     app.wait_for("No key yet").unwrap();
     app

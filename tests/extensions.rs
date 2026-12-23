@@ -465,10 +465,10 @@ fn phone_with(data_dir: &Path, setup: impl FnOnce(Extensions) + Send + 'static) 
     Headless::start(config).unwrap()
 }
 
-/// Back from the inbox list the app opens on to the mailbox sidebar.
+/// Opens the drawer of mailboxes over the inbox list the app opens on.
 fn to_sidebar(app: &mut Headless) -> Result<(), String> {
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
+    app.press("role:button[Mailboxes]")?;
     app.wait_for("id:pane-sidebar >> role:tab[Inbox]")?;
     Ok(())
 }
@@ -537,7 +537,7 @@ fn add_account(data_dir: &Path) {
 }
 
 #[test]
-fn many_workspaces_and_slots_keep_sidebar_actions_reachable() -> Result<(), String> {
+fn many_workspaces_and_slots_keep_the_drawers_accounts_reachable() -> Result<(), String> {
     let dir = tempdir().unwrap();
     add_account(dir.path());
     let mut app = phone_with(dir.path(), move |ext| {
@@ -570,27 +570,25 @@ fn many_workspaces_and_slots_keep_sidebar_actions_reachable() -> Result<(), Stri
         .layout("id:pane-sidebar")?
         .ok_or("phone sidebar missing")?
         .bounds;
-    let contacts = app
+    let all = app
         .screen()
-        .layout("role:button[Contacts]")?
-        .ok_or("contacts footer button missing")?
+        .layout("role:button[All accounts]")?
+        .ok_or("the tile of every account missing")?
         .bounds;
-    let settings = app
+    let add = app
         .screen()
-        .layout("role:button[Settings]")?
-        .ok_or("settings footer button missing")?
+        .layout("role:button[Add account]")?
+        .ok_or("the tile that adds an account missing")?
         .bounds;
-    for (name, bounds) in [("Contacts", contacts), ("Settings", settings)] {
+    for (name, bounds) in [("All accounts", all), ("Add account", add)] {
         if bounds.origin.y.0 < sidebar.origin.y.0
             || bounds.origin.y.0 + bounds.size.height.0
                 > sidebar.origin.y.0 + sidebar.size.height.0 + 0.5
         {
-            return Err(format!(
-                "{name} footer button is outside the sidebar: {bounds:?}"
-            ));
+            return Err(format!("the {name} tile is outside the drawer: {bounds:?}"));
         }
         if bounds.size.height.0 < 44.0 {
-            return Err(format!("{name} footer button is under 44pt: {bounds:?}"));
+            return Err(format!("the {name} tile is under 44pt: {bounds:?}"));
         }
     }
     let place = app
@@ -720,6 +718,7 @@ fn re_registering_a_workspace_swaps_its_open_page_and_sidebar_row() -> Result<()
     app.wait_for("Live body v2")?;
     app.wait_for_gone("Live body v1", GONE)?;
     app.back()?;
+    to_sidebar(&mut app)?;
     app.wait_for("Live v2")?;
     Ok(())
 }

@@ -27,6 +27,7 @@ use super::{
         FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
     },
+    phone::{Bars, foot_room},
     state::loading_state,
     tabs::{TabsVariant, tab_item, tab_list},
     tokens::{
@@ -197,6 +198,13 @@ pub(crate) fn message(
     nsh_core::element::after_render(move || {
         scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
     });
+    // Under a phone's floating bars the message keeps its own padding: a
+    // new one starts at offset zero with its subject in view.
+    let floats = Bars::current();
+    if let Some(bars) = floats {
+        bars.hold(scroller);
+    }
+    let room = foot_room();
     let reading = scroll()
         .test_id("reader-scroll")
         .element_ref(&scroller)
@@ -207,8 +215,14 @@ pub(crate) fn message(
                 .flex_grow(1.0)
                 .gap_4()
                 .px(GUTTER)
-                .pt_4()
-                .pb_safe_area_plus(corner_mark_clearance())
+                .when(floats.is_none(), |column| {
+                    column.pt_4().pb_safe_area_plus(corner_mark_clearance())
+                })
+                .when(floats.is_some(), |column| {
+                    column
+                        .pt_safe_area_plus(px(12.0))
+                        .pb(move || room() + corner_mark_clearance())
+                })
                 .when(!reduce_motion(), |column| {
                     column.bind_motion(&motion().entering(fade_in(FAST_MS)))
                 })
@@ -228,7 +242,14 @@ pub(crate) fn message(
         .min_h(px(0.0))
         .child(reading)
         .child(link_hover_bar(hovered))
-        .child(corner)
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .bottom(room)
+                .pointer_events(PointerEvents::BoxNone)
+                .child(corner),
+        )
 }
 
 /// Keep the indicator in view even when a cached document spans many screens.
@@ -375,12 +396,10 @@ pub(crate) fn envelope_fields(
         }))
 }
 
+/// A person is one line of the envelope; where fingers press, presses reach
+/// past the line to the touch target.
 fn person_trigger_height() -> Points {
-    if is_desktop() {
-        px(20.0)
-    } else {
-        control_height()
-    }
+    if is_desktop() { px(20.0) } else { px(28.0) }
 }
 
 /// The focusable semantic trigger of a person popover. The popover installs
@@ -388,6 +407,7 @@ fn person_trigger_height() -> Points {
 pub(crate) fn person_trigger(label: SharedString, content: impl IntoElement) -> View {
     let reduced = reduce_motion();
     settle(view(), reduced)
+        .hit_slop(touch_slop_across(person_trigger_height()))
         .role(AccessibilityRole::Button)
         .label(label)
         .focusable(true)

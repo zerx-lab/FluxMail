@@ -111,6 +111,19 @@ fn reader(
         }))
 }
 
+/// The bar over a message in the phone's shell: the way back (`on_back`),
+/// and the message's `commands`.
+pub(super) fn phone_back_bar(
+    on_back: impl Fn() + 'static,
+    commands: impl IntoElement,
+) -> impl IntoElement {
+    ui::phone::top_bar(
+        ui::phone::bar_button(|| (Icon::Back, None), tr("nav.back")).on_press(on_back),
+        view(),
+        commands,
+    )
+}
+
 /// A reader opened by stable ID, independent of the mailbox's split selection.
 pub(super) fn standalone_message_reader(
     store: Store,
@@ -707,6 +720,7 @@ fn selected_message(
             }),
         });
     }
+    let phone = ui::phone::in_phone_shell();
     let respond = styled::toolbar_group()
         .child(
             styled::keyed_toolbar_button(
@@ -822,7 +836,78 @@ fn selected_message(
         selected.with(|message| message.iter().map(|message| (**message).clone()).collect())
     });
     let block = message_actions::block_item(store, &action_targets);
-    let reading_options = split_options(ui::trailing_menu(styled::reading_options_trigger()), id)
+    let junk_action = move || folders.with(|f| f.junk_action);
+    let can_report = move || !is_phishing.get() && folders.with(|f| f.phishing);
+    // The system's own bar opens the menu from its button (`more_open`).
+    let native = ui::phone::BarSlot::current();
+    let more_open = signal(false);
+    let trigger = if native.is_some() {
+        view()
+    } else if phone {
+        ui::phone::bar_menu_trigger(tr("mail.reader.reading_options"))
+    } else {
+        styled::reading_options_trigger()
+    };
+    let menu = ui::trailing_menu(trigger);
+    let menu = if native.is_some() {
+        menu.open(move || Some(more_open.get())).on_open_change(
+            move |event: &nsh_base::MenuEvent| {
+                if let nsh_base::MenuEvent::OpenChange(open, _) = event {
+                    more_open.set(*open);
+                }
+            },
+        )
+    } else {
+        menu
+    };
+    let reading_options = split_options(menu, id)
+        // A phone's bars hold the few commands of every day; the toolbar's
+        // others are here.
+        .child(phone.then(|| {
+            when(has_others, move || {
+                ui::menu_item(Some(Icon::ForwardMail), tr("mail.reader.forward"), forward)
+            })
+        }))
+        .child(phone.then(|| {
+            when(
+                move || junk_action().is_some(),
+                move || {
+                    let junk = move || junk_action() == Some(true);
+                    ui::menu_item(
+                        Some(if untracked(junk) {
+                            Icon::Junk
+                        } else {
+                            Icon::Inbox
+                        }),
+                        move || {
+                            nsh_core::t!(if junk() {
+                                "mail.reader.mark_junk"
+                            } else {
+                                "mail.reader.not_junk"
+                            })
+                        },
+                        move || start(Action::Junk(untracked(junk))),
+                    )
+                    .disabled(busy)
+                },
+            )
+        }))
+        .child(phone.then(|| {
+            when(can_report, move || {
+                ui::menu_item(
+                    Some(Icon::ShieldAlert),
+                    tr("mail.reader.report_phishing"),
+                    move || start(Action::ReportPhishing),
+                )
+                .disabled(busy)
+            })
+        }))
+        .child(phone.then(|| {
+            ui::menu_item(Some(Icon::Code), tr("mail.reader.view_source"), move || {
+                viewing_source.set(true)
+            })
+        }))
+        .child(phone.then(ui::menu_separator))
         .child(message_actions::menu(store, action_targets))
         .child(ui::menu_separator())
         .child(print::can_print().then(|| {
@@ -877,45 +962,52 @@ fn selected_message(
             },
             move || prefs.set_show_translation_button(!prefs.show_translation_button()),
         ));
-    let inspect = styled::toolbar_group()
-        .max_w(percentage(1.0))
-        .flex_wrap()
-        .child(dynamic(move || {
-            folders.with(|f| f.junk_action).map(|junk| {
-                let (icon, label) = if junk {
-                    (Icon::Junk, "mail.reader.mark_junk")
-                } else {
-                    (Icon::Inbox, "mail.reader.not_junk")
-                };
-                styled::toolbar_button(move || (icon, None), tr(label))
-                    .disabled(busy)
-                    .on_press(move || start(Action::Junk(junk)))
-                    .into_element()
-            })
-        }))
-        .child(when(
-            move || !is_phishing.get() && folders.with(|f| f.phishing),
+    let translate_button = move || {
+        when(
+            move || needs_translate.get() && !translating.get() && !has_translation(),
             move || {
+                if phone {
+                    ui::phone::bar_button(|| (Icon::Languages, None), tr("mail.reader.translate"))
+                        .on_press(translate_now)
+                } else {
+                    styled::toolbar_button(|| (Icon::Languages, None), tr("mail.reader.translate"))
+                        .on_press(translate_now)
+                }
+            },
+        )
+    };
+    let inspect = |reading_options: AnyElement| {
+        styled::toolbar_group()
+            .max_w(percentage(1.0))
+            .flex_wrap()
+            .child(dynamic(move || {
+                junk_action().map(|junk| {
+                    let (icon, label) = if junk {
+                        (Icon::Junk, "mail.reader.mark_junk")
+                    } else {
+                        (Icon::Inbox, "mail.reader.not_junk")
+                    };
+                    styled::toolbar_button(move || (icon, None), tr(label))
+                        .disabled(busy)
+                        .on_press(move || start(Action::Junk(junk)))
+                        .into_element()
+                })
+            }))
+            .child(when(can_report, move || {
                 styled::toolbar_button(
                     || (Icon::ShieldAlert, None),
                     tr("mail.reader.report_phishing"),
                 )
                 .disabled(busy)
                 .on_press(move || start(Action::ReportPhishing))
-            },
-        ))
-        .child(
-            styled::toolbar_button(|| (Icon::Code, None), tr("mail.reader.view_source"))
-                .on_press(move || viewing_source.set(true)),
-        )
-        .child(when(
-            move || needs_translate.get() && !translating.get() && !has_translation(),
-            move || {
-                styled::toolbar_button(|| (Icon::Languages, None), tr("mail.reader.translate"))
-                    .on_press(translate_now)
-            },
-        ))
-        .child(reading_options);
+            }))
+            .child(
+                styled::toolbar_button(|| (Icon::Code, None), tr("mail.reader.view_source"))
+                    .on_press(move || viewing_source.set(true)),
+            )
+            .child(translate_button())
+            .child(reading_options)
+    };
     let message_ctx = move || {
         selected.with(|msg| match msg {
             Some(m) => MessageContext {
@@ -951,20 +1043,194 @@ fn selected_message(
         };
         keep_notices_clear(reply_height.get() + mark);
     });
-
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(reader_handle(
+    let extension_actions = extensions.render_slot_with(SlotId::ReaderActions, message_ctx);
+    let reading_options = reading_options.into_element();
+    if let Some(bars) = ui::phone::Bars::current() {
+        effect(move || {
+            bars.bottom.set(reply_height.get() + safe_area().bottom.0);
+        });
+    }
+    let header = if let Some(slot) = native {
+        slot.fill(ui::phone::NativeBar {
+            title: Rc::new(String::new),
+            subtitle: None,
+            leading: Rc::new(Vec::new),
+            trailing: Rc::new(move || {
+                use nsh_core::element::header::HeaderItem;
+                let mut items = Vec::with_capacity(4);
+                items.push(
+                    HeaderItem::symbol("ellipsis")
+                        .key("message-more")
+                        .label(nsh_core::t!("mail.reader.reading_options"))
+                        .on_press(move || more_open.set(true)),
+                );
+                items.push(
+                    HeaderItem::symbol(if starred.get() { "star.fill" } else { "star" })
+                        .key("message-star")
+                        .label(nsh_core::t!(if starred.get() {
+                            "mail.reader.unstar"
+                        } else {
+                            "mail.reader.star"
+                        }))
+                        .disabled(flag_disabled())
+                        .on_press(move || start(Action::Star(!starred.get_untracked()))),
+                );
+                items.push(
+                    HeaderItem::symbol(if seen.get() {
+                        "envelope.badge"
+                    } else {
+                        "envelope.open"
+                    })
+                    .key("message-seen")
+                    .label(nsh_core::t!(if seen.get() {
+                        "mail.reader.mark_unread"
+                    } else {
+                        "mail.reader.mark_read"
+                    }))
+                    .disabled(flag_disabled())
+                    .on_press(move || start(Action::Seen(!seen.get_untracked()))),
+                );
+                if needs_translate.get() && !translating.get() && !has_translation() {
+                    items.push(
+                        HeaderItem::symbol("character.bubble")
+                            .key("message-translate")
+                            .label(nsh_core::t!("mail.reader.translate"))
+                            .on_press(translate_now),
+                    );
+                }
+                items
+            }),
+        });
+        // The menu needs no room of its own: it docks to the screen's foot.
+        view()
+            .absolute()
+            .pt_safe_area()
+            .child(extension_actions)
+            .child(reading_options)
+            .into_element()
+    } else if phone {
+        phone_back_bar(
+            on_departure,
+            view()
+                .flex_row()
+                .items_center()
+                .child(extension_actions)
+                .child(translate_button())
+                .child(
+                    ui::phone::bar_button(
+                        move || {
+                            let glyph = if seen.get() {
+                                Icon::Mail
+                            } else {
+                                Icon::MailOpen
+                            };
+                            (glyph, None)
+                        },
+                        move || {
+                            nsh_core::t!(if seen.get() {
+                                "mail.reader.mark_unread"
+                            } else {
+                                "mail.reader.mark_read"
+                            })
+                        },
+                    )
+                    .disabled(flag_disabled)
+                    .on_press(move || start(Action::Seen(!seen.get_untracked()))),
+                )
+                .child(
+                    ui::phone::bar_button(
+                        move || {
+                            if starred.get() {
+                                (Icon::StarFilled, Some(ui::star_color()))
+                            } else {
+                                (Icon::Star, None)
+                            }
+                        },
+                        move || {
+                            nsh_core::t!(if starred.get() {
+                                "mail.reader.unstar"
+                            } else {
+                                "mail.reader.star"
+                            })
+                        },
+                    )
+                    .disabled(flag_disabled)
+                    .on_press(move || start(Action::Star(!starred.get_untracked()))),
+                )
+                .child(reading_options),
+        )
+        .into_element()
+    } else {
+        reader_handle(
             styled::toolbar()
                 .child(respond)
                 .child(file)
                 .child(mark)
-                .child(inspect)
-                .child(extensions.render_slot_with(SlotId::ReaderActions, message_ctx)),
+                .child(inspect(reading_options))
+                .child(extension_actions),
             selected,
             id,
-        ))
+        )
+        .into_element()
+    };
+    // In the thumb's reach on a phone: answering, and where the message goes.
+    let phone_commands = move || {
+        use ui::phone::{action_item, action_row, bottom_bar};
+        let answer_all = when(has_others, move || {
+            action_item(
+                Icon::ReplyAll,
+                "compose.reply_all",
+                false,
+                tr("mail.reader.reply_all"),
+            )
+            .on_press(move || answer(true))
+        })
+        .otherwise(move || {
+            action_item(
+                Icon::ForwardMail,
+                "compose.forward",
+                false,
+                tr("mail.reader.forward"),
+            )
+            .on_press(forward)
+        });
+        bottom_bar(
+            reply_height,
+            action_row()
+                .child(
+                    action_item(Icon::Reply, "compose.reply", false, tr("mail.reader.reply"))
+                        .on_press(open_reply),
+                )
+                .child(answer_all)
+                .child(when(can_archive, move || {
+                    action_item(
+                        Icon::Archive,
+                        "mail.reader.archive",
+                        false,
+                        tr("mail.reader.archive"),
+                    )
+                    .disabled(busy)
+                    .on_press(file_away)
+                }))
+                .child(
+                    action_item(Icon::MoveTo, "phone.move", false, tr("mail.reader.move"))
+                        .disabled(move || !can_move())
+                        .on_press(move || moving.set(true)),
+                )
+                .child(
+                    action_item(Icon::Trash, "calendar.delete", true, move || {
+                        nsh_core::t!(delete_label())
+                    })
+                    .disabled(move || busy() || deletion().is_none())
+                    .on_press(delete),
+                ),
+        )
+    };
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(header)
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
         // Unkeyed, the next message reuses these native nodes: its HTML loads
         // into the warm WebView instead of a new one (process, data store and
@@ -1030,7 +1296,9 @@ fn selected_message(
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
         // appear: they keep above it, and above the mark in the corner.
-        .child(
+        .child(if phone {
+            phone_commands().into_element()
+        } else {
             view()
                 .on_layout(move |bounds: &Bounds<Points>| {
                     reply_height.set(bounds.size.height.0);
@@ -1039,8 +1307,9 @@ fn selected_message(
                     SurfaceId::ReaderQuickReply,
                     message_ctx,
                     move || styled::quick_reply_bar(quick_draft, open_reply),
-                )),
-        )
+                ))
+                .into_element()
+        })
         .child(when(viewing_source, move || {
             message_source_dialog(store, id, move || viewing_source.set(false))
         }))

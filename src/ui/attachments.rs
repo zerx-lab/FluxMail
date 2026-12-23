@@ -18,10 +18,12 @@ use nsh_core::{
 };
 
 use super::{
-    ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, Variant,
+    ButtonSize, FilterTab, GUTTER, HAIRLINE, Icon, IconSize, Variant,
     appearance::content_surface,
     button::{column_button, sized_icon_button},
-    check_menu_item, cross_fade, disclosure_chevron, icon,
+    check_menu_item, cross_fade, disclosure_chevron,
+    field::touch_search_frame,
+    filter_bar, icon,
     kbd::kbd,
     list_date, menu_button, progress_bar, settle, sized_button, sized_icon_label_button,
     tokens::{DISABLED_OPACITY, RING_WIDTH, control_height},
@@ -382,21 +384,27 @@ fn count_label(count: usize) -> String {
 
 fn search_box(filters: Signal<Filters>, search: ElementRef) -> View {
     let label = tr("attachments.search");
-    view()
+    let frame = view()
         .flex_1()
         .min_w(px(0.0))
-        .when(is_desktop(), |v| v.max_w(px(420.0)))
         .flex_row()
         .items_center()
         .gap_2()
-        .min_h(control_height())
-        .ps_2p5()
-        .pe_1()
-        .rounded(move || theme().radius)
-        .bg(move || theme().card)
-        .border(HAIRLINE)
-        .border_color(move || theme().input)
-        .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .min_h(control_height());
+    let frame = if is_desktop() {
+        frame
+            .max_w(px(420.0))
+            .ps_2p5()
+            .pe_1()
+            .rounded(move || theme().radius)
+            .bg(move || theme().card)
+            .border(HAIRLINE)
+            .border_color(move || theme().input)
+            .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+    } else {
+        touch_search_frame(frame)
+    };
+    frame
         .child(icon(Icon::Search, IconSize::Md).text_color(move || theme().muted_foreground))
         .child(
             input()
@@ -464,32 +472,48 @@ pub(crate) fn toolbar(
     cursor: Cursor,
 ) -> impl IntoElement {
     let desktop = is_desktop();
-    let kinds = view().flex_row().items_center().gap_1().children(
-        [
-            (Kind::All, "attachments.all"),
-            (Kind::Document, "attachments.documents"),
-            (Kind::Image, "attachments.images"),
-            (Kind::Archive, "attachments.archives"),
-            (Kind::Other, "attachments.other"),
-        ]
-        .into_iter()
-        .map(move |(kind, key)| {
-            let active = move || filters.with(|f| f.kind == kind);
-            sized_button(Variant::Ghost, ButtonSize::Sm, tr(key))
-                .px_2()
-                .selected(active)
-                .style_when(active, |s| s.bg(move || theme().sidebar_accent))
-                .on_press(move || filters.update(|f| f.kind = kind))
-        }),
-    );
+    let kinds = [
+        (Kind::All, "attachments.all"),
+        (Kind::Document, "attachments.documents"),
+        (Kind::Image, "attachments.images"),
+        (Kind::Archive, "attachments.archives"),
+        (Kind::Other, "attachments.other"),
+    ];
     let kinds = if desktop {
-        kinds.into_element()
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .children(kinds.into_iter().map(move |(kind, key)| {
+                let active = move || filters.with(|f| f.kind == kind);
+                sized_button(Variant::Ghost, ButtonSize::Sm, tr(key))
+                    .px_2()
+                    .selected(active)
+                    .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+                    .on_press(move || filters.update(|f| f.kind = kind))
+            }))
+            .into_element()
     } else {
+        let chips = kinds.into_iter().map(|(value, label)| FilterTab {
+            value,
+            label,
+            count: None,
+        });
         scroll()
             .horizontal()
             .w_full()
             .h(control_height())
-            .child(kinds)
+            .child(
+                view()
+                    .min_h(control_height())
+                    .justify_center()
+                    .child(filter_bar(
+                        chips.collect(),
+                        ButtonSize::Md,
+                        move || filters.with(|f| f.kind),
+                        move |kind| filters.update(|f| f.kind = kind),
+                    )),
+            )
             .into_element()
     };
     let count_text = move || {
@@ -1291,8 +1315,16 @@ fn item(
         } else {
             size.clone()
         };
+        // The date ends the name's line and the size the person's, so both
+        // keep one trailing edge.
+        let named = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(title.flex_1().min_w(px(0.0)))
+            .child((!nested).then(|| muted(move || list_date(date)).tabular_nums()));
         what.child(
-            view().flex_1().min_w(px(0.0)).gap_1().child(title).child(
+            view().flex_1().min_w(px(0.0)).gap_1().child(named).child(
                 view()
                     .flex_row()
                     .items_center()
@@ -1376,8 +1408,8 @@ fn item(
                 .pe_1()
                 .child(muted(size).tabular_nums().text_right())
         }))
-        .child((desktop || !nested).then(|| {
-            view().when(desktop, |v| v.w(DATE).pe_1()).child(
+        .child(desktop.then(|| {
+            view().w(DATE).pe_1().child(
                 (!nested).then(|| muted(move || list_date(date)).tabular_nums().text_right()),
             )
         }));

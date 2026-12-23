@@ -64,6 +64,15 @@ pub(crate) use translation::translation_settings_surface;
 pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};
 pub(crate) use workbench::workbench_surface;
 
+/// The height of a bar at the window's foot, which its layout sets: notices
+/// keep above it for as long as the current scope lives.
+fn pinned_bar(store: Store) -> Signal<f32> {
+    let height = signal(0.0_f32);
+    let keep_clear = store.notifications().pin_bottom_bar();
+    effect(move || keep_clear(height.get()));
+    height
+}
+
 fn mobile_attachment_button(nav: Nav) -> impl IntoElement {
     ui::icon_label_button(Variant::Ghost, Icon::Paperclip, tr("attachments.title"))
         .justify_start()
