@@ -132,14 +132,6 @@ impl Engine {
                     limit.min(Self::MAX_PAGE_SIZE),
                 )?,
             )),
-            Query::AttachmentPage {
-                account,
-                before,
-                limit,
-                cached_only,
-            } => self
-                .attachment_page(account, before, limit, cached_only)
-                .map(Response::AttachmentPage),
             Query::Messages {
                 scope,
                 before,
@@ -526,6 +518,7 @@ impl Engine {
             Command::SetSenderScreening { enabled } => self.set_sender_screening(enabled),
             Command::DecideSenders { senders, decision } => self.decide_senders(&senders, decision),
             Command::ForgetSenders { senders } => self.forget_senders(&senders),
+            Command::RetryAttachments { account } => self.retry_attachments(account),
             Command::ImportMessages {
                 mailbox,
                 format,

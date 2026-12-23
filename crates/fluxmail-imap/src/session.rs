@@ -1395,6 +1395,18 @@ impl MailSession for ImapSession {
         Ok(message::structure(&answer, uid))
     }
 
+    fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, BodyPart)>, RemoteError> {
+        let commands: Vec<Command<'_>> = uid_sets(uids)
+            .iter()
+            .map(|set| Command::new("UID FETCH").arg(set).arg("BODYSTRUCTURE"))
+            .collect();
+        let mut found = Vec::with_capacity(uids.len());
+        for answer in self.exec_all(&commands)? {
+            found.extend(message::structures(&answer));
+        }
+        Ok(found)
+    }
+
     fn fetch_sections(
         &mut self,
         uid: Uid,

@@ -56,6 +56,8 @@ pub enum Query {
         account: Option<AccountId>,
         before: Option<MessageId>,
         limit: u32,
+        /// Carry the previous page's failures. An explicit refresh starts
+        /// with an empty list so a recovered account can be queried again.
         #[serde(default)]
         cached_only: Vec<AccountId>,
     },
@@ -65,17 +67,6 @@ pub enum Query {
         filter: crate::AttachmentFilter,
         offset: u32,
         limit: u32,
-    },
-    /// Scan up to `limit` possible attachment-bearing messages in Everything,
-    /// optionally restricted to one account. Continue with the page's `next`.
-    AttachmentPage {
-        account: Option<AccountId>,
-        before: Option<MessageId>,
-        limit: u32,
-        /// Carry the previous page's failures. An explicit refresh starts
-        /// with an empty list so a recovered account can be queried again.
-        #[serde(default)]
-        cached_only: Vec<AccountId>,
     },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
     /// when given (the last message of the previous page).
@@ -498,7 +489,6 @@ pub enum Response {
     ServerCertificate(Vec<CertificateInfo>),
     Mailboxes(Vec<Mailbox>),
     Messages(Vec<MessageSummary>),
-    AttachmentPage(crate::AttachmentPage),
     RefreshAttachmentIndex(crate::AttachmentProgress),
     AttachmentResults(crate::AttachmentResults),
     Threads(Vec<ThreadSummary>),
@@ -851,6 +841,13 @@ pub enum Command {
     /// [`Event::SenderPoliciesChanged`].
     ForgetSenders {
         senders: Vec<String>,
+    },
+    /// Asks again for the attachments of messages whose server refused to
+    /// describe them, optionally of one account. Scans skip those otherwise.
+    /// Answered with [`Event::AttachmentIndexChanged`] when there are any;
+    /// [`Query::RefreshAttachmentIndex`] then does the asking.
+    RetryAttachments {
+        account: Option<AccountId>,
     },
     /// Appends the messages of `data` to the folder, with the read, answered,
     /// flagged, draft and forwarded state their `Status`, `X-Status` and
@@ -3988,6 +3985,9 @@ mod tests {
             incomplete: 2,
             groups: Vec::new(),
         }));
+        round_trip(&Command::RetryAttachments {
+            account: Some(AccountId::new(1)),
+        });
         round_trip(&Event::AttachmentIndexChanged);
     }
 

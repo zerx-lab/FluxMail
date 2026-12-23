@@ -117,12 +117,23 @@ pub(crate) fn move_maildrop(
              WHERE account_id = ?1 AND substr(uidl, 1, length(?2)) = ?2",
             vec![account.get().into(), from.into()],
         )?;
+        // The rows name the messages they named before. A settled row that
+        // takes another remote id would lose what is cached of its message
+        // (trigger `attachment_message_source`), so none is settled meanwhile.
         exec(
             txn,
-            "UPDATE messages SET remote_id = ?3 || substr(remote_id, length(?2) + 1)
+            "UPDATE messages SET remote_id = ?3 || substr(remote_id, length(?2) + 1),
+                 pending = pending + 2
              WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?1)
                AND substr(remote_id, 1, length(?2)) = ?2",
             vec![account.get().into(), from.into(), to.into()],
+        )?;
+        exec(
+            txn,
+            "UPDATE messages SET pending = pending - 2
+             WHERE pending >= 2
+               AND mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?1)",
+            vec![account.get().into()],
         )?;
         if let Some((mailbox, state)) = &rename.sync_state {
             mailboxes::set_sync_state(txn, *mailbox, Some(state))?;

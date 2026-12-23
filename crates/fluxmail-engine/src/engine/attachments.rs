@@ -1,51 +1,94 @@
-//! Newest-first attachment groups. The cursor belongs to the scan, not the
-//! output: a page of inline images or inaccessible messages still advances.
+//! Filling the attachment index, newest first. The cursor belongs to the
+//! scan, not to what it finds: a page of inaccessible messages still advances.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::{mem, slice};
 
 use fluxmail_proto::{
-    AccountId, Attachment, AttachmentGroup, AttachmentLocation, AttachmentPage, AttachmentProgress,
-    MessageId, MessageSummary, ServerSettings,
+    AccountId, AttachmentProgress, MailboxId, MessageId, MessageSummary, ServerSettings,
 };
 
 use super::Engine;
-use crate::driver::{Request, imap::structure};
-use crate::{Error, RemoteErrorKind, ops, parse};
+use crate::driver::{Reply, Request, StructureOf, Structures, imap::structure};
+use crate::{AttachmentListing, Error, MessageLocation, ops, parse};
 
-/// Yield a continuation rather than monopolizing the sync worker or skipping
-/// candidates once a page has required this many network lookups.
-const STRUCTURES_PER_PAGE: usize = 8;
+/// Yield a continuation rather than monopolizing the sync worker once a page
+/// has required this many network lookups. The worker answers other requests
+/// between two of them. Each account whose server hung up on a message may
+/// cost one more (see [`Engine::still_answers`]).
+const REQUESTS_PER_PAGE: usize = 8;
 
+/// How many messages of a mailbox one lookup asks for. Halving a failed
+/// lookup down to its first message takes six, within `REQUESTS_PER_PAGE`:
+/// every page is done with its first message, so the scan always advances.
+const STRUCTURES_PER_REQUEST: usize = 32;
+
+#[derive(Default)]
 struct Scan {
-    requests: usize,
     offline: HashSet<AccountId>,
+    /// Mailboxes the server does not open or read from at present; their
+    /// account is still there.
+    unusable: HashSet<MailboxId>,
+    /// Mailboxes with a message the server put off when asked for it alone.
+    put_off: HashSet<MailboxId>,
+    /// Accounts with a mailbox that is unusable for being put off.
+    waiting: HashSet<AccountId>,
+    /// The last message of each account that its server described.
+    described: HashMap<AccountId, Wanted>,
+    /// Messages the server hung up on when asked for each alone.
+    dropped: Vec<Wanted>,
+    /// The messages of each account asked with operations still queued.
+    busy: HashMap<AccountId, HashSet<MessageId>>,
 }
 
-struct Parsed {
+impl Scan {
+    /// Notes what a failed lookup says is not worth asking again. Fails
+    /// itself when the failure is not the server's.
+    fn give_up(&mut self, account: AccountId, error: Error) -> Result<(), Error> {
+        match error {
+            Error::Storage(_) | Error::Poisoned => return Err(error),
+            Error::MailboxUnusable(mailbox) => {
+                self.unusable.insert(mailbox);
+            }
+            Error::MessageGone(_) | Error::MessageNotFound(_) => {}
+            // Connection, login and worker failures apply to the account.
+            // Still list its stored messages and other accounts.
+            _ => {
+                self.offline.insert(account);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A message only its server can describe.
+struct Wanted {
+    /// Its place among the page's candidates.
+    position: usize,
+    id: MessageId,
+    has_files: bool,
+    location: MessageLocation,
     generation: u64,
-    files: Vec<Attachment>,
-    incomplete: bool,
+    token: u64,
+}
+
+enum Local {
+    Listed,
+    /// Neither the message nor its structure is stored.
+    Missing,
+    /// The message changed meanwhile, or is gone.
+    Changed,
 }
 
 impl Engine {
-    pub(super) fn attachment_page(
-        &self,
-        account: Option<AccountId>,
-        before: Option<MessageId>,
-        limit: u32,
-        cached_only: Vec<AccountId>,
-    ) -> Result<AttachmentPage, Error> {
-        let mut groups = Vec::new();
-        let progress =
-            self.scan_attachments(account, before, limit, cached_only, Some(&mut groups))?;
-        Ok(AttachmentPage {
-            groups,
-            next: progress.next,
-            unavailable: progress.unavailable,
-            cached_only: progress.cached_only,
-        })
+    pub(super) fn retry_attachments(&self, account: Option<AccountId>) -> Result<(), Error> {
+        Ok(self.shared.lock()?.retry_attachments(account)?)
     }
 
+    /// Lists the files of up to `limit` waiting messages. A message leaves
+    /// the queue with its listing, even an empty or incomplete one; only a
+    /// failure that may pass keeps it waiting.
     pub(super) fn refresh_attachment_index(
         &self,
         account: Option<AccountId>,
@@ -53,250 +96,353 @@ impl Engine {
         limit: u32,
         cached_only: Vec<AccountId>,
     ) -> Result<AttachmentProgress, Error> {
-        self.scan_attachments(account, before, limit, cached_only, None)
-    }
-
-    /// Legacy pages return every group directly. Index refreshes visit only
-    /// pending candidates, including successful parses that yield no files.
-    fn scan_attachments(
-        &self,
-        account: Option<AccountId>,
-        before: Option<MessageId>,
-        limit: u32,
-        cached_only: Vec<AccountId>,
-        groups: Option<&mut Vec<AttachmentGroup>>,
-    ) -> Result<AttachmentProgress, Error> {
-        let progress = AttachmentProgress {
-            next: None,
-            unavailable: 0,
-            cached_only,
-        };
         if limit == 0 {
-            return Ok(progress);
+            return Ok(AttachmentProgress {
+                cached_only,
+                ..AttachmentProgress::default()
+            });
         }
         let limit = limit.min(Self::MAX_PAGE_SIZE);
-        let storage = self.shared.lock()?;
-        if let Some(id) = before
-            && !storage
-                .message_location(id)?
-                .is_some_and(|location| account.is_none_or(|a| a == location.account))
-        {
-            return Err(Error::MessageNotFound(id));
-        }
-        if groups.is_some() {
-            let candidates = storage.attachment_candidates(account, before, limit + 1)?;
-            drop(storage);
-            self.process_candidates(
-                candidates.into_iter().map(|message| (message, None)),
-                limit,
-                progress,
-                groups,
-            )
-        } else {
-            let candidates = storage.attachment_pending(account, before, limit + 1)?;
-            drop(storage);
-            self.process_candidates(
-                candidates
-                    .into_iter()
-                    .map(|(message, token)| (message, Some(token))),
-                limit,
-                progress,
-                None,
-            )
-        }
-    }
-
-    fn process_candidates(
-        &self,
-        candidates: impl Iterator<Item = (MessageSummary, Option<u64>)>,
-        limit: u32,
-        mut progress: AttachmentProgress,
-        mut groups: Option<&mut Vec<AttachmentGroup>>,
-    ) -> Result<AttachmentProgress, Error> {
+        let candidates = {
+            let storage = self.shared.lock()?;
+            if let Some(id) = before
+                && !storage
+                    .message_location(id)?
+                    .is_some_and(|location| account.is_none_or(|a| a == location.account))
+            {
+                return Err(Error::MessageNotFound(id));
+            }
+            storage.attachment_pending(account, before, limit + 1)?
+        };
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut scan = Scan {
-            requests: 0,
-            offline: progress.cached_only.drain(..).collect(),
+            offline: cached_only.into_iter().collect(),
+            ..Scan::default()
         };
-        let mut last = None;
-        for (index, (mut message, generation)) in candidates.enumerate() {
-            if index == limit || scan.requests == STRUCTURES_PER_PAGE {
-                progress.next = last;
-                break;
-            }
-            let id = message.id;
-            last = Some(id);
-            let Some(Parsed {
-                generation,
-                mut files,
-                incomplete,
-            }) = self.catalog_message(&mut message, generation, &mut scan)?
-            else {
-                progress.unavailable += 1;
-                continue;
-            };
-            let Some(groups) = &mut groups else {
-                // The results query counts persisted incomplete messages.
-                // A stale write is left for a later pass, never a negative hit.
-                if !self
-                    .shared
-                    .lock()?
-                    .index_attachments(&message, generation, &files, incomplete)?
-                {
-                    progress.unavailable += 1;
-                }
-                continue;
-            };
-            progress.unavailable += u32::from(incomplete);
-            if !files.is_empty() {
-                let cached = self.shared.lock()?.cached_parts(id)?;
-                for file in &mut files {
-                    if let Some(&size) = cached.get(&file.part) {
-                        file.location = AttachmentLocation::Cached;
-                        file.size = size;
-                    }
-                }
-                groups.push(AttachmentGroup {
-                    message,
-                    attachments: files,
-                });
+        let mut failed = Vec::new();
+        let mut wanted = Vec::new();
+        for (position, message) in candidates.iter().take(limit).enumerate() {
+            match self.list_local(message.id, message.has_attachments == Some(true))? {
+                Local::Listed => {}
+                Local::Changed => failed.push(position),
+                Local::Missing => match self.locate(position, message, &mut scan)? {
+                    Some(message) => wanted.push(message),
+                    None => failed.push(position),
+                },
             }
         }
-        progress.cached_only.extend(scan.offline);
-        progress.cached_only.sort_unstable();
-        Ok(progress)
+        let unasked = self.list_remote(batches(wanted), &mut scan, &mut failed)?;
+        // Messages from the first unasked one on are visited again.
+        let end = unasked.unwrap_or(limit);
+        let more = unasked.is_some() || candidates.len() > limit;
+        let next = more
+            .then(|| candidates.get(end.checked_sub(1)?).map(|last| last.id))
+            .flatten();
+        let unavailable = failed.iter().filter(|&&position| position < end).count();
+        let mut cached_only: Vec<AccountId> = scan.offline.into_iter().collect();
+        cached_only.sort_unstable();
+        Ok(AttachmentProgress {
+            next,
+            unavailable: u32::try_from(unavailable).unwrap_or(u32::MAX),
+            cached_only,
+        })
     }
 
-    fn catalog_message(
-        &self,
-        message: &mut MessageSummary,
-        mut generation: Option<u64>,
-        scan: &mut Scan,
-    ) -> Result<Option<Parsed>, Error> {
-        let id = message.id;
-        let mut fetched = false;
-        loop {
-            // Fetching a structure changes the source token. Re-snapshot once
-            // under the same lock and prefer a whole message that raced it.
-            let (token, raw, cached) = {
-                let storage = self.shared.lock()?;
-                if fetched {
-                    let Some(current) = storage.summaries(&[id])?.pop() else {
-                        return Ok(None);
-                    };
-                    if current.account != message.account {
-                        return Ok(None);
-                    }
-                    *message = current;
-                    generation = None;
-                }
-                let token = match generation {
-                    Some(token) => token,
-                    None => match storage.attachment_generation(id)? {
-                        Some(token) => token,
-                        None => return Ok(None),
-                    },
-                };
-                let raw = storage.message_body(id)?;
-                let cached = if raw.is_none() {
-                    storage.message_structure(id)?
-                } else {
-                    None
-                };
-                (token, raw, cached)
+    /// Lists the files from what is stored of the message.
+    fn list_local(&self, id: MessageId, has_files: bool) -> Result<Local, Error> {
+        let (token, raw, cached) = {
+            let storage = self.shared.lock()?;
+            let Some(token) = storage.attachment_token(id)? else {
+                return Ok(Local::Changed);
             };
-            let files = if let Some(raw) = raw {
-                parse::catalog_files(id, &raw)
-            } else if let Some(root) = cached.as_deref().and_then(structure::decode) {
-                let shape = structure::structure(&root, &|_| false);
-                parse::catalog_from_structure(id, &shape).filter(|files| {
-                    files
-                        .iter()
-                        .all(|file| structure::find(&root, &file.part.0).is_some())
-                })
-            } else if !fetched && self.catalog_structure(message, token, scan)? {
-                fetched = true;
-                continue;
+            let raw = storage.message_body(id)?;
+            let cached = if raw.is_none() {
+                storage.message_structure(id)?
             } else {
-                return Ok(None);
+                None
             };
-            let Some(mut files) = files else {
-                return Ok(None);
-            };
-            // A CID without an explicit inline disposition can still be
-            // embedded by the HTML. Only a whole message can resolve that.
-            let mut incomplete = files.is_empty() && message.has_attachments == Some(true);
-            files.retain(|file| {
-                if file.inline {
-                    return false;
-                }
-                if file.location == AttachmentLocation::Remote && file.content_id.is_some() {
-                    incomplete = true;
-                    return false;
-                }
-                true
-            });
-            return Ok(Some(Parsed {
-                generation: token,
-                files,
-                incomplete,
-            }));
-        }
+            (token, raw, cached)
+        };
+        let listing = if let Some(raw) = raw {
+            parse::files_of(id, &raw)
+        } else if let Some(root) = cached.as_deref().and_then(structure::decode) {
+            parse::listing_from_structure(id, &structure::structure(&root, &|_| false), has_files)
+        } else {
+            return Ok(Local::Missing);
+        };
+        self.publish(id, token, listing)
     }
 
-    fn catalog_structure(
+    fn publish(
         &self,
+        id: MessageId,
+        token: u64,
+        listing: AttachmentListing,
+    ) -> Result<Local, Error> {
+        let published = self
+            .shared
+            .lock()?
+            .index_attachments(id, Some(token), listing)?;
+        // A stale parse is left for a later pass, never a negative hit.
+        Ok(if published {
+            Local::Listed
+        } else {
+            Local::Changed
+        })
+    }
+
+    /// Where to ask for the structure of `message`; `None` when there is no
+    /// asking at present.
+    fn locate(
+        &self,
+        position: usize,
         message: &MessageSummary,
-        generation: u64,
         scan: &mut Scan,
-    ) -> Result<bool, Error> {
-        let account = message.account;
-        let id = message.id;
+    ) -> Result<Option<Wanted>, Error> {
+        let (id, account) = (message.id, message.account);
+        if scan.offline.contains(&account) {
+            return Ok(None);
+        }
+        let storage = self.shared.lock()?;
+        let busy = match scan.busy.entry(account) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
+                if !matches!(
+                    storage
+                        .account(account)?
+                        .and_then(|account| account.settings),
+                    Some(ServerSettings::Imap(_))
+                ) {
+                    scan.offline.insert(account);
+                    return Ok(None);
+                }
+                unknown.insert(ops::busy(&*storage, account)?)
+            }
+        };
+        let (Some(location), Some(generation), Some(token)) = (
+            storage.message_location(id)?,
+            storage.attachment_generation(id)?,
+            storage.attachment_token(id)?,
+        ) else {
+            return Ok(None);
+        };
+        // A body stored since says more than the server's description.
+        if location.local
+            || location.account != account
+            || busy.contains(&id)
+            || storage.body_len(id)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Wanted {
+            position,
+            id,
+            has_files: message.has_attachments == Some(true),
+            location,
+            generation,
+            token,
+        }))
+    }
+
+    /// Asks the server for the structures of `messages`, all of the mailbox
+    /// `location` is in.
+    fn look_up(
+        &self,
+        location: &MessageLocation,
+        messages: &[Wanted],
+    ) -> Result<Structures, Error> {
+        let request = Request::Structures {
+            remote: location.remote.clone(),
+            messages: messages
+                .iter()
+                .map(|message| StructureOf {
+                    id: message.id,
+                    location: message.location.clone(),
+                    generation: message.generation,
+                })
+                .collect(),
+        };
+        self.shared
+            .ask(location.account, request)
+            .and_then(Reply::structures)
+    }
+
+    /// Whether the server of `account` still describes a message it
+    /// described earlier in the scan. An answer from before it hung up on
+    /// another one does not tell that message from an outage.
+    fn still_answers(&self, account: AccountId, scan: &mut Scan) -> Result<bool, Error> {
         if scan.offline.contains(&account) {
             return Ok(false);
         }
-        let location = {
+        let Some(mut known) = scan.described.remove(&account) else {
+            // It takes logins and hangs up on every lookup, as a proxy whose
+            // backend is down: going on would log in for each message left.
+            // The cost: messages that each crash the server, when a page
+            // starts with several, end the scan of their account.
+            scan.offline.insert(account);
+            return Ok(false);
+        };
+        {
+            // Listing its files may have given it another generation.
             let storage = self.shared.lock()?;
-            if !matches!(
-                storage
-                    .account(account)?
-                    .and_then(|account| account.settings),
-                Some(ServerSettings::Imap(_))
-            ) {
-                scan.offline.insert(account);
-                return Ok(false);
-            }
-            let Some(location) = storage.message_location(id)? else {
+            let (Some(location), Some(generation)) = (
+                storage.message_location(known.id)?,
+                storage.attachment_generation(known.id)?,
+            ) else {
                 return Ok(false);
             };
-            if location.local
-                || location.account != account
-                || ops::busy(&*storage, account)?.contains(&id)
-            {
+            if location.local || location.account != account {
                 return Ok(false);
             }
-            location
-        };
-        scan.requests += 1;
-        match self.shared.ask(
-            account,
-            Request::Structure {
-                id,
-                location,
-                generation,
-            },
-        ) {
-            Ok(reply) => reply.done().map(|()| true),
-            Err(error @ (Error::Storage(_) | Error::Poisoned)) => Err(error),
-            // The source may have changed while the worker was fetching it.
-            Err(Error::MessageGone(_) | Error::MessageNotFound(_)) => Ok(true),
-            Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Protocol => Ok(false),
-            // Connection, authentication and worker failures apply to the
-            // account. Still serve its cached messages and all other accounts.
-            Err(_) => {
-                scan.offline.insert(account);
+            known.location = location;
+            known.generation = generation;
+        }
+        match self.look_up(&known.location, slice::from_ref(&known)) {
+            Ok(Structures::Answered { described, .. }) => Ok(described.contains(&known.id)),
+            Ok(Structures::Refused | Structures::PutOff | Structures::Dropped) => Ok(false),
+            Err(error) => {
+                scan.give_up(account, error)?;
                 Ok(false)
             }
         }
     }
+
+    /// Asks for the structures of `batches` and lists their files. Returns
+    /// the place of the first message there was no lookup left for.
+    fn list_remote(
+        &self,
+        mut batches: VecDeque<Vec<Wanted>>,
+        scan: &mut Scan,
+        failed: &mut Vec<usize>,
+    ) -> Result<Option<usize>, Error> {
+        let mut requests = 0;
+        // How many messages of an account were refused when asked for alone.
+        let mut refused: HashMap<AccountId, usize> = HashMap::new();
+        while requests < REQUESTS_PER_PAGE
+            && let Some(mut batch) = batches.pop_front()
+        {
+            let Some(first) = batch.first() else {
+                continue;
+            };
+            let (account, mailbox) = (first.location.account, first.location.mailbox);
+            if scan.offline.contains(&account) || scan.unusable.contains(&mailbox) {
+                failed.extend(batch.iter().map(|message| message.position));
+                continue;
+            }
+            requests += 1;
+            let answer = self.look_up(&first.location, &batch);
+            // A second mailbox is put off: the server is failing, not the
+            // mailbox. The next pages know only of accounts, and would find
+            // that out anew for every few messages.
+            if matches!(answer, Ok(Structures::PutOff)) && scan.waiting.contains(&account) {
+                scan.offline.insert(account);
+                failed.extend(batch.iter().map(|message| message.position));
+                continue;
+            }
+            // One message can spoil the answer for all: find it.
+            if batch.len() > 1
+                && matches!(
+                    answer,
+                    Ok(Structures::Refused | Structures::PutOff | Structures::Dropped)
+                )
+            {
+                let rest = batch.split_off(batch.len() / 2);
+                batches.push_front(rest);
+                batches.push_front(batch);
+                continue;
+            }
+            let (described, omitted) = match answer {
+                Ok(Structures::Answered {
+                    described, omitted, ..
+                }) => (described, omitted),
+                Ok(Structures::Refused) => {
+                    *refused.entry(account).or_default() += 1;
+                    (Vec::new(), batch.iter().map(|message| message.id).collect())
+                }
+                Ok(Structures::PutOff) => {
+                    // [SERVERBUG] or [LIMIT] may be about this message alone;
+                    // over a second one, it is the mailbox that has to wait.
+                    if !scan.put_off.insert(mailbox) {
+                        scan.unusable.insert(mailbox);
+                        scan.waiting.insert(account);
+                    }
+                    failed.extend(batch.iter().map(|message| message.position));
+                    continue;
+                }
+                Ok(Structures::Dropped) => {
+                    scan.dropped.append(&mut batch);
+                    continue;
+                }
+                Err(error) => {
+                    scan.give_up(account, error)?;
+                    failed.extend(batch.iter().map(|message| message.position));
+                    continue;
+                }
+            };
+            for message in batch {
+                let listed = if omitted.contains(&message.id) {
+                    self.publish(message.id, message.token, AttachmentListing::refused())?
+                } else {
+                    self.list_local(message.id, message.has_files)?
+                };
+                if !matches!(listed, Local::Listed) {
+                    failed.push(message.position);
+                } else if described.contains(&message.id) {
+                    scan.described.insert(account, message);
+                }
+            }
+        }
+        // Two messages refused, each alone, and not one described: the server
+        // may refuse every FETCH, and the next pages would ask for nearly
+        // every message alone. What was refused is settled, so a later scan
+        // starts behind it. A refused SELECT says nothing of the account's
+        // other mailboxes and is not counted: it costs no login, and at most
+        // one request per refused mailbox and page.
+        for (account, messages) in refused {
+            if messages > 1 && !scan.described.contains_key(&account) {
+                scan.offline.insert(account);
+            }
+        }
+        // A server that still describes another message of the account fails
+        // on these for what they are; any other may just be going down.
+        let mut answering = HashMap::new();
+        for message in mem::take(&mut scan.dropped) {
+            let account = message.location.account;
+            let answers = match answering.entry(account) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(unknown) => *unknown.insert(self.still_answers(account, scan)?),
+            };
+            let settled = answers
+                && matches!(
+                    self.publish(message.id, message.token, AttachmentListing::refused())?,
+                    Local::Listed
+                );
+            if !settled {
+                failed.push(message.position);
+            }
+        }
+        Ok(batches
+            .iter()
+            .flatten()
+            .map(|message| message.position)
+            .min())
+    }
+}
+
+/// Groups the messages by mailbox, keeping the order of the first of each.
+fn batches(wanted: Vec<Wanted>) -> VecDeque<Vec<Wanted>> {
+    let mut batches: VecDeque<Vec<Wanted>> = VecDeque::new();
+    for message in wanted {
+        let open = batches.iter_mut().find(|batch| {
+            batch.len() < STRUCTURES_PER_REQUEST
+                && batch
+                    .first()
+                    .is_some_and(|first| first.location.mailbox == message.location.mailbox)
+        });
+        match open {
+            Some(batch) => batch.push(message),
+            None => batches.push_back(vec![message]),
+        }
+    }
+    batches
 }

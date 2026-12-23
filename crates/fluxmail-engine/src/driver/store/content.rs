@@ -9,10 +9,11 @@ use super::{
     sync::{Reset, store_items},
     throttled, unsupported, usable,
 };
-use crate::driver::text_of;
-use crate::shared::{Ctx, Locked};
+use crate::driver::{keep_body, text_of};
+use crate::shared::Ctx;
 use crate::{
-    BodyState, Error, MessageLocation, MessageText, RemoteItem, StoreSession, ThreadLinks, parse,
+    AttachmentListing, BodyState, Error, MessageLocation, RemoteItem, StoreSession, ThreadLinks,
+    parse,
 };
 
 pub(super) fn answer(
@@ -21,12 +22,13 @@ pub(super) fn answer(
     request: &Request,
 ) -> Result<Reply, Error> {
     match request {
-        Request::Structure { .. } => Err(unsupported("only IMAP serves BODYSTRUCTURE")),
+        Request::Structures { .. } => Err(unsupported("only IMAP serves BODYSTRUCTURE")),
         Request::Body { id, location } => body(session, ctx, *id, location),
         Request::Source { id, location } => {
+            let generation = generation_of(ctx, *id)?;
             let raw = download(session, *id, location)?;
-            let body = parse::body(*id, &raw);
-            save(ctx, *id, raw.clone(), &body)?;
+            let (body, listing) = parse::body_and_listing(*id, &raw);
+            save(ctx, *id, generation, raw.clone(), &body, listing)?;
             Ok(Reply::Source(raw))
         }
         Request::Part { id, location, part } => part_reply(session, ctx, *id, location, part, None),
@@ -147,6 +149,12 @@ fn size_of(ctx: &Ctx<'_>, id: MessageId) -> Result<u64, Error> {
         .ok_or(Error::MessageGone(id))
 }
 
+fn generation_of(ctx: &Ctx<'_>, id: MessageId) -> Result<u64, Error> {
+    ctx.lock()?
+        .attachment_generation(id)?
+        .ok_or(Error::MessageGone(id))
+}
+
 fn body(
     session: &mut dyn StoreSession,
     ctx: &Ctx<'_>,
@@ -154,25 +162,40 @@ fn body(
     location: &MessageLocation,
 ) -> Result<Reply, Error> {
     let limit = u64::from(ctx.shared.options.whole_message_bytes);
+    let generation = generation_of(ctx, id)?;
     if size_of(ctx, id)? >= limit
         && let Some(body) = session.fetch_body(remote(id, location)?, id)?
     {
-        save_text(ctx, id, &body)?;
+        save_text(ctx, id, generation, &body)?;
         return Ok(Reply::Body(Box::new(body)));
     }
     let raw = download(session, id, location)?;
-    let body = parse::body(id, &raw);
-    save(ctx, id, raw, &body)?;
+    let (body, listing) = parse::body_and_listing(id, &raw);
+    save(ctx, id, generation, raw, &body, listing)?;
     Ok(Reply::Body(Box::new(body)))
 }
 
+/// Keeps the text of a body read without its raw bytes and lists its files:
+/// nothing else says what a heavy message holds. What was read of a source
+/// replaced since (`generation`) is not kept.
 fn save_text(
     ctx: &Ctx<'_>,
     id: MessageId,
+    generation: u64,
     body: &fluxmail_proto::MessageBody,
 ) -> Result<(), Error> {
     let text = text_of(body);
+    let listing = parse::listing_from_body(body);
     let mut storage = ctx.lock()?;
+    let current = storage
+        .attachment_generation(id)?
+        .ok_or(Error::MessageGone(id))?;
+    if current != generation {
+        return Ok(());
+    }
+    if storage.body_len(id)?.is_none() {
+        storage.index_attachments(id, None, listing)?;
+    }
     let summary = storage
         .set_message_text(id, &text)?
         .ok_or(Error::MessageGone(id))?;
@@ -180,31 +203,27 @@ fn save_text(
     Ok(())
 }
 
+/// Keeps a whole message, unless it has another source by now.
 fn save(
     ctx: &Ctx<'_>,
     id: MessageId,
+    generation: u64,
     raw: Vec<u8>,
     body: &fluxmail_proto::MessageBody,
+    listing: AttachmentListing,
 ) -> Result<(), Error> {
     // Preserve raw MIME for cryptographic verification and use MIME section
     // numbers for the attachments the parser advertises.
     let text = text_of(body);
-    save_locked(&mut ctx.lock()?, id, raw, &text)
-}
-
-fn save_locked(
-    storage: &mut Locked<'_>,
-    id: MessageId,
-    raw: Vec<u8>,
-    text: &MessageText,
-) -> Result<(), Error> {
-    storage
-        .set_message_body(id, raw, text.preview.clone())?
+    let mut storage = ctx.lock()?;
+    let current = storage
+        .attachment_generation(id)?
         .ok_or(Error::MessageGone(id))?;
-    let summary = storage
-        .set_message_text(id, text)?
-        .ok_or(Error::MessageGone(id))?;
-    announce_upserts(storage, vec![summary]);
+    if current == generation {
+        let summary =
+            keep_body(&mut storage, id, raw, &text, listing)?.ok_or(Error::MessageGone(id))?;
+        announce_upserts(&storage, vec![summary]);
+    }
     Ok(())
 }
 
@@ -220,7 +239,8 @@ fn is_mime_section(part: &PartId) -> bool {
 }
 
 /// A range is cut remotely where possible; otherwise the caller cuts
-/// the returned whole part. Only full downloads populate the part cache.
+/// the returned whole part. Only full downloads populate the part cache,
+/// and only while the message has the source they were read from.
 fn part_reply(
     session: &mut dyn StoreSession,
     ctx: &Ctx<'_>,
@@ -252,8 +272,8 @@ fn part_reply(
     let (bytes, body) = if download_mime {
         let raw = download(session, id, location)?;
         let data = parse::part(&raw, part).ok_or_else(missing)?;
-        let text = text_of(&parse::body(id, &raw));
-        (data, Some((raw, text)))
+        let (body, listing) = parse::body_and_listing(id, &raw);
+        (data, Some((raw, text_of(&body), listing)))
     } else {
         let remote = remote(id, location)?;
         if let Some((offset, length)) = range
@@ -272,11 +292,13 @@ fn part_reply(
 
     let mut storage = ctx.lock()?;
     if storage.attachment_generation(id)? != Some(generation) {
-        return Err(Error::MessageGone(id));
+        return Ok(Reply::Part(bytes));
     }
-    let cache = if let Some((raw, text)) = body {
+    let cache = if let Some((raw, text, listing)) = body {
         let cache = range.is_none() && raw.len() >= 1024 * 1024;
-        save_locked(&mut storage, id, raw, &text)?;
+        if let Some(summary) = keep_body(&mut storage, id, raw, &text, listing)? {
+            announce_upserts(&storage, vec![summary]);
+        }
         cache
     } else {
         true

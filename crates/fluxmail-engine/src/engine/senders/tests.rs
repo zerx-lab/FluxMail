@@ -144,14 +144,16 @@ fn switching_on_moves_nothing_and_holds_only_strangers() {
     );
     rig.drain();
     screen(&rig, true);
-    // The last round may still announce a row it stored. Any row the switch
-    // held would fail here.
+    // The last round may still announce a row it stored, or that the body it
+    // fetched for the preview has files to list. Any row the switch held
+    // would fail here.
     let told: Vec<Event> = rig
         .drain()
         .into_iter()
         .filter(|event| {
-            !matches!(event, Event::MessagesUpserted(rows)
-                if rows.iter().all(|row| row.screening == Screening::Clear))
+            !matches!(event, Event::AttachmentIndexChanged)
+                && !matches!(event, Event::MessagesUpserted(rows)
+                    if rows.iter().all(|row| row.screening == Screening::Clear))
         })
         .collect();
     assert_eq!(

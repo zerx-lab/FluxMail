@@ -56,24 +56,24 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    Authority, AutocryptPeer, BodyState, ContactCandidate, CopyState, DirectoryFields,
-    DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining,
-    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched, MailboxUpdate,
-    MailboxesReplaced, MaildropRename, MessageLocation, MessageRef, MessageText, NetworkOptions,
-    NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase,
-    QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord, Storage, StorageError,
-    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
-    Uid,
+    AttachmentListing, Authority, AutocryptPeer, BodyState, ContactCandidate, CopyState,
+    DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel,
+    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched,
+    MailboxUpdate, MailboxesReplaced, MaildropRename, MessageLocation, MessageRef, MessageText,
+    NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry,
+    OutboxPhase, QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord, Storage,
+    StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust,
+    ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, Attachment, AttachmentFilter, AttachmentResults, CardDavSettings,
-    CertificatePin, ContactId, CryptoScheme, Directory, DirectoryId, Failure, FailureKind,
-    Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue,
-    MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
-    OutboxId, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule,
-    SavedSearch, SavedSearchId, ScreenedSender, Screening, Search, SearchCriteria, SearchScope,
-    SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings,
-    Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate,
+    Account, AccountId, AttachmentFilter, AttachmentResults, CardDavSettings, CertificatePin,
+    ContactId, CryptoScheme, Directory, DirectoryId, Failure, FailureKind, Identity,
+    IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue, MailboxId,
+    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
+    OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch,
+    SavedSearchId, ScreenedSender, Screening, Search, SearchCriteria, SearchScope, SenderDecision,
+    SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId,
+    ThreadId, ThreadSummary, TrustedCertificate,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use rusqlite::Connection;
@@ -470,22 +470,12 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::page(db, scope, before, limit))
     }
 
-    fn attachment_candidates(
-        &self,
-        account: Option<AccountId>,
-        before: Option<MessageId>,
-        limit: u32,
-    ) -> Result<Vec<MessageSummary>, StorageError> {
-        self.worker
-            .run(move |db| messages::attachment_candidates(db, account, before, limit))
-    }
-
     fn attachment_pending(
         &self,
         account: Option<AccountId>,
         before: Option<MessageId>,
         limit: u32,
-    ) -> Result<Vec<(MessageSummary, u64)>, StorageError> {
+    ) -> Result<Vec<MessageSummary>, StorageError> {
         self.worker
             .run(move |db| attachment_index::pending(db, account, before, limit))
     }
@@ -495,23 +485,24 @@ impl Storage for SqliteStorage {
             .run(move |db| attachment_index::generation(db, message))
     }
 
+    fn attachment_token(&self, message: MessageId) -> Result<Option<u64>, StorageError> {
+        self.worker
+            .run(move |db| attachment_index::token(db, message))
+    }
+
     fn index_attachments(
         &mut self,
-        message: &MessageSummary,
-        generation: u64,
-        files: &[Attachment],
-        incomplete: bool,
+        message: MessageId,
+        token: Option<u64>,
+        listing: AttachmentListing,
     ) -> Result<bool, StorageError> {
-        let context = if files.is_empty() {
-            String::new()
-        } else {
-            AttachmentFilter::context(message)
-        };
-        let id = message.id;
-        let files = files.to_vec();
-        self.worker.run(move |db| {
-            attachment_index::publish(db, id, generation, context, files, incomplete)
-        })
+        self.worker
+            .run(move |db| attachment_index::publish(db, message, token, listing))
+    }
+
+    fn retry_attachments(&mut self, account: Option<AccountId>) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| attachment_index::retry(db, account))
     }
 
     fn attachment_results(
@@ -989,10 +980,6 @@ impl Storage for SqliteStorage {
     ) -> Result<bool, StorageError> {
         self.worker
             .run(move |db| bodies::set_structure(db, id, structure))
-    }
-
-    fn cached_parts(&self, id: MessageId) -> Result<HashMap<PartId, u64>, StorageError> {
-        self.worker.run(move |db| bodies::cached_parts(db, id))
     }
 
     fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError> {

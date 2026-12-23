@@ -79,9 +79,11 @@ impl AttachmentFilter {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentProgress {
+    /// Last message scanned if there is more to scan, even if nothing was found.
     pub next: Option<MessageId>,
     /// Unresolved candidates in this batch; indexed partial groups are counted separately.
     pub unavailable: u32,
+    /// Accounts for which subsequent pages should use local metadata only.
     pub cached_only: Vec<AccountId>,
 }
 
@@ -132,14 +134,15 @@ pub fn attachment_kind(attachment: &Attachment) -> AttachmentKind {
     {
         let by_ext = match ext.as_str() {
             "pdf" => Some(AttachmentKind::Pdf),
-            "ofd" | "docx" | "docm" | "odt" | "pptx" | "pptm" | "epub" => {
-                Some(AttachmentKind::Document)
-            }
+            "ofd" | "doc" | "docx" | "docm" | "dot" | "odt" | "rtf" | "wps" | "pages" | "ppt"
+            | "pptx" | "pptm" | "pps" | "dps" | "key" | "epub" => Some(AttachmentKind::Document),
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "heif" | "avif"
             | "tif" | "tiff" | "ico" => Some(AttachmentKind::Image),
             "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" => Some(AttachmentKind::Video),
             "mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" | "opus" => Some(AttachmentKind::Audio),
-            "csv" | "tsv" | "xlsx" | "xlsm" | "ods" => Some(AttachmentKind::Spreadsheet),
+            "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "ods" | "et" | "numbers" => {
+                Some(AttachmentKind::Spreadsheet)
+            }
             "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" => {
                 Some(AttachmentKind::Archive)
             }
@@ -170,7 +173,7 @@ pub fn attachment_kind(attachment: &Attachment) -> AttachmentKind {
     if mime.starts_with("audio/") {
         return AttachmentKind::Audio;
     }
-    if mime == "message/rfc822" {
+    if matches!(mime.as_str(), "message/rfc822" | "message/global") {
         return AttachmentKind::Email;
     }
     if matches!(mime.as_str(), "text/calendar" | "application/ics") {
@@ -181,14 +184,26 @@ pub fn attachment_kind(attachment: &Attachment) -> AttachmentKind {
         "text/csv"
             | "text/tab-separated-values"
             | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.ms-excel"
             | "application/vnd.ms-excel.sheet.macroenabled.12"
+            | "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+            | "application/vnd.apple.numbers"
+            | "application/x-iwork-numbers-sffnumbers"
             | "application/vnd.oasis.opendocument.spreadsheet"
     ) {
         return AttachmentKind::Spreadsheet;
     }
     if matches!(
         mime.as_str(),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "application/msword"
+            | "application/rtf"
+            | "text/rtf"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.apple.pages"
+            | "application/vnd.apple.keynote"
+            | "application/x-iwork-pages-sffpages"
+            | "application/x-iwork-keynote-sffkey"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             | "application/vnd.ms-word.document.macroenabled.12"
             | "application/vnd.oasis.opendocument.text"
             | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -217,4 +232,54 @@ pub fn attachment_kind(attachment: &Attachment) -> AttachmentKind {
         return AttachmentKind::Text;
     }
     AttachmentKind::Other
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentKind, attachment_kind};
+    use crate::{Attachment, AttachmentLocation, PartId};
+
+    fn kind(name: Option<&str>, mime_type: &str) -> AttachmentKind {
+        attachment_kind(&Attachment {
+            part: PartId("1".to_owned()),
+            name: name.map(str::to_owned),
+            mime_type: mime_type.to_owned(),
+            size: 1,
+            content_id: None,
+            inline: false,
+            location: AttachmentLocation::Remote,
+        })
+    }
+
+    #[test]
+    fn older_office_and_iwork_files_have_a_kind_by_name_and_by_type() {
+        let documents = [
+            "doc", "dot", "rtf", "wps", "ppt", "pps", "dps", "key", "pages",
+        ];
+        let sheets = ["xls", "xlsb", "xlt", "et", "numbers"];
+        for (extensions, expected) in [
+            (documents.as_slice(), AttachmentKind::Document),
+            (sheets.as_slice(), AttachmentKind::Spreadsheet),
+        ] {
+            for extension in extensions {
+                let name = format!("Report.{}", extension.to_uppercase());
+                let found = kind(Some(&name), "application/octet-stream");
+                assert_eq!(found, expected, "{name}");
+            }
+        }
+        for (mime_type, expected) in [
+            ("application/msword", AttachmentKind::Document),
+            ("application/rtf", AttachmentKind::Document),
+            ("text/rtf", AttachmentKind::Document),
+            ("application/vnd.ms-powerpoint", AttachmentKind::Document),
+            ("application/vnd.apple.pages", AttachmentKind::Document),
+            ("application/vnd.apple.keynote", AttachmentKind::Document),
+            ("application/vnd.ms-excel", AttachmentKind::Spreadsheet),
+            ("application/vnd.apple.numbers", AttachmentKind::Spreadsheet),
+            ("message/rfc822", AttachmentKind::Email),
+            ("message/global", AttachmentKind::Email),
+        ] {
+            assert_eq!(kind(None, mime_type), expected, "{mime_type}");
+        }
+    }
 }

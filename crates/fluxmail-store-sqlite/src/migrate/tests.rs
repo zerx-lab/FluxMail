@@ -131,25 +131,21 @@ fn attachment_catalog_upgrade_queues_only_visible_candidates_including_old_imap_
             .attachment_pending(None, None, 10)
             .unwrap()
             .iter()
-            .all(|(m, _)| m.id != old)
+            .all(|m| m.id != old)
     );
     storage.set_snoozed(&[old], None).unwrap();
     let pending = storage.attachment_pending(None, None, 10).unwrap();
     assert_eq!(
-        pending.iter().map(|(m, _)| m.id.get()).collect::<Vec<_>>(),
+        pending.iter().map(|m| m.id.get()).collect::<Vec<_>>(),
         [2, 3, 1]
     );
-    assert_eq!(storage.message_structure(pending[0].0.id).unwrap(), None);
+    assert_eq!(storage.message_structure(pending[0].id).unwrap(), None);
     assert_eq!(
-        storage.attachment_candidates(None, None, 1).unwrap(),
-        [pending[0].0.clone()]
-    );
-    assert_eq!(
-        storage.message_structure(pending[1].0.id).unwrap().unwrap(),
+        storage.message_structure(pending[1].id).unwrap().unwrap(),
         b"abc"
     );
     assert_eq!(
-        storage.message_body(pending[2].0.id).unwrap().unwrap(),
+        storage.message_body(pending[2].id).unwrap().unwrap(),
         b"file"
     );
 }

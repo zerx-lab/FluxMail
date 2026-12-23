@@ -171,18 +171,22 @@ pub(crate) fn flag_states(answer: &Answer, uids: &RangeInclusive<Uid>) -> Vec<Fl
     states
 }
 
+/// The structures in `FETCH` answers, each with its message.
+pub(crate) fn structures(
+    answer: &Answer,
+) -> impl Iterator<Item = (Uid, fluxmail_engine::BodyPart)> + '_ {
+    answer
+        .untagged
+        .iter()
+        .filter_map(|line| match response::parse(line)? {
+            Response::Fetch(fetch) => fetch.uid.zip(fetch.structure),
+            _ => None,
+        })
+}
+
 /// The structure of message `uid` in `FETCH` answers.
 pub(crate) fn structure(answer: &Answer, uid: Uid) -> Option<fluxmail_engine::BodyPart> {
-    answer.untagged.iter().find_map(|line| {
-        let Response::Fetch(fetch) = response::parse(line)? else {
-            return None;
-        };
-        if fetch.uid == Some(uid) {
-            fetch.structure
-        } else {
-            None
-        }
-    })
+    structures(answer).find_map(|(found, root)| (found == uid).then_some(root))
 }
 
 /// Where `part` lies inside `whole`, when it is a slice of it.

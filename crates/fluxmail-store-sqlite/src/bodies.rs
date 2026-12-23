@@ -1,8 +1,6 @@
 //! Bodies and parts: the raw message, its text, its structure and the parts
 //! cached from it.
 
-use std::collections::HashMap;
-
 use fluxmail_engine::{BodyState, MessageText, StorageError};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId};
 use sea_orm::sea_query::OnConflict;
@@ -10,6 +8,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
 };
 
+use crate::attachment_index::refresh_context;
 use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query, write};
 use crate::entity::{message, message_body, message_part, message_structure};
 use crate::messages::{cursor_of, summaries_of};
@@ -165,7 +164,11 @@ pub(crate) fn set_subject(
             "UPDATE message_search SET subject = ? WHERE rowid = ?",
             vec![subject.into(), id.get().into()],
         )?;
-        summary(txn, id)
+        let renamed = summary(txn, id)?;
+        if let Some(renamed) = &renamed {
+            refresh_context(txn, renamed)?;
+        }
+        Ok(renamed)
     })
 }
 
@@ -286,23 +289,6 @@ pub(crate) fn set_structure(
         .map_err(backend)?;
         Ok(true)
     })
-}
-
-pub(crate) fn cached_parts(
-    db: &impl ConnectionTrait,
-    id: MessageId,
-) -> Result<HashMap<PartId, u64>, StorageError> {
-    let rows = query(
-        db,
-        "SELECT part, length(data) AS size FROM message_parts WHERE message_id = ?",
-        vec![id.get().into()],
-    )?;
-    rows.iter()
-        .map(|row| {
-            let size = u64::try_from(column::<i64>(row, "size")?).map_err(StorageError::backend)?;
-            Ok((PartId(column(row, "part")?), size))
-        })
-        .collect()
 }
 
 pub(crate) fn part(

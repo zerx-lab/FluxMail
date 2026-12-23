@@ -440,42 +440,6 @@ pub(crate) fn contact_mail(
     summaries(rows)
 }
 
-pub(crate) fn attachment_candidates(
-    db: &impl ConnectionTrait,
-    account: Option<AccountId>,
-    before: Option<MessageId>,
-    limit: u32,
-) -> Result<Vec<MessageSummary>, StorageError> {
-    let cursor = match before {
-        None => None,
-        Some(id) => match cursor_of(db, id)? {
-            Some(cursor) => Some(cursor),
-            None => return Ok(Vec::new()),
-        },
-    };
-    let scope = MessageScope::View(fluxmail_proto::MailView::Everything);
-    let mut query = scope_query(scope, None).filter(
-        Condition::any()
-            .add(message::Column::HasAttachments.is_null())
-            .add(message::Column::HasAttachments.eq(true))
-            // Older IMAP listings missed encapsulated messages. Recheck
-            // migrated negatives as well as already cached structures.
-            .add(Expr::cust(
-                "EXISTS (SELECT 1 FROM message_structures s WHERE s.message_id = messages.id)
-                 OR EXISTS (SELECT 1 FROM attachment_index i
-                            WHERE i.message_id = messages.id AND i.legacy_imap = 1)",
-            )),
-    );
-    if let Some(account) = account {
-        query = query.filter(mailbox::Column::AccountId.eq(account.get()));
-    }
-    let rows = newest_first(query, cursor, limit)
-        .into_model::<SummaryRow>()
-        .all(db)
-        .map_err(backend)?;
-    summaries(rows)
-}
-
 /// Up to `limit` messages of `scope`, newest first, after `before`. A
 /// `before` that does not exist yields none.
 pub(crate) fn page(

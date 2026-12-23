@@ -332,38 +332,45 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// As `messages` for Everything, optionally in one account, excluding
-    /// negative hints unless a cached structure can correct an older IMAP
-    /// classification. Filter before limiting.
-    fn attachment_candidates(
+    /// The messages of Everything, optionally in one account, whose files
+    /// wait to be listed, in the order of `messages`. Messages listed without
+    /// attachments are left out, unless a cached structure or a hint from
+    /// before the index can correct that. Filter before limiting.
+    fn attachment_pending(
         &self,
         account: Option<AccountId>,
         before: Option<MessageId>,
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// Only unindexed candidates, in the same order as `attachment_candidates`.
-    /// Each token identifies the exact source to which a parse belongs.
-    fn attachment_pending(
-        &self,
-        account: Option<AccountId>,
-        before: Option<MessageId>,
-        limit: u32,
-    ) -> Result<Vec<(MessageSummary, u64)>, StorageError>;
-
+    /// Names the MIME source of the message. Moving, snoozing or flagging the
+    /// message keeps it, and so does a first body that holds the files listed
+    /// before; other bytes, or another server message in this row, change it.
     fn attachment_generation(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
 
-    /// Atomically publish a parse if its source still exists and is unchanged.
-    /// An empty successful parse is distinct from a transient failure.
-    /// True also means this generation was already published by another scan;
-    /// in that case the first result is retained without writing again.
+    /// Names what is known of the MIME source: it also changes when a first
+    /// body or structure is stored. A parse belongs to the token read under
+    /// the same lock as the bytes it was made from.
+    fn attachment_token(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
+
+    /// Atomically publish a parse, also of a message not shown at present.
+    /// With a token, only if it is still the message's: true also means that
+    /// another scan published the same parse, whose result is kept. Without
+    /// one, the caller parsed what the message holds under this very lock.
+    ///
+    /// Files other than those listed under this generation change it, and
+    /// drop the cached parts, whose ids may name other files now.
     fn index_attachments(
         &mut self,
-        message: &MessageSummary,
-        generation: u64,
-        files: &[fluxmail_proto::Attachment],
-        incomplete: bool,
+        message: MessageId,
+        token: Option<u64>,
+        listing: AttachmentListing,
     ) -> Result<bool, StorageError>;
+
+    /// Queue the messages whose listing was [refused](AttachmentListing) again,
+    /// optionally those of one account, without the structures they were
+    /// refused for.
+    fn retry_attachments(&mut self, account: Option<AccountId>) -> Result<(), StorageError>;
 
     fn attachment_results(
         &self,
@@ -372,8 +379,8 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<fluxmail_proto::AttachmentResults, StorageError>;
 
-    /// Source changes only. Filling a derived entry changes the result
-    /// revision but must not start another indexing pass.
+    /// Message changes only. Filling a derived entry, or the caches it is made
+    /// from, changes the result revision but must not start another pass.
     fn attachment_revision(&self) -> Result<u64, StorageError>;
 
     /// Metadata probes must not transfer attachment or message bytes.
@@ -855,9 +862,6 @@ pub trait Storage: Send {
         id: MessageId,
         structure: Vec<u8>,
     ) -> Result<bool, StorageError>;
-
-    /// Decoded byte lengths by cached part id, without reading the payloads.
-    fn cached_parts(&self, id: MessageId) -> Result<HashMap<PartId, u64>, StorageError>;
 
     /// A cached part of the message, decoded.
     fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError>;
@@ -2158,6 +2162,36 @@ pub struct MessageText {
     pub attachment_names: Vec<String>,
     /// The media types of those files, lowercase, each once.
     pub attachment_types: Vec<String>,
+}
+
+/// What the attachment index holds of one message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachmentListing {
+    /// The files a reader lists, inline ones left out, in MIME order.
+    pub files: Vec<fluxmail_proto::Attachment>,
+    /// The message may hold files that are not listed.
+    pub incomplete: bool,
+    /// The server gave no structure that can be read. It is not asked again
+    /// unless the person wants it to be ([`Storage::retry_attachments`]).
+    pub refused: bool,
+}
+
+impl AttachmentListing {
+    /// The listing of a message whose files show only once it is opened:
+    /// encrypted, or inside a container.
+    pub(crate) fn opaque() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn refused() -> Self {
+        Self {
+            refused: true,
+            ..Self::opaque()
+        }
+    }
 }
 
 /// How much of a message's body storage holds.
