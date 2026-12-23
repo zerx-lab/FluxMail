@@ -42,3 +42,5 @@
 - [fix-not-bypass](entries/fix-not-bypass.md) · preference · 行为正常与协议正确优先；发现错误(含 lint 与测试本身的错)就改对，不加豁免、不降级门禁、不绕过
 - [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
+- [calendar-local-first](entries/calendar-local-first.md) · decision · 日历本地优先:事件存 SQLite,iTIP 邀请按 uid 镜像到账户只读邀请日历;RRULE 按事件时区墙钟展开(DST 不变),floating 按查询 zone;提醒挂 snooze 计时线程,已发键持久化;单实例编辑/删除写 override(含时间/文本/提醒),邀请支持 EXDATE 与先实例后主事件
+- [nsh-date-picker-state-cascade](entries/nsh-date-picker-state-cascade.md) · gotcha · NSH date_picker 的 item_class 里 focus:bg-accent 会盖掉 selected:bg-primary,选中日期白字浅底看不清;焦点改 focus-visible:ring;禁用/外月 opacity 提到 0.6/0.65;浅色 primary #2563EB、muted-foreground #5B5F69
