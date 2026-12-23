@@ -74,6 +74,7 @@ mod page;
 mod palette;
 mod pane;
 mod pane_grid;
+mod progress;
 mod provider;
 pub(crate) mod reader;
 mod rows;
@@ -125,7 +126,7 @@ pub(crate) use dialog::{
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
-    caption, field_row, inline_error, search_field, search_with_ref, text_field,
+    TYPING_PAUSE, caption, field_row, inline_error, search_field, search_with_ref, text_field,
 };
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
@@ -140,7 +141,7 @@ pub(crate) use menu::{
     check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
     menu_item, menu_separator, menu_trigger, popover, submenu, trailing_menu,
 };
-pub(crate) use motion::{SLIDE_LG, cross_fade, settle, slide};
+pub(crate) use motion::{SLIDE_LG, cross_fade, settle, slide, unfold_rows};
 pub(crate) use notifications::notification_layer;
 pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
@@ -150,6 +151,7 @@ pub(crate) use pane::{
     unread_value,
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};
+pub(crate) use progress::{busy_edge, progress_bar};
 pub(crate) use provider::{EmailProvider, provider_badge};
 pub(crate) use rows::{danger_row, group, group_heading, menu_row, nav_row, row_divider};
 pub(crate) use slider::slider_row;

@@ -12,6 +12,9 @@ mod account_tools_tests;
 mod alert_rules;
 #[cfg(test)]
 mod alert_tests;
+mod attachments;
+#[cfg(test)]
+mod attachments_tests;
 mod avatars;
 mod card_dav;
 mod columns;
@@ -69,6 +72,7 @@ pub(crate) use account_tools::{
     watch_receipt_policy,
 };
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
+pub(crate) use attachments::AttachmentBatch;
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{ComposeSender, Submission, next_compose_id, reserve_compose_ids};
 pub(crate) use contact_tools::can_join_group;
@@ -90,7 +94,7 @@ pub(crate) use preferences::{
 pub(crate) use residency::{Residency, try_use_residency};
 pub(crate) use transfer::{
     BackupFile, ExportFilter, ExportSource, ImportFailure, ImportSource, TransferJob,
-    TransferOutcome, TransferResult, write_private,
+    TransferOutcome, TransferResult, write_file, write_private,
 };
 
 /// Final outcome of a completed background send/draft task.
@@ -223,6 +227,7 @@ pub(crate) struct Store {
     next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
     attachment_revision: Signal<u64>,
+    attachment_saves: attachments::AttachmentSaves,
     contacts_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     /// The brand logos sender domains earned, by domain.
@@ -304,6 +309,7 @@ impl Store {
             next_task_id: stored(1),
             mail_revision: signal(0),
             attachment_revision: signal(0),
+            attachment_saves: attachments::AttachmentSaves::new(),
             contacts_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             sender_logos: signal(HashMap::new()),
@@ -861,8 +867,15 @@ impl Store {
                 }
             }
             SyncState::Idle | SyncState::NotConfigured => {
-                self.sync_failures
-                    .with(|known| known.remove(&state.account));
+                let recovered = self
+                    .sync_failures
+                    .with(|known| known.remove(&state.account))
+                    .is_some();
+                if recovered {
+                    // Scans passed over what the server could not be asked.
+                    self.attachment_revision
+                        .update(|revision| *revision = revision.wrapping_add(1));
+                }
                 self.notifications.clear_sync(state.account);
             }
             // A retry does not resolve a failure. Only a successful sync does.

@@ -3,9 +3,10 @@
 
 use std::{
     ffi::OsStr,
-    fs::{self, OpenOptions},
+    fs::{self, OpenOptions, Permissions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use fluxmail_proto::{Bytes, EmailAddress, MessageFormat};
@@ -86,23 +87,95 @@ pub(super) fn discard(path: &Path) {
 /// Writes `data` to `target`, readable by its owner only: a backup or an
 /// exported key may hold secrets.
 pub(crate) fn write_private(target: &Path, data: &[u8]) -> Result<(), Message> {
-    let staged = stage(target)?;
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let written = options.open(&staged).and_then(|mut file| {
+    write_staged(&stage(target)?, target, data, &options, None)
+}
+
+/// Where writing to `path` ends up: links are followed, also one to a file
+/// that is not there yet.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::read_link(path) {
+            Ok(link) => resolve(&path.parent().unwrap_or(path).join(link)),
+            Err(_) => Ok(path.to_owned()),
+        },
+        resolved => resolved,
+    }
+}
+
+/// Writes `data` to exactly `target`. A file already there, which the person
+/// agreed to replace, stays whole until the new one is complete, and hands
+/// its permission bits on, though not its group or access lists. One the
+/// person may not write to stays as it is.
+pub(crate) fn write_file(target: &Path, data: &[u8]) -> Result<(), Message> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let target = &resolve(target).map_err(failed)?;
+    // Opening a pipe would wait for a reader.
+    if fs::metadata(target).is_ok_and(|meta| !meta.is_file()) {
+        return Err(Message::Label("data.not_a_file"));
+    }
+    // The rename asks only the folder for permission. Opening the file asks
+    // the file, and changes nothing in it.
+    let permissions = match OpenOptions::new().write(true).open(target) {
+        Ok(file) => Some(file.metadata().map_err(failed)?.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(failed(error)),
+    };
+    let mut options = OpenOptions::new();
+    // The copy of a file that others may not read is never open to them.
+    #[cfg(unix)]
+    if permissions.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    loop {
+        // Several saves can run at once, and a name as long as the disk
+        // allows leaves no room for a suffix.
+        let staged = target.with_file_name(format!(
+            ".fluxmail-{}-{}.partial",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // What an interrupted save or another computer left has that name.
+        if fs::symlink_metadata(&staged).is_err() {
+            return write_staged(&staged, target, data, &options, permissions);
+        }
+    }
+}
+
+fn write_staged(
+    staged: &Path,
+    target: &Path,
+    data: &[u8],
+    options: &OpenOptions,
+    permissions: Option<Permissions>,
+) -> Result<(), Message> {
+    // A file that is already there is not this call's to remove.
+    let mut file = options
+        .clone()
+        .write(true)
+        .create_new(true)
+        .open(staged)
+        .map_err(failed)?;
+    let written = (|| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.write_all(data)?;
         file.sync_all()
-    });
+    })();
+    // An open file cannot be renamed or removed everywhere.
+    drop(file);
     if let Err(error) = written {
-        discard(&staged);
+        discard(staged);
         return Err(failed(error));
     }
-    commit(&staged, target)
+    commit(staged, target)
 }
 
 /// Makes a folder of its own for an export below `parent`: `name`, or the

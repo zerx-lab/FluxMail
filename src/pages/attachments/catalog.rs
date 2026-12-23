@@ -1,27 +1,70 @@
 //! Source scanning and result paging are independent. A new search cancels
 //! old result requests, not the work of resolving pending message metadata.
-use std::collections::{HashMap, HashSet};
-
-use fluxmail_proto::{
-    AccountId, AttachmentFilter, AttachmentResults, FailureKind, Query, Response,
-};
+use std::collections::HashMap;
 
 use super::{
     Center,
-    model::{Display, Group, Selection},
+    model::{Display, Group, Question, Selection},
+};
+use crate::store::Store;
+use fluxmail_proto::{
+    AccountId, Attachment, AttachmentFilter, AttachmentResults, Command, FailureKind, MessageId,
+    Query, Response,
 };
 
 pub(super) const PAGE: u32 = 50;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Bulk {
-    Select,
-    Save,
+/// How often a pass over all pages starts again because mail arrived or
+/// moved meanwhile: its offsets hold for one revision only.
+const PASSES: usize = 8;
+
+/// The files of a selection that are still there, and how many are not.
+pub(super) type Gathered = (Vec<(MessageId, u64, Attachment)>, usize);
+
+async fn page(
+    store: Store,
+    filter: &AttachmentFilter,
+    offset: u32,
+) -> Result<AttachmentResults, ()> {
+    match store
+        .query_raw(Query::AttachmentResults {
+            filter: filter.clone(),
+            offset,
+            limit: PAGE,
+        })
+        .await
+    {
+        Ok(Response::AttachmentResults(page)) if page.next.is_none_or(|next| next > offset) => {
+            Ok(page)
+        }
+        _ => Err(()),
+    }
 }
 
 impl Center {
-    pub(super) async fn scan(self, account: Option<AccountId>) -> Result<(), ()> {
+    /// Resolves what the index still lacks. `retry` also asks again about the
+    /// messages a server refused to describe, and the accounts it refused to
+    /// sign in, which scans skip otherwise.
+    pub(super) async fn scan(self, account: Option<AccountId>, retry: bool) -> Result<(), ()> {
+        if retry
+            && let Err(error) = self
+                .store
+                .send_raw(Command::RetryAttachments { account })
+                .await
+        {
+            log::warn!(
+                "cannot ask again for refused attachments: {}",
+                error.message
+            );
+        }
         let mut before = None;
+        // Holds for this scan only: the next one asks accounts that were
+        // merely offline again.
+        let mut cached_only = if retry {
+            Vec::new()
+        } else {
+            self.store.refused_accounts()
+        };
         let mut unavailable = 0_u32;
         let mut restarted = false;
         let mut pages = 0_u32;
@@ -32,7 +75,7 @@ impl Center {
                     account,
                     before,
                     limit: 100,
-                    cached_only: self.cached_only.get(),
+                    cached_only: cached_only.clone(),
                 })
                 .await
             {
@@ -48,7 +91,7 @@ impl Center {
                     return Err(());
                 }
             };
-            self.cached_only.replace(page.cached_only);
+            cached_only = page.cached_only;
             unavailable = unavailable.saturating_add(page.unavailable);
             self.unresolved.set(unavailable);
             pages = pages.saturating_add(1);
@@ -67,28 +110,20 @@ impl Center {
         }
     }
 
-    async fn page(self, filter: &AttachmentFilter, offset: u32) -> Result<AttachmentResults, ()> {
-        match self
-            .store
-            .query_raw(Query::AttachmentResults {
-                filter: filter.clone(),
-                offset,
-                limit: PAGE,
-            })
-            .await
-        {
-            Ok(Response::AttachmentResults(page)) if page.next.is_none_or(|next| next > offset) => {
-                Ok(page)
+    /// Loads the rows that answer `question`. The ones on screen stay until
+    /// all of the new ones are here, and are replaced in one step.
+    pub(super) async fn load(self, question: Question, more: bool) -> Result<(), ()> {
+        let filter = question.1.clone();
+        let (current, next) = self.display.with_untracked(|d| {
+            if d.question.as_ref() == Some(&question) {
+                (d.revision, d.next)
+            } else {
+                (None, None)
             }
-            _ => Err(()),
-        }
-    }
-
-    pub(super) async fn load(self, filter: AttachmentFilter, more: bool) -> Result<(), ()> {
-        let (current, next) = self.display.with_untracked(|d| (d.revision, d.next));
+        });
         if more && let Some(offset) = next {
             self.depth.replace(offset.saturating_add(PAGE));
-            let page = self.page(&filter, offset).await?;
+            let page = page(self.store, &filter, offset).await?;
             if Some(page.revision) == current {
                 self.display.update(|d| {
                     d.next = page.next;
@@ -100,125 +135,143 @@ impl Center {
         // A changed revision can reorder even the first page. Stage the
         // complete requested prefix and swap once, keeping scroll position.
         let depth = self.depth.get();
-        'reload: for attempt in 0..2 {
-            let mut page = self.page(&filter, 0).await?;
-            if !more && Some(page.revision) == current && next.is_none_or(|offset| offset >= depth)
+        'reload: for _ in 0..PASSES {
+            let mut hits = page(self.store, &filter, 0).await?;
+            if !more && Some(hits.revision) == current && next.is_none_or(|offset| offset >= depth)
             {
                 return Ok(());
             }
-            let revision = page.revision;
+            let revision = hits.revision;
             let mut groups = Vec::new();
             loop {
-                groups.extend(page.groups.into_iter().map(Group::new));
-                let Some(offset) = page.next.filter(|&offset| offset < depth) else {
+                groups.extend(hits.groups.into_iter().map(Group::new));
+                let Some(offset) = hits.next.filter(|&offset| offset < depth) else {
                     break;
                 };
-                page = self.page(&filter, offset).await?;
-                if page.revision != revision {
-                    if attempt == 0 {
-                        continue 'reload;
+                hits = page(self.store, &filter, offset).await?;
+                if hits.revision != revision {
+                    continue 'reload;
+                }
+            }
+            let mut asked = false;
+            self.change_rows(|d| {
+                asked = d.ask(question);
+                d.revision = Some(revision);
+                d.next = hits.next;
+                d.total = usize::try_from(hits.total).unwrap_or(usize::MAX);
+                d.incomplete = hits.incomplete;
+                d.replace(groups);
+            });
+            if asked {
+                self.cursor.to_top();
+            }
+            return Ok(());
+        }
+        Err(())
+    }
+
+    /// Selects every match, loaded or not.
+    pub(super) async fn select_matches(self, question: Question) -> Result<(), ()> {
+        'pass: for _ in 0..PASSES {
+            let mut selection = Selection::default();
+            let mut disclosures = HashMap::new();
+            let mut offset = 0;
+            let mut revision = None;
+            loop {
+                let hits = page(self.store, &question.1, offset).await?;
+                if *revision.get_or_insert(hits.revision) != hits.revision {
+                    continue 'pass;
+                }
+                self.display.with_untracked(|d| {
+                    for hit in hits.groups {
+                        let id = hit.group.message.id;
+                        if d.choices.expanded(id) {
+                            disclosures.insert(id, hit.group.attachments.len() - hit.matched.len());
+                            selection.insert(
+                                id,
+                                hit.generation,
+                                hit.group.attachments.into_iter().map(|f| f.part),
+                            );
+                        } else {
+                            selection.insert(id, hit.generation, hit.matched);
+                        }
                     }
-                    return Err(());
+                });
+                let Some(next) = hits.next else { break };
+                offset = next;
+            }
+            // The rows under the selection have to answer the same question,
+            // of the same mail.
+            let differs = || {
+                self.display.with_untracked(|d| {
+                    d.revision != revision || d.question.as_ref() != Some(&question)
+                })
+            };
+            if differs() {
+                self.load(question.clone(), false).await?;
+                if differs() {
+                    continue;
                 }
             }
             self.display.update(|d| {
-                d.revision = Some(revision);
-                d.next = page.next;
-                d.total = usize::try_from(page.total).unwrap_or(usize::MAX);
-                d.incomplete = page.incomplete;
-                d.replace(groups);
+                d.choices.expanded = disclosures;
+                d.set_selection(selection);
             });
             return Ok(());
         }
         Err(())
     }
 
-    pub(super) async fn collect(self, filter: AttachmentFilter, operation: Bulk) -> Result<(), ()> {
-        let revision = self.display.with_untracked(|d| d.revision).ok_or(())?;
-        let mut selection = Selection::default();
-        let mut disclosures = HashMap::new();
-        let mut files = Vec::new();
-        let mut offset = 0;
-        loop {
-            let page = self.page(&filter, offset).await?;
-            if page.revision != revision
-                || self
-                    .display
-                    .with_untracked(|d| d.revision != Some(revision))
-            {
-                self.dirty.set(true);
-                return Err(());
-            }
-            self.display.with_untracked(|d| {
-                for hit in page.groups {
-                    let id = hit.group.message.id;
-                    let expanded = d.choices.expanded(id);
-                    if expanded {
-                        disclosures.insert(id, hit.group.attachments.len() - hit.matched.len());
+    /// Finds the selected files again, on every page. It goes by the
+    /// selection as it is now and needs nothing of the page after that, so
+    /// the page may close. `None` if the files could not be looked up.
+    pub(super) fn gather(self) -> impl Future<Output = Option<Gathered>> + 'static {
+        let (question, wanted) = self
+            .display
+            .with_untracked(|d| (d.question.clone(), d.choices.selection.clone()));
+        let (store, gone) = (self.store, self.gone);
+        async move {
+            let (_, filter) = question?;
+            'pass: for _ in 0..PASSES {
+                let mut left = wanted.clone();
+                let mut files = Vec::with_capacity(wanted.count);
+                let mut offset = 0;
+                let mut revision = None;
+                loop {
+                    let hits = page(store, &filter, offset).await.ok()?;
+                    let current = *revision.get_or_insert(hits.revision);
+                    if current != hits.revision {
+                        continue 'pass;
                     }
-                    match operation {
-                        Bulk::Select if expanded => selection.insert(
-                            id,
-                            hit.generation,
-                            hit.group.attachments.into_iter().map(|f| f.part),
-                        ),
-                        Bulk::Select => selection.insert(id, hit.generation, hit.matched),
-                        Bulk::Save => {
-                            let Some(parts) = d.choices.selection.parts(id, hit.generation) else {
-                                continue;
-                            };
-                            let filter_parts =
-                                !expanded && hit.matched.len() != hit.group.attachments.len();
-                            let matched = filter_parts
-                                .then(|| hit.matched.into_iter().collect::<HashSet<_>>());
-                            for file in hit.group.attachments {
-                                if parts.contains(&file.part)
-                                    && matched.as_ref().is_none_or(|set| set.contains(&file.part))
-                                {
-                                    files.push((id, hit.generation, file));
-                                }
+                    for hit in hits.groups {
+                        let id = hit.group.message.id;
+                        for file in hit.group.attachments {
+                            if left.take(id, hit.generation, &file.part) {
+                                files.push((id, hit.generation, file));
                             }
                         }
                     }
+                    if left.count == 0 {
+                        return Some((files, 0));
+                    }
+                    let Some(next) = hits.next else {
+                        let missing = left.count;
+                        gone.try_set(Some((current, left)));
+                        return Some((files, missing));
+                    };
+                    offset = next;
                 }
-            });
-            if operation == Bulk::Save
-                && self
-                    .display
-                    .with_untracked(|d| files.len() == d.choices.selection.count)
-            {
-                break;
             }
-            let Some(next) = page.next else { break };
-            offset = next;
+            None
         }
-        match operation {
-            Bulk::Select => self.display.update(|d| {
-                d.choices.expanded = disclosures;
-                d.set_selection(selection);
-            }),
-            Bulk::Save
-                if !files.is_empty()
-                    && self
-                        .display
-                        .with_untracked(|d| files.len() == d.choices.selection.count) =>
-            {
-                self.actions.save_indexed_batch(files, revision)
-            }
-            Bulk::Save => {
-                self.display
-                    .update(|d| d.recover_selection(files, disclosures));
-                return Err(());
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn select_all(self) {
         if self.display.with_untracked(|d| d.next.is_none() || d.all()) {
             self.display.update(Display::select_all_loaded);
         } else {
-            self.start_bulk(Bulk::Select);
+            self.select_failed.set(false);
+            self.selecting.set(true);
         }
     }
 }

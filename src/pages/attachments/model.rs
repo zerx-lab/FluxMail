@@ -12,7 +12,7 @@ use nsh_core::prelude::SharedString;
 
 use crate::ui::{
     self,
-    attachments::{Direction, Filters, Line, Period, Row, Rows},
+    attachments::{Direction, Filters, Line, Period, Place, Row, Rows},
 };
 
 #[cfg(test)]
@@ -113,8 +113,6 @@ impl Group {
             self.matched.len()
         };
         let nested = count > 1;
-        let parts = choices.selection.parts(id, self.generation);
-        let selected = parts.map_or(0, HashSet::len);
         let files = self.targets(expanded);
         let mut row = Row {
             id,
@@ -128,8 +126,8 @@ impl Group {
             },
             person: self.person.clone(),
             count,
-            selected: selected == count,
-            partial: selected != 0 && selected != count,
+            selected: false,
+            partial: false,
             collapsed,
             bytes: files
                 .clone()
@@ -156,8 +154,6 @@ impl Group {
                     nested,
                 },
                 bytes: file.size,
-                selected: parts.is_some_and(|s| s.contains(&file.part)),
-                partial: false,
                 ..row.clone()
             });
         }
@@ -176,14 +172,21 @@ impl Group {
     fn check_rows(&mut self, selection: &Selection) {
         let parts = selection.parts(self.id, self.generation);
         let selected = parts.map_or(0, HashSet::len);
+        let mut in_sight = 0;
         for row in &mut self.rows {
-            if let Line::File { files, index, .. } = &row.line {
-                row.selected = files
-                    .get(*index)
-                    .is_some_and(|file| parts.is_some_and(|s| s.contains(&file.part)));
-            } else {
-                row.selected = selected == row.count;
-                row.partial = selected != 0 && !row.selected;
+            match &row.line {
+                Line::File { files, index, .. } => {
+                    row.selected = files
+                        .get(*index)
+                        .is_some_and(|file| parts.is_some_and(|s| s.contains(&file.part)));
+                    in_sight += usize::from(row.selected);
+                }
+                Line::Header => {
+                    row.selected = selected == row.count;
+                    row.partial = selected != 0 && !row.selected;
+                }
+                // It comes last and stands for the files that are not shown.
+                Line::More { count, .. } => row.selected = selected - in_sight == *count,
             }
         }
     }
@@ -193,6 +196,7 @@ impl Group {
         rows.clear();
         self.render(choices, &mut rows);
         self.rows = rows;
+        self.check_rows(&choices.selection);
     }
 }
 
@@ -214,6 +218,21 @@ impl Selection {
         if let Some((_, parts)) = self.parts.remove(&id) {
             self.count -= parts.len();
         }
+    }
+
+    /// Removes one part; `false` if it was not selected from this source.
+    pub fn take(&mut self, id: MessageId, generation: u64, part: &PartId) -> bool {
+        let Some((selected, parts)) = self.parts.get_mut(&id) else {
+            return false;
+        };
+        if *selected != generation || !parts.remove(part) {
+            return false;
+        }
+        self.count -= 1;
+        if parts.is_empty() {
+            self.parts.remove(&id);
+        }
+        true
     }
 
     pub fn insert(
@@ -278,8 +297,13 @@ impl Choices {
     }
 }
 
+/// What a result list answers: the accounts there are, and the search.
+pub(super) type Question = (Vec<AccountId>, AttachmentFilter);
+
 #[derive(Clone, Default)]
 pub(super) struct Display {
+    /// What the rows answer; none before the first answer.
+    pub question: Option<Question>,
     groups: Vec<Group>,
     pub choices: Choices,
     pub total: usize,
@@ -298,6 +322,12 @@ impl Rows for Display {
             .groups
             .get(self.groups.partition_point(|g| g.end <= index))?;
         group.rows.get(index - (group.end - group.rows.len()))
+    }
+
+    fn position(&self, place: &Place) -> Option<usize> {
+        let group = self.group(place.message())?;
+        let row = group.rows.iter().position(|row| row.place() == *place)?;
+        Some(group.end - group.rows.len() + row)
     }
 }
 
@@ -344,6 +374,27 @@ impl Display {
             self.choices.expanded.retain(|id, _| ids.contains(id));
             self.choices.collapsed.retain(|id| ids.contains(id));
         }
+    }
+
+    /// Prepares for the rows that answer `question`. Another order keeps
+    /// what the person chose; another search starts over. Returns whether
+    /// the question is a new one.
+    pub fn ask(&mut self, question: Question) -> bool {
+        if self.question.as_ref() == Some(&question) {
+            return false;
+        }
+        let reordered = self.question.as_ref().is_some_and(|(accounts, filter)| {
+            *accounts == question.0
+                && AttachmentFilter {
+                    sort: question.1.sort,
+                    ..filter.clone()
+                } == question.1
+        });
+        if !reordered {
+            self.choices = Choices::default();
+        }
+        self.question = Some(question);
+        true
     }
 
     pub fn replace(&mut self, groups: Vec<Group>) {
@@ -401,12 +452,30 @@ impl Display {
         });
     }
 
-    pub fn expand(&mut self, id: MessageId) {
+    /// Shows all files of a message, and returns the first one that was not
+    /// on screen before.
+    pub fn expand(&mut self, id: MessageId) -> Option<PartId> {
+        let mut shown = HashSet::new();
         self.change(id, |choices, group| {
+            shown = group
+                .rows
+                .iter()
+                .filter_map(|row| match row.place() {
+                    Place::File(_, part) => Some(part),
+                    _ => None,
+                })
+                .collect();
             choices
                 .expanded
                 .insert(id, group.files.len() - group.matched.len());
         });
+        self.group(id)?
+            .rows
+            .iter()
+            .find_map(|row| match row.place() {
+                Place::File(_, part) if !shown.contains(&part) => Some(part),
+                _ => None,
+            })
     }
 
     pub fn select(&mut self, id: MessageId, part: Option<&PartId>) {
@@ -447,25 +516,20 @@ impl Display {
         }
     }
 
-    // Only a complete scan of one revision can prove that an off-page
-    // selection disappeared. Keep surviving parts, but require a new save.
-    pub fn recover_selection(
-        &mut self,
-        files: Vec<(MessageId, u64, Attachment)>,
-        mut expanded: HashMap<MessageId, usize>,
-    ) {
-        let mut selection = Selection::default();
-        for (id, generation, file) in files {
-            selection.insert(id, generation, [file.part]);
-        }
-        // Disclosure remains interactive during a save.
-        for group in &self.groups {
-            if let Some(&extra) = self.choices.expanded.get(&group.id) {
-                expanded.insert(group.id, extra);
+    /// Drops the parts a complete pass over `revision` did not find from the
+    /// selection.
+    pub fn forget(&mut self, revision: u64, gone: &Selection) {
+        let mut selection = self.choices.selection.clone();
+        for (id, (generation, parts)) in &gone.parts {
+            for part in parts {
+                selection.take(*id, *generation, part);
             }
         }
-        self.choices.expanded = expanded;
+        let counted = self.choices.selection_revision;
         self.set_selection(selection);
+        if self.revision != Some(revision) {
+            self.choices.selection_revision = counted;
+        }
     }
 
     pub fn select_all_loaded(&mut self) {

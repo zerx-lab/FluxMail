@@ -1,8 +1,9 @@
-//! Shared message-scoped attachment preview, inspection and export. Keep tasks on
-//! the page owner, not a transient result row, menu, or preview stage.
+//! Shared message-scoped attachment preview, inspection and export. Previews and
+//! single files belong to the page owner, not a transient result row, menu, or
+//! preview stage; a batch belongs to the store and outlives the page.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -31,7 +32,7 @@ use crate::{
     },
     mail_security::{format_file_size, sanitize_filename},
     nav::{Nav, ensure_nav},
-    store::{Message, Store, use_store},
+    store::{Message, Store, use_store, write_file},
     ui::{
         self,
         reader::{self as styled, PreviewSnapshot, PreviewStage},
@@ -97,10 +98,12 @@ impl AttachmentPreviewState {
 
 /// A center can stay mounted while many messages are opened. Retain only
 /// the current message; a late fetch must not repopulate another session.
+/// Each part keeps the generation of the MIME source it was read from:
+/// another source may reuse its number.
 #[derive(Default)]
 struct PartCache {
     message: Option<MessageId>,
-    parts: HashMap<String, Arc<Vec<u8>>>,
+    parts: HashMap<PartId, (Option<u64>, Arc<Vec<u8>>)>,
 }
 
 impl PartCache {
@@ -111,18 +114,43 @@ impl PartCache {
         }
     }
 
-    fn get(&self, message: MessageId, part: &PartId) -> Option<Arc<Vec<u8>>> {
+    fn get(
+        &self,
+        message: MessageId,
+        generation: Option<u64>,
+        part: &PartId,
+    ) -> Option<Arc<Vec<u8>>> {
         if self.message != Some(message) {
             return None;
         }
-        self.parts.get(&part.0).cloned()
+        let (source, bytes) = self.parts.get(part)?;
+        (*source == generation).then(|| Arc::clone(bytes))
     }
 
-    fn insert(&mut self, message: MessageId, part: PartId, bytes: &Arc<Vec<u8>>) {
+    fn insert(
+        &mut self,
+        message: MessageId,
+        generation: Option<u64>,
+        part: PartId,
+        bytes: &Arc<Vec<u8>>,
+    ) {
         if self.message == Some(message) {
-            self.parts.insert(part.0, Arc::clone(bytes));
+            self.parts.insert(part, (generation, Arc::clone(bytes)));
         }
     }
+
+    /// Drops what was read from whatever source was current then.
+    fn forget_unversioned(&mut self) {
+        self.parts.retain(|_, (generation, _)| generation.is_some());
+    }
+}
+
+/// A file of a batch, with its bytes where the page had them already.
+struct BatchFile {
+    message: MessageId,
+    generation: Option<u64>,
+    attachment: Attachment,
+    cached: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +159,8 @@ pub(crate) struct AttachmentActions {
     generation: Option<u64>,
     extensions: Extensions,
     original: Option<Nav>,
-    busy: Signal<bool>,
+    /// The files being saved or opened one by one.
+    busy: Signal<HashSet<(MessageId, PartId)>>,
     preview: Signal<Option<AttachmentPreviewState>>,
     cache: Stored<PartCache>,
     owner: Owner,
@@ -152,17 +181,18 @@ impl AttachmentActions {
             ..PartCache::default()
         });
         // A replacement body may reuse the same part numbers. A page that
-        // stays mounted must not serve previously decoded bytes after a change.
+        // stays mounted must not serve previously decoded bytes after a change,
+        // unless they name the source they came from.
         effect(move || {
             store.attachment_revision();
-            cache.with(|cache| cache.parts.clear());
+            cache.with(PartCache::forget_unversioned);
         });
         Self {
             store,
             extensions: ensure_extensions(),
             original,
             generation: None,
-            busy: signal(false),
+            busy: signal(HashSet::new()),
             preview: signal(None),
             cache,
             owner: Owner::current(),
@@ -183,12 +213,37 @@ impl AttachmentActions {
         Self { generation, ..self }
     }
 
-    pub(crate) fn busy(self) -> bool {
-        self.busy.get()
+    /// Whether this one file is being saved or opened (tracked).
+    pub(crate) fn busy(self, message: MessageId, part: &PartId) -> bool {
+        self.busy
+            .with(|busy| busy.iter().any(|(id, busy)| *id == message && busy == part))
+    }
+
+    /// Whether a batch runs, for this page or another (tracked).
+    pub(crate) fn saving_batch(self) -> bool {
+        self.store.saving_attachments()
+    }
+
+    /// Whether the preview is open (tracked).
+    pub(crate) fn previewing(self) -> bool {
+        self.preview.with(Option::is_some)
+    }
+
+    fn preview_busy(self) -> bool {
+        self.preview.with(|preview| {
+            preview.as_ref().is_some_and(|state| {
+                let part = match &state.extracted {
+                    Some(entry) => Some(&entry.attachment.part),
+                    None => state.active_attachment().map(|file| &file.part),
+                };
+                part.is_some_and(|part| self.busy(state.message, part))
+            })
+        })
     }
 
     pub(crate) fn cached(self, message: MessageId, part: &PartId) -> Option<Arc<Vec<u8>>> {
-        self.cache.with(|cache| cache.get(message, part))
+        self.cache
+            .with(|cache| cache.get(message, self.generation, part))
     }
 
     pub(crate) async fn fetch(
@@ -196,25 +251,20 @@ impl AttachmentActions {
         message: MessageId,
         part: PartId,
     ) -> Result<Arc<Vec<u8>>, Message> {
-        if self.generation.is_some() {
-            return self
-                .store
-                .attachment(message, part, self.generation, None)
-                .await
-                .map(Arc::new);
-        }
         if let Some(bytes) = self.cached(message, &part) {
             return Ok(bytes);
         }
         let revision = untracked(|| self.store.attachment_revision());
         let bytes = Arc::new(
             self.store
-                .attachment(message, part.clone(), None, None)
+                .attachment(message, part.clone(), self.generation, None)
                 .await?,
         );
-        if untracked(|| self.store.attachment_revision()) == revision {
-            self.cache.with(|cache| cache.insert(message, part, &bytes));
+        if self.generation.is_some() || untracked(|| self.store.attachment_revision()) == revision {
+            self.cache
+                .with(|cache| cache.insert(message, self.generation, part, &bytes));
         }
+        self.store.attachments_fetched();
         Ok(bytes)
     }
 
@@ -350,24 +400,36 @@ impl AttachmentActions {
                             self.for_preview().save_group(id, &files);
                         }
                     }),
-                    move || self.busy(),
+                    move || self.preview_busy(),
+                    move || self.saving_batch(),
                     move || self.close(),
                 )
             },
         )
     }
 
-    fn run(self, action: impl Future<Output = Result<(), Message>> + 'static) {
-        if self.busy.get_untracked() {
+    /// Runs `action` on one file. Others go on beside it.
+    fn run(
+        self,
+        message: MessageId,
+        part: PartId,
+        action: impl Future<Output = Result<(), Message>> + 'static,
+    ) {
+        if untracked(|| self.busy(message, &part)) {
             return;
         }
-        self.busy.set(true);
+        let file = (message, part);
+        self.busy.update(|busy| {
+            busy.insert(file.clone());
+        });
         self.owner.run(|| {
             spawn(async move {
                 if let Err(error) = action.await {
                     self.store.report("notifications.attachment", error);
                 }
-                self.busy.try_set(false);
+                self.busy.update(|busy| {
+                    busy.remove(&file);
+                });
             });
         });
     }
@@ -386,18 +448,6 @@ impl AttachmentActions {
         }
     }
 
-    async fn policy(
-        self,
-        message: MessageId,
-        data: &AttachmentData,
-        action: AttachmentAction,
-    ) -> Result<PolicyDecision, Message> {
-        let report = data
-            .inspect(self.extensions, message, action, false)
-            .await?;
-        Ok(evaluate_action(&report, action))
-    }
-
     pub(crate) fn save(self, message: MessageId, attachment: Attachment) {
         self.save_single(message, AttachmentSource::Part(attachment));
     }
@@ -406,7 +456,8 @@ impl AttachmentActions {
         if !styled::can_save_files() {
             return;
         }
-        self.run(async move {
+        let part = source.attachment().part.clone();
+        self.run(message, part, async move {
             let name = attachment_filename(source.attachment());
             let Some(dest) = pick_save_path(SaveDialog::new().file_name(&name))
                 .await
@@ -415,7 +466,7 @@ impl AttachmentActions {
                 return Ok(());
             };
             let data = self.load(message, source).await?;
-            match self.policy(message, &data, AttachmentAction::Save).await? {
+            match policy(self.extensions, message, &data, AttachmentAction::Save).await? {
                 PolicyDecision::Deny => {
                     return Err(Message::Label(
                         "mail.reader.attachment_security_blocked_save",
@@ -424,18 +475,14 @@ impl AttachmentActions {
                 PolicyDecision::Confirm if !confirm_save(&name, 1).await? => return Ok(()),
                 _ => {}
             }
-            let path = blocking(move || {
-                let dir = dest.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-                let name = dest
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or(std::io::ErrorKind::InvalidInput)?;
-                write_unique(dir, name, &data.bytes)
-            })
-            .await
-            .map_err(|e| Message::Internal(e.to_string()))?
-            .map_err(|e| Message::Unavailable(e.to_string()))?;
-            let saved_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&name);
+            let saved_name = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map_or(name, str::to_owned);
+            // The system dialog already asked about replacing a file there.
+            blocking(move || write_file(&dest, &data.bytes))
+                .await
+                .map_err(|e| Message::Internal(e.to_string()))??;
             self.store.notifications().done(nsh_core::t!(
                 "mail.reader.attachment_saved",
                 name = saved_name
@@ -448,11 +495,16 @@ impl AttachmentActions {
         if !styled::can_open_files() {
             return;
         }
-        self.run(async move {
+        let part = source.attachment().part.clone();
+        self.run(message, part, async move {
             let data = self.load(message, source).await?;
-            match self
-                .policy(message, &data, AttachmentAction::OpenExternal)
-                .await?
+            match policy(
+                self.extensions,
+                message,
+                &data,
+                AttachmentAction::OpenExternal,
+            )
+            .await?
             {
                 PolicyDecision::Deny => {
                     return Err(Message::Label(
@@ -488,125 +540,229 @@ impl AttachmentActions {
     }
 
     pub(crate) fn save_group(self, message: MessageId, files: &[Attachment]) {
-        let files = files.to_vec();
         self.save_batch(
             files
-                .into_iter()
-                .map(move |file| (message, self.generation, file)),
-            None,
+                .iter()
+                .map(|file| (message, self.generation, file.clone())),
+            0,
         );
     }
 
+    /// Saves `files` to a folder, one batch at a time. `missing` more were
+    /// asked for but are gone: the result counts them.
     pub(crate) fn save_indexed_batch(
         self,
         files: Vec<(MessageId, u64, Attachment)>,
-        revision: u64,
+        missing: usize,
     ) {
         self.save_batch(
             files
                 .into_iter()
                 .map(|(id, generation, file)| (id, Some(generation), file)),
-            Some(revision),
+            missing,
         );
+    }
+
+    /// Like [`Self::save_indexed_batch`], for files that `gather` has to look
+    /// up first: `None` from it means that it could not.
+    pub(crate) fn save_gathered(
+        self,
+        gather: impl Future<Output = Option<(Vec<(MessageId, u64, Attachment)>, usize)>> + 'static,
+    ) {
+        let (store, extensions) = (self.store, self.extensions);
+        if !styled::can_save_files() || !store.claim_attachment_batch() {
+            return;
+        }
+        store.run_operation(async move {
+            match gather.await {
+                Some((files, missing)) => {
+                    let files = files
+                        .into_iter()
+                        .map(|(message, generation, attachment)| BatchFile {
+                            message,
+                            generation: Some(generation),
+                            attachment,
+                            cached: None,
+                        })
+                        .collect();
+                    run_batch(store, extensions, files, missing).await;
+                }
+                None => store.report(
+                    "notifications.attachment",
+                    Message::Label("attachments.selection_failed"),
+                ),
+            }
+            store.end_attachment_batch();
+        });
     }
 
     fn save_batch(
         self,
-        files: impl ExactSizeIterator<Item = (MessageId, Option<u64>, Attachment)> + 'static,
-        revision: Option<u64>,
+        files: impl Iterator<Item = (MessageId, Option<u64>, Attachment)>,
+        missing: usize,
     ) {
-        if !styled::can_save_files() || files.len() == 0 {
+        if !styled::can_save_files() {
             return;
         }
-        self.run(async move {
-            if let Some(dirs) = pick_paths(OpenDialog::folders())
-                .await
-                .map_err(Message::Unavailable)?
-                && let Some(dir) = dirs.into_iter().next()
-            {
-                // Picking a destination can take arbitrarily long. Validate the
-                // snapshot before the first write; after that each download
-                // checks its source, since caching a part changes result order.
-                if let Some(expected) = revision {
-                    let query = fluxmail_proto::Query::AttachmentResults {
-                        filter: Default::default(), offset: 0, limit: 0,
-                    };
-                    if !matches!(self.store.query_raw(query).await, Ok(fluxmail_proto::Response::AttachmentResults(page)) if page.revision == expected) {
-                        return Err(Message::Label("attachments.selection_failed"));
-                    }
-                }
-                self.save_to_folder(dir, files).await;
-            }
-            Ok(())
+        // Nothing of the page is in reach once the batch runs. Take what its
+        // cache holds now; the export itself never fills it.
+        let files: Vec<_> = self.cache.with(|cache| {
+            files
+                .map(|(message, generation, attachment)| BatchFile {
+                    cached: cache.get(message, generation, &attachment.part),
+                    message,
+                    generation,
+                    attachment,
+                })
+                .collect()
+        });
+        let (store, extensions) = (self.store, self.extensions);
+        if files.is_empty() || !store.claim_attachment_batch() {
+            return;
+        }
+        store.run_operation(async move {
+            run_batch(store, extensions, files, missing).await;
+            store.end_attachment_batch();
         });
     }
+}
 
-    async fn save_to_folder(
-        self,
-        dir: PathBuf,
-        files: impl ExactSizeIterator<Item = (MessageId, Option<u64>, Attachment)>,
-    ) {
-        let total = files.len();
-        let mut saved = 0;
-        let mut pending = PendingSaves::default();
-        for (message, generation, attachment) in files {
-            // Never retain the entire export in the interactive preview cache.
-            let cached = self.cache.with(|cache| {
-                if generation.is_none() {
-                    cache.get(message, &attachment.part)
-                } else {
-                    None
-                }
-            });
-            let bytes = match cached {
-                Some(bytes) => bytes,
-                None => match self
-                    .store
-                    .attachment(message, attachment.part.clone(), generation, None)
-                    .await
-                {
-                    Ok(bytes) => Arc::new(bytes),
-                    Err(_) => continue,
-                },
-            };
-            let data = AttachmentData { attachment, bytes };
-            match self.policy(message, &data, AttachmentAction::Save).await {
-                Ok(PolicyDecision::Deny) | Err(_) => continue,
-                Ok(PolicyDecision::Confirm) => {
-                    // Reported sizes are estimates. Bound the bytes we actually retain,
-                    // and ask about a single oversized part before fetching another.
-                    if pending.exceeds_budget(&data) {
-                        saved += pending.flush(self.store, &dir).await;
-                    }
-                    if !pending.declined {
-                        pending.push(data);
-                        if pending.full() {
-                            saved += pending.flush(self.store, &dir).await;
-                        }
-                    }
-                }
-                Ok(PolicyDecision::Allow | PolicyDecision::Warn) => {
-                    saved += usize::from(save_in_folder(&dir, data).await);
-                }
+/// Asks for a folder and saves `files` there. With nothing left to save it
+/// only says so.
+async fn run_batch(store: Store, extensions: Extensions, files: Vec<BatchFile>, missing: usize) {
+    let total = files.len().saturating_add(missing);
+    if files.is_empty() {
+        store.report(
+            "notifications.attachment",
+            Message::Invalid(nsh_core::t!(
+                "mail.reader.attachment_saved_missing",
+                saved = 0,
+                total = total,
+                missing = missing
+            )),
+        );
+        return;
+    }
+    match pick_paths(OpenDialog::folders()).await {
+        Ok(dirs) => {
+            if let Some(dir) = dirs.and_then(|dirs| dirs.into_iter().next()) {
+                store.begin_attachment_batch(total, missing);
+                save_to_folder(store, extensions, &dir, files, missing).await;
             }
         }
-        saved += pending.flush(self.store, &dir).await;
-        if saved == total {
-            let text = if total == 1 {
-                nsh_core::t!("mail.reader.attachment_saved_one")
-            } else {
-                nsh_core::t!("mail.reader.attachment_saved_all", count = saved)
-            };
-            self.store.notifications().done(text);
+        Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
+    }
+}
+
+async fn policy(
+    extensions: Extensions,
+    message: MessageId,
+    data: &AttachmentData,
+    action: AttachmentAction,
+) -> Result<PolicyDecision, Message> {
+    let report = data.inspect(extensions, message, action, false).await?;
+    Ok(evaluate_action(&report, action))
+}
+
+/// Saves the files one after another and tells how it ended. Each download
+/// checks the source its name came from, so mail that arrives or moves
+/// meanwhile does not matter.
+async fn save_to_folder(
+    store: Store,
+    extensions: Extensions,
+    dir: &Path,
+    files: Vec<BatchFile>,
+    missing: usize,
+) {
+    let total = files.len().saturating_add(missing);
+    let mut saved = 0;
+    let mut pending = PendingSaves::default();
+    for file in files {
+        if store.attachment_batch_stopping() {
+            break;
+        }
+        saved += save_batch_file(store, extensions, dir, file, &mut pending).await;
+        store.advance_attachment_batch(saved);
+    }
+    saved += pending.flush(store, dir).await;
+    if saved == total {
+        store.notifications().done(if total == 1 {
+            nsh_core::t!("mail.reader.attachment_saved_one")
         } else {
-            self.store.report(
-                "notifications.attachment",
-                Message::Invalid(nsh_core::t!(
+            nsh_core::t!("mail.reader.attachment_saved_all", count = saved)
+        });
+    } else if store.attachment_batch_stopping() {
+        store.notifications().done(nsh_core::t!(
+            "mail.reader.attachment_saved_stopped",
+            saved = saved,
+            total = total
+        ));
+    } else {
+        store.report(
+            "notifications.attachment",
+            Message::Invalid(if missing == 0 {
+                nsh_core::t!(
                     "mail.reader.attachment_saved_partial",
                     saved = saved,
                     total = total
-                )),
-            );
+                )
+            } else {
+                nsh_core::t!(
+                    "mail.reader.attachment_saved_missing",
+                    saved = saved,
+                    total = total,
+                    missing = missing
+                )
+            }),
+        );
+    }
+}
+
+/// Saves one file of a batch, or leaves it to `pending` where the person has
+/// to agree first. Returns how many files reached the disk.
+async fn save_batch_file(
+    store: Store,
+    extensions: Extensions,
+    dir: &Path,
+    file: BatchFile,
+    pending: &mut PendingSaves,
+) -> usize {
+    let BatchFile {
+        message,
+        generation,
+        attachment,
+        cached,
+    } = file;
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => match store
+            .attachment(message, attachment.part.clone(), generation, None)
+            .await
+        {
+            Ok(bytes) => Arc::new(bytes),
+            Err(_) => return 0,
+        },
+    };
+    let data = AttachmentData { attachment, bytes };
+    match policy(extensions, message, &data, AttachmentAction::Save).await {
+        Ok(PolicyDecision::Deny) | Err(_) => 0,
+        Ok(PolicyDecision::Confirm) => {
+            let mut saved = 0;
+            // Reported sizes are estimates. Bound the bytes we actually retain,
+            // and ask about a single oversized part before fetching another.
+            if pending.exceeds_budget(&data) {
+                saved += pending.flush(store, dir).await;
+            }
+            if !pending.declined {
+                pending.push(data);
+                if pending.full() {
+                    saved += pending.flush(store, dir).await;
+                }
+            }
+            saved
+        }
+        Ok(PolicyDecision::Allow | PolicyDecision::Warn) => {
+            usize::from(save_in_folder(dir, data).await)
         }
     }
 }
@@ -635,7 +791,12 @@ impl PendingSaves {
         self.bytes >= Self::BYTES || self.files.len() >= Self::FILES
     }
 
+    /// Asks about the files that wait and saves them if the person agrees.
+    /// Somebody who cancelled the batch is asked nothing more.
     async fn flush(&mut self, store: Store, dir: &Path) -> usize {
+        if store.attachment_batch_stopping() {
+            return 0;
+        }
         let Some(first) = self.files.first() else {
             return 0;
         };
@@ -838,10 +999,7 @@ impl PreviewJob {
         let protected = attachment.part.0.starts_with("secure:");
         let mut partial = false;
         let mut tail = false;
-        let cached = self
-            .actions
-            .cache
-            .with(|cache| cache.get(message, &attachment.part));
+        let cached = self.actions.cached(message, &attachment.part);
         let bytes = match (cached, strategy) {
             (Some(bytes), _) => bytes,
             (_, FetchStrategy::PrefixRange(limit))
@@ -855,6 +1013,7 @@ impl PreviewJob {
                         Some((0, limit)),
                     )
                     .await?;
+                store.attachments_fetched();
                 partial = u64::try_from(bytes.len()).unwrap_or(0) < attachment.size;
                 Arc::new(bytes)
             }
@@ -872,6 +1031,7 @@ impl PreviewJob {
                     .await
                 {
                     Ok(bytes) => {
+                        store.attachments_fetched();
                         tail = true;
                         partial = true;
                         Arc::new(bytes)
@@ -1185,16 +1345,119 @@ mod tests {
         let a = Arc::new(vec![1]);
         let b = Arc::new(vec![2]);
         cache.select(Some(first));
-        cache.insert(first, part.clone(), &a);
-        assert_eq!(cache.get(first, &part), Some(Arc::clone(&a)));
-        assert!(cache.get(second, &part).is_none());
+        cache.insert(first, None, part.clone(), &a);
+        assert_eq!(cache.get(first, None, &part), Some(Arc::clone(&a)));
+        assert!(cache.get(second, None, &part).is_none());
         cache.select(Some(second));
-        cache.insert(second, part.clone(), &b);
-        cache.insert(first, part.clone(), &a);
-        assert_eq!(cache.get(second, &part), Some(b));
-        assert!(cache.get(first, &part).is_none());
+        cache.insert(second, None, part.clone(), &b);
+        cache.insert(first, None, part.clone(), &a);
+        assert_eq!(cache.get(second, None, &part), Some(b));
+        assert!(cache.get(first, None, &part).is_none());
         cache.select(Some(first));
-        assert!(cache.get(first, &part).is_none());
+        assert!(cache.get(first, None, &part).is_none());
+    }
+
+    #[test]
+    fn a_new_source_never_gets_the_bytes_of_the_old_one() {
+        let mut cache = PartCache::default();
+        let id = MessageId::new(1);
+        let part = PartId("2".into());
+        let bytes = Arc::new(vec![1]);
+        cache.select(Some(id));
+        cache.insert(id, Some(7), part.clone(), &bytes);
+        // Other mail arriving leaves what names its source in place.
+        cache.forget_unversioned();
+        assert_eq!(cache.get(id, Some(7), &part), Some(Arc::clone(&bytes)));
+        assert!(cache.get(id, Some(8), &part).is_none());
+        assert!(cache.get(id, None, &part).is_none());
+        cache.insert(id, None, part.clone(), &bytes);
+        cache.forget_unversioned();
+        assert!(cache.get(id, None, &part).is_none());
+    }
+
+    #[test]
+    fn save_as_replaces_the_file_it_names_and_leaves_nothing_beside_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("report.csv");
+        std::fs::write(&path, b"a much longer old report").unwrap();
+        write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        // A folder of that name cannot be replaced by a file.
+        let taken = folder.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("inside"), b"kept").unwrap();
+        assert!(write_file(&taken, b"new").is_err());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_keeps_the_permissions_and_links_of_the_file_it_replaces() {
+        use std::{
+            fs::Permissions,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let real = folder.path().join("real.csv");
+        std::fs::write(&real, b"old").unwrap();
+        std::fs::set_permissions(&real, Permissions::from_mode(0o600)).unwrap();
+        let link = folder.path().join("link.csv");
+        symlink("real.csv", &link).unwrap();
+        write_file(&link, b"new").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert_eq!(mode(&real), 0o600);
+
+        // A link may name a file that is still to come.
+        let ahead = folder.path().join("ahead.csv");
+        symlink("later.csv", &ahead).unwrap();
+        write_file(&ahead, b"first").unwrap();
+        assert!(ahead.is_symlink());
+        assert_eq!(
+            std::fs::read(folder.path().join("later.csv")).unwrap(),
+            b"first"
+        );
+
+        std::fs::set_permissions(&real, Permissions::from_mode(0o400)).unwrap();
+        assert!(write_file(&real, b"newer").is_err());
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_refuses_a_pipe_instead_of_waiting_for_its_reader() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let pipe = folder.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        assert!(write_file(&pipe, b"new").is_err());
+        let kind = std::fs::symlink_metadata(&pipe).unwrap().file_type();
+        assert!(kind.is_fifo());
+    }
+
+    #[test]
+    fn save_as_leaves_the_unfinished_file_of_another_save_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let left: Vec<_> = (0..64)
+            .map(|n| {
+                let name = format!(".fluxmail-{}-{n}.partial", std::process::id());
+                folder.path().join(name)
+            })
+            .collect();
+        for path in &left {
+            std::fs::write(path, b"other").unwrap();
+        }
+        let path = folder.path().join("report.csv");
+        write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        for path in &left {
+            assert_eq!(std::fs::read(path).unwrap(), b"other");
+        }
     }
 
     #[test]

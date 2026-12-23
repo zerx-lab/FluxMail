@@ -1,7 +1,7 @@
 //! A labelled text field, the visible label of a control, and the inline
 //! error that goes under a form.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{input, theme};
 use nsh_core::AccessibilityState;
@@ -14,6 +14,9 @@ use super::{
     tokens::{HAIRLINE, RING_WIDTH, SHORT_FIELD_WIDTH, control_height},
 };
 use crate::i18n::tr;
+
+/// How long typing rests before a search asks for results.
+pub(crate) const TYPING_PAUSE: Duration = Duration::from_millis(125);
 
 /// The visible label above a control that has none of its own.
 pub(crate) fn caption(label: impl IntoReactive<SharedString>) -> Text {

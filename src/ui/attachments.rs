@@ -8,22 +8,30 @@ use std::{
 
 use fluxmail_proto::{Attachment, AttachmentKind, MessageId, PartId, attachment_kind};
 pub(crate) use fluxmail_proto::{AttachmentCategory as Kind, AttachmentOrder as Sort};
-use nsh_base::{ButtonElement, button, checkbox, input, theme};
-use nsh_core::prelude::*;
+use nsh_base::{ButtonElement, CheckboxElement, button, checkbox, input, theme};
+use nsh_core::{
+    EllipsizeMode,
+    element::{KeyOptions, after_answer, on_key_with},
+    keymap::When,
+    prelude::*,
+};
 
 use super::{
     ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, Variant,
-    button::sized_icon_button,
-    check_menu_item, disclosure_chevron, icon,
+    appearance::content_surface,
+    button::{column_button, sized_icon_button},
+    check_menu_item, cross_fade, disclosure_chevron, icon,
     kbd::kbd,
-    list_date, menu_button, sized_button, sized_icon_label_button,
-    tokens::{RING_WIDTH, control_height},
+    list_date, menu_button, progress_bar, settle, sized_button, sized_icon_label_button,
+    tokens::{DISABLED_OPACITY, RING_WIDTH, control_height},
     tooltip::tip,
     trailing_menu,
 };
 use crate::{
+    attachment_security::inspect_attachment_metadata,
     i18n::tr,
     mail_security::{format_file_size, is_dangerous_attachment, sanitize_filename},
+    store::{AttachmentBatch, use_preferences},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +89,271 @@ pub(crate) struct Row {
     pub collapsed: bool,
 }
 
+/// A row by what it stands for, wherever it is in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    Group(MessageId),
+    File(MessageId, PartId),
+    More(MessageId),
+}
+
+impl Place {
+    pub fn message(&self) -> MessageId {
+        match self {
+            Place::Group(id) | Place::File(id, _) | Place::More(id) => *id,
+        }
+    }
+}
+
+/// What changes about a row without making it another one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Marks {
+    first: bool,
+    selected: bool,
+    partial: bool,
+    open: bool,
+}
+
+/// What the whole list goes by.
+#[derive(Clone, Copy)]
+pub(crate) struct Status {
+    pub selected: Memo<usize>,
+    pub all: Memo<bool>,
+    /// What a batch would save is not settled yet.
+    pub unready: Memo<bool>,
+    /// No batch can start now.
+    pub busy: Memo<bool>,
+    /// The rows answer the previous search; the next ones are on their way.
+    pub stale: Memo<bool>,
+    /// There are rows.
+    pub present: Memo<bool>,
+    pub batch: Memo<Option<AttachmentBatch>>,
+}
+
+/// What the line under the list says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Note {
+    Quiet,
+    Scope,
+    Scanning,
+    Incomplete(u32),
+    Failed(&'static str),
+}
+
+/// The keyboard's place in the list. Rows are recycled and rebuilt, so it
+/// names what a row stands for, never its index or its element.
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    list: ElementRef,
+    inside: Signal<bool>,
+    searching: Signal<bool>,
+    /// The row the focus is in, or was in last.
+    current: Stored<Option<Place>>,
+    /// The row whose main control has the focus.
+    main: Signal<Option<Place>>,
+    /// The row that takes the focus once it is built.
+    target: Signal<Option<Place>>,
+}
+
+impl Cursor {
+    pub fn new(search: ElementRef) -> Self {
+        let cursor = Self {
+            list: element_ref(),
+            inside: signal(false),
+            searching: signal(false),
+            current: stored(None),
+            main: signal(None),
+            target: signal(None),
+        };
+        if is_desktop() {
+            let Self {
+                list,
+                inside,
+                searching,
+                ..
+            } = cursor;
+            list.on_focus_in(move || inside.set(true));
+            list.on_focus_out(move || {
+                inside.set(false);
+                cursor.main.set(None);
+            });
+            search.on_focus_in(move || searching.set(true));
+            search.on_focus_out(move || searching.set(false));
+        }
+        cursor
+    }
+
+    /// The row the focus is in, if it is in the list at all.
+    pub fn held(self) -> Option<Place> {
+        self.inside
+            .get_untracked()
+            .then(|| self.current.get())
+            .flatten()
+    }
+
+    /// Focuses the row for `place`, at once or as soon as it is built.
+    pub fn focus(self, place: Place) {
+        if is_desktop() {
+            self.target.set(Some(place));
+        }
+    }
+
+    /// Forgets a row that was asked to take the focus and is not built yet,
+    /// unless `keep` says it still may. It must not take the focus later,
+    /// from whatever the person went on to.
+    pub fn release(self, keep: impl FnOnce(&Place) -> bool) {
+        let drop = self
+            .target
+            .with_untracked(|target| target.as_ref().is_some_and(|place| !keep(place)));
+        if drop {
+            self.target.set(None);
+        }
+    }
+
+    /// For what stands beside the list: the focus coming into it ends the
+    /// wait for a row.
+    fn beside(self) -> ElementRef {
+        let element = element_ref();
+        if is_desktop() {
+            element.on_focus_in(move || self.release(|_| false));
+        }
+        element
+    }
+
+    pub fn to_top(self) {
+        self.list
+            .scroll_to_index(0, percentage(0.0), px(0.0), false);
+    }
+
+    fn step(self, rows: &impl Rows, delta: isize) {
+        let index = self
+            .current
+            .get()
+            .and_then(|place| rows.position(&place))
+            .map_or(0, |index| {
+                if self.inside.get_untracked() {
+                    index.saturating_add_signed(delta)
+                } else {
+                    index
+                }
+            });
+        if let Some(row) = rows.get(index) {
+            self.target.set(Some(row.place()));
+            if let Ok(index) = u32::try_from(index) {
+                self.list
+                    .scroll_to_index(index, percentage(0.5), px(0.0), false);
+            }
+        }
+    }
+
+    /// The list's own keys, while `active` and the focus is in the list or
+    /// its search: the arrows walk the rows, Space selects.
+    pub fn bind(
+        self,
+        rows: Signal<impl Rows + 'static>,
+        active: impl Fn() -> bool + 'static,
+        act: impl Fn(Action) + Copy + 'static,
+    ) {
+        if !is_desktop() {
+            return;
+        }
+        let on_row = computed(move || self.inside.get() && self.main.with(Option::is_some));
+        effect(move || {
+            if !active() {
+                return;
+            }
+            let options = KeyOptions {
+                when: When::Always,
+                repeat: true,
+                for_focus: true,
+                ..Default::default()
+            };
+            if self.inside.get() || self.searching.get() {
+                on_key_with("down", options, move |_| {
+                    rows.with_untracked(|rows| self.step(rows, 1));
+                });
+                on_key_with("up", options, move |_| {
+                    rows.with_untracked(|rows| self.step(rows, -1));
+                });
+            }
+            if on_row.get() {
+                let options = KeyOptions {
+                    repeat: false,
+                    ..options
+                };
+                on_key_with("space", options, move |_| {
+                    match self.main.with_untracked(Clone::clone) {
+                        Some(Place::Group(id)) => act(Action::Select(id, None)),
+                        Some(Place::File(id, part)) => act(Action::Select(id, Some(part))),
+                        Some(Place::More(id)) => act(Action::ToggleMore(id)),
+                        None => {}
+                    }
+                });
+            }
+        });
+    }
+
+    /// Follows the focus through the row for `place`, whose main control is
+    /// `main`, and brings it there when it is asked to.
+    fn track(self, line: ElementRef, main: ElementRef, place: Place) {
+        if !is_desktop() {
+            return;
+        }
+        // A row built anew while the focus was in it takes the focus back.
+        let rebuilt = stored(self.held().as_ref() == Some(&place));
+        let here = place.clone();
+        line.on_focus_in(move || {
+            self.release(|target| *target == here);
+            self.current.replace(Some(here.clone()));
+        });
+        let here = place.clone();
+        main.on_focus_in(move || self.main.set(Some(here.clone())));
+        let here = place.clone();
+        main.on_focus_out(move || {
+            if self
+                .main
+                .with_untracked(|main| main.as_ref() == Some(&here))
+            {
+                self.main.set(None);
+            }
+        });
+        // Nobody hears the focus leave a row that goes away with it, and
+        // Space must not go on selecting a file that is out of sight.
+        let here = place.clone();
+        cleanup(move || {
+            if untracked(|| self.main.try_get()).flatten().as_ref() == Some(&here) {
+                self.main.try_set(None);
+            }
+        });
+        effect(move || {
+            let wanted = self.target.with(|target| match target {
+                Some(target) => {
+                    // Asked to go elsewhere: a rebuilt row lets go.
+                    rebuilt.replace(false);
+                    *target == place
+                }
+                None => rebuilt.get(),
+            });
+            if !wanted {
+                return;
+            }
+            let place = place.clone();
+            // The list builds a new row before its element is there to take
+            // the focus, so the request stands until this update is done.
+            after_answer(move || {
+                main.focus();
+                rebuilt.replace(false);
+                if self
+                    .target
+                    .with_untracked(|target| target.as_ref() == Some(&place))
+                {
+                    self.target.set(None);
+                }
+            });
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     ToggleGroup(MessageId),
@@ -91,6 +364,7 @@ pub(crate) enum Action {
     Save(MessageId, Option<PartId>),
     SelectAll,
     SaveSelected,
+    CancelSave,
     LoadMore,
     ClearSelection,
     Refresh,
@@ -186,6 +460,7 @@ pub(crate) fn toolbar(
     count: Memo<usize>,
     act: impl Fn(Action) + Copy + 'static,
     search: ElementRef,
+    cursor: Cursor,
 ) -> impl IntoElement {
     let desktop = is_desktop();
     let kinds = view().flex_row().items_center().gap_1().children(
@@ -224,6 +499,7 @@ pub(crate) fn toolbar(
     };
     let refresh = tr("attachments.refresh");
     view()
+        .element_ref(&cursor.beside())
         .flex_shrink_0()
         .px(GUTTER)
         .py_2()
@@ -297,18 +573,33 @@ pub(crate) fn toolbar(
 const SIZE: Points = px(80.0);
 const DATE: Points = px(90.0);
 const COMMAND: Points = px(32.0);
+/// The column of the line that ties the files of a letter together.
+const GUIDE: Points = px(44.0);
+
+/// The page under the list, as see-through as the other columns of mail.
+pub(crate) fn page() -> View {
+    let prefs = use_preferences();
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .bg(move || content_surface(prefs))
+}
+
+/// Every kind of row is this high.
+fn row_height() -> Points {
+    if is_desktop() { px(44.0) } else { px(64.0) }
+}
 
 fn selection(
     id: &'static str,
-    busy: Memo<bool>,
     name: impl Fn() -> String + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
     partial: impl Fn() -> bool + Copy + 'static,
     toggle: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> CheckboxElement {
     checkbox()
         .test_id(id)
-        .disabled(busy)
         .checked(selected)
         .indeterminate(partial)
         .accessibility_label(move || Some(SharedString::from(name())))
@@ -370,49 +661,171 @@ fn sort_column(filters: Signal<Filters>, by_size: bool) -> ButtonElement {
             Sort::Oldest => "attachments.oldest",
         })()
     };
-    sized_button(Variant::Ghost, ButtonSize::Sm, tr(key))
-        .test_id(if by_size {
-            "attachment-sort-size"
-        } else {
-            "attachment-sort-date"
-        })
-        .w(width)
-        .justify_end()
-        .px_1()
-        .accessibility_label(move || Some(SharedString::from(name())))
-        .tooltip(tip(name, Placement::Bottom))
-        .on_press(move || {
-            let order = next();
-            filters.update(|f| f.sort = order);
-        })
-        .child(when(
-            move || filters.with(|f| f.sort == high || f.sort == low),
-            move || {
-                dynamic(move || {
-                    let glyph = if filters.with(|f| f.sort == high) {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronUp
-                    };
-                    icon(glyph, IconSize::Sm).text_color(move || theme().primary)
-                })
-            },
-        ))
+    column_button(tr(key), move || {
+        filters.with(|f| f.sort == high || f.sort == low)
+    })
+    .test_id(if by_size {
+        "attachment-sort-size"
+    } else {
+        "attachment-sort-date"
+    })
+    .w(width)
+    // The label ends where the figures below it end; the arrow goes
+    // before it.
+    .flex_row_reverse()
+    .justify_start()
+    .accessibility_label(move || Some(SharedString::from(name())))
+    .tooltip(tip(name, Placement::Bottom))
+    .on_press(move || {
+        let order = next();
+        filters.update(|f| f.sort = order);
+    })
+    .child(when(
+        move || filters.with(|f| f.sort == high || f.sort == low),
+        move || {
+            dynamic(move || {
+                let glyph = if filters.with(|f| f.sort == high) {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronUp
+                };
+                icon(glyph, IconSize::Sm).text_color(move || theme().primary)
+            })
+        },
+    ))
 }
 
-fn columns(
-    selected: Memo<usize>,
-    all: Memo<bool>,
-    busy: Memo<bool>,
-    filters: Signal<Filters>,
+/// What the header shows between the select-all box and the sort columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Titles,
+    Selection,
+    Saving,
+}
+
+fn title(key: &'static str) -> Text {
+    text(tr(key))
+        .text_xs()
+        .text_color(move || theme().muted_foreground)
+}
+
+fn titles() -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .child(title("attachments.filename").flex_1().ps_2())
+        .child(title("attachments.person").w(percentage(0.19)))
+        .child(title("attachments.subject").w(percentage(0.34)))
+}
+
+fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View {
+    let Status {
+        selected, unready, ..
+    } = status;
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .ps_2()
+        .child(
+            text(move || nsh_core::t!("attachments.selected", count = selected.get()))
+                .text_sm()
+                .tabular_nums()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary),
+        )
+        .child(
+            sized_icon_label_button(
+                Variant::Primary,
+                ButtonSize::Sm,
+                Icon::Download,
+                tr("attachments.save_selected"),
+            )
+            .test_id("attachment-save-selected")
+            // Not while the folder dialog is open: a control that is
+            // disabled loses the focus, and the dialog may be cancelled.
+            .disabled(unready)
+            .on_press(move || act(Action::SaveSelected)),
+        )
+        .child(
+            sized_button(
+                Variant::Ghost,
+                ButtonSize::Sm,
+                tr("attachments.clear_selection"),
+            )
+            .test_id("attachment-clear-selection")
+            .on_press(move || act(Action::ClearSelection)),
+        )
+}
+
+fn batch_bar(
+    batch: Memo<Option<AttachmentBatch>>,
+    cancel: ElementRef,
     act: impl Fn(Action) + Copy + 'static,
 ) -> View {
-    let label = |key| {
-        text(tr(key))
-            .text_xs()
-            .text_color(move || theme().muted_foreground)
+    let label = move || {
+        batch.with(|batch| match batch {
+            Some(batch) if batch.stopping => nsh_core::t!("attachments.stopping"),
+            Some(batch) => nsh_core::t!(
+                "attachments.saving",
+                saved = batch.saved,
+                total = batch.total
+            ),
+            None => String::new(),
+        })
     };
+    let percent = move || {
+        batch.with(|batch| {
+            let percent = batch.and_then(|b| b.finished.saturating_mul(100).checked_div(b.total));
+            percent.map_or(0.0, |p| u8::try_from(p).map_or(100.0, f32::from))
+        })
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .ps_2()
+        .child(
+            text(label)
+                .test_id("attachment-save-progress")
+                .text_sm()
+                .tabular_nums()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            view()
+                .flex_1()
+                .max_w(px(240.0))
+                .child(progress_bar(label, percent)),
+        )
+        .child(
+            sized_button(Variant::Ghost, ButtonSize::Sm, tr("common.cancel"))
+                .element_ref(&cancel)
+                .test_id("attachment-save-cancel")
+                // It stays enabled, and so keeps the focus, once it is
+                // pressed. The label says that the batch is stopping.
+                .on_press(move || act(Action::CancelSave)),
+        )
+}
+
+/// The line over the rows. It also stands alone, for as long as a batch
+/// runs: its progress and Cancel do not depend on what the search finds.
+pub(crate) fn columns(
+    status: Status,
+    filters: Signal<Filters>,
+    cursor: Cursor,
+    act: impl Fn(Action) + Copy + 'static,
+) -> View {
+    let Status {
+        selected,
+        all,
+        batch,
+        present,
+        ..
+    } = status;
     let head = view()
+        .element_ref(&cursor.beside())
         .flex_row()
         .flex_shrink_0()
         .items_center()
@@ -423,7 +836,7 @@ fn columns(
     if !is_desktop() {
         return head
             .justify_between()
-            .child(label("attachments.filename"))
+            .child(title("attachments.filename"))
             .child(choices(
                 "attachments.sort",
                 &[
@@ -436,64 +849,62 @@ fn columns(
                 move |v| filters.update(|f| f.sort = v),
             ));
     }
+    let head_kind = computed(move || {
+        if batch.with(Option::is_some) {
+            Head::Saving
+        } else if selected.get() > 0 {
+            Head::Selection
+        } else {
+            Head::Titles
+        }
+    });
+    let (bar, select_all, cancel) = (element_ref(), element_ref(), element_ref());
+    let within = stored(false);
+    bar.on_focus_in(move || {
+        within.replace(true);
+    });
+    bar.on_focus_out(move || {
+        within.replace(false);
+    });
     head.py_1()
-        .child(selection(
-            "attachment-select-all",
-            busy,
-            tr("attachments.select_all"),
-            move || all.get(),
-            move || selected.get() > 0 && !all.get(),
-            move || act(Action::SelectAll),
-        ))
-        .child(when(
-            move || selected.get() == 0,
-            move || {
-                view()
-                    .flex_row()
-                    .flex_1()
-                    .items_center()
-                    .child(label("attachments.filename").flex_1().ps_2())
-                    .child(label("attachments.person").w(percentage(0.19)))
-                    .child(label("attachments.subject").w(percentage(0.34)))
-            },
-        ))
-        .child(when(
-            move || selected.get() > 0,
-            move || {
-                view()
-                    .flex_1()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .ps_2()
-                    .child(
-                        text(move || nsh_core::t!("attachments.selected", count = selected.get()))
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().primary),
-                    )
-                    .child(
-                        sized_icon_label_button(
-                            Variant::Primary,
-                            ButtonSize::Sm,
-                            Icon::Download,
-                            tr("attachments.save_selected"),
-                        )
-                        .test_id("attachment-save-selected")
-                        .disabled(busy)
-                        .on_press(move || act(Action::SaveSelected)),
-                    )
-                    .child(
-                        sized_button(
-                            Variant::Ghost,
-                            ButtonSize::Sm,
-                            tr("attachments.clear_selection"),
-                        )
-                        .test_id("attachment-clear-selection")
-                        .on_press(move || act(Action::ClearSelection)),
-                    )
-            },
-        ))
+        .child(
+            selection(
+                "attachment-select-all",
+                tr("attachments.select_all"),
+                move || all.get(),
+                move || selected.get() > 0 && !all.get(),
+                move || act(Action::SelectAll),
+            )
+            .element_ref(&select_all)
+            .disabled(move || !present.get()),
+        )
+        .child(
+            view()
+                .element_ref(&bar)
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(dynamic(move || {
+                    let head = head_kind.get();
+                    // The control that had the focus goes with its bar. What
+                    // the person needs next takes over, once it is built.
+                    if within.get() {
+                        let next = if head == Head::Saving {
+                            cancel
+                        } else {
+                            select_all
+                        };
+                        after_answer(move || next.focus());
+                    }
+                    let content = match head {
+                        Head::Titles => titles(),
+                        Head::Selection => selection_bar(status, act),
+                        Head::Saving => batch_bar(batch, cancel, act),
+                    };
+                    cross_fade(content).flex_1().min_w(px(0.0))
+                })),
+        )
         .child(sort_column(filters, true))
         .child(sort_column(filters, false))
         .child(view().w(COMMAND))
@@ -504,6 +915,14 @@ impl Row {
         match &self.line {
             Line::File { files, index, .. } => files.get(*index),
             _ => None,
+        }
+    }
+
+    pub fn place(&self) -> Place {
+        match (&self.line, self.file()) {
+            (_, Some(file)) => Place::File(self.id, file.part.clone()),
+            (Line::More { .. }, None) => Place::More(self.id),
+            (_, None) => Place::Group(self.id),
         }
     }
 
@@ -527,7 +946,12 @@ impl Row {
     }
 }
 
-fn file_icon(file: &Attachment) -> Svg {
+/// Whether the reader would warn about `file` too.
+fn needs_caution(file: &Attachment) -> bool {
+    is_dangerous_attachment(file) || inspect_attachment_metadata(file).has_warnings()
+}
+
+fn file_icon(file: &Attachment, dangerous: bool) -> Svg {
     let glyph = match attachment_kind(file) {
         AttachmentKind::Pdf | AttachmentKind::Document => Icon::FileText,
         AttachmentKind::Image => Icon::Image,
@@ -540,7 +964,6 @@ fn file_icon(file: &Attachment) -> Svg {
         AttachmentKind::Text => Icon::Code,
         AttachmentKind::Other => Icon::File,
     };
-    let dangerous = is_dangerous_attachment(file);
     icon(glyph, IconSize::Nav).text_color(move || {
         if dangerous {
             theme().destructive
@@ -573,34 +996,85 @@ fn row_button() -> ButtonElement {
         .ps_2()
         .min_h(control_height())
         .rounded(move || theme().radius)
-        .hover(|s| s.bg(move || theme().foreground.opacity(0.045)))
         .active(|s| s.bg(move || theme().primary.opacity(0.12)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
 }
 
-fn more(id: MessageId, count: usize, related: bool, act: impl Fn(Action) + 'static) -> View {
+/// The ground of a whole row: `inner` rows belong to the letter over them.
+/// Hovering deepens the ground a row has, so a selected one stays blue.
+fn ground(line: View, inner: bool, selected: impl Fn() -> bool + Copy + 'static) -> View {
+    line.when(inner, |v| v.bg(move || theme().foreground.opacity(0.022)))
+        .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.12)))
+        .when(is_desktop(), |v| {
+            v.hover(move |s| {
+                s.bg(move || {
+                    if selected() {
+                        theme().primary.opacity(0.18)
+                    } else {
+                        theme().foreground.opacity(0.045)
+                    }
+                })
+            })
+        })
+}
+
+/// A row's own action: on the desktops it shows while the row is hovered or
+/// has the focus, or while `kept`, in room the row always leaves for it.
+fn reveal(control: impl IntoElement, kept: impl Fn() -> bool + 'static) -> View {
+    if !is_desktop() {
+        return view().child(control);
+    }
+    settle(
+        view()
+            .opacity(0.0)
+            .group_hover(|s| s.opacity(1.0))
+            .group_focus_within(|s| s.opacity(1.0))
+            .style_when(kept, |s| s.opacity(1.0)),
+        reduce_motion(),
+    )
+    .child(control)
+}
+
+fn more(
+    id: MessageId,
+    count: usize,
+    related: bool,
+    grouped: bool,
+    selected: impl Fn() -> bool + Copy + 'static,
+    cursor: Cursor,
+    act: impl Fn(Action) + 'static,
+) -> View {
+    let (line, main) = (element_ref(), element_ref());
+    cursor.track(line, main, Place::More(id));
     let label = move || match (related, count) {
         (false, 1) => nsh_core::t!("attachments.more_one"),
         (true, 1) => nsh_core::t!("attachments.related_one"),
         (false, _) => nsh_core::t!("attachments.more", count = count),
         (true, _) => nsh_core::t!("attachments.related", count = count),
     };
-    view()
+    ground(settle(view(), reduce_motion()), grouped, selected)
+        .element_ref(&line)
         .flex_row()
-        .ps(if is_desktop() { px(80.0) } else { GUTTER })
-        .pe_4()
-        .min_h(if is_desktop() {
-            px(34.0)
-        } else {
-            control_height()
+        .items_center()
+        // Past the checkbox, and the guide line of a group, so that the arrow
+        // stands under the file icons and the label under the names.
+        .ps(match (is_desktop(), grouped) {
+            (true, true) => GUTTER + GUIDE + COMMAND,
+            (true, false) => GUTTER + COMMAND,
+            (false, _) => GUTTER,
         })
+        .pe_4()
+        .min_h(row_height())
         .child(
             row_button()
+                .element_ref(&main)
                 .test_id("attachment-more")
                 .accessibility_label(move || Some(SharedString::from(label())))
                 .expanded(|| Some(false))
                 .on_press(move || act(Action::ToggleMore(id)))
-                .child(icon(Icon::ChevronRight, IconSize::Sm).text_color(move || theme().primary))
+                .child(view().w(px(18.0)).items_center().child(
+                    icon(Icon::ChevronRight, IconSize::Sm).text_color(move || theme().primary),
+                ))
                 .child(
                     text(label)
                         .flex_1()
@@ -631,10 +1105,13 @@ fn original(row: &Row, group: bool, act: impl Fn(Action) + 'static) -> ButtonEle
         .on_press(move || act(Action::Original(id)))
 }
 
+/// Saves a row's file or files. While it is `busy` the button looks disabled
+/// but is not: a disabled control would lose the focus, and the arrow keys
+/// with it. The action ignores another press.
 fn save(
     row: &Row,
     name: SharedString,
-    busy: Memo<bool>,
+    busy: impl Fn() -> bool + Clone + 'static,
     act: impl Fn(Action) + 'static,
 ) -> ButtonElement {
     let id = row.id;
@@ -666,22 +1143,30 @@ fn save(
             .tooltip(tip(label, Placement::Top))
     };
     control
-        .disabled(busy)
+        .busy(busy.clone())
+        .opacity(move || if busy() { DISABLED_OPACITY } else { 1.0 })
         .on_press(move || act(Action::Save(id, part.clone())))
 }
 
 fn item(
     row: &Row,
-    selected: impl Fn() -> bool + Copy + 'static,
-    partial: impl Fn() -> bool + Copy + 'static,
-    open: impl Fn() -> bool + Copy + 'static,
-    busy: Memo<bool>,
+    marks: Memo<Marks>,
+    status: Status,
+    cursor: Cursor,
+    saving: impl Fn(MessageId, &PartId) -> bool + Copy + 'static,
     act: impl Fn(Action) + Copy + 'static,
 ) -> View {
     let id = row.id;
+    let selected = move || marks.with(|m| m.selected);
     if let Line::More { count, related } = row.line {
-        return more(id, count, related, act);
+        // One file alone has no header to be grouped under.
+        return more(id, count, related, row.count > 1, selected, cursor, act);
     }
+    let partial = move || marks.with(|m| m.partial);
+    let open = move || marks.with(|m| m.open);
+    let (line_ref, main_ref) = (element_ref(), element_ref());
+    cursor.track(line_ref, main_ref, row.place());
+    let caution = row.file().is_some_and(needs_caution);
     let desktop = is_desktop();
     let nested = matches!(row.line, Line::File { nested: true, .. });
     let group = matches!(row.line, Line::Header);
@@ -700,26 +1185,46 @@ fn item(
     let title = text(name.clone())
         .min_w(px(0.0))
         .truncate()
+        // A shortened name still says what kind of file it is.
+        .text_overflow(if group {
+            EllipsizeMode::Tail
+        } else {
+            EllipsizeMode::Middle
+        })
         .text_sm()
         .font_weight(if group {
-            FontWeight::SEMIBOLD
+            FontWeight::NORMAL
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(move || theme().foreground);
+        .text_color(move || {
+            if group {
+                theme().secondary_foreground
+            } else {
+                theme().foreground
+            }
+        });
+    let warning = caution.then(|| {
+        text(tr("mail.reader.attachment_caution"))
+            .flex_shrink_0()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().destructive)
+    });
     let label = name.clone();
     let main = if let Some(file) = row.file() {
         let part = file.part.clone();
         row_button()
             .test_id("attachment-preview")
             .accessibility_label(move || {
-                Some(SharedString::from(nsh_core::t!(
-                    "mail.reader.attachment_preview",
-                    name = label.as_ref()
-                )))
+                Some(SharedString::from(if caution {
+                    nsh_core::t!("attachments.preview_caution", name = label.as_ref())
+                } else {
+                    nsh_core::t!("mail.reader.attachment_preview", name = label.as_ref())
+                }))
             })
             .on_press(move || act(Action::Preview(id, part.clone())))
-            .child(file_icon(file))
+            .child(file_icon(file, caution))
     } else {
         let bytes = size.clone();
         row_button()
@@ -736,9 +1241,14 @@ fn item(
             .on_press(move || act(Action::ToggleGroup(id)))
             .child(disclosure_chevron(open))
     };
+    let main = main.element_ref(&main_ref);
     let main = if desktop {
-        main.pe_2()
-            .child(title.flex_1())
+        // Tags follow the name rather than the column's far edge, where they
+        // would read as part of the next column. The name gives way for
+        // them, and for a gap that sets them apart from the person.
+        main.pe_4()
+            .child(title.flex_shrink(1.0))
+            .child(warning)
             .child(group.then(|| muted(move || count_label(count)).flex_shrink_0()))
     } else {
         let detail = if group {
@@ -757,25 +1267,36 @@ fn item(
                     .items_center()
                     .gap_2()
                     .child((!nested).then(|| muted(row.person()).flex_1()))
+                    .child(warning)
                     .child(muted(detail).tabular_nums()),
             ),
         )
     };
-    let mut line = view()
+    let mut line = ground(settle(view(), reduce_motion()), group || nested, selected)
+        .element_ref(&line_ref)
+        .group()
         .flex_row()
         .items_stretch()
         .px(GUTTER)
-        .min_h(if desktop { px(50.0) } else { px(64.0) })
-        .border_t_1()
-        .border_color(move || theme().border)
-        .when(group || nested, |v| {
-            v.bg(move || theme().foreground.opacity(0.022))
+        .min_h(row_height())
+        // Only letters are divided; the header has its own line.
+        .when(!nested, |v| {
+            v.border_t_1().border_color(move || {
+                let marks = marks.get();
+                if marks.first {
+                    theme().border.opacity(0.0)
+                } else if marks.selected {
+                    // The neutral line drowns in the wash.
+                    theme().primary.opacity(0.24)
+                } else {
+                    theme().border.opacity(0.7)
+                }
+            })
         })
-        .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.085)))
         .when(nested, |v| {
             v.child(
                 view()
-                    .w(if desktop { px(44.0) } else { px(12.0) })
+                    .w(if desktop { GUIDE } else { px(12.0) })
                     .items_center()
                     .child(view().w(HAIRLINE).flex_1().bg(move || theme().border)),
             )
@@ -789,7 +1310,6 @@ fn item(
             } else {
                 "attachment-select-file"
             },
-            busy,
             move || {
                 if group {
                     nsh_core::t!("attachments.select_group", subject = choice.as_ref())
@@ -822,8 +1342,11 @@ fn item(
                 .flex_row()
                 .items_center()
                 .child((!group).then(|| muted(row.subject.clone()).flex_1()))
-                .child(original(row, group, act))
-                .child(group.then(|| save(row, name.clone(), busy, act)))
+                .child(reveal(original(row, group, act), || false))
+                .child(group.then(|| {
+                    let busy = status.busy;
+                    reveal(save(row, name.clone(), move || busy.get(), act), || false)
+                }))
         }));
     line.child(context)
         .child(desktop.then(|| {
@@ -847,7 +1370,11 @@ fn item(
                 .w(COMMAND)
                 .items_center()
                 .justify_center()
-                .child((!group).then(|| save(row, name, busy, act)))
+                .child(row.file().map(|file| {
+                    let part = file.part.clone();
+                    let saving = move || saving(id, &part);
+                    reveal(save(row, name, saving.clone(), act), saving)
+                }))
         }))
 }
 
@@ -855,14 +1382,14 @@ fn item(
 pub(crate) trait Rows {
     fn len(&self) -> usize;
     fn get(&self, index: usize) -> Option<&Row>;
+    fn position(&self, place: &Place) -> Option<usize>;
 }
 
 pub(crate) fn results(
     rows: Signal<impl Rows + 'static>,
-    selected: Memo<usize>,
-    all: Memo<bool>,
-    busy: Memo<bool>,
-    filters: Signal<Filters>,
+    status: Status,
+    cursor: Cursor,
+    saving: impl Fn(MessageId, &PartId) -> bool + Copy + 'static,
     act: impl Fn(Action) + Copy + 'static,
 ) -> impl IntoElement {
     let list = nsh_core::element::list(
@@ -881,14 +1408,20 @@ pub(crate) fn results(
                     })
                 })
             });
-            let checked =
-                move || rows.with(|items| items.get(at.index()).is_some_and(|r| r.selected));
-            let mixed = move || rows.with(|items| items.get(at.index()).is_some_and(|r| r.partial));
-            let open =
-                move || rows.with(|items| items.get(at.index()).is_some_and(|r| !r.collapsed));
+            let marks = computed(move || {
+                let index = at.index();
+                rows.with(|items| {
+                    items.get(index).map_or_else(Marks::default, |row| Marks {
+                        first: index == 0,
+                        selected: row.selected,
+                        partial: row.partial,
+                        open: !row.collapsed,
+                    })
+                })
+            });
             dynamic(move || {
                 content.with(|row| match row {
-                    Some(row) => item(row, checked, mixed, open, busy, act),
+                    Some(row) => item(row, marks, status, cursor, saving, act),
                     None => view(),
                 })
             })
@@ -897,11 +1430,74 @@ pub(crate) fn results(
     .key_at(move |index| rows.with(|items| items.get(index).map(Row::key)))
     .on_load_more(move || act(Action::LoadMore))
     .keyboard_taps(KeyboardTaps::Handled)
-    .estimated_item_size(if is_desktop() { px(50.0) } else { px(64.0) })
+    .estimated_item_size(row_height())
+    .element_ref(&cursor.list)
     .flex_1();
-    view()
+    subdued(status.stale).child(list)
+}
+
+/// Room for content that dims while it answers the previous search.
+pub(crate) fn subdued(stale: Memo<bool>) -> View {
+    settle(view(), reduce_motion())
         .flex_1()
         .min_h(px(0.0))
-        .child(columns(selected, all, busy, filters, act))
-        .child(list)
+        .opacity(move || if stale.get() { DISABLED_OPACITY } else { 1.0 })
+}
+
+/// The line under the list. It keeps its height whatever it says, so
+/// neither a notice nor a failure moves the rows.
+pub(crate) fn footer(
+    note: Memo<Note>,
+    more: Memo<bool>,
+    more_disabled: impl Fn() -> bool + 'static,
+    cursor: Cursor,
+    act: impl Fn(Action) + Copy + 'static,
+) -> View {
+    let failed = move || matches!(note.get(), Note::Failed(_));
+    let more_disabled = Rc::new(more_disabled);
+    view()
+        .element_ref(&cursor.beside())
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px(GUTTER)
+        .py_1()
+        .min_h(ButtonSize::Sm.height() + px(8.0))
+        .border_t(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(
+            text(move || match note.get() {
+                Note::Quiet => String::new(),
+                Note::Scope => nsh_core::t!("attachments.scope"),
+                Note::Scanning => nsh_core::t!("attachments.scanning"),
+                Note::Incomplete(count) => nsh_core::t!("attachments.incomplete", count = count),
+                Note::Failed(key) => tr(key)(),
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .text_xs()
+            .text_color(move || {
+                if failed() {
+                    theme().destructive
+                } else {
+                    theme().muted_foreground
+                }
+            }),
+        )
+        .child(when(failed, move || {
+            sized_button(Variant::Outline, ButtonSize::Sm, tr("common.retry"))
+                .test_id("attachment-retry")
+                .on_press(move || act(Action::Refresh))
+        }))
+        .child(when(
+            move || more.get(),
+            move || {
+                let disabled = Rc::clone(&more_disabled);
+                sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
+                    .test_id("attachment-load-more")
+                    .disabled(move || disabled())
+                    .on_press(move || act(Action::LoadMore))
+            },
+        ))
 }

@@ -389,8 +389,26 @@ fn is_stripped_invisible(ch: char) -> bool {
     )
 }
 
-/// Sanitizes an attachment filename for display and saving: strips path
-/// separators, control characters and bidi spoofing controls.
+/// Whether Windows takes `name` for a device, whatever its extension.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let port: String = chars.by_ref().take(3).collect();
+    (port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT"))
+        && matches!(chars.next(), Some('1'..='9' | '¹' | '²' | '³'))
+        && chars.next().is_none()
+}
+
+/// Sanitizes an attachment filename for display and saving: strips control
+/// characters and bidi spoofing controls, and replaces path separators and
+/// what Windows refuses in a name. Every platform gets the same name, so a
+/// saved file can move to a Windows disk or share.
 pub(crate) fn sanitize_filename(raw: Option<&str>, fallback: &str) -> SafeFileName {
     let Some(raw) = raw else {
         return SafeFileName {
@@ -411,13 +429,17 @@ pub(crate) fn sanitize_filename(raw: Option<&str>, fallback: &str) -> SafeFileNa
         if ch.is_control() || is_stripped_invisible(ch) {
             continue;
         }
-        if matches!(ch, '/' | '\\' | '\0') {
+        if matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
         }
     }
-    let trimmed = cleaned.trim().trim_matches('.');
+    // Windows drops dots and spaces at the end of a name.
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
     if trimmed.is_empty() {
         SafeFileName {
             name: fallback.to_owned(),
@@ -425,7 +447,11 @@ pub(crate) fn sanitize_filename(raw: Option<&str>, fallback: &str) -> SafeFileNa
         }
     } else {
         SafeFileName {
-            name: trimmed.to_owned(),
+            name: if is_windows_device(trimmed) {
+                format!("_{trimmed}")
+            } else {
+                trimmed.to_owned()
+            },
             spoofed,
         }
     }
@@ -1622,6 +1648,20 @@ mod tests {
             location: fluxmail_proto::AttachmentLocation::Remote,
         };
         assert!(is_dangerous_attachment(&attachment));
+    }
+
+    #[test]
+    fn attachment_names_are_ones_windows_can_store() {
+        let name = |raw: &str| sanitize_filename(Some(raw), "file").name;
+        assert_eq!(name("Re: report.eml"), "Re_ report.eml");
+        assert_eq!(name("a<b>c\"d|e?f*g/h\\i.txt"), "a_b_c_d_e_f_g_h_i.txt");
+        assert_eq!(name("summary. . "), "summary");
+        for device in ["CON", "nul.txt", "Com1.tar.gz", "LPT9", "aux .log"] {
+            assert_eq!(name(device), format!("_{device}"));
+        }
+        for plain in ["console.txt", "COM10.txt", "company.pdf", "报价.xlsx"] {
+            assert_eq!(name(plain), plain);
+        }
     }
 
     #[test]
