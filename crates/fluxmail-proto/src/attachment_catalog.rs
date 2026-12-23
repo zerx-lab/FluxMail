@@ -1,0 +1,220 @@
+//! Attachment directory metadata. File data is fetched separately, never in a result page.
+use serde::{Deserialize, Serialize};
+
+use crate::{AccountId, Attachment, AttachmentGroup, MessageId, MessageSummary, PartId};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentCategory {
+    #[default]
+    All,
+    Document,
+    Image,
+    Archive,
+    Other,
+}
+
+impl AttachmentCategory {
+    /// Stable storage code, independent of the position of a variant.
+    pub const fn code(self) -> i64 {
+        match self {
+            Self::All => 0,
+            Self::Document => 1,
+            Self::Image => 2,
+            Self::Archive => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
+impl Attachment {
+    pub fn category(&self) -> AttachmentCategory {
+        match attachment_kind(self) {
+            AttachmentKind::Pdf
+            | AttachmentKind::Document
+            | AttachmentKind::Text
+            | AttachmentKind::Spreadsheet => AttachmentCategory::Document,
+            AttachmentKind::Image => AttachmentCategory::Image,
+            AttachmentKind::Archive => AttachmentCategory::Archive,
+            _ => AttachmentCategory::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentOrder {
+    #[default]
+    Newest,
+    Oldest,
+    Largest,
+    Smallest,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachmentFilter {
+    pub account: Option<AccountId>,
+    /// Each term must occur in the message context or in the same filename.
+    pub query: String,
+    pub kind: AttachmentCategory,
+    pub sent: Option<bool>,
+    /// Inclusive UTC seconds, converted by the client from its local calendar.
+    pub dates: Option<(i64, i64)>,
+    pub sort: AttachmentOrder,
+}
+
+impl AttachmentFilter {
+    pub fn context(message: &MessageSummary) -> String {
+        let mut context = message.subject.to_lowercase();
+        for contact in message.from.iter().chain(&message.to).chain(&message.cc) {
+            for value in contact.name.iter().chain(std::iter::once(&contact.address)) {
+                context.push(' ');
+                context.push_str(&value.to_lowercase());
+            }
+        }
+        context
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentProgress {
+    pub next: Option<MessageId>,
+    /// Unresolved candidates in this batch; indexed partial groups are counted separately.
+    pub unavailable: u32,
+    pub cached_only: Vec<AccountId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMatch {
+    /// Identifies the MIME source, independently of cache writes and eviction.
+    pub generation: u64,
+    /// All siblings in MIME order, including those hidden by the filter.
+    pub group: AttachmentGroup,
+    pub matched: Vec<PartId>,
+    pub sent: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentResults {
+    pub groups: Vec<AttachmentMatch>,
+    /// Number of matching files across all pages, not including hidden siblings.
+    pub total: u32,
+    /// Group offset valid only for this filter and revision.
+    pub next: Option<u32>,
+    pub incomplete: u32,
+    pub revision: u64,
+}
+
+/// Coarse visual category for an attachment card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Pdf,
+    Image,
+    Video,
+    Audio,
+    Spreadsheet,
+    Document,
+    Archive,
+    Email,
+    Calendar,
+    Text,
+    Other,
+}
+
+/// Categorizes an attachment by MIME type and filename extension.
+pub fn attachment_kind(attachment: &Attachment) -> AttachmentKind {
+    if let Some(ext) = attachment
+        .name
+        .as_deref()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+    {
+        let by_ext = match ext.as_str() {
+            "pdf" => Some(AttachmentKind::Pdf),
+            "ofd" | "docx" | "docm" | "odt" | "pptx" | "pptm" | "epub" => {
+                Some(AttachmentKind::Document)
+            }
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "heif" | "avif"
+            | "tif" | "tiff" | "ico" => Some(AttachmentKind::Image),
+            "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" => Some(AttachmentKind::Video),
+            "mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" | "opus" => Some(AttachmentKind::Audio),
+            "csv" | "tsv" | "xlsx" | "xlsm" | "ods" => Some(AttachmentKind::Spreadsheet),
+            "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" => {
+                Some(AttachmentKind::Archive)
+            }
+            "eml" => Some(AttachmentKind::Email),
+            "ics" => Some(AttachmentKind::Calendar),
+            "txt" | "md" | "markdown" | "json" | "xml" | "yaml" | "yml" | "toml" | "rs" | "py"
+            | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "swift" | "c" | "cpp" | "diff"
+            | "patch" | "log" | "html" | "htm" | "vcf" => Some(AttachmentKind::Text),
+            _ => None,
+        };
+        if let Some(kind) = by_ext {
+            return kind;
+        }
+    }
+    let mime = attachment.mime_type.to_ascii_lowercase();
+    if mime == "application/pdf" {
+        return AttachmentKind::Pdf;
+    }
+    if mime == "application/ofd" {
+        return AttachmentKind::Document;
+    }
+    if mime.starts_with("image/") {
+        return AttachmentKind::Image;
+    }
+    if mime.starts_with("video/") {
+        return AttachmentKind::Video;
+    }
+    if mime.starts_with("audio/") {
+        return AttachmentKind::Audio;
+    }
+    if mime == "message/rfc822" {
+        return AttachmentKind::Email;
+    }
+    if matches!(mime.as_str(), "text/calendar" | "application/ics") {
+        return AttachmentKind::Calendar;
+    }
+    if matches!(
+        mime.as_str(),
+        "text/csv"
+            | "text/tab-separated-values"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.ms-excel.sheet.macroenabled.12"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+    ) {
+        return AttachmentKind::Spreadsheet;
+    }
+    if matches!(
+        mime.as_str(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.ms-word.document.macroenabled.12"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/epub+zip"
+    ) {
+        return AttachmentKind::Document;
+    }
+    if matches!(
+        mime.as_str(),
+        "application/zip"
+            | "application/x-zip-compressed"
+            | "application/gzip"
+            | "application/x-tar"
+            | "application/x-7z-compressed"
+            | "application/vnd.rar"
+            | "application/x-rar-compressed"
+    ) {
+        return AttachmentKind::Archive;
+    }
+    if mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json" | "application/xml" | "application/javascript"
+        )
+    {
+        return AttachmentKind::Text;
+    }
+    AttachmentKind::Other
+}

@@ -999,15 +999,22 @@ impl BodyPart {
         }
     }
 
-    /// Whether a list should show a paperclip: some leaf is a file rather
-    /// than the message's text. Counted: parts marked `attachment`, and
+    /// Whether a list should show a paperclip. An attached message is a
+    /// file in its own right, even when its only child is plain text.
+    /// Counted: parts marked `attachment`, and
     /// parts that are neither text, signatures, reports nor inline content
     /// of the HTML (`inline` with a content id). Not counted: the text
     /// bodies (`text/plain`, `text/html` and `text/calendar` without a file
     /// name), OpenPGP and S/MIME signatures and encryption envelopes, and
     /// delivery reports.
     pub fn has_attachments(&self) -> bool {
-        self.leaves().into_iter().any(BodyPart::is_attachment)
+        if self.parts.is_empty()
+            || matches!(self.mime_type.as_str(), "message/rfc822" | "message/global")
+        {
+            self.is_attachment()
+        } else {
+            self.parts.iter().any(BodyPart::has_attachments)
+        }
     }
 
     fn is_attachment(&self) -> bool {

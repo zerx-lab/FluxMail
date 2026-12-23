@@ -74,6 +74,86 @@ fn migrations_produce_the_entity_schema() {
     );
 }
 
+fn imap_settings() -> ServerSettings {
+    ServerSettings::Imap(ImapSettings {
+        incoming: Endpoint {
+            host: "imap.example.com".to_owned(),
+            port: 993,
+            security: Security::Tls,
+        },
+        outgoing: Endpoint {
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            security: Security::StartTls,
+        },
+        username: "ada".to_owned(),
+        auth: Auth::Password,
+        sieve: None,
+    })
+}
+
+#[test]
+fn attachment_catalog_upgrade_queues_only_visible_candidates_including_old_imap_negatives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let step = MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("CREATE TABLE attachment_index"))
+        .unwrap();
+    {
+        let mut db = Connection::open(&path).unwrap();
+        prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+             INSERT INTO mailboxes (id, account_id, remote, path, role)
+                VALUES (1, 1, 'Inbox', '[\"Inbox\"]', 'inbox'), (2, 1, 'All', '[\"All\"]', 'all');
+             INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen, flagged,
+                                   answered, draft, size, has_attachments, email_id)
+                VALUES (1, 1, 1, 'Unknown', '[]', 10, 0, 0, 0, 0, 8, NULL, 'x'),
+                       (2, 1, 2, 'No files', '[]', 30, 0, 0, 0, 0, 4, 0, NULL),
+                       (3, 1, 3, 'Old tree', '[]', 20, 0, 0, 0, 0, 5, 0, NULL),
+                       (4, 2, 4, 'Duplicate', '[]', 40, 0, 0, 0, 0, 8, 1, 'x');
+             UPDATE messages SET snoozed_until = 1000 WHERE id = 2;
+             INSERT INTO message_structures (message_id, structure) VALUES (3, X'616263');
+             INSERT INTO message_bodies (message_id, raw) VALUES (1, X'66696C65');",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE accounts SET settings = ? WHERE id = 1",
+            [serde_json::to_string(&imap_settings()).unwrap()],
+        )
+        .unwrap();
+    }
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let old = fluxmail_proto::MessageId::new(2);
+    assert!(
+        storage
+            .attachment_pending(None, None, 10)
+            .unwrap()
+            .iter()
+            .all(|(m, _)| m.id != old)
+    );
+    storage.set_snoozed(&[old], None).unwrap();
+    let pending = storage.attachment_pending(None, None, 10).unwrap();
+    assert_eq!(
+        pending.iter().map(|(m, _)| m.id.get()).collect::<Vec<_>>(),
+        [2, 3, 1]
+    );
+    assert_eq!(storage.message_structure(pending[0].0.id).unwrap(), None);
+    assert_eq!(
+        storage.attachment_candidates(None, None, 1).unwrap(),
+        [pending[0].0.clone()]
+    );
+    assert_eq!(
+        storage.message_structure(pending[1].0.id).unwrap().unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        storage.message_body(pending[2].0.id).unwrap().unwrap(),
+        b"file"
+    );
+}
+
 #[test]
 fn nullable_attachment_migration_preserves_legacy_bits_and_message_bodies() {
     let mut db = Connection::open_in_memory().unwrap();
@@ -533,21 +613,7 @@ fn step_three_turns_the_settings_columns_into_the_json_serde_writes() {
     let accounts = storage.accounts().unwrap();
     drop(storage);
 
-    let imap = ServerSettings::Imap(ImapSettings {
-        incoming: Endpoint {
-            host: "imap.example.com".to_owned(),
-            port: 993,
-            security: Security::Tls,
-        },
-        outgoing: Endpoint {
-            host: "smtp.example.com".to_owned(),
-            port: 587,
-            security: Security::StartTls,
-        },
-        username: "ada".to_owned(),
-        auth: Auth::Password,
-        sieve: None,
-    });
+    let imap = imap_settings();
     assert_eq!(accounts.len(), 2);
     assert_eq!(accounts[0].display_name, "Ada");
     assert_eq!(accounts[0].settings, Some(imap.clone()));
@@ -583,21 +649,7 @@ fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
-    let settings = ServerSettings::Imap(ImapSettings {
-        incoming: Endpoint {
-            host: "imap.example.com".to_owned(),
-            port: 993,
-            security: Security::Tls,
-        },
-        outgoing: Endpoint {
-            host: "smtp.example.com".to_owned(),
-            port: 587,
-            security: Security::StartTls,
-        },
-        username: "ada".to_owned(),
-        auth: Auth::Password,
-        sieve: None,
-    });
+    let settings = imap_settings();
     {
         let connection = Connection::open(&path).unwrap();
         for step in &MIGRATIONS[..3] {

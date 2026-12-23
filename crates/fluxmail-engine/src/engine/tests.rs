@@ -1077,7 +1077,10 @@ fn removing_an_account_stops_its_worker_and_forgets_its_password() {
 
     engine.execute(Command::RemoveAccount { id }).unwrap();
 
-    assert_eq!(pending(&events), [Event::AccountRemoved { id }]);
+    assert_eq!(
+        pending(&events),
+        [Event::AccountRemoved { id }, Event::AttachmentIndexChanged]
+    );
     fx.server.wait_for_logout();
     assert_eq!(fx.secrets.password(id), None);
     assert_eq!(fx.secrets.get(SecretSlot::OAuthRefresh(id)).unwrap(), None);
@@ -1444,7 +1447,11 @@ fn a_message_body_is_fetched_once_kept_and_announced_with_a_preview() {
     assert_eq!(body.text.as_deref().map(str::trim), Some("Body of m1"));
     assert_eq!(fx.server.raw_fetches(), 1);
     let announced = pending(&events);
-    let [Event::MessagesUpserted(updated)] = announced.as_slice() else {
+    let [
+        Event::MessagesUpserted(updated),
+        Event::AttachmentIndexChanged,
+    ] = announced.as_slice()
+    else {
         panic!("{announced:?}");
     };
     assert_eq!(updated.len(), 1);

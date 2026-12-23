@@ -362,7 +362,8 @@ impl Transaction<'_> {
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
             // The engine refuses these before they reach POP3 (`driver::lacks`,
             // and the rules of a POP3 account are kept by the engine).
-            Request::Rules
+            Request::Structure { .. }
+            | Request::Rules
             | Request::SetRules(_)
             | Request::Vacation
             | Request::SetVacation(_)

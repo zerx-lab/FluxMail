@@ -24,6 +24,17 @@ pub(super) fn answer(
     request: &Request,
 ) -> Result<Reply, Error> {
     match request {
+        Request::Structure {
+            id,
+            location,
+            generation,
+        } => {
+            enter_message(session, ctx, *id, location)?;
+            if ctx.lock()?.attachment_generation(*id)? != Some(*generation) {
+                return Err(Error::MessageGone(*id));
+            }
+            fetch_structure(session, ctx, *id, location, *generation).map(|_| Reply::Done)
+        }
         Request::Body { id, location } => {
             body(session, ctx, *id, location).map(|found| Reply::Body(Box::new(found)))
         }
@@ -133,12 +144,12 @@ fn body(
     id: MessageId,
     location: &MessageLocation,
 ) -> Result<MessageBody, Error> {
-    enter_message(session, ctx, id, location)?;
     let limit = u64::from(ctx.shared.options.whole_message_bytes);
     if size_of(ctx, id)? < limit {
+        enter_message(session, ctx, id, location)?;
         return whole(session, ctx, id, location);
     }
-    let root = structure_of(session, ctx, id, location)?;
+    let (root, _) = structure_of(session, ctx, id, location)?;
     if let Some((media, subtype)) = root.mime_type.split_once('/')
         && parse::protected_type(
             media,
@@ -169,13 +180,13 @@ pub(super) fn prefetch_body(
     location: &MessageLocation,
     max_bytes: u32,
 ) -> Result<(), Error> {
-    enter_message(session, ctx, id, location)?;
     let limit = u64::from(max_bytes);
     if size_of(ctx, id)? < limit {
+        enter_message(session, ctx, id, location)?;
         whole(session, ctx, id, location)?;
         return Ok(());
     }
-    let root = structure_of(session, ctx, id, location)?;
+    let (root, _) = structure_of(session, ctx, id, location)?;
     if root.parts.is_empty() {
         return Ok(());
     }
@@ -303,25 +314,54 @@ fn text_only(
     Ok(body)
 }
 
-/// The message's structure: the cached one, else asked of the server and
-/// cached.
+/// Select the message and return its structure and matching generation.
+/// Take the snapshot before SELECT, which can itself race a replacement.
 fn structure_of(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
-) -> Result<BodyPart, Error> {
-    let cached = ctx.lock()?.message_structure(id)?;
+) -> Result<(BodyPart, u64), Error> {
+    let (cached, generation) = {
+        let storage = ctx.lock()?;
+        (
+            storage.message_structure(id)?,
+            storage
+                .attachment_generation(id)?
+                .ok_or(Error::MessageGone(id))?,
+        )
+    };
+    enter_message(session, ctx, id, location)?;
     if let Some(root) = cached.as_deref().and_then(structure::decode) {
-        return Ok(root);
+        return Ok((root, generation));
     }
+    fetch_structure(session, ctx, id, location, generation)
+}
+
+fn fetch_structure(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    generation: u64,
+) -> Result<(BodyPart, u64), Error> {
     let root = session
         .fetch_structure(location.uid)?
         .ok_or(Error::MessageGone(id))?;
-    if let Some(bytes) = structure::encode(&root) {
-        ctx.lock()?.set_message_structure(id, bytes)?;
+    let bytes = structure::encode(&root);
+    let mut storage = ctx.lock()?;
+    if storage.attachment_generation(id)? != Some(generation) {
+        return Err(Error::MessageGone(id));
     }
-    Ok(root)
+    let generation = if let Some(bytes) = bytes {
+        storage.set_message_structure(id, bytes)?;
+        storage
+            .attachment_generation(id)?
+            .ok_or(Error::MessageGone(id))?
+    } else {
+        generation
+    };
+    Ok((root, generation))
 }
 
 /// One part of the message, decoded, kept in the part cache.
@@ -332,8 +372,7 @@ fn fetch_part(
     location: &MessageLocation,
     part: &PartId,
 ) -> Result<Vec<u8>, Error> {
-    enter_message(session, ctx, id, location)?;
-    let root = structure_of(session, ctx, id, location)?;
+    let (root, generation) = structure_of(session, ctx, id, location)?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     let data = session
@@ -343,6 +382,9 @@ fn fetch_part(
         .flatten()
         .ok_or(Error::MessageGone(id))?;
     let mut storage = ctx.lock()?;
+    if storage.attachment_generation(id)? != Some(generation) {
+        return Err(Error::MessageGone(id));
+    }
     storage.set_message_part(id, part, data.clone())?;
     storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
     Ok(data)
@@ -359,8 +401,7 @@ fn fetch_part_range(
     offset: u64,
     length: u64,
 ) -> Result<Vec<u8>, Error> {
-    enter_message(session, ctx, id, location)?;
-    let root = structure_of(session, ctx, id, location)?;
+    let (root, _) = structure_of(session, ctx, id, location)?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     session

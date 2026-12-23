@@ -1233,6 +1233,649 @@ fn part(section: &str, mime_type: &str, size: u32) -> BodyPart {
     }
 }
 
+fn catalog(
+    engine: &Engine,
+    account: AccountId,
+    before: Option<MessageId>,
+    limit: u32,
+) -> fluxmail_proto::AttachmentPage {
+    let response = engine
+        .query(Query::AttachmentPage {
+            account: Some(account),
+            before,
+            limit,
+            cached_only: Vec::new(),
+        })
+        .unwrap();
+    let Response::AttachmentPage(page) = response else {
+        panic!("{response:?}");
+    };
+    page
+}
+
+fn catalog_file(section: &str) -> BodyPart {
+    BodyPart {
+        disposition: Some(Disposition {
+            kind: "attachment".into(),
+            params: vec![("filename".into(), "same.pdf".into())],
+        }),
+        ..part(section, "application/pdf", 4)
+    }
+}
+
+fn refresh_index(
+    engine: &Engine,
+    account: AccountId,
+    before: Option<MessageId>,
+    cached_only: Vec<AccountId>,
+) -> fluxmail_proto::AttachmentProgress {
+    let response = engine
+        .query(Query::RefreshAttachmentIndex {
+            account: Some(account),
+            before,
+            limit: 20,
+            cached_only,
+        })
+        .unwrap();
+    let Response::RefreshAttachmentIndex(progress) = response else {
+        panic!("{response:?}")
+    };
+    progress
+}
+
+fn indexed_files(engine: &Engine, account: AccountId) -> fluxmail_proto::AttachmentResults {
+    let response = engine
+        .query(Query::AttachmentResults {
+            filter: fluxmail_proto::AttachmentFilter {
+                account: Some(account),
+                ..Default::default()
+            },
+            offset: 0,
+            limit: 20,
+        })
+        .unwrap();
+    let Response::AttachmentResults(results) = response else {
+        panic!("{response:?}")
+    };
+    results
+}
+
+#[test]
+fn attachment_index_keeps_a_childless_global_message_and_its_pdf_sibling() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = fx.server.deliver("INBOX", "Bundle", seen());
+    let forwarded = BodyPart {
+        disposition: Some(Disposition {
+            kind: "attachment".into(),
+            params: vec![("filename".into(), "forwarded.eml".into())],
+        }),
+        ..part("2", "message/global", 73)
+    };
+    fx.server.set_structure(
+        "INBOX",
+        uid,
+        BodyPart {
+            parts: vec![part("1", "text/plain", 5), forwarded, catalog_file("3")],
+            ..part("", "multipart/mixed", 0)
+        },
+        Vec::new(),
+    );
+    let (engine, _, account) = synced(&fx, manual_sync(50));
+    assert_eq!(
+        refresh_index(&engine, account, None, Vec::new()).unavailable,
+        0
+    );
+    let results = indexed_files(&engine, account);
+    let files = &results.groups.first().unwrap().group.attachments;
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| (f.name.as_deref(), f.size))
+            .collect::<Vec<_>>(),
+        [(Some("forwarded.eml"), 73), (Some("same.pdf"), 4)]
+    );
+}
+
+#[test]
+fn attachment_index_bounds_network_work_and_retries_only_pending_messages() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for i in 1..=12 {
+        let uid = fx.server.deliver("INBOX", &format!("File {i}"), seen());
+        fx.server
+            .set_structure("INBOX", uid, catalog_file("1"), Vec::new());
+    }
+    let (engine, _, account) = synced(&fx, manual_sync(50));
+    fx.server.clear_calls();
+    fx.server
+        .refuse(|call| matches!(call, Call::FetchStructure(11)));
+    let fetches = || {
+        fx.server
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::FetchStructure(uid) => Some(uid),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = refresh_index(&engine, account, None, Vec::new());
+    assert_eq!(first.unavailable, 1);
+    assert_eq!(fetches().len(), 8);
+    assert_eq!(indexed_files(&engine, account).total, 7);
+    let second = refresh_index(
+        &engine,
+        account,
+        Some(first.next.unwrap()),
+        first.cached_only,
+    );
+    assert_eq!(second.unavailable, 0);
+    assert_eq!(second.next, None);
+    assert_eq!(fetches().len(), 12);
+    let results = indexed_files(&engine, account);
+    assert_eq!(results.total, 11);
+    assert!(
+        results
+            .groups
+            .iter()
+            .all(|item| item.group.message.subject != "File 11")
+    );
+    assert_eq!(fx.server.raw_fetches(), 0);
+
+    fx.server.clear_calls();
+    fx.server.refuse(|_| false);
+    let retry = refresh_index(&engine, account, None, Vec::new());
+    assert_eq!(retry.unavailable, 0);
+    assert_eq!(fetches(), [11]);
+    let complete = indexed_files(&engine, account);
+    assert_eq!(complete.total, 12);
+    assert!(complete.revision > results.revision);
+    assert!(matches!(
+        engine.query(Query::RefreshAttachmentIndex {
+            account: Some(account),
+            before: Some(MessageId::new(9999)),
+            limit: 1,
+            cached_only: Vec::new(),
+        }),
+        Err(Error::MessageNotFound(_))
+    ));
+}
+
+#[test]
+fn attachment_index_separates_offline_failures_from_persisted_incomplete_files() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["Older", "Newer"] {
+        let uid = fx.server.deliver("INBOX", subject, seen());
+        fx.server.set_structure(
+            "INBOX",
+            uid,
+            BodyPart {
+                content_id: Some("ambiguous".into()),
+                ..catalog_file("1")
+            },
+            Vec::new(),
+        );
+    }
+    let (engine, _, account) = synced(&fx, manual_sync(50));
+    fx.server.clear_calls();
+    fx.server
+        .put_off(Some(|call| matches!(call, Call::FetchStructure(_))));
+    let offline = refresh_index(&engine, account, None, Vec::new());
+    assert_eq!(offline.unavailable, 2);
+    assert_eq!(offline.cached_only, [account]);
+    assert_eq!(
+        fx.server
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::FetchStructure(_)))
+            .count(),
+        1
+    );
+    fx.server.put_off(None);
+    fx.server.clear_calls();
+    assert_eq!(
+        refresh_index(&engine, account, None, offline.cached_only).unavailable,
+        2
+    );
+    assert!(fx.server.calls().is_empty());
+    assert_eq!(indexed_files(&engine, account).incomplete, 0);
+    assert_eq!(
+        refresh_index(&engine, account, None, Vec::new()).unavailable,
+        0
+    );
+    let results = indexed_files(&engine, account);
+    assert_eq!(results.total, 0);
+    assert_eq!(results.incomplete, 2);
+    assert!(
+        fx.storage
+            .attachment_pending(Some(account), None, 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn attachment_index_rejects_stale_structure_jobs_and_does_not_signal_its_own_fills() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = fx.server.deliver("INBOX", "File", seen());
+    fx.server
+        .set_structure("INBOX", uid, catalog_file("1"), Vec::new());
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    let id = inbox_messages(&engine, 1)[0].id;
+    let location = fx.storage.message_location(id).unwrap().unwrap();
+    let generation = fx.storage.attachment_generation(id).unwrap().unwrap();
+    pending(&events);
+    engine.shared.lock().unwrap().set_message_body(id,
+        b"Subject: File\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\ntext\r\n\
+        --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=local.pdf\r\n\r\npdf\r\n--b--\r\n".to_vec(),
+        String::new()).unwrap();
+    let changes = || {
+        pending(&events)
+            .into_iter()
+            .filter(|event| matches!(event, Event::AttachmentIndexChanged))
+            .count()
+    };
+    assert_eq!(changes(), 1);
+    assert!(matches!(
+        engine.shared.ask(
+            account,
+            crate::driver::Request::Structure {
+                id,
+                location,
+                generation
+            }
+        ),
+        Err(Error::MessageGone(_))
+    ));
+    assert_eq!(fx.storage.message_structure(id).unwrap(), None);
+    let progress = refresh_index(&engine, account, None, Vec::new());
+    assert_eq!(progress.unavailable, 0);
+    let results = indexed_files(&engine, account);
+    assert_eq!(
+        results.groups[0].group.attachments[0].name.as_deref(),
+        Some("local.pdf")
+    );
+    assert_eq!(changes(), 0);
+    engine
+        .shared
+        .lock()
+        .unwrap()
+        .set_message_body(
+            id,
+            b"Subject: File\r\nContent-Type: text/plain\r\n\r\nno files".to_vec(),
+            String::new(),
+        )
+        .unwrap();
+    assert_eq!(changes(), 1);
+    assert_eq!(indexed_files(&engine, account).total, 0);
+    assert_eq!(
+        refresh_index(&engine, account, None, Vec::new()).unavailable,
+        0
+    );
+    assert!(
+        fx.storage
+            .attachment_pending(Some(account), None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(changes(), 0);
+}
+
+#[test]
+fn attachment_page_groups_by_message_and_fetches_only_structure_until_download() {
+    use fluxmail_proto::AttachmentLocation;
+
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["First", "Second"] {
+        let uid = fx.server.deliver("INBOX", subject, unseen());
+        fx.server.set_structure(
+            "INBOX",
+            uid,
+            BodyPart {
+                parts: vec![
+                    part("1", "text/plain", 5),
+                    catalog_file("2"),
+                    BodyPart {
+                        encoding: PartEncoding::Base64,
+                        size: 8,
+                        ..catalog_file("3")
+                    },
+                    BodyPart {
+                        content_id: Some("logo".into()),
+                        disposition: Some(Disposition {
+                            kind: "inline".into(),
+                            params: Vec::new(),
+                        }),
+                        ..part("4", "image/png", 42)
+                    },
+                ],
+                ..part("", "multipart/mixed", 0)
+            },
+            vec![
+                ("2".into(), b"aaaa".to_vec()),
+                ("3".into(), b"bbbb".to_vec()),
+            ],
+        );
+    }
+    let (engine, _events, account) = synced(&fx, manual_sync(50));
+    fx.server.clear_calls();
+    let page = catalog(&engine, account, None, 20);
+    assert_eq!(page.unavailable, 0);
+    assert_eq!(page.next, None);
+    let [first, second] = page.groups.as_slice() else {
+        panic!("{page:?}");
+    };
+    assert_ne!(first.message.id, second.message.id);
+    for group in &page.groups {
+        let [a, b] = group.attachments.as_slice() else {
+            panic!("{group:?}");
+        };
+        assert_eq!(a.name.as_deref(), Some("same.pdf"));
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.part.0, "2");
+        assert_eq!(b.part.0, "3");
+        assert_eq!(b.location, AttachmentLocation::Remote);
+        assert_eq!(fx.storage.message_body(group.message.id).unwrap(), None);
+    }
+    let calls = fx.server.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::FetchStructure(_)))
+            .count(),
+        2
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::FetchRaw(_) | Call::FetchSections { .. }))
+    );
+    assert_eq!(
+        engine
+            .query(Query::Attachment {
+                message: first.message.id,
+                part: PartId("3".into()),
+                range: None,
+            })
+            .unwrap(),
+        Response::Attachment(fluxmail_proto::Bytes(b"bbbb".to_vec()))
+    );
+    fx.server.clear_calls();
+    let again = catalog(&engine, account, None, 20);
+    assert_eq!(
+        again.groups[0].attachments[0].location,
+        AttachmentLocation::Remote
+    );
+    assert_eq!(
+        again.groups[0].attachments[1].location,
+        AttachmentLocation::Cached
+    );
+    assert_eq!(again.groups[0].attachments[1].size, 4);
+    assert_ne!(
+        first.attachments[1].size,
+        again.groups[0].attachments[1].size
+    );
+    assert_eq!(again.groups[1], *second);
+    assert!(fx.server.calls().is_empty());
+}
+
+#[test]
+fn attachment_page_lists_an_attached_message_with_only_plain_text() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = fx.server.deliver("INBOX", "Forward", seen());
+    fx.server.set_structure(
+        "INBOX",
+        uid,
+        BodyPart {
+            parts: vec![
+                part("1", "text/plain", 5),
+                BodyPart {
+                    disposition: Some(Disposition {
+                        kind: "attachment".into(),
+                        params: vec![("filename".into(), "forward.eml".into())],
+                    }),
+                    parts: vec![part("2.1", "text/plain", 12)],
+                    ..part("2", "message/rfc822", 100)
+                },
+            ],
+            ..part("", "multipart/mixed", 0)
+        },
+        Vec::new(),
+    );
+    let (engine, _events, account) = synced(&fx, manual_sync(50));
+    let page = catalog(&engine, account, None, 10);
+    let [group] = page.groups.as_slice() else {
+        panic!("{page:?}");
+    };
+    let [file] = group.attachments.as_slice() else {
+        panic!("{group:?}");
+    };
+    assert_eq!(file.part.0, "2");
+    assert_eq!(file.mime_type, "message/rfc822");
+    assert_eq!(file.name.as_deref(), Some("forward.eml"));
+    assert_eq!(file.size, 100);
+    assert_eq!(page.unavailable, 0);
+    assert_eq!(fx.server.raw_fetches(), 0);
+}
+
+#[test]
+fn attachment_page_advances_past_unresolved_cids_and_prefers_local_mime() {
+    use fluxmail_proto::AttachmentLocation;
+
+    let mut fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["Older", "Newer"] {
+        let uid = fx.server.deliver("INBOX", subject, seen());
+        fx.server.set_structure(
+            "INBOX",
+            uid,
+            BodyPart {
+                content_id: Some("maybe-embedded".into()),
+                ..catalog_file("1")
+            },
+            Vec::new(),
+        );
+    }
+    let (engine, _events, account) = synced(&fx, manual_sync(50));
+    let messages = inbox_messages(&engine, 10);
+    let (newer, older) = (messages[0].id, messages[1].id);
+    fx.storage
+        .set_message_body(
+            older,
+            b"Subject: Older\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo\">\r\n\
+            --b\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\n\r\npng\r\n\
+            --b\r\nContent-Type: application/pdf\r\nContent-ID: <file>\r\n\
+            Content-Disposition: attachment; filename=local.pdf\r\n\r\npdf\r\n--b--\r\n"
+                .to_vec(),
+            String::new(),
+        )
+        .unwrap();
+    let first = catalog(&engine, account, None, 1);
+    assert!(first.groups.is_empty());
+    assert_eq!(first.unavailable, 1);
+    assert_eq!(first.next, Some(newer));
+    fx.server.clear_calls();
+    let next = catalog(&engine, account, first.next, 1);
+    assert_eq!(next.next, None);
+    assert_eq!(next.unavailable, 0);
+    assert_eq!(next.groups[0].message.id, older);
+    let [file] = next.groups[0].attachments.as_slice() else {
+        panic!("{next:?}");
+    };
+    assert_eq!(file.name.as_deref(), Some("local.pdf"));
+    assert_eq!(file.part.0, "3");
+    assert_eq!(file.location, AttachmentLocation::LocalMessage);
+    assert!(fx.server.calls().is_empty());
+    assert!(matches!(
+        engine.query(Query::AttachmentPage {
+            account: Some(account),
+            before: Some(MessageId::new(9999)),
+            limit: 1,
+            cached_only: Vec::new(),
+        }),
+        Err(Error::MessageNotFound(_))
+    ));
+}
+
+#[test]
+fn attachment_page_yields_to_the_worker_without_losing_or_repeating_messages() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for i in 1..=12 {
+        let uid = fx.server.deliver("INBOX", &format!("File {i}"), seen());
+        fx.server
+            .set_structure("INBOX", uid, catalog_file("1"), Vec::new());
+    }
+    let (engine, _events, account) = synced(&fx, manual_sync(50));
+    let messages = inbox_messages(&engine, 20);
+    fx.server
+        .refuse(|call| matches!(call, Call::FetchStructure(11)));
+    let mut page = catalog(&engine, account, None, 20);
+    assert!(page.next.is_some());
+    let mut listed = Vec::new();
+    let mut unavailable = 0;
+    loop {
+        listed.extend(page.groups.into_iter().map(|group| group.message.id));
+        unavailable += page.unavailable;
+        let Some(before) = page.next else { break };
+        assert!(listed.len() < messages.len());
+        page = catalog(&engine, account, Some(before), 20);
+    }
+    assert_eq!(unavailable, 1);
+    let expected: Vec<_> = messages
+        .iter()
+        .filter(|message| message.subject != "File 11")
+        .map(|message| message.id)
+        .collect();
+    assert_eq!(listed, expected);
+    assert_eq!(fx.server.raw_fetches(), 0);
+}
+
+#[test]
+fn attachment_page_keeps_an_unavailable_account_local_until_refresh() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for name in ["Older", "Newer"] {
+        let uid = fx.server.deliver("INBOX", name, seen());
+        fx.server
+            .set_structure("INBOX", uid, catalog_file("1"), Vec::new());
+    }
+    let (engine, _events, account) = synced(&fx, manual_sync(50));
+    fx.server.clear_calls();
+    let Response::AttachmentPage(page) = engine
+        .query(Query::AttachmentPage {
+            account: Some(account),
+            before: None,
+            limit: 1,
+            cached_only: vec![account],
+        })
+        .unwrap()
+    else {
+        panic!("expected attachment metadata");
+    };
+    assert_eq!(page.unavailable, 1);
+    assert_eq!(page.cached_only, vec![account]);
+    assert!(page.next.is_some());
+    assert!(fx.server.calls().is_empty());
+    let refreshed = catalog(&engine, account, None, 1);
+    assert_eq!(refreshed.groups.len(), 1);
+    assert!(refreshed.cached_only.is_empty());
+}
+
+#[test]
+fn attachment_page_does_not_offer_tnef_or_crypto_envelopes() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for mime in ["application/ms-tnef", "application/pkcs7-mime"] {
+        let uid = fx.server.deliver("INBOX", mime, unseen());
+        fx.server.set_structure(
+            "INBOX",
+            uid,
+            BodyPart {
+                mime_type: mime.into(),
+                ..catalog_file("1")
+            },
+            Vec::new(),
+        );
+    }
+    let (engine, _events, account) = synced(&fx, manual_sync(50));
+    let page = catalog(&engine, account, None, 10);
+    assert_eq!(page.unavailable, 2);
+    assert!(page.groups.is_empty());
+    assert_eq!(page.next, None);
+    assert_eq!(fx.server.raw_fetches(), 0);
+}
+
+#[test]
+fn replacing_raw_redownloads_the_same_part_from_the_new_body() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.deliver("INBOX", "File", unseen());
+    let (engine, _events, _account) = synced(&fx, manual_sync(50));
+    let id = inbox_messages(&engine, 1)[0].id;
+    let part = PartId("2".into());
+    let replace = |encoded: &str| {
+        let mut raw = format!(
+            "Subject: File\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
+            --x\r\nContent-Type: text/plain\r\n\r\nText\r\n\
+            --x\r\nContent-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=report.bin\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--x--\r\n"
+        )
+        .into_bytes();
+        // Large bodies cache decoded parts; keep the payload itself small.
+        raw.resize(1024 * 1024, b' ');
+        engine
+            .shared
+            .lock()
+            .unwrap()
+            .set_message_body(id, raw, String::new())
+            .unwrap();
+    };
+    let download = || {
+        engine
+            .query(Query::Attachment {
+                message: id,
+                part: part.clone(),
+                range: None,
+            })
+            .unwrap()
+    };
+    replace("b2xk");
+    let snapshot = Query::IndexedAttachment {
+        message: id,
+        generation: fx.storage.attachment_generation(id).unwrap().unwrap(),
+        part: part.clone(),
+        range: None,
+    };
+    assert_eq!(
+        download(),
+        Response::Attachment(fluxmail_proto::Bytes(b"old".to_vec()))
+    );
+    assert!(fx.storage.part_cached(id, &part).unwrap());
+    assert_eq!(
+        engine.query(snapshot.clone()).unwrap(),
+        Response::IndexedAttachment(fluxmail_proto::Bytes(b"old".to_vec()))
+    );
+    replace("bmV3");
+    assert!(matches!(engine.query(snapshot), Err(Error::MessageGone(gone)) if gone == id));
+    assert_eq!(
+        download(),
+        Response::Attachment(fluxmail_proto::Bytes(b"new".to_vec()))
+    );
+    assert_eq!(
+        fx.storage.message_part(id, &part).unwrap().as_deref(),
+        Some(b"new".as_slice())
+    );
+}
+
 #[test]
 fn a_message_stored_without_its_source_still_asks_for_a_receipt_until_answered() {
     const RAW: &[u8] = b"From: Bob <bob@example.org>\r\nSubject: Plans\r\nDisposition-Notification-To: bob@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nNeedle text\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=plan.bin\r\n\r\nABEiMw==\r\n--x--\r\n";

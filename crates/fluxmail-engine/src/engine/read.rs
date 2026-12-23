@@ -269,7 +269,7 @@ impl Engine {
             let storage = self.shared.lock()?;
             let has_raw = storage.body_state(id)? == Some(BodyState::Complete);
             for attachment in &mut body.attachments {
-                attachment.location = if storage.message_part(id, &attachment.part)?.is_some() {
+                attachment.location = if storage.part_cached(id, &attachment.part)? {
                     AttachmentLocation::Cached
                 } else if has_raw {
                     AttachmentLocation::LocalMessage
@@ -357,22 +357,8 @@ impl Engine {
             return Ok(Bytes(data));
         }
         let data = self
-            .ask_message(message, |id, location| Request::Part {
-                id,
-                location,
-                part: part.clone(),
-            })?
+            .ask_message(message, |id, location| Request::Part { id, location, part })?
             .part()?;
-        let mut storage = self.shared.lock()?;
-        if storage.message_part(message, &part)?.is_none()
-            && storage.body_state(message)? == Some(BodyState::Complete)
-            && storage
-                .message_body(message)?
-                .is_some_and(|raw| raw.len() >= 1024 * 1024)
-        {
-            storage.set_message_part(message, &part, data.clone())?;
-            storage.prune_parts(self.shared.options.part_cache_bytes)?;
-        }
         Ok(Bytes(data))
     }
 
@@ -384,13 +370,22 @@ impl Engine {
         request: impl FnOnce(MessageId, MessageLocation) -> Request,
     ) -> Result<Reply, Error> {
         let (account, request) = {
-            let storage = self.shared.lock()?;
+            let mut storage = self.shared.lock()?;
             let location = storage
                 .message_location(id)?
                 .ok_or(Error::MessageNotFound(id))?;
             let account = location.account;
             let request = request(id, location);
             if let Some(reply) = driver::stored_reply(&*storage, &request)? {
+                // Cache under the same lock as the raw read. A worker reply
+                // may already belong to a replaced body by the time it arrives.
+                if let (Request::Part { part, .. }, Reply::Part(data)) = (&request, &reply)
+                    && !storage.part_cached(id, part)?
+                    && storage.body_len(id)?.is_some_and(|len| len >= 1024 * 1024)
+                {
+                    storage.set_message_part(id, part, data.clone())?;
+                    storage.prune_parts(self.shared.options.part_cache_bytes)?;
+                }
                 return Ok(reply);
             }
             // A message a queued change has yet to place has no uid to ask

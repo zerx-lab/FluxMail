@@ -39,6 +39,7 @@ macro_rules! id {
 mod account;
 mod acl;
 mod address;
+mod attachment_catalog;
 mod attachment_security;
 mod auth;
 mod autocrypt;
@@ -71,6 +72,10 @@ mod trust;
 pub use account::{Account, AccountId, JmapAccount, NewAccount};
 pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
+pub use attachment_catalog::{
+    AttachmentCategory, AttachmentFilter, AttachmentKind, AttachmentMatch, AttachmentOrder,
+    AttachmentProgress, AttachmentResults, attachment_kind,
+};
 pub use attachment_security::{
     AttachmentAction, AttachmentFinding, AttachmentLocation, AttachmentRiskLevel,
     AttachmentSecurityReport, AttachmentThreatKind,
@@ -111,15 +116,15 @@ pub use keys::{
     VerificationStatus,
 };
 pub use mail::{
-    AbuseKind, AccountSync, Attachment, BLOCKED_IMAGE_SRC, CodeExposure, Correspondent,
-    CryptoScheme, DeliveryAction, FlagChange, FollowUp, GmailView, JunkState, KEYWORD_JUNK,
-    KEYWORD_MDN_SENT, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, KeywordColor, KeywordHue, ListInfo,
-    MailCategory, MailView, Mailbox, MailboxColor, MailboxId, MailboxRights, MailboxRole,
-    MessageBody, MessageFlags, MessageFormat, MessageId, MessageScope, MessageSecurity,
-    MessageSource, MessageSummary, PartId, ProtectedHeaders, ReceiptDisposition, ReceiptKind,
-    RemoteContentRule, Report, ReportKind, ReportRecipient, Signature, SignatureStatus, SyncState,
-    ThreadId, Unsubscribe, UnsubscribeHint, UnsubscribeMethod, VerificationCode,
-    reader_image_sources,
+    AbuseKind, AccountSync, Attachment, AttachmentGroup, AttachmentPage, BLOCKED_IMAGE_SRC,
+    CodeExposure, Correspondent, CryptoScheme, DeliveryAction, FlagChange, FollowUp, GmailView,
+    JunkState, KEYWORD_JUNK, KEYWORD_MDN_SENT, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, KeywordColor,
+    KeywordHue, ListInfo, MailCategory, MailView, Mailbox, MailboxColor, MailboxId, MailboxRights,
+    MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId, MessageScope,
+    MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders, ReceiptDisposition,
+    ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient, Signature,
+    SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeHint, UnsubscribeMethod,
+    VerificationCode, reader_image_sources,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,

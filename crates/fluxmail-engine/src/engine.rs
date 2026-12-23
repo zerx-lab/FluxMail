@@ -9,6 +9,7 @@ use crate::{EngineOptions, Error, Services};
 
 pub(crate) mod accounts;
 mod acl;
+mod attachments;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
 mod backup;
@@ -112,6 +113,33 @@ impl Engine {
                 let storage = self.shared.lock()?;
                 Ok(Response::Mailboxes(storage.shown_mailboxes(None)?))
             }
+            Query::RefreshAttachmentIndex {
+                account,
+                before,
+                limit,
+                cached_only,
+            } => self
+                .refresh_attachment_index(account, before, limit, cached_only)
+                .map(Response::RefreshAttachmentIndex),
+            Query::AttachmentResults {
+                filter,
+                offset,
+                limit,
+            } => Ok(Response::AttachmentResults(
+                self.shared.lock()?.attachment_results(
+                    &filter,
+                    offset,
+                    limit.min(Self::MAX_PAGE_SIZE),
+                )?,
+            )),
+            Query::AttachmentPage {
+                account,
+                before,
+                limit,
+                cached_only,
+            } => self
+                .attachment_page(account, before, limit, cached_only)
+                .map(Response::AttachmentPage),
             Query::Messages {
                 scope,
                 before,
@@ -163,6 +191,23 @@ impl Engine {
             } => self
                 .attachment(message, part, range)
                 .map(Response::Attachment),
+            Query::IndexedAttachment {
+                message,
+                generation,
+                part,
+                range,
+            } => {
+                let check = || -> Result<(), Error> {
+                    if self.shared.lock()?.attachment_generation(message)? != Some(generation) {
+                        return Err(Error::MessageGone(message));
+                    }
+                    Ok(())
+                };
+                check()?;
+                let bytes = self.attachment(message, part, range)?;
+                check()?;
+                Ok(Response::IndexedAttachment(bytes))
+            }
             Query::Search(search) => self.search(search).map(Response::Search),
             Query::Correspondence(request) => {
                 self.correspondence(request).map(Response::Correspondence)

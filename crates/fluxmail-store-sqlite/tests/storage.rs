@@ -4201,6 +4201,14 @@ fn parts_and_structures_are_cached_per_message_and_pruned_oldest_first() {
         storage.message_part(two, &part("1.2")).unwrap(),
         Some(vec![3; 100])
     );
+    assert_eq!(
+        storage.cached_parts(one).unwrap(),
+        HashMap::from([(part("1.2"), 100), (part("2"), 100)])
+    );
+    assert_eq!(
+        storage.cached_parts(two).unwrap(),
+        HashMap::from([(part("1.2"), 100)])
+    );
     // A part cached again replaces its earlier copy.
     assert!(
         storage
@@ -9821,6 +9829,287 @@ fn tag_names_with_quotes_are_parameterized_in_views_and_search() {
     assert_eq!(found, [by_keyword, local]);
     let rows = storage.keyword_messages("O'Brien").unwrap();
     assert_eq!(ids(&rows), [by_keyword]);
+}
+
+#[test]
+fn attachment_candidates_scope_before_limiting_and_keep_unknowns() {
+    let (mut storage, account, inbox) = with_inbox();
+    let other = storage
+        .insert_account(&new_account("Lin", "lin@example.com"))
+        .unwrap();
+    let other_inbox = add_mailbox(&mut storage, other.id, "INBOX", MailboxRole::Inbox);
+    let junk = add_mailbox(&mut storage, account.id, "Junk", MailboxRole::Junk);
+    let mut plain = message(3, 30);
+    plain.has_attachments = Some(false);
+    let mut file = message(2, 10);
+    file.has_attachments = Some(true);
+    let added = storage
+        .insert_messages(inbox, vec![message(1, 10), file, plain, message(4, 40)])
+        .unwrap()
+        .added;
+    storage.set_snoozed(&[added[3].id], Some(100)).unwrap();
+    storage.insert_messages(junk, vec![message(5, 50)]).unwrap();
+    let elsewhere = storage
+        .insert_messages(other_inbox, vec![message(6, 60)])
+        .unwrap()
+        .added[0]
+        .id;
+    assert_eq!(
+        ids(&storage.attachment_candidates(None, None, 10).unwrap()),
+        [elsewhere, added[1].id, added[0].id]
+    );
+    let scope = Some(account.id);
+    let page = storage.attachment_candidates(scope, None, 1).unwrap();
+    assert_eq!(ids(&page), [added[1].id]);
+    let next = storage
+        .attachment_candidates(scope, Some(page[0].id), 10)
+        .unwrap();
+    assert_eq!(ids(&next), [added[0].id]);
+    // A pre-upgrade listing may have missed a message/rfc822 wrapper.
+    storage
+        .set_message_structure(added[2].id, b"cached MIME tree".to_vec())
+        .unwrap();
+    assert_eq!(
+        ids(&storage.attachment_candidates(scope, None, 1).unwrap()),
+        [added[2].id]
+    );
+}
+
+fn catalog_file() -> fluxmail_proto::Attachment {
+    fluxmail_proto::Attachment {
+        part: PartId("1.2".into()),
+        name: Some("note.txt".into()),
+        mime_type: "text/plain".into(),
+        size: 40,
+        content_id: None,
+        inline: false,
+        location: fluxmail_proto::AttachmentLocation::Remote,
+    }
+}
+
+#[test]
+fn attachment_publication_rejects_stale_parses_and_rolls_back_all_siblings() {
+    let (mut storage, _, inbox) = with_inbox();
+    let summary = storage
+        .insert_messages(inbox, vec![message(1, 1)])
+        .unwrap()
+        .added
+        .remove(0);
+    let id = summary.id;
+    let token = storage.attachment_generation(id).unwrap().unwrap();
+    assert_eq!(storage.body_len(id).unwrap(), None);
+    storage
+        .set_message_body(id, b"one".to_vec(), String::new())
+        .unwrap();
+    let first_body = storage.attachment_generation(id).unwrap().unwrap();
+    assert_ne!(first_body, token);
+    assert_eq!(storage.body_len(id).unwrap(), Some(3));
+    let part = PartId("2".into());
+    storage
+        .set_message_part(id, &part, b"old payload".to_vec())
+        .unwrap();
+    storage
+        .set_message_body(id, b"two".to_vec(), String::new())
+        .unwrap();
+    assert_eq!(storage.message_part(id, &part).unwrap(), None);
+    storage
+        .set_message_body(id, b"one".to_vec(), String::new())
+        .unwrap();
+    assert!(
+        !storage
+            .index_attachments(&summary, first_body, &[catalog_file()], false)
+            .unwrap()
+    );
+    let token = storage.attachment_generation(id).unwrap().unwrap();
+    storage.set_message_structure(id, b"tree".to_vec()).unwrap();
+    assert!(
+        !storage
+            .index_attachments(&summary, token, &[], false)
+            .unwrap()
+    );
+
+    let (current, token) = storage.attachment_pending(None, None, 1).unwrap().remove(0);
+    let mut invalid = catalog_file();
+    invalid.part = PartId("2".into());
+    invalid.size = u64::MAX;
+    assert!(
+        storage
+            .index_attachments(&current, token, &[catalog_file(), invalid], false)
+            .is_err()
+    );
+    assert_eq!(
+        storage.attachment_pending(None, None, 1).unwrap(),
+        [(current.clone(), token)]
+    );
+    assert!(
+        storage
+            .index_attachments(&current, token, &[catalog_file()], false)
+            .unwrap()
+    );
+    let published = storage
+        .attachment_results(&Default::default(), 0, 1)
+        .unwrap();
+    assert!(
+        storage
+            .index_attachments(&current, token, &[], false)
+            .unwrap()
+    );
+    assert_eq!(published.total, 1);
+    assert_eq!(
+        storage
+            .attachment_results(&Default::default(), 0, 1)
+            .unwrap(),
+        published
+    );
+
+    storage.set_message_subject(id, "Changed").unwrap();
+    assert_eq!(
+        storage
+            .attachment_results(&Default::default(), 0, 1)
+            .unwrap()
+            .total,
+        0
+    );
+    assert!(
+        !storage
+            .index_attachments(&current, token, &[], false)
+            .unwrap()
+    );
+    let (changed, token) = storage.attachment_pending(None, None, 1).unwrap().remove(0);
+    assert_eq!(changed.subject, "Changed");
+    storage.delete_messages(&[id]).unwrap();
+    assert_eq!(storage.attachment_generation(id).unwrap(), None);
+    assert!(
+        !storage
+            .index_attachments(&changed, token, &[catalog_file()], false)
+            .unwrap()
+    );
+}
+
+#[test]
+fn attachment_queue_survives_reopen_and_cache_changes_do_not_requeue_parsed_messages() {
+    use fluxmail_proto::AttachmentLocation;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, observer, account, inbox) = with_inbox_on_disk(&dir);
+    let added = storage
+        .insert_messages(inbox, vec![message(1, 10), message(2, 10), message(3, 10)])
+        .unwrap()
+        .added;
+    let scope = Some(account.id);
+    let source = storage.attachment_revision().unwrap();
+    let results = |storage: &SqliteStorage| {
+        storage
+            .attachment_results(&Default::default(), 0, 10)
+            .unwrap()
+    };
+    let before = results(&storage).revision;
+    let (newest, token) = storage
+        .attachment_pending(scope, None, 1)
+        .unwrap()
+        .remove(0);
+    assert_eq!(newest.id, added[2].id);
+    let file = catalog_file();
+    assert!(
+        storage
+            .index_attachments(&newest, token, std::slice::from_ref(&file), true)
+            .unwrap()
+    );
+    let (middle, middle_token) = storage
+        .attachment_pending(scope, Some(newest.id), 1)
+        .unwrap()
+        .remove(0);
+    assert_eq!(middle.id, added[1].id);
+    assert!(
+        storage
+            .index_attachments(&middle, middle_token, &[], false)
+            .unwrap()
+    );
+    storage.set_flags(&[(newest.id, read())], true).unwrap();
+    assert_eq!(storage.attachment_revision().unwrap(), source);
+    let indexed = results(&storage);
+    assert!(indexed.revision > before);
+    assert_eq!((indexed.incomplete, indexed.total), (1, 1));
+    drop(storage);
+    drop(observer);
+
+    let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    assert_eq!(results(&storage), indexed);
+    let pending = storage.attachment_pending(None, None, 10).unwrap();
+    assert_eq!(
+        pending.iter().map(|(m, _)| m.id).collect::<Vec<_>>(),
+        [added[0].id]
+    );
+    assert!(!storage.part_cached(newest.id, &file.part).unwrap());
+    storage
+        .set_message_part(newest.id, &file.part, vec![1; 7])
+        .unwrap();
+    assert!(storage.part_cached(newest.id, &file.part).unwrap());
+    let cached_source = storage.attachment_revision().unwrap();
+    assert!(cached_source > source);
+    let cached = results(&storage);
+    let part = &cached.groups[0].group.attachments[0];
+    assert_eq!((part.location, part.size), (AttachmentLocation::Cached, 7));
+    storage.prune_parts(0).unwrap();
+    assert!(storage.attachment_revision().unwrap() > cached_source);
+    assert!(!storage.part_cached(newest.id, &file.part).unwrap());
+    assert_eq!(results(&storage).groups[0].group.attachments, [file]);
+    assert_eq!(
+        storage.attachment_generation(newest.id).unwrap(),
+        Some(token)
+    );
+    assert_eq!(storage.attachment_pending(None, None, 10).unwrap(), pending);
+}
+
+#[test]
+fn attachment_queue_tracks_visible_copies_across_accounts_snoozes_roles_and_deletion() {
+    let (mut storage, account, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, account.id, "All", MailboxRole::All);
+    let other = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let other_inbox = add_mailbox(&mut storage, other.id, "INBOX", MailboxRole::Inbox);
+    let mut insert = |folder, date| {
+        storage
+            .insert_messages(folder, vec![remote_message("same", date)])
+            .unwrap()
+            .added[0]
+            .id
+    };
+    let archived = insert(all, 30);
+    let received = insert(inbox, 10);
+    let elsewhere = insert(other_inbox, 40);
+    let pending = |storage: &SqliteStorage, scope| {
+        storage
+            .attachment_pending(scope, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(m, _)| m.id)
+            .collect::<Vec<_>>()
+    };
+    let scope = Some(account.id);
+    assert_eq!(pending(&storage, None), [elsewhere, received]);
+    assert_eq!(pending(&storage, scope), [received]);
+    let source = storage.attachment_revision().unwrap();
+    storage.set_snoozed(&[received], Some(100)).unwrap();
+    assert!(storage.attachment_revision().unwrap() > source);
+    assert_eq!(pending(&storage, scope), [archived]);
+    storage.set_snoozed(&[received], None).unwrap();
+    assert_eq!(pending(&storage, scope), [received]);
+    upsert(
+        &mut storage,
+        account.id,
+        &record("INBOX", MailboxRole::Trash),
+    );
+    assert_eq!(pending(&storage, scope), [archived]);
+    upsert(
+        &mut storage,
+        account.id,
+        &record("INBOX", MailboxRole::Inbox),
+    );
+    storage.delete_messages(&[received]).unwrap();
+    assert_eq!(pending(&storage, scope), [archived]);
+    storage.delete_account(account.id).unwrap();
+    assert_eq!(pending(&storage, None), [elsewhere]);
 }
 
 #[test]

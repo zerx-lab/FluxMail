@@ -8,6 +8,8 @@
 //! definitions into the database, see [`SchemaMode`].
 
 mod accounts;
+mod attachment_index;
+mod attachment_results;
 mod bodies;
 mod categories;
 mod contacts;
@@ -64,14 +66,14 @@ use fluxmail_engine::{
     Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
-    DirectoryId, Failure, FailureKind, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
-    KeyPublication, Keyserver, KeywordHue, MailboxId, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute,
-    ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, ScreenedSender, Screening,
-    Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup, SenderGroupCursor,
-    SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
-    TrustedCertificate,
+    Account, AccountId, Attachment, AttachmentFilter, AttachmentResults, CardDavSettings,
+    CertificatePin, ContactId, CryptoScheme, Directory, DirectoryId, Failure, FailureKind,
+    Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue,
+    MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
+    OutboxId, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule,
+    SavedSearch, SavedSearchId, ScreenedSender, Screening, Search, SearchCriteria, SearchScope,
+    SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings,
+    Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use rusqlite::Connection;
@@ -466,6 +468,76 @@ impl Storage for SqliteStorage {
     ) -> Result<Vec<MessageSummary>, StorageError> {
         self.worker
             .run(move |db| messages::page(db, scope, before, limit))
+    }
+
+    fn attachment_candidates(
+        &self,
+        account: Option<AccountId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker
+            .run(move |db| messages::attachment_candidates(db, account, before, limit))
+    }
+
+    fn attachment_pending(
+        &self,
+        account: Option<AccountId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<Vec<(MessageSummary, u64)>, StorageError> {
+        self.worker
+            .run(move |db| attachment_index::pending(db, account, before, limit))
+    }
+
+    fn attachment_generation(&self, message: MessageId) -> Result<Option<u64>, StorageError> {
+        self.worker
+            .run(move |db| attachment_index::generation(db, message))
+    }
+
+    fn index_attachments(
+        &mut self,
+        message: &MessageSummary,
+        generation: u64,
+        files: &[Attachment],
+        incomplete: bool,
+    ) -> Result<bool, StorageError> {
+        let context = if files.is_empty() {
+            String::new()
+        } else {
+            AttachmentFilter::context(message)
+        };
+        let id = message.id;
+        let files = files.to_vec();
+        self.worker.run(move |db| {
+            attachment_index::publish(db, id, generation, context, files, incomplete)
+        })
+    }
+
+    fn attachment_results(
+        &self,
+        filter: &AttachmentFilter,
+        offset: u32,
+        limit: u32,
+    ) -> Result<AttachmentResults, StorageError> {
+        let filter = filter.clone();
+        self.worker
+            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit))
+    }
+
+    fn attachment_revision(&self) -> Result<u64, StorageError> {
+        self.worker.run(attachment_index::source)
+    }
+
+    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
+        let part = part.clone();
+        self.worker
+            .run(move |db| attachment_index::part_cached(db, message, part))
+    }
+
+    fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError> {
+        self.worker
+            .run(move |db| attachment_index::body_len(db, message))
     }
 
     fn contact_mail(
@@ -917,6 +989,10 @@ impl Storage for SqliteStorage {
     ) -> Result<bool, StorageError> {
         self.worker
             .run(move |db| bodies::set_structure(db, id, structure))
+    }
+
+    fn cached_parts(&self, id: MessageId) -> Result<HashMap<PartId, u64>, StorageError> {
+        self.worker.run(move |db| bodies::cached_parts(db, id))
     }
 
     fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError> {

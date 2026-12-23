@@ -27,8 +27,26 @@ use crate::{
     Services, SieveConnector, Storage, StoreConnector, Submitter, UnsubscribeHttp, worker,
 };
 
+struct StorageState {
+    store: Box<dyn Storage>,
+    /// Last observed source revision, initialized on first mutable access.
+    attachment_revision: Option<u64>,
+}
+
+impl StorageState {
+    fn revision(&self) -> Option<u64> {
+        match self.store.attachment_revision() {
+            Ok(revision) => Some(revision),
+            Err(error) => {
+                log::warn!("cannot read attachment source revision: {error}");
+                None
+            }
+        }
+    }
+}
+
 pub(crate) struct Shared {
-    storage: Mutex<Box<dyn Storage>>,
+    storage: Mutex<StorageState>,
     subscribers: Mutex<Vec<Sender<Event>>>,
     /// The most recently opened local message list. A scheduling hint only.
     list_scope: Mutex<Option<MessageScope>>,
@@ -341,7 +359,10 @@ impl Shared {
         });
         Self {
             withheld: Mutex::new(withheld),
-            storage: Mutex::new(services.storage),
+            storage: Mutex::new(StorageState {
+                store: services.storage,
+                attachment_revision: None,
+            }),
             subscribers: Mutex::new(Vec::new()),
             list_scope: Mutex::new(None),
             secrets: services.secrets,
@@ -421,6 +442,7 @@ impl Shared {
         Ok(Locked {
             storage,
             shared: self,
+            mutated: false,
         })
     }
 
@@ -723,8 +745,9 @@ impl Shared {
 
 /// Exclusive use of the storage, with the means to announce what changed.
 pub(crate) struct Locked<'a> {
-    storage: MutexGuard<'a, Box<dyn Storage>>,
+    storage: MutexGuard<'a, StorageState>,
     shared: &'a Shared,
+    mutated: bool,
 }
 
 impl Locked<'_> {
@@ -753,7 +776,7 @@ impl Locked<'_> {
         );
         let mut screened = self.withheld().note(&event);
         if matches!(event, Event::AccountRemoved { .. }) {
-            match Withheld::of(&**self.storage) {
+            match Withheld::of(&**self) {
                 Ok(now) => {
                     let before = std::mem::replace(&mut *self.withheld(), now);
                     screened = before.held != self.withheld().held;
@@ -777,17 +800,16 @@ impl Locked<'_> {
         account: Option<AccountId>,
     ) -> Result<Vec<Mailbox>, Error> {
         let mut mailboxes: Vec<Mailbox> = self
-            .storage
             .mailboxes(account)?
             .into_iter()
             .map(|stored| stored.mailbox)
             .collect();
-        subtract(&mut mailboxes, &self.storage.withheld_counts()?);
+        subtract(&mut mailboxes, &self.withheld_counts()?);
         Ok(mailboxes)
     }
 
     fn subtract_withheld(&self, mailboxes: &mut [Mailbox]) -> Result<(), Error> {
-        let counts = self.storage.withheld_counts()?;
+        let counts = self.withheld_counts()?;
         subtract(mailboxes, &counts);
         let named: HashSet<MailboxId> = mailboxes.iter().map(|mailbox| mailbox.id).collect();
         let mut withheld = self.withheld();
@@ -802,7 +824,7 @@ impl Locked<'_> {
     /// Announces the mailboxes of each account whose lists leave out more or
     /// fewer messages than subscribers were told.
     fn announce_withheld(&self) -> Result<(), Error> {
-        let counts = self.storage.withheld_counts()?;
+        let counts = self.withheld_counts()?;
         let changed: HashSet<MailboxId> = {
             let mut withheld = self.withheld();
             if withheld.counts == counts {
@@ -817,7 +839,6 @@ impl Locked<'_> {
                 .collect()
         };
         let accounts: BTreeSet<AccountId> = self
-            .storage
             .mailboxes(None)?
             .into_iter()
             .filter(|stored| changed.contains(&stored.mailbox.id))
@@ -847,7 +868,7 @@ impl Locked<'_> {
     /// sender kept out of the inbox is not announced.
     pub(crate) fn publish_new_mail(&self, account: AccountId, mut messages: Vec<MessageId>) {
         let mut personal = Vec::new();
-        match self.storage.summaries(&messages) {
+        match self.summaries(&messages) {
             Ok(rows) => {
                 let quiet: HashSet<MessageId> = rows
                     .iter()
@@ -886,12 +907,11 @@ impl Locked<'_> {
     /// The messages among `messages` whose sender is on the VIP list, in
     /// the order given.
     fn vip_among(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, Error> {
-        let senders = self.storage.vip_senders()?;
+        let senders = self.vip_senders()?;
         if senders.is_empty() {
             return Ok(Vec::new());
         }
         let vip: std::collections::HashSet<MessageId> = self
-            .storage
             .summaries(messages)?
             .into_iter()
             .filter(|summary| {
@@ -915,13 +935,32 @@ impl Deref for Locked<'_> {
     type Target = dyn Storage;
 
     fn deref(&self) -> &Self::Target {
-        &**self.storage
+        &*self.storage.store
     }
 }
 
 impl DerefMut for Locked<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut **self.storage
+        if !self.mutated {
+            self.mutated = true;
+            if self.storage.attachment_revision.is_none() {
+                self.storage.attachment_revision = self.storage.revision();
+            }
+        }
+        &mut *self.storage.store
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // Compare while still holding the storage lock. Index fills change
+        // only the results revision, so they cannot trigger another scan.
+        if self.mutated
+            && let Some(revision) = self.storage.revision()
+            && self.storage.attachment_revision.replace(revision) != Some(revision)
+        {
+            self.publish(Event::AttachmentIndexChanged);
+        }
     }
 }
 
