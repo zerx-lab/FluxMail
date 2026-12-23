@@ -501,6 +501,33 @@ fn single_saves_and_a_batch_do_not_wait_for_each_other() {
 }
 
 #[test]
+fn every_row_keeps_its_actions_in_one_place_and_previews_from_any_column() {
+    let mut app = center(&[(2, &["a.txt", "b.txt"]), (1, &["note.txt"])]).unwrap();
+    let screen = app.screen();
+    let left = |selector: &str| screen.layout(selector).unwrap().unwrap().bounds.left();
+    let original = left("id:attachment-original");
+    let save = left("id:attachment-save-group");
+    assert!(original < save);
+    for row in 0..3 {
+        assert_eq!(
+            left(&format!("id:attachment-original-file >> nth={row}")),
+            original
+        );
+        assert_eq!(left(&format!("id:attachment-save-file >> nth={row}")), save);
+    }
+    let button = screen.layout(&preview("note.txt")).unwrap().unwrap().bounds;
+    let size = screen
+        .layout(&format!("{} >> text:/ B$/", preview("note.txt")))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(size.left() > button.left() && size.right() <= button.right());
+    app.press(&format!("{} >> text:/ B$/", preview("note.txt")))
+        .unwrap();
+    app.wait_for("Contents of note.txt").unwrap();
+}
+
+#[test]
 fn saving_over_a_file_replaces_it() {
     let output = tempdir().unwrap();
     let path = output.path().join("note.txt");

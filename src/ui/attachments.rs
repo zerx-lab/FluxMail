@@ -4,13 +4,14 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
+    sync::Arc,
 };
 
 use fluxmail_proto::{Attachment, AttachmentKind, MessageId, PartId, attachment_kind};
 pub(crate) use fluxmail_proto::{AttachmentCategory as Kind, AttachmentOrder as Sort};
 use nsh_base::{ButtonElement, CheckboxElement, button, checkbox, input, theme};
 use nsh_core::{
-    EllipsizeMode,
+    AccessibilityValue, EllipsizeMode,
     element::{KeyOptions, after_answer, on_key_with},
     keymap::When,
     prelude::*,
@@ -573,6 +574,8 @@ pub(crate) fn toolbar(
 const SIZE: Points = px(80.0);
 const DATE: Points = px(90.0);
 const COMMAND: Points = px(32.0);
+/// What a row can do, at its end: open the letter, then save.
+const ACTIONS: Points = px(64.0);
 /// The column of the line that ties the files of a letter together.
 const GUIDE: Points = px(44.0);
 
@@ -907,7 +910,7 @@ pub(crate) fn columns(
         )
         .child(sort_column(filters, true))
         .child(sort_column(filters, false))
-        .child(view().w(COMMAND))
+        .child(view().w(ACTIONS).flex_shrink_0())
 }
 
 impl Row {
@@ -986,18 +989,31 @@ fn muted(label: impl IntoReactive<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
-fn row_button() -> ButtonElement {
+/// The group a row's main control is, for the wash its press shows.
+const PRESS: &str = "attachment-row";
+
+/// A row's main control. Its press washes the whole row, `before` and
+/// `after` being what the row has on either side of it.
+fn row_button(before: Points, after: Points) -> ButtonElement {
     button()
+        .group_named(PRESS)
         .flex_1()
         .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .gap_2()
-        .ps_2()
         .min_h(control_height())
         .rounded(move || theme().radius)
-        .active(|s| s.bg(move || theme().primary.opacity(0.12)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .child(
+            settle(view(), reduce_motion())
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(-before)
+                .right(-after)
+                .group_active_named(PRESS, |s| s.bg(move || theme().primary.opacity(0.12))),
+        )
 }
 
 /// The ground of a whole row: `inner` rows belong to the letter over them.
@@ -1018,23 +1034,6 @@ fn ground(line: View, inner: bool, selected: impl Fn() -> bool + Copy + 'static)
         })
 }
 
-/// A row's own action: on the desktops it shows while the row is hovered or
-/// has the focus, or while `kept`, in room the row always leaves for it.
-fn reveal(control: impl IntoElement, kept: impl Fn() -> bool + 'static) -> View {
-    if !is_desktop() {
-        return view().child(control);
-    }
-    settle(
-        view()
-            .opacity(0.0)
-            .group_hover(|s| s.opacity(1.0))
-            .group_focus_within(|s| s.opacity(1.0))
-            .style_when(kept, |s| s.opacity(1.0)),
-        reduce_motion(),
-    )
-    .child(control)
-}
-
 fn more(
     id: MessageId,
     count: usize,
@@ -1052,21 +1051,24 @@ fn more(
         (false, _) => nsh_core::t!("attachments.more", count = count),
         (true, _) => nsh_core::t!("attachments.related", count = count),
     };
+    // Past the checkbox, and the guide line of a group, so that the arrow
+    // stands under the file icons and the label under the names.
+    let before = match (is_desktop(), grouped) {
+        (true, true) => GUTTER + GUIDE + COMMAND,
+        (true, false) => GUTTER + COMMAND,
+        (false, _) => GUTTER,
+    };
     ground(settle(view(), reduce_motion()), grouped, selected)
         .element_ref(&line)
         .flex_row()
-        .items_center()
-        // Past the checkbox, and the guide line of a group, so that the arrow
-        // stands under the file icons and the label under the names.
-        .ps(match (is_desktop(), grouped) {
-            (true, true) => GUTTER + GUIDE + COMMAND,
-            (true, false) => GUTTER + COMMAND,
-            (false, _) => GUTTER,
-        })
-        .pe_4()
+        .items_stretch()
+        .ps(before)
+        .pe(GUTTER)
         .min_h(row_height())
         .child(
-            row_button()
+            row_button(before, GUTTER)
+                .gap_2()
+                .ps_2()
                 .element_ref(&main)
                 .test_id("attachment-more")
                 .accessibility_label(move || Some(SharedString::from(label())))
@@ -1088,15 +1090,10 @@ fn original(row: &Row, group: bool, act: impl Fn(Action) + 'static) -> ButtonEle
     let subject = row.subject.clone();
     let id = row.id;
     let name = move || nsh_core::t!("attachments.original_label", subject = subject.as_ref());
-    let control = if group && is_desktop() {
-        sized_button(Variant::Ghost, ButtonSize::Sm, tr("attachments.original"))
-            .accessibility_label(move || Some(SharedString::from(name())))
-    } else {
-        sized_icon_button(ButtonSize::Sm, Icon::MailOpen, name).when(is_desktop(), |b| {
+    sized_icon_button(ButtonSize::Sm, Icon::MailOpen, name)
+        .when(is_desktop(), |b| {
             b.tooltip(tip(tr("attachments.original"), Placement::Top))
         })
-    };
-    control
         .test_id(if group {
             "attachment-original"
         } else {
@@ -1129,16 +1126,13 @@ fn save(
             nsh_core::t!("mail.reader.attachment_download", name = name.as_ref())
         }
     };
+    let control = sized_icon_button(ButtonSize::Sm, Icon::Download, label.clone());
     let control = if group {
-        sized_button(
-            Variant::Ghost,
-            ButtonSize::Sm,
-            tr("mail.reader.attachment_save_all"),
-        )
-        .test_id("attachment-save-group")
-        .accessibility_label(move || Some(SharedString::from(label())))
+        control
+            .test_id("attachment-save-group")
+            .tooltip(tip(tr("mail.reader.attachment_save_all"), Placement::Top))
     } else {
-        sized_icon_button(ButtonSize::Sm, Icon::Download, label.clone())
+        control
             .test_id("attachment-save-file")
             .tooltip(tip(label, Placement::Top))
     };
@@ -1211,10 +1205,23 @@ fn item(
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme().destructive)
     });
+    let date = row.date;
+    let guide = match (nested, desktop) {
+        (false, _) => px(0.0),
+        (true, true) => GUIDE,
+        (true, false) => px(12.0),
+    };
+    let main = if desktop {
+        row_button(GUTTER + guide + COMMAND, ACTIONS + GUTTER)
+    } else if nested {
+        row_button(GUTTER + guide, GUTTER)
+    } else {
+        row_button(GUTTER, ButtonSize::Sm.height() + GUTTER)
+    };
     let label = name.clone();
-    let main = if let Some(file) = row.file() {
+    let (main, mark) = if let Some(file) = row.file() {
         let part = file.part.clone();
-        row_button()
+        let main = main
             .test_id("attachment-preview")
             .accessibility_label(move || {
                 Some(SharedString::from(if caution {
@@ -1223,11 +1230,11 @@ fn item(
                     nsh_core::t!("mail.reader.attachment_preview", name = label.as_ref())
                 }))
             })
-            .on_press(move || act(Action::Preview(id, part.clone())))
-            .child(file_icon(file, caution))
+            .on_press(move || act(Action::Preview(id, part.clone())));
+        (main, file_icon(file, caution).into_element())
     } else {
         let bytes = size.clone();
-        row_button()
+        let main = main
             .test_id("attachment-collapse")
             .accessibility_label(move || {
                 Some(SharedString::from(nsh_core::t!(
@@ -1238,15 +1245,39 @@ fn item(
                 )))
             })
             .expanded(move || Some(open()))
-            .on_press(move || act(Action::ToggleGroup(id)))
-            .child(disclosure_chevron(open))
+            .on_press(move || act(Action::ToggleGroup(id)));
+        (main, disclosure_chevron(open).into_element())
     };
-    let main = main.element_ref(&main_ref);
-    let main = if desktop {
+    // The label names the file or the letter alone; the columns follow.
+    let columns: Vec<SharedString> = (!nested)
+        .then(|| row.person())
+        .into_iter()
+        .chain((!nested && !group).then(|| row.subject.clone()))
+        .chain((!group).then(|| size.clone().into()))
+        .collect();
+    let main = main.element_ref(&main_ref).accessibility_value(move || {
+        let mut columns = columns.clone();
+        if !nested {
+            columns.push(list_date(date));
+        }
+        Some(AccessibilityValue {
+            text: Some(Arc::from(columns.join(", "))),
+            ..AccessibilityValue::default()
+        })
+    });
+    let what = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .ps_2()
+        .child(mark);
+    let what = if desktop {
         // Tags follow the name rather than the column's far edge, where they
         // would read as part of the next column. The name gives way for
         // them, and for a gap that sets them apart from the person.
-        main.pe_4()
+        what.pe_4()
             .child(title.flex_shrink(1.0))
             .child(warning)
             .child(group.then(|| muted(move || count_label(count)).flex_shrink_0()))
@@ -1260,7 +1291,7 @@ fn item(
         } else {
             size.clone()
         };
-        main.child(
+        what.child(
             view().flex_1().min_w(px(0.0)).gap_1().child(title).child(
                 view()
                     .flex_row()
@@ -1274,7 +1305,6 @@ fn item(
     };
     let mut line = ground(settle(view(), reduce_motion()), group || nested, selected)
         .element_ref(&line_ref)
-        .group()
         .flex_row()
         .items_stretch()
         .px(GUTTER)
@@ -1296,7 +1326,7 @@ fn item(
         .when(nested, |v| {
             v.child(
                 view()
-                    .w(if desktop { GUIDE } else { px(12.0) })
+                    .w(guide)
                     .items_center()
                     .child(view().w(HAIRLINE).flex_1().bg(move || theme().border)),
             )
@@ -1322,60 +1352,54 @@ fn item(
             move || act(Action::Select(id, part.clone())),
         ));
     }
-    let date = row.date;
     let context = view()
         .flex_1()
         .min_w(px(0.0))
         .flex_row()
-        .items_stretch()
-        .child(main)
-        .child((desktop && !nested).then(|| {
-            view()
-                .w(percentage(0.19))
-                .justify_center()
-                .pe_2()
-                .child(muted(row.person()))
-        }))
+        .items_center()
+        .child(what)
+        .child(
+            (desktop && !nested)
+                .then(|| view().w(percentage(0.19)).pe_2().child(muted(row.person()))),
+        )
         .child((desktop && !nested).then(|| {
             view()
                 .w(percentage(0.34))
-                .flex_row()
-                .items_center()
-                .child((!group).then(|| muted(row.subject.clone()).flex_1()))
-                .child(reveal(original(row, group, act), || false))
-                .child(group.then(|| {
-                    let busy = status.busy;
-                    reveal(save(row, name.clone(), move || busy.get(), act), || false)
-                }))
+                .pe_2()
+                .child((!group).then(|| muted(row.subject.clone())))
         }));
-    line.child(context)
+    let main = main
+        .child(context)
         .child(desktop.then(|| {
             view()
                 .w(SIZE)
-                .justify_center()
                 .pe_1()
                 .child(muted(size).tabular_nums().text_right())
         }))
         .child((desktop || !nested).then(|| {
-            view()
-                .when(desktop, |v| v.w(DATE).pe_1())
-                .justify_center()
-                .child(
-                    (!nested).then(|| muted(move || list_date(date)).tabular_nums().text_right()),
-                )
-        }))
-        .child((!desktop && !nested).then(|| original(row, group, act)))
-        .child(desktop.then(|| {
-            view()
-                .w(COMMAND)
-                .items_center()
-                .justify_center()
-                .child(row.file().map(|file| {
-                    let part = file.part.clone();
-                    let saving = move || saving(id, &part);
-                    reveal(save(row, name, saving.clone(), act), saving)
-                }))
-        }))
+            view().when(desktop, |v| v.w(DATE).pe_1()).child(
+                (!nested).then(|| muted(move || list_date(date)).tabular_nums().text_right()),
+            )
+        }));
+    line.child(main).child(if desktop {
+        let part = row.file().map(|f| f.part.clone());
+        let busy = move || match &part {
+            Some(part) => saving(id, part),
+            None => status.busy.get(),
+        };
+        view()
+            .w(ACTIONS)
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .justify_around()
+            .child(original(row, group, act))
+            .child(save(row, name, busy, act))
+    } else {
+        view()
+            .justify_center()
+            .child((!nested).then(|| original(row, group, act)))
+    })
 }
 
 /// Virtual indices into cached runs of rows; disclosure need not flatten the list.
