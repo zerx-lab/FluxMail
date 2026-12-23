@@ -960,8 +960,8 @@ impl Nav {
 
     /// Explicit navigation to a page shown over the mail off the desktops:
     /// a standalone mail page steps aside, an open composer stays
-    /// suspended under the page until every page closes, and compact
-    /// reveals the sidebar column the page pushes over.
+    /// suspended under the page until every page closes, and a phone
+    /// leaves the open message or the drawer for its places.
     pub(crate) fn open_over_page(self) {
         self.dismiss_standalone_pages();
         if let Some(id) = self
@@ -970,9 +970,7 @@ impl Nav {
         {
             self.composer_hold.set(Some(id));
         }
-        if crate::ui::is_compact() {
-            self.show_mailboxes();
-        }
+        self.show_message_list();
     }
 
     /// Whether the mobile composer is hidden while a standalone mail page or
@@ -1041,17 +1039,16 @@ impl Nav {
     }
 
     /// Refits the columns once the window's width class changes: room for
-    /// several shows them all, and one at a time shows the open message,
-    /// the list without one, or the sidebar that `page_open` pages are
-    /// pushed over.
+    /// several shows them all, and one at a time shows the open message, or
+    /// the list without one or while `page_open` pages are over it.
     pub(crate) fn fit_columns(self, message_open: bool, page_open: bool) {
         let compact = untracked(crate::ui::is_compact);
         if self.columns_compact.replace(compact) == compact {
             return;
         }
-        self.columns.set(if !compact || page_open {
+        self.columns.set(if !compact {
             ColumnVisibility::All
-        } else if message_open {
+        } else if message_open && !page_open {
             ColumnVisibility::DetailOnly
         } else {
             ColumnVisibility::DoubleColumn
@@ -1068,8 +1065,8 @@ impl Nav {
         self.mail_sidebar_open.update(|open| *open = !*open);
     }
 
-    /// Back from a mailbox's list to the sidebar, where one column shows at
-    /// a time.
+    /// Opens the drawer of mailboxes over the list, where one column shows
+    /// at a time.
     pub(crate) fn show_mailboxes(self) {
         batch(|| {
             self.clear_pending_message();
@@ -1987,9 +1984,9 @@ mod tests {
         config.environment.idiom = Idiom::Phone;
         let mut app = Headless::start(config).unwrap();
 
-        // The app opens on the inbox list; the sidebar is a back away.
+        // The app opens on the inbox list, the mailboxes in a drawer.
         app.wait_for("label:Search mail")?;
-        app.press("role:button[Back] >> nth=0")?;
+        app.press("role:button[Mailboxes]")?;
 
         app.wait_for("Select Projects")?;
         app.press("Select Projects")?;
@@ -2005,8 +2002,9 @@ mod tests {
         app.wait_for("Folder gone")?;
         app.back()?;
         app.wait_for_gone("Folder gone", TIMEOUT)?;
-        // Back on the sidebar the page was pushed over; it shows the
+        // Back on the list the page was pushed over; the drawer shows the
         // inbox chosen.
+        app.press("role:button[Mailboxes]")?;
         app.wait_for("id:pane-sidebar >> role:tab[Inbox]")?;
         if !app
             .screen()

@@ -147,6 +147,10 @@ pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoEleme
                 }
             };
             provide_surface_shown(move || !hidden());
+            let phone = !tabbed && untracked(ui::is_compact);
+            if phone {
+                ui::phone::provide_phone_shell();
+            }
             let back = move || {
                 ui::sized_icon_label_button(
                     Variant::Ghost,
@@ -159,16 +163,22 @@ pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoEleme
             let content = match page {
                 MailPage::Search(addresses) => {
                     let scope = addresses.join(", ");
-                    ui::pane(PaneSurface::Mailbox, tr("mail.search_results"))
-                        .subtitle(move || {
+                    let pane = ui::pane(PaneSurface::Mailbox, tr("mail.search_results")).subtitle(
+                        move || {
                             nsh_core::t!("mail.correspondence_with", addresses = scope.as_str())
-                        })
-                        .actions(back())
-                        .content(results(store, nav, addresses))
+                        },
+                    );
+                    let pane = if phone {
+                        pane.back("nav.back", move || nav.close_mail_page(key))
+                    } else {
+                        pane.actions(back())
+                    };
+                    pane.content(results(store, nav, addresses))
                 }
                 MailPage::Reader(id) => {
                     let pane = ui::pane(PaneSurface::Reader, tr("mail.message"));
-                    let pane = if tabbed {
+                    // A phone's reader brings its own bar.
+                    let pane = if tabbed || phone {
                         pane.untitled()
                     } else {
                         pane.actions(back())
@@ -485,7 +495,9 @@ fn message(store: Store, nav: Nav, key: u64, id: MessageId) -> impl IntoElement 
             },
         )
         .otherwise(move || {
-            dynamic(move || {
+            let bar = ui::phone::in_phone_shell()
+                .then(|| super::mail_reader::phone_back_bar(departure, view()));
+            view().flex_1().child(bar).child(dynamic(move || {
                 if unavailable() {
                     ui::pane_placeholder(
                         Icon::MailOpen,
@@ -498,7 +510,7 @@ fn message(store: Store, nav: Nav, key: u64, id: MessageId) -> impl IntoElement 
                 } else {
                     ui::loading_state("mail.loading").into_element()
                 }
-            })
+            }))
         }),
     )
 }

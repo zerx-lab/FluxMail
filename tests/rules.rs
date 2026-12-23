@@ -217,10 +217,9 @@ fn phone_back_keeps_the_automatic_reply_until_discard_is_confirmed() {
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
     app.wait_for("role:button[Dismiss notification]").unwrap();
     app.press("role:button[Dismiss notification]").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Mail rules]").unwrap();
     app.wait_for(MESSAGE).unwrap();
     app.type_text(MESSAGE, "Back Friday.").unwrap();

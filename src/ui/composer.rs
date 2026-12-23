@@ -38,6 +38,16 @@ use super::{
 };
 use crate::i18n::tr;
 
+/// The color a message is written on: on a phone the dialog around it, as
+/// one sheet of paper, the window's own elsewhere (tracked).
+pub(crate) fn writing_surface() -> AdaptiveColor {
+    if is_compact() {
+        theme().popover
+    } else {
+        theme().background
+    }
+}
+
 /// Formatting commands exposed on the compose rich-text toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormatAction {
@@ -382,10 +392,10 @@ pub(crate) fn rich_text_editor(
     marks.insert("link".into(), "text-primary underline".into());
 
     let mut classes = RichEditorClasses::default();
-    classes.root = Some(SharedString::from(match height {
-        BodyHeight::Pane => "flex-1 min-h-0 bg-background",
-        BodyHeight::Flow(_) => "bg-background",
-    }));
+    // The page around it draws the color it is written on.
+    if matches!(height, BodyHeight::Pane) {
+        classes.root = Some("flex-1 min-h-0".into());
+    }
     classes.content = Some(SharedString::from("px-5 py-4 min-h-full text-foreground"));
     classes.placeholder = Some(SharedString::from("text-muted-foreground"));
     classes.caret = Some(SharedString::from("bg-primary"));
@@ -451,7 +461,7 @@ pub(crate) fn markdown_source_editor(
         .py_4()
         .text_sm()
         .font_family("monospace")
-        .bg(move || theme().background)
+        .bg(writing_surface)
         .text_color(move || theme().foreground)
         .on_change(move |next: &str| {
             value.set(next.to_owned());

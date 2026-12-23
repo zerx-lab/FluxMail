@@ -8,7 +8,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use nsh_base::{ButtonElement, ColumnVisibility, button, nav_page, nav_stack, theme};
+use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
     AccessibilityValue,
     element::{NavPage, os},
@@ -22,6 +22,7 @@ use super::{
     icon::{Icon, IconSize, icon},
     menu::{context_menu, menu_trigger, trailing_menu},
     motion::settle,
+    phone::{bar_button, bar_title, foot_room, in_phone_shell, native_bars, place_title, top_bar},
     tokens::{
         GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, sidebar_row_height,
     },
@@ -54,6 +55,7 @@ pub(crate) struct Pane<T> {
     footer: Option<AnyElement>,
     titled: bool,
     over: Option<AnyElement>,
+    phone_bar: Option<AnyElement>,
 }
 
 /// A column titled `title` (a translated text, tracked).
@@ -68,6 +70,7 @@ pub(crate) fn pane<T: Fn() -> String + Copy + 'static>(surface: PaneSurface, tit
         footer: None,
         titled: true,
         over: None,
+        phone_bar: None,
     }
 }
 
@@ -126,6 +129,13 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
         self
     }
 
+    /// The bar over the column as a screen of the phone's shell, in place
+    /// of the title, the way back and the actions.
+    pub(crate) fn phone_bar(mut self, bar: impl IntoElement) -> Self {
+        self.phone_bar = Some(bar.into_element());
+        self
+    }
+
     /// The column with `content` filling it under the header.
     pub(crate) fn content(self, content: impl IntoElement) -> AnyElement {
         let Self {
@@ -138,16 +148,49 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             footer,
             titled,
             over,
+            phone_bar,
         } = self;
-        let shown = use_context::<ShownColumn>();
+        if in_phone_shell() {
+            let bar = phone_bar.or_else(|| {
+                titled.then(|| match surface {
+                    PaneSurface::Sidebar => place_title(title).into_element(),
+                    PaneSurface::Mailbox | PaneSurface::Reader => {
+                        let back = back.map(|(name, on_back)| {
+                            bar_button(|| (Icon::Back, None), move || nsh_core::t!(name))
+                                .on_press(move || on_back())
+                        });
+                        top_bar(
+                            view().child(back),
+                            bar_title(title, subtitle),
+                            view().child(actions),
+                        )
+                        .into_element()
+                    }
+                })
+            });
+            return view()
+                .flex_1()
+                .min_h(px(0.0))
+                .test_id(surface.test_id())
+                // iOS's drawer is glass, which a fill would hide.
+                .when(
+                    surface != PaneSurface::Sidebar || !native_bars(),
+                    |column| {
+                        column.bg(move || match surface {
+                            PaneSurface::Sidebar => theme().sidebar,
+                            PaneSurface::Mailbox | PaneSurface::Reader => theme().card,
+                        })
+                    },
+                )
+                .child(bar)
+                .child(view().flex_1().min_h(px(0.0)).child(content))
+                .into_element();
+        }
         let back_button = |(name, on_back): Back| {
-            when(
-                move || shows_back() && shown.is_none_or(|shown| shown.shows(surface)),
-                move || {
-                    let on_back = Rc::clone(&on_back);
-                    icon_button(Icon::Back, name).on_press(move || on_back())
-                },
-            )
+            when(shows_back, move || {
+                let on_back = Rc::clone(&on_back);
+                icon_button(Icon::Back, name).on_press(move || on_back())
+            })
         };
         // Off the desktops the page's own header shows the title and the
         // way back: the column's band keeps only what that header lacks,
@@ -196,25 +239,13 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 }
 
-/// The column a compact split view shows now (tracked), provided to the
-/// panes of its columns.
-///
-/// NSH 0.10 emits no-size frames for the header items of a screen whose
-/// column is hidden and, the items being clean layout roots, never emits
-/// them again once the column shows: a column's header items stay mounted
-/// only while it shows, so each showing lays them out anew.
-#[derive(Clone, Copy)]
-pub(crate) struct ShownColumn(pub(crate) Memo<ColumnVisibility>);
-
-impl ShownColumn {
-    /// Whether the column of a pane on `surface` shows.
-    fn shows(self, surface: PaneSurface) -> bool {
-        self.0.get()
-            == match surface {
-                PaneSurface::Sidebar => ColumnVisibility::All,
-                PaneSurface::Mailbox => ColumnVisibility::DoubleColumn,
-                PaneSurface::Reader => ColumnVisibility::DetailOnly,
-            }
+impl PaneSurface {
+    fn test_id(self) -> &'static str {
+        match self {
+            PaneSurface::Sidebar => "pane-sidebar",
+            PaneSurface::Mailbox => "pane-mailbox",
+            PaneSurface::Reader => "pane-reader",
+        }
     }
 }
 
@@ -232,30 +263,15 @@ fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
 fn paint(surface: PaneSurface, column: View) -> View {
     let prefs = use_preferences();
     let column = column
-        .test_id(match surface {
-            PaneSurface::Sidebar => "pane-sidebar",
-            PaneSurface::Mailbox => "pane-mailbox",
-            PaneSurface::Reader => "pane-reader",
-        })
+        .test_id(surface.test_id())
         .bg(move || surface_color(surface, prefs));
     match surface {
         PaneSurface::Sidebar => column
             .border_r(HAIRLINE)
             .border_color(move || theme().sidebar_border),
-        PaneSurface::Mailbox if is_desktop() => column,
-        PaneSurface::Reader if is_desktop() => column
-            .border_l(HAIRLINE)
-            .border_color(move || theme().border),
+        PaneSurface::Mailbox => column,
         PaneSurface::Reader => column
-            .my_2()
-            .mr_2()
-            .rounded(px(14.0))
-            .border(HAIRLINE)
-            .border_color(move || theme().border),
-        PaneSurface::Mailbox => column
-            .my_2()
-            .rounded(px(14.0))
-            .border(HAIRLINE)
+            .border_l(HAIRLINE)
             .border_color(move || theme().border),
     }
 }
@@ -338,10 +354,11 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
 
 /// Search and optional filters stay above scrolling rows, on the pane's surface.
 pub(crate) fn list_tools() -> View {
-    view()
-        .px(GUTTER)
-        .gap_2()
-        .pb_2()
+    let tools = view().px(GUTTER).gap_2().pb_2();
+    if in_phone_shell() {
+        return tools.gap_2p5();
+    }
+    tools
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
 }
@@ -349,9 +366,11 @@ pub(crate) fn list_tools() -> View {
 /// A band at a column's foot, a hairline over it, holding one centered
 /// command that reaches past what the column shows (loading more of a list).
 pub(crate) fn foot_bar(command: impl IntoElement) -> View {
+    let room = foot_room();
     view()
         .items_center()
-        .py_1p5()
+        .pt_1p5()
+        .pb(move || room() + px(6.0))
         .border_t(HAIRLINE)
         .border_color(move || theme().border)
         .child(command)

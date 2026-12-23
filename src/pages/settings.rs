@@ -1,7 +1,7 @@
 //! The settings: the accounts and the appearance. A tab of the workbench on
 //! the desktops, sections down its sidebar as an editor's settings are; on
-//! phones and tablets a page over the sidebar or the welcome listing the
-//! sections, each opening its own page over that list.
+//! phones one of the app's places, on tablets and over the welcome a page,
+//! listing the sections, each opening its own page over that list.
 
 use nsh_core::prelude::*;
 
@@ -110,8 +110,8 @@ fn settings_tab_view() -> impl IntoElement {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum MobileOver {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MobileOver {
     Settings,
     SettingsSection,
     Contacts,
@@ -121,7 +121,7 @@ enum MobileOver {
 }
 
 /// Where the pages over the mail (or the welcome) show off the desktops:
-/// pushed onto the compact sidebar's or welcome's own stack, or in a plain
+/// in the phone's shell or pushed onto the welcome's own stack, or in a plain
 /// overlay over the whole window where a tablet has the room. The place
 /// follows the window's size class while a page is open.
 #[derive(Clone, Copy)]
@@ -162,14 +162,14 @@ pub(crate) fn provide_over_pages() -> OverPages {
         wide: computed(move || open().then(ui::is_regular_mobile)),
     };
     provide_context(over);
-    // Narrowing to compact moves the open pages onto the sidebar's stack:
-    // the sidebar column has to show for them to appear.
+    // Narrowing to compact moves the open pages into the phone's shell: no
+    // message or drawer may cover them there.
     let compact = stored(untracked(ui::is_compact));
     effect(move || {
         let now_compact = ui::is_compact();
         let was_compact = compact.replace(now_compact);
         if now_compact && !was_compact && open() {
-            nav.show_mailboxes();
+            nav.show_message_list();
         }
     });
     // A workspace whose extension goes away takes its page with it, as its
@@ -212,7 +212,7 @@ pub(crate) fn provide_over_pages() -> OverPages {
 
 /// The pages over the mail, bottom first. Where they cover the whole window
 /// a contact's card shows beside the contacts, not over them.
-fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> Vec<MobileOver> {
+pub(super) fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> Vec<MobileOver> {
     let mut stack = Vec::new();
     if book.open.get() {
         stack.push(MobileOver::Contacts);
@@ -244,7 +244,7 @@ fn attachment_back(nav: Nav) {
 }
 
 /// Closes the page on top of the others.
-fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver) {
+pub(super) fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver) {
     match item {
         MobileOver::Contacts => book.close(),
         MobileOver::ContactDetail => book.selected.set(None),
@@ -255,24 +255,47 @@ fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver) {
     }
 }
 
+/// Which card of [`settings_home`] a section's row is on: how mail comes in
+/// and is sorted, how the app looks and speaks, what protects and keeps the
+/// mail, and what extensions add.
+fn settings_card(section: SettingsSection) -> usize {
+    match section {
+        SettingsSection::Accounts | SettingsSection::Rules | SettingsSection::Triage => 0,
+        SettingsSection::General
+        | SettingsSection::Appearance
+        | SettingsSection::Notifications
+        | SettingsSection::Translation => 1,
+        SettingsSection::Security | SettingsSection::Network | SettingsSection::Data => 2,
+        SettingsSection::Extension(_) => 3,
+    }
+}
+
 /// The settings' page off the desktops: a row per section, each opening
-/// the section's own page.
-fn settings_home(nav: Nav, extensions: Extensions) -> impl IntoElement {
-    ui::group(dynamic(move || {
-        let entries = section_entries(extensions);
-        let mut rows = Vec::with_capacity(entries.len() * 2);
-        for (index, (section, glyph, label)) in entries.into_iter().enumerate() {
-            if index > 0 {
-                rows.push(ui::row_divider().into_element());
+/// the section's own page, related ones on one card.
+pub(super) fn settings_home(nav: Nav, extensions: Extensions) -> impl IntoElement {
+    dynamic(move || {
+        let mut entries = section_entries(extensions);
+        entries.sort_by_key(|(section, ..)| settings_card(*section));
+        let mut cards: Vec<(usize, Vec<AnyElement>)> = Vec::new();
+        for (section, glyph, label) in entries {
+            let card = settings_card(section);
+            let row = ui::nav_row(glyph, move || label.resolve())
+                .on_press(move || nav.open_settings(section))
+                .into_element();
+            match cards.last_mut() {
+                Some((last, rows)) if *last == card => {
+                    rows.push(ui::row_divider().into_element());
+                    rows.push(row);
+                }
+                _ => cards.push((card, vec![row])),
             }
-            rows.push(
-                ui::nav_row(glyph, move || label.resolve())
-                    .on_press(move || nav.open_settings(section))
-                    .into_element(),
-            );
         }
-        view().children(rows)
-    }))
+        view().gap_4().children(
+            cards
+                .into_iter()
+                .map(|(_, rows)| ui::group(view().children(rows))),
+        )
+    })
 }
 
 /// A section's page title off the desktops (tracked).
@@ -299,7 +322,7 @@ fn workspace_content(extensions: Extensions, id: ExtensionId) -> AnyElement {
     .into_element()
 }
 
-fn mobile_attachments(nav: Nav) -> impl IntoElement {
+pub(super) fn mobile_attachments(nav: Nav) -> impl IntoElement {
     provide_surface_shown(move || {
         nav.attachment_page_open()
             && !nav.settings_page_open()
@@ -309,8 +332,8 @@ fn mobile_attachments(nav: Nav) -> impl IntoElement {
     super::attachment_center_with_picker(nav)
 }
 
-/// The compact pages pushed onto the sidebar's or the welcome's own
-/// navigation stack, bottom first: the settings, the contacts and a
+/// The compact pages pushed onto the welcome's (or a standalone sidebar's)
+/// own navigation stack, bottom first: the settings, the contacts and a
 /// contact's card, and extension workspaces. Empty where the regular
 /// overlay shows.
 pub(crate) fn compact_over_pages() -> AnyElement {
@@ -325,42 +348,52 @@ pub(crate) fn compact_over_pages() -> AnyElement {
     each(
         move || items.get(),
         |item: &MobileOver| *item,
-        move |item, _| match item.get_untracked() {
-            MobileOver::Contacts => ui::page(tr("contacts.title"))
-                .back(move || book.close())
-                .fill(super::contacts::contacts_surface())
-                .on_dismiss(move || book.close()),
-            MobileOver::ContactDetail => ui::page(tr("book.detail"))
-                .back(move || book.selected.set(None))
-                .fill(super::contacts::mobile_detail(book))
-                .on_dismiss(move || book.selected.set(None)),
-            MobileOver::Attachments => ui::page(tr("attachments.title"))
-                .back(move || attachment_back(nav))
-                .fill(mobile_attachments(nav))
-                .pop_on_back(move || !nav.attachment_selecting.get())
-                .on_back_press(move || nav.attachment_selecting.set(false))
-                .on_dismiss(move || nav.close_attachment_page()),
-            MobileOver::Settings => ui::page(tr("settings.title"))
-                .back(move || nav.close_settings_page())
-                .fill(ui::reading_column(settings_home(nav, extensions)))
-                .on_dismiss(move || nav.close_settings_page()),
-            MobileOver::SettingsSection => ui::page(section_title(nav, extensions))
-                .back(move || nav.close_settings_section_page())
-                .fill(ui::reading_column(section_body(nav, extensions, false)))
-                .pop_on_back(move || !nav.settings_guarded())
-                .on_back_press(move || {
-                    if nav.settings_guarded() {
-                        nav.close_settings_section_page();
-                    }
-                })
-                .on_dismiss(move || nav.close_settings_section_page()),
-            MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
-                .back(move || nav.close_extension_page())
-                .fill(ui::reading_column(workspace_content(extensions, id)))
-                .on_dismiss(move || nav.close_extension_page()),
-        },
+        move |item, _| compact_page(item.get_untracked(), nav, book, extensions),
     )
     .into_element()
+}
+
+/// `item` as a page of a navigation stack, under the system's header.
+pub(super) fn compact_page(
+    item: MobileOver,
+    nav: Nav,
+    book: super::contacts::Book,
+    extensions: Extensions,
+) -> nsh_core::element::NavPage {
+    match item {
+        MobileOver::Contacts => ui::page(tr("contacts.title"))
+            .back(move || book.close())
+            .fill(super::contacts::contacts_surface())
+            .on_dismiss(move || book.close()),
+        MobileOver::ContactDetail => ui::page(tr("book.detail"))
+            .back(move || book.selected.set(None))
+            .fill(super::contacts::mobile_detail(book))
+            .on_dismiss(move || book.selected.set(None)),
+        MobileOver::Attachments => ui::page(tr("attachments.title"))
+            .back(move || attachment_back(nav))
+            .fill(mobile_attachments(nav))
+            .pop_on_back(move || !nav.attachment_selecting.get())
+            .on_back_press(move || nav.attachment_selecting.set(false))
+            .on_dismiss(move || nav.close_attachment_page()),
+        MobileOver::Settings => ui::page(tr("settings.title"))
+            .back(move || nav.close_settings_page())
+            .fill(ui::reading_column(settings_home(nav, extensions)))
+            .on_dismiss(move || nav.close_settings_page()),
+        MobileOver::SettingsSection => ui::page(section_title(nav, extensions))
+            .back(move || nav.close_settings_section_page())
+            .fill(ui::reading_column(section_body(nav, extensions, false)))
+            .pop_on_back(move || !nav.settings_guarded())
+            .on_back_press(move || {
+                if nav.settings_guarded() {
+                    nav.close_settings_section_page();
+                }
+            })
+            .on_dismiss(move || nav.close_settings_section_page()),
+        MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
+            .back(move || nav.close_extension_page())
+            .fill(ui::reading_column(workspace_content(extensions, id)))
+            .on_dismiss(move || nav.close_extension_page()),
+    }
 }
 
 /// One page of the regular-width overlay: its custom header and Back over
@@ -415,30 +448,33 @@ pub(crate) fn over_pages() -> impl IntoElement {
     let notifications = crate::store::use_store().notifications();
     let modal_owns_input =
         move || nav.modal_owns_keyboard() || book.editing() || notifications.open_dialogs() > 0;
+    // Going back closes the overlay and a standalone page here. A compact
+    // page goes with its own stack: a listener would keep VoiceOver's escape
+    // from it, which iOS gives the stack only while nothing listens.
+    let takes_back =
+        computed(move || nav.standalone_page().is_some() || showing.get() && over.covering());
+    let back = when(
+        move || takes_back.get() && !modal_owns_input(),
+        move || {
+            on_back_press(move || {
+                untracked(|| {
+                    if modal_owns_input() {
+                        return;
+                    }
+                    if let Some(key) = nav.standalone_page() {
+                        nav.close_mail_page(key);
+                    } else if let Some(top) = items.with(|stack| stack.last().copied()) {
+                        close_over(nav, book, top);
+                    }
+                });
+                true
+            });
+            view()
+        },
+    );
     let keys = when(
         move || showing.get() && !modal_owns_input(),
         move || {
-            // Android's back pops a compact page's own stack; the overlay
-            // and a standalone page close here. A modal takes it first.
-            on_back_press(move || {
-                if untracked(modal_owns_input) {
-                    return true;
-                }
-                if let Some(key) = untracked(|| nav.standalone_page()) {
-                    untracked(|| nav.close_mail_page(key));
-                    return true;
-                }
-                if untracked(|| !over.covering()) {
-                    return false;
-                }
-                match items.with_untracked(|stack| stack.last().copied()) {
-                    Some(top) => {
-                        untracked(|| close_over(nav, book, top));
-                        true
-                    }
-                    None => false,
-                }
-            });
             // Escape closes the page on top while it is visible; a modal
             // owns Escape, and a page from the mail over the stack closes
             // like Android's back does.
@@ -486,6 +522,7 @@ pub(crate) fn over_pages() -> impl IntoElement {
             move || over.wide.get() != Some(true),
             |style| style.pointer_events(PointerEvents::None),
         )
+        .child(back)
         .child(keys)
         .child(list)
 }

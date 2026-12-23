@@ -886,9 +886,7 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     let full = config.viewport;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
-    app.wait_for("role:button[Settings]").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Data]").unwrap();
     app.wait_for(RESTORE_FROM).unwrap();
     assert!(!app.screen().matches(BACK_UP).unwrap());

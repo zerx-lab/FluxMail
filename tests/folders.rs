@@ -60,13 +60,16 @@ fn phone(dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-/// Back from the inbox list the app opens on to the mailbox sidebar.
+/// Opens the drawer of mailboxes over the inbox list the app opens on.
 fn to_sidebar(app: &mut Headless) -> Result<(), String> {
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
+    app.press(MAILBOXES)?;
     app.wait_for("id:pane-sidebar >> role:tab[Inbox]")?;
     Ok(())
 }
+
+/// Opens a phone's drawer of mailboxes.
+const MAILBOXES: &str = "role:button[Mailboxes]";
 
 fn storage(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
@@ -388,7 +391,7 @@ fn desktop_sidebar_tracks_only_the_selected_account_across_updates() {
 }
 
 #[test]
-fn phone_multi_account_sidebar_keeps_every_account_open() {
+fn a_phones_drawer_lists_the_folders_of_the_account_chosen() {
     const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
     const RECEIPTS: &str = "id:pane-sidebar >> text:Receipts";
 
@@ -402,17 +405,21 @@ fn phone_multi_account_sidebar_keeps_every_account_open() {
     }
     let mut app = phone(dir.path());
     to_sidebar(&mut app).unwrap();
+    app.press("role:button[ada@example.org]").unwrap();
     app.wait_for(PROJECTS).unwrap();
+    assert!(!app.screen().matches(RECEIPTS).unwrap());
+    app.press("role:button[grace@example.org]").unwrap();
     app.wait_for(RECEIPTS).unwrap();
+    assert!(!app.screen().matches(PROJECTS).unwrap());
 }
 
-/// A phone has no account menu: the unified places stay in the sidebar
-/// while an account's folder shows, the way back to every account's mail.
+/// The drawer's accounts lead from one account's folder back to every
+/// account's mail.
 #[test]
 fn a_phone_goes_back_from_an_account_folder_to_every_accounts_mail() {
     const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
     const INBOX: &str = "id:pane-sidebar >> role:tab[Inbox]";
-    const BACK: &str = "role:button[Back] >> nth=0";
+    const ALL: &str = "role:button[All accounts]";
 
     let dir = tempdir().unwrap();
     {
@@ -422,21 +429,20 @@ fn a_phone_goes_back_from_an_account_folder_to_every_accounts_mail() {
     }
     let mut app = phone(dir.path());
     to_sidebar(&mut app).unwrap();
-    app.wait_for(PROJECTS).unwrap();
     assert!(app.screen().selected(INBOX).unwrap());
+    app.press("role:button[ada@example.org]").unwrap();
+    app.wait_for(PROJECTS).unwrap();
+    assert!(!app.screen().matches(INBOX).unwrap());
 
     app.press(PROJECTS).unwrap();
     app.wait_for_gone(PROJECTS, GONE).unwrap();
-    app.press(BACK).unwrap();
+    app.press(MAILBOXES).unwrap();
     app.wait_for(PROJECTS).unwrap();
-    assert!(app.screen().matches(INBOX).unwrap());
-    assert!(!app.screen().selected(INBOX).unwrap());
 
-    app.press(INBOX).unwrap();
-    app.wait_for_gone(PROJECTS, GONE).unwrap();
-    app.press(BACK).unwrap();
-    app.wait_for(PROJECTS).unwrap();
+    app.press(ALL).unwrap();
+    app.wait_for(INBOX).unwrap();
     assert!(app.screen().selected(INBOX).unwrap());
+    assert!(!app.screen().matches(PROJECTS).unwrap());
 }
 
 #[test]
@@ -1108,6 +1114,7 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
     let mut app = phone_with_root(dir.path(), root);
     to_sidebar(&mut app)?;
 
+    app.press("role:button[ada@example.org]")?;
     app.wait_for(PROJECTS)?;
     app.press(PROJECTS)?;
     app.wait_for_gone(PROJECTS, GONE)?;
@@ -1122,8 +1129,7 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
     app.wait_for("role:button[Appearance]")?;
     app.back()?;
     app.wait_for_gone("role:button[Appearance]", GONE)?;
-    app.wait_for_gone(LIST, GONE)?;
-    app.wait_for(PROJECTS)?;
+    app.wait_for(LIST)?;
 
     app.press_key("Control+k")?;
     app.wait_for(PALETTE)?;
@@ -1132,7 +1138,7 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
     app.wait_for("No contacts yet")?;
     app.back()?;
     app.wait_for_gone("No contacts yet", GONE)?;
-    app.wait_for(PROJECTS)?;
+    app.wait_for(LIST)?;
 
     app.press_key("Control+k")?;
     app.wait_for(PALETTE)?;
@@ -1143,9 +1149,8 @@ fn a_phone_opens_pages_over_the_list_and_returns_to_it() -> Result<(), String> {
 }
 
 fn open_standalone_correspondence(app: &mut Headless) -> Result<(), String> {
-    to_sidebar(app)?;
-    app.wait_for("role:button[Contacts]")?;
-    app.press("role:button[Contacts]")?;
+    app.wait_for("label:Search mail")?;
+    app.press("role:tab[Contacts]")?;
     app.wait_for("role:button[Friend friend1@example.org]")?;
     app.press("role:button[Friend friend1@example.org]")?;
     app.wait_for("role:button[View all]")?;
@@ -1189,8 +1194,7 @@ fn escape_with_a_mobile_composer_over_settings_closes_only_the_composer() -> Res
     let dir = tempdir().unwrap();
     seed_configured_phone_account(dir.path());
     let mut app = phone(dir.path());
-    to_sidebar(&mut app)?;
-    app.wait_for("role:button[Settings]")?;
+    app.wait_for("label:Search mail")?;
     app.press_key("Control+,")?;
     app.wait_for("Your accounts")?;
     app.press_key("Control+n")?;
@@ -1286,8 +1290,7 @@ fn a_phone_switches_back_to_a_held_composer_after_opening_a_new_one() -> Result<
     let dir = tempdir().unwrap();
     seed_configured_phone_account(dir.path());
     let mut app = phone(dir.path());
-    to_sidebar(&mut app)?;
-    app.wait_for("role:button[Settings]")?;
+    app.wait_for("label:Search mail")?;
     app.press_key("Control+n")?;
     app.wait_for(SUBJECT)?;
     app.type_text(SUBJECT, FIRST)?;

@@ -1375,7 +1375,7 @@ fn attachment_center_does_not_match_search_terms_across_siblings() -> Result<(),
 }
 
 #[test]
-fn attachment_center_on_phone_previews_siblings_and_returns_to_the_sidebar() -> Result<(), String> {
+fn attachment_center_on_phone_previews_siblings_and_returns_to_the_mail() -> Result<(), String> {
     let dir = tempdir().unwrap();
     message_with_files(
         dir.path(),
@@ -1387,9 +1387,7 @@ fn attachment_center_on_phone_previews_siblings_and_returns_to_the_sidebar() -> 
     config.environment.os = Os::Android;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
-    app.wait_for("role:button[Attachment Center]")?;
-    app.press("role:button[Attachment Center]")?;
+    app.press("role:tab[Attachments]")?;
     app.wait_for("role:button[Preview star.txt]")?;
     if app.screen().matches("id:attachment-select-all")? {
         return Err("Phone must not show desktop bulk controls".into());
@@ -1404,7 +1402,7 @@ fn attachment_center_on_phone_previews_siblings_and_returns_to_the_sidebar() -> 
     app.back()?;
     app.wait_for("id:attachment-center")?;
     app.back()?;
-    app.wait_for("role:tab[Inbox]")?;
+    app.wait_for("label:Search mail")?;
     Ok(())
 }
 

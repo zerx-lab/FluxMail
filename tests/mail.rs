@@ -59,13 +59,18 @@ fn phone(data_dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-/// Back from the inbox list the app opens on to the mailbox sidebar.
+/// Opens the drawer of mailboxes over the inbox list the app opens on.
 fn to_sidebar(app: &mut Headless) -> Result<(), String> {
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
+    app.press(MAILBOXES)?;
     app.wait_for(INBOX)?;
     Ok(())
 }
+
+/// Opens a phone's drawer of mailboxes.
+const MAILBOXES: &str = "role:button[Mailboxes]";
+/// The settings along a phone's foot.
+const SETTINGS_TAB: &str = "role:tab[Settings]";
 
 /// The app on an Android tablet held sideways, with room for its columns.
 fn tablet(data_dir: &Path) -> Headless {
@@ -786,12 +791,11 @@ fn oversized_drag_and_window_resize_keep_both_center_columns_usable() {
 }
 
 #[test]
-fn a_phone_shows_one_column_and_the_way_back() {
+fn a_phone_shows_the_list_and_its_mailboxes_in_a_drawer() {
     let dir = tempdir().unwrap();
     add_first_account(dir.path());
     let mut app = phone(dir.path());
-    // One column at a time: the unified inbox list opens, the sidebar a
-    // back away.
+    // The unified inbox list opens, the mailboxes in a drawer over it.
     app.wait_for("label:Search mail").unwrap();
     app.wait_for("No messages").unwrap();
     assert!(!app.screen().matches(INBOX).unwrap());
@@ -799,30 +803,30 @@ fn a_phone_shows_one_column_and_the_way_back() {
     assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
     assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
 
-    app.press("role:button[Back] >> nth=0").unwrap();
+    app.press(MAILBOXES).unwrap();
     app.wait_for(INBOX).unwrap();
-    assert!(!app.screen().shows("No messages"));
 
     app.press(SENT).unwrap();
 
     app.wait_for("Messages you send show up here.").unwrap();
     app.wait_for_gone(SENT, GONE).unwrap();
 
-    app.press("role:button[Back] >> nth=0").unwrap();
-
+    app.press(MAILBOXES).unwrap();
     app.wait_for(SENT).unwrap();
-    app.wait_for_gone("Messages you send show up here.", GONE)
-        .unwrap();
+    assert!(app.screen().selected(SENT).unwrap());
+    app.back().unwrap();
+    app.wait_for_gone(SENT, GONE).unwrap();
+    assert!(app.screen().shows("Messages you send show up here."));
 }
 
 #[test]
-fn a_phone_opens_the_settings_over_the_sidebar() {
+fn a_phone_opens_the_settings_from_their_tab() {
     let dir = tempdir().unwrap();
     add_first_account(dir.path());
     let mut app = phone(dir.path());
-    to_sidebar(&mut app).unwrap();
+    app.wait_for("label:Search mail").unwrap();
 
-    app.press(SETTINGS).unwrap();
+    app.press(SETTINGS_TAB).unwrap();
 
     // The sections first, each opening its own page.
     app.wait_for("role:button[Accounts]").unwrap();
@@ -835,7 +839,7 @@ fn a_phone_opens_the_settings_over_the_sidebar() {
     app.wait_for("role:button[Accounts]").unwrap();
     app.back().unwrap();
     app.wait_for_gone("role:button[Accounts]", GONE).unwrap();
-    app.wait_for(INBOX).unwrap();
+    app.wait_for("label:Search mail").unwrap();
 }
 
 #[test]
@@ -1178,8 +1182,8 @@ mod over_page_regressions {
         let dir = tempdir().unwrap();
         add_first_account(dir.path());
         let mut app = phone(dir.path());
-        to_sidebar(&mut app)?;
-        app.press(SETTINGS)?;
+        app.wait_for(LIST)?;
+        app.press(SETTINGS_TAB)?;
         app.wait_for("role:button[Accounts]")?;
         app.set_viewport(Size::new(px(1024.0), px(768.0)))?;
         app.wait_until(
@@ -1224,10 +1228,16 @@ mod over_page_regressions {
         app.back().unwrap();
         app.wait_for(LIST).unwrap();
         app.wait_for_gone(READER, GONE).unwrap();
-        app.back().unwrap();
+        app.press(MAILBOXES).unwrap();
         app.wait_for(INBOX).unwrap();
-        app.wait_for_gone(LIST, GONE).unwrap();
-        // Nothing listens on the sidebar: the system leaves the app.
+        app.back().unwrap();
+        app.wait_for_gone(INBOX, GONE).unwrap();
+        app.press("role:tab[Contacts]").unwrap();
+        app.wait_for("No contacts yet").unwrap();
+        app.back().unwrap();
+        app.wait_for_gone("No contacts yet", GONE).unwrap();
+        app.wait_for(LIST).unwrap();
+        // Nothing listens on the mail: the system leaves the app.
         assert!(app.back().is_err());
     }
 
@@ -1237,7 +1247,8 @@ mod over_page_regressions {
         let mut app = phone_with_mail(dir.path())?;
         app.press(FIRST)?;
         app.wait_for(READER)?;
-        app.press("role:button[View message source]")?;
+        app.press("role:button[More reading options]")?;
+        app.press("role:menuitem[View message source]")?;
         app.wait_for("role:button[Copy source]")?;
 
         app.back()?;
@@ -1296,16 +1307,17 @@ mod over_page_regressions {
     }
 
     #[test]
-    fn a_sync_notice_leaves_the_phone_sidebars_footer_in_reach() {
+    fn a_sync_notice_leaves_a_phones_foot_in_reach() {
         let dir = tempdir().unwrap();
         let mut app = phone_with_mail(dir.path()).unwrap();
-        to_sidebar(&mut app).unwrap();
         app.wait_for("role:button[Dismiss notification]").unwrap();
         let notice = bounds(app.screen(), "role:button[Dismiss notification]");
-        let contacts = bounds(app.screen(), "role:button[Contacts]");
+        let compose = bounds(app.screen(), "role:button[New message…]");
+        let contacts = bounds(app.screen(), "role:tab[Contacts]");
+        assert!(notice.bottom() <= compose.top(), "{notice:?} {compose:?}");
         assert!(notice.bottom() <= contacts.top(), "{notice:?} {contacts:?}");
         // A covered button refuses the press.
-        app.press(SETTINGS).unwrap();
+        app.press(SETTINGS_TAB).unwrap();
         app.wait_for("role:button[Accounts]").unwrap();
     }
 
@@ -1327,8 +1339,8 @@ mod over_page_regressions {
         const REPLY: &str = "label:Reply message";
         let dir = tempdir().unwrap();
         let mut app = phone_with_mail(dir.path()).unwrap();
-        to_sidebar(&mut app).unwrap();
-        app.press(SETTINGS).unwrap();
+        app.wait_for(LIST).unwrap();
+        app.press(SETTINGS_TAB).unwrap();
         app.press("role:button[Mail rules]").unwrap();
         app.wait_for(REPLY).unwrap();
         app.type_text(REPLY, "Back Friday.").unwrap();

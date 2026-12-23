@@ -9,8 +9,8 @@
 //! the app keeps those and the desktop mail layout ([`ColumnLayout`]).
 //!
 //! Elsewhere they are `nsh_base`'s split view: iOS's
-//! `UISplitViewController`, and one column at a time where the room is
-//! compact (a phone), the app saying which shows.
+//! `UISplitViewController`, and its like on an Android tablet. Where one
+//! column fits (a phone) the mail has its own shell instead.
 
 use std::time::Duration;
 
@@ -27,7 +27,6 @@ use nsh_core::{
 
 use super::{
     motion::{BASE_MS, settle},
-    pane::ShownColumn,
     tokens::{HAIRLINE, LIST_WIDTH, SIDEBAR_WIDTH},
 };
 use crate::store::{ColumnLayout, ColumnWidths};
@@ -46,25 +45,21 @@ const LIST_MIN_WIDTH: Points = px(248.0);
 const DETAIL_MIN_WIDTH: Points = px(292.0);
 
 /// Platform split view on mobile: the platform owns how the columns
-/// present themselves, and the page follows its visibility changes. The
-/// columns are built under the [`ShownColumn`] their panes read.
-pub(crate) fn compact_columns(
+/// present themselves, and the page follows its visibility changes.
+pub(crate) fn tablet_columns(
     visibility: impl Fn() -> ColumnVisibility + 'static,
     on_visibility_change: impl Fn(ColumnVisibility) + 'static,
     sidebar: impl FnOnce() -> AnyElement,
     list: impl FnOnce() -> AnyElement,
     detail: impl FnOnce() -> AnyElement,
 ) -> AnyElement {
-    let visibility = computed(visibility);
-    provide_context(ShownColumn(visibility));
-    let (sidebar, list, detail) = (sidebar(), list(), detail());
     split_view()
         .flex_1()
-        .column_visibility(move || Some(visibility.get()))
+        .column_visibility(move || Some(visibility()))
         .on_column_visibility_change(move |next: &ColumnVisibility| on_visibility_change(*next))
-        .sidebar(sidebar)
-        .content(list)
-        .detail(detail)
+        .sidebar(sidebar())
+        .content(list())
+        .detail(detail())
         .into_element()
 }
 

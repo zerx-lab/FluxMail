@@ -434,8 +434,7 @@ fn phone_back_exits_selection_and_compose_with_selection_starts_without_recipien
         &[("chart.txt", "North chart")],
     );
     let mut app = start(dir.path(), true);
-    click(&mut app, "role:button[Back] >> nth=0");
-    click(&mut app, "role:button[Attachment Center]");
+    click(&mut app, "role:tab[Attachments]");
     click(&mut app, "id:attachment-filters");
     app.wait_for("id:attachment-filter-apply").unwrap();
     app.press_key("escape").unwrap();

@@ -6,28 +6,36 @@ use nsh_core::prelude::*;
 use super::{Action, Controls, Cursor, Direction, Filters, Kind, Period, choices, count_label};
 use crate::i18n::tr;
 use crate::ui::button::sized_icon_button;
+use crate::ui::field::touch_search_frame;
 use crate::ui::kbd::kbd;
 use crate::ui::tokens::{RING_WIDTH, control_height};
 use crate::ui::tooltip::tip;
 use crate::ui::{ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, Variant, icon, sized_button};
+use crate::ui::{FilterTab, filter_bar};
 
 fn search_box(filters: Signal<Filters>, search: ElementRef) -> View {
     let label = tr("attachments.search");
-    view()
+    let frame = view()
         .flex_1()
         .min_w(px(0.0))
-        .when(is_desktop(), |v| v.max_w(px(420.0)))
         .flex_row()
         .items_center()
         .gap_2()
-        .min_h(control_height())
-        .ps_2p5()
-        .pe_1()
-        .rounded(move || theme().radius)
-        .bg(move || theme().card)
-        .border(HAIRLINE)
-        .border_color(move || theme().input)
-        .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .min_h(control_height());
+    let frame = if is_desktop() {
+        frame
+            .max_w(px(420.0))
+            .ps_2p5()
+            .pe_1()
+            .rounded(move || theme().radius)
+            .bg(move || theme().card)
+            .border(HAIRLINE)
+            .border_color(move || theme().input)
+            .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+    } else {
+        touch_search_frame(frame)
+    };
+    frame
         .child(icon(Icon::Search, IconSize::Md).text_color(move || theme().muted_foreground))
         .child(
             input()
@@ -68,32 +76,48 @@ pub(crate) fn toolbar(
     controls: Controls,
 ) -> impl IntoElement {
     let desktop = is_desktop();
-    let kinds = view().flex_row().items_center().gap_1().children(
-        [
-            (Kind::All, "attachments.all"),
-            (Kind::Document, "attachments.documents"),
-            (Kind::Image, "attachments.images"),
-            (Kind::Archive, "attachments.archives"),
-            (Kind::Other, "attachments.other"),
-        ]
-        .into_iter()
-        .map(move |(kind, key)| {
-            let active = move || filters.with(|f| f.kind == kind);
-            sized_button(Variant::Ghost, ButtonSize::Sm, tr(key))
-                .px_2()
-                .selected(active)
-                .style_when(active, |s| s.bg(move || theme().sidebar_accent))
-                .on_press(move || filters.update(|f| f.kind = kind))
-        }),
-    );
+    let kinds = [
+        (Kind::All, "attachments.all"),
+        (Kind::Document, "attachments.documents"),
+        (Kind::Image, "attachments.images"),
+        (Kind::Archive, "attachments.archives"),
+        (Kind::Other, "attachments.other"),
+    ];
     let kinds = if desktop {
-        kinds.into_element()
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .children(kinds.into_iter().map(move |(kind, key)| {
+                let active = move || filters.with(|f| f.kind == kind);
+                sized_button(Variant::Ghost, ButtonSize::Sm, tr(key))
+                    .px_2()
+                    .selected(active)
+                    .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+                    .on_press(move || filters.update(|f| f.kind = kind))
+            }))
+            .into_element()
     } else {
+        let chips = kinds.into_iter().map(|(value, label)| FilterTab {
+            value,
+            label,
+            count: None,
+        });
         scroll()
             .horizontal()
             .w_full()
             .h(control_height())
-            .child(kinds)
+            .child(
+                view()
+                    .min_h(control_height())
+                    .justify_center()
+                    .child(filter_bar(
+                        chips.collect(),
+                        ButtonSize::Md,
+                        move || filters.with(|f| f.kind),
+                        move |kind| filters.update(|f| f.kind = kind),
+                    )),
+            )
             .into_element()
     };
     let count_text = move || {

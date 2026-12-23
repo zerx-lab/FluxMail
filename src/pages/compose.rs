@@ -1257,14 +1257,14 @@ fn compose_surface(
                 match session.prepared.get() {
                     None => view()
                         .flex_1()
-                        .bg(move || nsh_base::theme().background)
+                        .bg(ui::writing_surface)
                         .items_center()
                         .justify_center()
                         .child(ui::loading_state("compose.loading"))
                         .into_element(),
                     Some(Err(PrepareError::Recipients(issue))) => view()
                         .flex_1()
-                        .bg(move || nsh_base::theme().background)
+                        .bg(ui::writing_surface)
                         .items_center()
                         .justify_center()
                         .child(ui::inline_error(move || issue.text()))
@@ -1273,7 +1273,7 @@ fn compose_surface(
                         let retry_session = session.clone();
                         view()
                             .flex_1()
-                            .bg(move || nsh_base::theme().background)
+                            .bg(ui::writing_surface)
                             .items_center()
                             .justify_center()
                             .child(ui::retry_state("compose.load_failed", move || {
@@ -1311,7 +1311,7 @@ fn compose_surface(
                                 }
                                 None => view()
                                     .flex_1()
-                                    .bg(move || nsh_base::theme().background)
+                                    .bg(ui::writing_surface)
                                     .items_center()
                                     .justify_center()
                                     .child(ui::empty_state(
@@ -1803,7 +1803,7 @@ fn compose_editor_body(
             .py_2()
             .border_b(px(1.0))
             .border_color(move || nsh_base::theme().border)
-            .bg(move || nsh_base::theme().background)
+            .bg(ui::writing_surface)
     };
 
     let wide_send = send_button.clone();
@@ -2497,7 +2497,7 @@ fn compose_editor_body(
     view()
         .flex_1()
         .min_h(px(0.0))
-        .bg(move || nsh_base::theme().background)
+        .bg(ui::writing_surface)
         .child(layout)
         .child(schedule_dialog)
         .child(template_dialog)

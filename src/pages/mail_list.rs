@@ -982,6 +982,29 @@ impl MailList {
         self.layout.is_some_and(ColumnLayout::mail_list_only)
     }
 
+    /// Whether the person is picking messages (tracked).
+    pub(super) fn picking(self) -> bool {
+        self.batch.active.get()
+    }
+
+    /// Whether the list shows what a search found (tracked).
+    pub(super) fn searching(self) -> bool {
+        self.search.with(Option::is_some)
+    }
+
+    /// One step back within the list: out of picking messages, else out of
+    /// the search.
+    pub(super) fn step_back(self) {
+        if self.batch.active.get_untracked() {
+            self.batch.clear();
+        } else {
+            batch(|| {
+                self.draft.set(String::new());
+                self.set_search(None);
+            });
+        }
+    }
+
     /// Back from the list to the mailboxes; picked rows are let go.
     pub(super) fn back_to_mailboxes(self, nav: Nav) {
         batch(|| {
@@ -1340,62 +1363,135 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         })
     };
     let compact = untracked(|| list.mail_list_only());
+    let phone = ui::phone::in_phone_shell();
     let prefs = use_preferences();
     let reviewing = signal(false);
     let pane = Owner::current();
-    // Keep the same command spacing and wrap behavior as the reader.
-    let actions = ui::reader::toolbar_group()
-        .flex_wrap()
-        .justify_end()
-        .min_w(px(0.0))
-        .flex_shrink(1.0)
-        .child(batch::select_button(list))
-        .child(groups::layout_menu(list, prefs))
-        .child(list.layout.map(|layout| {
-            let (glyph, label) = if compact {
-                (Icon::PanelLeft, "mail.layout_split")
-            } else {
-                (Icon::List, "mail.layout_list")
-            };
-            ui::header_button(glyph, label, || false).on_press(move || {
-                batch(|| {
-                    list.batch.clear();
-                    list.set_selection(None);
-                    layout.set_mail_list_only(!compact);
-                });
-            })
-        }))
-        .child(
-            ui::header_button(Icon::MailCheck, "mail.mark_all_read", || false)
-                .disabled(move || !can_mark_read())
-                .on_press(move || {
-                    if let Some(scope) = untracked(read_scope) {
-                        super::mark_all_read(store, vec![scope]);
-                    }
-                }),
-        )
-        .child(
-            ui::header_button(Icon::Refresh, "mail.refresh", refreshing)
-                .disabled(move || refreshing() || !can_send())
-                .on_press(refresh),
-        )
-        .child((!is_desktop()).then(|| {
-            ui::header_button(Icon::Outbox, "mail.outbox", || false)
-                .on_press(move || outbox.set(true))
-        }))
-        // The desktops write from the sidebar and the rail.
-        .child((!is_desktop()).then(|| {
-            ui::header_button(Icon::Compose, "mail.compose", || false)
-                .disabled(move || !can_send())
-                .on_press(move || nav.open_compose(ComposeRequest::New))
-        }))
-        .child(
-            extensions.render_slot_with(SlotId::MailboxActions, move || MailboxContext {
-                mailbox: SharedString::from(nav.mailbox().key()),
-                folder_id: nav.folder(store).map(MailboxId::get),
-                account_id: list.account.get().map(AccountId::get),
-            }),
+    let mark_read = move || {
+        if let Some(scope) = untracked(read_scope) {
+            super::mark_all_read(store, vec![scope]);
+        }
+    };
+    let extension_actions =
+        extensions.render_slot_with(SlotId::MailboxActions, move || MailboxContext {
+            mailbox: SharedString::from(nav.mailbox().key()),
+            folder_id: nav.folder(store).map(MailboxId::get),
+            account_id: list.account.get().map(AccountId::get),
+        });
+    let title = move || {
+        if let Some(view) = nav.gmail_view() {
+            return nsh_core::t!(crate::nav::gmail_view_label(view));
+        }
+        list.folder.with(|folder| {
+            folder.as_ref().map_or_else(
+                || match nav.mailbox() {
+                    Mailbox::Tag(id) => store
+                        .tag(id)
+                        .map(|tag| tag.name)
+                        .unwrap_or_else(|| nsh_core::t!("mailbox.tag")),
+                    Mailbox::SmartFolder(id) => store
+                        .saved_search(id)
+                        .map(|saved| saved.name)
+                        .unwrap_or_else(|| nsh_core::t!("mailbox.smart")),
+                    mailbox => nsh_core::t!(mailbox.label()),
+                },
+                crate::nav::folder_display_name,
+            )
+        })
+    };
+    // What the list searches, or whose mail a phone's list shows: the
+    // drawer that says it elsewhere is out of sight there.
+    let subtitle = move || match list.source.get() {
+        Source::Search(_, None) => nsh_core::t!("mail.search_scope"),
+        Source::Search(_, Some(id)) => nsh_core::t!(
+            "mail.search_account_scope",
+            address = store.folder_account_address(id)
+        ),
+        _ if phone => list.account.get().map_or_else(
+            || nsh_core::t!("mail.all_accounts"),
+            |id| store.folder_account_address(id),
+        ),
+        _ => nsh_core::t!("mail.just_updated"),
+    };
+    // A phone's list keeps two commands in its bar; the rest are in a menu.
+    let phone_header = |extension_actions: AnyElement| {
+        let more = ui::trailing_menu(ui::phone::bar_menu_trigger(tr("phone.list_menu")))
+            .child(
+                ui::menu_item(Some(Icon::Refresh), tr("mail.refresh"), refresh)
+                    .disabled(move || refreshing() || !can_send()),
+            )
+            .child(
+                ui::menu_item(Some(Icon::MailCheck), tr("mail.mark_all_read"), mark_read)
+                    .disabled(move || !can_mark_read()),
+            )
+            .child(ui::menu_item(
+                Some(Icon::Outbox),
+                tr("mail.outbox"),
+                move || outbox.set(true),
+            ))
+            .child(groups::layout_section(list, prefs));
+        let bar = ui::phone::top_bar(
+            ui::phone::bar_button(|| (Icon::Menu, None), tr("mail.mailboxes"))
+                .on_press(move || nav.show_mailboxes()),
+            ui::phone::bar_title(title, Some(Rc::new(subtitle))),
+            view()
+                .flex_row()
+                .items_center()
+                .child(extension_actions)
+                .child(batch::select_button(list))
+                .child(more),
         );
+        view()
+            .child(bar.style_when(move || list.batch.active.get(), |s| s.hidden()))
+            .child(when(list.batch.active, move || batch::phone_bar(list)))
+            .into_element()
+    };
+    // Keep the same command spacing and wrap behavior as the reader.
+    let wide_actions = |extension_actions: AnyElement| {
+        ui::reader::toolbar_group()
+            .flex_wrap()
+            .justify_end()
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .child(batch::select_button(list))
+            .child(groups::layout_menu(list, prefs))
+            .child(list.layout.map(|layout| {
+                let (glyph, label) = if compact {
+                    (Icon::PanelLeft, "mail.layout_split")
+                } else {
+                    (Icon::List, "mail.layout_list")
+                };
+                ui::header_button(glyph, label, || false).on_press(move || {
+                    batch(|| {
+                        list.batch.clear();
+                        list.set_selection(None);
+                        layout.set_mail_list_only(!compact);
+                    });
+                })
+            }))
+            .child(
+                ui::header_button(Icon::MailCheck, "mail.mark_all_read", || false)
+                    .disabled(move || !can_mark_read())
+                    .on_press(mark_read),
+            )
+            .child(
+                ui::header_button(Icon::Refresh, "mail.refresh", refreshing)
+                    .disabled(move || refreshing() || !can_send())
+                    .on_press(refresh),
+            )
+            .child((!is_desktop()).then(|| {
+                ui::header_button(Icon::Outbox, "mail.outbox", || false)
+                    .on_press(move || outbox.set(true))
+            }))
+            // The desktops write from the sidebar and the rail.
+            .child((!is_desktop()).then(|| {
+                ui::header_button(Icon::Compose, "mail.compose", || false)
+                    .disabled(move || !can_send())
+                    .on_press(move || nav.open_compose(ComposeRequest::New))
+            }))
+            .child(extension_actions)
+    };
+    let extension_actions = extension_actions.into_element();
     let search_handle = element_ref();
     if let Some(targets) = use_context::<MailTargets>() {
         let shown = mail_shown(nav);
@@ -1447,64 +1543,95 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         clear,
         search_handle,
     );
-    ui::pane(PaneSurface::Mailbox, move || {
-        if let Some(view) = nav.gmail_view() {
-            return nsh_core::t!(crate::nav::gmail_view_label(view));
+    let bars = ui::phone::Bars::current();
+    let mut extension_actions = Some(extension_actions);
+    if let Some(slot) = ui::phone::BarSlot::current() {
+        slot.fill(native_bar(NativeCommands {
+            title: Rc::new(title),
+            subtitle: Rc::new(subtitle),
+            open_drawer: Rc::new(move || nav.show_mailboxes()),
+            sync: Rc::new(refresh),
+            can_sync: Rc::new(move || !refreshing() && can_send()),
+            mark_read: Rc::new(mark_read),
+            can_mark_read: Rc::new(can_mark_read),
+            open_outbox: Rc::new(move || outbox.set(true)),
+            list,
+            prefs,
+        }));
+    }
+    let column = ui::pane(PaneSurface::Mailbox, title);
+    let column = if bars.is_some() {
+        column.untitled()
+    } else if phone {
+        column.phone_bar(phone_header(
+            extension_actions
+                .take()
+                .unwrap_or_else(|| view().into_element()),
+        ))
+    } else {
+        column
+            .subtitle(subtitle)
+            .actions(wide_actions(
+                extension_actions
+                    .take()
+                    .unwrap_or_else(|| view().into_element()),
+            ))
+            .back("nav.back", move || list.back_to_mailboxes(nav))
+    };
+    let above = view()
+        .child(when(
+            move || gmail_categories_available(store, list),
+            move || category_bar(store, nav, list),
+        ))
+        .child(
+            ui::list_tools()
+                .child(search)
+                .child(filter_pills(store, nav, list)),
+        )
+        .child(
+            extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
+                mailbox: SharedString::from(nav.mailbox().key()),
+                folder_id: nav.folder(store).map(MailboxId::get),
+                account_id: list.account.get().map(AccountId::get),
+            }),
+        )
+        .child(super::mail::screening::strip(
+            store,
+            move || list.inbox.get(),
+            reviewing,
+        ));
+    // Floating bars: the rows pass under what stands over them, which the
+    // rows are laid out clear of once it is measured.
+    let (above, floating) = match bars {
+        None => (Some(above), None),
+        Some(bars) => {
+            let above = above
+                .child(extension_actions)
+                .child(when(
+                    move || list.grouped.with(Option::is_none),
+                    move || pins::heading(list, prefs),
+                ))
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .pt_safe_area()
+                .pointer_events(PointerEvents::BoxNone)
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    bars.top.set(bounds.size.height.0);
+                });
+            (None, Some(bars.over_edge(above, nsh_core::ScrollEdge::Top)))
         }
-        list.folder.with(|folder| {
-            folder.as_ref().map_or_else(
-                || match nav.mailbox() {
-                    Mailbox::Tag(id) => store
-                        .tag(id)
-                        .map(|tag| tag.name)
-                        .unwrap_or_else(|| nsh_core::t!("mailbox.tag")),
-                    Mailbox::SmartFolder(id) => store
-                        .saved_search(id)
-                        .map(|saved| saved.name)
-                        .unwrap_or_else(|| nsh_core::t!("mailbox.smart")),
-                    mailbox => nsh_core::t!(mailbox.label()),
-                },
-                crate::nav::folder_display_name,
-            )
-        })
-    })
-    .subtitle(move || match list.source.get() {
-        Source::Search(_, None) => nsh_core::t!("mail.search_scope"),
-        Source::Search(_, Some(id)) => nsh_core::t!(
-            "mail.search_account_scope",
-            address = store.folder_account_address(id)
-        ),
-        _ => nsh_core::t!("mail.just_updated"),
-    })
-    .actions(actions)
-    .back("nav.back", move || list.back_to_mailboxes(nav))
-    .content(
+    };
+    let floats = bars.is_some();
+    column.content(
         view()
+            .relative()
             .flex_1()
             .min_h(px(0.0))
-            .child(when(
-                move || gmail_categories_available(store, list),
-                move || category_bar(store, nav, list),
-            ))
-            .child(
-                ui::list_tools()
-                    .child(search)
-                    .child(filter_pills(store, nav, list)),
-            )
-            .child(
-                extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
-                    mailbox: SharedString::from(nav.mailbox().key()),
-                    folder_id: nav.folder(store).map(MailboxId::get),
-                    account_id: list.account.get().map(AccountId::get),
-                }),
-            )
-            .child(super::mail::screening::strip(
-                store,
-                move || list.inbox.get(),
-                reviewing,
-            ))
+            .child(above)
             .child(super::mail::screening::review_dialog(store, nav, reviewing))
-            .child(batch::controls(store, nav, list))
+            .child((!phone).then(|| batch::controls(store, nav, list)))
             .child(dynamic(move || {
                 let grouped = list.grouped.get();
                 Some(untracked(|| match grouped {
@@ -1526,14 +1653,17 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                     None => view()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(pins::heading(list, prefs))
+                        .child((!floats).then(|| pins::heading(list, prefs)))
                         .child(results(store, nav, list, compact, pulling, on_pull))
                         .into_element(),
                 }))
             }))
             .child(when(
                 move || {
-                    list.grouped.with(Option::is_none)
+                    // Reaching the end loads more by itself where nothing
+                    // is filtered out; a phone has no room to say so.
+                    (!phone || list.filter.get() != Filter::All)
+                        && list.grouped.with(Option::is_none)
                         && list.with_page(|page| page.is_some_and(|page| page.more))
                 },
                 move || {
@@ -1580,8 +1710,138 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                             }),
                     )
                 },
-            )),
+            ))
+            .child(floating)
+            .child(phone.then(|| {
+                when(
+                    move || !list.batch.active.get(),
+                    move || {
+                        ui::phone::compose_button("mail.compose")
+                            .disabled(move || !can_send())
+                            .on_press(move || nav.open_compose(ComposeRequest::New))
+                    },
+                )
+            }))
+            .child(phone.then(|| batch::controls(store, nav, list))),
     )
+}
+
+/// What a phone's list does from iOS's own navigation bar.
+struct NativeCommands {
+    title: Rc<dyn Fn() -> String>,
+    subtitle: Rc<dyn Fn() -> String>,
+    open_drawer: Rc<dyn Fn()>,
+    sync: Rc<dyn Fn()>,
+    can_sync: Rc<dyn Fn() -> bool>,
+    mark_read: Rc<dyn Fn()>,
+    can_mark_read: Rc<dyn Fn() -> bool>,
+    open_outbox: Rc<dyn Fn()>,
+    list: MailList,
+    prefs: crate::store::Preferences,
+}
+
+/// The list's bar as the system draws it: its buttons and its menu, or,
+/// while messages are picked, the way out and all of them at once.
+fn native_bar(commands: NativeCommands) -> ui::phone::NativeBar {
+    use nsh_core::element::{desktop::MenuItem, header::HeaderItem};
+    let NativeCommands {
+        title,
+        subtitle,
+        open_drawer,
+        sync,
+        can_sync,
+        mark_read,
+        can_mark_read,
+        open_outbox,
+        list,
+        prefs,
+    } = commands;
+    let picking = move || list.batch.active.get();
+    let call = |command: &Rc<dyn Fn()>| {
+        let command = Rc::clone(command);
+        move || command()
+    };
+    ui::phone::NativeBar {
+        title: Rc::new(move || {
+            if picking() {
+                batch::picked_title(list)
+            } else {
+                title()
+            }
+        }),
+        subtitle: Some(Rc::new(
+            move || {
+                if picking() { String::new() } else { subtitle() }
+            },
+        )),
+        leading: Rc::new(move || {
+            vec![if picking() {
+                HeaderItem::symbol("xmark")
+                    .key("mail-pick-done")
+                    .label(nsh_core::t!("mail.batch.done"))
+                    .disabled(list.batch.busy.get())
+                    .on_press(move || list.batch.clear())
+            } else {
+                HeaderItem::symbol("line.3.horizontal")
+                    .key("mail-drawer")
+                    .label(nsh_core::t!("mail.mailboxes"))
+                    .on_press(call(&open_drawer))
+            }]
+        }),
+        trailing: Rc::new(move || {
+            if picking() {
+                return vec![
+                    HeaderItem::new(batch::pick_all_label(list))
+                        .key("mail-pick-all")
+                        .disabled(list.batch.busy.get() || list.visible.with(Vec::is_empty))
+                        .on_press(move || batch::pick_all(list)),
+                ];
+            }
+            let mut menu = vec![
+                MenuItem::new(nsh_core::t!("mail.refresh"))
+                    .symbol("arrow.clockwise")
+                    .disabled(!can_sync())
+                    .on_select(call(&sync)),
+                MenuItem::new(nsh_core::t!("mail.mark_all_read"))
+                    .symbol("envelope.open")
+                    .disabled(!can_mark_read())
+                    .on_select(call(&mark_read)),
+                MenuItem::new(nsh_core::t!("mail.outbox"))
+                    .symbol("tray.and.arrow.up")
+                    .on_select(call(&open_outbox)),
+            ];
+            if list.inbox.get() {
+                menu.push(
+                    MenuItem::submenu(
+                        nsh_core::t!("triage.layout.title"),
+                        groups::LAYOUTS.map(|(layout, label)| {
+                            MenuItem::new(nsh_core::t!(label))
+                                .checked(prefs.inbox_layout() == layout)
+                                .on_select(move || prefs.set_inbox_layout(layout))
+                        }),
+                    )
+                    .inline(true),
+                );
+            }
+            let mut items = Vec::with_capacity(2);
+            items.push(
+                HeaderItem::symbol("ellipsis")
+                    .key("mail-more")
+                    .label(nsh_core::t!("phone.list_menu"))
+                    .menu(menu),
+            );
+            if list.grouped.with(Option::is_none) {
+                items.push(
+                    HeaderItem::symbol("checkmark.circle")
+                        .key("mail-pick")
+                        .label(nsh_core::t!("mail.batch.select"))
+                        .disabled(list.batch.busy.get() || list.visible.with(Vec::is_empty))
+                        .on_press(move || batch::start_picking(list)),
+                );
+            }
+            items
+        }),
+    }
 }
 
 /// Whether the open folder is a Gmail inbox whose categories can be
@@ -1730,7 +1990,8 @@ fn results(
                 rows(store, nav, list, compact, pulling, on_pull)
             })
             .otherwise(move || {
-                scroll()
+                let scroller = element_ref();
+                ui::phone::under_bars(scroll().element_ref(&scroller), scroller)
                     .flex_1()
                     .refreshing(pulling)
                     .on_refresh(on_pull)
@@ -2066,6 +2327,7 @@ fn rows(
     pulling: Signal<bool>,
     on_pull: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let phone = ui::phone::in_phone_shell();
     let list_ref = element_ref();
     let show_top = signal(false);
     effect(move || {
@@ -2099,7 +2361,8 @@ fn rows(
                     preview
                 } else if list.batch.active.get() {
                     list.batch.contains(row.id)
-                } else if compact {
+                } else if compact || phone {
+                    // The message read is never beside the list.
                     false
                 } else if let Some(focused) = split.and_then(ReaderSplit::focused_beside) {
                     focused == row.id
@@ -2259,6 +2522,8 @@ fn rows(
     })
     .flex_1()
     .element_ref(&list_ref);
+    let rows = ui::phone::under_bars(rows, list_ref);
+    let room = ui::phone::foot_room();
     view()
         .relative()
         .flex_1()
@@ -2272,7 +2537,14 @@ fn rows(
             ui::reader::toolbar_group()
                 .absolute()
                 .right(ui::GUTTER)
-                .bottom(ui::GUTTER)
+                .bottom(move || {
+                    if phone {
+                        // Over the button that writes mail.
+                        room() + ui::GUTTER + px(ui::phone::COMPOSE_CLEARANCE)
+                    } else {
+                        ui::GUTTER
+                    }
+                })
                 .rounded_full()
                 .bg(move || nsh_base::theme().popover)
                 .border(ui::HAIRLINE)

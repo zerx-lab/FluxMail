@@ -12,11 +12,15 @@ use nsh_core::{geometry::Axis, prelude::*};
 use super::{
     UiLabel,
     button::ButtonSize,
+    glass::control,
     icon::{Icon, IconSize, icon},
     menu::context_menu,
     motion::settle,
     pane::{count_badge, sidebar_layout, unread_value},
-    tokens::{GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop},
+    tokens::{
+        GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop,
+        touch_slop_across,
+    },
 };
 use crate::i18n::tr;
 
@@ -251,6 +255,9 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
     }
 }
 
+/// The height of a [`filter_bar`]'s chip where fingers press.
+const TOUCH_CHIP: Points = px(32.0);
+
 /// One compact filter option inside [`filter_bar`].
 pub(crate) struct FilterTab<T> {
     pub(crate) value: T,
@@ -276,17 +283,35 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                   count,
               }| {
             let active = move || selected() == value;
+            let desktop = is_desktop();
             let md = size.drawn() == ButtonSize::Md;
-            let item = button()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .min_h(size.height())
-                .when(md, |item| item.px_1p5())
-                .when(!md, |item| item.px_2())
-                .rounded(move || theme().radius)
-                .selected(active)
-                .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+            let item = button().flex_row().items_center().gap_1().selected(active);
+            // Where fingers press, a chip is drawn smaller than it presses.
+            let item = if desktop {
+                item.min_h(size.height())
+                    .when(md, |item| item.px_1p5())
+                    .when(!md, |item| item.px_2())
+                    .rounded(move || theme().radius)
+                    .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+            } else {
+                let chip = item
+                    .min_h(TOUCH_CHIP)
+                    .hit_slop(touch_slop_across(TOUCH_CHIP))
+                    .px_3p5()
+                    .rounded_full();
+                control(
+                    chip,
+                    move || {
+                        if active() {
+                            theme().primary.opacity(0.12)
+                        } else {
+                            theme().foreground.opacity(0.055)
+                        }
+                    },
+                    move || active().then(|| theme().primary.opacity(0.18)),
+                )
+            };
+            let item = item
                 .hover(move |s| {
                     s.bg(move || {
                         if active() {
@@ -305,12 +330,10 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                         .when(md, |label| label.text_sm())
                         .when(!md, |label| label.text_xs())
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if active() {
-                                theme().foreground
-                            } else {
-                                theme().muted_foreground
-                            }
+                        .text_color(move || match (active(), desktop) {
+                            (true, true) => theme().foreground,
+                            (true, false) => theme().primary,
+                            (false, _) => theme().muted_foreground,
                         }),
                 )
                 .child(count.map(|count| {
@@ -322,7 +345,13 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                             text(move || SharedString::from(count().to_string()))
                                 .text_xs()
                                 .tabular_nums()
-                                .text_color(move || theme().muted_foreground)
+                                .text_color(move || {
+                                    if active() && !desktop {
+                                        theme().primary
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                })
                         },
                     )
                 }))
@@ -333,5 +362,6 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
         .flex_wrap()
         .items_center()
         .gap_1()
+        .when(!is_desktop(), |bar| bar.gap_2())
         .children(filters)
 }

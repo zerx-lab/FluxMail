@@ -9,6 +9,7 @@ use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
+    glass::{floating, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
     tokens::{HAIRLINE, RING_WIDTH, SHORT_FIELD_WIDTH, control_height},
@@ -266,6 +267,17 @@ pub(crate) fn search_field(
     search_with_ref(label, value, clearable, on_submit, on_clear, element_ref())
 }
 
+/// The filled pill a search field is where fingers press.
+pub(super) fn touch_search_frame(frame: View) -> View {
+    let frame = frame.ps_3p5().pe_1().rounded_full();
+    if native_glass() {
+        return floating(frame, || theme().popover);
+    }
+    frame
+        .bg(move || theme().foreground.opacity(0.055))
+        .focus_within(|s| s.bg(move || theme().foreground.opacity(0.08)))
+}
+
 pub(crate) fn search_with_ref(
     label: &'static str,
     value: Signal<String>,
@@ -286,27 +298,35 @@ pub(crate) fn search_with_ref(
         .on_submit(move |_: &str| on_submit())
         .auto_correct(false)
         .text_sm()
+        .when(!is_desktop(), |control| control.text_base())
         .text_color(move || theme().foreground)
         .placeholder_color(move || color(theme().muted_foreground));
-    view()
+    let frame = view()
         .flex_row()
         .items_center()
         .gap_2()
         .min_h(control_height())
-        .ps_2p5()
-        .pe_1()
-        .rounded(move || theme().radius)
-        .bg(move || theme().card.opacity(0.7))
-        .border(HAIRLINE)
-        .border_color(move || theme().input)
-        .hover(|s| s.border_color(move || theme().muted_foreground.opacity(0.45)))
         .transition_colors()
-        .duration(INSTANT_MS)
-        .focus_within(|s| {
-            s.bg(move || theme().card)
-                .ring(RING_WIDTH)
-                .ring_color(move || theme().ring)
-        })
+        .duration(INSTANT_MS);
+    // Where fingers press it is a filled pill, as the platforms draw theirs.
+    let frame = if is_desktop() {
+        frame
+            .ps_2p5()
+            .pe_1()
+            .rounded(move || theme().radius)
+            .bg(move || theme().card.opacity(0.7))
+            .border(HAIRLINE)
+            .border_color(move || theme().input)
+            .hover(|s| s.border_color(move || theme().muted_foreground.opacity(0.45)))
+            .focus_within(|s| {
+                s.bg(move || theme().card)
+                    .ring(RING_WIDTH)
+                    .ring_color(move || theme().ring)
+            })
+    } else {
+        touch_search_frame(frame)
+    };
+    frame
         .child(icon(Icon::Search, IconSize::Md).text_color(move || theme().muted_foreground))
         .child(control)
         .child(when(clearable, move || {

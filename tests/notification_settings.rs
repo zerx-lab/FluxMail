@@ -128,9 +128,7 @@ fn open_phone(dir: &Path) -> Headless {
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
-    app.press("role:button[Back] >> nth=0").unwrap();
-    app.wait_for("role:button[Settings]").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Notifications]").unwrap();
     app.wait_for("Alert me about").unwrap();
     app

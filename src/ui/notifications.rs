@@ -8,6 +8,7 @@ use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button, success_color},
+    glass::{native_glass, panel},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, rise_in},
     tokens::{GUTTER, HAIRLINE},
@@ -154,12 +155,17 @@ pub(crate) fn notification_layer(
                 // the focus. Escape stays with what the person is in (the
                 // palette, a dialog, a search field).
                 .child(
-                    view()
+                    panel(view(), || theme().popover)
                         .bind_motion(&entrance)
-                        .rounded(move || theme().radius)
+                        .rounded(move || {
+                            if native_glass() {
+                                px(theme().radius.0 * 2.0)
+                            } else {
+                                theme().radius
+                            }
+                        })
                         .border(HAIRLINE)
                         .border_color(move || theme().border)
-                        .bg(move || theme().popover)
                         .text_color(move || theme().popover_foreground)
                         .shadow_lg()
                         .child(content),

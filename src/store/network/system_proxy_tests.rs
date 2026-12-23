@@ -194,8 +194,7 @@ fn a_desktop_says_what_it_follows_and_why_it_does_not() -> Result<(), String> {
 fn a_phone_says_that_it_cannot_follow_and_an_account_does_too() -> Result<(), String> {
     let mut app = start(Root::of::<PhoneApp>(), Os::Android, Idiom::Phone);
     app.wait_for("label:Search mail")?;
-    app.press("role:button[Back] >> nth=0")?;
-    app.press("role:button[Settings]")?;
+    app.press("role:tab[Settings]")?;
     app.press("role:button[Network]")?;
     app.press("role:radio[Follow system]")?;
     app.wait_for("text:/^FluxMail can’t read this device’s proxy settings/")?;

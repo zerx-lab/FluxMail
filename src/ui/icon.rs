@@ -133,6 +133,8 @@ pub enum Icon {
     Key,
     /// A closed padlock: a key protected by a passphrase.
     Lock,
+    /// Three lines: opens the drawer of mailboxes on a phone.
+    Menu,
 }
 
 /// How large an icon draws.
@@ -144,6 +146,8 @@ pub(crate) enum IconSize {
     Md,
     /// A place of the activity bar.
     Nav,
+    /// A command or a place in one of a phone's bars.
+    Bar,
     /// The glyph of an empty pane or a welcome.
     Lg,
 }
@@ -154,6 +158,7 @@ impl IconSize {
             IconSize::Sm => px(14.0),
             IconSize::Md => px(16.0),
             IconSize::Nav => px(18.0),
+            IconSize::Bar => px(22.0),
             IconSize::Lg => px(28.0),
         }
     }
@@ -181,6 +186,7 @@ fn paths(icon: Icon) -> &'static str {
         Icon::Key => {
             r#"<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>"#
         }
+        Icon::Menu => r#"<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>"#,
         Icon::Lock => {
             r#"<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>"#
         }

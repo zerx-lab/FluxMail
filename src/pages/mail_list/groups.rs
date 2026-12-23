@@ -732,7 +732,8 @@ pub(super) fn groups(
         list.grouped_rows.try_set(Vec::new());
     });
     let rows = move || {
-        nsh_core::element::list(count, move |at| {
+        let scroller = element_ref();
+        let rows = nsh_core::element::list(count, move |at| {
             let entry = computed(move || entries.with(|entries| entries.get(at.index()).cloned()));
             // A recycled cell keeps its content while the kind is the same.
             let kind = computed(move || {
@@ -770,7 +771,9 @@ pub(super) fn groups(
             }
         })
         .test_id("grouped-inbox")
-        .flex_1()
+        .element_ref(&scroller)
+        .flex_1();
+        ui::phone::under_bars(rows, scroller)
     };
     view()
         .flex_1()
@@ -783,7 +786,8 @@ pub(super) fn groups(
                     ui::loading_state("mail.loading").into_element()
                 } else {
                     untracked(|| {
-                        scroll()
+                        let scroller = element_ref();
+                        ui::phone::under_bars(scroll().element_ref(&scroller), scroller)
                             .flex_1()
                             .refreshing(pulling)
                             .on_refresh(on_pull)
@@ -1054,13 +1058,30 @@ pub(super) fn layout_menu(list: MailList, prefs: Preferences) -> impl IntoElemen
                 Icon::Rows,
                 tr("triage.layout.title"),
             ))
-            .children(LAYOUTS.map(|(layout, label)| {
-                ui::check_menu_item(
-                    tr(label),
-                    move || prefs.inbox_layout() == layout,
-                    move || prefs.set_inbox_layout(layout),
-                )
-            }))
+            .children(layout_items(prefs))
         },
     )
+}
+
+/// The inbox's layouts as a group of a phone's list menu.
+pub(super) fn layout_section(list: MailList, prefs: Preferences) -> impl IntoElement {
+    when(
+        move || list.inbox.get(),
+        move || {
+            view()
+                .child(ui::menu_separator())
+                .children(layout_items(prefs))
+        },
+    )
+}
+
+fn layout_items(prefs: Preferences) -> [AnyElement; 4] {
+    LAYOUTS.map(|(layout, label)| {
+        ui::check_menu_item(
+            tr(label),
+            move || prefs.inbox_layout() == layout,
+            move || prefs.set_inbox_layout(layout),
+        )
+        .into_element()
+    })
 }

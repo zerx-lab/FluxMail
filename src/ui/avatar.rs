@@ -8,7 +8,7 @@ use nsh_core::{element::ImageSrc, prelude::*};
 
 use super::{
     motion::settle,
-    tokens::{ENVELOPE_AVATAR_SIZE, LIST_AVATAR_SIZE, UNREAD_DOT},
+    tokens::{ENVELOPE_AVATAR_SIZE, UNREAD_DOT, list_avatar_size},
 };
 
 const AVATAR_TOKENS: [&str; 6] = [
@@ -65,9 +65,9 @@ pub(crate) fn list_avatar(
     );
     view()
         .relative()
-        .size(LIST_AVATAR_SIZE)
+        .size(list_avatar_size())
         .flex_shrink(0.0)
-        .child(sized(name, picture, LIST_AVATAR_SIZE))
+        .child(sized(name, picture, list_avatar_size()))
         .child(dot)
 }
 

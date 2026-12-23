@@ -19,6 +19,7 @@ use nsh_core::{
 use super::{
     button::ButtonSize,
     dialog::scrim,
+    glass::{native_glass, panel},
     icon::{Icon, IconSize, icon},
     motion::{INSTANT_MS, popup_away, popup_motion},
     tokens::{HAIRLINE, RING_WIDTH, control_height, row_height, small_radius, surface_radius},
@@ -38,17 +39,16 @@ pub(super) fn docked() -> bool {
 /// the floating layers' shadow. A popup takes the theme's corners; a sheet
 /// rounds its top only and keeps its rows clear of the home indicator.
 pub(super) fn surface(style: StyleRefinement) -> StyleRefinement {
-    let style = style
+    let style = panel(style, || theme().popover)
         .gap(HAIRLINE)
         .border_color(move || theme().border)
-        .bg(move || theme().popover)
         .shadow_lg();
     if docked() {
         style
             .px_2()
             .pt_2()
             .pb_safe_area_plus(px(8.0))
-            .rounded_t(move || px(theme().radius.0 * 2.0))
+            .rounded_t(move || px(theme().radius.0 * if native_glass() { 3.2 } else { 2.0 }))
             .border_t(HAIRLINE)
     } else {
         style
@@ -204,6 +204,22 @@ pub(crate) fn menu_trigger(
     name: impl Fn() -> String + 'static,
 ) -> View {
     let small = size == ButtonSize::Xs;
+    menu_trigger_sized(size.height(), size.icon(), glyph, name).text_color(move || {
+        if small {
+            theme().muted_foreground
+        } else {
+            theme().foreground
+        }
+    })
+}
+
+/// A [`menu_trigger`] `side` across with its glyph at `drawn`.
+pub(super) fn menu_trigger_sized(
+    side: Points,
+    drawn: IconSize,
+    glyph: Icon,
+    name: impl Fn() -> String + 'static,
+) -> View {
     view()
         .role(AccessibilityRole::Button)
         .label(move || SharedString::from(name()))
@@ -211,16 +227,10 @@ pub(crate) fn menu_trigger(
         .flex_row()
         .items_center()
         .justify_center()
-        .min_h(size.height())
-        .min_w(size.height())
+        .min_h(side)
+        .min_w(side)
         .rounded(small_radius)
-        .text_color(move || {
-            if small {
-                theme().muted_foreground
-            } else {
-                theme().foreground
-            }
-        })
+        .text_color(move || theme().foreground)
         .hover(|s| {
             s.bg(move || theme().accent)
                 .text_color(move || theme().foreground)
@@ -234,7 +244,7 @@ pub(crate) fn menu_trigger(
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .transition_colors()
         .duration(INSTANT_MS)
-        .child(icon(glyph, size.icon()))
+        .child(icon(glyph, drawn))
 }
 
 /// An outline button trigger for a menu at `size` (the button sizes'

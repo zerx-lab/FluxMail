@@ -460,8 +460,14 @@ fn item(
         } else {
             size.clone()
         };
+        let named = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(title.flex_1().min_w(px(0.0)))
+            .child((!nested && !choosing).then(|| muted(move || list_date(date)).tabular_nums()));
         what.child(
-            view().flex_1().min_w(px(0.0)).gap_1().child(title).child(
+            view().flex_1().min_w(px(0.0)).gap_1().child(named).child(
                 view()
                     .flex_row()
                     .items_center()
@@ -568,8 +574,8 @@ fn item(
                 .pe_1()
                 .child(muted(size).tabular_nums().text_right())
         }))
-        .child((desktop || (!nested && !choosing)).then(|| {
-            view().when(desktop, |v| v.w(DATE).pe_1()).child(
+        .child(desktop.then(|| {
+            view().w(DATE).pe_1().child(
                 (!nested).then(|| muted(move || list_date(date)).tabular_nums().text_right()),
             )
         }));

@@ -3,11 +3,7 @@
 //! page's attention only when something is wrong.
 
 use nsh_base::theme;
-use nsh_core::{
-    LineHeight, LiveRegion,
-    element::{Style, StyleRefinement},
-    prelude::*,
-};
+use nsh_core::{LineHeight, LiveRegion, prelude::*};
 
 use crate::ui::{
     icon::{Icon, IconSize, icon},
@@ -59,62 +55,71 @@ pub(crate) fn warning(element: View) -> View {
 /// `label` on a tint when it is not. `protected` adds that the message came
 /// encrypted or signed, `glyph` what is known of its sender. `name` says the
 /// same to screen readers. It is the trigger of a popover, which installs
-/// its press handler.
+/// its press handler and is `open`. On touch screens its area reaches past
+/// the chip drawn, over the space around the line it sits on.
 pub(crate) fn trust_mark(
     tone: Tone,
     protected: bool,
     glyph: Option<Icon>,
     label: Option<&'static str>,
+    open: impl Fn() -> bool + 'static,
     name: impl Fn() -> String + 'static,
 ) -> View {
-    let height = if is_desktop() {
-        px(20.0)
+    let (height, area) = if is_desktop() {
+        (px(20.0), px(20.0))
     } else {
-        control_height()
+        (px(26.0), control_height())
     };
+    let chip =
+        view()
+            .flex_row()
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .min_h(height)
+            .min_w(height)
+            .when(label.is_some(), |mark| mark.px_1p5())
+            .rounded(small_radius)
+            .bg(move || match tone {
+                _ if open() => theme().secondary,
+                Tone::Quiet => theme().accent.opacity(0.0),
+                Tone::Alert => theme().destructive.opacity(0.1),
+            })
+            .group_hover(|s| {
+                s.bg(move || match tone {
+                    Tone::Quiet => theme().accent,
+                    Tone::Alert => theme().destructive.opacity(0.16),
+                })
+            })
+            .group_active(|s| s.bg(move || theme().secondary))
+            .transition_colors()
+            .duration(INSTANT_MS)
+            .child(protected.then(|| {
+                icon(Icon::Lock, IconSize::Sm).text_color(move || theme().muted_foreground)
+            }))
+            .child(glyph.map(|glyph| icon(glyph, IconSize::Sm).text_color(move || tone.accent())))
+            .child(label.map(|label| {
+                text(crate::i18n::tr(label))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().destructive)
+            }));
     view()
+        .group()
         .test_id("reader-trust")
         .role(AccessibilityRole::Button)
         .label(move || SharedString::from(name()))
         .focusable(true)
-        .flex_row()
         .flex_shrink(0.0)
         .items_center()
         .justify_center()
-        .gap_1()
-        .min_h(height)
-        .min_w(height)
-        .when(label.is_some(), |mark| mark.px_1p5())
+        .min_h(area)
+        .min_w(area)
+        .my(px((height.0 - area.0) / 2.0))
         .rounded(small_radius)
-        .bg(move || match tone {
-            Tone::Quiet => theme().accent.opacity(0.0),
-            Tone::Alert => theme().destructive.opacity(0.1),
-        })
-        .hover(|s| {
-            s.bg(move || match tone {
-                Tone::Quiet => theme().accent,
-                Tone::Alert => theme().destructive.opacity(0.16),
-            })
-        })
-        .active(|s| s.bg(move || theme().secondary))
-        .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().secondary),
-        ))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .transition_colors()
-        .duration(INSTANT_MS)
-        .child(
-            protected.then(|| {
-                icon(Icon::Lock, IconSize::Sm).text_color(move || theme().muted_foreground)
-            }),
-        )
-        .child(glyph.map(|glyph| icon(glyph, IconSize::Sm).text_color(move || tone.accent())))
-        .child(label.map(|label| {
-            text(crate::i18n::tr(label))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().destructive)
-        }))
+        .child(chip)
 }
 
 /// A bar above the message: what it is about, what follows from it, and what

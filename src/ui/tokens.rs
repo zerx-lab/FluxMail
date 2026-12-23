@@ -98,8 +98,10 @@ pub(crate) fn sidebar_row_height() -> Points {
 /// measures a row.
 pub(crate) const MESSAGE_ROW_HEIGHT: Points = px(88.0);
 
-/// A sender's avatar in a message list row.
-pub(crate) const LIST_AVATAR_SIZE: Points = px(32.0);
+/// A sender's avatar in a message list row, larger where fingers press.
+pub(crate) fn list_avatar_size() -> Points {
+    if is_desktop() { px(32.0) } else { px(40.0) }
+}
 
 /// The sender's avatar beside a message's envelope.
 pub(crate) const ENVELOPE_AVATAR_SIZE: Points = px(36.0);
