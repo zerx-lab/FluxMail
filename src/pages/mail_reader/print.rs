@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Once,
+        Arc, Once,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use super::{BodyHandle, Envelope, TranslatedMessage, addresses};
 use crate::{
+    attachment_actions::AttachmentActions,
     mail_security::{CID_SCHEME, PreparedHtml, decode_cid_request_part},
     store::{Message, Store},
 };
@@ -62,7 +63,7 @@ pub(super) struct Printing {
     pub(super) once_remote_html: Signal<Option<String>>,
     pub(super) translated: Signal<Option<Rc<TranslatedMessage>>>,
     pub(super) show_translated: Signal<bool>,
-    pub(super) part_cache: Stored<HashMap<String, Vec<u8>>>,
+    pub(super) actions: AttachmentActions,
     pub(super) working: Signal<bool>,
 }
 
@@ -186,9 +187,7 @@ impl Printing {
                 .map(|part| Image {
                     part: part.part.clone(),
                     mime: part.mime_type.clone(),
-                    bytes: self
-                        .part_cache
-                        .with(|cache| cache.get(&part.part.0).cloned()),
+                    bytes: self.actions.cached(self.id, &part.part),
                 })
                 .collect()
         })
@@ -212,7 +211,7 @@ async fn confirm_plaintext() -> Result<bool, Message> {
 struct Image {
     part: PartId,
     mime: String,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<Vec<u8>>>,
 }
 
 enum Content {
@@ -244,12 +243,18 @@ impl Page {
                 for image in images {
                     let bytes = match image.bytes {
                         Some(bytes) => Ok(bytes),
-                        None => store.attachment(id, image.part.clone()).await,
+                        None => store
+                            .attachment(id, image.part.clone(), None, None)
+                            .await
+                            .map(Arc::new),
                     };
                     match bytes {
                         Ok(bytes) => {
-                            let uri =
-                                format!("data:{};base64,{}", image.mime, STANDARD.encode(bytes));
+                            let uri = format!(
+                                "data:{};base64,{}",
+                                image.mime,
+                                STANDARD.encode(bytes.as_slice())
+                            );
                             inlined.insert(image.part.0, uri);
                         }
                         // The preview shows the gap; the text still prints.

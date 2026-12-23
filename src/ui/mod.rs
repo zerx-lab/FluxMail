@@ -47,6 +47,7 @@ mod account_tools;
 pub(crate) mod accounts;
 pub(crate) mod appearance;
 pub(crate) mod attachment_viewer;
+pub(crate) mod attachments;
 mod avatar;
 mod band;
 mod button;
@@ -113,8 +114,9 @@ pub(crate) use composer::{
     recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{
-    clock_time, date_group, full_date, list_date, message_date, minute_of_day, now_seconds,
-    relative_day, reminder_due, snooze_later_today, snooze_next_week, snooze_tomorrow_morning,
+    attachment_date_range, clock_time, date_group, full_date, list_date, message_date,
+    minute_of_day, now_seconds, relative_day, reminder_due, snooze_later_today, snooze_next_week,
+    snooze_tomorrow_morning,
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{

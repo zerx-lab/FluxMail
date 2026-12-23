@@ -26,6 +26,46 @@ const BATCH_DETAIL: &str = "FluxMail couldn’t finish this right now: invalid G
 const DISMISS: &str = "role:button[Dismiss notification]";
 const WINDOW_GONE: Duration = Duration::from_secs(2);
 
+// Fail the next catalog request without disconnecting the event stream. This
+// isolates a metadata read failure from a backend or account teardown.
+thread_local! {
+    static CATALOG_OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn catalog_page() -> Response {
+    use fluxmail_proto::{Attachment, AttachmentGroup, AttachmentMatch, AttachmentResults, PartId};
+
+    let message = serde_json::from_value(serde_json::json!({
+        "id": 42, "account": ACCOUNT, "mailbox": 1, "thread": 42,
+        "subject": "Draft budget", "to": [], "cc": [], "date": 1,
+        "flags": fluxmail_proto::MessageFlags::default(), "keywords": [], "size": 42
+    }))
+    .unwrap();
+    let part = PartId("2".into());
+    let attachment = Attachment {
+        part: part.clone(),
+        name: Some("budget.csv".into()),
+        mime_type: "text/csv".into(),
+        size: 20,
+        content_id: None,
+        inline: false,
+        location: Default::default(),
+    };
+    Response::AttachmentResults(AttachmentResults {
+        groups: vec![AttachmentMatch {
+            generation: 1,
+            group: AttachmentGroup {
+                message,
+                attachments: vec![attachment],
+            },
+            matched: vec![part],
+            sent: false,
+        }],
+        total: 1,
+        ..Default::default()
+    })
+}
+
 struct ScriptedBackend {
     events: Receiver<Event>,
     sender: Sender<Event>,
@@ -58,6 +98,18 @@ impl Backend for ScriptedBackend {
             });
         }
         Box::pin(ready(Ok(match query {
+            Query::RefreshAttachmentIndex { .. } | Query::AttachmentResults { .. }
+                if CATALOG_OFFLINE.get() =>
+            {
+                return Box::pin(ready(Err(Failure::new(
+                    FailureKind::Unavailable,
+                    "offline",
+                ))));
+            }
+            Query::RefreshAttachmentIndex { .. } => {
+                Response::RefreshAttachmentIndex(Default::default())
+            }
+            Query::AttachmentResults { .. } => catalog_page(),
             Query::Accounts => Response::Accounts(vec![Account {
                 id: ACCOUNT,
                 display_name: "Example".to_owned(),
@@ -226,6 +278,7 @@ impl Backend for ScriptedBackend {
 }
 
 fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedBackend, Failure>> {
+    CATALOG_OFFLINE.set(false);
     let (sender, events) = async_channel::unbounded();
     let backend: SharedBackend = Rc::new(ScriptedBackend {
         events,
@@ -279,6 +332,17 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
             retry_at,
         }))
     };
+    on_host_event("saved-search-change", move |_| {
+        // The scripted backend lives on the engine thread, not the test driver.
+        CATALOG_OFFLINE.set(true);
+        store.apply(Event::SavedSearchesChanged(Vec::new()));
+    });
+    on_host_event("remove-attachment-message", move |_| {
+        store.apply(Event::MessagesRemoved {
+            ids: vec![MessageId::new(42)],
+        });
+        store.apply(Event::AttachmentIndexChanged);
+    });
     on_host_event("expire-grant", move |_| {
         state(
             SyncState::Failed(Failure::new(FailureKind::Unauthenticated, "invalid_grant")),
@@ -426,6 +490,26 @@ fn pulling_to_refresh_shows_new_mail_only_after_a_full_pull_while_idle() {
     let latest = app.screen().layout("Delivery 2").unwrap().unwrap();
     assert!(latest.bounds.top() < first.bounds.top());
     assert!(!app.shows("Delivery 3"));
+}
+
+#[test]
+fn attachment_center_discards_deleted_rows_even_when_the_next_query_fails() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("budget.csv")?;
+    app.wait_for("Synced mail · Excludes junk, trash and snoozed messages")?;
+    app.send_host_event("saved-search-change", nsh_core::JsonValue::Null)?;
+    app.run_for(Duration::from_millis(400))?;
+    if !app.shows("budget.csv") || app.shows("Couldn’t finish loading attachments") {
+        return Err("Changing saved searches reloaded the attachment catalog".into());
+    }
+    app.send_host_event("remove-attachment-message", nsh_core::JsonValue::Null)?;
+    app.wait_for("Couldn’t finish loading attachments")?;
+    if app.shows("budget.csv") {
+        return Err("A deleted attachment survived a failed refresh".into());
+    }
+    Ok(())
 }
 
 #[test]

@@ -158,6 +158,8 @@ pub(crate) enum Command {
     /// Opens the contacts' tab.
     Contacts,
     NewContact,
+    /// Shows attachments across accounts or in one account.
+    Attachments,
     /// Opens a dynamically registered workspace tab/overlay.
     GoToExtension(ExtensionId),
     /// Opens the dialog that adds an account.
@@ -360,7 +362,7 @@ impl Command {
     pub(crate) fn all() -> Vec<Command> {
         let mut all = Command::mail();
         all.extend(Mailbox::ALL.map(Command::GoTo));
-        all.extend([Command::Contacts, Command::NewContact]);
+        all.extend([Command::Contacts, Command::NewContact, Command::Attachments]);
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
@@ -392,7 +394,7 @@ impl Command {
         push_custom(&mut all, Group::Mail);
 
         all.extend(Mailbox::ALL.map(Command::GoTo));
-        all.extend([Command::Contacts, Command::NewContact]);
+        all.extend([Command::Contacts, Command::NewContact, Command::Attachments]);
         for ws in extensions.workspaces() {
             all.push(Command::GoToExtension(ws.id));
         }
@@ -430,6 +432,7 @@ impl Command {
             Command::SyncMail => Some("mail.refresh"),
             Command::GoTo(mailbox) => Some(mailbox.label()),
             Command::Contacts => Some("contacts.title"),
+            Command::Attachments => Some("attachments.title"),
             Command::NewContact => Some("book.new"),
             Command::AddAccount => Some("accounts.add"),
             Command::Settings(section) => section.builtin_label(),
@@ -462,6 +465,7 @@ impl Command {
             Command::SyncMail => UiLabel::Key("mail.refresh"),
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
             Command::Contacts => UiLabel::Key("contacts.title"),
+            Command::Attachments => UiLabel::Key("attachments.title"),
             Command::NewContact => UiLabel::Key("book.new"),
             Command::GoToExtension(id) => extensions
                 .workspace(id)
@@ -490,6 +494,7 @@ impl Command {
             | Command::SyncMail => Group::Mail,
             Command::GoTo(_)
             | Command::Contacts
+            | Command::Attachments
             | Command::NewContact
             | Command::GoToExtension(_) => Group::GoTo,
             Command::AddAccount => Group::Accounts,
@@ -654,6 +659,7 @@ impl Command {
             }
             Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
             Command::Contacts => crate::pages::open_contacts(nav, |_| {}),
+            Command::Attachments => nav.activate(Tab::Attachments),
             Command::NewContact => crate::pages::open_contacts(nav, |book| book.create()),
             Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
@@ -725,6 +731,7 @@ mod tests {
                 | Command::SyncMail => Group::Mail,
                 Command::GoTo(_)
                 | Command::Contacts
+                | Command::Attachments
                 | Command::NewContact
                 | Command::GoToExtension(_) => Group::GoTo,
                 Command::AddAccount => Group::Accounts,

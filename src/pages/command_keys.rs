@@ -114,6 +114,7 @@ pub(crate) fn mobile_commands() -> impl IntoElement {
         untracked(move || {
             book.open.get_untracked()
                 && !nav.settings_page_open()
+                && !nav.attachment_page_open()
                 && nav.extension_page().is_none()
                 && nav.standalone_page().is_none()
                 && !(nav.mobile_composer_id().is_some() && !nav.composer_suspended())

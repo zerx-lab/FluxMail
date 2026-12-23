@@ -39,10 +39,11 @@ use super::{
 use crate::{
     i18n::tr,
     mail_security::{
-        AttachmentKind, BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning,
-        READER_BRIDGE_JS, RemoteResourcePolicy, format_file_size,
+        BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, READER_BRIDGE_JS,
+        RemoteResourcePolicy, format_file_size,
     },
 };
+use fluxmail_proto::AttachmentKind;
 
 /// Keep each action group intact as the reading column narrows.
 pub(crate) fn toolbar() -> View {

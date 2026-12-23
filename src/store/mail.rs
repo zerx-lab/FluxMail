@@ -311,44 +311,31 @@ impl Store {
         }
     }
 
-    /// Downloads one MIME part (an attachment or inline `cid:` image).
+    /// A catalog request must still refer to the MIME source that supplied
+    /// its name. Reader requests use the current source.
     pub(crate) async fn attachment(
         self,
         message: MessageId,
         part: PartId,
+        generation: Option<u64>,
+        range: Option<(u64, u64)>,
     ) -> Result<Vec<u8>, Message> {
-        match self
-            .request(Query::Attachment {
+        let query = match generation {
+            Some(generation) => Query::IndexedAttachment {
+                message,
+                generation,
+                part,
+                range,
+            },
+            None => Query::Attachment {
                 message,
                 part,
-                range: None,
-            })
-            .await
-            .map_err(mail_failure)?
-        {
-            Response::Attachment(bytes) => Ok(bytes.0),
-            _ => Err(Message::MailOperation),
-        }
-    }
-
-    /// Downloads a byte range `(offset, length)` of one MIME part on demand.
-    pub(crate) async fn attachment_range(
-        self,
-        message: MessageId,
-        part: PartId,
-        offset: u64,
-        length: u64,
-    ) -> Result<Vec<u8>, Message> {
-        match self
-            .request(Query::Attachment {
-                message,
-                part,
-                range: Some((offset, length)),
-            })
-            .await
-            .map_err(mail_failure)?
-        {
-            Response::Attachment(bytes) => Ok(bytes.0),
+                range,
+            },
+        };
+        match self.request(query).await.map_err(mail_failure)? {
+            Response::Attachment(bytes) if generation.is_none() => Ok(bytes.0),
+            Response::IndexedAttachment(bytes) if generation.is_some() => Ok(bytes.0),
             _ => Err(Message::MailOperation),
         }
     }
