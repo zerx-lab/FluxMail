@@ -163,7 +163,7 @@ fn dynamic_workspaces_settings_and_commands_integrate_with_workbench_and_palette
         ext.register_workspace(
             WorkspaceRegistration::new(
                 ExtensionId::new("ext.calendar"),
-                "Calendar",
+                "Planner",
                 Icon::Clock,
                 move || {
                     let c = Rc::clone(&counter_view);
@@ -209,7 +209,7 @@ fn dynamic_workspaces_settings_and_commands_integrate_with_workbench_and_palette
     app.wait_for("Welcome to FluxMail").unwrap();
 
     // Open dynamic workspace via activity rail.
-    app.press("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Planner]").unwrap();
     app.wait_for("Calendar Extension Body").unwrap();
 
     // Trigger dynamic command via Cmd+K palette.

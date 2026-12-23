@@ -567,6 +567,7 @@ impl SettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Tab {
     Mail,
+    Calendar,
     Contacts,
     Attachments,
     Settings,
@@ -582,7 +583,8 @@ impl Tab {
         match self {
             Tab::Mail => false,
             Tab::Extension(id) => extensions.workspace_closable(id),
-            Tab::Contacts
+            Tab::Calendar
+            | Tab::Contacts
             | Tab::Attachments
             | Tab::Settings
             | Tab::Compose(_)

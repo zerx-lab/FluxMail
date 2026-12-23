@@ -1,7 +1,7 @@
 use fluxmail_proto::{
-    AccountId, ContactId, DirectoryId, EmailAddress, Failure, FailureKind, IdentityId, KeyId,
-    MailboxId, MailboxRole, MessageId, OperationId, OutboxId, SavedSearchId, TagId, TemplateId,
-    ThreadId,
+    AccountId, CalendarEventId, CalendarId, ContactId, DirectoryId, EmailAddress, Failure,
+    FailureKind, IdentityId, KeyId, MailboxId, MailboxRole, MessageId, OperationId, OutboxId,
+    SavedSearchId, TagId, TemplateId, ThreadId,
 };
 
 use crate::{
@@ -82,6 +82,12 @@ pub enum Error {
     File(#[from] crate::FileError),
     #[error("{0}")]
     InvalidBackup(String),
+    #[error("{0}")]
+    InvalidCalendar(String),
+    #[error("no calendar has id {0}")]
+    CalendarNotFound(CalendarId),
+    #[error("no calendar event has id {0}")]
+    CalendarEventNotFound(CalendarEventId),
     #[error(
         "the backup is of format version {found}, newer than the version {supported} this engine reads"
     )]
@@ -303,6 +309,8 @@ impl From<Error> for Failure {
             | Error::OutboxNotFound(_)
             | Error::MessageNotFound(_)
             | Error::MessageGone(_)
+            | Error::CalendarNotFound(_)
+            | Error::CalendarEventNotFound(_)
             | Error::MailboxNotFound(_)
             | Error::OperationNotFound(_)
             | Error::ThreadNotFound(_)
@@ -346,6 +354,7 @@ impl From<Error> for Failure {
             | Error::InvalidRetention(_)
             | Error::InvalidTranslation(_)
             | Error::InvalidDomain(_)
+            | Error::InvalidCalendar(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::Unsubscribe(reason) => FailureKind::Unsubscribe(*reason),
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,

@@ -23,6 +23,7 @@ mod add_account;
 mod appearance;
 mod archive;
 mod attachments;
+mod calendar;
 mod command_keys;
 mod compose;
 mod contact_editor;

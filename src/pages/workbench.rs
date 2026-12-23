@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 
 use super::{
     add_account::add_account_dialog,
+    calendar::{calendar_dialogs, calendar_surface, provide_planner},
     command_keys::{bind_command_keys, command_palette},
     compose::{compose_tab, ensure_compose_cache},
     contacts::contacts_surface,
@@ -63,6 +64,7 @@ fn workbench_view() -> impl IntoElement {
     };
     provide_context(cx.panes);
     provide_context(cx.mail);
+    provide_planner();
     bind_command_keys(cx, move || nav.active() == Tab::Contacts);
     let rail_tools = view()
         .items_center()
@@ -79,6 +81,7 @@ fn workbench_view() -> impl IntoElement {
     let top_activities = move || {
         let mut list = vec![
             activity(Tab::Mail, Icon::Mail, "workbench.mail"),
+            activity(Tab::Calendar, Icon::Calendar, "calendar.title"),
             activity(Tab::Contacts, Icon::Contacts, "contacts.title"),
             activity(Tab::Attachments, Icon::Paperclip, "attachments.title"),
         ];
@@ -182,6 +185,7 @@ fn workbench_view() -> impl IntoElement {
         )
         .child(extensions.render_slot(SlotId::WorkbenchOverlay))
         .child(add_account_dialog())
+        .children(calendar_dialogs())
         .child(when(
             move || nav.palette_open(),
             move || command_palette(cx),
@@ -319,6 +323,14 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
             busy: false,
             closable: tab.closable_with(extensions),
         }),
+        Tab::Calendar => Some(StripTab {
+            value: tab,
+            glyph: Icon::Calendar,
+            label: UiLabel::Key("calendar.title"),
+            title: None,
+            busy: false,
+            closable: tab.closable_with(extensions),
+        }),
         Tab::Contacts => Some(StripTab {
             value: tab,
             glyph: Icon::Contacts,
@@ -393,6 +405,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     enum Shown {
         Welcome,
         Mounted,
+        Calendar,
         Contacts,
         Compose(u64),
         Extension(ExtensionId),
@@ -413,6 +426,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     let shown = computed(move || match nav.active() {
         Tab::Mail if !store.has_accounts() => Shown::Welcome,
         Tab::Mail | Tab::MailPage(_) | Tab::Settings | Tab::Attachments => Shown::Mounted,
+        Tab::Calendar => Shown::Calendar,
         Tab::Contacts => Shown::Contacts,
         Tab::Compose(id) => Shown::Compose(id),
         Tab::Extension(id) => Shown::Extension(id),
@@ -465,6 +479,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
             untracked(move || match active {
                 Shown::Welcome => welcome_panel_surface().into_element(),
                 Shown::Mounted => view().hidden().into_element(),
+                Shown::Calendar => calendar_surface().into_element(),
                 Shown::Contacts => contacts_surface().into_element(),
                 Shown::Compose(id) => compose_tab(id, cache).into_element(),
                 Shown::Extension(id) => extensions

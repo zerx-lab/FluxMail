@@ -25,6 +25,7 @@ impl Engine {
     pub(in crate::engine) fn track_invitation(
         &self,
         account: AccountId,
+        message: MessageId,
         body: &mut MessageBody,
     ) -> Result<(), Error> {
         let Some(invitation) = body.invitation.as_deref_mut() else {
@@ -33,19 +34,30 @@ impl Engine {
         let instance = invites::instance_key(invitation.recurrence_id.as_ref());
         let mut storage = self.shared.lock()?;
         let held = storage.invitation(account, &invitation.uid, &instance)?;
-        let record = match invites::track(account, held.as_ref(), invitation) {
+        let (record, changed) = match invites::track(account, held.as_ref(), invitation) {
             Some(changed) => {
                 if !storage.put_invitation(&changed)? {
                     return Ok(());
                 }
-                changed
+                (changed, true)
             }
             None => match held {
-                Some(held) => held,
+                Some(held) => (held, false),
                 None => return Ok(()),
             },
         };
         invites::overlay(&record, invitation);
+        if changed {
+            let now = self.shared.clock.now();
+            super::super::calendar::mirror_invitation(
+                &mut storage,
+                account,
+                Some(message),
+                invitation,
+                &record,
+                now,
+            )?;
+        }
         Ok(())
     }
 
@@ -72,7 +84,7 @@ impl Engine {
                 .message_links(message)?
                 .ok_or(Error::MessageNotFound(message))?
         };
-        let invitation = self
+        let mut invitation = self
             .message_body(message)?
             .invitation
             .ok_or_else(|| invalid("the message holds no calendar invitation"))?;
@@ -214,6 +226,15 @@ impl Engine {
         let held = storage.invitation(account, &invitation.uid, &instance)?;
         let record = invites::answered(account, held, &invitation, &me.address, response, now);
         storage.put_invitation(&record)?;
+        invites::overlay(&record, &mut invitation);
+        super::super::calendar::mirror_invitation(
+            &mut storage,
+            account,
+            Some(message),
+            &invitation,
+            &record,
+            now,
+        )?;
         Ok(())
     }
 }
@@ -276,6 +297,15 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     let held = storage.invitation(ctx.account, &invitation.uid, &instance)?;
     if let Some(record) = invites::track(ctx.account, held.as_ref(), &invitation) {
         storage.put_invitation(&record)?;
+        let now = ctx.shared.clock.now();
+        super::super::calendar::mirror_invitation(
+            &mut storage,
+            ctx.account,
+            None,
+            &invitation,
+            &record,
+            now,
+        )?;
     }
     Ok(())
 }

@@ -13,6 +13,7 @@ mod attachments;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
 mod backup;
+pub(crate) mod calendar;
 pub(crate) mod capabilities;
 pub(crate) mod contacts;
 mod directories;
@@ -235,6 +236,13 @@ impl Engine {
             Query::Contact { id } => self.contact(id).map(Response::Contact),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
+            Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarEvents { from, to, zone } => self
+                .calendar_events(from, to, zone)
+                .map(Response::CalendarEvents),
+            Query::CalendarEvent { id } => self
+                .calendar_event(id)
+                .map(|event| Response::CalendarEvent(event.map(Box::new))),
             Query::CardDav { account } => self.card_dav(account).map(Response::CardDav),
             Query::DiscoverCardDav {
                 account,
@@ -466,6 +474,17 @@ impl Engine {
                 password,
             } => self.set_card_dav(account, settings, password),
             Command::SyncContacts { account } => self.sync_contacts(account),
+            Command::SaveCalendar {
+                id,
+                name,
+                color,
+                enabled,
+            } => self.save_calendar(id, name, color, enabled),
+            Command::DeleteCalendar { id } => self.delete_calendar(id),
+            Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
+            Command::DeleteCalendarEvent { id, recurrence_id } => {
+                self.delete_calendar_event(id, recurrence_id)
+            }
             Command::RemoveDirectory { id } => self.remove_directory(id),
             Command::ImportDiscoveredCertificate {
                 address,

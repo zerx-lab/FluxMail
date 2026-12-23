@@ -3,6 +3,18 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{AccountId, KeywordHue, MessageId};
+
+id!(
+    /// A calendar the engine keeps events in.
+    CalendarId
+);
+
+id!(
+    /// An event in a calendar.
+    CalendarEventId
+);
+
 /// What an iTIP message asks of its recipient (the `METHOD` of the
 /// iCalendar object, RFC 5546 section 1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -163,6 +175,9 @@ pub struct Invitation {
     pub end: Option<EventTime>,
     /// The `RRULE` as written, for a client that expands it.
     pub recurrence: Option<String>,
+    /// The starts the organizer excluded (`EXDATE`).
+    #[serde(default)]
+    pub exdates: Vec<EventTime>,
     pub status: Option<EventStatus>,
     /// A comment of the sender (`COMMENT`): what an attendee wrote with an
     /// answer.
@@ -171,6 +186,171 @@ pub struct Invitation {
     pub attendees: Vec<Participant>,
     #[serde(default)]
     pub state: InvitationState,
+}
+
+// ----------------------------------------------------------- calendar
+
+/// Where a calendar's events come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarKind {
+    /// A calendar kept on this device.
+    Local,
+    /// The invitations of one mail account, shown from the account's mail.
+    Invitations,
+}
+
+/// A calendar the engine keeps events in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Calendar {
+    pub id: CalendarId,
+    /// Trimmed, not empty.
+    pub name: String,
+    pub color: KeywordHue,
+    pub kind: CalendarKind,
+    /// The account whose invitations this calendar shows; `None` for a local
+    /// calendar.
+    pub account: Option<AccountId>,
+    /// Hidden calendars keep their events and do not show them.
+    pub enabled: bool,
+    /// Invitation calendars follow mail; their events are answered from
+    /// their message.
+    pub read_only: bool,
+}
+
+/// How long before an event starts it reminds the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EventReminder {
+    /// Minutes before the start; `0` reminds at the start.
+    pub minutes_before: u32,
+}
+
+/// A change to one instance of a recurring event, keyed by the start of the
+/// instance it replaces (`RECURRENCE-ID`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventOverride {
+    pub recurrence_id: EventTime,
+    #[serde(default)]
+    pub start: Option<EventTime>,
+    #[serde(default)]
+    pub end: Option<EventTime>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    /// The description this instance shows instead of the event's.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The reminders this instance uses instead of the event's.
+    #[serde(default)]
+    pub reminders: Option<Vec<EventReminder>>,
+    /// The organizer cancelled this instance.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// An event as a calendar holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub id: CalendarEventId,
+    pub calendar: CalendarId,
+    /// The iCalendar `UID`, the same across edits and in invitations.
+    pub uid: String,
+    pub summary: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    pub start: EventTime,
+    pub end: EventTime,
+    /// An `RRULE` value (`FREQ=WEEKLY;BYDAY=MO`), without `RRULE:`.
+    #[serde(default)]
+    pub recurrence: Option<String>,
+    /// Starts of instances excluded from the recurrence (`EXDATE`).
+    #[serde(default)]
+    pub exdates: Vec<EventTime>,
+    #[serde(default)]
+    pub overrides: Vec<EventOverride>,
+    pub status: EventStatus,
+    #[serde(default)]
+    pub organizer: Option<Participant>,
+    #[serde(default)]
+    pub attendees: Vec<Participant>,
+    #[serde(default)]
+    pub reminders: Vec<EventReminder>,
+    /// The mail message this event came from, when it came from mail.
+    #[serde(default)]
+    pub message: Option<MessageId>,
+    /// Seconds since the Unix epoch.
+    pub created: i64,
+    pub updated: i64,
+}
+
+/// An event to create or replace: `id` names the event to edit, `None`
+/// makes a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEventDraft {
+    #[serde(default)]
+    pub id: Option<CalendarEventId>,
+    /// The start of the instance an edit changes instead of the event; the
+    /// series keeps its rule and its other instances.
+    #[serde(default)]
+    pub recurrence_id: Option<EventTime>,
+    pub calendar: CalendarId,
+    pub summary: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    pub start: EventTime,
+    /// `None` gives one hour, or one day for an all-day event.
+    #[serde(default)]
+    pub end: Option<EventTime>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
+    #[serde(default)]
+    pub exdates: Vec<EventTime>,
+    #[serde(default)]
+    pub overrides: Vec<EventOverride>,
+    #[serde(default)]
+    pub reminders: Vec<EventReminder>,
+    #[serde(default)]
+    pub attendees: Vec<Participant>,
+    #[serde(default)]
+    pub message: Option<MessageId>,
+}
+
+/// One instance of an event in a time range, recurring ones expanded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarOccurrence {
+    pub event: CalendarEventId,
+    pub calendar: CalendarId,
+    pub uid: String,
+    pub summary: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Seconds since the Unix epoch; for an all-day occurrence, midnight UTC
+    /// of the date.
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+    /// The event repeats, so this occurrence is one of many.
+    pub recurring: bool,
+    /// Start of the instance the recurrence names; equal to `start` unless
+    /// the instance was moved.
+    pub instance: i64,
+    pub status: EventStatus,
+    #[serde(default)]
+    pub organizer: Option<Participant>,
+    #[serde(default)]
+    pub attendees: Vec<Participant>,
+    #[serde(default)]
+    pub message: Option<MessageId>,
+    /// The reminders this occurrence uses.
+    #[serde(default)]
+    pub reminders: Vec<EventReminder>,
 }
 
 /// An invitation or a cancellation a draft sends as the organizer, from the

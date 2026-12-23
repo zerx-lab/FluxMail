@@ -24,7 +24,7 @@ use fluxmail_proto::{AccountId, Event, FlagChange, MailboxRole, MessageId};
 use super::Engine;
 use super::flags::change_flags;
 use super::place::place;
-use super::{reminders, retention};
+use super::{calendar, reminders, retention};
 use crate::Error;
 use crate::shared::{Locked, Shared};
 
@@ -119,8 +119,9 @@ fn round(shared: &Arc<Shared>) -> Result<Option<Duration>, Error> {
     end_due(shared, &mut storage)?;
     let reminder = reminders::check(shared, &mut storage)?;
     let retention = retention::check(shared, &mut storage)?;
+    let calendar = calendar::check_reminders(shared, &mut storage)?;
     let now = shared.clock.now();
-    let next = [storage.next_snooze()?, reminder, retention]
+    let next = [storage.next_snooze()?, reminder, retention, calendar]
         .into_iter()
         .flatten()
         .min();

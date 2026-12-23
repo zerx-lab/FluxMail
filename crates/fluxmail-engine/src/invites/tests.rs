@@ -248,6 +248,7 @@ fn request(sequence: u32, stamp: i64, attendees: &[Participant]) -> Invitation {
         start: Some(at(utc(2026, 12, 16, 9, 0))),
         end: None,
         recurrence: None,
+        exdates: Vec::new(),
         status: Some(EventStatus::Confirmed),
         comment: None,
         organizer: Some(organizer()),

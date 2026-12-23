@@ -16,7 +16,7 @@ use nsh_core::{
 };
 
 use super::{
-    date::{local_zone, message_date, now},
+    date::{local_zone, now, short_date, short_message_date},
     dialog::scrim,
     field::field_heading,
     icon::{Icon, IconSize, icon},
@@ -65,6 +65,8 @@ pub(crate) struct DateTimeField {
     placeholder: &'static str,
     optional: bool,
     after: Option<Rc<dyn Fn() -> Option<i64>>>,
+    past: bool,
+    date_only: Option<Rc<dyn Fn() -> bool>>,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
 }
@@ -82,6 +84,8 @@ pub(crate) fn date_time_field(
         placeholder,
         optional: false,
         after: None,
+        past: false,
+        date_only: None,
         disabled: None,
         on_edit: None,
     }
@@ -99,6 +103,19 @@ impl DateTimeField {
     /// a picked day takes its time of day.
     pub(crate) fn after(mut self, start: impl Fn() -> Option<i64> + 'static) -> Self {
         self.after = Some(Rc::new(start));
+        self
+    }
+
+    /// Lets days before today be picked: what the field dates may be over.
+    pub(crate) fn past(mut self) -> Self {
+        self.past = true;
+        self
+    }
+
+    /// Shows and picks the day alone while `date_only` (tracked) holds; the
+    /// value keeps its time of day for when it no longer does.
+    pub(crate) fn date_only(mut self, date_only: impl Fn() -> bool + 'static) -> Self {
+        self.date_only = Some(Rc::new(date_only));
         self
     }
 
@@ -123,18 +140,23 @@ impl IntoElement for DateTimeField {
             placeholder,
             optional,
             after,
+            past,
+            date_only,
             disabled,
             on_edit,
         } = self;
+        let date_only: Rc<dyn Fn() -> bool> = date_only.unwrap_or_else(|| Rc::new(|| false));
         let reduced = reduce_motion();
         let start: Rc<dyn Fn() -> Option<NaiveDateTime>> =
             Rc::new(move || after.as_ref().and_then(|start| start()).and_then(local));
         let first_day = {
             let start = start.clone();
             move || {
-                let today = now(local_zone()).and_then(|at| naive(at.datetime()));
-                let first = [today, start()].into_iter().flatten().max();
-                Some(Matcher::interval(first.map(|at| at.date()), None))
+                let today = (!past)
+                    .then(|| now(local_zone()).and_then(|at| naive(at.datetime())))
+                    .flatten();
+                let first = [today, start()].into_iter().flatten().max()?;
+                Some(Matcher::interval(Some(first.date()), None))
             }
         };
         let opens_on = {
@@ -151,10 +173,20 @@ impl IntoElement for DateTimeField {
             HourCycle::H23
         };
         let name = move || Some(SharedString::from(nsh_core::t!(label)));
+        let picks_day = Rc::clone(&date_only);
+        let precision = Rc::clone(&date_only);
         let picker = date_picker()
             .value(move || DateTime::Single(value.get().and_then(local)))
             .on_change(move |picked: &PickedDate| {
-                let next = picked.value.start().and_then(unix_seconds);
+                let held = value.get_untracked().and_then(local);
+                let next = picked
+                    .value
+                    .start()
+                    .map(|at| match held {
+                        Some(held) if untracked(|| picks_day()) => at.date().and_time(held.time()),
+                        _ => at,
+                    })
+                    .and_then(unix_seconds);
                 if value.get_untracked() != next {
                     value.set(next);
                     if let Some(on_edit) = &on_edit {
@@ -162,7 +194,7 @@ impl IntoElement for DateTimeField {
                     }
                 }
             })
-            .time_precision(Some(TimePrecision::Minute))
+            .time_precision(move || (!precision()).then_some(TimePrecision::Minute))
             .hour_cycle(hour_cycle)
             .default_time(default_time)
             .default_month(opens_on)
@@ -207,10 +239,10 @@ impl IntoElement for DateTimeField {
             .row_class("flex-row justify-between")
             .item_class(
                 "h-8 min-w-8 px-1 items-center justify-center rounded-md text-sm \
-                 text-foreground hover:bg-accent focus:bg-accent \
-                 selected:bg-primary selected:text-primary-foreground \
+                 text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring \
+                 selected:bg-primary selected:text-primary-foreground selected:hover:bg-primary \
                  data-today:border data-today:border-primary \
-                 data-outside:opacity-50 disabled:opacity-30",
+                 data-outside:opacity-65 disabled:opacity-60",
             )
             .render_item(|entry: &CalendarEntry| calendar_item(entry))
             .time_class("flex-row items-center justify-between pt-2 border-t border-border")
@@ -224,7 +256,7 @@ impl IntoElement for DateTimeField {
             )
             .segment_class("text-sm tabular-nums px-0.5 rounded-sm focus:bg-accent")
             .separator_class("text-sm text-muted-foreground")
-            .trigger(trigger(value, placeholder, optional));
+            .trigger(trigger(value, placeholder, optional, date_only));
         view()
             .gap_1()
             .child(field_heading(label, optional))
@@ -236,8 +268,21 @@ impl IntoElement for DateTimeField {
 /// The field-shaped button that opens the calendar: a calendar glyph, the
 /// moment in the system's date format (the placeholder while unset) and a
 /// chevron.
-fn trigger(value: Signal<Option<i64>>, placeholder: &'static str, optional: bool) -> View {
-    let shown = move || value.get().and_then(message_date);
+fn trigger(
+    value: Signal<Option<i64>>,
+    placeholder: &'static str,
+    optional: bool,
+    date_only: Rc<dyn Fn() -> bool>,
+) -> View {
+    let shown = move || {
+        value.get().and_then(|at| {
+            if date_only() {
+                Some(short_date(at).into())
+            } else {
+                short_message_date(at)
+            }
+        })
+    };
     view()
         .flex_row()
         .items_center()

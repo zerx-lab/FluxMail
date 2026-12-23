@@ -9,13 +9,14 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ContactId, ContactSource,
-    ContactSummary, Correspondent, CryptoScheme, Directory, DirectoryId, GmailView, Identity,
-    IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver,
-    KeywordHue, MailView, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
-    MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Priority, Proxy,
-    ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, ScreenedSender,
-    Screening, Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup, SenderGroupCursor,
+    Account, AccountId, AccountProxy, Calendar, CalendarEvent, CalendarEventId, CalendarId,
+    CalendarKind, CardDavSettings, CertificatePin, ContactId, ContactSource, ContactSummary,
+    Correspondent, CryptoScheme, Directory, DirectoryId, GmailView, Identity, IdentityFields,
+    IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver, KeywordHue, MailView,
+    Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
+    NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Priority, Proxy, ProxyRoute,
+    ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId, ScreenedSender, Screening,
+    Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup, SenderGroupCursor,
     SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
     TrustedCertificate, sender_key,
 };
@@ -71,6 +72,11 @@ struct StorageData {
     duplicate_ids: HashMap<(AccountId, String), i64>,
     receipt_policies: HashMap<AccountId, ReceiptPolicy>,
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
+    calendars: Vec<Calendar>,
+    calendar_events: Vec<CalendarEvent>,
+    calendar_reminder_fires: HashSet<(CalendarEventId, i64, u32)>,
+    last_calendar: i64,
+    last_calendar_event: i64,
     last_account: i64,
     last_mailbox: i64,
     last_message: i64,
@@ -1414,6 +1420,16 @@ impl Storage for MemoryStorage {
         data.duplicate_ids.retain(|(owner, _), _| *owner != id);
         data.receipt_policies.remove(&id);
         data.invitations.retain(|(owner, _, _), _| *owner != id);
+        let gone: Vec<CalendarId> = data
+            .calendars
+            .iter()
+            .filter(|calendar| calendar.account == Some(id))
+            .map(|calendar| calendar.id)
+            .collect();
+        data.calendars
+            .retain(|calendar| calendar.account != Some(id));
+        data.calendar_events
+            .retain(|event| !gone.contains(&event.calendar));
         data.account_proxies.retain(|entry| entry.account != id);
         data.ops.retain(|op| op.account != id);
         data.card_dav.remove(&id);
@@ -5446,6 +5462,177 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(true)
+    }
+
+    fn calendars(&self) -> Result<Vec<Calendar>, StorageError> {
+        Ok(locked(&self.0).calendars.clone())
+    }
+
+    fn insert_calendar(
+        &mut self,
+        name: &str,
+        color: KeywordHue,
+        kind: CalendarKind,
+        account: Option<AccountId>,
+        enabled: bool,
+    ) -> Result<Calendar, StorageError> {
+        let mut data = locked(&self.0);
+        data.last_calendar += 1;
+        let calendar = Calendar {
+            id: CalendarId::new(data.last_calendar),
+            name: name.to_owned(),
+            color,
+            kind,
+            account,
+            enabled,
+            read_only: kind == CalendarKind::Invitations,
+        };
+        data.calendars.push(calendar.clone());
+        data.writes += 1;
+        Ok(calendar)
+    }
+
+    fn update_calendar(&mut self, calendar: &Calendar) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(stored) = data
+            .calendars
+            .iter_mut()
+            .find(|stored| stored.id == calendar.id)
+        else {
+            return Ok(false);
+        };
+        if stored.name != calendar.name
+            || stored.color != calendar.color
+            || stored.enabled != calendar.enabled
+        {
+            stored.name.clone_from(&calendar.name);
+            stored.color = calendar.color;
+            stored.enabled = calendar.enabled;
+            data.writes += 1;
+        }
+        Ok(true)
+    }
+
+    fn delete_calendar(&mut self, id: CalendarId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.calendars.len();
+        data.calendars.retain(|calendar| calendar.id != id);
+        let removed = data.calendars.len() != before;
+        if removed {
+            data.calendar_events.retain(|event| event.calendar != id);
+            let held: HashSet<CalendarEventId> =
+                data.calendar_events.iter().map(|event| event.id).collect();
+            data.calendar_reminder_fires
+                .retain(|(event, _, _)| held.contains(event));
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn calendar_event(&self, id: CalendarEventId) -> Result<Option<CalendarEvent>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_events
+            .iter()
+            .find(|event| event.id == id)
+            .cloned())
+    }
+
+    fn calendar_event_by_uid(
+        &self,
+        calendar: CalendarId,
+        uid: &str,
+    ) -> Result<Option<CalendarEvent>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_events
+            .iter()
+            .find(|event| event.calendar == calendar && event.uid == uid)
+            .cloned())
+    }
+
+    fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, StorageError> {
+        let data = locked(&self.0);
+        let mut events: Vec<CalendarEvent> = data
+            .calendar_events
+            .iter()
+            .filter(|event| {
+                event.recurrence.is_some()
+                    || (event.start.seconds < to.saturating_add(86_400)
+                        && event.end.seconds > from.saturating_sub(86_400))
+            })
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| event.start.seconds);
+        Ok(events)
+    }
+
+    fn insert_calendar_event(
+        &mut self,
+        event: &CalendarEvent,
+    ) -> Result<CalendarEvent, StorageError> {
+        let mut data = locked(&self.0);
+        data.last_calendar_event += 1;
+        let mut stored = event.clone();
+        stored.id = CalendarEventId::new(data.last_calendar_event);
+        data.calendar_events.push(stored.clone());
+        data.writes += 1;
+        Ok(stored)
+    }
+
+    fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(stored) = data
+            .calendar_events
+            .iter_mut()
+            .find(|stored| stored.id == event.id)
+        else {
+            return Ok(false);
+        };
+        if stored != event {
+            *stored = event.clone();
+            data.writes += 1;
+        }
+        Ok(true)
+    }
+
+    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.calendar_events.len();
+        data.calendar_events.retain(|event| event.id != id);
+        let removed = data.calendar_events.len() != before;
+        if removed {
+            data.calendar_reminder_fires
+                .retain(|(event, _, _)| *event != id);
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn calendar_reminder_fired(
+        &self,
+        event: CalendarEventId,
+        occurrence: i64,
+        minutes_before: u32,
+    ) -> Result<bool, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_reminder_fires
+            .contains(&(event, occurrence, minutes_before)))
+    }
+
+    fn record_calendar_reminder(
+        &mut self,
+        event: CalendarEventId,
+        occurrence: i64,
+        minutes_before: u32,
+        _fired_at: i64,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .calendar_reminder_fires
+            .insert((event, occurrence, minutes_before))
+        {
+            data.writes += 1;
+        }
+        Ok(())
     }
 
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {

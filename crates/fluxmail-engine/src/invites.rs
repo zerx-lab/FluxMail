@@ -477,6 +477,7 @@ pub(crate) fn prepare(
         comment: None,
         organizer: Some(organizer.clone()),
         attendees,
+        exdates: Vec::new(),
         state: fluxmail_proto::InvitationState::default(),
     };
     Ok(Prepared {

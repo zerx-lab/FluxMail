@@ -177,8 +177,10 @@ fn an_outlook_invitation_resolves_its_windows_zone_through_its_own_vtimezone() {
         invitation.location.as_deref(),
         Some("Microsoft Teams Meeting")
     );
-    // July: central European summer time, two hours ahead of UTC.
-    let zone = EventZone::Named("W. Europe Standard Time".to_owned());
+    // July: central European summer time, two hours ahead of UTC. The
+    // Windows name is kept as its IANA zone, so repeating events expand in
+    // that zone across DST changes.
+    let zone = EventZone::Named("Europe/Berlin".to_owned());
     assert_eq!(
         invitation.start,
         Some(instant(utc(2026, 7, 8, 8, 0), zone.clone()))
@@ -527,4 +529,16 @@ fn a_message_carries_its_invitation_as_a_calendar_part_or_as_an_ics_attachment()
     // No calendar part, no invitation.
     let plain = b"Subject: x\r\n\r\nhello";
     assert_eq!(parse::body(id, plain).invitation, None);
+}
+
+#[test]
+fn an_invitation_reads_its_exdates() {
+    let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+               UID:ex@example.org\r\nDTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\n\
+               RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20260102T090000Z\r\nEND:VEVENT\r\n\
+               END:VCALENDAR\r\n";
+    let invitation = read(raw.as_bytes(), None).expect("an invitation");
+    assert_eq!(invitation.exdates.len(), 1);
+    assert_eq!(invitation.exdates[0].seconds, utc(2026, 1, 2, 9, 0));
+    assert_eq!(invitation.exdates[0].zone, EventZone::Utc);
 }

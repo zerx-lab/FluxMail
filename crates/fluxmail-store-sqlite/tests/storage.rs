@@ -11819,3 +11819,152 @@ fn a_domain_is_what_follows_the_last_at_sign() {
         .collect();
     assert_eq!(keys, ["x@", "local", "c.example"]);
 }
+
+#[test]
+fn calendars_and_events_persist_range_filtered_events_and_overrides() {
+    use fluxmail_proto::{
+        CalendarEvent, CalendarEventId, CalendarKind, EventOverride, EventReminder, EventStatus,
+        EventTime, EventZone,
+    };
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let calendar = storage
+        .insert_calendar(
+            "Personal",
+            KeywordHue::Blue,
+            CalendarKind::Local,
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(storage.calendars().unwrap(), vec![calendar.clone()]);
+    assert!(storage.delete_calendar(calendar.id).unwrap());
+    assert!(storage.calendars().unwrap().is_empty());
+
+    let calendar = storage
+        .insert_calendar(
+            "Personal",
+            KeywordHue::Blue,
+            CalendarKind::Local,
+            None,
+            true,
+        )
+        .unwrap();
+    let at = |seconds: i64| EventTime {
+        seconds,
+        zone: EventZone::Utc,
+        all_day: false,
+    };
+    let event = CalendarEvent {
+        id: CalendarEventId::new(0),
+        calendar: calendar.id,
+        uid: "uid-1@example.org".to_owned(),
+        summary: "Standup".to_owned(),
+        description: Some("Daily".to_owned()),
+        location: Some("Room 1".to_owned()),
+        start: at(1_000),
+        end: at(2_600),
+        recurrence: Some("FREQ=DAILY;COUNT=3".to_owned()),
+        exdates: vec![at(1_000)],
+        overrides: vec![EventOverride {
+            recurrence_id: at(86_400 + 1_000),
+            start: Some(at(86_400 + 2_000)),
+            end: None,
+            summary: Some("Moved".to_owned()),
+            location: None,
+            description: None,
+            reminders: None,
+            cancelled: false,
+        }],
+        status: EventStatus::Confirmed,
+        organizer: None,
+        attendees: vec![Participant {
+            address: "ada@example.org".to_owned(),
+            name: Some("Ada".to_owned()),
+            role: ParticipantRole::Chair,
+            status: ParticipationStatus::Accepted,
+            rsvp: false,
+        }],
+        reminders: vec![EventReminder { minutes_before: 10 }],
+        message: Some(MessageId::new(5)),
+        created: 10,
+        updated: 11,
+    };
+    let inserted = storage.insert_calendar_event(&event).unwrap();
+    assert_ne!(inserted.id, CalendarEventId::new(0));
+    assert_eq!(
+        storage.calendar_event(inserted.id).unwrap().as_ref(),
+        Some(&inserted)
+    );
+    assert_eq!(
+        storage
+            .calendar_event_by_uid(calendar.id, "uid-1@example.org")
+            .unwrap()
+            .unwrap()
+            .id,
+        inserted.id
+    );
+    // A recurring event is always returned; a later non-recurring one only
+    // when it overlaps.
+    let far = CalendarEvent {
+        id: CalendarEventId::new(0),
+        uid: "uid-2@example.org".to_owned(),
+        start: at(500_000),
+        end: at(500_600),
+        recurrence: None,
+        exdates: Vec::new(),
+        overrides: Vec::new(),
+        ..event.clone()
+    };
+    let far = storage.insert_calendar_event(&far).unwrap();
+    let near: Vec<CalendarEventId> = storage
+        .calendar_events(0, 10_000)
+        .unwrap()
+        .iter()
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(near, [inserted.id]);
+    let all: Vec<CalendarEventId> = storage
+        .calendar_events(499_000, 501_000)
+        .unwrap()
+        .iter()
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(all, [inserted.id, far.id]);
+
+    let mut changed = inserted.clone();
+    changed.summary = "Changed".to_owned();
+    assert!(storage.update_calendar_event(&changed).unwrap());
+    assert_eq!(
+        storage
+            .calendar_event(inserted.id)
+            .unwrap()
+            .unwrap()
+            .summary,
+        "Changed"
+    );
+    assert!(
+        !storage
+            .calendar_reminder_fired(inserted.id, 1_000, 10)
+            .unwrap()
+    );
+    storage
+        .record_calendar_reminder(inserted.id, 1_000, 10, 900)
+        .unwrap();
+    assert!(
+        storage
+            .calendar_reminder_fired(inserted.id, 1_000, 10)
+            .unwrap()
+    );
+    assert!(storage.delete_calendar_event(inserted.id).unwrap());
+    assert!(storage.calendar_event(inserted.id).unwrap().is_none());
+    assert!(
+        !storage
+            .calendar_reminder_fired(inserted.id, 1_000, 10)
+            .unwrap()
+    );
+    assert!(!storage.delete_calendar_event(inserted.id).unwrap());
+
+    // Removing the calendar removes its events.
+    assert!(storage.delete_calendar(calendar.id).unwrap());
+    assert!(storage.calendar_event(far.id).unwrap().is_none());
+}

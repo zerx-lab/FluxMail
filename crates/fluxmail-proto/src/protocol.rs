@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AbuseKind, Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
+    Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarOccurrence,
     CardDavSettings, CertificateInfo, CodeExposure, Contact, ContactFields, ContactGroup,
     ContactId, ContactPage, ContactPageRequest, CustomOAuth, Directory, DirectoryEntry,
     DirectoryId, DiscoveredCertificate, DiscoveredKey, DkimKeyConfig, DkimKeySource, Draft,
@@ -19,8 +20,9 @@ use crate::{
 };
 
 use crate::{
-    DomainIcon, DomainLogo, KeywordHue, MergeRequest, ReplyReminder, RetentionPolicy, Tag, TagId,
-    Template, TemplateDraft, TemplateId, TemplateRequest, TranslationRequest, TranslationResult,
+    DomainIcon, DomainLogo, EventTime, KeywordHue, MergeRequest, ReplyReminder, RetentionPolicy,
+    Tag, TagId, Template, TemplateDraft, TemplateId, TemplateRequest, TranslationRequest,
+    TranslationResult,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -364,6 +366,22 @@ pub enum Query {
         username: Option<String>,
         password: Option<String>,
     },
+    /// Every calendar: the local ones and each account's invitation calendar,
+    /// oldest first.
+    Calendars,
+    /// Instances of the events of enabled calendars between `from` and `to`
+    /// (seconds since the Unix epoch), with recurring events expanded.
+    /// `zone` is the IANA zone floating times are read in; `None` reads them
+    /// as UTC.
+    CalendarEvents {
+        from: i64,
+        to: i64,
+        #[serde(default)]
+        zone: Option<String>,
+    },
+    /// One event (`None` when there is none), with its recurrence rules as
+    /// stored.
+    CalendarEvent { id: CalendarEventId },
     /// A draft that quotes a stored message, to answer or forward it: the
     /// recipients, the subject, the quoted text and HTML, and for a forward
     /// the original's files. Nothing is saved: the client edits the draft
@@ -551,6 +569,9 @@ pub enum Response {
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
+    Calendars(Vec<Calendar>),
+    CalendarEvents(Vec<CalendarOccurrence>),
+    CalendarEvent(Option<Box<CalendarEvent>>),
     QuotedDraft(Draft),
     RemoteContentRules(Vec<RemoteContentRule>),
     RevocationCertificate(String),
@@ -1320,6 +1341,33 @@ pub enum Command {
     SyncContacts {
         account: AccountId,
     },
+    /// Creates a calendar (`id` is `None`) or changes one. An invitation
+    /// calendar changes only `enabled`.
+    SaveCalendar {
+        #[serde(default)]
+        id: Option<CalendarId>,
+        name: String,
+        color: KeywordHue,
+        enabled: bool,
+    },
+    /// Removes a local calendar and its events. The last local calendar and
+    /// invitation calendars stay; refusing the rest.
+    DeleteCalendar {
+        id: CalendarId,
+    },
+    /// Creates an event (`id` is `None`) or replaces the one `id` names.
+    /// Answered with [`Event::CalendarEventsChanged`].
+    SaveCalendarEvent {
+        draft: CalendarEventDraft,
+    },
+    /// Removes an event, or one instance of a recurring event when
+    /// `recurrence_id` names it. Answered with
+    /// [`Event::CalendarEventsChanged`].
+    DeleteCalendarEvent {
+        id: CalendarEventId,
+        #[serde(default)]
+        recurrence_id: Option<EventTime>,
+    },
     /// Sets the limits of a quota root of an IMAP account (`SETQUOTA`,
     /// RFC 9208): each resource in `limits` gets its limit, and a resource
     /// the list leaves out loses the one it had. A limit on a resource
@@ -1859,6 +1907,23 @@ pub enum Event {
     CardDavChanged {
         account: AccountId,
         settings: Option<CardDavSettings>,
+    },
+    /// The calendars after a change made here: ask again with
+    /// [`Query::Calendars`].
+    CalendarsChanged,
+    /// Events of the calendars changed: ask again with
+    /// [`Query::CalendarEvents`].
+    CalendarEventsChanged,
+    /// An event's reminder came due while the engine runs.
+    CalendarReminder {
+        event: CalendarEventId,
+        calendar: CalendarId,
+        /// The start of the occurrence the reminder is for, seconds since the
+        /// Unix epoch.
+        occurrence: i64,
+        minutes_before: u32,
+        summary: String,
+        location: Option<String>,
     },
     /// The remote content rules after a change made here, replacing what
     /// was known.
@@ -2849,6 +2914,7 @@ mod tests {
                 }),
                 end: None,
                 recurrence: Some("FREQ=WEEKLY".to_owned()),
+                exdates: Vec::new(),
                 status: Some(crate::EventStatus::Confirmed),
                 comment: None,
                 organizer: Some(crate::Participant {
@@ -4260,6 +4326,143 @@ mod tests {
                 account: None,
             }
         );
+    }
+
+    #[test]
+    fn calendar_queries_commands_and_events_round_trip() {
+        use crate::{
+            Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
+            CalendarOccurrence, EventOverride, EventReminder, EventStatus, EventTime, EventZone,
+            KeywordHue,
+        };
+        let time = EventTime {
+            seconds: 1_767_600_000,
+            zone: EventZone::Named("Europe/Berlin".to_owned()),
+            all_day: false,
+        };
+        let calendar = Calendar {
+            id: CalendarId::new(3),
+            name: "Personal".to_owned(),
+            color: KeywordHue::Blue,
+            kind: CalendarKind::Local,
+            account: None,
+            enabled: true,
+            read_only: false,
+        };
+        let event = CalendarEvent {
+            id: CalendarEventId::new(9),
+            calendar: calendar.id,
+            uid: "fluxmail-1@fluxmail".to_owned(),
+            summary: "Standup".to_owned(),
+            description: Some("Daily sync".to_owned()),
+            location: Some("Room 1".to_owned()),
+            start: time.clone(),
+            end: EventTime {
+                seconds: time.seconds + 1800,
+                ..time.clone()
+            },
+            recurrence: Some("FREQ=WEEKLY;BYDAY=MO,TU".to_owned()),
+            exdates: vec![time.clone()],
+            overrides: vec![EventOverride {
+                recurrence_id: time.clone(),
+                start: None,
+                end: None,
+                summary: Some("Moved".to_owned()),
+                location: None,
+                description: None,
+                reminders: None,
+                cancelled: false,
+            }],
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: Vec::new(),
+            reminders: vec![EventReminder { minutes_before: 10 }],
+            message: Some(MessageId::new(4)),
+            created: 1,
+            updated: 2,
+        };
+        round_trip(&Query::Calendars);
+        round_trip(&Query::CalendarEvents {
+            from: 0,
+            to: 10,
+            zone: Some("Europe/Berlin".to_owned()),
+        });
+        round_trip(&Query::CalendarEvent { id: event.id });
+        round_trip(&Response::Calendars(vec![calendar.clone()]));
+        round_trip(&Response::CalendarEvents(vec![CalendarOccurrence {
+            event: event.id,
+            calendar: calendar.id,
+            uid: event.uid.clone(),
+            summary: event.summary.clone(),
+            description: event.description.clone(),
+            location: event.location.clone(),
+            start: time.seconds,
+            end: time.seconds + 1800,
+            all_day: false,
+            recurring: true,
+            instance: time.seconds,
+            status: event.status,
+            organizer: None,
+            attendees: Vec::new(),
+            message: event.message,
+            reminders: Vec::new(),
+        }]));
+        round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
+        let draft = CalendarEventDraft {
+            id: Some(event.id),
+            recurrence_id: None,
+            calendar: calendar.id,
+            summary: event.summary.clone(),
+            description: None,
+            location: None,
+            start: time.clone(),
+            end: None,
+            recurrence: None,
+            exdates: Vec::new(),
+            overrides: Vec::new(),
+            reminders: Vec::new(),
+            attendees: Vec::new(),
+            message: None,
+        };
+        for command in [
+            Command::SaveCalendar {
+                id: None,
+                name: "Personal".to_owned(),
+                color: KeywordHue::Blue,
+                enabled: true,
+            },
+            Command::SaveCalendar {
+                id: Some(calendar.id),
+                name: "Personal".to_owned(),
+                color: KeywordHue::Green,
+                enabled: false,
+            },
+            Command::DeleteCalendar { id: calendar.id },
+            Command::SaveCalendarEvent {
+                draft: draft.clone(),
+            },
+            Command::DeleteCalendarEvent {
+                id: event.id,
+                recurrence_id: Some(time.clone()),
+            },
+        ] {
+            round_trip(&command);
+        }
+        round_trip(&Event::CalendarsChanged);
+        round_trip(&Event::CalendarEventsChanged);
+        round_trip(&Event::CalendarReminder {
+            event: event.id,
+            calendar: calendar.id,
+            occurrence: time.seconds,
+            minutes_before: 10,
+            summary: "Standup".to_owned(),
+            location: Some("Room 1".to_owned()),
+        });
+        // A calendar command without optional fields reads them as absent.
+        let command: Command =
+            serde_json::from_str(r#"{"type":"save_calendar_event","data":{"draft":{"calendar":3,"summary":"Lunch","start":{"seconds":1,"zone":"utc","all_day":false}}}}"#)
+                .unwrap();
+        assert!(matches!(command, Command::SaveCalendarEvent { .. }));
     }
 
     #[test]

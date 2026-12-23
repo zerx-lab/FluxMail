@@ -259,7 +259,7 @@ impl Engine {
         if body.receipt_to.is_some() && !self.receipt_pending(id)? {
             body.receipt_to = None;
         }
-        self.track_invitation(account, &mut body)?;
+        self.track_invitation(account, id, &mut body)?;
         self.protect_html(id, &mut body)?;
         body.verification_code = crate::verification::recognize(&body, || {
             self.message_summary(id).map(|summary| summary.subject)

@@ -35,6 +35,7 @@ mod oauth;
 mod ops;
 pub mod parse;
 mod pop;
+pub mod recurrence;
 mod remote;
 mod retry;
 mod retry_after;

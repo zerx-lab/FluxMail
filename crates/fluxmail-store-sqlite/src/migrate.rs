@@ -151,6 +151,8 @@ const MESSAGE_CONTENT_STEP: &str = "ALTER TABLE messages ADD COLUMN priority INT
 /// Step 23 adds the address book: `contacts` (kept, collected and synced
 /// ones), `address_books` (what an account's CardDAV server holds and where
 /// the last sync stands) and `card_dav_settings` (an account's server).
+/// The calendar steps add `calendars`, `calendar_events` and the announced
+/// reminder keys (`calendar_reminder_fires`).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -614,8 +616,20 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ANSWERED_RECEIPTS_STEP,
     PARKED_MESSAGES_STEP,
     CATEGORY_STEP,
+    CALENDAR_STEP,
+    CALENDAR_REMINDER_STEP,
     include_str!("migrate/attachment_index.sql"),
 ];
+
+/// Schema step of the calendar reminders already announced, so a restart
+/// during an ongoing event does not announce them again.
+const CALENDAR_REMINDER_STEP: &str = "CREATE TABLE calendar_reminder_fires (
+        event_id INTEGER NOT NULL,
+        occurrence INTEGER NOT NULL,
+        minutes_before INTEGER NOT NULL,
+        fired_at INTEGER NOT NULL,
+        PRIMARY KEY (event_id, occurrence, minutes_before)
+    ) STRICT, WITHOUT ROWID;";
 
 /// Schema step of switching mailboxes: `accounts.opened_mailbox` names the
 /// mailbox an account has open, and `parked_messages` keeps the snoozes,
@@ -643,6 +657,47 @@ const PARKED_MESSAGES_STEP: &str = "ALTER TABLE accounts ADD COLUMN opened_mailb
 const CATEGORY_STEP: &str =
     "ALTER TABLE messages ADD COLUMN category TEXT NOT NULL DEFAULT 'primary';
     CREATE INDEX messages_by_category ON messages (category, date DESC, id DESC, mailbox_id);";
+
+/// Schema step of the calendar: local calendars and each account's
+/// invitation calendar (`calendars`), and their events
+/// (`calendar_events`, times as JSON and as Unix seconds for the range
+/// query). An event's `(calendar_id, uid)` is unique, as iCalendar makes a
+/// UID within a calendar.
+const CALENDAR_STEP: &str = "CREATE TABLE calendars (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        account_id INTEGER,
+        enabled INTEGER NOT NULL,
+        read_only INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX calendars_by_account ON calendars (account_id);
+    CREATE TABLE calendar_events (
+        id INTEGER PRIMARY KEY,
+        calendar_id INTEGER NOT NULL,
+        uid TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        description TEXT,
+        location TEXT,
+        start_json TEXT NOT NULL,
+        end_json TEXT NOT NULL,
+        start_seconds INTEGER NOT NULL,
+        end_seconds INTEGER NOT NULL,
+        recurrence TEXT,
+        exdates TEXT NOT NULL,
+        overrides TEXT NOT NULL,
+        status TEXT NOT NULL,
+        organizer TEXT NOT NULL,
+        attendees TEXT NOT NULL,
+        reminders TEXT NOT NULL,
+        message_id INTEGER,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL,
+        UNIQUE (calendar_id, uid)
+    ) STRICT;
+    CREATE INDEX calendar_events_by_range ON calendar_events (start_seconds, end_seconds);
+    CREATE INDEX calendar_events_by_calendar ON calendar_events (calendar_id);";
 
 /// Schema step of the answered read receipts. What the `$MDNSent` keyword of
 /// a stored message says is taken over: a server that does not keep the

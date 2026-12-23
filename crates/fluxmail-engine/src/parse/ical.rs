@@ -712,10 +712,13 @@ fn event_time(line: &Line, zones: &[Zone]) -> Option<EventTime> {
     let Some(tzid) = line.param("TZID") else {
         return Some(floating);
     };
+    let zone = iana(tzid)
+        .and_then(|zone| zone.iana_name().map(str::to_owned))
+        .unwrap_or_else(|| tzid.to_owned());
     Some(match resolve(tzid, written.time, wall, zones) {
         Some(seconds) => EventTime {
             seconds,
-            zone: EventZone::Named(tzid.to_owned()),
+            zone: EventZone::Named(zone),
             all_day: false,
         },
         None => floating,
@@ -875,6 +878,16 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
                 ..start.clone()
             })
         });
+    let mut exdates = Vec::new();
+    for line in event.lines.iter().filter(|line| line.name == "EXDATE") {
+        for value in line.value.split(',') {
+            let mut single = line.clone();
+            single.value = value.trim().to_owned();
+            if let Some(time) = event_time(&single, &zones) {
+                exdates.push(time);
+            }
+        }
+    }
     Some(Invitation {
         method,
         uid,
@@ -898,6 +911,7 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
             .line("RRULE")
             .map(|line| line.value.trim().to_owned())
             .filter(|rule| !rule.is_empty()),
+        exdates,
         status: event.line("STATUS").and_then(|line| {
             match line.value.trim().to_ascii_uppercase().as_str() {
                 "TENTATIVE" => Some(EventStatus::Tentative),

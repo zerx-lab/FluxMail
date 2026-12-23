@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 /// The system's time zone: the platform's IANA name, else UTC (headless,
 /// or a name the bundled database lacks).
-pub(super) fn local_zone() -> TimeZone {
+pub(crate) fn local_zone() -> TimeZone {
     TimeZone::get(locale_settings().time_zone.as_str()).unwrap_or(TimeZone::UTC)
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn minute_of_day() -> Option<u16> {
 }
 
 /// The present, by the app's clock (manual in tests).
-pub(super) fn now(zone: TimeZone) -> Option<ZonedDateTime> {
+pub(crate) fn now(zone: TimeZone) -> Option<ZonedDateTime> {
     let seconds = SignedDuration::try_from_secs_f64(nsh_core::time::unix_ms() / 1000.0).ok()?;
     Timestamp::from_duration(seconds)
         .ok()
@@ -196,6 +196,34 @@ pub(crate) fn full_date(seconds: i64) -> String {
     zoned(seconds, local_zone()).map_or_else(String::new, |at| {
         at.strftime(&nsh_core::t!("mail.date.full")).to_string()
     })
+}
+
+/// A day's date without the year when it is the present year, else the
+/// full date. Empty where `seconds` is out of range.
+pub(crate) fn short_date(seconds: i64) -> String {
+    let zone = local_zone();
+    zoned(seconds, zone.clone()).map_or_else(String::new, |at| {
+        let pattern = if now(zone).is_some_and(|now| now.year() == at.year()) {
+            "mail.date.day"
+        } else {
+            "mail.date.full"
+        };
+        at.strftime(&nsh_core::t!(pattern)).to_string()
+    })
+}
+
+/// A date and the time of day, the year left out when it is the present
+/// year. `None` where `seconds` is out of range.
+pub(crate) fn short_message_date(seconds: i64) -> Option<SharedString> {
+    let at = zoned(seconds, local_zone())?;
+    let date = short_date(seconds);
+    Some(format!("{date} {}", time_of_day(&at)).into())
+}
+
+/// The time of day of `seconds` in the system's zone and hour cycle. Empty
+/// where `seconds` is out of range.
+pub(crate) fn day_time(seconds: i64) -> String {
+    zoned(seconds, local_zone()).map_or_else(String::new, |at| time_of_day(&at))
 }
 
 /// A message's date above it: the full date and the time of day.

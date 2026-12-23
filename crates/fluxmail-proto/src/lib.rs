@@ -89,8 +89,10 @@ pub use auth::{
 pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;
 pub use calendar::{
-    EventStatus, EventTime, EventZone, Invitation, InvitationMethod, InvitationResponse,
-    InvitationState, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
+    Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
+    CalendarOccurrence, EventOverride, EventReminder, EventStatus, EventTime, EventZone,
+    Invitation, InvitationMethod, InvitationResponse, InvitationState, NewInvitation, Participant,
+    ParticipantRole, ParticipationStatus,
 };
 pub use compose::{
     AttachmentContent, BlindCopy, BlindCopyState, ComposeId, DeliverBy, DeliverByMode, Draft,

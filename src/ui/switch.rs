@@ -6,6 +6,7 @@ use nsh_base::{SwitchElement, switch, theme};
 use nsh_core::prelude::*;
 
 use super::{
+    account_tools::color_dot,
     motion::settle,
     tokens::{
         DISABLED_OPACITY, RING_WIDTH, SWITCH_HEIGHT, SWITCH_INSET, SWITCH_WIDTH, THUMB_SIZE,
@@ -23,12 +24,64 @@ pub(crate) fn switch_row(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> SwitchElement {
+    frame(tr(label), hint, checked, on_change).child(
+        view()
+            .flex_1()
+            .gap_1()
+            .child(
+                text(tr(label))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground),
+            )
+            .child(hint.map(|hint| {
+                text(tr(hint))
+                    .text_sm()
+                    .text_color(move || theme().muted_foreground)
+            })),
+    )
+}
+
+/// A switch in a sidebar for something the person named: a dot of its
+/// `color`, then `label` (both tracked).
+pub(crate) fn color_switch_row(
+    label: impl Fn() -> String + Copy + 'static,
+    color: impl Fn() -> AdaptiveColor + 'static,
+    checked: impl Fn() -> bool + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> SwitchElement {
+    frame(label, None, checked, on_change).px_2().child(
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap_2p5()
+            .child(dynamic(move || color_dot(color())))
+            .child(
+                text(label)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .text_color(move || theme().sidebar_foreground),
+            ),
+    )
+}
+
+/// The switch at the end of its row, without what the row shows before it.
+fn frame(
+    name: impl Fn() -> String + 'static,
+    hint: Option<&'static str>,
+    checked: impl Fn() -> bool + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> SwitchElement {
     let reduced = reduce_motion();
     let travel = px(SWITCH_WIDTH.0 - 2.0 * SWITCH_INSET.0 - THUMB_SIZE.0);
     switch()
         .checked(checked)
         // Named by the label alone; the hint is what screen readers add after.
-        .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
+        .accessibility_label(move || Some(SharedString::from(name())))
         .accessibility_hint(move || hint.map(|hint| SharedString::from(nsh_core::t!(hint))))
         .on_change(move |next: &bool| on_change(*next))
         .flex_row_reverse()
@@ -45,7 +98,7 @@ pub(crate) fn switch_row(
                 .p(SWITCH_INSET)
                 .flex_shrink(0.0)
                 .rounded_full()
-                .bg(move || theme().input)
+                .bg(move || theme().muted_foreground.opacity(0.35))
                 .checked(|s| s.bg(move || theme().primary));
             settle(track, reduced)
         })
@@ -54,25 +107,9 @@ pub(crate) fn switch_row(
                 .w(THUMB_SIZE)
                 .h(THUMB_SIZE)
                 .rounded_full()
-                .bg(move || theme().background)
+                .bg(move || theme().card)
                 .shadow_sm()
                 .checked(|s| s.translate_x(travel));
             settle(thumb, reduced)
         })
-        .child(
-            view()
-                .flex_1()
-                .gap_1()
-                .child(
-                    text(tr(label))
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
-                )
-                .child(hint.map(|hint| {
-                    text(tr(hint))
-                        .text_sm()
-                        .text_color(move || theme().muted_foreground)
-                })),
-        )
 }

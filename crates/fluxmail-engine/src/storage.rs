@@ -3,17 +3,17 @@ use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
-    Account, AccountId, AccountProxy, BlindCopy, BlindCopyState, CardDavSettings, CertificatePin,
-    ComposeId, ContactId, Correspondent, CryptoScheme, Directory, DirectoryId, DirectorySearch,
-    DkimAlgorithm, Failure, Identity, IdentityFields, IdentityId, InvitationResponse, KeyId,
-    KeyInfo, KeyOrigin, KeyPublication, Keyserver, KeywordHue, Mailbox, MailboxId, MailboxRights,
-    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
-    OutboxItem, OutboxKind, OutboxState, PartId, Participant, Priority, Proxy, ProxyMode,
-    ProxyRoute, ReceiptPolicy, RemoteContentRule, RevocationPolicy, Rule, SavedSearch,
-    SavedSearchId, Scheduled, ScreenedSender, Screening, Search, SearchCriteria, SearchScope,
-    Security, SendUndo, SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping,
-    SenderPolicies, Sensitivity, ServerSettings, Tag, TagId, ThreadId, ThreadSummary,
-    TrustedCertificate, Vacation,
+    Account, AccountId, AccountProxy, BlindCopy, BlindCopyState, Calendar, CalendarEvent,
+    CalendarEventId, CalendarId, CalendarKind, CardDavSettings, CertificatePin, ComposeId,
+    ContactId, Correspondent, CryptoScheme, Directory, DirectoryId, DirectorySearch, DkimAlgorithm,
+    Failure, Identity, IdentityFields, IdentityId, InvitationResponse, KeyId, KeyInfo, KeyOrigin,
+    KeyPublication, Keyserver, KeywordHue, Mailbox, MailboxId, MailboxRights, MailboxRole,
+    MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem,
+    OutboxKind, OutboxState, PartId, Participant, Priority, Proxy, ProxyMode, ProxyRoute,
+    ReceiptPolicy, RemoteContentRule, RevocationPolicy, Rule, SavedSearch, SavedSearchId,
+    Scheduled, ScreenedSender, Screening, Search, SearchCriteria, SearchScope, Security, SendUndo,
+    SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, Sensitivity,
+    ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate, Vacation,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
@@ -1552,6 +1552,74 @@ pub trait Storage: Send {
     /// Keeps what is known of an event, replacing the earlier record of its
     /// account, `uid` and `instance`. `Ok(false)` when the account is gone.
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError>;
+
+    // Calendars
+
+    /// Every calendar, oldest first.
+    fn calendars(&self) -> Result<Vec<Calendar>, StorageError>;
+
+    /// Adds a calendar and returns it with its new id.
+    fn insert_calendar(
+        &mut self,
+        name: &str,
+        color: KeywordHue,
+        kind: CalendarKind,
+        account: Option<AccountId>,
+        enabled: bool,
+    ) -> Result<Calendar, StorageError>;
+
+    /// Keeps the calendar's name, color and enabled state. `Ok(false)` when
+    /// there is no such calendar.
+    fn update_calendar(&mut self, calendar: &Calendar) -> Result<bool, StorageError>;
+
+    /// Removes a calendar and its events. `Ok(false)` when there is none.
+    fn delete_calendar(&mut self, id: CalendarId) -> Result<bool, StorageError>;
+
+    /// The event with `id`.
+    fn calendar_event(&self, id: CalendarEventId) -> Result<Option<CalendarEvent>, StorageError>;
+
+    /// The event of `calendar` whose `uid` is `uid`.
+    fn calendar_event_by_uid(
+        &self,
+        calendar: CalendarId,
+        uid: &str,
+    ) -> Result<Option<CalendarEvent>, StorageError>;
+
+    /// Events that can have an instance between `from` and `to` (seconds
+    /// since the Unix epoch): recurring ones and those that overlap the
+    /// range (or come within a day of it, for floating times), ordered by
+    /// start.
+    fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, StorageError>;
+
+    /// Adds an event and returns it with its new id.
+    fn insert_calendar_event(
+        &mut self,
+        event: &CalendarEvent,
+    ) -> Result<CalendarEvent, StorageError>;
+
+    /// Replaces the event with the same id; `Ok(false)` when there is none.
+    fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError>;
+
+    /// Removes the event. `Ok(false)` when there is none.
+    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError>;
+
+    /// Whether the reminder of an occurrence has already been announced,
+    /// also before a restart.
+    fn calendar_reminder_fired(
+        &self,
+        event: CalendarEventId,
+        occurrence: i64,
+        minutes_before: u32,
+    ) -> Result<bool, StorageError>;
+
+    /// Remembers that a reminder of an occurrence was announced.
+    fn record_calendar_reminder(
+        &mut self,
+        event: CalendarEventId,
+        occurrence: i64,
+        minutes_before: u32,
+        fired_at: i64,
+    ) -> Result<(), StorageError>;
 
     // Contacts
 

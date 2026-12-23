@@ -11,6 +11,7 @@ mod accounts;
 mod attachment_index;
 mod attachment_results;
 mod bodies;
+mod calendar;
 mod categories;
 mod contacts;
 mod convert;
@@ -66,14 +67,15 @@ use fluxmail_engine::{
     ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, AttachmentFilter, AttachmentResults, CardDavSettings, CertificatePin,
-    ContactId, CryptoScheme, Directory, DirectoryId, Failure, FailureKind, Identity,
-    IdentityFields, IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue, MailboxId,
-    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
-    OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch,
-    SavedSearchId, ScreenedSender, Screening, Search, SearchCriteria, SearchScope, SenderDecision,
-    SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId,
-    ThreadId, ThreadSummary, TrustedCertificate,
+    Account, AccountId, AttachmentFilter, AttachmentResults, Calendar, CalendarEvent,
+    CalendarEventId, CalendarId, CalendarKind, CardDavSettings, CertificatePin, ContactId,
+    CryptoScheme, Directory, DirectoryId, Failure, FailureKind, Identity, IdentityFields,
+    IdentityId, KeyId, KeyInfo, KeyPublication, Keyserver, KeywordHue, MailboxId, MailboxRole,
+    MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState,
+    PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch, SavedSearchId,
+    ScreenedSender, Screening, Search, SearchCriteria, SearchScope, SenderDecision, SenderGroup,
+    SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId, ThreadId,
+    ThreadSummary, TrustedCertificate,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use rusqlite::Connection;
@@ -1726,6 +1728,94 @@ impl Storage for SqliteStorage {
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError> {
         let record = record.clone();
         self.worker.run(move |db| invitations::put(db, &record))
+    }
+
+    fn calendars(&self) -> Result<Vec<Calendar>, StorageError> {
+        self.worker.run(calendar::calendars)
+    }
+
+    fn insert_calendar(
+        &mut self,
+        name: &str,
+        color: KeywordHue,
+        kind: CalendarKind,
+        account: Option<AccountId>,
+        enabled: bool,
+    ) -> Result<Calendar, StorageError> {
+        let name = name.to_owned();
+        self.worker
+            .run(move |db| calendar::insert_calendar(db, &name, color, kind, account, enabled))
+    }
+
+    fn update_calendar(&mut self, calendar: &Calendar) -> Result<bool, StorageError> {
+        let calendar = calendar.clone();
+        self.worker
+            .run(move |db| calendar::update_calendar(db, &calendar))
+    }
+
+    fn delete_calendar(&mut self, id: CalendarId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| calendar::delete_calendar(db, id))
+    }
+
+    fn calendar_event(&self, id: CalendarEventId) -> Result<Option<CalendarEvent>, StorageError> {
+        self.worker.run(move |db| calendar::calendar_event(db, id))
+    }
+
+    fn calendar_event_by_uid(
+        &self,
+        calendar: CalendarId,
+        uid: &str,
+    ) -> Result<Option<CalendarEvent>, StorageError> {
+        let uid = uid.to_owned();
+        self.worker
+            .run(move |db| calendar::calendar_event_by_uid(db, calendar, &uid))
+    }
+
+    fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, StorageError> {
+        self.worker
+            .run(move |db| calendar::calendar_events(db, from, to))
+    }
+
+    fn insert_calendar_event(
+        &mut self,
+        event: &CalendarEvent,
+    ) -> Result<CalendarEvent, StorageError> {
+        let event = event.clone();
+        self.worker
+            .run(move |db| calendar::insert_calendar_event(db, &event))
+    }
+
+    fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError> {
+        let event = event.clone();
+        self.worker
+            .run(move |db| calendar::update_calendar_event(db, &event))
+    }
+
+    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| calendar::delete_calendar_event(db, id))
+    }
+
+    fn calendar_reminder_fired(
+        &self,
+        event: CalendarEventId,
+        occurrence: i64,
+        minutes_before: u32,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| calendar::calendar_reminder_fired(db, event, occurrence, minutes_before))
+    }
+
+    fn record_calendar_reminder(
+        &mut self,
+        event: CalendarEventId,
+        occurrence: i64,
+        minutes_before: u32,
+        fired_at: i64,
+    ) -> Result<(), StorageError> {
+        self.worker.run(move |db| {
+            calendar::record_calendar_reminder(db, event, occurrence, minutes_before, fired_at)
+        })
     }
 
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {

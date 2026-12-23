@@ -10,7 +10,7 @@ use sea_orm::{
 };
 
 use crate::convert::{self, Refused};
-use crate::db::{backend, column, duplicate_or_backend, query, write};
+use crate::db::{backend, column, duplicate_or_backend, exec, query, write};
 use crate::entity::{account, kept_mark};
 
 pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<Account>, StorageError> {
@@ -138,6 +138,18 @@ pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, S
         .filter(kept_mark::Column::AccountId.eq(id.get()))
         .exec(db)
         .map_err(backend)?;
+    // Its invitation calendar and its events.
+    exec(
+        db,
+        "DELETE FROM calendar_events WHERE calendar_id IN \
+         (SELECT id FROM calendars WHERE account_id = ?)",
+        vec![id.get().into()],
+    )?;
+    exec(
+        db,
+        "DELETE FROM calendars WHERE account_id = ?",
+        vec![id.get().into()],
+    )?;
     Ok(deleted.rows_affected > 0)
 }
 

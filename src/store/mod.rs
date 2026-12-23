@@ -16,6 +16,7 @@ mod attachments;
 #[cfg(test)]
 mod attachments_tests;
 mod avatars;
+mod calendar;
 mod card_dav;
 mod columns;
 mod compose;
@@ -229,6 +230,7 @@ pub(crate) struct Store {
     attachment_revision: Signal<u64>,
     attachment_saves: attachments::AttachmentSaves,
     contacts_revision: Signal<u64>,
+    calendar_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     /// The brand logos sender domains earned, by domain.
     sender_logos: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
@@ -311,6 +313,7 @@ impl Store {
             attachment_revision: signal(0),
             attachment_saves: attachments::AttachmentSaves::new(),
             contacts_revision: signal(0),
+            calendar_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             sender_logos: signal(HashMap::new()),
             site_icons: signal(HashMap::new()),
@@ -784,6 +787,18 @@ impl Store {
                 self.contacts_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
             }),
+            Event::CalendarsChanged | Event::CalendarEventsChanged => {
+                self.calendar_revision
+                    .update(|rev| *rev = rev.wrapping_add(1));
+            }
+            Event::CalendarReminder {
+                event,
+                occurrence,
+                minutes_before,
+                summary,
+                location,
+                ..
+            } => self.calendar_reminder(event, occurrence, minutes_before, summary, location),
             Event::SenderLogoChanged { domain, logo } => self.set_logo(domain, logo.as_ref()),
             Event::SiteIconChanged { domain, icon } => self.set_icon(domain, icon.as_ref()),
             // Process completion in the ordered event stream, before a new

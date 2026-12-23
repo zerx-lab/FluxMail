@@ -109,6 +109,9 @@ pub(crate) struct Shared {
     /// What subscribers know of the messages their lists leave out; a leaf
     /// lock, taken while holding the storage.
     withheld: Mutex<Withheld>,
+    /// Calendar reminders already announced while this engine runs:
+    /// `(event id, instance start, minutes before)`.
+    pub(crate) calendar_reminders: Mutex<HashSet<(i64, i64, u32)>>,
 }
 
 /// See [`Locked::publish`].
@@ -402,6 +405,7 @@ impl Shared {
             configure: Mutex::new(()),
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
+            calendar_reminders: Mutex::new(HashSet::new()),
         }
     }
 
@@ -755,6 +759,11 @@ impl Locked<'_> {
     /// message's own header fields say.
     pub(crate) fn mail_auth(&self) -> &dyn crate::MailAuth {
         &*self.shared.mail_auth
+    }
+
+    /// Wakes the snooze timer so it sees a new or changed reminder.
+    pub(crate) fn wake_snooze(&self) {
+        self.shared.wake_snooze_timer();
     }
 
     /// Announces `event`, and what follows from it.

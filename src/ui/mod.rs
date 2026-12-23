@@ -51,6 +51,7 @@ pub(crate) mod attachments;
 mod avatar;
 mod band;
 mod button;
+mod calendar;
 mod certificate;
 mod choice;
 mod columns;
@@ -100,6 +101,12 @@ pub(crate) use button::{
     compact_disclosure_button, disclosure_button, header_button, icon_label_button, option_button,
     search_button, sized_button, sized_icon_label_button,
 };
+pub(crate) use calendar::{
+    DAY_NUMBER_LINE, EVENT_LINE, MOST_DOTS, TimeSlot, WEEKDAY_BAND, agenda_day, agenda_event,
+    all_day_column, calendar_toolbar, day_heading, day_heading_button, event_chip, hour_column,
+    hour_event, hour_grid, mini_month, mini_week, month_cell, month_week, more_events, now_line,
+    period_switcher, weekday_band, year_day, year_grid,
+};
 pub(crate) use certificate::{
     caution, certificate_button, certificate_facts, common_name, discovered_certificate,
     fingerprint,
@@ -115,9 +122,9 @@ pub(crate) use composer::{
     recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{
-    attachment_date_range, clock_time, date_group, full_date, list_date, message_date,
-    minute_of_day, now_seconds, relative_day, reminder_due, snooze_later_today, snooze_next_week,
-    snooze_tomorrow_morning,
+    attachment_date_range, clock_time, date_group, day_time, full_date, list_date, local_zone,
+    message_date, minute_of_day, now, now_seconds, relative_day, reminder_due, snooze_later_today,
+    snooze_next_week, snooze_tomorrow_morning,
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
@@ -161,10 +168,12 @@ pub(crate) use state::{
     empty_state, error_state, loading_banner, loading_state, note, pane_placeholder, retry_state,
 };
 pub(crate) use swipe::{SwipeLook, SwipePlace, SwipeState, SwipeTone};
-pub(crate) use switch::switch_row;
+pub(crate) use switch::{color_switch_row, switch_row};
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, tag_glyph};
-pub(crate) use tokens::{DIALOG_WIDTH, GUTTER, HAIRLINE, sidebar_row_height};
+pub(crate) use tokens::{
+    DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, TITLE_BAR_HEIGHT, sidebar_row_height,
+};
 pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{
     Activity, StripTab, activity, activity_bar, notification_bell_trigger, rail_account,
