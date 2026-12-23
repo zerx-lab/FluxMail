@@ -326,6 +326,7 @@ pub(crate) enum Call {
     },
     FetchRaw(Uid),
     FetchStructure(Uid),
+    FetchStructures(Vec<Uid>),
     FetchSections {
         uid: Uid,
         sections: Vec<String>,
@@ -435,7 +436,8 @@ struct ServerData {
     /// What a refused connection asks the client to wait, while unreachable.
     retry_after: Option<Duration>,
     break_after_list: bool,
-    refusing: Vec<String>,
+    /// Mailboxes whose `SELECT` fails, and how.
+    refusing: Vec<(String, RemoteErrorKind)>,
     /// Messages to deliver right after the next `SELECT` of a mailbox, as
     /// ones arriving between a session's `SELECT` and its `FETCH`: the
     /// mailbox, the subject and the flags.
@@ -458,6 +460,12 @@ struct ServerData {
     put_off: Option<fn(&Call) -> bool>,
     /// The calls that are refused for good.
     refuse: Option<fn(&Call) -> bool>,
+    /// The calls that fail, and how.
+    fail: Option<fn(&Call) -> Option<RemoteErrorKind>>,
+    /// The calls the server hangs up on; it takes new connections.
+    drop_on: Option<PickCall>,
+    /// How every login fails, whatever its credentials.
+    login_failure: Option<RemoteErrorKind>,
     /// Sessions that began in an earlier epoch are lost: their calls fail as
     /// unreachable, new connections work.
     epoch: u64,
@@ -481,9 +489,13 @@ struct ServerData {
     hold_move: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     hold_store: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     hold_append: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    hold_fetch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     logouts: mpsc::Sender<()>,
     logged_out: Arc<Mutex<mpsc::Receiver<()>>>,
 }
+
+/// Picks calls, by what came before them if need be.
+type PickCall = Box<dyn FnMut(&Call) -> bool + Send>;
 
 struct FakeMailbox {
     remote: String,
@@ -767,6 +779,9 @@ impl FakeServer {
                 lose_reply: false,
                 put_off: None,
                 refuse: None,
+                fail: None,
+                drop_on: None,
+                login_failure: None,
                 epoch: 0,
                 connects: 0,
                 connect_limit: None,
@@ -781,6 +796,7 @@ impl FakeServer {
                 hold_move: None,
                 hold_store: None,
                 hold_append: None,
+                hold_fetch: None,
                 logouts,
                 logged_out: Arc::new(Mutex::new(logged_out)),
             }),
@@ -1033,6 +1049,21 @@ impl FakeServer {
         self.update(|data| data.refuse = Some(which));
     }
 
+    /// Loses every session open at a call `which` picks, from now on.
+    pub(crate) fn drop_on(&self, which: impl FnMut(&Call) -> bool + Send + 'static) {
+        self.update(|data| data.drop_on = Some(Box::new(which)));
+    }
+
+    /// Fails the calls `which` has an error for from now on.
+    pub(crate) fn fail(&self, which: Option<fn(&Call) -> Option<RemoteErrorKind>>) {
+        self.update(|data| data.fail = which);
+    }
+
+    /// Fails every login this way from now on; `None` takes them again.
+    pub(crate) fn fail_logins(&self, kind: Option<RemoteErrorKind>) {
+        self.update(|data| data.login_failure = kind);
+    }
+
     /// Replaces the MIME structure of a message, and the decoded content
     /// of its parts by section number.
     pub(crate) fn set_structure(
@@ -1214,9 +1245,14 @@ impl FakeServer {
         self.update(|data| data.break_after_list = true);
     }
 
-    /// Selecting the mailbox fails with a protocol error.
-    pub(crate) fn refuse_select(&self, remote: &str) {
-        self.update(|data| data.refusing.push(remote.to_owned()));
+    /// Selecting the mailbox fails with an error of this kind.
+    pub(crate) fn refuse_select(&self, remote: &str, kind: RemoteErrorKind) {
+        self.update(|data| data.refusing.push((remote.to_owned(), kind)));
+    }
+
+    /// Every mailbox can be selected again.
+    pub(crate) fn accept_selects(&self) {
+        self.update(|data| data.refusing.clear());
     }
 
     pub(crate) fn connects(&self) -> usize {
@@ -1235,6 +1271,10 @@ impl FakeServer {
     /// Has the server refuse every connection past the first `limit`.
     pub(crate) fn set_connect_limit(&self, limit: usize) {
         self.update(|data| data.connect_limit = Some(limit));
+    }
+
+    pub(crate) fn lift_connect_limit(&self) {
+        self.update(|data| data.connect_limit = None);
     }
 
     /// Colors a mailbox on the server, as another client would (METADATA).
@@ -1331,6 +1371,23 @@ impl FakeServer {
         (release, ready)
     }
 
+    /// Signals when the structure or the sections of a message are asked for
+    /// next, then waits for release before the server answers.
+    pub(crate) fn hold_next_fetch(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+        let (reached, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        self.update(|data| data.hold_fetch = Some((reached, held)));
+        (release, ready)
+    }
+
+    fn wait_to_fetch(&self) {
+        let held = self.data().hold_fetch.take();
+        if let Some((reached, held)) = held {
+            reached.send(()).ok();
+            held.recv().ok();
+        }
+    }
+
     /// Waits until a session logs out.
     pub(crate) fn wait_for_logout(&self) {
         let logged_out = Arc::clone(&self.data().logged_out);
@@ -1401,6 +1458,9 @@ impl Connector for FakeConnector {
                     Some(wait) => unreachable().with_retry_after(wait),
                     None => unreachable(),
                 });
+            }
+            if let Some(kind) = data.login_failure {
+                return Err(RemoteError::new(kind, "NO the login is refused"));
             }
             let accepted = match login.credential {
                 Credential::Password(password) => data.password == password,
@@ -1511,7 +1571,20 @@ impl FakeSession {
             let refused = call
                 .as_ref()
                 .is_some_and(|call| data.refuse.is_some_and(|which| which(call)));
+            let dropped = call
+                .as_ref()
+                .is_some_and(|call| data.drop_on.as_mut().is_some_and(|which| which(call)));
+            let failure = call
+                .as_ref()
+                .and_then(|call| data.fail.and_then(|which| which(call)));
             data.calls.extend(call);
+            if dropped {
+                data.epoch += 1;
+                return Err(unreachable());
+            }
+            if let Some(kind) = failure {
+                return Err(RemoteError::new(kind, "NO not this one"));
+            }
             if refused {
                 return Err(protocol("NO [CANNOT] not here".to_owned()));
             }
@@ -1618,8 +1691,11 @@ impl FakeSession {
     /// Selects `remote` like a server does: refusals, arrivals right after
     /// the selection, and what the selection reports.
     fn open_mailbox(data: &mut ServerData, remote: &str) -> Result<SelectedMailbox, RemoteError> {
-        if data.refusing.iter().any(|refused| refused == remote) {
-            return Err(protocol(format!("NO cannot select {remote}")));
+        if let Some((_, kind)) = data.refusing.iter().find(|(refused, _)| refused == remote) {
+            return Err(RemoteError::new(
+                *kind,
+                format!("NO cannot select {remote}"),
+            ));
         }
         let condstore = data.features.condstore;
         let arrival = data
@@ -1942,6 +2018,8 @@ impl MailSession for FakeSession {
     }
 
     fn select(&mut self, remote: &str) -> Result<SelectedMailbox, RemoteError> {
+        // A failed SELECT leaves no mailbox selected (RFC 3501 6.3.1).
+        self.selected = None;
         self.run(Some(Call::Select(remote.to_owned())), |_| Ok(()))?;
         let selected = self.run(None, |data| Self::open_mailbox(data, remote))?;
         self.selected = Some(remote.to_owned());
@@ -2229,7 +2307,20 @@ impl MailSession for FakeSession {
         })
     }
 
+    fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, BodyPart)>, RemoteError> {
+        self.server.wait_to_fetch();
+        self.on_selected(Call::FetchStructures(uids.to_vec()), |mailbox, _| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .filter(|message| uids.contains(&message.uid))
+                .map(|message| (message.uid, message.structure.clone()))
+                .collect())
+        })
+    }
+
     fn fetch_structure(&mut self, uid: Uid) -> Result<Option<BodyPart>, RemoteError> {
+        self.server.wait_to_fetch();
         self.on_selected(Call::FetchStructure(uid), |mailbox, _| {
             Ok(mailbox
                 .messages
@@ -2244,6 +2335,7 @@ impl MailSession for FakeSession {
         uid: Uid,
         parts: &[&BodyPart],
     ) -> Result<Vec<Option<Vec<u8>>>, RemoteError> {
+        self.server.wait_to_fetch();
         let call = Call::FetchSections {
             uid,
             sections: parts.iter().map(|part| part.section.clone()).collect(),

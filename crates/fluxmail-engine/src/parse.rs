@@ -26,7 +26,7 @@ use mail_parser::{
 use percent_encoding::percent_decode_str;
 
 use self::charsets::Declared;
-use crate::{NewMessage, RemoteMessage, ThreadLinks, compose::quote::escape};
+use crate::{AttachmentListing, NewMessage, RemoteMessage, ThreadLinks, compose::quote::escape};
 
 pub(crate) mod arrival;
 mod charsets;
@@ -270,6 +270,17 @@ pub(crate) fn security_headers(raw: &[u8]) -> SecurityHeaders {
     }
 }
 
+/// Whether a part of this type is the signature of a `multipart/signed`.
+fn signature_type(mime_type: &str) -> bool {
+    [
+        "application/pgp-signature",
+        "application/pkcs7-signature",
+        "application/x-pkcs7-signature",
+    ]
+    .into_iter()
+    .any(|known| mime_type.eq_ignore_ascii_case(known))
+}
+
 /// Whether the top-level MIME wrapper must be downloaded whole to open its content.
 pub(crate) fn protected_type(media: &str, subtype: &str, protocol: Option<&str>) -> bool {
     let protocol_matches =
@@ -279,9 +290,7 @@ pub(crate) fn protected_type(media: &str, subtype: &str, protocol: Option<&str>)
             return protocol_matches("application/pgp-encrypted");
         }
         if subtype.eq_ignore_ascii_case("signed") {
-            return protocol_matches("application/pgp-signature")
-                || protocol_matches("application/pkcs7-signature")
-                || protocol_matches("application/x-pkcs7-signature");
+            return protocol.is_some_and(signature_type);
         }
     }
     media.eq_ignore_ascii_case("application")
@@ -312,36 +321,43 @@ pub fn is_protected_mime_type(mime_type: &str) -> bool {
 /// `.gpg`, `.asc`) among its attachments; a public key or a detached
 /// signature, which carry those extensions too, are not looked into.
 pub(crate) fn inline_openpgp(body: &MessageBody) -> bool {
-    let armored = |text: Option<&str>| {
-        text.is_some_and(|text| {
-            [
-                ("-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"),
-                (
-                    "-----BEGIN PGP SIGNED MESSAGE-----",
-                    "-----END PGP SIGNATURE-----",
-                ),
-            ]
-            .into_iter()
-            .any(|(begin, end)| {
-                text.split_once(begin)
-                    .is_some_and(|(_, tail)| tail.contains(end))
+    inline_encrypted(body)
+        || armored(
+            body,
+            "-----BEGIN PGP SIGNED MESSAGE-----",
+            "-----END PGP SIGNATURE-----",
+        )
+}
+
+/// Whether the text or the HTML has a complete armored block.
+fn armored(body: &MessageBody, begin: &str, end: &str) -> bool {
+    [body.text.as_deref(), body.html.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            text.split_once(begin)
+                .is_some_and(|(_, tail)| tail.contains(end))
+        })
+}
+
+/// The part of [`inline_openpgp`] that hides content: signed text is not.
+fn inline_encrypted(body: &MessageBody) -> bool {
+    armored(
+        body,
+        "-----BEGIN PGP MESSAGE-----",
+        "-----END PGP MESSAGE-----",
+    ) || body.attachments.iter().any(|attachment| {
+        !matches!(
+            attachment.mime_type.as_str(),
+            "application/pgp-keys" | "application/pgp-signature"
+        ) && attachment.name.as_deref().is_some_and(|name| {
+            name.rsplit_once('.').is_some_and(|(_, extension)| {
+                ["pgp", "gpg", "asc"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
             })
         })
-    };
-    armored(body.text.as_deref())
-        || armored(body.html.as_deref())
-        || body.attachments.iter().any(|attachment| {
-            !matches!(
-                attachment.mime_type.as_str(),
-                "application/pgp-keys" | "application/pgp-signature"
-            ) && attachment.name.as_deref().is_some_and(|name| {
-                name.rsplit_once('.').is_some_and(|(_, extension)| {
-                    ["pgp", "gpg", "asc"]
-                        .iter()
-                        .any(|known| extension.eq_ignore_ascii_case(known))
-                })
-            })
-        })
+    })
 }
 
 /// IMAP keywords are ASCII case-insensitive. Keep the first spelling of
@@ -430,35 +446,174 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
     }
 }
 
-/// Cataloging never opens cryptographic envelopes or expands TNEF streams.
-/// Use the reader's numbering, encoded-file extraction and HTML CID rules,
-/// without running any of the engine's reader side effects.
-pub(crate) fn catalog_files(id: MessageId, raw: &[u8]) -> Option<Vec<Attachment>> {
-    let message = PARSER.parse(raw)?;
-    if opaque_part(message.root().root_part()) {
-        return None;
-    }
+/// [`body`] and [`files_of`] in one pass over the bytes.
+pub(crate) fn body_and_listing(id: MessageId, raw: &[u8]) -> (MessageBody, AttachmentListing) {
+    let Some(message) = PARSER.parse(raw) else {
+        return (empty_body(id), AttachmentListing::opaque());
+    };
     let body = assemble(id, Some(&message), &message, true);
-    (!inline_openpgp(&body)).then_some(body.attachments)
+    let listing = if opaque_part(message.root().root_part()) {
+        AttachmentListing::opaque()
+    } else {
+        listed(&message, &body)
+    };
+    (body, listing)
 }
 
-pub(crate) fn catalog_from_structure(
+/// The files the attachment index lists of a whole message. Listing never
+/// opens cryptographic envelopes or expands TNEF streams. It uses the
+/// reader's numbering, encoded-file extraction and HTML CID rules, without
+/// running any of the engine's reader side effects.
+pub(crate) fn files_of(id: MessageId, raw: &[u8]) -> AttachmentListing {
+    match PARSER.parse(raw) {
+        Some(message) if !opaque_part(message.root().root_part()) => {
+            listed(&message, &assemble(id, Some(&message), &message, true))
+        }
+        _ => AttachmentListing::opaque(),
+    }
+}
+
+/// As [`files_of`], from the structure alone. A file with a `Content-ID` that
+/// is not marked an attachment may be embedded by the HTML, which only the
+/// text can tell: it is left out and the listing is incomplete. So it is
+/// when nothing is found in a message known to have files (`has_files`).
+pub(crate) fn listing_from_structure(
     id: MessageId,
     structure: &Structure,
-) -> Option<Vec<Attachment>> {
-    let mut files = catalog_files(id, &skeleton(structure, &|_| None))?;
+    has_files: bool,
+) -> AttachmentListing {
+    let skeleton = skeleton(structure, &|_| None);
+    let Some(message) = PARSER.parse(&skeleton) else {
+        return AttachmentListing::refused();
+    };
+    if opaque_part(message.root().root_part()) {
+        return AttachmentListing::opaque();
+    }
+    let mut found = listed(&message, &assemble(id, Some(&message), &message, true));
+    let mut files = Vec::with_capacity(found.files.len());
+    for mut file in found.files {
+        let Some(part) = structure.find(&file.part.0) else {
+            return AttachmentListing::refused();
+        };
+        if file.content_id.is_some() && !part.is_attached() {
+            found.incomplete = true;
+            continue;
+        }
+        file.location = AttachmentLocation::Remote;
+        file.size = part.decoded_size();
+        files.push(file);
+    }
+    found.incomplete |= files.is_empty() && has_files;
+    found.files = files;
+    found
+}
+
+/// As [`files_of`], from the `body` that [`body_from_structure`] made with
+/// all its text sections. A file pasted into the text has no section a
+/// server could be asked for.
+pub(crate) fn listing_from_parts(structure: &Structure, body: &MessageBody) -> AttachmentListing {
+    let skeleton = skeleton(structure, &|_| None);
+    let Some(message) = PARSER.parse(&skeleton) else {
+        return AttachmentListing::refused();
+    };
+    if opaque_part(message.root().root_part()) {
+        return AttachmentListing::opaque();
+    }
+    let mut found = listed(&message, body);
+    let all = found.files.len();
+    found
+        .files
+        .retain(|file| structure.find(&file.part.0).is_some());
+    found.incomplete |= found.files.len() < all;
+    for file in &mut found.files {
+        file.location = AttachmentLocation::Remote;
+    }
+    found
+}
+
+/// As [`files_of`], from a body the server took apart itself, whose parts
+/// have the server's own identifiers.
+pub(crate) fn listing_from_body(body: &MessageBody) -> AttachmentListing {
+    if inline_encrypted(body)
+        || body
+            .attachments
+            .iter()
+            .any(|file| opaque_type(&file.mime_type, file.name.as_deref()))
+    {
+        return AttachmentListing::opaque();
+    }
+    let mut files: Vec<Attachment> = body
+        .attachments
+        .iter()
+        .filter(|file| !file.inline)
+        .cloned()
+        .collect();
     for file in &mut files {
         file.location = AttachmentLocation::Remote;
-        file.size = structure.find(&file.part.0)?.decoded_size();
     }
-    Some(files)
+    AttachmentListing {
+        files,
+        ..AttachmentListing::default()
+    }
+}
+
+/// The files of `body`, which is `message`'s, without the signatures of
+/// clear-signed parts.
+fn listed(message: &Message<'_>, body: &MessageBody) -> AttachmentListing {
+    if inline_encrypted(body) {
+        return AttachmentListing::opaque();
+    }
+    let signatures = signature_sections(message);
+    AttachmentListing {
+        files: body
+            .attachments
+            .iter()
+            .filter(|file| !file.inline && !signatures.contains(&file.part.0))
+            .cloned()
+            .collect(),
+        ..AttachmentListing::default()
+    }
+}
+
+/// The sections of the signatures: the second part of each
+/// `multipart/signed` (RFC 1847 section 2.1), when it is one. A file put
+/// there instead is the reader's to see.
+fn signature_sections(message: &Message<'_>) -> Vec<String> {
+    let signed = |part: &MessagePart<'_>| mime_type(part) == "multipart/signed";
+    let mut numbered = Vec::new();
+    number(entities(message.root()), "", false, &mut numbered);
+    let mut sections: Vec<String> = numbered
+        .iter()
+        .filter(|(_, part)| signed(part))
+        .map(|(section, _)| format!("{section}.2"))
+        .collect();
+    if signed(&message.root().root_part()) {
+        sections.push("2".to_owned());
+    }
+    sections.retain(|section| {
+        numbered
+            .iter()
+            .any(|(known, part)| known == section && signature_type(&mime_type(part)))
+    });
+    sections
 }
 
 fn opaque_part(part: MessagePart<'_>) -> bool {
-    let mime = mime_type(&part);
-    is_protected_mime_type(&mime)
-        || tnef::is_tnef_part(&mime, part.attachment_name())
+    opaque_type(&mime_type(&part), part.attachment_name())
         || (part.is_multipart() && part.children().any(opaque_part))
+}
+
+/// Whether what a part of this type holds shows only once it is opened.
+fn opaque_type(mime_type: &str, name: Option<&str>) -> bool {
+    [
+        "multipart/encrypted",
+        "application/pgp-encrypted",
+        "application/pkcs7-mime",
+        "application/x-pkcs7-mime",
+    ]
+    .into_iter()
+    .any(|known| mime_type.eq_ignore_ascii_case(known))
+        || tnef::is_tnef_part(mime_type, name)
 }
 
 /// The address a message says abuse is reported to (`X-Report-Abuse`,
@@ -609,6 +764,12 @@ impl Structure {
         self.media_type.eq_ignore_ascii_case("message")
             && (self.subtype.eq_ignore_ascii_case("rfc822")
                 || self.subtype.eq_ignore_ascii_case("global"))
+    }
+
+    fn is_attached(&self) -> bool {
+        self.disposition
+            .as_ref()
+            .is_some_and(|disposition| disposition.kind.trim().eq_ignore_ascii_case("attachment"))
     }
 
     /// The parts a body directly consists of, numbered from 1.
@@ -1804,6 +1965,38 @@ mod tests {
             children: vec![inner],
             ..leaf("message", "rfc822")
         }
+    }
+
+    #[test]
+    fn a_signed_part_inside_a_list_footer_lists_its_file_and_not_the_signature() {
+        let raw = b"Subject: Signed\r\nContent-Type: multipart/mixed; boundary=l\r\n\r\n\
+            --l\r\nContent-Type: multipart/signed; boundary=s\r\n\r\n\
+            --s\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=a.pdf\r\n\r\n%PDF\r\n\
+            --s\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\n\
+            Content-Disposition: attachment; filename=smime.p7s\r\n\r\nsig\r\n--s--\r\n\
+            --l\r\nContent-Type: text/plain\r\n\r\nfooter\r\n--l--\r\n";
+        let found = files_of(MessageId::new(1), raw);
+        let parts: Vec<&str> = found
+            .files
+            .iter()
+            .map(|file| file.part.0.as_str())
+            .collect();
+        assert_eq!(parts, ["1.1"]);
+        assert!(!found.incomplete);
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_a_signature_is_listed() {
+        let raw = b"Subject: Signed\r\nContent-Type: multipart/signed; boundary=s\r\n\r\n\
+            --s\r\nContent-Type: text/plain\r\n\r\nHello\r\n\
+            --s\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=a.pdf\r\n\r\n%PDF\r\n--s--\r\n";
+        let found = files_of(MessageId::new(1), raw);
+        let [file] = found.files.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert_eq!(file.part.0, "2");
     }
 
     fn rfc3501_structure() -> Structure {

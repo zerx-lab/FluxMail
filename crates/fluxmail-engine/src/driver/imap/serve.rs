@@ -9,12 +9,12 @@ use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, QuotaRoot};
 
 use super::{structure, sync};
-use crate::driver::{Reply, Request, text_of};
+use crate::driver::{Reply, Request, StructureOf, Structures, keep_body, text_of};
 use crate::engine::keys;
 use crate::shared::Ctx;
 use crate::{
     BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind,
-    RemoteMessage, StoredMailbox, ThreadLinks, Uid, parse,
+    RemoteMessage, Storage, StoredMailbox, ThreadLinks, Uid, parse,
 };
 
 /// Answers `request` over `session`.
@@ -24,16 +24,8 @@ pub(super) fn answer(
     request: &Request,
 ) -> Result<Reply, Error> {
     match request {
-        Request::Structure {
-            id,
-            location,
-            generation,
-        } => {
-            enter_message(session, ctx, *id, location)?;
-            if ctx.lock()?.attachment_generation(*id)? != Some(*generation) {
-                return Err(Error::MessageGone(*id));
-            }
-            fetch_structure(session, ctx, *id, location, *generation).map(|_| Reply::Done)
+        Request::Structures { remote, messages } => {
+            structures(session, ctx, remote, messages).map(Reply::Structures)
         }
         Request::Body { id, location } => {
             body(session, ctx, *id, location).map(|found| Reply::Body(Box::new(found)))
@@ -112,27 +104,124 @@ fn unsupported(message: impl Into<String>) -> Error {
 }
 
 /// Selects the mailbox only for a UID that still belongs to this message.
+/// Returns the generation of the source that UID names.
 pub(super) fn enter_message(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let uid_validity = session.enter(&location.remote)?;
     let storage = ctx.lock()?;
-    let mailbox = storage
+    if !is_at(&*storage, id, location, uid_validity)? {
+        return Err(Error::MessageGone(id));
+    }
+    storage
+        .attachment_generation(id)?
+        .ok_or(Error::MessageGone(id))
+}
+
+/// Whether the uid of `location`, in the mailbox entered with
+/// `uid_validity`, still names the message.
+fn is_at(
+    storage: &dyn Storage,
+    id: MessageId,
+    location: &MessageLocation,
+    uid_validity: u32,
+) -> Result<bool, Error> {
+    Ok(storage
         .mailbox(location.mailbox)?
-        .ok_or(Error::MessageGone(id))?;
-    if mailbox.uid_validity != Some(uid_validity)
-        || !storage.message_location(id)?.is_some_and(|current| {
+        .is_some_and(|mailbox| mailbox.uid_validity == Some(uid_validity))
+        && storage.message_location(id)?.is_some_and(|current| {
             current.mailbox == location.mailbox
                 && current.remote == location.remote
                 && current.uid == location.uid
-        })
+        }))
+}
+
+/// Caches the structures of those `messages` that are where they were when
+/// they were asked for.
+fn structures(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    remote: &str,
+    messages: &[StructureOf],
+) -> Result<Structures, Error> {
+    let mut stored = false;
+    let mut described = Vec::new();
+    let mut omitted = Vec::new();
+    let Some(first) = messages.first() else {
+        return Ok(Structures::Answered {
+            stored,
+            described,
+            omitted,
+        });
+    };
+    let uid_validity = session.enter(remote).map_err(|error| {
+        // Refusing the mailbox, for good or for now ([INUSE]), says nothing
+        // of its messages' structures nor of the account's other mailboxes.
+        if error.is_refusal() || error.kind == RemoteErrorKind::Deferred {
+            Error::MailboxUnusable(first.location.mailbox)
+        } else {
+            error.into()
+        }
+    })?;
+    let mut asked = Vec::with_capacity(messages.len());
     {
-        return Err(Error::MessageGone(id));
+        let storage = ctx.lock()?;
+        for message in messages {
+            if message.location.remote == remote
+                && is_at(&*storage, message.id, &message.location, uid_validity)?
+                && storage.attachment_generation(message.id)? == Some(message.generation)
+            {
+                asked.push(message);
+            }
+        }
     }
-    Ok(())
+    if asked.is_empty() {
+        return Ok(Structures::Answered {
+            stored,
+            described,
+            omitted,
+        });
+    }
+    let uids: Vec<Uid> = asked.iter().map(|message| message.location.uid).collect();
+    let found: HashMap<Uid, BodyPart> = match session.fetch_structures(&uids) {
+        Ok(found) => found.into_iter().collect(),
+        // Failures of the moment, Deferred ([SERVERBUG]) and OverQuota
+        // ([LIMIT]), settle nothing about the messages.
+        Err(error)
+            if matches!(
+                error.kind,
+                RemoteErrorKind::Deferred | RemoteErrorKind::OverQuota
+            ) =>
+        {
+            return Ok(Structures::PutOff);
+        }
+        Err(error) if error.is_refusal() => return Ok(Structures::Refused),
+        Err(error) => return Err(error.into()),
+    };
+    let mut storage = ctx.lock()?;
+    for message in asked {
+        let Some(bytes) = found
+            .get(&message.location.uid)
+            .and_then(structure::encode)
+            // One nested too deep to be read back tells nothing.
+            .filter(|bytes| structure::decode(bytes).is_some())
+        else {
+            omitted.push(message.id);
+            continue;
+        };
+        if storage.attachment_generation(message.id)? == Some(message.generation) {
+            stored |= storage.set_message_structure(message.id, bytes)?;
+            described.push(message.id);
+        }
+    }
+    Ok(Structures::Answered {
+        stored,
+        described,
+        omitted,
+    })
 }
 
 /// The message's content: downloaded whole when it is light or its files
@@ -146,10 +235,10 @@ fn body(
 ) -> Result<MessageBody, Error> {
     let limit = u64::from(ctx.shared.options.whole_message_bytes);
     if size_of(ctx, id)? < limit {
-        enter_message(session, ctx, id, location)?;
-        return whole(session, ctx, id, location);
+        let generation = enter_message(session, ctx, id, location)?;
+        return whole(session, ctx, id, location, generation);
     }
-    let (root, _) = structure_of(session, ctx, id, location)?;
+    let (root, generation) = structure_of(session, ctx, id, location)?;
     if let Some((media, subtype)) = root.mime_type.split_once('/')
         && parse::protected_type(
             media,
@@ -159,14 +248,14 @@ fn body(
                 .find_map(|(name, value)| (name == "protocol").then_some(value.as_str())),
         )
     {
-        return whole(session, ctx, id, location);
+        return whole(session, ctx, id, location, generation);
     }
     let shape = structure::structure(&root, &|_| false);
     let wanted = parse::body_sections(&shape);
     if structure::weight(&root, &wanted) < limit || parse::holds_container(&shape) {
-        return whole(session, ctx, id, location);
+        return whole(session, ctx, id, location, generation);
     }
-    text_only(session, ctx, id, location, &root, &wanted)
+    text_only(session, ctx, id, location, (&root, generation), &wanted)
 }
 
 /// Downloads a message's content for background prefetching within `max_bytes`.
@@ -182,11 +271,11 @@ pub(super) fn prefetch_body(
 ) -> Result<(), Error> {
     let limit = u64::from(max_bytes);
     if size_of(ctx, id)? < limit {
-        enter_message(session, ctx, id, location)?;
-        whole(session, ctx, id, location)?;
+        let generation = enter_message(session, ctx, id, location)?;
+        whole(session, ctx, id, location, generation)?;
         return Ok(());
     }
-    let (root, _) = structure_of(session, ctx, id, location)?;
+    let (root, generation) = structure_of(session, ctx, id, location)?;
     if root.parts.is_empty() {
         return Ok(());
     }
@@ -205,7 +294,7 @@ pub(super) fn prefetch_body(
     if wanted.is_empty() || structure::weight(&root, &wanted) >= limit {
         return Ok(());
     }
-    text_only(session, ctx, id, location, &root, &wanted)?;
+    text_only(session, ctx, id, location, (&root, generation), &wanted)?;
     Ok(())
 }
 
@@ -216,9 +305,9 @@ fn source(
     id: MessageId,
     location: &MessageLocation,
 ) -> Result<Vec<u8>, Error> {
-    enter_message(session, ctx, id, location)?;
+    let generation = enter_message(session, ctx, id, location)?;
     let raw = download(session, id, location)?;
-    keep(ctx, id, raw.clone())?;
+    keep(ctx, id, generation, raw.clone())?;
     Ok(raw)
 }
 
@@ -233,14 +322,15 @@ fn size_of(ctx: &Ctx<'_>, id: MessageId) -> Result<u64, Error> {
 
 /// Downloads the whole message of the selected mailbox, keeps it with its
 /// text and announces it.
-pub(super) fn whole(
+fn whole(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
+    generation: u64,
 ) -> Result<MessageBody, Error> {
     let raw = download(session, id, location)?;
-    keep(ctx, id, raw)
+    keep(ctx, id, generation, raw)
 }
 
 /// The raw bytes of the message of the selected mailbox, without marking
@@ -255,32 +345,37 @@ fn download(
         .ok_or(Error::MessageGone(id))
 }
 
-/// Keeps the message's raw bytes with its text and announces it; returns
-/// what the bytes hold.
-fn keep(ctx: &Ctx<'_>, id: MessageId, raw: Vec<u8>) -> Result<MessageBody, Error> {
-    let body = parse::body(id, &raw);
+/// Keeps the message's raw bytes with its text and announces it, unless the
+/// message has another source than `generation` by now; returns what the
+/// bytes hold.
+fn keep(ctx: &Ctx<'_>, id: MessageId, generation: u64, raw: Vec<u8>) -> Result<MessageBody, Error> {
+    let (body, listing) = parse::body_and_listing(id, &raw);
     let text = text_of(&body);
     let mut storage = ctx.lock()?;
-    storage
-        .set_message_body(id, raw, text.preview.clone())?
+    let current = storage
+        .attachment_generation(id)?
         .ok_or(Error::MessageGone(id))?;
+    if current != generation {
+        return Ok(body);
+    }
     // The text and the files the structure really holds replace what the
     // listing guessed.
-    if let Some(summary) = storage.set_message_text(id, &text)? {
-        storage.publish(Event::MessagesUpserted(vec![summary]));
-    }
+    let summary =
+        keep_body(&mut storage, id, raw, &text, listing)?.ok_or(Error::MessageGone(id))?;
+    storage.publish(Event::MessagesUpserted(vec![summary]));
     Ok(body)
 }
 
 /// Downloads a heavy message's text parts only, keeps their text and
 /// announces it. The message's files stay on the server; each is fetched,
-/// and cached, when asked for.
+/// and cached, when asked for. `root` comes with the generation it is the
+/// structure of: what was read of a source replaced since is not kept.
 fn text_only(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
-    root: &BodyPart,
+    (root, generation): (&BodyPart, u64),
     wanted: &[String],
 ) -> Result<MessageBody, Error> {
     let parts: Vec<&BodyPart> = wanted
@@ -307,6 +402,17 @@ fn text_only(
         fetched.get(section).map(Vec::as_slice)
     });
     let mut storage = ctx.lock()?;
+    let current = storage
+        .attachment_generation(id)?
+        .ok_or(Error::MessageGone(id))?;
+    if current != generation {
+        return Ok(body);
+    }
+    // The text settles which files the HTML embeds. A whole message stored
+    // meanwhile has said more.
+    if fetched.len() == parts.len() && storage.body_len(id)?.is_none() {
+        storage.index_attachments(id, None, parse::listing_from_parts(&shape, &body))?;
+    }
     let summary = storage
         .set_message_text(id, &text_of(&body))?
         .ok_or(Error::MessageGone(id))?;
@@ -338,6 +444,8 @@ fn structure_of(
     fetch_structure(session, ctx, id, location, generation)
 }
 
+/// Asks for the structure and caches it, unless the message has another
+/// source by now: the answer is still right for the uid that was selected.
 fn fetch_structure(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
@@ -351,20 +459,18 @@ fn fetch_structure(
     let bytes = structure::encode(&root);
     let mut storage = ctx.lock()?;
     if storage.attachment_generation(id)? != Some(generation) {
-        return Err(Error::MessageGone(id));
+        return Ok((root, generation));
     }
-    let generation = if let Some(bytes) = bytes {
+    if let Some(bytes) = bytes {
         storage.set_message_structure(id, bytes)?;
-        storage
-            .attachment_generation(id)?
-            .ok_or(Error::MessageGone(id))?
-    } else {
-        generation
-    };
+    }
+    // Replacing a cached structure that could not be read changes it.
+    let generation = storage.attachment_generation(id)?.unwrap_or(generation);
     Ok((root, generation))
 }
 
-/// One part of the message, decoded, kept in the part cache.
+/// One part of the message, decoded, kept in the part cache unless the
+/// message has another source by now.
 fn fetch_part(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
@@ -382,11 +488,10 @@ fn fetch_part(
         .flatten()
         .ok_or(Error::MessageGone(id))?;
     let mut storage = ctx.lock()?;
-    if storage.attachment_generation(id)? != Some(generation) {
-        return Err(Error::MessageGone(id));
+    if storage.attachment_generation(id)? == Some(generation) {
+        storage.set_message_part(id, part, data.clone())?;
+        storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
     }
-    storage.set_message_part(id, part, data.clone())?;
-    storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
     Ok(data)
 }
 

@@ -47,6 +47,8 @@ pub(crate) enum Action {
     Body(&'static str, Box<fluxmail_proto::MessageBody>),
     Part(&'static str, &'static str, Vec<u8>),
     PartRange(&'static str, &'static str, u64, u64, Vec<u8>),
+    /// Something that happens while the part that follows is sent.
+    DuringPart(Box<dyn FnOnce() + Send>),
     Flags(Vec<RemoteEdit>),
     /// A flag change the server answers with this error.
     FlagsFailure(RemoteError),
@@ -362,6 +364,11 @@ impl StoreSession for Script {
         reason = "Unexpected attachment fetches fail the test"
     )]
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        if let Some(Action::DuringPart(happens)) =
+            self.next_if(|action| matches!(action, Action::DuringPart(_)))
+        {
+            happens();
+        }
         let Some(Action::Part(expected_id, expected_part, bytes)) = self.next() else {
             panic!("unexpected server attachment request")
         };
@@ -6341,6 +6348,126 @@ fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
         panic!("expected cached Attachment");
     };
     assert_eq!(cached.0, b"%PDF-1.7 full content");
+    script.assert_done();
+}
+
+/// A body the server took apart itself, with a file, an embedded image and
+/// the text around them.
+fn structured_body() -> fluxmail_proto::MessageBody {
+    let file = |part: &str, name: &str, mime_type: &str, inline: bool| fluxmail_proto::Attachment {
+        part: PartId(part.to_owned()),
+        name: Some(name.to_owned()),
+        mime_type: mime_type.to_owned(),
+        size: 4,
+        content_id: inline.then(|| "logo".to_owned()),
+        inline,
+        location: fluxmail_proto::AttachmentLocation::Remote,
+    };
+    fluxmail_proto::MessageBody {
+        text: Some("See attached PDF.".to_owned()),
+        attachments: vec![
+            file("blob-logo", "logo.png", "image/png", true),
+            file("blob-pdf", "report.pdf", "application/pdf", false),
+        ],
+        ..crate::parse::body(MessageId::new(0), b"Subject: big\r\n\r\n")
+    }
+}
+
+#[test]
+fn a_heavy_message_is_listed_when_opened_even_while_it_is_snoozed() {
+    let rig = Rig::new(Placement::Direct);
+    let big = RemoteItem {
+        size: 2 * 1024 * 1024,
+        has_attachments: Some(true),
+        ..item("big", 10)
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![big], "i", false, false)),
+        Action::Body("big", Box::new(structured_body())),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let id = rig.message(rig.mailbox("in").mailbox.id, "big");
+    let (location, generation) = {
+        let mut storage = rig.shared.lock().unwrap();
+        storage.set_snoozed(&[id], Some(100)).unwrap();
+        (
+            storage.message_location(id).unwrap().unwrap(),
+            storage.attachment_generation(id).unwrap(),
+        )
+    };
+    let events = rig.shared.subscribe();
+    rig.driver(&script)
+        .serve(&rig.ctx(), &Request::Body { id, location })
+        .unwrap();
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::AttachmentIndexChanged))
+    );
+    let mut storage = rig.shared.lock().unwrap();
+    assert_eq!(storage.message_body(id).unwrap(), None);
+    let filter = fluxmail_proto::AttachmentFilter::default();
+    assert_eq!(storage.attachment_results(&filter, 0, 5).unwrap().total, 0);
+    storage.set_snoozed(&[id], None).unwrap();
+    assert!(
+        storage
+            .attachment_pending(None, None, 5)
+            .unwrap()
+            .is_empty()
+    );
+    let results = storage.attachment_results(&filter, 0, 5).unwrap();
+    let [found] = results.groups.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert_eq!(Some(found.generation), generation);
+    let [listed] = found.group.attachments.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!(listed.part.0, "blob-pdf");
+    script.assert_done();
+}
+
+#[test]
+fn a_store_download_overtaken_by_another_source_is_returned_but_not_kept() {
+    let rig = Rig::new(Placement::Direct);
+    let listing = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![item("a", 10)], "i", false, false)),
+    ]);
+    rig.run(&listing, &FULL).unwrap();
+    let id = rig.message(rig.mailbox("in").mailbox.id, "a");
+    let location = rig
+        .shared
+        .lock()
+        .unwrap()
+        .message_location(id)
+        .unwrap()
+        .unwrap();
+    let mut storage = rig.fixture.storage.clone();
+    let script = Script::new([
+        Action::DuringPart(Box::new(move || {
+            for raw in [b"Subject: a\r\n\r\none", b"Subject: a\r\n\r\ntwo"] {
+                storage
+                    .set_message_body(id, raw.to_vec(), String::new())
+                    .unwrap();
+            }
+        })),
+        Action::Part("a", "blob-pdf", b"%PDF".to_vec()),
+    ]);
+    let part = PartId("blob-pdf".to_owned());
+    let request = Request::Part {
+        id,
+        location,
+        part: part.clone(),
+    };
+    let bytes = rig
+        .driver(&script)
+        .serve(&rig.ctx(), &request)
+        .unwrap()
+        .part()
+        .unwrap();
+    assert_eq!(bytes, b"%PDF");
+    assert!(!rig.fixture.storage.part_cached(id, &part).unwrap());
     script.assert_done();
 }
 

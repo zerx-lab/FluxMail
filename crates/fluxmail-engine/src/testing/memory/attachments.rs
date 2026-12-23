@@ -2,11 +2,12 @@
 //! so hiding a sibling or evicting a part never requires reparsing its peers.
 use fluxmail_proto::{
     AccountId, Attachment, AttachmentCategory, AttachmentFilter, AttachmentGroup,
-    AttachmentLocation, AttachmentMatch, AttachmentOrder, AttachmentResults, MailView, MailboxId,
-    MailboxRole, MessageId, PartId,
+    AttachmentLocation, AttachmentMatch, AttachmentOrder, AttachmentResults, MailView, MailboxRole,
+    MessageId, PartId,
 };
 
 use super::{StorageData, StoredMessage};
+use crate::AttachmentListing;
 
 #[derive(Default)]
 pub(super) struct Clock {
@@ -15,21 +16,43 @@ pub(super) struct Clock {
 }
 
 impl Clock {
+    /// Messages changed: another pass may find something to list.
     pub(super) fn changed(&mut self) -> u64 {
         self.source += 1;
+        self.filled()
+    }
+
+    /// Only the index, or a cache it is made from, changed.
+    pub(super) fn filled(&mut self) -> u64 {
         self.revision += 1;
-        self.source
+        self.revision
     }
 
-    pub(super) fn invalidate(&mut self, message: &mut StoredMessage) {
+    /// The message has another MIME source: nothing listed or cached holds.
+    pub(super) fn replaced(&mut self, message: &mut StoredMessage) {
         message.generation = self.changed();
+        message.token = message.generation;
         message.indexed = None;
+        message.waiting = true;
+        message.parts.clear();
     }
-}
 
-pub(super) struct Indexed {
-    files: Vec<Attachment>,
-    incomplete: bool,
+    /// The row names another server message, also described by none of it.
+    pub(super) fn renamed(&mut self, message: &mut StoredMessage) {
+        self.replaced(message);
+        message.structure = None;
+    }
+
+    /// More is known of the same source: the files listed stay to be
+    /// compared with what it holds.
+    pub(super) fn learned(&mut self, message: &mut StoredMessage) {
+        message.token = self.filled();
+        message.waiting = true;
+        if let Some(listing) = &mut message.indexed {
+            listing.incomplete = false;
+            listing.refused = false;
+        }
+    }
 }
 
 impl StoredMessage {
@@ -50,18 +73,17 @@ impl StorageData {
         Some((message, &mut self.catalog))
     }
 
-    pub(super) fn invalidate_mailbox(&mut self, mailbox: MailboxId) {
-        let generation = self.catalog.changed();
-        for message in &mut self.messages {
-            if message.summary.mailbox == mailbox {
-                message.generation = generation;
-                message.indexed = None;
-            }
-        }
+    /// Whether the message counts in the index as it is now.
+    pub(super) fn eligible(&self, id: MessageId) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.summary.id == id && self.candidate(message, None))
     }
 
     pub(super) fn candidate(&self, message: &StoredMessage, account: Option<AccountId>) -> bool {
-        (message.summary.has_attachments != Some(false) || message.structure.is_some())
+        (message.legacy_imap
+            || message.summary.has_attachments != Some(false)
+            || message.structure.is_some())
             && account.is_none_or(|id| message.summary.account == id)
             && self.in_view(MailView::Everything, message)
     }
@@ -69,31 +91,73 @@ impl StorageData {
     pub(super) fn publish(
         &mut self,
         id: MessageId,
-        generation: u64,
-        files: &[Attachment],
-        incomplete: bool,
+        token: Option<u64>,
+        mut listing: AttachmentListing,
     ) -> bool {
-        let Some(position) = self.messages.iter().position(|m| {
-            m.summary.id == id && m.generation == generation && self.candidate(m, None)
-        }) else {
+        let Some((message, clock)) = self.message_and_clock(id) else {
             return false;
         };
-        let Some(message) = self.messages.get_mut(position) else {
-            return false;
-        };
-        if message.indexed.is_some() {
-            return true;
+        if let Some(token) = token {
+            if message.token != token {
+                return false;
+            }
+            if !message.waiting {
+                return true;
+            }
         }
-        let mut files = files.to_vec();
-        for file in &mut files {
+        for file in &mut listing.files {
             if file.location == AttachmentLocation::Cached {
                 file.location = AttachmentLocation::Remote;
             }
         }
-        message.indexed = Some(Indexed { files, incomplete });
-        self.catalog.revision += 1;
+        let named = |files: &[Attachment]| -> Vec<_> {
+            files
+                .iter()
+                .map(|file| (file.part.clone(), file.name.clone(), file.mime_type.clone()))
+                .collect()
+        };
+        let held = message.indexed.as_ref();
+        let differs = held.is_some_and(|held| named(&held.files) != named(&listing.files));
+        // A scan reads its own results; whoever else lists a message has to
+        // say so when that shows. A waiting message showed nothing.
+        let news = token.is_none()
+            && if message.waiting {
+                listing.incomplete || !listing.files.is_empty()
+            } else {
+                differs || held.is_none_or(|held| held.incomplete != listing.incomplete)
+            };
+        let revision = if news {
+            clock.changed()
+        } else {
+            clock.filled()
+        };
+        if differs {
+            message.generation = revision;
+            message.token = revision;
+            message.parts.clear();
+        }
+        message.indexed = Some(listing);
+        message.waiting = false;
         self.writes += 1;
         true
+    }
+
+    pub(super) fn retry(&mut self, account: Option<AccountId>) {
+        let mut waiting = false;
+        for message in &mut self.messages {
+            if account.is_none_or(|id| message.summary.account == id)
+                && message.indexed.as_ref().is_some_and(|held| held.refused)
+            {
+                // It may be all that says the message has files.
+                message.legacy_imap |= message.structure.take().is_some();
+                self.catalog.learned(message);
+                waiting = true;
+            }
+        }
+        if waiting {
+            self.catalog.changed();
+            self.writes += 1;
+        }
     }
 
     pub(super) fn results(
@@ -117,7 +181,7 @@ impl StorageData {
             let Some(index) = &message.indexed else {
                 continue;
             };
-            if !self.candidate(message, filter.account) {
+            if message.waiting || !self.candidate(message, filter.account) {
                 continue;
             }
             results.incomplete = results

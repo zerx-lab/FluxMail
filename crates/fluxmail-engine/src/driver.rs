@@ -21,10 +21,10 @@ use fluxmail_proto::{
 };
 
 use crate::idle::IdleStop;
-use crate::shared::{Ctx, Shared};
+use crate::shared::{Ctx, Locked, Shared};
 use crate::{
-    AddressBookSession, Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind,
-    ServerRule, Storage, ThreadLinks, cut, parse,
+    AddressBookSession, AttachmentListing, Error, MessageLocation, MessageText, RemoteError,
+    RemoteErrorKind, ServerRule, Storage, ThreadLinks, cut, parse,
 };
 
 pub(crate) mod credentials;
@@ -68,12 +68,12 @@ pub(crate) type Listen = fn(&Ctx<'_>, &IdleStop) -> Result<(), Error>;
 /// variant is answered with the [`Reply`] of the same name.
 #[derive(Debug)]
 pub(crate) enum Request {
-    /// Cache IMAP metadata only and reply with `Done`. Never fetch a body,
-    /// header or file as a fallback, or overwrite a newer source.
-    Structure {
-        id: MessageId,
-        location: MessageLocation,
-        generation: u64,
+    /// Cache the structures of messages of one IMAP mailbox in one round
+    /// trip; answered with [`Reply::Structures`]. Never fetch a body, header or
+    /// file as a fallback, or overwrite a newer source.
+    Structures {
+        remote: String,
+        messages: Vec<StructureOf>,
     },
     /// A message's content. The driver keeps what it downloads: the whole
     /// message ([`BodyState::Complete`](crate::BodyState)) or, for one with
@@ -173,6 +173,37 @@ pub(crate) enum Request {
     SetKeywordColor { keyword: String, color: KeywordHue },
 }
 
+/// A message whose structure is asked for, as it was when it was asked.
+#[derive(Debug)]
+pub(crate) struct StructureOf {
+    pub(crate) id: MessageId,
+    pub(crate) location: MessageLocation,
+    pub(crate) generation: u64,
+}
+
+/// What became of a [`Request::Structures`].
+#[derive(Debug)]
+pub(crate) enum Structures {
+    Answered {
+        /// Whether the structure of any message was cached that was not
+        /// before.
+        stored: bool,
+        /// The messages the server described.
+        described: Vec<MessageId>,
+        /// The messages that are where they were and yet were not described.
+        omitted: Vec<MessageId>,
+    },
+    /// The server refused to describe the messages, over one of them or
+    /// all. A refused login or mailbox is an error instead.
+    Refused,
+    /// The server cannot describe the messages at present (`[SERVERBUG]`,
+    /// `[LIMIT]`), over one of them or all.
+    PutOff,
+    /// The server took the login and then hung up on the request: one of
+    /// the messages may be more than it can handle.
+    Dropped,
+}
+
 /// The answer to a [`Request`].
 #[derive(Debug)]
 pub(crate) enum Reply {
@@ -183,6 +214,7 @@ pub(crate) enum Reply {
     Range(Vec<u8>),
     /// Done; there is nothing to return.
     Done,
+    Structures(Structures),
     Found(Vec<MessageSummary>),
     /// Hits with the excerpts the server marked.
     Hits {
@@ -240,6 +272,14 @@ impl Reply {
     pub(crate) fn done(self) -> Result<(), Error> {
         match self {
             Self::Done => Ok(()),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// What this answers a [`Request::Structures`] with.
+    pub(crate) fn structures(self) -> Result<Structures, Error> {
+        match self {
+            Self::Structures(answer) => Ok(answer),
             other => Err(other.mismatch()),
         }
     }
@@ -672,7 +712,7 @@ pub(crate) fn stored_reply(
             };
             Ok(whole.map(|whole| Reply::Range(cut(whole, *offset, *length))))
         }
-        Request::Structure { .. }
+        Request::Structures { .. }
         | Request::Older { .. }
         | Request::Search { .. }
         | Request::Quota
@@ -717,6 +757,26 @@ pub(crate) fn index_stored(ctx: &Ctx<'_>, limit: u32) -> Result<bool, Error> {
         storage.publish(Event::MessagesUpserted(updated));
     }
     Ok(u32::try_from(ids.len()).is_ok_and(|read| read >= limit))
+}
+
+/// Keeps a message's raw bytes with their text and lists their files, under
+/// one lock: files listed from the structure must never be served from bytes
+/// that hold others. `None` when the message is gone.
+pub(crate) fn keep_body(
+    storage: &mut Locked<'_>,
+    id: MessageId,
+    raw: Vec<u8>,
+    text: &MessageText,
+    listing: AttachmentListing,
+) -> Result<Option<MessageSummary>, Error> {
+    if storage
+        .set_message_body(id, raw, text.preview.clone())?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    storage.index_attachments(id, None, listing)?;
+    Ok(storage.set_message_text(id, text)?)
 }
 
 /// What storage keeps of `body` for search and lists: its text (the plain

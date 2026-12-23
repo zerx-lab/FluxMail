@@ -27,7 +27,7 @@ use fluxmail_proto::{
     AccountId, Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary,
 };
 
-use crate::driver::{Scope, text_of, unread};
+use crate::driver::{Scope, keep_body, text_of, unread};
 use crate::engine::{notify, senders};
 use crate::ops::{self, Fingerprint, Op};
 use crate::shared::{Ctx, Locked};
@@ -1504,14 +1504,14 @@ impl Round<'_> {
                 continue;
             }
             for id in waiting {
-                let text = text_of(&parse::body(id, &raw));
-                if storage
-                    .set_message_body(id, raw.clone(), text.preview.clone())?
-                    .is_none()
-                {
-                    continue;
-                }
-                updated.extend(storage.set_message_text(id, &text)?);
+                let (body, listing) = parse::body_and_listing(id, &raw);
+                updated.extend(keep_body(
+                    storage,
+                    id,
+                    raw.clone(),
+                    &text_of(&body),
+                    listing,
+                )?);
             }
         }
         if !updated.is_empty() {

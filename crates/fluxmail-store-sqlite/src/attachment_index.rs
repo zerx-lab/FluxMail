@@ -1,9 +1,9 @@
 //! Derived attachment metadata. Source writes maintain eligibility and
 //! generations in SQLite, including bulk deletes and cascading foreign keys.
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{AttachmentListing, StorageError};
 use fluxmail_proto::{
-    AccountId, Attachment, AttachmentLocation, MessageId, MessageSummary, PartId,
+    AccountId, AttachmentFilter, AttachmentLocation, MessageId, MessageSummary, PartId,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
 
@@ -41,6 +41,17 @@ pub(crate) fn generation(
     )
 }
 
+pub(crate) fn token(
+    db: &impl ConnectionTrait,
+    message: MessageId,
+) -> Result<Option<u64>, StorageError> {
+    number(
+        db,
+        "SELECT token AS n FROM attachment_index WHERE message_id = ?",
+        vec![message.get().into()],
+    )
+}
+
 pub(crate) fn body_len(
     db: &impl ConnectionTrait,
     message: MessageId,
@@ -70,12 +81,11 @@ pub(crate) fn pending(
     account: Option<AccountId>,
     before: Option<MessageId>,
     limit: u32,
-) -> Result<Vec<(MessageSummary, u64)>, StorageError> {
+) -> Result<Vec<MessageSummary>, StorageError> {
     // Keep both partial indexes seekable. In particular, don't fold account
     // scope into a nullable OR or require the cursor itself to be pending.
-    let mut sql = String::from(
-        "SELECT message_id, generation FROM attachment_index WHERE pending = 1 AND eligible = 1",
-    );
+    let mut sql =
+        String::from("SELECT message_id FROM attachment_index WHERE pending = 1 AND eligible = 1");
     let mut args = Vec::with_capacity(3);
     if let Some(id) = account {
         sql.push_str(" AND account_id = ?");
@@ -87,8 +97,8 @@ pub(crate) fn pending(
     }
     sql.push_str(" ORDER BY date DESC, message_id DESC LIMIT ?");
     args.push(i64::from(limit).into());
-    // Keep the tokens and their summaries in a single snapshot even if
-    // another connection writes between the queue lookup and hydration.
+    // Keep the queue and its summaries in a single snapshot even if another
+    // connection writes between the lookup and hydration.
     let tx = db.begin_with_options(Default::default()).map_err(backend)?;
     let rows = query(&tx, &sql, args)?;
     let ids = rows
@@ -97,53 +107,185 @@ pub(crate) fn pending(
         .collect::<Result<Vec<i64>, _>>()?;
     let mut summaries = summaries_of(&tx, &ids)?;
     tx.commit().map_err(backend)?;
-    let mut pending = Vec::with_capacity(ids.len());
-    for (id, row) in ids.into_iter().zip(rows) {
-        if let Some(summary) = summaries.remove(&MessageId::new(id)) {
-            let generation =
-                u64::try_from(column::<i64>(&row, "generation")?).map_err(StorageError::backend)?;
-            pending.push((summary, generation));
-        }
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| summaries.remove(&MessageId::new(id)))
+        .collect())
+}
+
+/// Writes the search context of a listed message again from its summary.
+pub(crate) fn refresh_context(
+    db: &impl ConnectionTrait,
+    message: &MessageSummary,
+) -> Result<(), StorageError> {
+    exec(
+        db,
+        "UPDATE attachment_index SET context = ? WHERE message_id = ? AND file_count > 0",
+        vec![
+            AttachmentFilter::context(message).into(),
+            message.id.get().into(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn retry(
+    db: &DatabaseConnection,
+    account: Option<AccountId>,
+) -> Result<(), StorageError> {
+    let mut refused = String::from("refused = 1");
+    let mut args: Vec<Value> = Vec::new();
+    if let Some(id) = account {
+        refused.push_str(" AND account_id = ?");
+        args.push(id.get().into());
     }
-    Ok(pending)
+    write(db, |txn| {
+        // What the server described before is what could not be read. It may
+        // be all that says the message has files, so the hint stays behind.
+        exec(
+            txn,
+            &format!(
+                "UPDATE attachment_index SET legacy_imap = 1
+                 WHERE {refused} AND message_id IN (SELECT message_id FROM message_structures)"
+            ),
+            args.clone(),
+        )?;
+        exec(
+            txn,
+            &format!(
+                "DELETE FROM message_structures WHERE message_id IN (
+                     SELECT message_id FROM attachment_index WHERE {refused})"
+            ),
+            args.clone(),
+        )?;
+        let waiting = exec(
+            txn,
+            &format!(
+                "UPDATE attachment_index SET pending = 1, refused = 0, incomplete = 0,
+                     token = (SELECT revision + 1 FROM attachment_revision)
+                 WHERE {refused}"
+            ),
+            args.clone(),
+        )?;
+        if waiting > 0 {
+            exec(
+                txn,
+                "UPDATE attachment_revision SET source = source + 1, revision = revision + 1",
+                vec![],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn publish(
     db: &DatabaseConnection,
     message: MessageId,
-    generation: u64,
-    context: String,
-    files: Vec<Attachment>,
-    incomplete: bool,
+    token: Option<u64>,
+    listing: AttachmentListing,
 ) -> Result<bool, StorageError> {
-    let Ok(token) = i64::try_from(generation) else {
-        return Ok(false);
-    };
+    let AttachmentListing {
+        files,
+        incomplete,
+        refused,
+    } = listing;
     let count = i64::try_from(files.len()).map_err(StorageError::backend)?;
     write(db, |txn| {
-        let changed = exec(
+        let rows = query(
             txn,
-            "UPDATE attachment_index SET pending = 0, context = ?, incomplete = ?, file_count = ?
-             WHERE message_id = ? AND generation = ? AND eligible = 1 AND pending = 1",
+            "SELECT token, pending, listed, incomplete FROM attachment_index WHERE message_id = ?",
+            vec![message.get().into()],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        let pending: bool = column(row, "pending")?;
+        if let Some(token) = token {
+            if u64::try_from(column::<i64>(row, "token")?).ok() != Some(token) {
+                return Ok(false);
+            }
+            // A concurrent scan won publication of the same parse. Do not
+            // overwrite its result or count it as an unavailable file.
+            if !pending {
+                return Ok(true);
+            }
+        }
+        let listed: bool = column(row, "listed")?;
+        let mut same = listed;
+        if listed {
+            let held = query(
+                txn,
+                "SELECT part, name, mime_type FROM attachment_files
+                 WHERE message_id = ? ORDER BY ordinal",
+                vec![message.get().into()],
+            )?;
+            same = held.len() == files.len();
+            for (row, file) in held.iter().zip(&files) {
+                same = same
+                    && column::<String>(row, "part")? == file.part.0
+                    && column::<Option<String>>(row, "name")? == file.name
+                    && column::<String>(row, "mime_type")? == file.mime_type;
+            }
+        }
+        // A scan reads its own results; whoever else lists a message has to
+        // say so when that shows. A waiting message showed nothing.
+        let news = token.is_none()
+            && if pending {
+                incomplete || !files.is_empty()
+            } else {
+                !same || column::<bool>(row, "incomplete")? != incomplete
+            };
+        exec(
+            txn,
+            "UPDATE attachment_revision SET source = source + ?, revision = revision + 1",
+            vec![i64::from(news).into()],
+        )?;
+        if listed {
+            if same {
+                exec(
+                    txn,
+                    "DELETE FROM attachment_files WHERE message_id = ?",
+                    vec![message.get().into()],
+                )?;
+            } else {
+                // The part ids handed out name other files now, and so may
+                // the parts cached under them.
+                exec(
+                    txn,
+                    "DELETE FROM message_parts WHERE message_id = ?",
+                    vec![message.get().into()],
+                )?;
+                exec(
+                    txn,
+                    "UPDATE attachment_index
+                     SET generation = (SELECT revision FROM attachment_revision)
+                     WHERE message_id = ?",
+                    vec![message.get().into()],
+                )?;
+            }
+        }
+        // The subject may have changed since the parse was begun.
+        let context = if files.is_empty() {
+            String::new()
+        } else {
+            summaries_of(txn, &[message.get()])?
+                .get(&message)
+                .map(AttachmentFilter::context)
+                .unwrap_or_default()
+        };
+        exec(
+            txn,
+            "UPDATE attachment_index SET pending = 0, listed = 1, context = ?, incomplete = ?,
+                 refused = ?, file_count = ?
+             WHERE message_id = ?",
             vec![
                 context.into(),
                 incomplete.into(),
+                refused.into(),
                 count.into(),
                 message.get().into(),
-                token.into(),
             ],
         )?;
-        if changed == 0 {
-            // A concurrent scan may have won publication of this generation.
-            // Do not overwrite its result or count it as an unavailable file.
-            return Ok(number(
-                txn,
-                "SELECT 1 AS n FROM attachment_index
-                 WHERE message_id = ? AND generation = ? AND eligible = 1 AND pending = 0",
-                vec![message.get().into(), token.into()],
-            )?
-            .is_some());
-        }
         for (ordinal, file) in files.into_iter().enumerate() {
             let ordinal = i64::try_from(ordinal).map_err(StorageError::backend)?;
             let size = i64::try_from(file.size).map_err(StorageError::backend)?;
@@ -158,11 +300,6 @@ pub(crate) fn publish(
                      (file.location == AttachmentLocation::LocalMessage).into(), category.into(), search.into()],
             )?;
         }
-        exec(
-            txn,
-            "UPDATE attachment_revision SET revision = revision + 1",
-            vec![],
-        )?;
         Ok(true)
     })
 }

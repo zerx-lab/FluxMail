@@ -19,7 +19,7 @@ use fluxmail_proto::{
     AccountId, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageId, SyncState,
 };
 
-use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
+use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve, Structures};
 use crate::engine::{
     accounts, authentication, authorize, contacts, outgoing, reminders, rules, senders, site_icons,
 };
@@ -739,7 +739,7 @@ impl Worker<'_> {
         let request = self.pending.oauth_request.take();
         if self.pending.end.is_some() || self.signals.is_stopped() {
             if let Some(job) = request {
-                reply(job, Err(Error::SyncStopped));
+                reply(&self.ctx, job, Err(Error::SyncStopped));
             }
             return outcome;
         }
@@ -753,7 +753,7 @@ impl Worker<'_> {
         let reconnected = self.reopen_oauth();
         if let Some(job) = request {
             let result = reconnected.and_then(|()| self.dispatch(&job.request));
-            reply(job, result);
+            reply(&self.ctx, job, result);
         } else {
             reconnected?;
         }
@@ -885,13 +885,20 @@ impl Worker<'_> {
 
     /// Answers an engine request.
     fn serve(&mut self, job: Job) {
-        let result = self.answer(&job.request);
+        let mut result = self.answer(&job.request);
+        // `answer` logs in again when the connection it found was lost, and
+        // a failed login leaves none: one still here was lost over this
+        // request, not to an outage that was there before it.
+        let dropped = is_unreachable(&result) && self.driver.is_some();
         if let Err(Error::Remote(remote)) = &result
             && invalidates_connection(remote)
         {
             self.hang_up();
         }
-        reply(job, result);
+        if dropped && matches!(job.request, Request::Structures { .. }) {
+            result = Ok(Reply::Structures(Structures::Dropped));
+        }
+        reply(&self.ctx, job, result);
     }
 
     /// Answers the requests a lost connection left over.
@@ -965,7 +972,7 @@ fn interlude(
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    reply(job, Err(error));
+                    reply(ctx, job, Err(error));
                     continue;
                 }
             }
@@ -975,7 +982,7 @@ fn interlude(
             // again; the request waits for that.
             pending.requests.push(job);
         } else {
-            reply(job, result);
+            reply(ctx, job, result);
         }
     }
     if pending.end.is_some() || ctx.signals.is_stopped() {
@@ -985,9 +992,18 @@ fn interlude(
     }
 }
 
-fn reply(job: Job, result: Result<Reply, Error>) {
-    if job.reply.send(result).is_err() {
+fn reply(ctx: &Ctx<'_>, job: Job, result: Result<Reply, Error>) {
+    if let Err(unread) = job.reply.send(result) {
         log::debug!("an answer arrived after its requester gave up");
+        // The scan that asked for these structures would have listed them.
+        // Nothing else tells of them, so have it look again.
+        if matches!(
+            unread.0,
+            Ok(Reply::Structures(Structures::Answered { stored: true, .. }))
+        ) && let Ok(storage) = ctx.lock()
+        {
+            storage.publish(Event::AttachmentIndexChanged);
+        }
     }
 }
 

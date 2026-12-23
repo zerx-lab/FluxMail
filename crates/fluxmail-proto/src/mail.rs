@@ -561,19 +561,6 @@ pub struct AttachmentGroup {
     pub attachments: Vec<Attachment>,
 }
 
-/// One newest-first scan of attachment metadata, without file contents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachmentPage {
-    pub groups: Vec<AttachmentGroup>,
-    /// Last message scanned if there is more to scan, even on an empty page.
-    pub next: Option<MessageId>,
-    /// Messages in this scan whose metadata could not be fully resolved.
-    pub unavailable: u32,
-    /// Accounts for which subsequent pages should use local metadata only.
-    #[serde(default)]
-    pub cached_only: Vec<AccountId>,
-}
-
 /// A file attached to a message, or an inline part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {

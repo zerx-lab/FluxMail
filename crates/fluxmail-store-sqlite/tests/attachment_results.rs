@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_engine::{AttachmentListing, MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
     AccountId, Attachment, AttachmentCategory, AttachmentFilter, AttachmentLocation,
     AttachmentOrder, AttachmentResults, Correspondent, EmailAddress, MailboxId, MailboxRole,
@@ -78,11 +78,12 @@ fn index(
         .added
         .pop()
         .unwrap();
-    let token = db.attachment_generation(message.id).unwrap().unwrap();
-    assert!(
-        db.index_attachments(&message, token, files, incomplete)
-            .unwrap()
-    );
+    let listing = AttachmentListing {
+        files: files.to_vec(),
+        incomplete,
+        refused: false,
+    };
+    assert!(db.index_attachments(message.id, None, listing).unwrap());
     message.id
 }
 

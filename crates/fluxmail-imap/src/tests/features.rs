@@ -908,6 +908,25 @@ mod bodies {
     }
 
     #[test]
+    fn structures_are_asked_for_together_and_an_unreadable_one_is_left_out() {
+        let answer = "* 1 FETCH (UID 7 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 4 1))\r\n\
+* 2 FETCH (UID 8 BODYSTRUCTURE (\"TEXT\" (())\r\n\
+* 4 FETCH (UID 20 BODYSTRUCTURE (\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 8))\r\n\
+<TAG> OK Fetch completed\r\n";
+        let steps = vec![expect("UID FETCH 7:9,20 BODYSTRUCTURE", answer)];
+        after_login(steps, |session| {
+            let found = session.fetch_structures(&[20, 9, 8, 7]).unwrap();
+            let read: Vec<(u32, &str)> = found
+                .iter()
+                .map(|(uid, root)| (*uid, root.mime_type.as_str()))
+                .collect();
+            assert_eq!(read, [(7, "text/plain"), (20, "application/pdf")]);
+            // Nothing is asked for no uids.
+            assert!(session.fetch_structures(&[]).unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn a_message_that_is_gone_has_no_structure() {
         let steps = vec![expect(
             "UID FETCH 999 BODYSTRUCTURE",

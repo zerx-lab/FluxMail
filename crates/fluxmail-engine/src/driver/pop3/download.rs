@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::{Between, Reply, Request, Scope};
 use super::{Transaction, check_maildrop, is_refusal, protocol, unsupported};
-use crate::driver::{text_of, unread};
+use crate::driver::{keep_body, text_of, unread};
 use crate::engine::senders::Admission;
 use crate::engine::{notify, senders};
 use crate::ops;
@@ -497,15 +497,13 @@ impl Transaction<'_> {
         if format!("{:x}", Sha256::digest(&raw)) != fingerprint {
             return Err(Error::MessageGone(id));
         }
-        let text = message_text(&raw);
+        let (body, listing) = parse::body_and_listing(id, &raw);
+        let text = text_of(&body);
         let mut storage = ctx.lock()?;
         check_maildrop(&storage, ctx.account, &self.prefix)?;
-        storage
-            .set_message_body(id, raw.clone(), text.preview.clone())?
+        let summary = keep_body(&mut storage, id, raw.clone(), &text, listing)?
             .ok_or(Error::MessageGone(id))?;
-        if let Some(summary) = storage.set_message_text(id, &text)? {
-            storage.publish(Event::MessagesUpserted(vec![summary]));
-        }
+        storage.publish(Event::MessagesUpserted(vec![summary]));
         let now = ctx.shared.clock.now();
         storage.mark_downloaded(ctx.account, &[self.key(uid)], now)?;
         self.downloaded.entry(uid.to_owned()).or_insert(now);

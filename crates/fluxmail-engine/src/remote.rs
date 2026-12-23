@@ -166,6 +166,11 @@ pub trait MailSession: Send {
     /// `BODYSTRUCTURE`), without any content; `None` when it is gone.
     fn fetch_structure(&mut self, uid: Uid) -> Result<Option<BodyPart>, RemoteError>;
 
+    /// [`fetch_structure`](Self::fetch_structure) of several messages in one
+    /// round trip, in no particular order. A message that is gone, or whose
+    /// structure cannot be read, is left out.
+    fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, BodyPart)>, RemoteError>;
+
     /// The decoded content of leaf `parts` of a message of the selected
     /// mailbox, in the order asked: the server decodes (BINARY, RFC 3516)
     /// when it can, otherwise the content is decoded here from the part's

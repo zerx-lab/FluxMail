@@ -12,14 +12,19 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub copy_key: Option<String>,
     pub generation: i64,
+    pub token: i64,
     #[sea_orm(column_type = "Integer")]
     pub pending: bool,
+    #[sea_orm(column_type = "Integer")]
+    pub listed: bool,
     #[sea_orm(column_type = "Integer")]
     pub legacy_imap: bool,
     #[sea_orm(column_type = "Integer")]
     pub eligible: bool,
     #[sea_orm(column_type = "Integer")]
     pub incomplete: bool,
+    #[sea_orm(column_type = "Integer")]
+    pub refused: bool,
     #[sea_orm(column_type = "Text")]
     pub context: String,
     pub file_count: i64,

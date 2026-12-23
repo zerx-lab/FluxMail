@@ -256,7 +256,17 @@ fn the_first_sync_stores_the_newest_window_and_the_servers_counts() {
 
     assert_eq!(rig.subjects("INBOX"), ["m5", "m4", "m3"]);
     let events = rig.events();
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Event::MessagesUpserted(_),
+                Event::AttachmentIndexChanged,
+                Event::MailboxesChanged { .. }
+            ]
+        ),
+        "{events:?}"
+    );
     let arrived = upserted(&events);
     assert_eq!(subjects_of(&arrived), ["m3", "m4", "m5"]);
     let first = arrived.first().unwrap();
@@ -616,7 +626,9 @@ fn a_mailbox_the_server_refuses_does_not_stop_the_others() {
     rig.fx.server.add_mailbox("Broken", None);
     rig.fx.server.add_mailbox("Later", None);
     rig.fx.server.deliver("Later", "after", unseen());
-    rig.fx.server.refuse_select("Broken");
+    rig.fx
+        .server
+        .refuse_select("Broken", RemoteErrorKind::Protocol);
 
     rig.sync().unwrap();
 
@@ -641,7 +653,9 @@ fn a_mailbox_the_account_may_see_but_not_read_is_listed_and_left_alone() {
         true,
         Some(fluxmail_proto::MailboxRights::from_letters("l")),
     );
-    rig.fx.server.refuse_select("Board");
+    rig.fx
+        .server
+        .refuse_select("Board", RemoteErrorKind::Protocol);
 
     rig.sync().unwrap();
 
