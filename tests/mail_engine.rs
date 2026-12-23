@@ -1264,6 +1264,36 @@ fn attachment_center_filters_expand_without_changing_the_selected_files() -> Res
 }
 
 #[test]
+fn a_long_attachment_name_stays_inside_its_tab_in_the_preview() -> Result<(), String> {
+    const LONG: &str = "邮件系统安全事件分析报告_邮件系统安全事件分析报告_20260812-13.txt";
+    let dir = tempdir().unwrap();
+    message_with_files(
+        dir.path(),
+        "Incident report",
+        &[(LONG, b"Incident details"), ("SUMMARY.txt", b"In short")],
+    );
+    let mut app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), Os::Linux);
+    app.wait_for("Incident report")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for(LONG)?;
+    app.press(&format!("role:button[Preview {LONG}]"))?;
+    app.wait_for("Incident details")?;
+    let tab = format!("role:button[{LONG}]");
+    app.wait_for(&tab)?;
+    let screen = app.screen();
+    let frame = screen.layout(&tab)?.unwrap().bounds;
+    let name = screen
+        .layout(&format!("{tab} >> text:{LONG}"))?
+        .unwrap()
+        .bounds;
+    if name.left() < frame.left() || name.right() > frame.right() {
+        return Err(format!("The name {name:?} leaves its tab {frame:?}"));
+    }
+    app.press("role:button[SUMMARY.txt]")?;
+    app.wait_for("In short")
+}
+
+#[test]
 fn attachment_center_selects_and_saves_unloaded_matches_across_a_sort() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let output = tempdir().unwrap();

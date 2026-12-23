@@ -86,8 +86,12 @@ fn content_color(variant: Variant) -> AdaptiveColor {
 }
 
 fn label(variant: Variant, size: ButtonSize, label: impl IntoReactive<SharedString>) -> Text {
+    // Text keeps its full width by default: it must give way for a button
+    // narrower than its label to end it in an ellipsis.
     let label = text(label)
         .truncate()
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || content_color(variant));
     match size.drawn() {

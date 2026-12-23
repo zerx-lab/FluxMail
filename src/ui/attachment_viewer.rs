@@ -27,6 +27,7 @@ use super::{
     icon::{Icon, IconSize, icon},
     state::{loading_state, retry_state},
     tokens::{GUTTER, HAIRLINE, small_radius},
+    tooltip::tip,
 };
 use crate::{
     attachment_preview::{
@@ -166,8 +167,12 @@ pub(crate) fn attachment_preview_modal(
                 .py_1p5()
                 .children(names.into_iter().enumerate().map(move |(index, name)| {
                     let active = move || selected.get() == index;
+                    let full_name = name.clone();
                     sized_button(Variant::Ghost, ButtonSize::Xs, name)
                         .max_w(px(200.0))
+                        .when(is_desktop(), |button| {
+                            button.tooltip(tip(move || full_name.to_string(), Placement::Bottom))
+                        })
                         .selected(active)
                         .bg(move || {
                             if active() {
