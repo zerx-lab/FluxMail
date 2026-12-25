@@ -21,6 +21,7 @@ use super::{
         sized_icon_label_button,
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
+    glass::floating_mark,
     icon::{Icon, IconSize, icon},
     menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
@@ -30,7 +31,7 @@ use super::{
     phone::{Bars, foot_room},
     state::{loading_banner, loading_state},
     tabs::{TabsVariant, tab_item, tab_list},
-    theme::{primary_hover, primary_pressed},
+    theme::{mark_hover, primary_hover, primary_pressed},
     tokens::{
         DIALOG_WIDTH, DISABLED_OPACITY, ENVELOPE_AVATAR_SIZE, GROUP_BUTTON, GROUP_INSET, GUTTER,
         HAIRLINE, PANE_HEADER_HEIGHT, READING_MAX_WIDTH, RING_WIDTH, control_height, small_radius,
@@ -809,16 +810,12 @@ pub(crate) fn remote_content_mark(
         .items_center()
         .justify_center()
         .size(control_height())
-        .rounded_full()
-        .bg(move || theme().popover)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .shadow_sm()
-        .hover(|s| s.bg(move || theme().accent))
+        .rounded_full();
+    // Solid under the pointer: a wash alone would bare the message.
+    let trigger = floating_mark(trigger, false)
+        .hover(|s| s.bg(mark_hover))
         .active(|s| s.bg(move || theme().secondary))
-        .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().accent),
-        ))
+        .expanded_style(Style::from(StyleRefinement::default().bg(mark_hover)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .when(is_desktop(), |mark| {
             mark.tooltip(tip(description, Placement::Top))
@@ -1610,14 +1607,10 @@ pub(crate) fn html_body(
             .justify_end()
             .pointer_events(PointerEvents::BoxNone)
             .child(
-                toolbar_group()
+                floating_mark(toolbar_group(), false)
                     .test_id("reader-pager")
                     .mr_2()
                     .rounded(small_radius)
-                    .bg(move || theme().popover)
-                    .border(HAIRLINE)
-                    .border_color(move || theme().border)
-                    .shadow_sm()
                     .when(!reduced, |pager| {
                         pager.bind_motion(&motion().entering(fade_in(FAST_MS)))
                     })
@@ -1686,7 +1679,7 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                 .bottom(px(4.0))
                 .child(
                     view().w_full().flex_row().items_center().child(
-                        view()
+                        floating_mark(view(), true)
                             .test_id("link-destination")
                             .max_w(px(420.0))
                             .min_w(px(0.0))
@@ -1698,10 +1691,6 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                             .px_2p5()
                             .py_1()
                             .rounded(small_radius)
-                            .bg(move || theme().popover)
-                            .border(HAIRLINE)
-                            .border_color(move || theme().border)
-                            .shadow_sm()
                             .child(
                                 icon(Icon::ExternalLink, IconSize::Sm)
                                     .text_color(move || theme().muted_foreground),

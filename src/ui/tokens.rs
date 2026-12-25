@@ -35,6 +35,10 @@ pub(crate) const TITLE_BAR_HEIGHT: Points = px(38.0);
 /// button, the sidebar toggle and the task bell (a small button's).
 pub(crate) const TITLE_CONTROL_HEIGHT: Points = px(26.0);
 
+/// The strip of the workbench's shell that shows past the end and under
+/// the foot of the sheet its content lies on.
+pub(crate) const SHELL_INSET: Points = px(8.0);
+
 /// The workbench's activity bar: its width, and the square of each place.
 pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(56.0);
 pub(crate) const ACTIVITY_ITEM: Points = px(36.0);
@@ -43,6 +47,9 @@ pub(crate) const ACTIVITY_ITEM: Points = px(36.0);
 /// before it truncates, and the least a closable one keeps where the strip
 /// runs out of room (its glyph, the start of its label, its close button).
 pub(crate) const TAB_HEIGHT: Points = TITLE_CONTROL_HEIGHT;
+/// The room the strip's scroll view keeps around its tabs, which it would
+/// else cut the shown tab's edge and shadow at.
+pub(crate) const TAB_BLEED: Points = px(4.0);
 pub(crate) const TAB_MAX_WIDTH: Points = px(208.0);
 pub(crate) const TAB_MIN_WIDTH: Points = px(84.0);
 

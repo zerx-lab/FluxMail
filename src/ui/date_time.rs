@@ -19,6 +19,7 @@ use super::{
     date::{local_zone, now, short_date, short_message_date},
     dialog::scrim,
     field::field_heading,
+    glass::{Host, material},
     icon::{Icon, IconSize, icon},
     menu::{docked, surface},
     motion::{INSTANT_MS, popup_away, popup_motion},
@@ -175,6 +176,7 @@ impl IntoElement for DateTimeField {
         let name = move || Some(SharedString::from(nsh_core::t!(label)));
         let picks_day = Rc::clone(&date_only);
         let precision = Rc::clone(&date_only);
+        let material = material(Host::Popup);
         let picker = date_picker()
             .value(move || DateTime::Single(value.get().and_then(local)))
             .on_change(move |picked: &PickedDate| {
@@ -236,8 +238,10 @@ impl IntoElement for DateTimeField {
                 }
             })
             .offset(px(4.0))
+            .popup_macos(move || material.popup_macos())
+            .popup_windows(move || material.popup_windows())
             .popup_style(move |s: StyleRefinement| {
-                let s = surface(s);
+                let s = surface(s, material);
                 popup_motion(if docked() { s.gap_2() } else { s.p_3().gap_2() }, reduced)
             })
             .backdrop_style(|s: StyleRefinement| s.bg(scrim))

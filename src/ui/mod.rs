@@ -147,6 +147,7 @@ pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
     TYPING_PAUSE, caption, field_row, inline_error, search_field, search_with_ref, text_field,
 };
+pub(crate) use glass::floating_mark;
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use keys::{KeyTone, code_block, entry_row, fact_row, key_row};
@@ -166,7 +167,7 @@ pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, list_tools, nav_columns, pane,
-    row_menu_space, sidebar_heading, sidebar_path_row, sidebar_row, sidebar_row_with_leading,
+    row_menu_space, sheet, sidebar_heading, sidebar_path_row, sidebar_row, sidebar_row_with_leading,
     sidebar_row_with_menu, unread_value,
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};

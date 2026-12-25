@@ -34,7 +34,7 @@ use crate::{
     attachment_security::inspect_attachment_metadata,
     i18n::tr,
     mail_security::{format_file_size, is_dangerous_attachment, sanitize_filename},
-    store::{AttachmentBatch, use_preferences},
+    store::AttachmentBatch,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -603,14 +603,13 @@ const ACTIONS: Points = px(64.0);
 /// The column of the line that ties the files of a letter together.
 const GUIDE: Points = px(44.0);
 
-/// The page under the list, as see-through as the other columns of mail.
+/// The page under the list, on the surface the other columns of mail have.
 pub(crate) fn page() -> View {
-    let prefs = use_preferences();
     view()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .bg(move || content_surface(prefs))
+        .bg(content_surface())
 }
 
 /// Every kind of row is this high.

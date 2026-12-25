@@ -9,10 +9,10 @@ use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button, success_color},
-    glass::{native_glass, panel},
+    glass::{Edge, Host, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, rise_in},
-    tokens::{GUTTER, HAIRLINE},
+    tokens::GUTTER,
     tooltip::tip,
 };
 use crate::{
@@ -30,6 +30,7 @@ pub(crate) fn notification_layer(
     dialog: Option<u64>,
 ) -> impl IntoElement {
     let visible = computed(move || notifications.visible(dialog));
+    let material = material(Host::Window);
     dynamic(move || {
         let desktop = is_desktop();
         let content = if let Some((id, text)) = notifications.finished(dialog) {
@@ -181,7 +182,8 @@ pub(crate) fn notification_layer(
                 // the focus. Escape stays with what the person is in (the
                 // palette, a dialog, a search field).
                 .child(
-                    panel(view(), || theme().popover)
+                    material
+                        .raise(view(), Weight::Panel, Edge::All, || theme().popover)
                         .bind_motion(&entrance)
                         .rounded(move || {
                             if native_glass() {
@@ -190,10 +192,8 @@ pub(crate) fn notification_layer(
                                 theme().radius
                             }
                         })
-                        .border(HAIRLINE)
-                        .border_color(move || theme().border)
+                        .border_curve(BorderCurve::Continuous)
                         .text_color(move || theme().popover_foreground)
-                        .shadow_lg()
                         .child(content),
                 ),
         )

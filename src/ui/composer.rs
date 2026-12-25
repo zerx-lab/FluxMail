@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
+    glass::{Edge, Host, Weight, material},
     icon::{Icon, IconSize, icon},
     layout::is_compact,
     motion::{BASE_MS, INSTANT_MS, popup_away, popup_motion, settle},
@@ -39,12 +40,12 @@ use super::{
 use crate::i18n::tr;
 
 /// The color a message is written on: on a phone the dialog around it, as
-/// one sheet of paper, the window's own elsewhere (tracked).
+/// one sheet of paper, the reader's paper elsewhere (tracked).
 pub(crate) fn writing_surface() -> AdaptiveColor {
     if is_compact() {
         theme().popover
     } else {
-        theme().background
+        theme().card
     }
 }
 
@@ -818,6 +819,7 @@ pub(crate) fn recipient_suggestions_popover(
     content: impl IntoElement + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
+    let material = material(Host::Popup);
     base_popover()
         .anchor(anchor)
         .open(open)
@@ -828,17 +830,18 @@ pub(crate) fn recipient_suggestions_popover(
         .close_on_escape(true)
         .close_on_press_outside(true)
         .on_cancel(on_dismiss)
+        .popup_macos(move || material.popup_macos())
+        .popup_windows(move || material.popup_windows())
         .popup_style(move |s: StyleRefinement| {
+            let s = s
+                .min_w(SUGGESTION_MIN_WIDTH)
+                .max_w(SUGGESTION_MAX_WIDTH)
+                .p_1()
+                .gap(HAIRLINE)
+                .rounded(move || theme().radius)
+                .border_curve(BorderCurve::Continuous);
             popup_motion(
-                s.min_w(SUGGESTION_MIN_WIDTH)
-                    .max_w(SUGGESTION_MAX_WIDTH)
-                    .p_1()
-                    .gap(HAIRLINE)
-                    .rounded(move || theme().radius)
-                    .border(HAIRLINE)
-                    .border_color(move || theme().border)
-                    .bg(move || theme().popover)
-                    .shadow_lg(),
+                material.raise(s, Weight::Panel, Edge::All, || theme().popover),
                 reduced,
             )
         })

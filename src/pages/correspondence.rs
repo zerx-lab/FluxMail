@@ -198,7 +198,7 @@ pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoEleme
                 .min_h(px(0.0))
                 .style_when(hidden, |style| style.hidden())
                 .accessibility_elements_hidden(hidden)
-                .child(content)
+                .child(ui::sheet(content))
         },
     )
 }

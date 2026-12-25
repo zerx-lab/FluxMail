@@ -7,7 +7,12 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     store::{Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences},
-    ui::{self, appearance::glass_available, option, theme::app_theme},
+    ui::{
+        self,
+        appearance::{Ground, glass_available, ground},
+        option,
+        theme::app_theme,
+    },
 };
 
 /// Standalone hot-swappable appearance settings surface.
@@ -83,12 +88,50 @@ fn language(prefs: Preferences) -> impl IntoElement {
     .stacked()
 }
 
-/// The glass where the platform draws it; a note why not elsewhere.
+/// The glass, with the controls this platform's has; a note why not where
+/// the system draws none.
 fn window(prefs: Preferences) -> AnyElement {
     if !glass_available() {
         return ui::note(tr("appearance.glass.unavailable")).into_element();
     }
+    let ground = ground();
     let off = move || !prefs.glass().enabled || prefs.reduced_transparency();
+    view()
+        .gap_4()
+        .child(ui::switch_row(
+            "appearance.glass.enabled",
+            Some(match ground {
+                Ground::SeeThrough => "appearance.glass.hint",
+                Ground::Lit => "appearance.glass.hint_lit",
+                Ground::Paper => "appearance.glass.hint_paper",
+            }),
+            move || prefs.glass().enabled,
+            move |enabled| prefs.set_glass_enabled(enabled),
+        ))
+        .child(when(
+            move || prefs.reduced_transparency(),
+            || ui::note(tr("appearance.glass.reduced")),
+        ))
+        .child((ground != Ground::Paper).then(|| {
+            ui::slider_row(
+                "appearance.glass.opacity",
+                (
+                    f64::from(Glass::MIN_OPACITY),
+                    f64::from(Glass::MAX_OPACITY),
+                    f64::from(Glass::OPACITY_STEP),
+                ),
+                move || f64::from(prefs.glass().opacity),
+                move || nsh_core::t!("format.percent", value = prefs.glass().opacity),
+                move |value| prefs.set_glass_opacity(percent(value)),
+            )
+            .disabled(off)
+        }))
+        .child((ground == Ground::SeeThrough).then(|| blur(prefs, off)))
+        .into_element()
+}
+
+/// How the desktop behind a see-through window is blurred.
+fn blur(prefs: Preferences, off: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
     let modes = if os() == Os::MacOs {
         vec![
             option(Blur::System, "appearance.mode.system"),
@@ -104,30 +147,6 @@ fn window(prefs: Preferences) -> AnyElement {
     };
     view()
         .gap_4()
-        .child(ui::switch_row(
-            "appearance.glass.enabled",
-            Some("appearance.glass.hint"),
-            move || prefs.glass().enabled,
-            move |enabled| prefs.set_glass_enabled(enabled),
-        ))
-        .child(when(
-            move || prefs.reduced_transparency(),
-            || ui::note(tr("appearance.glass.reduced")),
-        ))
-        .child(
-            ui::slider_row(
-                "appearance.glass.opacity",
-                (
-                    f64::from(Glass::MIN_OPACITY),
-                    f64::from(Glass::MAX_OPACITY),
-                    f64::from(Glass::OPACITY_STEP),
-                ),
-                move || f64::from(prefs.glass().opacity),
-                move || nsh_core::t!("format.percent", value = prefs.glass().opacity),
-                move |value| prefs.set_glass_opacity(percent(value)),
-            )
-            .disabled(off),
-        )
         .child(
             view()
                 .gap_2()
@@ -152,7 +171,6 @@ fn window(prefs: Preferences) -> AnyElement {
             )
             .disabled(move || off() || prefs.glass().blur != Blur::Custom),
         )
-        .into_element()
 }
 
 /// A slider's value as a whole percent.

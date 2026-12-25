@@ -30,9 +30,10 @@ use nsh_core::{
 };
 
 use super::{
+    appearance::on_shell,
     layout::clear_sides,
     motion::{BASE_MS, settle},
-    pane::PaneSurface,
+    pane::{PaneSurface, SHEET_MARGIN, sheet},
     tokens::{HAIRLINE, LIST_WIDTH, RING_WIDTH, SIDEBAR_WIDTH},
 };
 use crate::store::{ColumnLayout, ColumnWidths};
@@ -199,6 +200,11 @@ fn desktop_shell(
     let area_width = signal(Points::ZERO);
     let drag = signal(None::<(Points, Points)>);
     let mounted = follow_sidebar_open(sidebar_open);
+    let margin = if on_shell() {
+        SHEET_MARGIN
+    } else {
+        Points::ZERO
+    };
 
     let sidebar_width = move |raw| {
         let reserve = if split() {
@@ -206,7 +212,7 @@ fn desktop_shell(
         } else {
             LIST_MIN_WIDTH
         };
-        fit_column(raw, SIDEBAR_MIN_WIDTH, area_width.get(), reserve)
+        fit_column(raw, SIDEBAR_MIN_WIDTH, area_width.get(), reserve + margin)
     };
     let expanded_width = move || {
         let raw = match drag.get() {
@@ -324,7 +330,6 @@ fn desktop_shell(
         ))
         .child(when(sidebar_open, sidebar_handle));
 
-    // Each pane owns its tint. A second fill here would compound its opacity.
     view()
         .flex_1()
         .flex_row()
@@ -332,7 +337,7 @@ fn desktop_shell(
         .min_h(px(0.0))
         .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
         .child(sidebar_shell)
-        .child(center)
+        .child(sheet(center))
         .into_element()
 }
 
@@ -360,7 +365,7 @@ fn desktop_dock(
         // A column is not a tab: no tab bar shows.
         .tab_bar_style(|s: StyleRefinement| s.hidden())
         .dock_class(Some(SharedString::from("overflow-visible")))
-        // The panes own their seams; handles stay invisible until hovered.
+        // The detail draws the seam; handles stay invisible until hovered.
         .render_handle(move |_: &ResizeHandleContext| view().absolute().inset_0().into_element())
         .handle_thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
         .handle_thumb_style(move |s: StyleRefinement| settle(s, reduced))
@@ -369,7 +374,14 @@ fn desktop_dock(
         })
         .render_panel(move |panel: &DockPanel| match panel.id.as_str() {
             LIST => list(),
-            _ => detail(),
+            _ => view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .border_l(HAIRLINE)
+                .border_color(move || theme().border)
+                .child(detail())
+                .into_element(),
         })
         .on_layout_change(move |next: &DockAreaLayout| {
             let previous = untracked(|| layout.widths());

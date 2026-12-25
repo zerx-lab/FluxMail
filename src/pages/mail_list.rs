@@ -2963,9 +2963,9 @@ fn rows(
             None => rows.into_element(),
         })
         .child(when(show_top, move || {
-            // It floats over rows: an opaque surface keeps the arrow
-            // readable on any row, not only under the pointer.
-            ui::reader::toolbar_group()
+            // It floats over rows: the material keeps the arrow readable
+            // on any row, not only under the pointer.
+            ui::floating_mark(ui::reader::toolbar_group(), false)
                 .absolute()
                 .right(ui::GUTTER)
                 .bottom(move || {
@@ -2977,10 +2977,6 @@ fn rows(
                     }
                 })
                 .rounded_full()
-                .bg(move || nsh_base::theme().popover)
-                .border(ui::HAIRLINE)
-                .border_color(move || nsh_base::theme().border)
-                .shadow_sm()
                 .child(
                     ui::header_button(Icon::ArrowUp, "mail.back_to_top", || false)
                         .on_press(move || list_ref.scroll_to_offset(px(0.0), !reduce_motion())),

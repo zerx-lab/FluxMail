@@ -3,33 +3,36 @@
 //! the system material behind it, and how opaque the app's glass surfaces
 //! stay over it).
 //!
-//! The system material sits behind the window. Navigation and list surfaces
-//! tint it at the person's opacity. The reader uses solid paper for a stable
-//! contrast behind message text.
+//! The desktops' workbench is one shell, tinted once at the person's
+//! opacity: its title bar, rail and sidebars paint nothing of their own.
+//! Content lies on it on a sheet of solid paper (`pane::sheet`). What
+//! floats over content is `glass`'s.
 //!
-//! | | transparent window | material ([`Blur`]) |
+//! | | [`Ground`] | behind the surfaces |
 //! |---|---|---|
-//! | macOS | yes | System glass or a variable mix of behind-window material |
-//! | Windows 11 | yes | Mica, Acrylic or a variable mix of host backdrop blur |
-//! | Linux, iOS, Android, web | no: the window stays opaque | none |
+//! | macOS | see-through window | the system's sidebar material or a variable mix of behind-window material ([`Blur`]) |
+//! | Windows 11 | see-through window | Mica, Acrylic or a variable mix of host backdrop blur |
+//! | Linux, web on a desktop | opaque window | a soft light in the accent color, with no detail to blur |
+//! | iOS, Android | paper | nothing: the surfaces are solid |
 
 use nsh_base::theme;
 use nsh_core::{
-    GlassEffect, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+    MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
     WindowsBackdrop,
     desktop::{Backdrop, MainWindowOptions, TitleBarOptions, TitleBarStyle, WindowAttributes},
-    element::{os, os_version, set_color_scheme, set_tokens},
+    element::{os, set_color_scheme, set_tokens},
     platform::Os,
     prelude::*,
 };
 
 use super::{
+    glass::floats_clear,
     theme::app_theme,
     tokens::{TITLE_BAR_HEIGHT, main_min_size},
 };
 use crate::{
     i18n::locale_of,
-    store::{Blur, Glass, Preferences, ThemeMode},
+    store::{Blur, Glass, Preferences, ThemeMode, use_preferences},
 };
 
 /// Follows `prefs` for as long as the current owner lives: each preference
@@ -46,33 +49,102 @@ pub(crate) fn apply(prefs: Preferences) {
     effect(move || set_tokens(app_theme(prefs.palette()).into_tokens()));
 }
 
-/// Whether this platform draws window glass: a see-through desktop window
-/// over a system material (the table above).
+/// What the app's surfaces lie on (the table above).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ground {
+    SeeThrough,
+    Lit,
+    Paper,
+}
+
+pub(crate) fn ground() -> Ground {
+    match os() {
+        _ if !is_desktop() => Ground::Paper,
+        Os::MacOs | Os::Windows => Ground::SeeThrough,
+        _ => Ground::Lit,
+    }
+}
+
+/// Whether this system draws any of the app's glass: under its surfaces, or
+/// under what floats over them.
 pub(crate) fn glass_available() -> bool {
-    is_desktop() && matches!(os(), Os::MacOs | Os::Windows)
+    ground() != Ground::Paper || floats_clear()
 }
 
-/// The glass the window shows now: `None` where it is off or unavailable.
+/// Whether the person has glass on (tracked), and the system lets it show.
+pub(super) fn glass_on(prefs: Preferences) -> bool {
+    prefs.glass().enabled && !prefs.reduced_transparency()
+}
+
+/// The glass under the app's surfaces now: `None` where they are solid.
 fn active_glass(prefs: Preferences) -> Option<Glass> {
-    let glass = prefs.glass();
-    (glass.enabled && glass_available() && !prefs.reduced_transparency()).then_some(glass)
+    (ground() != Ground::Paper && glass_on(prefs)).then(|| prefs.glass())
 }
 
-/// The opacity of the app's glass surfaces (tracked): the glass's over a
-/// see-through window, else opaque.
-pub(crate) fn surface_opacity(prefs: Preferences) -> f32 {
+/// The opacity of the app's glass surfaces (tracked).
+fn surface_opacity(prefs: Preferences) -> f32 {
     active_glass(prefs).map_or(1.0, |glass| f32::from(glass.opacity) / 100.0)
 }
 
+/// Provided inside the workbench, whose shell is painted already.
+#[derive(Clone, Copy)]
+struct Shell;
+
+/// The workbench's shell: the one wash of its glass, and light falling on
+/// it from above while the glass shows. Marks everything made under the
+/// current owner from here on as lying on it.
+pub(crate) fn shell() -> View {
+    let prefs = use_preferences();
+    let color = sidebar_surface();
+    provide_context(Shell);
+    view()
+        .bg(color)
+        .bg_linear_to_b()
+        .gradient_from(move || {
+            active_glass(prefs)
+                .and_then(|_| theme().color("glass-sheen"))
+                .unwrap_or(AdaptiveColor::TRANSPARENT)
+        })
+        .gradient_to(|| {
+            theme()
+                .color("glass-sheen")
+                .map_or(AdaptiveColor::TRANSPARENT, |sheen| sheen.opacity(0.0))
+        })
+}
+
+/// Whether the current component lies on the workbench's shell. Ask where
+/// the component is made.
+pub(super) fn on_shell() -> bool {
+    use_context::<Shell>().is_some()
+}
+
 /// The sidebar's surface (tracked): its color, as see-through as the glass.
-pub(crate) fn sidebar_surface(prefs: Preferences) -> AdaptiveColor {
-    theme().sidebar.opacity(surface_opacity(prefs))
+/// Nothing on the shell: a second wash would compound the first.
+pub(super) fn sidebar_surface() -> impl Fn() -> AdaptiveColor + Copy + 'static {
+    let prefs = use_preferences();
+    let painted = on_shell();
+    move || {
+        if painted {
+            AdaptiveColor::TRANSPARENT
+        } else {
+            theme().sidebar.opacity(surface_opacity(prefs))
+        }
+    }
 }
 
 /// What content sits on (the columns that hold mail, and a window with no
-/// columns yet): the background, as see-through as the glass.
-pub(crate) fn content_surface(prefs: Preferences) -> AdaptiveColor {
-    theme().background.opacity(surface_opacity(prefs))
+/// columns yet): solid paper on the shell, elsewhere the background, as
+/// see-through as the glass.
+pub(super) fn content_surface() -> impl Fn() -> AdaptiveColor + Copy + 'static {
+    let prefs = use_preferences();
+    let paper = on_shell();
+    move || {
+        if paper {
+            theme().card
+        } else {
+            theme().background.opacity(surface_opacity(prefs))
+        }
+    }
 }
 
 /// The main window's static launch options (`nsh.json` `"window"`): restore
@@ -98,7 +170,11 @@ pub(crate) fn main_window_options() -> MainWindowOptions {
 /// press leaves it open: `store::Residency` hides it or quits.
 pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttributes + 'static {
     // Slider changes affect only the painted layers, not the native window.
-    let mode = computed(move || active_glass(prefs).map(|glass| glass.blur));
+    let mode = computed(move || {
+        active_glass(prefs)
+            .filter(|_| ground() == Ground::SeeThrough)
+            .map(|glass| glass.blur)
+    });
     move || {
         let mut attributes = WindowAttributes::default();
         attributes.min_size = Some(Some(main_min_size()));
@@ -122,9 +198,44 @@ fn main_title_bar() -> TitleBarOptions {
     title_bar
 }
 
+/// What shows through the app's surfaces, laid under all of them.
+pub(crate) fn window_glass(prefs: Preferences) -> Option<AnyElement> {
+    match ground() {
+        Ground::SeeThrough => Some(window_material(prefs).into_element()),
+        Ground::Lit => Some(window_light(prefs).into_element()),
+        Ground::Paper => None,
+    }
+}
+
+/// How strong the accent is where an opaque window's light is brightest,
+/// before the surfaces over it take their share, and in the far corner.
+pub(super) const LIGHT: f32 = 0.30;
+const LIGHT_FAR: f32 = 0.14;
+
+/// The light an opaque window's surfaces let through: the accent falling
+/// off across the window. It has no detail, so it needs no blur.
+fn window_light(prefs: Preferences) -> impl IntoElement {
+    when(
+        move || active_glass(prefs).is_some(),
+        || {
+            view()
+                .test_id("window-light")
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .accessibility_elements_hidden(true)
+                .bg(move || theme().background)
+                .bg_linear_to_br()
+                .gradient_from(move || theme().primary.opacity(LIGHT))
+                .gradient_via(move || theme().primary.opacity(0.0))
+                .gradient_to(move || theme().primary.opacity(LIGHT_FAR))
+        },
+    )
+}
+
 /// Only the material is faded, never the text or its tint. AppKit and DWM
 /// own the blur kernel; a percentage mixes their blur with the clear desktop.
-pub(crate) fn window_glass(prefs: Preferences) -> impl IntoElement {
+fn window_material(prefs: Preferences) -> impl IntoElement {
     let material = computed(move || {
         let glass = active_glass(prefs)?;
         match glass.blur {
@@ -149,9 +260,9 @@ pub(crate) fn window_glass(prefs: Preferences) -> impl IntoElement {
             if os() == Os::Windows {
                 return layer.windows_backdrop(Some(WindowsBackdrop::default()));
             }
-            if mode == Blur::System && os_version().0 >= 26 {
-                return layer.glass_effect(GlassEffect::Regular);
-            }
+            // Never Liquid Glass here: it is made for controls over content.
+            // Under a see-through window it adds no light of its own, and a
+            // dark desktop turns the whole shell to gray mud.
             let mut backdrop = MacOsBackdrop::default();
             backdrop.blending = MacOsBackdropBlending::BehindWindow;
             if mode == Blur::System {

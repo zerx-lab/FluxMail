@@ -98,7 +98,7 @@ Export folders or accounts to mbox or Maildir; import mbox, eml or Maildir. Back
 </tr>
 </table>
 
-The sender's HTML stays intact: no theme painted over the message, wide layouts scale to fit. Light, dark and system themes with accent palettes, native window glass on macOS and Windows 11, English and 简体中文, and every action reachable from the keyboard.
+The sender's HTML stays intact: no theme painted over the message, wide layouts scale to fit. Light, dark and system themes with accent palettes, native window glass on macOS and Windows 11, frosted menus and notices on phones, English and 简体中文, and every action reachable from the keyboard.
 
 ## Platforms
 

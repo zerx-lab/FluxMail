@@ -41,4 +41,5 @@
 - [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
 - [calendar-local-first](entries/calendar-local-first.md) · decision · 日历本地优先:事件存 SQLite,iTIP 邀请按 uid 镜像到账户只读邀请日历;RRULE 按事件时区墙钟展开(DST 不变),floating 按查询 zone;提醒挂 snooze 计时线程,已发键持久化;单实例编辑/删除写 override(含时间/文本/提醒),邀请支持 EXDATE 与先实例后主事件
+- [glass-shell-and-sheet](entries/glass-shell-and-sheet.md) · preference · 用户嫌整窗铺玻璃发灰不好看；桌面玻璃只作外壳(标题栏、活动栏、侧栏共用一层底色、无分隔线)，列表与阅读栏放在一张实色圆角卡片里；macOS 窗口底用侧栏材质，不用 Liquid Glass
 - [nsh-svg-untrusted](entries/nsh-svg-untrusted.md) · gotcha · NSH 0.11.0 在应用进程内画 SVG,按字节识别(不看文件名与 MIME,含 svgz);三个 mask/pattern 互相引用或嵌套过深会撑爆 512 KB 工作线程栈,直接终止应用。陌生人的 SVG 只画 fluxmail_engine::drawable_svg 给出的抄写件,或在锁死的 WebView 里以 <img> 显示;text_view 的 Markdown 默认加载远程图片,附件须设 images: false

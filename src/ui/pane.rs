@@ -17,7 +17,7 @@ use nsh_core::{
 };
 
 use super::{
-    appearance::{content_surface, sidebar_surface},
+    appearance::{content_surface, on_shell, sidebar_surface},
     button::{ButtonSize, icon_button},
     columns::clear_column_sides,
     icon::{Icon, IconSize, icon},
@@ -26,11 +26,11 @@ use super::{
     motion::settle,
     phone::{bar_button, bar_title, foot_room, in_phone_shell, native_bars, place_title, top_bar},
     tokens::{
-        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, sidebar_row_height,
+        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, SHELL_INSET,
+        sidebar_row_height, surface_radius,
     },
     tooltip::tip,
 };
-use crate::store::{Preferences, use_preferences};
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
@@ -234,9 +234,9 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             .child(header)
             .child(body)
             .into_element();
-        let prefs = use_preferences();
+        let color = surface_color(surface);
         window_page(column, over, move |page| {
-            let page = system_header(page.title(title), move || surface_color(surface, prefs));
+            let page = system_header(page.title(title), color);
             match back {
                 // iOS's split view shows the way back itself.
                 Some(back) if os() != Os::Ios => page.header_left(back_button(back)),
@@ -256,31 +256,62 @@ impl PaneSurface {
     }
 }
 
-/// Only the reader needs solid paper over a busy desktop.
-fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
-    match surface {
-        PaneSurface::Sidebar => sidebar_surface(prefs),
-        PaneSurface::Mailbox => content_surface(prefs),
+/// The reader is solid paper everywhere.
+fn surface_color(surface: PaneSurface) -> impl Fn() -> AdaptiveColor + Copy + 'static {
+    let sidebar = sidebar_surface();
+    let content = content_surface();
+    move || match surface {
+        PaneSurface::Sidebar => sidebar(),
+        PaneSurface::Mailbox => content(),
         PaneSurface::Reader => theme().card,
     }
 }
 
-/// The two outer panes own the seams. Closing the sidebar takes its line
-/// with it, so the rail and the mailbox never have a double border.
+/// The two outer panes own the seams of a split view. On the shell the
+/// sheet's own edge ends the sidebar, and the desktops' dock draws the line
+/// between the list and the reader.
 fn paint(surface: PaneSurface, column: View) -> View {
-    let prefs = use_preferences();
-    let column = column
-        .test_id(surface.test_id())
-        .bg(move || surface_color(surface, prefs));
+    let column = column.test_id(surface.test_id()).bg(surface_color(surface));
     match surface {
-        PaneSurface::Sidebar => column
+        PaneSurface::Sidebar if !on_shell() => column
             .border_r(HAIRLINE)
             .border_color(move || theme().sidebar_border),
-        PaneSurface::Mailbox => column,
-        PaneSurface::Reader => column
+        PaneSurface::Reader if !is_desktop() => column
             .border_l(HAIRLINE)
             .border_color(move || theme().border),
+        _ => column,
     }
+}
+
+/// What the sheet keeps of the width it is given: the shell past its end
+/// and its two edges.
+pub(super) const SHEET_MARGIN: Points = px(SHELL_INSET.0 + 2.0 * HAIRLINE.0);
+
+/// The one sheet of paper the workbench's content lies on, over the glass
+/// of the shell. Its shadow is on the outer view: the inner one clips the
+/// columns to its corners. Outside the workbench it only holds `content`.
+pub(crate) fn sheet(content: impl IntoElement) -> View {
+    let page = view().flex_1().min_w(px(0.0)).min_h(px(0.0));
+    if !on_shell() {
+        return page.child(content);
+    }
+    page.test_id("content-sheet")
+        .mr(SHELL_INSET)
+        .mb(SHELL_INSET)
+        .rounded(surface_radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .shadow_sm()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .rounded(|| px(surface_radius().0 - HAIRLINE.0))
+                .overflow_hidden()
+                .child(content),
+        )
 }
 
 /// The system's header of `page` (iOS and Android) in the app's colors:
@@ -594,13 +625,13 @@ pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> imp
             )
             .child(side),
         )
-        .child(
+        .child(sheet(
             paint(
                 PaneSurface::Mailbox,
                 view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
             )
             .child(main),
-        )
+        ))
 }
 
 /// A muted disclosure chevron that turns from right (collapsed) to down

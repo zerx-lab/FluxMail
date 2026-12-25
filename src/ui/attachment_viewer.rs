@@ -412,7 +412,7 @@ pub(crate) fn attachment_preview_modal(
     });
 
     let panel = view()
-        // The room `ModalPlacement::Center` leaves inside its gutters.
+        // The room `ModalPlacement::Viewer` leaves inside its gutters.
         .max_h(move || px((window().height - GUTTER - GUTTER).0.max(0.0)))
         .child(dialog_header_with_detail(
             header_name,
@@ -443,7 +443,7 @@ pub(crate) fn attachment_preview_modal(
     modal(
         move || snapshot().name.to_string(),
         px(900.0),
-        ModalPlacement::Center,
+        ModalPlacement::Viewer,
         move || modal_close(),
         panel,
     )

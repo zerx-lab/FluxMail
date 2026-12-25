@@ -372,7 +372,8 @@ const FLOAT_GAP: f32 = 8.0;
 /// Where bars float it is a capsule of glass over the content.
 pub(crate) fn bottom_bar(height: Signal<f32>, content: impl IntoElement) -> View {
     if let Some(bars) = Bars::current() {
-        let capsule = glass::floating(view(), || theme().popover)
+        let capsule = glass::material(glass::Host::Window)
+            .lay(view(), glass::Weight::Mark, || theme().popover)
             .min_h(BOTTOM_BAR_HEIGHT)
             .justify_center()
             .px_2()
@@ -658,6 +659,7 @@ pub(crate) fn drawer(
     on_close: impl Fn() + 'static,
     content: impl Fn() -> AnyElement + 'static,
 ) -> impl IntoElement {
+    let material = glass::material(glass::Host::Window);
     sheet()
         .side(Placement::Left)
         .open(move || Some(open()))
@@ -669,10 +671,12 @@ pub(crate) fn drawer(
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .backdrop_style(|s: StyleRefinement| s.bg(scrim))
         .popup_style(move |s: StyleRefinement| {
-            let panel = glass::panel(s, || theme().sidebar).w(move || {
-                let widest = DRAWER_WIDTH + safe_area().left;
-                px((window().width.0 * DRAWER_SHARE).min(widest.0))
-            });
+            let panel = material
+                .lay(s, glass::Weight::Panel, || theme().sidebar)
+                .w(move || {
+                    let widest = DRAWER_WIDTH + safe_area().left;
+                    px((window().width.0 * DRAWER_SHARE).min(widest.0))
+                });
             if native_bars() {
                 panel.rounded_r(px(32.0)).overflow_hidden()
             } else {

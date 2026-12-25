@@ -61,6 +61,12 @@ pub(super) fn primary_pressed() -> AdaptiveColor {
     theme().color("primary-pressed").unwrap_or(theme().primary)
 }
 
+/// The fill of a mark floating over content while the pointer is on it or
+/// its menu is open: solid, for the content under it.
+pub(super) fn mark_hover() -> AdaptiveColor {
+    theme().color("pill").unwrap_or(theme().secondary)
+}
+
 /// A server's folder color is user data. Known presets use their
 /// appearance-aware swatches, and other valid colors use the server value.
 pub(crate) fn folder_glyph(
@@ -122,9 +128,14 @@ fn merge(base: &mut Value, overlay: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{
-        dynamic_island::{UNDO_HOVER, UNDO_PRESSED},
-        tokens::TRACK_OPACITY,
+    use crate::{
+        store::Glass,
+        ui::{
+            appearance::LIGHT,
+            dynamic_island::{UNDO_HOVER, UNDO_PRESSED},
+            glass::Weight,
+            tokens::TRACK_OPACITY,
+        },
     };
 
     const PALETTES: [Palette; 4] = [
@@ -178,6 +189,74 @@ mod tests {
         };
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The least contrast, in both appearances, of `mark` over `layers`
+    /// painted in order on each of `grounds`.
+    fn least_contrast(mark: AdaptiveColor, layers: &[AdaptiveColor], grounds: &[Rgba]) -> f32 {
+        let mut least = f32::MAX;
+        for pick in [|c: AdaptiveColor| c.light, |c: AdaptiveColor| c.dark] {
+            for ground in grounds {
+                let under = layers
+                    .iter()
+                    .fold(*ground, |under, layer| under.blend(pick(*layer).into()));
+                least = least.min(contrast(under.blend(pick(mark).into()), under));
+            }
+        }
+        least
+    }
+
+    fn gray(channel: f32) -> Rgba {
+        Rgba {
+            r: channel,
+            g: channel,
+            b: channel,
+            a: 1.0,
+        }
+    }
+
+    /// The washes alone keep text readable, whatever a system's material
+    /// adds: over content blurred to solid black or white, and secondary
+    /// text at full strength over the middle tones a blur makes of a page.
+    #[test]
+    fn text_on_glass_reads_over_any_content() {
+        let theme = app_theme(Palette::Neutral);
+        let extremes = [gray(0.0), gray(1.0)];
+        let scrim = theme.color("scrim").unwrap();
+        for weight in [Weight::Mark, Weight::Panel, Weight::Sheet] {
+            let wash = theme.popover.opacity(weight.wash());
+            let text = least_contrast(theme.popover_foreground, &[wash], &extremes);
+            assert!(text >= 4.5, "{weight:?} text: {text:.2}");
+            let quiet = least_contrast(theme.muted_foreground, &[wash], &[gray(0.5)]);
+            assert!(quiet >= 4.5, "{weight:?} quiet text: {quiet:.2}");
+        }
+        let panel = theme.popover.opacity(Weight::Panel.wash());
+        let quiet = least_contrast(theme.muted_foreground, &[panel, theme.accent], &extremes);
+        assert!(quiet >= 3.0, "a highlighted row: {quiet:.2}");
+        let sheet = theme.popover.opacity(Weight::Sheet.wash());
+        let quiet = least_contrast(theme.muted_foreground, &[scrim, sheet], &extremes);
+        assert!(quiet >= 4.5, "a dialog's quiet text: {quiet:.2}");
+    }
+
+    /// An opaque window's light, at its brightest under the thinnest
+    /// surfaces the person can choose.
+    #[test]
+    fn text_reads_over_the_windows_light_in_every_palette() {
+        let thinnest = f32::from(Glass::MIN_OPACITY) / 100.0;
+        for palette in PALETTES {
+            let theme = app_theme(palette);
+            for surface in [theme.sidebar, theme.background] {
+                let layers = [
+                    theme.background,
+                    theme.primary.opacity(LIGHT),
+                    surface.opacity(thinnest),
+                ];
+                for text in [theme.foreground, theme.muted_foreground] {
+                    let ratio = least_contrast(text, &layers, &[gray(1.0)]);
+                    assert!(ratio >= 4.5, "{palette:?}: {ratio:.2}");
+                }
+            }
+        }
     }
 
     /// Every pair as it is drawn: the mark over a surface and the washes
@@ -256,6 +335,32 @@ mod tests {
                     TEXT,
                     named("success"),
                     vec![surface, named("success").opacity(0.10)],
+                ));
+            }
+            // The place shown, on the shell under its light and without it.
+            let count = theme.foreground.opacity(0.065);
+            for sheen in [0.0, 1.0] {
+                let sheen = named("glass-sheen").opacity(sheen);
+                let lit = vec![theme.sidebar, sheen, named("glass-lit")];
+                pairs.push((
+                    "shell text",
+                    TEXT,
+                    theme.muted_foreground,
+                    vec![theme.sidebar, sheen],
+                ));
+                pairs.push((
+                    "shell place",
+                    TEXT,
+                    theme.sidebar_accent_foreground,
+                    lit.clone(),
+                ));
+                pairs.push(("shell glyph", GRAPHIC, primary, lit.clone()));
+                pairs.push(("shell today", TEXT, primary, vec![theme.sidebar, sheen]));
+                pairs.push((
+                    "shell count",
+                    TEXT,
+                    theme.secondary_foreground,
+                    lit.into_iter().chain([count]).collect(),
                 ));
             }
             let track = theme.muted_foreground.opacity(TRACK_OPACITY);

@@ -19,7 +19,7 @@ use nsh_core::{
 use super::{
     button::ButtonSize,
     dialog::scrim,
-    glass::{native_glass, panel},
+    glass::{Edge, Host, Material, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{INSTANT_MS, popup_away, popup_motion},
     tokens::{
@@ -50,29 +50,26 @@ pub(super) fn docked() -> bool {
     !(roomy && horizontal_size_class() == SizeClass::Regular)
 }
 
-/// The surface every menu shares: the popover's color, a hairline edge and
-/// the floating layers' shadow. A popup takes the theme's corners; a sheet
-/// rounds its top only and keeps its rows clear of the home indicator and
-/// of what covers the screen's sides.
-pub(super) fn surface(style: StyleRefinement) -> StyleRefinement {
-    let style = panel(style, || theme().popover)
-        .gap(HAIRLINE)
-        .border_color(move || theme().border)
-        .shadow_lg();
-    if docked() {
+/// The surface every menu shares: the floating `material` in the popover's
+/// color. A popup takes the theme's corners; a sheet rounds its top only
+/// and keeps its rows clear of the home indicator and of what covers the
+/// screen's sides.
+pub(super) fn surface(style: StyleRefinement, material: Material) -> StyleRefinement {
+    let docked = docked();
+    let edge = if docked { Edge::Top } else { Edge::All };
+    let style = material
+        .raise(style, Weight::Panel, edge, || theme().popover)
+        .border_curve(BorderCurve::Continuous)
+        .gap(HAIRLINE);
+    if docked {
         style
             .pl(move || safe_area().left + px(8.0))
             .pr(move || safe_area().right + px(8.0))
             .pt_2()
             .pb_safe_area_plus(px(8.0))
             .rounded_t(move || px(theme().radius.0 * if native_glass() { 3.2 } else { 2.0 }))
-            .border_t(HAIRLINE)
     } else {
-        style
-            .min_w(MENU_MIN_WIDTH)
-            .p_1()
-            .rounded(surface_radius)
-            .border(HAIRLINE)
+        style.min_w(MENU_MIN_WIDTH).p_1().rounded(surface_radius)
     }
 }
 
@@ -99,6 +96,7 @@ pub(crate) fn corner_menu(trigger: impl IntoElement) -> MenuElement {
 
 fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElement {
     let reduced = reduce_motion();
+    let material = material(Host::Popup);
     base_menu()
         .placement(if opens_up {
             Placement::Top
@@ -107,7 +105,9 @@ fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElem
         })
         .align(align)
         .offset(px(4.0))
-        .popup_style(move |s: StyleRefinement| popup_motion(surface(s), reduced))
+        .popup_macos(move || material.popup_macos())
+        .popup_windows(move || material.popup_windows())
+        .popup_style(move |s: StyleRefinement| popup_motion(surface(s, material), reduced))
         .backdrop_style(|s: StyleRefinement| s.bg(scrim))
         .popup_starting_style(move |s: StyleRefinement| popup_away(s, !opens_up, align))
         .popup_ending_style(move |s: StyleRefinement| popup_away(s, !opens_up, align))
@@ -117,9 +117,12 @@ fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElem
 /// A menu at the pointer that preserves the trigger's primary action.
 pub(crate) fn context_menu(trigger: impl IntoElement) -> ContextMenuElement {
     let reduced = reduce_motion();
+    let material = material(Host::Popup);
     base_context_menu()
         .offset(px(4.0))
-        .popup_style(move |s: StyleRefinement| popup_motion(surface(s), reduced))
+        .popup_macos(move || material.popup_macos())
+        .popup_windows(move || material.popup_windows())
+        .popup_style(move |s: StyleRefinement| popup_motion(surface(s, material), reduced))
         .backdrop_style(|s: StyleRefinement| s.bg(scrim))
         .popup_starting_style(|s: StyleRefinement| popup_away(s, true, Align::Start))
         .popup_ending_style(|s: StyleRefinement| popup_away(s, true, Align::Start))
@@ -135,20 +138,22 @@ pub(crate) fn popover(
     content: impl IntoElement + 'static,
 ) -> PopoverElement {
     let reduced = reduce_motion();
+    let material = material(Host::Popup);
     base_popover()
         .placement(Placement::Bottom)
         .align(align)
         // Clear of the bar its trigger sits in: flush with the bar's
         // hairline, the panel would read as a part of the bar.
         .offset(px(10.0))
+        .popup_macos(move || material.popup_macos())
+        .popup_windows(move || material.popup_windows())
         .popup_style(move |s: StyleRefinement| {
+            let s = s
+                .w(width)
+                .rounded(surface_radius)
+                .border_curve(BorderCurve::Continuous);
             popup_motion(
-                s.w(width)
-                    .rounded(surface_radius)
-                    .border(HAIRLINE)
-                    .border_color(move || theme().border)
-                    .bg(move || theme().popover)
-                    .shadow_lg(),
+                material.raise(s, Weight::Panel, Edge::All, || theme().popover),
                 reduced,
             )
         })
@@ -470,15 +475,60 @@ mod tests {
     }
 
     fn triggers() -> Headless {
+        triggers_on(Os::MacOs, 0, None)
+    }
+
+    /// The triggers on a desktop, with the preferences saved in `data_dir`.
+    fn triggers_on(os: Os, version: u16, data_dir: Option<&std::path::Path>) -> Headless {
         let mut config = EngineConfig {
             viewport: Size::new(px(800.0), px(600.0)),
+            data_dir: data_dir.map(std::path::Path::to_owned),
             ..EngineConfig::new(Root::of::<TriggersFixture>())
         };
-        config.environment.os = Os::MacOs;
+        config.environment.os = os;
+        config.environment.os_version = (version, 0);
         config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).unwrap();
         app.wait_for(FIELD).unwrap();
         app
+    }
+
+    /// How opaque the open menu's own fill is, of 255.
+    fn menu_fill(mut app: Headless) -> u32 {
+        app.press(FIELD).unwrap();
+        app.wait_for("text:Other sender").unwrap();
+        let style = app.screen().view_style("role:menu").unwrap().unwrap();
+        style.background_color.unwrap() & 0xff
+    }
+
+    #[test]
+    fn a_menu_is_see_through_only_where_its_system_blurs_behind_it() {
+        for (os, version, fill) in [
+            (Os::MacOs, 27, 204),
+            (Os::MacOs, 15, 204),
+            (Os::Windows, 10, 245),
+            (Os::Linux, 0, 255),
+        ] {
+            let app = triggers_on(os, version, None);
+            assert_eq!(menu_fill(app), fill, "{os:?} {version}");
+        }
+    }
+
+    #[test]
+    fn turning_glass_off_makes_menus_solid() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = serde_json::json!({
+            "fluxmail.preferences": r#"{"glass":{"enabled":false}}"#,
+        });
+        std::fs::write(
+            dir.path().join("storage.json"),
+            serde_json::to_string(&stored).unwrap(),
+        )
+        .unwrap();
+        for version in [15, 27] {
+            let app = triggers_on(Os::MacOs, version, Some(dir.path()));
+            assert_eq!(menu_fill(app), 255, "macOS {version}");
+        }
     }
 
     #[component]

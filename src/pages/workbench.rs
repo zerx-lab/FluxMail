@@ -3,7 +3,8 @@
 //! search button. The slim activity rail down the start edge holds
 //! mail, contacts and attachments, every account's mail and each account's own
 //! (folded past a few), a light/dark theme toggle pill, appearance shortcut
-//! and settings. The active tab fills the rest.
+//! and settings. All of it is one shell of glass; the active tab's content
+//! lies on a sheet of paper over it, with its sidebar beside the sheet.
 
 use fluxmail_proto::{Account, AccountId, MailboxRole, MessageScope};
 use nsh_core::prelude::*;
@@ -65,6 +66,7 @@ fn workbench_view() -> impl IntoElement {
     provide_context(cx.panes);
     provide_context(cx.mail);
     provide_planner();
+    let shell = ui::appearance::shell();
     bind_command_keys(cx, move || nav.active() == Tab::Contacts);
     let rail_tools = view()
         .items_center()
@@ -112,7 +114,8 @@ fn workbench_view() -> impl IntoElement {
             }
         }
     });
-    view()
+    shell
+        .test_id("workbench-shell")
         .flex_1()
         .min_h(px(0.0))
         .child(ui::window_titlebar(
@@ -406,7 +409,9 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
 }
 
 /// The active tab's body. The mail shows the welcome until there is an account.
-/// Replace the body in place so pane tints never fade toward the window glass.
+/// Replace the body in place so its paper never fades toward the window glass.
+/// Pages with a sidebar place their own [`ui::sheet`] beside it; the others
+/// lie on one whole.
 fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Shown {
@@ -468,7 +473,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
                     .min_h(px(0.0))
                     .style_when(hidden, |style| style.hidden())
                     .accessibility_elements_hidden(hidden)
-                    .child(super::attachment_center())
+                    .child(ui::sheet(super::attachment_center()))
             },
         ))
         .child(super::correspondence::mail_pages(store, nav, true))
@@ -484,14 +489,17 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
         .child(dynamic(move || {
             let active = shown.get();
             untracked(move || match active {
-                Shown::Welcome => welcome_panel_surface().into_element(),
+                Shown::Welcome => ui::sheet(welcome_panel_surface()).into_element(),
                 Shown::Mounted => view().hidden().into_element(),
                 Shown::Calendar => calendar_surface().into_element(),
                 Shown::Contacts => contacts_surface().into_element(),
-                Shown::Compose(id) => compose_tab(id, cache).into_element(),
-                Shown::Extension(id) => extensions
-                    .render_workspace(id)
-                    .unwrap_or_else(|| welcome_panel_surface().into_element()),
+                Shown::Compose(id) => ui::sheet(compose_tab(id, cache)).into_element(),
+                Shown::Extension(id) => ui::sheet(
+                    extensions
+                        .render_workspace(id)
+                        .unwrap_or_else(|| welcome_panel_surface().into_element()),
+                )
+                .into_element(),
             })
         }))
 }

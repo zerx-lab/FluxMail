@@ -299,9 +299,21 @@ fn the_desktop_window_leaves_its_glass_uncovered() {
             .unwrap()
             & 0xff
     };
-    assert!(alpha("id:pane-sidebar") < 255);
-    assert!(alpha("id:pane-mailbox") < 255);
+    assert!(alpha("id:workbench-shell") < 255);
+    let sidebar = app.screen().view_style("id:pane-sidebar").unwrap().unwrap();
+    assert_eq!(sidebar.background_color, None, "the shell is washed once");
+    assert_eq!(alpha("id:pane-mailbox"), 255);
     assert_eq!(alpha("id:pane-reader"), 255);
+
+    let (window, sheet, sidebar) = (
+        bounds(app.screen(), "id:workbench-shell"),
+        bounds(app.screen(), "id:content-sheet"),
+        bounds(app.screen(), "id:pane-sidebar"),
+    );
+    let end = |b: Bounds<Points>| (b.origin.x + b.size.width, b.origin.y + b.size.height);
+    assert_eq!(sheet.origin.x, end(sidebar).0);
+    assert_eq!(end(window).0 - end(sheet).0, px(8.0));
+    assert_eq!(end(window).1 - end(sheet).1, px(8.0));
 
     app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();

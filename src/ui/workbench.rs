@@ -16,7 +16,6 @@ use nsh_core::{
 
 use super::{
     UiLabel,
-    appearance::{content_surface, sidebar_surface},
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
@@ -29,10 +28,7 @@ use super::{
     },
     tooltip::tip,
 };
-use crate::{
-    i18n::tr,
-    store::{ThemeMode, use_preferences},
-};
+use crate::{i18n::tr, store::ThemeMode};
 
 /// How readily a tab with a fixed label gives up width beside one titled
 /// by its content (which shrinks at 1): too little to move it a pixel
@@ -42,19 +38,15 @@ const LABEL_TAB_SHRINK: f32 = 0.001;
 /// The window's title bar. Reserve a slot for the mailbox sidebar toggle
 /// after the system's window buttons so switching pages leaves the tabs
 /// aligned. Gaps and unused space drag the window. Keep the bar in full
-/// screen too: the tabs live here.
+/// screen too: the tabs live here. The shell under it is its surface.
 pub(crate) fn titlebar(
     leading: impl IntoElement,
     start: impl IntoElement,
     end: impl IntoElement,
 ) -> impl IntoElement {
-    let prefs = use_preferences();
     view()
         .test_id("workbench-titlebar")
         .min_h(TITLE_BAR_HEIGHT)
-        .bg(move || content_surface(prefs))
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
         .child(
             title_bar()
                 .flex_1()
@@ -802,7 +794,6 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
-    let prefs = use_preferences();
     let make_row = move |entry: ReadSignal<Activity<T>>| {
         let Activity { value, glyph, .. } = entry.get_untracked();
         let current = move || selected() == value;
@@ -818,30 +809,25 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
             }))
             .into_element()
     };
-    scroll()
-        .w(ACTIVITY_BAR_WIDTH)
-        .bg(move || sidebar_surface(prefs))
-        .border_r(HAIRLINE)
-        .border_color(move || theme().sidebar_border)
-        .child(
-            rail_tabs(name)
-                .self_center()
-                .flex_grow(1.0)
-                .py_3()
-                .child(primary)
-                .child(rail_divider())
-                .child(each(
-                    top,
-                    |item: &Activity<T>| item.value,
-                    move |entry, _| make_row(entry),
-                ))
-                .child(accounts)
-                .child(view().flex_1())
-                .child(tools)
-                .child(each(
-                    bottom,
-                    |item: &Activity<T>| item.value,
-                    move |entry, _| make_row(entry),
-                )),
-        )
+    scroll().w(ACTIVITY_BAR_WIDTH).child(
+        rail_tabs(name)
+            .self_center()
+            .flex_grow(1.0)
+            .py_3()
+            .child(primary)
+            .child(rail_divider())
+            .child(each(
+                top,
+                |item: &Activity<T>| item.value,
+                move |entry, _| make_row(entry),
+            ))
+            .child(accounts)
+            .child(view().flex_1())
+            .child(tools)
+            .child(each(
+                bottom,
+                |item: &Activity<T>| item.value,
+                move |entry, _| make_row(entry),
+            )),
+    )
 }

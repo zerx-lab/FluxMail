@@ -2602,6 +2602,8 @@ fn returning_from_a_reader_tab_preserves_both_panes_and_the_selected_row() -> Re
 fn the_focused_seam_resizes_only_along_its_axis() {
     let dir = tempdir().unwrap();
     let mut app = split_fixture(dir.path());
+    // Room for a whole step either way before a pane's least width.
+    app.set_viewport(Size::new(px(1400.0), px(800.0))).unwrap();
     app.press_key("Meta+\\").unwrap();
     app.wait_for(BESIDE_SECOND).unwrap();
     wait_beside(&mut app, "the side on the right", |x, _| x > 0.3).unwrap();
