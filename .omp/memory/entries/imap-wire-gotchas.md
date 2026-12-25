@@ -17,6 +17,7 @@ ttl_days: 90
 - OBJECTID 服务器上复制件与原件共享 EMAILID,同 id 既可能是移动也可能是复制;同步只把已存正文复制给尚无正文的行。
 - FETCH 应答少一封不代表邮件已删,也不代表没有更多:只有 SEARCH 未列出的 UID 才算已删除,是否到头只看 SEARCH 选出的 UID 数。按应答数量推断曾清掉更早的本地邮件。
 - `Op::DeleteMailbox` 携带文件夹 id、远端名和 UIDVALIDITY,排在它前面的移动靠它找到本地已删的文件夹;信息不全(旧负载)或移动未确认时不删服务器文件夹。
+- `RENAME` 不保证带走订阅,改名后须订阅新名(含子文件夹)并退订旧名,否则侧边栏会把文件夹藏掉。被拒的 `COPY`/`MOVE` 可能已放下一部分邮件,回滚前先按标记查目标文件夹(`driver/imap/sync/replay.rs` 的 `settle_landed`)。
 
 ## 原因
 alpha 版 imap crate 遇畸形应答会 panic,且缺 QRESYNC/COMPRESS/NOTIFY/BINARY 等扩展,W1 改为自写。

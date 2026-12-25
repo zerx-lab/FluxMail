@@ -1,9 +1,9 @@
 ---
 id: visual-harness-macos
 kind: fact
-summary: 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
+summary: 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图，不准启动 GUI 时用 layout_nodes + view_style 导出 SVG 看布局与配色),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
 anchors: []
-verified: 2026-12-23
+verified: 2026-12-25
 ttl_days: 120
 ---
 
@@ -14,7 +14,8 @@ ttl_days: 120
 - `app.press()` 之后指针停在控件上,约 500ms 后该控件的 tooltip 会出现在截图里;要干净截图先 `app.hover` 到别处。
 - `open(entry, { width, height })` 在 `--target macos` 下不决定窗口大小:窗口先以 480×360 打开,`setViewport` 才把它拉到目标尺寸。若等内容出现后再 `setViewport`,列表行已按窄栏排过字,约 1/8 的会话里个别行的文字停在窄宽度的栅格上(核心 `app.layout` 报的宽度正确,画面里是 "A / … / My de…"),直到该行重新绑定。这是 NSH 调整窗口时暂缓文字重排的竞态,不是应用缺陷:应用窗口最小 900×560,列表栏宽不随窗口变。
 - 菜单 / 弹出层在桌面是独立窗口:测试窗口开着菜单时,这台机器上任何真实的鼠标按下(用户或别的自动化在点别的应用)都会让它以 `OpenChangeReason::PressOutside` 关闭,`--foreground` 也一样。表现为"打开菜单 → 稍后按菜单项"随机报 `no pressable view matches`,或浮层里的输入框丢键。这不是应用缺陷。
-- 选择器在这里会漏:看得见的输入框可能报 `no input matches`,列表里看得见的行可能报 `has no native view`,看得见的按钮 `shows` 可能返回 false(2026-12-23 附件中心三种都遇到,原因未查明)。先看截图再判断是否应用缺陷:输入框改为快捷键聚焦后逐键 `app.keyboard.press`,行改用相邻可命中控件加 `press(selector, { position: { x, y } })` 按坐标点。真机的文件面板测试无法代答(`onPick` 仅 headless),要截保存进度须在一次性检出里固定目标文件夹。
+- 选择器在这里会漏:看得见的输入框可能报 `no input matches`,列表里看得见的行可能报 `has no native view`,看得见的按钮 `shows` 可能返回 false(2026-12-23 附件中心三种都遇到,原因未查明)。先看截图再判断是否应用缺陷:输入框改为快捷键聚焦后逐键 `app.keyboard.press`,行改用相邻可命中控件加 `press(selector, { position: { x, y } })` 按坐标点。自 0.11.0 起 `app.onPick` 在所有 `--target` 上都能代答 `Picker`,但本应用用的是 `file_dialog()`,它的打开/保存面板在真机目标上仍无法代答,要截保存进度须在一次性检出里固定目标文件夹。
+- NSH 0.11.0 在 macOS 点程序坞图标重新打开时,会把自己的空宿主窗口也显示出来(0.10.1 不会)。`src/store/residency.rs` 的 `hide_empty_host` 把它藏回去:宿主窗口与 `NSApplication` 共用同一个 delegate,应用声明的窗口各有自己的。上游修复后删掉这段。Headless 的 `reopen()` 只发事件,测不到。
 
 ## 如何应用
 - `open` 之后不等待、立刻 `await app.setViewport(w, h)`,再 `waitFor` 内容(12 个会话 0 次复现);之后才截图。
@@ -23,6 +24,11 @@ ttl_days: 120
 - 偏好走 `storage: { "fluxmail.preferences": JSON.stringify({ themeMode, glass: { enabled, opacity, blur } }) }`。
 - 用真实界面复现时:用 Python `sqlite3` 备份本机库(`~/Library/Application Support/cn.fluxmail.app/fluxmail.sqlite`,CLI 无 fts5),删到 8MB 内(`fs.writeFile` 上限 8388608 字节;删多余 `message_bodies` 并 `delete from message_search` 再 VACUUM)。TSX 读写须临时在 `nsh.json` 加 `fs.read` 源目录与 `fs.write: ["${dataDir}"]`,用完改回。`<App ephemeral />` 无凭据，不会联网同步。界面是中文时选择器用中文文字。
 - 这些文件是一次性的,检查完删除,不入库。
+
+## 不启动 GUI 时(未经用户要求不得启动)
+- 临时写一个 Headless 测试:遍历 `app.screen().layout_nodes()`(`bounds`、`clips`、`text`),样式取 `view_style("view:<id>")`(底色、四边边框、圆角、`effective_opacity`),写成 SVG 后 `resvg a.svg a.png` 再看图。裁剪沿父节点累积,浮层从窗口重新开始;深色要自己垫近黑底;动画先 `run_for(600ms)`。
+- 局限:文字宽度按拉丁字符估算(中文按钮像是溢出、长词从中间断开都不是缺陷),图标、阴影、玻璃与原生控件不在画面里;交付时仍注明未做 GUI 验证。
+- 2026-12-25 重做日历时用它发现了行为测试没报出的问题:900pt 窗口工具栏被挤出、窄列标题只剩一个字母、色条透出格线。
 
 ## 证据
 - `.nsh/types/nsh/test.d.ts`(`App`、`Keyboard`、`OpenOptions`);`nsh test --help`(`--target`、`--foreground`、`--display`)。

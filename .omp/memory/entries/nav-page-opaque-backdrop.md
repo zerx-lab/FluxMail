@@ -1,14 +1,14 @@
 ---
 id: nav-page-opaque-backdrop
 kind: gotcha
-summary: NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
+summary: NSH(0.11.0 仍在)在 macOS/Windows 默认给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃,可用 content_background(false) 关掉;桌面主窗口表面仍不用 nav_stack/nav_page
 anchors: [src/ui/pane.rs, src/ui/splash.rs, tests/mail.rs]
-verified: 2026-12-12
+verified: 2026-12-25
 ttl_days: 90
 ---
 
 ## 结论
-- `nsh-platform-macos` `navigation.rs`:每个加入的 Screen 视图 `ScreenNav::new` 建一个 `backdrop`,层色 `window_color`(浅色 255 白,深色 rgb 30)。`nsh-platform-windows` 同样。`ScreenConfig` 无关闭它的选项。
+- `nsh-platform-macos` `navigation.rs`:每个加入的 Screen 视图 `ScreenNav::new` 建一个 `backdrop`,层色 `window_color`(浅色 255 白,深色 rgb 30)。`nsh-platform-windows` 同样。`nav_page().content_background(false)`(`ScreenConfig.content_background`,默认 true)可关掉它;关掉后栈下面的内容会透出来,转场时下面的页面也会透出来。
 - 结果:窗口 `transparent` + `Backdrop::Sidebar` 都生效,但 nav_page 里的半透明底色叠在不透明白底上,看不到玻璃。
 
 ## 如何应用
@@ -19,4 +19,4 @@ ttl_days: 90
 
 ## 证据
 2026-12-01 用户截图:玻璃开启但三栏全不透明;源码 `navigation.rs` 模块文档 "Under the app's content each screen has an opaque backdrop in the window's color"。
-NSH 0.9.0 的 `nsh-platform-macos` `navigation.rs` 仍保留该背景(模块文档与 `window_color`)。桌面邮件接入引擎后仍走 `desktop_columns`，`tests/mail.rs` 保留 `holds_no_page` 断言。
+NSH 0.11.0 的 `nsh-platform-macos/src/navigation.rs:719-720,758` 仍默认保留该背景。桌面邮件接入引擎后仍走 `desktop_columns`，`tests/mail.rs` 保留 `holds_no_page` 断言。
