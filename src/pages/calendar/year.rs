@@ -112,7 +112,7 @@ fn day(planner: Planner, schedule: Memo<Option<Shown>>, date: Date) -> View {
             ),
         },
         move || MiniLook {
-            today: planner.today.get() == date,
+            today: (planner.today.get() == date).then_some(ui::MiniToday::Filled),
             ..MiniLook::default()
         },
         move || {

@@ -909,8 +909,92 @@ fn a_small_form_keeps_a_titled_event_when_clicked_away_from() {
     assert_eq!(events[0].start.seconds, NEW_YEAR + 8 * DAY + 9 * HOUR);
 }
 
+#[test]
+fn the_small_form_goes_from_where_it_was() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press("role:tab[Day]").unwrap();
+    let day = "id:calendar-day-2030-01-01";
+    app.wait_for(day).unwrap();
+    let title = "label:Title";
+    let make = |app: &mut Headless| {
+        app.press_at(day, point(px(200.0), px(10.0 * 48.0)))
+            .unwrap();
+        app.wait_for(title).unwrap();
+        app.settle();
+    };
+    make(&mut app);
+    let starts = |app: &Headless| {
+        let text = app.screen().input_text("label:Starts").unwrap();
+        text.map(str::to_owned)
+    };
+    let (place, start) = (bounds(&app, title), starts(&app));
+    // Under its hour, not pushed over the sidebar.
+    assert!(place.origin.x > px(100.0), "{place:?}");
+    assert!(
+        start.as_ref().is_some_and(|text| text.contains("10")),
+        "{start:?}"
+    );
+
+    // A press elsewhere closes it: halfway out it is in its place still.
+    app.pause_clock().unwrap();
+    app.press_at(day, point(px(200.0), px(14.0 * 48.0)))
+        .unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(has(&app, title), "its exit is under way");
+    let left = bounds(&app, title);
+    assert!((left.origin.x - place.origin.x).0.abs() < 12.0, "{left:?}");
+    assert!((left.origin.y - place.origin.y).0.abs() < 12.0, "{left:?}");
+    assert_eq!(starts(&app), start);
+    app.run_for(Duration::from_secs(1)).unwrap();
+    assert!(!has(&app, title));
+
+    // The day it points at goes: nothing of it is left to see.
+    app.resume_clock().unwrap();
+    make(&mut app);
+    app.pause_clock().unwrap();
+    app.press("role:button[Next]").unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(!app.shows(title));
+}
+
 /// A day of the small month.
 const FAR: &str = "role:button[Go to Saturday, Jan 19, 2030]";
+
+#[test]
+fn the_small_month_marks_the_day_gone_to() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press("role:tab[Day]").unwrap();
+    let mark = "id:calendar-chosen-day";
+    let marks = |app: &mut Headless, day: &str| {
+        let day = format!("role:button[Go to {day}, 2030]");
+        app.wait_until("the mark on the day", TIMEOUT, |screen| {
+            let frame = |selector: &str| screen.layout(selector).ok().flatten().map(|l| l.bounds);
+            frame(mark).zip(frame(&day)).is_some_and(|(mark, day)| {
+                let (mark, day) = (mark.center(), day.center());
+                (mark.x - day.x).0.abs() < 1.0 && (mark.y - day.y).0.abs() < 1.0
+            })
+        })
+        .unwrap();
+    };
+    marks(&mut app, "Tuesday, Jan 1");
+    // Along the week, across weeks, and to a day of the next month.
+    for day in ["Thursday, Jan 3", "Saturday, Jan 19", "Friday, Feb 1"] {
+        app.press(&format!("role:button[Go to {day}, 2030]"))
+            .unwrap();
+        app.wait_for(&format!("text:{day}, 2030")).unwrap();
+        marks(&mut app, day);
+    }
+    // A month without that day has no mark.
+    let navigator = "id:calendar-navigator >> role:button[Next month]";
+    app.press(navigator).unwrap();
+    app.press(navigator).unwrap();
+    app.wait_until("no mark", TIMEOUT, |screen| {
+        !screen.matches(mark).unwrap_or(true)
+    })
+    .unwrap();
+}
 
 /// The surface of the view `selector` names.
 fn tint(app: &Headless, selector: &str) -> Option<u32> {

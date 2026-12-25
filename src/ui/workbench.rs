@@ -17,6 +17,7 @@ use nsh_core::{
 use super::{
     UiLabel,
     button::{ButtonSize, sized_icon_button},
+    glass,
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     pane::unread_value,
@@ -24,7 +25,8 @@ use super::{
     theme::{primary_hover, primary_pressed},
     tokens::{
         ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, HAIRLINE,
-        RING_WIDTH, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, small_radius,
+        RING_WIDTH, TAB_BLEED, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
+        small_radius,
     },
     tooltip::tip,
 };
@@ -126,6 +128,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     on_close: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
+    let selection = glass::selection();
     let items = computed(items);
     let count = computed(move || items.with(Vec::len));
     // Track keyboard ownership, not selection: a pointer can close a
@@ -173,7 +176,9 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
             let busy = move || item.with(|tab| tab.busy);
             let row = element_ref();
             let target = element_ref();
-            let reveal = move || row.reveal(RevealOptions::default().animated(false));
+            // The tab with the room its edge and shadow take.
+            let room = element_ref();
+            let reveal = move || room.reveal(RevealOptions::default().animated(false));
             row.on_focus_in(move || {
                 focused_tab.replace(Some(value));
                 reveal();
@@ -301,6 +306,16 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                         .disabled(move || !titled()),
                 )
                 .bind_motion(&entrance)
+                .child(
+                    view()
+                        .element_ref(&room)
+                        .absolute()
+                        .top(px(-TAB_BLEED.0))
+                        .bottom(px(-TAB_BLEED.0))
+                        .left(px(-TAB_BLEED.0))
+                        .right(px(-TAB_BLEED.0))
+                        .pointer_events(PointerEvents::None),
+                )
                 .child(settle(tab, reduced))
                 .child(closable.then(|| {
                     view()
@@ -331,7 +346,10 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     scroll()
         .horizontal()
         .scrollbar(false)
-        .h(TAB_HEIGHT)
+        .test_id("workbench-tabs")
+        .h(px(TAB_HEIGHT.0 + 2.0 * TAB_BLEED.0))
+        // The tabs stay where they were without the room around them.
+        .mx(px(-TAB_BLEED.0))
         .min_w(px(0.0))
         .flex_shrink(1.0)
         .on_layout(move |bounds: &Bounds<Points>| viewport.set(bounds.size.width))
@@ -344,11 +362,13 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .min_w(px(0.0))
                 .flex_shrink(1.0)
                 .gap_1()
-                .indicator_style(|s: StyleRefinement| {
-                    s.top_0()
-                        .bottom_0()
-                        .rounded(move || theme().radius)
-                        .bg(move || theme().sidebar_accent)
+                .p(TAB_BLEED)
+                .indicator_style(move |s: StyleRefinement| {
+                    selection(
+                        s.top(TAB_BLEED)
+                            .bottom(TAB_BLEED)
+                            .rounded(move || theme().radius),
+                    )
                 })
                 .child(strip),
         )
@@ -590,8 +610,9 @@ const RAIL_COUNT: Points = px(14.0);
 /// rail's one solid fill does not outweigh them.
 const RAIL_PRIMARY: Points = px(32.0);
 
-/// The frame of the rail's account buttons: the places' size and fill,
-/// `mark` on a card tile, the name in a tooltip to the side, and the
+/// The frame of the rail's account buttons: the places' size, `mark` on a
+/// card tile ringed in the accent while its mail shows (the places keep the
+/// rail's one selection fill), the name in a tooltip to the side, and the
 /// unread count on the corner, ringed in the rail's color so it reads
 /// above the tile.
 fn rail_scope(
@@ -610,7 +631,6 @@ fn rail_scope(
             .items_center()
             .justify_center()
             .rounded(move || theme().radius)
-            .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.12)))
             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
             .active(|s| s.bg(move || theme().sidebar_accent))
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
@@ -628,10 +648,13 @@ fn rail_scope(
             .border(HAIRLINE)
             .border_color(move || {
                 if selected() {
-                    theme().primary.opacity(0.5)
+                    theme().primary
                 } else {
                     theme().border
                 }
+            })
+            .style_when(selected, |s| {
+                s.ring(HAIRLINE).ring_color(move || theme().primary)
             })
             .shadow_xs()
             .accessibility_elements_hidden(true)
@@ -744,16 +767,18 @@ pub(crate) fn rail_primary(
 }
 
 fn rail_tabs(name: &'static str) -> nsh_base::TabsElement {
+    let selection = glass::selection();
     tabs()
         .orientation(Axis::Vertical)
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .w(ACTIVITY_ITEM)
         .gap_1()
-        .indicator_style(|s: StyleRefinement| {
-            s.left(px(0.0))
-                .right(px(0.0))
-                .rounded(move || theme().radius)
-                .bg(move || theme().primary.opacity(0.12))
+        .indicator_style(move |s: StyleRefinement| {
+            selection(
+                s.left(px(0.0))
+                    .right(px(0.0))
+                    .rounded(move || theme().radius),
+            )
         })
 }
 

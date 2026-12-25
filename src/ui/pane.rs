@@ -20,6 +20,8 @@ use super::{
     appearance::{content_surface, on_shell, sidebar_surface},
     button::{ButtonSize, icon_button},
     columns::clear_column_sides,
+    glass,
+    glide::Glide,
     icon::{Icon, IconSize, icon},
     layout::clear_sides,
     menu::{context_menu, menu_trigger, trailing_menu},
@@ -443,6 +445,66 @@ pub(crate) fn sidebar_heading(
         .child(action)
 }
 
+/// The room beside a sidebar's rows, and how far a nested group is indented.
+const SIDEBAR_GUTTER: Points = px(8.0);
+const SIDEBAR_NESTING: Points = px(12.0);
+
+/// The one selection fill of the sidebar the rows are made in; its places
+/// are the rows' indents.
+#[derive(Clone, Copy)]
+struct SidebarSelection(Glide<Points>);
+
+/// How far the rows made here are indented.
+#[derive(Clone, Copy)]
+struct SidebarIndent(Points);
+
+/// The column of a sidebar's places, inside its scroll view. One selection
+/// fill lies behind all rows that `rows` puts in the column, tabs and
+/// buttons of every group alike, and slides to the place that shows.
+pub(crate) fn sidebar_places(rows: impl Fn(View) -> View + 'static) -> impl IntoElement {
+    // Its own owner: rows beside the column (in a dialog) are not its places.
+    when(
+        || true,
+        move || {
+            let glide = Glide::new();
+            provide_context(SidebarSelection(glide));
+            let fill = glide
+                .mark()
+                .test_id("sidebar-selection")
+                .left(move || px(SIDEBAR_GUTTER.0 + glide.place().unwrap_or_default().0))
+                .right(SIDEBAR_GUTTER)
+                .rounded(move || theme().radius)
+                .style_when(move || glide.place().is_some(), glass::selection());
+            rows(view().px(SIDEBAR_GUTTER).child(fill))
+        },
+    )
+}
+
+/// A group of rows indented under the one that opens it. Make its rows
+/// after it, under the same owner.
+pub(crate) fn sidebar_nested() -> View {
+    let around = use_context::<SidebarIndent>().map_or(0.0, |SidebarIndent(indent)| indent.0);
+    provide_context(SidebarIndent(px(around + SIDEBAR_NESTING.0)));
+    view().ps(SIDEBAR_NESTING)
+}
+
+/// Whether the rows made here share one selection fill ([`sidebar_places`]).
+pub(super) fn shares_selection() -> bool {
+    use_context::<SidebarSelection>().is_some()
+}
+
+/// The handle a row carries for the shared fill to come to it while
+/// `selected` holds. `None` outside [`sidebar_places`], where a row paints
+/// its own.
+pub(super) fn selection_stop(selected: impl Fn() -> bool + 'static) -> Option<ElementRef> {
+    let SidebarSelection(glide) = use_context()?;
+    let indent =
+        use_context::<SidebarIndent>().map_or(Points::ZERO, |SidebarIndent(indent)| indent);
+    let element = element_ref();
+    glide.track(element, indent, selected);
+    Some(element)
+}
+
 /// Native tabs and standalone folder buttons use the same icon and text columns.
 pub(super) fn sidebar_layout<S: Styled>(row: S) -> S {
     row.flex_row()
@@ -502,13 +564,24 @@ fn labeled_row(
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
     let reduced = reduce_motion();
-    let row = sidebar_layout(button())
-        .selected(selected)
-        .style_when(selected, |s| s.bg(move || theme().sidebar_accent))
+    let hovered = glass::selection_hovered();
+    let stop = selection_stop(selected);
+    let shared = stop.is_some();
+    let row = sidebar_layout(button()).selected(selected);
+    let row = match stop {
+        Some(element) => row.element_ref(&element),
+        None => row.style_when(selected, glass::selection()),
+    };
+    let row = row
         .hover(move |s| {
             s.bg(move || {
                 if selected() {
-                    theme().foreground.opacity(0.09)
+                    // The shared fill is behind the row: a wash dims it.
+                    if shared {
+                        AdaptiveColor::TRANSPARENT
+                    } else {
+                        hovered()
+                    }
                 } else {
                     theme().sidebar_accent.opacity(0.6)
                 }

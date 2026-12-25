@@ -8,14 +8,14 @@ use jiff::civil::Date;
 use nsh_core::prelude::*;
 
 use super::{
-    Planner,
+    Planner, Step,
     cursor::DayCursor,
     model::{self, Period, Range, Schedule},
-    moves, year,
+    moves, stepping, year,
 };
 use crate::{
     store::{Load, Message, Store},
-    ui::{self, Drops, MiniLook},
+    ui::{self, Drops, Glide, MiniLook, MiniToday, Turn},
 };
 
 /// The weeks the small month always has, so it never changes its height.
@@ -32,12 +32,23 @@ pub(super) fn navigator(planner: Planner) -> impl IntoElement {
     });
     // Also to the day the calendar is at, from another month turned to.
     let go = move |date: Date| {
-        planner.put_away();
         batch(|| {
-            planner.anchor.set(date);
+            planner.go_to(date);
             month.set(date.first_of_month());
         });
     };
+    // The weeks come in from the side of the month turned to.
+    let turned = signal(Step::STILL);
+    let showed = stored(month.get_untracked());
+    effect(move || {
+        let next = month.get();
+        let before = showed.replace(next);
+        if next != before {
+            let way = if next < before { -1 } else { 1 };
+            turned.update(|step| *step = step.next(way, Turn::Sideways));
+        }
+    });
+    let glide = Glide::new();
     let first = computed(move || Period::Month.days(month.get()).0);
     let busy = busy_days(store, first);
     let cursor = DayCursor::new(
@@ -65,22 +76,38 @@ pub(super) fn navigator(planner: Planner) -> impl IntoElement {
         move || planner.show(Period::Month, month.get_untracked()),
         move |steps| month.update(|month| *month = model::add_months(*month, steps)),
         year::weekdays(),
-        each(
-            move || {
-                let first = first.get();
-                (0..WEEKS)
-                    .map(|week| model::add_days(first, week * 7))
-                    .collect::<Vec<_>>()
-            },
-            |week: &Date| *week,
-            move |week, _| {
-                let week = week.get_untracked();
-                ui::mini_week(view().flex_1().flex_row().children((0..7).map(move |day| {
-                    let date = model::add_days(week, day);
-                    let cell = self::day(planner, month, busy, date);
-                    cursor.cell(date, cell).on_press(move || go(date))
-                })))
-            },
+        stepping(
+            turned,
+            view()
+                .gap_1()
+                .child(each(
+                    move || {
+                        let first = first.get();
+                        (0..WEEKS)
+                            .map(|week| model::add_days(first, week * 7))
+                            .collect::<Vec<_>>()
+                    },
+                    |week: &Date| *week,
+                    move |week, _| {
+                        let week = week.get_untracked();
+                        ui::mini_week(view().flex_1().flex_row().children((0_u8..7).map(
+                            move |column| {
+                                let date = model::add_days(week, i64::from(column));
+                                let cell = cursor.cell(date, self::day(planner, month, busy, date));
+                                if let Some(element) = cursor.element(date) {
+                                    glide.track(element, column, move || {
+                                        planner.anchor.get() == date
+                                    });
+                                }
+                                cell.on_press(move || go(date))
+                            },
+                        )))
+                    },
+                ))
+                // Over the days, so its number shows on it all the way.
+                .child(ui::mini_mark(glide, move || {
+                    planner.anchor.get().day().to_string()
+                })),
         ),
     )
 }
@@ -123,12 +150,12 @@ fn day(planner: Planner, month: Signal<Date>, busy: Memo<Rc<BTreeSet<Date>>>, da
     let look = computed(move || {
         let period = planner.period.get();
         let anchor = planner.anchor.get();
-        // A month or a year around the days shown needs no band.
-        let banded = matches!(period, Period::Day | Period::Week | Period::Agenda);
+        // One day has the mark alone; a month or a year needs no band.
+        let banded = matches!(period, Period::Week | Period::Agenda);
         let holds = |date| banded && period.holds(anchor, date);
         let shown = holds(date);
         MiniLook {
-            today: planner.today.get() == date,
+            today: (planner.today.get() == date).then_some(MiniToday::Ringed),
             outside: date.first_of_month() != month.get(),
             shown,
             begins: shown && (date == model::week_start(date) || !holds(model::add_days(date, -1))),

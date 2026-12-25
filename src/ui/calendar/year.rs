@@ -7,6 +7,7 @@ use nsh_core::prelude::*;
 use super::month::day_target;
 use crate::ui::{
     button::{ButtonSize, sized_icon_button},
+    glide::Glide,
     icon::Icon,
     motion::settle,
     tokens::{HAIRLINE, RING_WIDTH, small_radius},
@@ -113,10 +114,20 @@ pub(crate) fn mini_blank() -> View {
     view().flex_1().min_w(px(0.0))
 }
 
+/// How a small month marks today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MiniToday {
+    /// On the primary color, the one mark of its month.
+    Filled,
+    /// In the primary color inside a ring of it: the fill is the
+    /// [`mini_mark`]'s.
+    Ringed,
+}
+
 /// How a small month's day looks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MiniLook {
-    pub(crate) today: bool,
+    pub(crate) today: Option<MiniToday>,
     /// A day of the month before or after.
     pub(crate) outside: bool,
     /// One of the days the calendar shows: a band runs through them.
@@ -128,9 +139,40 @@ pub(crate) struct MiniLook {
     pub(crate) target: bool,
 }
 
-/// A day of a small month: its number, today's on the primary color, over a
-/// dot for each of its first events' `colors`. The caller says what a press
-/// does and how the keyboard reaches it.
+/// The disc on the day the calendar is at, with its `number`, sliding from
+/// day to day over the weeks of a small month. The stops' places are their
+/// columns.
+pub(crate) fn mini_mark(
+    glide: Glide<u8>,
+    number: impl Fn() -> String + 'static,
+) -> impl IntoElement {
+    glide
+        .mark()
+        .test_id("calendar-chosen-day")
+        .left(move || relative(f32::from(glide.place().unwrap_or_default()) / 7.0))
+        .w(relative(1.0 / 7.0))
+        .items_center()
+        .child(
+            view()
+                .items_center()
+                .justify_center()
+                .min_w(NUMBER)
+                .h(NUMBER)
+                .rounded_full()
+                .bg(move || theme().primary)
+                .child(
+                    text(number)
+                        .text_xs()
+                        .tabular_nums()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().primary_foreground),
+                ),
+        )
+}
+
+/// A day of a small month: its number, today's marked, over a dot for each
+/// of its first events' `colors`. The caller says what a press does and how
+/// the keyboard reaches it.
 pub(crate) fn mini_day(
     number: impl Fn() -> String + 'static,
     name: impl Fn() -> String + 'static,
@@ -146,14 +188,19 @@ pub(crate) fn mini_day(
         .rounded_full()
         .bg(move || {
             let look = look();
-            if look.today {
-                theme().primary
-            } else if look.target {
-                theme().primary.opacity(0.16)
-            } else {
-                theme().accent.opacity(0.0)
+            match look.today {
+                Some(MiniToday::Filled) => theme().primary,
+                _ if look.target => theme().primary.opacity(0.16),
+                _ => theme().accent.opacity(0.0),
             }
         })
+        .style_when(
+            move || look().today == Some(MiniToday::Ringed),
+            |s| {
+                s.ring(HAIRLINE)
+                    .ring_color(move || theme().primary.opacity(0.4))
+            },
+        )
         .style_when(
             move || look().target,
             |s| s.ring(px(1.0)).ring_color(move || theme().primary),
@@ -186,16 +233,15 @@ pub(crate) fn mini_day(
                     .tabular_nums()
                     .text_color(move || {
                         let look = look();
-                        if look.today {
-                            theme().primary_foreground
-                        } else if look.outside {
-                            theme().muted_foreground
-                        } else {
-                            theme().foreground
+                        match look.today {
+                            Some(MiniToday::Filled) => theme().primary_foreground,
+                            Some(MiniToday::Ringed) => theme().primary,
+                            None if look.outside => theme().muted_foreground,
+                            None => theme().foreground,
                         }
                     })
                     .style_when(
-                        move || look().today,
+                        move || look().today.is_some(),
                         |s| s.font_weight(FontWeight::SEMIBOLD),
                     ),
             ),

@@ -20,6 +20,7 @@ use crate::{
     ui::{
         button::{ButtonSize, Variant, sized_button, sized_icon_button},
         date_time::time_segment,
+        glass::{Edge, Host, Weight, material},
         icon::{Icon, IconSize, icon},
         motion::{ENTER_SCALE, INSTANT_MS, popup_motion},
         tokens::{HAIRLINE, RING_WIDTH, control_height, small_radius, surface_radius},
@@ -43,22 +44,35 @@ pub(crate) enum CardPlace {
     Below,
 }
 
-/// The popover of the calendar's cards, at `anchor` while `open`. A press
-/// outside or Escape asks `on_dismiss` to close it, told whether it was a
-/// press outside.
+/// How a card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardStage {
+    Open,
+    /// It goes from where it was: its anchor stays until it is gone.
+    Leaving,
+    /// Its anchor went, and a popup without one lands in the window's
+    /// corner: nothing of it shows.
+    Lost,
+}
+
+/// The popover of the calendar's cards, at `anchor` while `stage` says it is
+/// open. A press outside or Escape asks `on_dismiss` to close it, told
+/// whether it was a press outside; `on_gone` hears that its exit is over.
 pub(crate) fn card_popover(
-    open: impl Fn() -> bool + 'static,
+    stage: impl Fn() -> CardStage + Copy + 'static,
     anchor: impl Fn() -> Option<ElementTarget> + 'static,
     place: impl Fn() -> CardPlace + Copy + 'static,
     on_dismiss: impl Fn(bool) + 'static,
     on_open: impl Fn() + 'static,
+    on_gone: impl Fn() + 'static,
     content: impl IntoElement + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
     let below = move || place() == CardPlace::Below;
     let away = |s: StyleRefinement| s.opacity(0.0).scale(ENTER_SCALE).origin_top();
+    let material = material(Host::Popup);
     base_popover()
-        .open(move || Some(open()))
+        .open(move || Some(stage() == CardStage::Open))
         .anchor(anchor)
         .placement(move || {
             if below() {
@@ -71,21 +85,24 @@ pub(crate) fn card_popover(
         .offset(px(8.0))
         .margin(px(12.0))
         .on_open(on_open)
+        .on_close(on_gone)
         .on_open_change(move |event: &PopoverEvent| {
             if let PopoverEvent::OpenChange(false, reason) = event {
                 on_dismiss(*reason == OpenChangeReason::PressOutside);
             }
         })
+        .popup_macos(move || material.popup_macos())
+        .popup_windows(move || material.popup_windows())
         .popup_style(move |s: StyleRefinement| {
+            let s = s
+                .w(CARD_WIDTH)
+                .max_h(CARD_HEIGHT)
+                .overflow_hidden()
+                .rounded(surface_radius)
+                .border_curve(BorderCurve::Continuous)
+                .style_when(move || stage() == CardStage::Lost, |s| s.invisible());
             popup_motion(
-                s.w(CARD_WIDTH)
-                    .max_h(CARD_HEIGHT)
-                    .overflow_hidden()
-                    .rounded(surface_radius)
-                    .border(HAIRLINE)
-                    .border_color(move || theme().border)
-                    .bg(move || theme().popover)
-                    .shadow_xl(),
+                material.raise(s, Weight::Panel, Edge::All, || theme().popover),
                 reduced,
             )
         })

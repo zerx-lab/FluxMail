@@ -35,6 +35,26 @@ fn open(dir: &Path, phone: bool) -> Headless {
 
 const GONE: Duration = Duration::from_secs(5);
 
+#[test]
+fn the_sidebar_has_one_selection_which_moves_between_its_groups() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path(), false);
+    for place in [
+        "All contacts",
+        "Mail history",
+        "On this device",
+        "Favorites",
+    ] {
+        let row = format!("id:pane-sidebar >> role:button[{place}]");
+        app.press(&row).unwrap();
+        app.wait_until("the selection on the row", GONE, |screen| {
+            let frame = |selector: &str| screen.layout(selector).ok().flatten().map(|l| l.bounds);
+            frame("id:sidebar-selection").is_some_and(|fill| Some(fill) == frame(&row))
+        })
+        .unwrap();
+    }
+}
+
 fn database(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
 }

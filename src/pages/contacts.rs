@@ -315,10 +315,9 @@ fn sidebar(store: Store, book: Book) -> AnyElement {
         )
         .on_press(move || book.choose(place))
     };
-    ui::pane(PaneSurface::Sidebar, tr("contacts.title")).content(
-        scroll().flex_1().child(
-            view()
-                .px_2()
+    ui::pane(PaneSurface::Sidebar, tr("contacts.title")).content(scroll().flex_1().child(
+        ui::sidebar_places(move |places| {
+            places
                 .pb_3()
                 .gap_0p5()
                 .child(ui::sidebar_heading(tr("contacts.title"), None))
@@ -346,9 +345,9 @@ fn sidebar(store: Store, book: Book) -> AnyElement {
                     move || book.groups.get(),
                     |g: &ContactGroup| g.id,
                     move |g, _| item(Place::Group(g.with_untracked(|g| g.id)), Icon::Folder),
-                )),
-        ),
-    )
+                ))
+        }),
+    ))
 }
 
 fn place_menu(store: Store, book: Book) -> impl IntoElement {

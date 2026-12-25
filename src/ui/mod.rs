@@ -63,6 +63,7 @@ mod dialog;
 mod dynamic_island;
 mod field;
 mod glass;
+mod glide;
 mod icon;
 mod kbd;
 mod keys;
@@ -105,18 +106,18 @@ pub(crate) use button::{
     search_button, sized_button, sized_icon_label_button, sized_primary_icon_button,
 };
 pub(crate) use calendar::{
-    AgendaDate, BAND_TOP, BarPlace, CardPlace, DAY_NUMBER_LINE, DayLook, Drops, EVENT_LINE,
-    EventLook, EventText, HourGrid, MOST_DOTS, MiniLook, Stand, TimeSlot, Turn, WEEKDAY_BAND,
-    agenda_day, agenda_event, agenda_now, bar_base, busy_dot, calendar_toolbar, card_action,
-    card_answer, card_body, card_detail, card_footer, card_heading, card_person, card_popover,
-    card_row, card_text, column_layer, day_card, day_card_event, day_heading, drag_chip, draggable,
-    drop_area, event_bar, event_line, gripped, hour_block, hour_column, hour_event, hour_ghost,
-    hour_grid, hour_grip, keyed_button, keyed_icon_button, lane, mini_blank, mini_day, mini_month,
-    mini_week, mini_weekday, mini_weekdays, minute_offset, minute_share, month_cell, month_grid,
-    month_week, more_events, navigator, now_line, offset_around, offset_before, offset_share,
-    part_at, period_switcher, quick_actions, quick_form, quick_row, quick_save, step_at, step_near,
-    time_input, title_input, turnable, week_badge, week_mark, weekday, weekday_band,
-    whole_day_band, whole_day_column, year_grid,
+    AgendaDate, BAND_TOP, BarPlace, CardPlace, CardStage, DAY_NUMBER_LINE, DayLook, Drops,
+    EVENT_LINE, EventLook, EventText, HourGrid, MOST_DOTS, MiniLook, MiniToday, Stand, TimeSlot,
+    Turn, WEEKDAY_BAND, agenda_day, agenda_event, agenda_now, bar_base, busy_dot, calendar_toolbar,
+    card_action, card_answer, card_body, card_detail, card_footer, card_heading, card_person,
+    card_popover, card_row, card_text, column_layer, day_card, day_card_event, day_heading,
+    drag_chip, draggable, drop_area, event_bar, event_line, gripped, hour_block, hour_column,
+    hour_event, hour_ghost, hour_grid, hour_grip, keyed_button, keyed_icon_button, lane,
+    mini_blank, mini_day, mini_mark, mini_month, mini_week, mini_weekday, mini_weekdays,
+    minute_offset, minute_share, month_cell, month_grid, month_week, more_events, navigator,
+    now_line, offset_around, offset_before, offset_share, part_at, period_switcher, quick_actions,
+    quick_form, quick_row, quick_save, step_at, step_near, time_input, title_input, turnable,
+    week_badge, week_mark, weekday, weekday_band, whole_day_band, whole_day_column, year_grid,
 };
 pub(crate) use certificate::{
     caution, certificate_button, certificate_facts, common_name, discovered_certificate,
@@ -148,6 +149,7 @@ pub(crate) use field::{
     TYPING_PAUSE, caption, field_row, inline_error, search_field, search_with_ref, text_field,
 };
 pub(crate) use glass::floating_mark;
+pub(crate) use glide::Glide;
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use keys::{KeyTone, code_block, entry_row, fact_row, key_row};
@@ -167,8 +169,8 @@ pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, list_tools, nav_columns, pane,
-    row_menu_space, sheet, sidebar_heading, sidebar_path_row, sidebar_row, sidebar_row_with_leading,
-    sidebar_row_with_menu, unread_value,
+    row_menu_space, sheet, sidebar_heading, sidebar_nested, sidebar_path_row, sidebar_places,
+    sidebar_row, sidebar_row_with_leading, sidebar_row_with_menu, unread_value,
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};
 pub(crate) use progress::{busy_edge, progress_bar};

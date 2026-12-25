@@ -21,7 +21,7 @@ use crate::{
     mail_security::{LinkDecision, inspect_link},
     nav::ensure_nav,
     store::{Message, Store},
-    ui::{self, ButtonSize, CardPlace, Icon, Variant},
+    ui::{self, ButtonSize, CardPlace, CardStage, Icon, Variant},
 };
 
 /// What a card is about.
@@ -62,7 +62,14 @@ pub(super) struct Peeks {
     /// The one that was open as the pointer went down: the press outside it
     /// closes it, and may do nothing more.
     pressed: Stored<Option<Card>>,
+    /// The new event being made.
     draft: Signal<Option<Draft>>,
+    /// The same, kept while its small form goes: the form still shows it,
+    /// and still points at its block in the hours.
+    kept: Signal<Option<Draft>>,
+    /// What the last card points at went before the card did, which has no
+    /// place any more.
+    lost: Signal<bool>,
     title: Signal<String>,
     calendar: Signal<Option<fluxmail_proto::CalendarId>>,
 }
@@ -74,6 +81,8 @@ impl Peeks {
             last: signal(None),
             pressed: stored(None),
             draft: signal(None),
+            kept: signal(None),
+            lost: signal(false),
             title: signal(String::new()),
             calendar: signal(None),
         }
@@ -82,32 +91,62 @@ impl Peeks {
     fn show(self, opened: Opened) {
         let card = Card(Rc::new(opened));
         batch(|| {
+            self.lost.set(false);
             self.last.set(Some(card.clone()));
             self.open.set(Some(card));
         });
     }
 
     fn open(self, peek: Peek, anchor: ElementRef, place: CardPlace, keyboard: bool) {
-        self.draft.set(None);
-        self.show(Opened {
-            peek,
-            anchor,
-            place,
-            keyboard,
-        });
-    }
-
-    fn create(self, draft: Draft, anchor: ElementRef, keyboard: bool) {
         batch(|| {
-            self.title.set(String::new());
-            self.draft.set(Some(draft));
+            self.draft.set(None);
+            self.kept.set(None);
             self.show(Opened {
-                peek: Peek::New,
+                peek,
                 anchor,
-                place: CardPlace::Beside,
+                place,
                 keyboard,
             });
         });
+    }
+
+    fn create(self, draft: Draft, anchor: ElementRef, place: CardPlace, keyboard: bool) {
+        batch(|| {
+            self.title.set(String::new());
+            self.revise(draft);
+            self.show(Opened {
+                peek: Peek::New,
+                anchor,
+                place,
+                keyboard,
+            });
+        });
+    }
+
+    /// The new event being made is `draft` now.
+    fn revise(self, draft: Draft) {
+        batch(|| {
+            self.draft.set(Some(draft));
+            self.kept.set(Some(draft));
+        });
+    }
+
+    /// The card is gone, its exit over.
+    fn gone(self) {
+        if !untracked(|| self.is_open()) {
+            self.kept.set(None);
+        }
+    }
+
+    /// How the card shows (tracked).
+    fn stage(self) -> CardStage {
+        if self.is_open() {
+            CardStage::Open
+        } else if self.lost.get() {
+            CardStage::Lost
+        } else {
+            CardStage::Leaving
+        }
     }
 
     /// Closes what is open and drops a new event with it, which
@@ -134,6 +173,11 @@ impl Peeks {
     /// The new event being made (tracked).
     pub(super) fn draft(self) -> Option<Draft> {
         self.draft.get()
+    }
+
+    /// [`Self::draft`], or the last one while its small form goes (tracked).
+    pub(super) fn drawn_draft(self) -> Option<Draft> {
+        self.kept.get()
     }
 
     /// What the new event is called so far (tracked).
@@ -196,14 +240,15 @@ impl Peeks {
         self.open.try_set(None);
     }
 
-    /// Closes the card at `anchor`, which goes.
+    /// Closes the card at `anchor`, which goes, or cuts its exit short.
     pub(super) fn forget(self, anchor: ElementRef) {
         let here = self
-            .open
+            .last
             .try_get()
             .flatten()
             .is_some_and(|card| card.0.anchor == anchor);
         if here {
+            self.lost.try_set(true);
             self.drop_open();
         }
     }
@@ -215,6 +260,15 @@ impl Planner {
     pub(super) fn put_away(self) {
         save_draft(self);
         self.peeks.close();
+    }
+
+    /// [`Self::put_away`] as the days that show go, and what the card points
+    /// at with them: it goes at once.
+    pub(super) fn put_away_with_days(self) {
+        batch(|| {
+            self.put_away();
+            self.peeks.lost.set(true);
+        });
     }
 
     /// Opens the card of `peek` at `anchor` in place of what is open.
@@ -233,7 +287,13 @@ impl Planner {
     /// in place of what is open.
     pub(super) fn open_draft(self, draft: Draft, anchor: ElementRef, keyboard: bool) {
         save_draft(self);
-        self.peeks.create(draft, anchor, keyboard);
+        // A day alone is as wide as the calendar: no room beside it.
+        let place = if self.period.get_untracked() == Period::Day {
+            CardPlace::Below
+        } else {
+            CardPlace::Beside
+        };
+        self.peeks.create(draft, anchor, place, keyboard);
     }
 }
 
@@ -249,7 +309,7 @@ pub(super) fn overlay(planner: Planner, schedule: Memo<Option<Shown>>) -> impl I
     // Where the keyboard goes as a card opens by it.
     let first = element_ref();
     ui::card_popover(
-        move || peeks.is_open(),
+        move || peeks.stage(),
         move || {
             peeks.last.with(|card| {
                 card.as_ref()
@@ -276,6 +336,7 @@ pub(super) fn overlay(planner: Planner, schedule: Memo<Option<Shown>>) -> impl I
                 first.focus();
             }
         },
+        move || peeks.gone(),
         dynamic(move || {
             let card = peeks.last.get()?;
             Some(untracked(|| match &card.0.peek {
@@ -330,11 +391,11 @@ fn save_draft(planner: Planner) {
 fn quick_form(planner: Planner) -> impl IntoElement {
     let peeks = planner.peeks;
     peeks.calendar.set(planner.usual_calendar());
-    let draft = move || peeks.draft.get();
+    let draft = move || peeks.drawn_draft();
     let whole = move || draft().is_some_and(|draft| draft.all_day);
     let edit = move |change: fn(Draft, u16) -> Draft, minute: u16| {
         if let Some(draft) = peeks.draft.get_untracked() {
-            peeks.draft.set(Some(change(draft, minute)));
+            peeks.revise(change(draft, minute));
         }
     };
     let blank = move || peeks.title.with(|title| title.trim().is_empty());
@@ -351,7 +412,15 @@ fn quick_form(planner: Planner) -> impl IntoElement {
             .and_then(Draft::when)
             .and_then(When::instants)
     });
-    let conflict = editor::conflicts(planner, interval, None);
+    let conflicts = editor::conflicts(planner, interval, None);
+    // What it said stays while the form goes.
+    let conflict = signal(None);
+    effect(move || {
+        let next = conflicts.get();
+        if peeks.is_open() {
+            conflict.set(next);
+        }
+    });
     let choice = planner.has_calendar_choice();
     ui::quick_form(
         view()
@@ -372,11 +441,11 @@ fn quick_form(planner: Planner) -> impl IntoElement {
             .child(
                 ui::switch_row("calendar.all_day", None, whole, move |next| {
                     if let Some(draft) = peeks.draft.get_untracked() {
-                        peeks.draft.set(Some(Draft {
+                        peeks.revise(Draft {
                             all_day: next,
                             last: if next { draft.last } else { draft.first },
                             ..draft
-                        }));
+                        });
                     }
                 })
                 .px_2(),

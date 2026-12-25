@@ -58,6 +58,24 @@ struct Step {
     count: u64,
 }
 
+impl Step {
+    /// None yet.
+    const STILL: Self = Self {
+        way: 0,
+        turn: Turn::Sideways,
+        count: 0,
+    };
+
+    /// The step after this one.
+    fn next(self, way: i64, turn: Turn) -> Self {
+        Self {
+            way,
+            turn,
+            count: self.count.wrapping_add(1),
+        }
+    }
+}
+
 /// Where the person is in the calendar, and what they are doing there.
 #[derive(Clone, Copy)]
 pub(crate) struct Planner {
@@ -133,11 +151,7 @@ pub(crate) fn provide_planner() -> Planner {
             dismisses: stored(false),
             reveal: signal(0),
             scrolled: stored(None),
-            stepped: signal(Step {
-                way: 0,
-                turn: Turn::Sideways,
-                count: 0,
-            }),
+            stepped: signal(Step::STILL),
         };
         provide_context(planner);
         planner
@@ -205,8 +219,10 @@ impl Planner {
     }
 
     fn set_period(self, period: Period) {
-        self.put_away();
-        if self.period.get_untracked() != period {
+        if self.period.get_untracked() == period {
+            self.put_away();
+        } else {
+            self.put_away_with_days();
             self.change_look(|look| look.period = period);
         }
     }
@@ -219,16 +235,28 @@ impl Planner {
     fn slide(self, way: i64, turn: Turn) {
         let period = self.period.get_untracked();
         batch(|| {
-            self.put_away();
+            self.put_away_with_days();
             self.anchor
                 .update(|anchor| *anchor = period.step(*anchor, way));
-            self.stepped.update(|step| {
-                *step = Step {
-                    way,
-                    turn,
-                    count: step.count.wrapping_add(1),
-                };
-            });
+            self.stepped.update(|step| *step = step.next(way, turn));
+        });
+    }
+
+    /// Goes to `date`. Days that did not show come in from the side they
+    /// lie on.
+    fn go_to(self, date: Date) {
+        let from = self.anchor.get_untracked();
+        let shows = self.period.get_untracked().holds(from, date);
+        batch(|| {
+            self.anchor.set(date);
+            if shows {
+                self.put_away();
+            } else {
+                self.put_away_with_days();
+                let way = if date < from { -1 } else { 1 };
+                self.stepped
+                    .update(|step| *step = step.next(way, Turn::Sideways));
+            }
         });
     }
 
@@ -247,9 +275,8 @@ impl Planner {
     fn show_today(self) {
         let today = model::today();
         batch(|| {
-            self.put_away();
             self.today.set(today);
-            self.anchor.set(today);
+            self.go_to(today);
             self.reveal.update(|count| *count = count.wrapping_add(1));
         });
     }
@@ -684,7 +711,12 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
                 }
             })
             .child(toolbar(planner))
-            .child(stepping(planner, body))
+            .child(
+                stepping(planner.stepped, body)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden(),
+            )
             .child(peek::overlay(planner, schedule)),
     )
 }
@@ -692,13 +724,13 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
 /// `body` sliding in a little from where a step came from: a side, or for
 /// a wheel turned down below. The keyboard can step faster than a slide
 /// lasts: each starts over from its side.
-fn stepping(planner: Planner, body: View) -> impl IntoElement {
+fn stepping(stepped: Signal<Step>, body: View) -> View {
     let across = animated_value(0.0);
     let down = animated_value(0.0);
     let presence = animated_value(1.0);
-    let seen = stored(planner.stepped.get_untracked().count);
+    let seen = stored(stepped.get_untracked().count);
     effect(move || {
-        let step = planner.stepped.get();
+        let step = stepped.get();
         if seen.replace(step.count) == step.count || reduce_motion() {
             return;
         }
@@ -717,7 +749,7 @@ fn stepping(planner: Planner, body: View) -> impl IntoElement {
         let _ = shift.timing(0.0, ui::BASE_MS, Easing::EaseOut);
         let _ = presence.timing(1.0, ui::BASE_MS, Easing::EaseOut);
     });
-    view().flex_1().min_h(px(0.0)).overflow_hidden().child(
+    view().child(
         body.bind_translate_x(&across)
             .bind_translate_y(&down)
             .bind_opacity(&presence),

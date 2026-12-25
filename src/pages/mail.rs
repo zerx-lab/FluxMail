@@ -238,61 +238,64 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let scoped = nav.has_account_rail() || phone;
     let selected = computed(move || nav.mail_account(store));
     let prefs = use_preferences();
-    let unified = when(
-        move || !scoped || selected.get().is_none(),
-        move || {
-            let aside = resource(
-                move || Some(store.mail_revision()),
-                move |_, _| async move { store.aside_count().await },
-            );
-            let badge = move |mailbox: Mailbox| match mailbox {
-                Mailbox::Reminders => store.fired_reminders(),
-                Mailbox::Aside => aside.get().unwrap_or(0),
-                _ => unread(store, prefs, mailbox),
-            };
-            // Where a place lists incoming mail, its context menu marks it
-            // all read.
-            let place = move |mailbox: Mailbox| {
-                let item = tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
-                    .badge(move || badge(mailbox));
-                match mailbox.read_scope() {
-                    Some(scope) => item
-                        .menu(move || vec![super::mark_all_read_item(store, move || vec![scope])]),
-                    None => item,
-                }
-            };
-            view()
-                .child(ui::sidebar_heading(tr("mail.split_inbox"), None))
-                .child(ui::tab_list(
-                    TabsVariant::Sidebar,
-                    "mail.split_inbox",
-                    move || {
-                        Mailbox::SPLIT_INBOX
-                            .into_iter()
-                            .map(place)
-                            .collect::<Vec<_>>()
-                    },
-                    move || nav.unified_mailbox(),
-                    move |mailbox| {
-                        if let Some(mailbox) = mailbox {
-                            nav.select_mailbox(mailbox);
-                        }
-                    },
-                ))
-                .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
-                .child(ui::tab_list(
-                    TabsVariant::Sidebar,
-                    "mail.mailboxes",
-                    move || Mailbox::PLACES.into_iter().map(place).collect::<Vec<_>>(),
-                    move || nav.unified_mailbox(),
-                    move |mailbox| {
-                        if let Some(mailbox) = mailbox {
-                            nav.select_mailbox(mailbox);
-                        }
-                    },
-                ))
-        },
-    );
+    let unified = move || {
+        when(
+            move || !scoped || selected.get().is_none(),
+            move || {
+                let aside = resource(
+                    move || Some(store.mail_revision()),
+                    move |_, _| async move { store.aside_count().await },
+                );
+                let badge = move |mailbox: Mailbox| match mailbox {
+                    Mailbox::Reminders => store.fired_reminders(),
+                    Mailbox::Aside => aside.get().unwrap_or(0),
+                    _ => unread(store, prefs, mailbox),
+                };
+                // Where a place lists incoming mail, its context menu marks it
+                // all read.
+                let place = move |mailbox: Mailbox| {
+                    let item = tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
+                        .badge(move || badge(mailbox));
+                    match mailbox.read_scope() {
+                        Some(scope) => item.menu(move || {
+                            vec![super::mark_all_read_item(store, move || vec![scope])]
+                        }),
+                        None => item,
+                    }
+                };
+                view()
+                    .child(ui::sidebar_heading(tr("mail.split_inbox"), None))
+                    .child(ui::tab_list(
+                        TabsVariant::Sidebar,
+                        "mail.split_inbox",
+                        move || {
+                            Mailbox::SPLIT_INBOX
+                                .into_iter()
+                                .map(place)
+                                .collect::<Vec<_>>()
+                        },
+                        move || nav.unified_mailbox(),
+                        move |mailbox| {
+                            if let Some(mailbox) = mailbox {
+                                nav.select_mailbox(mailbox);
+                            }
+                        },
+                    ))
+                    .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
+                    .child(ui::tab_list(
+                        TabsVariant::Sidebar,
+                        "mail.mailboxes",
+                        move || Mailbox::PLACES.into_iter().map(place).collect::<Vec<_>>(),
+                        move || nav.unified_mailbox(),
+                        move |mailbox| {
+                            if let Some(mailbox) = mailbox {
+                                nav.select_mailbox(mailbox);
+                            }
+                        },
+                    ))
+            },
+        )
+    };
     let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"));
     // The phone's shell has these places along its foot instead.
     let pane = if is_desktop() || ui::phone::in_phone_shell() {
@@ -316,56 +319,53 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
             unread(store, prefs, Mailbox::Inbox)
         })
     });
-    let content = pane.content(
-        view().flex_1().min_h(px(0.0)).child(accounts).child(
-            scroll().flex_1().child(
-                view()
-                    .px_2()
-                    // The phone's drawer reaches the screen's bottom edge;
-                    // elsewhere the pane's footer clears it.
-                    .when(phone, |places| places.pb_safe_area_plus(px(12.0)))
-                    .when(!phone, |places| places.pb_3())
-                    .child(extensions.render_slot(SlotId::SidebarTop))
-                    .child(unified)
-                    .child((!scoped).then(|| ui::sidebar_heading(tr("sidebar.folders"), None)))
-                    .child(each(
-                        move || {
-                            let mut accounts = store.accounts();
-                            if scoped {
-                                let chosen = selected.get();
-                                accounts.retain(|account| Some(account.id) == chosen);
-                            }
-                            accounts
-                        },
-                        |account: &Account| account.id,
-                        move |account, _| account_section(store, nav, account, managing, scoped),
-                    ))
-                    // Tags and smart folders follow the mailboxes they refine.
-                    .child(labels::tags_section(store, nav))
-                    .child(labels::smart_folders_section(store, nav))
-                    .child((!scoped).then(|| {
-                        view().pt_2().child(
-                            ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
-                                .on_press(move || nav.open_add_account(AddStep::Choose)),
-                        )
-                    }))
-                    // The workbench's rail and title bar hold these on
-                    // the desktops.
-                    .child((!is_desktop()).then(|| workspace_places(nav, extensions)))
-                    .child(extensions.render_slot(SlotId::SidebarBottom))
-                    .child((!is_desktop()).then(|| {
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .child(extensions.render_slot(SlotId::TitlebarStart))
-                            .child(extensions.render_slot(SlotId::ActivityRailTools))
-                            .child(extensions.render_slot(SlotId::TitlebarEnd))
-                    })),
-            ),
-        ),
-    );
+    let content = pane.content(view().flex_1().min_h(px(0.0)).child(accounts).child(
+        scroll().flex_1().child(ui::sidebar_places(move |places| {
+            places
+                // The phone's drawer reaches the screen's bottom edge;
+                // elsewhere the pane's footer clears it.
+                .when(phone, |places| places.pb_safe_area_plus(px(12.0)))
+                .when(!phone, |places| places.pb_3())
+                .child(extensions.render_slot(SlotId::SidebarTop))
+                .child(unified())
+                .child((!scoped).then(|| ui::sidebar_heading(tr("sidebar.folders"), None)))
+                .child(each(
+                    move || {
+                        let mut accounts = store.accounts();
+                        if scoped {
+                            let chosen = selected.get();
+                            accounts.retain(|account| Some(account.id) == chosen);
+                        }
+                        accounts
+                    },
+                    |account: &Account| account.id,
+                    move |account, _| account_section(store, nav, account, managing, scoped),
+                ))
+                // Tags and smart folders follow the mailboxes they refine.
+                .child(labels::tags_section(store, nav))
+                .child(labels::smart_folders_section(store, nav))
+                .child((!scoped).then(|| {
+                    view().pt_2().child(
+                        ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
+                            .on_press(move || nav.open_add_account(AddStep::Choose)),
+                    )
+                }))
+                // The workbench's rail and title bar hold these on
+                // the desktops.
+                .child((!is_desktop()).then(|| workspace_places(nav, extensions)))
+                .child(extensions.render_slot(SlotId::SidebarBottom))
+                .child((!is_desktop()).then(|| {
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(extensions.render_slot(SlotId::TitlebarStart))
+                        .child(extensions.render_slot(SlotId::ActivityRailTools))
+                        .child(extensions.render_slot(SlotId::TitlebarEnd))
+                }))
+        })),
+    ));
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -497,7 +497,7 @@ fn account_section(
     .on_press(move || nav.select_mail_account(account_id));
     view()
         .child(ui::sidebar_row_with_menu(row, name, actions))
-        .child(when(expanded, move || items().ps_3()))
+        .child(when(expanded, move || ui::sidebar_nested().child(items())))
 }
 
 fn gmail_row(
@@ -556,7 +556,7 @@ fn gmail_categories(
                 .on_press(move || expanded.update(|open| *open = !*open)),
         )
         .child(when(expanded, move || {
-            view().ps_3().gap_0p5().children(
+            ui::sidebar_nested().gap_0p5().children(
                 [
                     GmailView::Important,
                     GmailView::Starred,

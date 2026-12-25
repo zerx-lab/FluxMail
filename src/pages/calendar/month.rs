@@ -66,10 +66,7 @@ pub(super) fn month(planner: Planner, schedule: Memo<Option<Shown>>) -> impl Int
         planner,
         move || planner.anchor.get(),
         move |date| !planner.look().weekends && model::is_weekend(date),
-        move |date| {
-            planner.put_away();
-            planner.anchor.set(date);
-        },
+        move |date| planner.go_to(date),
     );
     let at = move |point: Point<f32>| {
         let (_, first) =

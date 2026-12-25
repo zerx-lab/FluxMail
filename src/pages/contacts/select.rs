@@ -458,6 +458,7 @@ pub(super) fn controls(
         }
         let summary = view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .min_w(px(0.0))

@@ -405,7 +405,7 @@ fn hold(entry: Rc<Entry>, slot: TimeSlot, date: Date, press: &PressEvent) -> Hol
 fn ghosts(planner: Planner, days: Memo<Vec<Date>>, draft: ElementRef) -> impl IntoElement {
     let count = move || days.with(|days| u16::try_from(days.len()).unwrap_or(1));
     // While the new event takes whole days its block keeps its place
-    // unseen: its small form points at it.
+    // unseen, and so it does while its small form goes: that points at it.
     let made = computed(move || {
         let when = |draft: Draft| {
             Draft {
@@ -414,7 +414,7 @@ fn ghosts(planner: Planner, days: Memo<Vec<Date>>, draft: ElementRef) -> impl In
             }
             .when()
         };
-        planner.peeks.draft().and_then(when)
+        planner.peeks.drawn_draft().and_then(when)
     });
     let made_parts = computed(move || {
         made.get()
@@ -453,7 +453,7 @@ fn ghosts(planner: Planner, days: Memo<Vec<Date>>, draft: ElementRef) -> impl In
             color,
         }
     });
-    let whole = move || planner.peeks.draft().is_some_and(|draft| draft.all_day);
+    let unseen = move || planner.peeks.draft().is_none_or(|draft| draft.all_day);
     let layer = move |part: ReadSignal<Part>, text: Memo<EventText>| {
         ui::column_layer(move || part.with(|part| part.column), count)
             .child(ui::hour_ghost(move || part.with(|part| part.slot), text))
@@ -468,7 +468,7 @@ fn ghosts(planner: Planner, days: Memo<Vec<Date>>, draft: ElementRef) -> impl In
             move |part, _| {
                 let first = part.with_untracked(|part| part.index) == 0;
                 layer(part, made_text)
-                    .opacity(move || if whole() { 0.0_f32 } else { 1.0 })
+                    .opacity(move || if unseen() { 0.0_f32 } else { 1.0 })
                     .child(first.then(|| {
                         view()
                             .element_ref(&draft)

@@ -17,9 +17,9 @@ use nsh_core::prelude::*;
 
 pub(crate) use agenda::{AgendaDate, agenda_day, agenda_event, agenda_now};
 pub(crate) use card::{
-    CardPlace, card_action, card_answer, card_body, card_detail, card_footer, card_heading,
-    card_person, card_popover, card_row, card_text, day_card, day_card_event, quick_actions,
-    quick_form, quick_row, quick_save, time_input, title_input,
+    CardPlace, CardStage, card_action, card_answer, card_body, card_detail, card_footer,
+    card_heading, card_person, card_popover, card_row, card_text, day_card, day_card_event,
+    quick_actions, quick_form, quick_row, quick_save, time_input, title_input,
 };
 pub(crate) use drag::{Drops, drag_chip, draggable, drop_area, part_at};
 pub(crate) use event::{
@@ -40,8 +40,8 @@ pub(crate) use toolbar::{
 };
 pub(crate) use wheel::{Turn, turnable};
 pub(crate) use year::{
-    MOST_DOTS, MiniLook, busy_dot, mini_blank, mini_day, mini_month, mini_week, mini_weekday,
-    mini_weekdays, navigator, year_grid,
+    MOST_DOTS, MiniLook, MiniToday, busy_dot, mini_blank, mini_day, mini_mark, mini_month,
+    mini_week, mini_weekday, mini_weekdays, navigator, year_grid,
 };
 
 /// One event's line, the gap under it included.
