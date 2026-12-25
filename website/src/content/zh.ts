@@ -5,9 +5,10 @@ const finish = (credential: string) => ({
   text: `打开“添加账户”，选择“其他邮箱”，输入完整邮箱地址和${credential}。`,
 });
 
-const browserSteps = (name: string) => [
-  { title: "输入邮箱地址", text: `在 FluxMail 中打开“添加账户”，输入 ${name} 地址。` },
-  { title: "在浏览器中登录", text: `在 ${name} 官方页面完成登录和两步验证。` },
+/** `address` and `signIn` name the app's choices and buttons as `locales/zh.json` does. */
+const browserSteps = (address: string, signIn: string, site: string) => [
+  { title: "输入邮箱地址", text: `在 FluxMail 中打开“添加账户”，${address}。` },
+  { title: "在浏览器中登录", text: `点击“${signIn}”，在${site}官方页面完成登录和两步验证。` },
   { title: "同意授权", text: "授权后回到 FluxMail，邮件开始同步。" },
 ];
 
@@ -368,7 +369,10 @@ export const zh: Copy = {
         { title: "生成授权密码", text: "按页面提示生成授权密码并复制。" },
         finish("授权密码"),
       ],
-      notes: ["以上为杭州机房的服务器，FluxMail 会按公司域名自动匹配。"],
+      notes: [
+        "以上为华东（杭州）服务器。华北账号使用 imap.qiye.163.com:993 和 smtp.qiye.163.com:465，均为 SSL/TLS。",
+        "FluxMail 会根据公司域名的 MX 记录识别所在区域。",
+      ],
       source: "网易企业邮箱知识广场",
     },
     {
@@ -378,7 +382,11 @@ export const zh: Copy = {
       title: "添加 Outlook 邮箱",
       metaTitle: "添加 Outlook 邮箱 | FluxMail",
       answer: "输入 Outlook 或 Hotmail 地址，在微软官方页面登录并授权，即可开始使用。",
-      steps: browserSteps("Outlook"),
+      steps: browserSteps(
+        "选择“其他邮箱”，输入 Outlook 地址，然后点击“继续”",
+        "在浏览器中登录",
+        "微软",
+      ),
       notes: ["公司或学校的 Microsoft 365 账户可能需要管理员同意授权。"],
       source: "Microsoft 支持",
     },
@@ -389,7 +397,7 @@ export const zh: Copy = {
       title: "添加 Gmail",
       metaTitle: "添加 Gmail | FluxMail",
       answer: "输入 Gmail 地址，在 Google 官方页面登录并授权，即可开始使用。",
-      steps: browserSteps("Google"),
+      steps: browserSteps("选择“Google”，输入 Gmail 地址", "使用 Google 登录", " Google "),
       notes: ["需要能够访问 Google 服务的网络。"],
       source: "Gmail 帮助中心",
     },

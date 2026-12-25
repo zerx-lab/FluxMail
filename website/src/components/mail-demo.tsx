@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { type Ref, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   accountPlaces,
   type DemoMail,
@@ -57,6 +58,8 @@ export function MailDemo() {
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("expense");
+  /** The selected message stays listed after it stops matching the filter. */
+  const [kept, setKept] = useState(false);
   const [reading, setReading] = useState(false);
   const [unread, setUnread] = useState<ReadonlySet<string>>(
     () => new Set(mails.filter((mail) => mail.unread).map(({ id }) => id)),
@@ -66,6 +69,9 @@ export function MailDemo() {
   );
   const [folders, setFolders] = useState<Readonly<Record<string, Folder>>>({});
   const [last, setLast] = useState<{ id: string; from: Folder; to: Folder }>();
+  const list = useRef<HTMLDivElement>(null);
+  const currentRow = useRef<HTMLButtonElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
 
   const folderOf = (mail: DemoMail) => folders[mail.id] ?? "inbox";
 
@@ -84,7 +90,9 @@ export function MailDemo() {
   const term = query.trim().toLowerCase();
   const visible = here.filter(
     (mail) =>
-      (filter === "all" || (filter === "unread" ? unread : starred).has(mail.id)) &&
+      (filter === "all" ||
+        (kept && mail.id === selected) ||
+        (filter === "unread" ? unread : starred).has(mail.id)) &&
       [mail.from, mail.address, mail.subject, ...mail.body].some((text) =>
         text.toLowerCase().includes(term),
       ),
@@ -104,14 +112,31 @@ export function MailDemo() {
     setPlace(nextPlace);
     setAccount(nextAccount);
     setFilter("all");
+    setKept(false);
     setQuery("");
     setReading(false);
   }
 
-  function open(id: string) {
+  function select(id: string) {
     setSelected(id);
-    setReading(true);
-    if (unread.has(id)) setUnread(toggled(unread, id));
+    setKept(true);
+  }
+
+  function open(id: string) {
+    flushSync(() => {
+      select(id);
+      setReading(true);
+      if (unread.has(id)) setUnread(toggled(unread, id));
+    });
+    // Does nothing in the wide layout, where Back is not displayed and the row stays.
+    back.current?.focus();
+  }
+
+  function showList() {
+    const narrow = back.current?.offsetParent;
+    flushSync(() => setReading(false));
+    // The narrow layout hides the pane that had the focus.
+    if (narrow) (currentRow.current ?? list.current)?.focus();
   }
 
   function move(to: Folder) {
@@ -120,14 +145,14 @@ export function MailDemo() {
     const next = visible[index + 1] ?? visible[index - 1];
     setLast({ id: current.id, from: folderOf(current), to });
     setFolders({ ...folders, [current.id]: to });
-    if (next) setSelected(next.id);
-    setReading(false);
+    if (next) select(next.id);
+    showList();
   }
 
   function undo() {
     if (!last) return;
     setFolders({ ...folders, [last.id]: last.from });
-    setSelected(last.id);
+    select(last.id);
     setLast(undefined);
   }
 
@@ -333,7 +358,10 @@ export function MailDemo() {
                   <button
                     key={id}
                     type="button"
-                    onClick={() => setFilter(id)}
+                    onClick={() => {
+                      setFilter(id);
+                      setKept(false);
+                    }}
                     aria-pressed={filter === id}
                     className={`press flex h-7 items-center gap-1 rounded-[10px] px-1.5 font-medium ${filter === id ? "bg-ink/6" : "text-muted hover:bg-sunken"}`}
                   >
@@ -347,7 +375,7 @@ export function MailDemo() {
             </fieldset>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div ref={list} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto">
             {visible.length > 0 && (
               <p className="px-4 pt-3.5 pb-1 text-xs font-medium text-muted">{demo.thisWeek}</p>
             )}
@@ -364,6 +392,7 @@ export function MailDemo() {
                   >
                     <div>
                       <MailRow
+                        ref={mail === current ? currentRow : undefined}
                         mail={mail}
                         active={mail === current}
                         separated={mail !== current && next !== undefined && next !== current}
@@ -398,12 +427,14 @@ export function MailDemo() {
         <div
           className={`min-w-0 flex-1 flex-col bg-card md:border-l md:border-line ${reading ? "flex" : "hidden md:flex"}`}
         >
-          {current ? (
-            <>
-              <div className="flex min-h-14 flex-none flex-wrap content-center items-center gap-2 border-b border-line px-4 py-2 text-glyph">
-                <div className="md:hidden">
-                  <ToolButton icon="back" label={demo.back} onPress={() => setReading(false)} />
-                </div>
+          <div
+            className={`flex min-h-14 flex-none flex-wrap content-center items-center gap-2 border-b border-line px-4 py-2 text-glyph ${current ? "" : "md:hidden"}`}
+          >
+            <div className="md:hidden">
+              <ToolButton ref={back} icon="back" label={demo.back} onPress={showList} />
+            </div>
+            {current && (
+              <>
                 <ToolGroup>
                   <StillTool name="reply" />
                   <StillTool name="forward" />
@@ -430,7 +461,7 @@ export function MailDemo() {
                     icon={unread.has(current.id) ? "mailOpen" : "mail"}
                     label={unread.has(current.id) ? demo.markRead : demo.markUnread}
                     onPress={() => {
-                      setSelected(current.id);
+                      select(current.id);
                       setUnread(toggled(unread, current.id));
                     }}
                   />
@@ -439,7 +470,7 @@ export function MailDemo() {
                     label={starred.has(current.id) ? demo.unstar : demo.star}
                     className={starred.has(current.id) ? "text-star" : ""}
                     onPress={() => {
-                      setSelected(current.id);
+                      select(current.id);
                       setStarred(toggled(starred, current.id));
                     }}
                   />
@@ -455,7 +486,11 @@ export function MailDemo() {
                   <StillTool name="code" />
                   <StillTool name="more" />
                 </ToolGroup>
-              </div>
+              </>
+            )}
+          </div>
+          {current ? (
+            <>
               <Message key={current.id} mail={current} />
               <div aria-hidden="true" className="flex-none px-4 pt-2 pb-4">
                 <div className="flex items-center gap-2 rounded-[14px] border border-field py-1 pr-1 pl-3 text-muted">
@@ -507,6 +542,7 @@ export function MailDemo() {
 }
 
 function MailRow(props: {
+  ref: Ref<HTMLButtonElement> | undefined;
   mail: DemoMail;
   active: boolean;
   separated: boolean;
@@ -515,11 +551,12 @@ function MailRow(props: {
   showAccount: boolean;
   onPress: () => void;
 }) {
-  const { mail, active, separated, unread, starred, showAccount, onPress } = props;
+  const { ref, mail, active, separated, unread, starred, showAccount, onPress } = props;
   const { demo } = useCopy();
   return (
     <div className="px-2 py-0.5">
       <button
+        ref={ref}
         type="button"
         onClick={onPress}
         aria-current={active || undefined}
@@ -744,15 +781,17 @@ function ToolGroup({ children }: { children: React.ReactNode }) {
 }
 
 function ToolButton(props: {
+  ref?: Ref<HTMLButtonElement>;
   icon: AppIconName;
   label: string;
   className?: string;
   disabled?: boolean;
   onPress: () => void;
 }) {
-  const { icon, label, className = "", disabled, onPress } = props;
+  const { ref, icon, label, className = "", disabled, onPress } = props;
   return (
     <button
+      ref={ref}
       type="button"
       onClick={onPress}
       disabled={disabled}

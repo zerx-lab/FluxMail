@@ -1,4 +1,4 @@
-import { motionPaused } from "~/lib/motion";
+import { motionPaused, subscribeMotion } from "~/lib/motion";
 import {
   attribute,
   colorToken,
@@ -80,7 +80,7 @@ export function mountMorph(canvas: HTMLCanvasElement, first: Shape): Morph | und
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   let shown = first;
   let from = Float32Array.from({ length: count * 3 }, () => (Math.random() - 0.5) * 3.4);
-  let progress = still.matches ? 1 : 0;
+  let progress = 0;
   let stale = true;
 
   /** Where every particle is now, so an interrupted change continues from there. */
@@ -133,7 +133,8 @@ export function mountMorph(canvas: HTMLCanvasElement, first: Shape): Morph | und
           }
           stale = false;
         }
-        progress = Math.min(progress + delta / SECONDS, 1);
+        // Without motion the shape is simply there.
+        progress = still.matches || motionPaused() ? 1 : Math.min(progress + delta / SECONDS, 1);
         const ease = 1 - Math.exp(-delta * 4);
         tilt.x +=
           ((pointer ? lean(pointer.x, width) : Math.sin(time * 0.35) * 0.3) - tilt.x) * ease;
@@ -146,6 +147,8 @@ export function mountMorph(canvas: HTMLCanvasElement, first: Shape): Morph | und
     };
   });
   if (!mounted) return undefined;
+  // Pausing halfway through a change, or before the canvas is on screen, finishes the shape.
+  const unsubscribe = subscribeMotion(mounted.refresh);
 
   return {
     show(shape) {
@@ -153,10 +156,12 @@ export function mountMorph(canvas: HTMLCanvasElement, first: Shape): Morph | und
       from = current();
       shown = shape;
       stale = true;
-      // Without motion the next shape is simply there.
-      progress = still.matches || motionPaused() ? 1 : 0;
+      progress = 0;
       mounted.refresh();
     },
-    dispose: mounted.dispose,
+    dispose() {
+      unsubscribe();
+      mounted.dispose();
+    },
   };
 }
