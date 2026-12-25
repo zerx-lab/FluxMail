@@ -9,12 +9,12 @@ use fluxmail_proto::{
 };
 
 use super::{
-    active, announce_keys, new_key, own_key, own_key_for, renew_key, require_secret, serves,
-    vouched_for,
+    active, announce_keys, keys_for, new_key, own_key, own_key_for, peer_for, renew_key,
+    require_secret, serves, vouched_for,
 };
 use crate::engine::Engine;
 use crate::shared::Shared;
-use crate::{AutocryptPeer, CryptoError, Error, parse};
+use crate::{Abandon, AutocryptPeer, CryptoError, Error, parse};
 
 /// A key whose latest `Autocrypt` header is older than this, measured from
 /// the newest message seen from the peer, may be out of date.
@@ -49,19 +49,15 @@ impl Engine {
                 .is_some_and(|security| security.encrypted),
             None => false,
         };
-        let _serial = self
-            .shared
-            .key_changes
-            .lock()
-            .map_err(|_| Error::Poisoned)?;
         let now = self.shared.clock.now();
         let storage = self.shared.lock()?;
         let row = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
-        let own = storage.keys_for_address(row.address.as_str(), None)?;
+        let own = keys_for(&*storage, row.address.as_str(), None)?;
         let mutual = storage.autocrypt_prefer_encrypt(account)?;
-        // Whether a recipient's certificate is trusted may ask the network.
+        // Whether a recipient's certificate is trusted may ask the network,
+        // so neither the storage nor the key changes are locked for it.
         drop(storage);
         if own_key_for(&self.shared, &own, account, now, |usage| usage.encrypt)?.is_none() {
             return Ok(EncryptionRecommendation::Disable);
@@ -97,8 +93,7 @@ impl Engine {
             let row = storage
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
-            let keys =
-                storage.keys_for_address(row.address.as_str(), Some(CryptoScheme::OpenPgp))?;
+            let keys = keys_for(&*storage, row.address.as_str(), Some(CryptoScheme::OpenPgp))?;
             let prefer_encrypt = storage.autocrypt_prefer_encrypt(account)?;
             drop(storage);
             let key = own_key(&keys, account, now).ok_or_else(|| {
@@ -148,7 +143,7 @@ impl Engine {
             .ok_or_else(|| {
                 CryptoError::Malformed("the message is not an Autocrypt Setup Message".into())
             })?;
-        let data = self.attachment(message, file.part.clone(), None)?;
+        let data = self.attachment(message, file.part.clone(), None, &Abandon::default())?;
         let text = String::from_utf8_lossy(&data.0);
         let armored = armored_message(&text).ok_or_else(|| {
             CryptoError::Malformed("the Setup Message holds no OpenPGP message".into())
@@ -186,7 +181,7 @@ fn recommend(
     own_mutual: bool,
     now: i64,
 ) -> Result<EncryptionRecommendation, Error> {
-    let held = shared.lock()?.keys_for_address(address, None)?;
+    let held = keys_for(&*shared.lock()?, address, None)?;
     let mut chosen = false;
     for key in &held {
         if key.info.origin != KeyOrigin::Autocrypt
@@ -208,7 +203,7 @@ fn recommend(
             None => false,
         })
     };
-    let peer = storage.autocrypt_peer(account, address)?;
+    let peer = peer_for(&*storage, account, address)?;
     if let Some(peer) = &peer
         && usable(peer.key)?
     {
@@ -263,6 +258,7 @@ pub(super) fn gossip_headers(
     for (address, public) in recipients {
         match shared.crypto.autocrypt_header(address, public, false) {
             Ok(value) => {
+                let value = crate::compose::wire_autocrypt(value, address);
                 out.extend_from_slice(b"Autocrypt-Gossip: ");
                 out.extend_from_slice(value.trim().as_bytes());
                 out.extend_from_slice(b"\r\n");
@@ -319,7 +315,7 @@ pub(super) fn learn_gossip(
             continue;
         }
         let mut storage = shared.lock()?;
-        let existing = storage.autocrypt_peer(account, &address)?;
+        let existing = peer_for(&*storage, account, &address)?;
         if existing
             .as_ref()
             .is_some_and(|peer| peer.gossip_key.is_some() && peer.gossip_timestamp >= date)

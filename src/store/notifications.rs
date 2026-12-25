@@ -1,12 +1,16 @@
-//! Errors remain queued until acknowledged. One short-lived move receipt
-//! survives changes of reader, but is superseded by the next successful move.
+//! Errors remain queued until acknowledged, in the order they came, except
+//! that the answer to a command goes before the sync failures nobody asked
+//! about. What is said of an outbox entry holds only while it is there: a
+//! newer failure takes the place of the older, and both go with the entry.
+//! One short-lived move receipt survives changes of reader, but is
+//! superseded by the next successful move.
 //! A finished task says so for a moment over either, the latest one only.
 
 use std::{collections::VecDeque, rc::Rc};
 
 use fluxmail_proto::{
     AccountId, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, Mailbox, MailboxId, MailboxRole,
-    MessageId, MessageSummary,
+    MessageId, MessageSummary, OutboxId,
 };
 use nsh_core::prelude::*;
 
@@ -30,6 +34,10 @@ pub(crate) struct Notice {
     pub(crate) subject: Option<SharedString>,
     pub(crate) message: Message,
     pub(crate) sync_account: Option<AccountId>,
+    /// A sync the app started by itself failed: answers go before it.
+    background_sync: bool,
+    /// The outbox entry that failed.
+    outbox: Option<OutboxId>,
 }
 
 /// One message moved: where from, where to, and the junk marks it had when
@@ -174,16 +182,68 @@ impl Notifications {
         })
     }
 
-    pub(super) fn push(self, title: &'static str, subject: Option<SharedString>, message: Message) {
-        self.enqueue(Notice {
+    fn notice(
+        self,
+        title: &'static str,
+        subject: Option<SharedString>,
+        message: Message,
+    ) -> Notice {
+        Notice {
             id: self.next_id(),
             title,
             subject,
             message,
             sync_account: None,
-        });
+            background_sync: false,
+            outbox: None,
+        }
     }
 
+    /// News from the engine, after everything already waiting.
+    pub(super) fn push(self, title: &'static str, subject: Option<SharedString>, message: Message) {
+        self.enqueue(self.notice(title, subject, message));
+    }
+
+    /// The outbox entry `id` failed. The reason it gave before no longer
+    /// holds, and hands over its place.
+    pub(super) fn push_outbox(
+        self,
+        id: OutboxId,
+        title: &'static str,
+        subject: Option<SharedString>,
+        message: Message,
+    ) {
+        let notice = Rc::new(Notice {
+            outbox: Some(id),
+            ..self.notice(title, subject, message)
+        });
+        self.queue.update(
+            |q| match q.iter_mut().find(|waiting| waiting.outbox == Some(id)) {
+                Some(waiting) => *waiting = notice,
+                None => q.push_back(notice),
+            },
+        );
+    }
+
+    /// Drops what is said of the outbox entries that `gone` holds for.
+    pub(super) fn clear_outbox(self, gone: impl Fn(OutboxId) -> bool) {
+        let clears = |notice: &Rc<Notice>| notice.outbox.is_some_and(&gone);
+        if self.queue.with_untracked(|q| q.iter().any(clears)) {
+            self.queue.update(|q| q.retain(|notice| !clears(notice)));
+        }
+    }
+
+    /// What came of something the person did.
+    pub(super) fn answer(
+        self,
+        title: &'static str,
+        subject: Option<SharedString>,
+        message: Message,
+    ) {
+        self.enqueue_answer(self.notice(title, subject, message));
+    }
+
+    /// A sync of `account` that the app started by itself failed.
     pub(super) fn push_sync(
         self,
         account: AccountId,
@@ -193,11 +253,24 @@ impl Notifications {
     ) {
         self.clear_sync(account);
         self.enqueue(Notice {
-            id: self.next_id(),
-            title,
-            subject,
-            message,
             sync_account: Some(account),
+            background_sync: true,
+            ..self.notice(title, subject, message)
+        });
+    }
+
+    /// A sync or sign-in of `account` that the person asked for failed.
+    pub(super) fn answer_sync(
+        self,
+        account: AccountId,
+        title: &'static str,
+        subject: Option<SharedString>,
+        message: Message,
+    ) {
+        self.clear_sync(account);
+        self.enqueue_answer(Notice {
+            sync_account: Some(account),
+            ..self.notice(title, subject, message)
         });
     }
 
@@ -213,6 +286,16 @@ impl Notifications {
 
     fn enqueue(self, notice: Notice) {
         self.queue.update(|q| q.push_back(Rc::new(notice)));
+    }
+
+    fn enqueue_answer(self, notice: Notice) {
+        self.queue.update(|q| {
+            let at = q
+                .iter()
+                .position(|waiting| waiting.background_sync)
+                .unwrap_or(q.len());
+            q.insert(at, Rc::new(notice));
+        });
     }
 
     /// Keep a draft's actions clear, without delaying errors from saving it.
@@ -288,6 +371,12 @@ impl Notifications {
             self.movement.set(None);
             self.offer.set(Some((self.next_id(), offer)));
         });
+    }
+
+    /// The offer that stands, for [`Self::consume_offer`].
+    pub(crate) fn latest_offer(self) -> Option<u64> {
+        self.offer
+            .with_untracked(|offer| offer.as_ref().map(|(id, _)| *id))
     }
 
     /// The offer the main window shows (tracked).

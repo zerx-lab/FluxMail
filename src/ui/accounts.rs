@@ -1,6 +1,8 @@
 //! Desktop mailbox inspector and account-scoped recovery controls.
 
-use fluxmail_proto::{AccountId, SyncState};
+use std::rc::Rc;
+
+use fluxmail_proto::{AccountId, Auth, SyncState};
 use nsh_base::{text_view, theme};
 use nsh_core::prelude::*;
 
@@ -8,7 +10,10 @@ use super::{
     ButtonSize, Icon, IconSize, Variant, icon, provider_badge, sized_icon_label_button,
     tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE, surface_radius},
 };
-use crate::{i18n::tr, store::Store};
+use crate::{
+    i18n::tr,
+    store::{SignInStep, Store},
+};
 
 pub(crate) fn inspector(
     sidebar: impl IntoElement,
@@ -195,6 +200,16 @@ pub(crate) fn error_mark() -> impl IntoElement {
     icon(Icon::CircleAlert, IconSize::Md).text_color(move || theme().destructive)
 }
 
+/// The key of the action that gives an account with `auth` a new password or
+/// token; `None` for one that signs in without either.
+pub(crate) fn credential_label(auth: &Auth) -> Option<&'static str> {
+    match auth {
+        Auth::Password => Some("accounts.auth.password_action"),
+        Auth::Token => Some("accounts.auth.token_action"),
+        _ => None,
+    }
+}
+
 /// Leads to where the account gets a new password or token.
 pub(crate) fn credential_button(
     label: &'static str,
@@ -207,9 +222,28 @@ pub(crate) fn credential_button(
 }
 
 /// Retries the sync, and signs in again in the browser. While the browser is
-/// waited for, the same button opens its page once more.
-pub(crate) fn recovery_actions(store: Store, id: AccountId, retry: bool) -> impl IntoElement {
+/// waited for, the same button opens its page once more. A device code has
+/// its own ways on, in the sign-in's panel: where that is not beside these
+/// actions, `open_panel` leads to it.
+pub(crate) fn recovery_actions(
+    store: Store,
+    id: AccountId,
+    retry: bool,
+    open_panel: Option<Rc<dyn Fn()>>,
+) -> impl IntoElement {
     let waiting = move || store.authorizing(id);
+    let in_browser = computed(move || {
+        matches!(
+            store.sign_in_step(id),
+            None | Some(SignInStep::Browser { .. })
+        )
+    });
+    let with_code = computed(move || {
+        matches!(
+            store.sign_in_step(id),
+            Some(SignInStep::DeviceCode { .. } | SignInStep::CodeExpired)
+        )
+    });
     view()
         .flex_row()
         .flex_wrap()
@@ -227,7 +261,7 @@ pub(crate) fn recovery_actions(store: Store, id: AccountId, retry: bool) -> impl
             .on_press(move || store.retry_sync(id))
         }))
         .child(when(
-            move || store.uses_oauth(id),
+            move || store.uses_oauth(id) && !with_code.get(),
             move || {
                 sized_icon_label_button(
                     if retry {
@@ -248,15 +282,31 @@ pub(crate) fn recovery_actions(store: Store, id: AccountId, retry: bool) -> impl
                 .on_press(move || store.reauthorize(id))
             },
         ))
+        .child(open_panel.map(|open_panel| {
+            when(
+                move || with_code.get(),
+                move || {
+                    let open_panel = Rc::clone(&open_panel);
+                    sized_icon_label_button(
+                        Variant::Outline,
+                        ButtonSize::Sm,
+                        Icon::SignIn,
+                        tr("accounts.auth.action"),
+                    )
+                    .on_press(move || open_panel())
+                },
+            )
+        }))
         .child(dynamic(move || {
             let SyncState::Failed(failure) = store.account_sync(id)?.state else {
                 return None;
             };
             super::certificate_button(store, &store.sync_message(id, &failure))
         }))
-        .child(when(waiting, || {
-            super::caption(tr("accounts.auth.waiting"))
-        }))
+        .child(when(
+            move || waiting() && in_browser.get(),
+            || super::caption(tr("accounts.auth.waiting")),
+        ))
 }
 
 pub(crate) fn signature_preview(

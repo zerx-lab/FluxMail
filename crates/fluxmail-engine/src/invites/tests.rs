@@ -252,7 +252,9 @@ fn request(sequence: u32, stamp: i64, attendees: &[Participant]) -> Invitation {
         status: Some(EventStatus::Confirmed),
         comment: None,
         organizer: Some(organizer()),
+        sent_by: None,
         attendees: attendees.to_vec(),
+        exceptions: Vec::new(),
         state: InvitationState::default(),
     }
 }
@@ -270,11 +272,18 @@ fn reply(sequence: u32, stamp: i64, address: &str, status: ParticipationStatus) 
 
 const ACCOUNT: AccountId = AccountId::new(1);
 
+const GRACE: &str = "grace@example.org";
+
 /// Feeds `messages` in order the way reading them does, returning the record.
+/// Answers come from who gives them, everything else from the organizer.
 fn feed(messages: &[Invitation]) -> Option<InvitationRecord> {
     let mut held: Option<InvitationRecord> = None;
     for message in messages {
-        if let Some(changed) = track(ACCOUNT, held.as_ref(), message) {
+        let from = match message.method {
+            InvitationMethod::Reply => message.attendees[0].address.as_str(),
+            _ => GRACE,
+        };
+        if let Some(changed) = track(ACCOUNT, held.as_ref(), None, message, &Mailed::by(from)) {
             held = Some(changed);
         }
     }
@@ -324,7 +333,8 @@ fn a_higher_sequence_replaces_the_event_and_a_lower_one_changes_nothing() {
     let mut answered = record.clone();
     answered.response = Some(InvitationResponse::Accepted);
     let update = request(1, 30, &[ada.clone(), bob.clone()]);
-    let replaced = track(ACCOUNT, Some(&answered), &update).unwrap();
+    let grace = Mailed::by(GRACE);
+    let replaced = track(ACCOUNT, Some(&answered), None, &update, &grace).unwrap();
     assert_eq!(replaced.sequence, 1);
     assert_eq!(replaced.response, None);
     assert_eq!(
@@ -334,7 +344,13 @@ fn a_higher_sequence_replaces_the_event_and_a_lower_one_changes_nothing() {
 
     // A lower one, read later, is out of date and leaves the record alone.
     assert_eq!(
-        track(ACCOUNT, Some(&replaced), &request(0, 10, &[ada])),
+        track(
+            ACCOUNT,
+            Some(&replaced),
+            None,
+            &request(0, 10, &[ada]),
+            &grace
+        ),
         None
     );
     let mut stale = request(0, 10, &[bob]);
@@ -342,6 +358,30 @@ fn a_higher_sequence_replaces_the_event_and_a_lower_one_changes_nothing() {
     assert!(stale.state.superseded);
     assert!(!stale.state.cancelled);
     assert_eq!(stale.state.response, None);
+}
+
+#[test]
+fn a_record_without_an_organizer_takes_the_update_of_who_organizes_the_event() {
+    let ada = person("ada@example.com", None);
+    let old = InvitationRecord {
+        organizer: None,
+        sender: None,
+        stamp: None,
+        ..feed(&[request(1, 10, std::slice::from_ref(&ada))]).unwrap()
+    };
+    let update = request(2, 30, &[ada]);
+    let eve = Mailed::by("eve@example.net");
+    let posing = Mailed {
+        reply_to: vec![GRACE.to_owned()],
+        ..eve.clone()
+    };
+    for other in [eve, posing] {
+        assert_eq!(track(ACCOUNT, Some(&old), None, &update, &other), None);
+        assert!(refuses(Some(&old), None, &update, &other));
+    }
+    let updated = track(ACCOUNT, Some(&old), None, &update, &Mailed::by(GRACE)).unwrap();
+    assert_eq!(updated.sequence, 2);
+    assert_eq!(updated.organizer.as_deref(), Some(GRACE));
 }
 
 #[test]
@@ -442,6 +482,7 @@ fn the_overlay_shows_the_answers_and_the_persons_response_on_the_current_version
     let answered = answered(
         ACCOUNT,
         Some(record.clone()),
+        None,
         &message,
         "ada@example.com",
         InvitationResponse::Tentative,
@@ -470,6 +511,7 @@ fn the_overlay_shows_the_answers_and_the_persons_response_on_the_current_version
 fn answered_fresh(message: &Invitation) -> InvitationRecord {
     answered(
         ACCOUNT,
+        None,
         None,
         message,
         "ada@example.com",

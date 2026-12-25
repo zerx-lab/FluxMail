@@ -406,6 +406,23 @@ const PRESETS: &[Preset] = &[
         username: ADDRESS,
         auth: Auth::Password,
     },
+    // NetEase Qiye mail (North China): MX and server hosts from the `bj`
+    // region in https://qiye.163.com/public/js/intro.js, the script of
+    // NetEase's own DNS setup page; ports from
+    // https://qiye.163.com/help/client-profile-en.html.
+    Preset {
+        domains: &[],
+        mx: &[
+            "qiye163mx01.mxmail.netease.com",
+            "qiye163mx02.mxmail.netease.com",
+        ],
+        access: imap(
+            Server::new("imap.qiye.163.com", 993, Tls),
+            Server::new("smtp.qiye.163.com", 465, Tls),
+        ),
+        username: ADDRESS,
+        auth: Auth::Password,
+    },
 ];
 
 /// Documented CardDAV servers of providers with a known domain list. A
@@ -773,6 +790,18 @@ mod tests {
             &["hzmx01.mxmail.netease.com", "hzmx02.mxmail.netease.com"],
             "imaphz.qiye.163.com",
             "smtphz.qiye.163.com",
+        );
+    }
+
+    #[test]
+    fn netease_qiye_north_china_mx_maps_to_its_own_servers() {
+        assert_hosted_password(
+            &[
+                "qiye163mx01.mxmail.netease.com",
+                "qiye163mx02.mxmail.netease.com",
+            ],
+            "imap.qiye.163.com",
+            "smtp.qiye.163.com",
         );
     }
 

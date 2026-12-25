@@ -26,7 +26,7 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_engine::{Clock, EngineConfig};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::{TempDir, tempdir};
 
 const GONE: Duration = Duration::from_secs(5);
@@ -237,6 +237,35 @@ fn a_recipient_without_a_key_stops_an_encrypted_message_until_removed() {
     assert!(!sent[0].contains("The secret orbit."));
 }
 
+/// A reopened draft names an international domain in its own script; the key
+/// came with mail, which names it in ASCII.
+#[test]
+fn a_recipient_is_encrypted_to_however_their_domain_is_spelled() {
+    let (dir, account) = seeded();
+    add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
+    add_key(
+        dir.path(),
+        "bob@xn--bcher-kva.example",
+        None,
+        KeyOrigin::Imported,
+    );
+    let mut app = start(dir.path());
+    app.type_text(SUBJECT, "Orbit").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "The secret orbit.").unwrap();
+    app.type_text(TO, "bob@b\u{fc}cher.example").unwrap();
+    app.wait_for("This message can be encrypted").unwrap();
+    // Without a signature: `add_key` keeps no secret part to sign with.
+    app.press(PROTECTION).unwrap();
+    app.press("Encrypt with OpenPGP").unwrap();
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let sent = queued_text(dir.path());
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("BEGIN PGP MESSAGE"));
+}
+
 #[test]
 fn sending_before_the_keys_are_checked_again_never_sends_plaintext() {
     let (dir, account) = seeded();
@@ -429,7 +458,7 @@ fn a_mail_merge_goes_from_template_to_queue_and_one_can_be_canceled() {
         "\u{feff}Email,Name,Shift\r\nada.b@example.org,Ada,\"night,\nlate\"\r\n\r\nnobody,Nobody,day\r\ngrace@example.org,Grace,day\r\n",
     )
     .unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press("role:button[Choose CSV file…]").unwrap();
     app.wait_for("“crew.csv”, rows: 3. Choose the column for each item.")
         .unwrap();
@@ -501,6 +530,33 @@ fn add_old_message(path: &Path, account: AccountId, compose: u64) -> OutboxId {
 }
 
 #[test]
+fn removing_an_outbox_entry_that_finished_meanwhile_does_not_speak_of_accounts() {
+    let (dir, account) = seeded();
+    let id = add_old_message(dir.path(), account, 1);
+    let mut app = start(dir.path());
+    // Its failure is told, and told anew when the account cannot sign in.
+    // Neither is acknowledged: the answer must not wait behind them.
+    app.wait_for("Send failed").unwrap();
+    app.press("role:button[Outbox]").unwrap();
+    app.answer_dialogs_myself();
+    app.press("role:button[Cancel…]").unwrap();
+    app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 1)
+        .unwrap();
+    assert!(storage(dir.path()).delete_outbox(id).unwrap());
+    let confirm = app.screen().dialogs()[0]
+        .buttons
+        .iter()
+        .find(|button| button.text != "Cancel")
+        .unwrap()
+        .text
+        .clone();
+    app.answer_dialog(DialogAnswer::Press(confirm)).unwrap();
+    app.wait_for("This item has already been sent, saved or canceled.")
+        .unwrap();
+    assert!(!app.screen().shows("That account no longer exists."));
+}
+
+#[test]
 fn canceling_a_mail_merge_leaves_the_messages_of_earlier_launches_alone() {
     let (dir, account) = seeded();
     add_template(dir.path());
@@ -554,7 +610,7 @@ fn a_file_chosen_after_pasting_takes_the_place_of_the_pasted_table() {
         "email,name,shift\nada.b@example.org,Ada,night\nlinus@example.org,Linus,late",
     )
     .unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press("role:button[Choose CSV file…]").unwrap();
     app.wait_for("“crew.csv”, rows: 2. Choose the column for each item.")
         .unwrap();
@@ -607,6 +663,108 @@ fn a_mail_merge_stops_at_a_broken_table_and_an_unmatched_placeholder() {
     assert_eq!(queued(dir.path()), 0);
     app.press(MERGE).unwrap();
     app.wait_for("Message 1 of 1").unwrap();
+}
+
+#[test]
+fn a_mail_merge_asks_for_the_placeholders_of_the_template_chosen_last() {
+    const ORDER: &str = "label:Order notice, Order {{order}} for {{name}}";
+    let (dir, _) = seeded();
+    add_template(dir.path());
+    storage(dir.path())
+        .insert_template(
+            "Order notice",
+            &TemplateDraft {
+                identity: None,
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Order {{order}} for {{name}}".to_owned(),
+                text: Some("It is ready.".to_owned()),
+                html: None,
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    let file = dir.path().join("crew.csv");
+    std::fs::write(
+        &file,
+        "email,name,shift,ref\ngrace@example.org,Grace,day,A17",
+    )
+    .unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Choose CSV file…]").unwrap();
+    app.wait_for("label:{{shift}}").unwrap();
+
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(PASTE).unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(ORDER).unwrap();
+    app.press(ORDER).unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for(PASTE).unwrap();
+    app.press(NEXT).unwrap();
+
+    app.wait_for("label:{{order}}").unwrap();
+    assert!(!app.screen().matches("label:{{shift}}").unwrap());
+    let blocked = app.press("role:button[Preview]").unwrap_err();
+    assert!(blocked.contains("is disabled"), "{blocked}");
+    app.press("label:{{order}}").unwrap();
+    app.press("role:menuitemradio[ref (A17)]").unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Order A17 for Grace").unwrap();
+}
+
+/// Turns to the mail and back to the message named "Crew note".
+fn leave_and_return(app: &mut Headless) {
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    app.press("role:tab[Crew note]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+}
+
+#[test]
+fn a_mail_merge_stays_through_a_tab_switch_until_every_message_is_settled() {
+    let (dir, _) = seeded();
+    add_template(dir.path());
+    let mut app = start(dir.path());
+    app.type_text(SUBJECT, "Crew note").unwrap();
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "email,name,shift\nada.b@example.org,Ada,night\ngrace@example.org,Grace,day",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+    app.press("label:Close").unwrap();
+    app.wait_for_gone("Message 1 of 2", GONE).unwrap();
+    leave_and_return(&mut app);
+    app.press(MERGE).unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+
+    app.press(NEXT).unwrap();
+    app.press("role:button[Send 2]").unwrap();
+    let failed = "Waiting: 0. Sent: 0. Failed: 2. Canceled: 0.";
+    let done = "role:button[Done]";
+    app.wait_for(failed).unwrap();
+    app.press(done).unwrap();
+    app.wait_for_gone(done, GONE).unwrap();
+    leave_and_return(&mut app);
+    app.press(MERGE).unwrap();
+    app.wait_for(failed).unwrap();
+    assert!(app.screen().matches("role:button[New merge]").unwrap());
+    app.press("role:button[Cancel unsent messages]").unwrap();
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 0. Canceled: 2.")
+        .unwrap();
+
+    // Nothing is left to follow or to do: the next one starts over.
+    app.press(done).unwrap();
+    app.wait_for_gone(done, GONE).unwrap();
+    app.press(MERGE).unwrap();
+    app.wait_for(TEMPLATE).unwrap();
 }
 
 #[test]

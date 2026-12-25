@@ -3,6 +3,7 @@
 
 use std::{rc::Rc, time::Duration};
 
+use fluxmail_proto::AccountId;
 use nsh_base::{SwipeDirection, theme, toast};
 use nsh_core::prelude::*;
 
@@ -17,7 +18,7 @@ use super::{
 use crate::{
     i18n::tr,
     nav::ensure_nav,
-    store::{MoveReceipt, Notifications, UndoOffer, use_store},
+    store::{MoveReceipt, Notifications, Store, UndoOffer, use_store},
 };
 
 const MAX_WIDTH: Points = px(400.0);
@@ -92,13 +93,38 @@ pub(crate) fn notification_layer(
                                 )
                                 .child(notice.sync_account.and_then(|account| {
                                     let store = use_store();
+                                    // The settings open under a dialog,
+                                    // which would hide them.
+                                    let open_settings = dialog.is_none().then(|| {
+                                        let nav = ensure_nav();
+                                        Rc::new(move || {
+                                            dismiss();
+                                            nav.open_account_settings(account);
+                                        }) as Rc<dyn Fn()>
+                                    });
+                                    if notice.message == crate::store::Message::Unauthenticated
+                                        && let Some(label) = credential_label(store, account)
+                                    {
+                                        return open_settings.map(|open| {
+                                            super::accounts::credential_button(label, move || {
+                                                open();
+                                            })
+                                            .into_element()
+                                        });
+                                    }
                                     let paused =
                                         notice.message == crate::store::Message::RateLimited;
                                     let auth = notice.message
                                         == crate::store::Message::Label("accounts.auth.required")
                                         || notice.title == "accounts.auth.failed";
                                     (!paused).then(move || {
-                                        super::accounts::recovery_actions(store, account, !auth)
+                                        super::accounts::recovery_actions(
+                                            store,
+                                            account,
+                                            !auth,
+                                            open_settings,
+                                        )
+                                        .into_element()
                                     })
                                 }))
                                 .child(
@@ -172,6 +198,13 @@ pub(crate) fn notification_layer(
                 ),
         )
     })
+}
+
+/// The action that gives `account` a new password or token, for a server
+/// that refused the one it has.
+fn credential_label(store: Store, account: AccountId) -> Option<&'static str> {
+    let settings = untracked(|| store.server_settings_account(account))?.settings?;
+    super::accounts::credential_label(&settings.auth())
 }
 
 fn done_feedback(notifications: Notifications, id: u64, done: SharedString) -> impl IntoElement {

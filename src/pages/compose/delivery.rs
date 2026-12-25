@@ -217,8 +217,10 @@ fn protection_items(
     busy: Signal<bool>,
     mark_dirty: impl Fn() + Copy + 'static,
 ) -> Vec<AnyElement> {
+    // Choosing what is already in use counts too: it settles that a message
+    // whose keys could not be checked goes as it is.
     let choose = move |option| {
-        if !busy.get_untracked() && option != protection.get_untracked() {
+        if !busy.get_untracked() {
             protection.set(option);
             mark_dirty();
         }

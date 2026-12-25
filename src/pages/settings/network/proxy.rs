@@ -173,6 +173,7 @@ pub(super) fn section(store: Store, nav: Nav) -> impl IntoElement {
                                     .gap_1()
                                     .child(
                                         ui::text_field("network.proxy.bypass", bypass)
+                                            .code()
                                             .optional()
                                             .multiline()
                                             .disabled(move || task.busy()),

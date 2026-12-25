@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use fluxmail_proto::{Failure, FailureKind};
+use fluxmail_proto::{Event, Failure, FailureKind};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -20,11 +20,12 @@ use tokio::{
         watch,
     },
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
     accounts::{Guidance, Person, Wanted, guidance, servers},
-    ipc::{random_token, unavailable},
+    ipc::{Events, random_token, unavailable},
 };
 
 /// Opens an address in the person's browser.
@@ -42,6 +43,8 @@ pub(crate) struct Progress {
     /// Where the person has to go.
     pub(crate) url: Option<String>,
     pub(crate) outcome: Option<Result<String, String>>,
+    /// When there was an outcome.
+    pub(crate) ended: Option<Instant>,
 }
 
 /// The person at the browser. Its calls block, off the async threads.
@@ -81,8 +84,10 @@ impl Page {
             self.runtime
                 .block_on(form.answer(|chinese| ending(&outcome, chinese)));
         }
-        self.progress
-            .send_modify(|progress| progress.outcome = Some(outcome));
+        self.progress.send_modify(|progress| {
+            progress.outcome = Some(outcome);
+            progress.ended = Some(Instant::now());
+        });
     }
 }
 
@@ -124,10 +129,7 @@ impl Person for Page {
                     form.waiting.push(submission);
                     Ok(secret)
                 }
-                () = cancelled.notified() => Err(Failure::new(
-                    FailureKind::Conflict,
-                    "another setup of this account took over",
-                )),
+                () = cancelled.notified() => Err(called_off()),
                 () = tokio::time::sleep(DEADLINE) => Err(Failure::new(
                     FailureKind::Conflict,
                     "nobody filled in the page",
@@ -135,6 +137,21 @@ impl Person for Page {
             }
         })
     }
+
+    fn event(&mut self, events: &mut Events) -> Result<Option<Event>, Failure> {
+        let cancelled = &self.cancelled;
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = cancelled.notified() => Err(called_off()),
+                event = events.next() => Ok(event),
+            }
+        })
+    }
+}
+
+fn called_off() -> Failure {
+    Failure::new(FailureKind::Conflict, "this setup was called off")
 }
 
 /// What the page asks for.

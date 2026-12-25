@@ -7,7 +7,8 @@
 //!
 //! Between the steps of a round the worker looks at its inbox: a request
 //! somebody waits for is answered at once over the connection the round
-//! uses; other requests are noted and answered when the round is over.
+//! uses, and mail to send leaves at once over connections of its own; other
+//! requests are noted and answered when the round is over.
 
 use std::mem;
 use std::ops::ControlFlow;
@@ -76,7 +77,6 @@ pub(crate) fn run(
         next_poll: None,
         next_inbox_poll: None,
         quota_retry: None,
-        next_outbox: None,
         resend: Resend::default(),
         refiling: senders::Refiling::default(),
         listener: None,
@@ -107,8 +107,6 @@ struct Worker<'a> {
     next_inbox_poll: Option<Instant>,
     /// The earliest time a quota-limited round can resume.
     quota_retry: Option<Instant>,
-    /// When the outbox next needs processing or reconciliation.
-    next_outbox: Option<Instant>,
     /// The next attempt at the queued operations the server put off.
     resend: Resend,
     /// The blocked mail that is yet to reach the junk folder.
@@ -128,6 +126,17 @@ struct Pending {
     /// mailboxes to bypass `STATUS` short-circuiting.
     force_check: bool,
     push: bool,
+    /// The outbox has something to do now.
+    outbox: bool,
+    /// When the outbox next needs processing or reconciliation.
+    next_outbox: Option<Instant>,
+    /// The next attempt at the mail whose server could not be reached.
+    outbox_retry: Resend,
+    /// An outbox entry waits for the queued operations to be replayed: a
+    /// full round does that, then drains the outbox.
+    replay_first: bool,
+    /// The address books are free again for the sync that found them in use.
+    contacts: bool,
     reschedule: bool,
     mailboxes: Vec<MailboxId>,
     /// Requests a lost connection left unanswered.
@@ -137,13 +146,26 @@ struct Pending {
     end: Option<End>,
 }
 
-/// Waiting to send again the operations a server put off (a temporary
-/// failure) in a round that was otherwise complete.
+/// Waiting to try again what an attempt that was otherwise complete left
+/// behind: the operations a server put off (a temporary failure), or the
+/// mail whose server could not be reached.
 #[derive(Default)]
 struct Resend {
-    /// The rounds in a row that left some behind.
+    /// The attempts in a row that left some behind.
     rounds: u32,
     at: Option<Instant>,
+}
+
+impl Resend {
+    /// Schedules the next attempt, after a wait that grows with each and is
+    /// at least what the server `asked` for. Returns the wait.
+    fn later(&mut self, ctx: &Ctx<'_>, asked: Option<Duration>) -> Duration {
+        self.rounds = self.rounds.saturating_add(1);
+        let seed = retry::seed(ctx.account, self.rounds, ctx.shared.clock.now());
+        let wait = retry::delay(&ctx.shared.options, self.rounds, asked, seed);
+        self.at = after(wait);
+        wait
+    }
 }
 
 /// What ends the worker's current work.
@@ -164,11 +186,13 @@ impl Pending {
                 self.force_check = true;
             }
             Control::PushFlags => self.push = true,
+            Control::Outbox => self.outbox = true,
             Control::SyncMailbox(mailbox) => {
                 if !self.mailboxes.contains(&mailbox) {
                     self.mailboxes.push(mailbox);
                 }
             }
+            Control::SyncContacts => self.contacts = true,
             Control::Reschedule => self.reschedule = true,
             Control::Reconnect => {
                 self.end.get_or_insert(End::Reconnect);
@@ -179,9 +203,20 @@ impl Pending {
         None
     }
 
-    /// Whether the notes ask for a round or an end.
+    /// Whether the notes ask for a round, a look at the outbox or an end.
     fn has_work(&self) -> bool {
-        self.sync || self.push || !self.mailboxes.is_empty() || self.end.is_some()
+        self.sync
+            || self.push
+            || self.replay_first
+            || !self.mailboxes.is_empty()
+            || self.end.is_some()
+            || self.outbox_due()
+    }
+
+    /// Whether the outbox was asked for, or one of its deadlines passed.
+    fn outbox_due(&self) -> bool {
+        let deadline = self.next_outbox.into_iter().chain(self.outbox_retry.at);
+        self.outbox || deadline.min().is_some_and(|due| now() >= due)
     }
 
     /// The round the notes ask for, if any. A worker whose last round
@@ -190,9 +225,10 @@ impl Pending {
     /// `flag_check` tells whether a full round is due to check flags.
     fn take_scope(&mut self, failed: bool, flag_check: impl FnOnce() -> bool) -> Option<Scope> {
         let partial = self.push || !self.mailboxes.is_empty();
-        if self.sync || (failed && partial) {
+        if self.sync || self.replay_first || (failed && partial) {
             let forced = mem::take(&mut self.force_check);
             self.sync = false;
+            self.replay_first = false;
             self.push = false;
             self.mailboxes.clear();
             return Some(Scope::Full {
@@ -219,16 +255,17 @@ impl Worker<'_> {
             if self.signals.is_stopped() {
                 break;
             }
+            // Mail to send waits for no round, nor for the end of a quota
+            // wait of the sync.
+            if self.pending.outbox_due() {
+                if drain_outbox(&self.ctx, self.inbox, &mut self.pending, Turn::Ahead) {
+                    self.serve_deferred();
+                }
+                continue;
+            }
             let now = now();
             let quota_wait = self.quota_retry.is_some_and(|ready| now < ready);
-            if quota_wait {
-                if self.next_outbox.is_some_and(|ready| now >= ready) {
-                    if self.drain_outbox() {
-                        self.serve_deferred();
-                    }
-                    continue;
-                }
-            } else {
+            if !quota_wait {
                 if self.quota_retry.take().is_some() {
                     self.pending.sync = true;
                 }
@@ -243,6 +280,9 @@ impl Worker<'_> {
                     continue;
                 }
             }
+            if self.pending.contacts {
+                self.sync_contacts();
+            }
             if mem::take(&mut self.pending.reschedule)
                 && !self.failed
                 && self.quota_retry.is_none()
@@ -254,7 +294,8 @@ impl Worker<'_> {
                 .next_poll
                 .into_iter()
                 .chain(self.next_inbox_poll)
-                .chain(self.next_outbox)
+                .chain(self.pending.next_outbox)
+                .chain(self.pending.outbox_retry.at)
                 .chain(self.resend.at)
                 .min();
             match wait(self.inbox, deadline) {
@@ -277,17 +318,16 @@ impl Worker<'_> {
         }
     }
 
-    /// Handles a wake deadline: triggers a full round when `next_poll` or
-    /// `next_outbox` is due, else queues a lightweight inbox-only check.
+    /// Handles a wake deadline: triggers a full round when `next_poll` is
+    /// due, else queues a lightweight inbox-only check. The outbox's own
+    /// deadline is seen to before the next round.
     fn on_elapsed(&mut self) {
         let current = now();
         if self.resend.at.is_some_and(|due| current >= due) {
             self.resend.at = None;
             self.pending.push = true;
         }
-        let full_due = self.next_poll.is_some_and(|due| current >= due)
-            || self.next_outbox.is_some_and(|due| current >= due);
-        if full_due {
+        if self.next_poll.is_some_and(|due| current >= due) {
             self.pending.sync = true;
             return;
         }
@@ -335,9 +375,9 @@ impl Worker<'_> {
     }
 
     /// Takes in whatever else is waiting, so a burst of requests makes one
-    /// round.
+    /// round. Mail to send goes before what was asked after it.
     fn gather(&mut self) {
-        while self.pending.end.is_none() {
+        while self.pending.end.is_none() && !self.pending.outbox {
             let Ok(control) = self.inbox.try_recv() else {
                 break;
             };
@@ -381,10 +421,7 @@ impl Worker<'_> {
     /// wait that grows with each. Returns when it is due (Unix seconds).
     fn resend_later(&mut self) -> Option<i64> {
         let wall_time = self.shared.clock.now();
-        self.resend.rounds = self.resend.rounds.saturating_add(1);
-        let seed = retry::seed(self.ctx.account, self.resend.rounds, wall_time);
-        let wait = retry::delay(&self.ctx.shared.options, self.resend.rounds, None, seed);
-        self.resend.at = after(wait);
+        let wait = self.resend.later(&self.ctx, None);
         self.resend
             .at
             .map(|_| wall_time.saturating_add(ceil_seconds(wait)))
@@ -423,7 +460,7 @@ impl Worker<'_> {
         if outcome.is_ok() {
             self.refile_blocked();
         }
-        if full && !self.drain_outbox() {
+        if full && !drain_outbox(&self.ctx, self.inbox, &mut self.pending, Turn::AfterReplay) {
             return;
         }
         if self.pending.end.is_some() || self.signals.is_stopped() {
@@ -467,7 +504,8 @@ impl Worker<'_> {
                     self.prefetch();
                 }
                 self.learn_logos(&arrivals);
-                self.learn_site_icons(&arrivals);
+                // A round of less may have had nothing to connect for.
+                self.learn_site_icons(&arrivals, full);
             }
             Err(error) => {
                 // A failed round may stop before consuming the queued flag push.
@@ -534,37 +572,6 @@ impl Worker<'_> {
                     .set_sync(account, SyncState::Failed(failure), retry_at, self.signals);
             }
         }
-    }
-
-    fn drain_outbox(&mut self) -> bool {
-        let account = self.ctx.account;
-        let drain_started = self.shared.clock.now();
-        let pending = &mut self.pending;
-        let inbox = self.inbox;
-        match outgoing::drain(&self.ctx, || {
-            while pending.end.is_none() {
-                let Ok(control) = inbox.try_recv() else { break };
-                if let Some(job) = pending.note(control) {
-                    pending.requests.push(job);
-                }
-            }
-            pending.end.is_none() && !self.ctx.signals.is_stopped()
-        }) {
-            Ok(changed) => pending.push |= changed,
-            Err(Error::SyncStopped) => {
-                self.next_outbox = None;
-                return false;
-            }
-            Err(error) => log::warn!("account {account}: outbox processing failed: {error}"),
-        }
-        self.next_outbox = match next_outbox_wake(&self.ctx, drain_started) {
-            Ok(deadline) => deadline,
-            Err(error) => {
-                log::warn!("account {account}: cannot read outbox deadlines: {error}");
-                None
-            }
-        };
-        self.pending.end.is_none() && !self.signals.is_stopped()
     }
 
     /// Applies the account's own rules and automatic reply (see
@@ -640,10 +647,12 @@ impl Worker<'_> {
 
     /// Queues the website icons of the domains that sent the mail the
     /// round found, after their logos were learned: a domain with a logo
-    /// needs no icon. A courtesy: a failure is logged.
-    fn learn_site_icons(&self, arrivals: &[MessageId]) {
+    /// needs no icon. Without arrivals too: when the round `reached` its
+    /// server, domains whose sites did not answer before may be due again. A
+    /// courtesy: a failure is logged.
+    fn learn_site_icons(&self, arrivals: &[MessageId], reached: bool) {
         let account = self.ctx.account;
-        if let Err(error) = site_icons::learn_arrivals(self.shared, account, arrivals) {
+        if let Err(error) = site_icons::learn_arrivals(self.shared, account, arrivals, reached) {
             log::warn!("account {account}: cannot queue site icons: {error}");
         }
     }
@@ -683,18 +692,18 @@ impl Worker<'_> {
         }
     }
 
-    /// Syncs the account's address books when it has a server for them: a
-    /// CardDAV server, or a mail server that keeps contacts. The
-    /// mail does not depend on them: a failure is logged and nothing else.
+    /// Starts a sync of the account's address books when it has a server for
+    /// them: a CardDAV server, or a mail server that keeps contacts. The
+    /// mail neither depends on them nor waits for them: a failure is logged
+    /// and nothing else.
     fn sync_contacts(&mut self) {
-        if self.signals.is_stopped() {
+        self.pending.contacts = false;
+        if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
         }
-        if let Err(error) = contacts::sync_account(self.ctx.shared, self.ctx.account) {
-            log::warn!(
-                "account {}: the address books did not sync: {error}",
-                self.ctx.account
-            );
+        let account = self.ctx.account;
+        if let Err(error) = contacts::start_sync(self.shared, account, self.signals) {
+            log::warn!("account {account}: the address books did not sync: {error}");
         }
     }
 
@@ -883,8 +892,11 @@ impl Worker<'_> {
         }
     }
 
-    /// Answers an engine request.
+    /// Answers an engine request, unless nobody wants the answer any more.
     fn serve(&mut self, job: Job) {
+        if job.is_abandoned() {
+            return;
+        }
         let mut result = self.answer(&job.request);
         // `answer` logs in again when the connection it found was lost, and
         // a failed login leaves none: one still here was lost over this
@@ -943,9 +955,90 @@ impl Worker<'_> {
     }
 }
 
-/// What the worker does between the steps of a round: answers the requests
-/// made meanwhile over the round's connection, and notes the others. Breaks
-/// when the worker has to stop or log in again.
+/// When a pass over the outbox runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// By itself or between the steps of a round: operations queued for the
+    /// server may not have been replayed yet.
+    Ahead,
+    /// At the end of a full round, which replayed them.
+    AfterReplay,
+}
+
+/// Attempts what the outbox has to do, again for as long as more is asked of
+/// it meanwhile, and works out its next deadline. Other requests are only
+/// noted, so a pass never starts another one inside itself. `false` when the
+/// worker has to stop or log in again.
+fn drain_outbox(
+    ctx: &Ctx<'_>,
+    inbox: &Receiver<Control>,
+    pending: &mut Pending,
+    mut turn: Turn,
+) -> bool {
+    let account = ctx.account;
+    loop {
+        pending.outbox_retry.at = None;
+        if mem::take(&mut pending.outbox) {
+            // Mail just queued does not wait for the failures before it.
+            pending.outbox_retry.rounds = 0;
+        }
+        ctx.signals.outbox_started();
+        let drain_started = ctx.shared.clock.now();
+        let between = || {
+            while pending.end.is_none() {
+                let Ok(control) = inbox.try_recv() else { break };
+                if let Some(job) = pending.note(control) {
+                    pending.requests.push(job);
+                }
+            }
+            pending.end.is_none() && !ctx.signals.is_stopped()
+        };
+        let drained = match turn {
+            Turn::Ahead => outgoing::drain_ahead(ctx, between),
+            Turn::AfterReplay => outgoing::drain(ctx, between),
+        };
+        match drained {
+            Ok(drained) => {
+                pending.push |= drained.changed;
+                if let Some(asked) = drained.unreachable {
+                    let wait = pending.outbox_retry.later(ctx, Some(asked));
+                    log::info!("account {account}: mail could not leave, retrying in {wait:?}");
+                } else {
+                    pending.outbox_retry = Resend::default();
+                }
+                match turn {
+                    Turn::Ahead => pending.replay_first |= drained.held_back,
+                    Turn::AfterReplay => pending.replay_first = false,
+                }
+            }
+            Err(Error::SyncStopped) => {
+                pending.next_outbox = None;
+                return false;
+            }
+            Err(error) => log::warn!("account {account}: outbox processing failed: {error}"),
+        }
+        pending.next_outbox = match next_outbox_wake(ctx, drain_started) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                log::warn!("account {account}: cannot read outbox deadlines: {error}");
+                None
+            }
+        };
+        if pending.end.is_some() || ctx.signals.is_stopped() {
+            return false;
+        }
+        if !pending.outbox {
+            return true;
+        }
+        // Operations may have been queued since the replay.
+        turn = Turn::Ahead;
+    }
+}
+
+/// What the worker does between the steps of a round: sends what waits in
+/// the outbox, answers the requests made meanwhile over the round's
+/// connection, and notes the others. Breaks when the worker has to stop or
+/// log in again.
 fn interlude(
     ctx: &Ctx<'_>,
     inbox: &Receiver<Control>,
@@ -953,36 +1046,28 @@ fn interlude(
     serve: &mut dyn Serve,
 ) -> ControlFlow<()> {
     while pending.end.is_none() {
+        if pending.outbox_due() {
+            // Those already there wait for a new connection.
+            let waiting = mem::take(&mut pending.requests);
+            let going_on = drain_outbox(ctx, inbox, pending, Turn::Ahead);
+            let mut asked = mem::replace(&mut pending.requests, waiting).into_iter();
+            if !going_on {
+                pending.requests.extend(asked);
+                break;
+            }
+            while let Some(job) = asked.next() {
+                if answer_between(ctx, pending, serve, job).is_break() {
+                    pending.requests.extend(asked);
+                    return ControlFlow::Break(());
+                }
+            }
+            continue;
+        }
         let Ok(control) = inbox.try_recv() else {
             break;
         };
-        let Some(job) = pending.note(control) else {
-            continue;
-        };
-        let result = match stored(ctx, &job.request) {
-            Ok(Some(reply)) => Ok(reply),
-            Ok(None) => serve.serve(ctx, &job.request),
-            Err(error) => Err(error),
-        };
-        if is_rejected(&result) {
-            match authorize::forget_access(ctx) {
-                Ok(true) => {
-                    pending.oauth_request = Some(job);
-                    return ControlFlow::Break(());
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    reply(ctx, job, Err(error));
-                    continue;
-                }
-            }
-        }
-        if is_unreachable(&result) {
-            // The round's next call finds the connection lost and logs in
-            // again; the request waits for that.
-            pending.requests.push(job);
-        } else {
-            reply(ctx, job, result);
+        if let Some(job) = pending.note(control) {
+            answer_between(ctx, pending, serve, job)?;
         }
     }
     if pending.end.is_some() || ctx.signals.is_stopped() {
@@ -990,6 +1075,45 @@ fn interlude(
     } else {
         ControlFlow::Continue(())
     }
+}
+
+/// Answers one request over the round's connection. Breaks when the round's
+/// access token was rejected and it has to log in again.
+fn answer_between(
+    ctx: &Ctx<'_>,
+    pending: &mut Pending,
+    serve: &mut dyn Serve,
+    job: Job,
+) -> ControlFlow<()> {
+    if job.is_abandoned() {
+        return ControlFlow::Continue(());
+    }
+    let result = match stored(ctx, &job.request) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => serve.serve(ctx, &job.request),
+        Err(error) => Err(error),
+    };
+    if is_rejected(&result) {
+        match authorize::forget_access(ctx) {
+            Ok(true) => {
+                pending.oauth_request = Some(job);
+                return ControlFlow::Break(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                reply(ctx, job, Err(error));
+                return ControlFlow::Continue(());
+            }
+        }
+    }
+    if is_unreachable(&result) {
+        // The round's next call finds the connection lost and logs in
+        // again; the request waits for that.
+        pending.requests.push(job);
+    } else {
+        reply(ctx, job, result);
+    }
+    ControlFlow::Continue(())
 }
 
 fn reply(ctx: &Ctx<'_>, job: Job, result: Result<Reply, Error>) {

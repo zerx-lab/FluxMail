@@ -10,7 +10,7 @@ use std::{rc::Rc, sync::Arc};
 
 use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
-    AccessibilityValue,
+    AccessibilityValue, EllipsizeMode,
     element::{NavPage, os},
     platform::Os,
     prelude::*,
@@ -19,13 +19,16 @@ use nsh_core::{
 use super::{
     appearance::{content_surface, sidebar_surface},
     button::{ButtonSize, icon_button},
+    columns::clear_column_sides,
     icon::{Icon, IconSize, icon},
+    layout::clear_sides,
     menu::{context_menu, menu_trigger, trailing_menu},
     motion::settle,
     phone::{bar_button, bar_title, foot_room, in_phone_shell, native_bars, place_title, top_bar},
     tokens::{
         GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, sidebar_row_height,
     },
+    tooltip::tip,
 };
 use crate::store::{Preferences, use_preferences};
 /// What a column holds, which decides its surface.
@@ -168,10 +171,13 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
                     }
                 })
             });
-            return view()
-                .flex_1()
-                .min_h(px(0.0))
-                .test_id(surface.test_id())
+            let column = view().flex_1().min_h(px(0.0)).test_id(surface.test_id());
+            let column = match surface {
+                // The drawer reaches only the screen's left side.
+                PaneSurface::Sidebar => column.pl_safe_area(),
+                PaneSurface::Mailbox | PaneSurface::Reader => clear_sides(column),
+            };
+            return column
                 // iOS's drawer is glass, which a fill would hide.
                 .when(
                     surface != PaneSurface::Sidebar || !native_bars(),
@@ -223,7 +229,8 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             .min_h(px(0.0))
             .child(view().flex_1().min_h(px(0.0)).child(content))
             .child(footer);
-        let column = paint(surface, view().flex_1().min_h(px(0.0)))
+        let column = clear_column_sides(surface, view().flex_1().min_h(px(0.0)));
+        let column = paint(surface, column)
             .child(header)
             .child(body)
             .into_element();
@@ -332,6 +339,7 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
                 .child(
                     text(title)
                         .min_w(px(0.0))
+                        .flex_shrink(1.0)
                         .truncate()
                         .role(AccessibilityRole::Header)
                         .text_lg()
@@ -442,6 +450,26 @@ pub(crate) fn sidebar_row_with_leading(
     label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
+    labeled_row(leading, text(label).truncate(), selected)
+}
+
+/// A sidebar row named by a folder's `path` (tracked). A path too long for
+/// the row loses its middle, as its end tells sibling folders apart; the
+/// tooltip has it whole.
+pub(crate) fn sidebar_path_row(
+    leading: impl IntoElement,
+    path: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let label = text(path).truncate().text_overflow(EllipsizeMode::Middle);
+    labeled_row(leading, label, selected).tooltip(tip(path, Placement::Right))
+}
+
+fn labeled_row(
+    leading: impl IntoElement,
+    label: Text,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
     let reduced = reduce_motion();
     let row = sidebar_layout(button())
         .selected(selected)
@@ -459,19 +487,13 @@ pub(crate) fn sidebar_row_with_leading(
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
     settle(row, reduced)
         .child(leading)
-        .child(
-            text(label)
-                .flex_1()
-                .truncate()
-                .text_sm()
-                .text_color(move || {
-                    if selected() {
-                        theme().sidebar_accent_foreground
-                    } else {
-                        theme().sidebar_foreground
-                    }
-                }),
-        )
+        .child(label.flex_1().text_sm().text_color(move || {
+            if selected() {
+                theme().sidebar_accent_foreground
+            } else {
+                theme().sidebar_foreground
+            }
+        }))
 }
 
 /// The free width at a row's end that [`sidebar_row_with_menu`] needs where
@@ -587,4 +609,54 @@ pub(crate) fn disclosure_chevron(open: impl Fn() -> bool + 'static) -> impl Into
     settle(icon(Icon::ChevronRight, IconSize::Sm), reduce_motion())
         .rotate(move || deg(if open() { 90.0 } else { 0.0 }))
         .text_color(move || theme().muted_foreground)
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{Size, element::desktop::window as app_window, platform::Idiom};
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    #[component]
+    fn HeaderFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let badge = view()
+                .test_id("badge")
+                .child(count_badge(Rc::new(|| 12)))
+                .into_element();
+            view()
+                .w(px(320.0))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(header_titles(Some(|| "m".repeat(60)), None, Some(badge)))
+                .child(view().test_id("actions").flex_shrink(0.0).size(px(120.0)))
+        })
+    }
+
+    #[test]
+    fn a_long_title_leaves_its_badge_clear_of_the_actions() {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(600.0)),
+            ..EngineConfig::new(Root::of::<HeaderFixture>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("id:badge").unwrap();
+
+        let edges = |selector: &str| {
+            let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+            (bounds.origin.x.0, bounds.origin.x.0 + bounds.size.width.0)
+        };
+        let (_, title_end) = edges("role:header");
+        let (badge_start, badge_end) = edges("id:badge");
+        let (actions_start, actions_end) = edges("id:actions");
+        assert!(title_end <= badge_start, "{title_end} {badge_start}");
+        assert!(badge_end - badge_start >= 18.0);
+        assert!(badge_end <= actions_start, "{badge_end} {actions_start}");
+        assert!(actions_end <= 320.5, "{actions_end}");
+    }
 }

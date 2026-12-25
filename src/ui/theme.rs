@@ -49,6 +49,18 @@ pub(crate) fn folder_swatch(token: &'static str) -> Option<AdaptiveColor> {
     theme().color(token)
 }
 
+/// A primary control's fill under the pointer, and the accent as text on a
+/// tint of itself. Solid: a translucent fill would take on what is behind
+/// it and lose contrast with its label.
+pub(super) fn primary_hover() -> AdaptiveColor {
+    theme().color("primary-hover").unwrap_or(theme().primary)
+}
+
+/// A primary control's fill while pressed, solid as [`primary_hover`].
+pub(super) fn primary_pressed() -> AdaptiveColor {
+    theme().color("primary-pressed").unwrap_or(theme().primary)
+}
+
 /// A server's folder color is user data. Known presets use their
 /// appearance-aware swatches, and other valid colors use the server value.
 pub(crate) fn folder_glyph(
@@ -110,6 +122,10 @@ fn merge(base: &mut Value, overlay: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::{
+        dynamic_island::{UNDO_HOVER, UNDO_PRESSED},
+        tokens::TRACK_OPACITY,
+    };
 
     const PALETTES: [Palette; 4] = [
         Palette::Neutral,
@@ -146,5 +162,139 @@ mod tests {
             .map(|palette| format!("{:?}", app_theme(*palette).primary))
             .collect();
         assert_eq!(distinct.len(), PALETTES.len());
+    }
+
+    /// WCAG 2's contrast ratio of two opaque colors.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let luminance = |color: Rgba| {
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Every pair as it is drawn: the mark over a surface and the washes
+    /// on it, blended in order.
+    #[test]
+    fn text_and_controls_keep_their_contrast_in_every_palette() {
+        const TEXT: f32 = 4.5;
+        const GRAPHIC: f32 = 3.0;
+
+        for palette in PALETTES {
+            let theme = app_theme(palette);
+            let named = |name: &str| {
+                theme
+                    .color(name)
+                    .unwrap_or_else(|| panic!("{name} is not a color of the theme"))
+            };
+            let primary = theme.primary;
+            let mut pairs: Vec<(&str, f32, AdaptiveColor, Vec<AdaptiveColor>)> = vec![
+                (
+                    "primary label",
+                    TEXT,
+                    theme.primary_foreground,
+                    vec![primary],
+                ),
+                (
+                    "primary label, hovered",
+                    TEXT,
+                    theme.primary_foreground,
+                    vec![named("primary-hover")],
+                ),
+                (
+                    "primary label, pressed",
+                    TEXT,
+                    theme.primary_foreground,
+                    vec![named("primary-pressed")],
+                ),
+                (
+                    "island sent",
+                    TEXT,
+                    named("island-sent-foreground"),
+                    vec![named("island-sent")],
+                ),
+                (
+                    "island placeholder",
+                    TEXT,
+                    named("island-subtle-foreground"),
+                    vec![named("island-field")],
+                ),
+            ];
+            let progress = named("island-progress-foreground");
+            for wash in [0.0, UNDO_HOVER, UNDO_PRESSED] {
+                pairs.push((
+                    "island progress and Undo",
+                    TEXT,
+                    progress,
+                    vec![named("island-progress"), progress.opacity(wash)],
+                ));
+            }
+            for wash in [0.10, 0.14, 0.18] {
+                pairs.push((
+                    "star on a selected row",
+                    GRAPHIC,
+                    named("star"),
+                    vec![theme.card, primary.opacity(wash)],
+                ));
+            }
+            for surface in [theme.card, theme.background] {
+                pairs.push((
+                    "active phone filter",
+                    TEXT,
+                    named("primary-hover"),
+                    vec![surface, primary.opacity(0.12)],
+                ));
+                pairs.push((
+                    "copied",
+                    TEXT,
+                    named("success"),
+                    vec![surface, named("success").opacity(0.10)],
+                ));
+            }
+            let track = theme.muted_foreground.opacity(TRACK_OPACITY);
+            for surface in [theme.card, theme.background, theme.sidebar, theme.popover] {
+                pairs.push((
+                    "switch track and slider rail",
+                    GRAPHIC,
+                    track,
+                    vec![surface],
+                ));
+            }
+            pairs.push((
+                "thumb of a switch that is off",
+                GRAPHIC,
+                theme.card,
+                vec![theme.card, track],
+            ));
+
+            for appearance in ["light", "dark"] {
+                let pick = |color: AdaptiveColor| {
+                    if appearance == "dark" {
+                        color.dark
+                    } else {
+                        color.light
+                    }
+                };
+                for (name, least, mark, layers) in &pairs {
+                    let under = layers
+                        .iter()
+                        .map(|layer| Rgba::from(pick(*layer)))
+                        .reduce(|under, layer| under.blend(layer))
+                        .unwrap();
+                    let ratio = contrast(under.blend(pick(*mark).into()), under);
+                    assert!(
+                        ratio >= *least,
+                        "{palette:?} {appearance}, {name}: {ratio:.2} of {least}"
+                    );
+                }
+            }
+        }
     }
 }

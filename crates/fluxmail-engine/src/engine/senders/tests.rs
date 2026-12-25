@@ -534,6 +534,7 @@ fn people_in_the_address_book_or_written_to_are_no_strangers() {
                 ..ContactFields::default()
             },
             account: None,
+            group: None,
         })
         .unwrap();
     screen(&rig, true);

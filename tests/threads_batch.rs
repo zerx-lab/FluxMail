@@ -995,17 +995,23 @@ fn a_dialog_left_behind_in_mail_does_not_block_a_message_tab() -> Result<(), Str
     app.press(&format!("id:pane-mailbox >> text:{SECOND}"))?;
     app.wait_for(&format!("role:tab[{SECOND}]"))?;
     app.press("role:tab[Mail] >> nth=0")?;
-    app.press("role:button[New tag]")?;
+    app.press("role:button[Switch to split layout]")?;
+    app.press(&format!("id:pane-mailbox >> text:{FIRST}"))?;
+    app.wait_for("id:reader-main >> text:Results from night one.")?;
+    app.press("id:reader-main >> role:button[View message source]")?;
+    app.wait_for("role:button[Copy source]")?;
     app.press_key("Meta+,")?;
     app.wait_for("role:tab[Accounts]")?;
     app.press(&format!("role:tab[{SECOND}]"))?;
     app.wait_for("Results from night two.")?;
     app.press_key("backspace")?;
     app.wait_for_gone(&format!("role:tab[{SECOND}]"), GONE)?;
-    app.wait_for_gone(SECOND, GONE)?;
+    // The open message still lists it among its sender's mail, which spans
+    // every folder.
+    app.wait_for_gone(&format!("id:pane-mailbox >> text:{SECOND}"), GONE)?;
     // Back in Mail its dialog shows again, and holds the receipt until it
     // closes.
-    app.press("role:button[Cancel]")?;
+    app.press("role:button[Close]")?;
     app.wait_for("Moved to Trash")
 }
 
@@ -1066,10 +1072,15 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     app.wait_for("Unrelated delivery").unwrap();
     app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Remove".to_owned()));
     app.press("id:workbench-body >> role:button[departing@example.org]")
         .unwrap();
+    // The question comes once the engine has said what would be lost.
+    app.answer_dialogs_myself();
     app.press("role:button[Remove departing@example.org]")
+        .unwrap();
+    app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))
         .unwrap();
     app.wait_for_gone(
         "role:button[Remove departing@example.org]",

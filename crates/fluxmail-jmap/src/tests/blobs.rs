@@ -276,6 +276,38 @@ fn appending_the_same_message_again_finds_the_copy_that_is_there() {
 }
 
 #[test]
+fn a_message_the_account_has_elsewhere_is_put_into_the_folder_too() {
+    let fake = Fake::start();
+    let trash = fake.with(|model| {
+        model.config.one_copy = true;
+        model.add_mailbox("Trash", None, Some("trash"))
+    });
+    let mut session = connect(&fake);
+    let first = session
+        .append(&trash, RAW, MessageFlags::default(), None)
+        .unwrap();
+    let second = session
+        .append(&inbox(&fake), RAW, MessageFlags::default(), None)
+        .unwrap();
+    assert_eq!(first, second);
+    fake.with(|model| assert_eq!(model.ids_in("Inbox"), std::slice::from_ref(&first)));
+
+    // One the server does not file is not reported as stored.
+    let archive = fake.with(|model| {
+        model
+            .config
+            .refuse_emails
+            .insert(first.clone(), "forbidden");
+        model.mailbox("Archive")
+    });
+    assert!(
+        session
+            .append(&archive, RAW, MessageFlags::default(), None)
+            .is_err()
+    );
+}
+
+#[test]
 fn a_message_too_large_for_the_server_is_refused_before_uploading() {
     let fake = Fake::start();
     fake.with(|model| model.config.max_upload = 10);

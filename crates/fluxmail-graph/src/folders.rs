@@ -181,8 +181,11 @@ impl GraphSession {
         listed
     }
 
+    /// Creates a folder; returns its id. One of that name that is there
+    /// already is the one asked for: the answer to its creation may have
+    /// been lost.
     pub(crate) fn create_folder(
-        &self,
+        &mut self,
         parent: Option<&str>,
         name: &str,
     ) -> Result<String, RemoteError> {
@@ -194,9 +197,18 @@ impl GraphSession {
         };
         let reply = self
             .http
-            .send_json(Method::POST, &target, &json!({ "displayName": name }))?
-            .ok()?;
-        Ok(reply.json::<Id>()?.id)
+            .send_json(Method::POST, &target, &json!({ "displayName": name }))?;
+        if reply.status == 409 {
+            // Graph also refuses a name that differs only in case, which is
+            // another folder's.
+            return self
+                .list_folders()?
+                .into_iter()
+                .find(|folder| folder.name == name && folder.parent.as_deref() == parent)
+                .map(|folder| folder.id)
+                .ok_or_else(|| reply.error());
+        }
+        Ok(reply.ok()?.json::<Id>()?.id)
     }
 
     /// Renames a folder and moves it under `parent` (`None`: the top), each
@@ -239,12 +251,15 @@ impl GraphSession {
     }
 
     /// Deletes the folder for good; Graph's plain delete would only move it
-    /// to Deleted Items.
+    /// to Deleted Items. One already gone is no failure.
     pub(crate) fn delete_folder(&self, id: &str) -> Result<(), RemoteError> {
         let target = self
             .http
             .under(&format!("/mailFolders/{}/permanentDelete", segment(id)));
-        self.http.send_empty(Method::POST, &target)?.ok()?;
+        let reply = self.http.send_empty(Method::POST, &target)?;
+        if reply.status != 404 {
+            reply.ok()?;
+        }
         Ok(())
     }
 }

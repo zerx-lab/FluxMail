@@ -9,6 +9,15 @@ use crate::parse;
 use crate::{Error, NewOutbox, OutboxPhase};
 
 impl Engine {
+    /// The address `message` names for abuse reports, which is where
+    /// [`report_abuse`](Self::report_abuse) sends one without `to`.
+    pub(in crate::engine) fn abuse_contact(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<String>, Error> {
+        Ok(parse::abuse_contact(&self.message_source(message)?.raw.0))
+    }
+
     /// Queues the report of `message`: to `to`, else to the address the
     /// message's own header fields name for abuse reports. A message that
     /// names none is refused.

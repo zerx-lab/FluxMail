@@ -5,7 +5,7 @@ use async_channel::Receiver;
 use fluxmail_proto::{Command, Event, Query, Response};
 
 use crate::shared::Shared;
-use crate::{EngineOptions, Error, Services};
+use crate::{Abandon, EngineOptions, Error, Services};
 
 pub(crate) mod accounts;
 mod acl;
@@ -18,6 +18,7 @@ pub(crate) mod capabilities;
 pub(crate) mod contacts;
 mod directories;
 mod dkim;
+mod editable;
 mod flags;
 mod folders;
 pub(crate) mod junk;
@@ -83,6 +84,12 @@ impl Engine {
     pub fn new(services: Services, options: EngineOptions) -> Self {
         let shared = Arc::new(Shared::new(services, options));
         network::restore(&shared);
+        if let Err(error) = shared
+            .lock()
+            .and_then(|mut storage| outgoing::name_lost_answers(&mut storage))
+        {
+            log::error!("cannot correct the failures stored in the outbox: {error}");
+        }
         let accounts = shared
             .lock()
             .and_then(|storage| storage.accounts().map_err(Error::from));
@@ -100,6 +107,13 @@ impl Engine {
 
     /// Answers `query`.
     pub fn query(&self, query: Query) -> Result<Response, Error> {
+        self.query_unless(query, &Abandon::default())
+    }
+
+    /// [`query`](Self::query) for a caller that may stop waiting: after
+    /// `abandon` is given up, an attachment whose download has not begun is
+    /// not fetched, and the query fails.
+    pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
             Query::ServerSettings { address } => self
@@ -182,7 +196,7 @@ impl Engine {
                 part,
                 range,
             } => self
-                .attachment(message, part, range)
+                .attachment(message, part, range, abandon)
                 .map(Response::Attachment),
             Query::IndexedAttachment {
                 message,
@@ -197,7 +211,7 @@ impl Engine {
                     Ok(())
                 };
                 check()?;
-                let bytes = self.attachment(message, part, range)?;
+                let bytes = self.attachment(message, part, range, abandon)?;
                 check()?;
                 Ok(Response::IndexedAttachment(bytes))
             }
@@ -283,6 +297,9 @@ impl Engine {
             Query::ReceiptPending { message } => {
                 self.receipt_pending(message).map(Response::ReceiptPending)
             }
+            Query::AbuseContact { message } => {
+                self.abuse_contact(message).map(Response::AbuseContact)
+            }
             Query::CodeExposure { id } => self.code_exposure(id).map(Response::CodeExposure),
             Query::MailboxAcl { account, mailbox } => {
                 self.mailbox_acl(account, mailbox).map(Response::MailboxAcl)
@@ -321,6 +338,9 @@ impl Engine {
             Query::QuotedDraft { request } => {
                 self.quoted_draft(&request).map(Response::QuotedDraft)
             }
+            Query::EditableDraft { source, compose } => self
+                .editable_draft(source, compose)
+                .map(|draft| Response::EditableDraft(Box::new(draft))),
             Query::Keyservers => self.keyservers().map(Response::Keyservers),
             Query::KeyPublications => self.key_publications().map(Response::KeyPublications),
             Query::RemoteContentRules => self
@@ -440,7 +460,11 @@ impl Engine {
                 address,
             } => self.untrust_smime_certificate(&fingerprint, &address),
             Command::AddDirectory(directory) => self.add_directory(directory),
-            Command::AddContact { fields, account } => self.add_contact(fields, account),
+            Command::AddContact {
+                fields,
+                account,
+                group,
+            } => self.add_contact(fields, account, group, None).map(drop),
             Command::UpdateContact { id, fields } => self.update_contact(id, None, fields),
             Command::EditContactChecked { original, fields } => {
                 self.update_contact(original.id, Some(&original), *fields)
@@ -511,12 +535,7 @@ impl Engine {
             Command::FetchThread { thread } => self.fetch_thread(thread),
             Command::SetFlags { messages, change } => self.set_flags(messages, &change),
             Command::MoveMessages { messages, to } => self.move_messages(messages, to),
-            Command::UndoMessageMove {
-                message,
-                from,
-                to,
-                junk_keywords,
-            } => self.undo_message_move(message, from, to, junk_keywords),
+            Command::UndoMessageMoves { moves } => self.undo_message_moves(moves),
             Command::CopyMessages { messages, to } => self.copy_messages(messages, to),
             Command::DeleteMessages {
                 messages,
@@ -571,6 +590,8 @@ impl Engine {
             } => self.send_later(draft, replaces, at, server_hold),
             Command::SaveDraft { draft, replaces } => self.save_draft(draft, replaces),
             Command::CancelOutgoing { id } => self.cancel_outgoing(id),
+            Command::TakeBackOutgoing { id } => self.take_back_outgoing(id),
+            Command::EndUndoWindows => self.end_undo_windows(),
             Command::RetryOutgoing { id } => self.retry_outgoing(id),
             Command::SendReceipt { message } => self.send_receipt(message),
             Command::RespondToInvitation {

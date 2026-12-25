@@ -6,14 +6,7 @@ use nsh_base::ButtonElement;
 use nsh_core::prelude::*;
 
 #[cfg(not(target_arch = "wasm32"))]
-use {
-    nsh_core::{
-        element::{blocking, pick_paths},
-        file_dialog::{FileFilter, OpenDialog},
-        platform::Os,
-    },
-    std::io::Read,
-};
+use {crate::picked_file::PickedFile, nsh_core::file_dialog::FileFilter, std::io::Read};
 
 use super::{Task, dialog_actions, review};
 use crate::{
@@ -420,33 +413,27 @@ fn authority_dialog(
 /// The authorities of a file the person picks; `None` when they pick none.
 #[cfg(not(target_arch = "wasm32"))]
 async fn pick_authorities(store: Store) -> Result<Option<Offered>, Message> {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .title(nsh_core::t!("network.authority.add"))
-            .filter(FileFilter::new(
-                nsh_core::t!("network.authority.format"),
-                ["pem", "crt", "cer", "der"],
-            )),
-    )
-    .await
-    .map_err(Message::Unavailable)?;
-    let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+    let picked = file_dialog()
+        .title(nsh_core::t!("network.authority.add"))
+        .filter(FileFilter::new(
+            nsh_core::t!("network.authority.format"),
+            ["pem", "crt", "cer", "der"],
+        ))
+        .open_file()
+        .await
+        .map_err(Message::Unavailable)?;
+    let Some(path) = picked else {
         return Ok(None);
     };
-    let temporary = matches!(os(), Os::Ios | Os::Android);
-    let data = blocking(move || {
-        let mut data = Vec::new();
-        let result = std::fs::File::open(&path)
-            .and_then(|file| file.take(FILE_LIMIT).read_to_end(&mut data))
-            .map_err(|error| Message::Unavailable(error.to_string()));
-        // Mobile pickers return app-owned copies of the chosen file.
-        if temporary && let Err(error) = std::fs::remove_file(path) {
-            log::warn!("could not remove the certificate picker copy: {error}");
-        }
-        result.map(|_| data)
-    })
-    .await
-    .map_err(|error| Message::Internal(error.to_string()))??;
+    let data = PickedFile::new(path)
+        .read(|path| {
+            let mut data = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(FILE_LIMIT).read_to_end(&mut data))
+                .map_err(|error| Message::Unavailable(error.to_string()))?;
+            Ok::<_, Message>(data)
+        })
+        .await??;
     let pem = pem(data);
     let certificates = store.read_authorities(&pem)?;
     Ok(Some(Offered { pem, certificates }))

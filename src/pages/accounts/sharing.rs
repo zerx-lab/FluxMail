@@ -442,6 +442,7 @@ pub(super) fn sharing_dialog(
         error,
     };
     let guard = Guard::new(error);
+    guard.hold(move || panel.dirty.get(), move || panel.busy.get());
     panel.load();
     panel.load_principals();
     // Escape and the close button step back to the people first.
@@ -501,7 +502,9 @@ fn folder_menu(panel: Panel) -> impl IntoElement {
     };
     let trigger = ui::menu_button(ui::ButtonSize::Md, current, move || {
         nsh_core::t!("accounts.sharing.folder", folder = current())
-    });
+    })
+    // A change under way answers for the folder it was made in.
+    .disabled(move || panel.busy.get());
     let items = untracked(folders)
         .into_iter()
         .filter(|folder| folder.selectable)
@@ -551,6 +554,7 @@ fn people(panel: Panel) -> impl IntoElement {
                             tr("accounts.sharing.add"),
                         )
                         .self_start()
+                        .disabled(move || panel.busy.get())
                         .on_press(move || panel.show(Mode::Pick)),
                     )
             },

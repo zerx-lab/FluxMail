@@ -95,6 +95,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
                     read_only: options.read_only,
                     browse: Arc::new(accounts::open_browser),
                     patience: server::SETUP_PATIENCE,
+                    unheard: server::UNHEARD,
                 },
             );
             tokio::runtime::Builder::new_multi_thread()

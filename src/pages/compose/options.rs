@@ -32,6 +32,15 @@ pub(super) struct DeliveryChoice {
 }
 
 impl DeliveryChoice {
+    /// What was asked for `draft`.
+    pub(super) fn of(draft: &Draft) -> Self {
+        Self {
+            report: draft.dsn.is_some(),
+            require_tls: draft.require_tls,
+            within: draft.deliver_by.map(|deadline| deadline.seconds),
+        }
+    }
+
     pub(super) fn apply(self, draft: &mut Draft) {
         draft.dsn = self.report.then_some(DsnRequest {
             notify: DsnNotify::On {
@@ -71,6 +80,7 @@ pub(super) struct Options<E: 'static> {
     choice: Signal<DeliveryChoice>,
     answer: Signal<Option<(AccountId, Answer)>>,
     asked: Signal<u64>,
+    busy: Signal<bool>,
     edit: E,
 }
 
@@ -80,6 +90,7 @@ impl<E: Fn() + Copy + 'static> Options<E> {
         store: Store,
         sender: Signal<ComposeSender>,
         choice: Signal<DeliveryChoice>,
+        busy: Signal<bool>,
         edit: E,
     ) -> Self {
         let options = Self {
@@ -88,6 +99,7 @@ impl<E: Fn() + Copy + 'static> Options<E> {
             choice,
             answer: signal(None),
             asked: signal(0),
+            busy,
             edit,
         };
         let account = computed(move || sender.with(|sender| sender.account));
@@ -141,6 +153,7 @@ impl<E: Fn() + Copy + 'static> Options<E> {
                         move || choice.with(on),
                         move || self.update(flip),
                     )
+                    .disabled(self.busy)
                 },
             )
             .into_element()
@@ -176,6 +189,7 @@ impl<E: Fn() + Copy + 'static> Options<E> {
                             choice.within = (choice.within != Some(seconds)).then_some(seconds);
                         });
                     })
+                    .disabled(self.busy)
                 },
             )
             .into_element()
@@ -253,6 +267,7 @@ impl<E: Fn() + Copy + 'static> Options<E> {
                                 ButtonSize::Sm,
                                 tr("compose.options.drop"),
                             )
+                            .disabled(self.busy)
                             .on_press(move || {
                                 let kept = untracked(|| {
                                     self.offers(|offered| choice.get().supported(offered))

@@ -4,9 +4,9 @@
 //! What is in it: every account with its server settings, name, identities,
 //! rules and automatic reply, junk filter switch and proxy route; the global
 //! proxy and network options, trusted authorities and pins; the S/MIME trust;
-//! local contacts and the addresses removed from the collected ones; saved
-//! searches; public keys and certificates with their verification; and which
-//! folders announce new mail.
+//! local contacts and contact groups, and the addresses removed from the
+//! collected contacts; saved searches; public keys and certificates with
+//! their verification; and which folders announce new mail.
 //!
 //! What is never in it: a password, an API token or an OAuth grant (the
 //! person enters those again after a restore), a proxy's password, mail. A
@@ -19,24 +19,27 @@
 //! identities as the backup has them. A key is verified when it was in the
 //! backup or is here, and one held without its secret part gets it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_proto::{
     Account, AccountId, Auth, BackupExport, BackupIssue, BackupItem, BackupReason, Bytes,
-    CertificatePin, ContactFields, EmailAddress, Event, Failure, IdentityFields, KeywordHue,
-    MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind, Proxy, ProxyKind, ProxyLogin,
-    ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    CertificatePin, Contact, ContactFields, EmailAddress, Event, Failure, IdentityFields,
+    KeywordHue, MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind, Proxy, ProxyKind,
+    ProxyLogin, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
     RevocationPolicy, Rule, RuleAction, Search, SearchScope, SenderDecision, SenderPolicies,
     ServerSettings, TagId, TrustedCertificate, Vacation, sender_key,
 };
 use serde::{Deserialize, Serialize};
 
-use super::contacts::own_addresses;
+use super::contacts::{normalize, own_addresses};
 use super::{Engine, notify};
 use crate::crypto::{CryptoError, KeyMaterial};
-use crate::{AuthError, AuthErrorKind, Error, SecretSlot, Storage, StorageError, driver};
+use crate::vcard::member_key;
+use crate::{
+    AuthError, AuthErrorKind, Error, SecretSlot, Storage, StorageError, StoredContact, driver,
+};
 
 /// The version of the file layout [`export_backup`](Engine::export_backup)
 /// writes. A restore reads this version and every older one.
@@ -51,7 +54,9 @@ struct Backup {
     #[serde(default)]
     accounts: Vec<AccountBackup>,
     #[serde(default)]
-    contacts: Vec<ContactFields>,
+    contacts: Vec<ContactBackup>,
+    #[serde(default)]
+    contact_groups: Vec<ContactGroupBackup>,
     /// Lowercase addresses removed from the collected contacts.
     #[serde(default)]
     forgotten: Vec<String>,
@@ -104,6 +109,30 @@ struct VacationBackup {
     vacation: Vacation,
     identity: Option<EmailAddress>,
     fcc: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContactBackup {
+    /// What a restore knows the contact by, however it was edited since.
+    /// Older files have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uid: Option<String>,
+    #[serde(flatten)]
+    fields: ContactFields,
+}
+
+/// A contact group kept on this device.
+#[derive(Serialize, Deserialize)]
+struct ContactGroupBackup {
+    name: String,
+    /// The members in the backup, by their place in its `contacts`: here
+    /// they can have other UIDs.
+    #[serde(default)]
+    contacts: Vec<usize>,
+    /// The vCard keys of the others. Those an address book server keeps
+    /// have the same UID on every device and join once they are synced.
+    #[serde(default)]
+    synced: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,6 +227,7 @@ impl Engine {
             format: FORMAT,
             accounts: Vec::with_capacity(accounts.len()),
             contacts: Vec::new(),
+            contact_groups: Vec::new(),
             forgotten: Vec::new(),
             tags: Vec::new(),
             saved_searches: Vec::new(),
@@ -214,16 +244,33 @@ impl Engine {
         }
         {
             let storage = self.shared.lock()?;
-            backup.contacts = storage
-                .contacts(&[])?
-                .into_iter()
-                .filter(|stored| {
-                    stored.link.is_none()
-                        && stored.contact.source.is_none()
-                        && !stored.contact.collected
-                })
-                .map(|stored| stored.contact.fields)
-                .collect();
+            let mut places = HashMap::new();
+            for stored in storage.contacts(&[])? {
+                if is_local(&stored) && !stored.contact.collected {
+                    places.insert(member_key(&stored.contact.uid), backup.contacts.len());
+                    backup.contacts.push(ContactBackup {
+                        uid: Some(stored.contact.uid),
+                        fields: stored.contact.fields,
+                    });
+                }
+            }
+            for stored in storage.contact_groups()? {
+                if !is_local(&stored) {
+                    continue;
+                }
+                let mut group = ContactGroupBackup {
+                    name: stored.contact.fields.name,
+                    contacts: Vec::new(),
+                    synced: Vec::new(),
+                };
+                for key in stored.members.unwrap_or_default() {
+                    match places.get(&key) {
+                        Some(place) => group.contacts.push(*place),
+                        None => group.synced.push(key),
+                    }
+                }
+                backup.contact_groups.push(group);
+            }
             backup.forgotten = storage.forgotten_addresses()?;
             backup.tags = storage
                 .tags()?
@@ -489,7 +536,8 @@ impl Engine {
         for entry in backup.accounts {
             self.restore_account(entry, report)?;
         }
-        self.restore_contacts(backup.contacts, report)?;
+        let members = self.restore_contacts(backup.contacts, report)?;
+        self.restore_contact_groups(backup.contact_groups, &members, &mut report.issues)?;
         let restored_tags = self.restore_tags(backup.tags, &mut report.issues)?;
         for mut saved in backup.saved_searches {
             if let Some(tag) = saved.search.criteria.tag {
@@ -883,37 +931,124 @@ impl Engine {
         Ok(())
     }
 
+    /// Adds the contacts that are not here yet and leaves those that are as
+    /// they are. People share addresses and names, so the same one is the
+    /// saved contact with the same UID, else with the same fields; an older
+    /// file has no UIDs, and there a shared name and address do. A collected
+    /// contact gives way to the saved one. Returns what a group calls each
+    /// contact, `None` for one that could not be restored.
     fn restore_contacts(
         &self,
-        contacts: Vec<ContactFields>,
+        contacts: Vec<ContactBackup>,
         report: &mut RestoreReport,
-    ) -> Result<(), Error> {
-        let mut known: Vec<ContactFields> = self
-            .shared
-            .lock()?
-            .contacts(&[])?
-            .into_iter()
-            .map(|stored| stored.contact.fields)
-            .collect();
-        for fields in contacts {
-            if known.iter().any(|have| same_contact(have, &fields)) {
+    ) -> Result<Vec<Option<String>>, Error> {
+        let (known, mut taken) = {
+            let storage = self.shared.lock()?;
+            let contacts = storage.contacts(&[])?;
+            let taken: HashSet<String> = contacts
+                .iter()
+                .chain(&storage.contact_groups()?)
+                .map(|stored| stored.contact.uid.clone())
+                .collect();
+            let known: Vec<Contact> = contacts
+                .into_iter()
+                .map(|stored| stored.contact)
+                .filter(|contact| !contact.collected)
+                .collect();
+            (known, taken)
+        };
+        let mut keys = Vec::with_capacity(contacts.len());
+        for ContactBackup { uid, fields } in contacts {
+            let uid = uid.filter(|uid| !uid.trim().is_empty());
+            let name = fields.name.clone();
+            // As written, or as an earlier restore stored it.
+            let held = |fields: &ContactFields| {
+                known
+                    .iter()
+                    .find(|contact| uid.as_deref() == Some(contact.uid.as_str()))
+                    .or_else(|| known.iter().find(|contact| contact.fields == *fields))
+                    .or_else(|| {
+                        known
+                            .iter()
+                            .find(|contact| uid.is_none() && same_person(&contact.fields, fields))
+                    })
+                    .map(|contact| member_key(&contact.uid))
+            };
+            if let Some(key) = held(&fields) {
+                keys.push(Some(key));
                 continue;
             }
-            match self.add_contact(fields.clone(), None) {
-                Ok(()) => {
-                    report.contacts = report.contacts.saturating_add(1);
-                    known.push(fields);
+            let added = normalize(fields, true).and_then(|fields| {
+                if let Some(key) = held(&fields) {
+                    return Ok(key);
                 }
+                let free = uid.clone().filter(|uid| taken.insert(uid.clone()));
+                let uid = self.add_contact(fields, None, None, free)?;
+                report.contacts = report.contacts.saturating_add(1);
+                Ok(member_key(&uid))
+            });
+            match added {
+                Ok(key) => keys.push(Some(key)),
                 Err(error) => {
                     let issue = failed(BackupItem::Contact);
-                    let issue = if fields.name.is_empty() {
+                    let issue = if name.is_empty() {
                         issue
                     } else {
-                        issue.named(fields.name)
+                        issue.named(name)
                     };
                     leave_out(&error, &mut report.issues, issue);
+                    keys.push(None);
                 }
             }
+        }
+        Ok(keys)
+    }
+
+    /// Adds the groups, or to a group of the same name that is here the
+    /// members it lacks. `members` is what [`Self::restore_contacts`]
+    /// returned.
+    fn restore_contact_groups(
+        &self,
+        groups: Vec<ContactGroupBackup>,
+        members: &[Option<String>],
+        issues: &mut Vec<BackupIssue>,
+    ) -> Result<(), Error> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mut held: Vec<Contact> = self
+            .shared
+            .lock()?
+            .contact_groups()?
+            .into_iter()
+            .filter(is_local)
+            .map(|stored| stored.contact)
+            .collect();
+        for group in groups {
+            let wanted = group.contacts.len();
+            let mut keys: Vec<String> = group
+                .contacts
+                .into_iter()
+                .filter_map(|place| members.get(place).cloned().flatten())
+                .collect();
+            if keys.len() < wanted {
+                issues.push(
+                    BackupIssue::new(BackupItem::ContactGroup, BackupReason::Incomplete)
+                        .named(&group.name),
+                );
+            }
+            keys.extend(group.synced);
+            // Each group here stands for one of the backup: two of one name
+            // stay two.
+            let here = held
+                .iter()
+                .position(|contact| contact.fields.name == group.name)
+                .map(|at| held.remove(at).id);
+            note(
+                self.restore_contact_group(here, &group.name, keys),
+                issues,
+                failed(BackupItem::ContactGroup).named(&group.name),
+            );
         }
         Ok(())
     }
@@ -1320,17 +1455,19 @@ fn note<T>(
     }
 }
 
-/// Whether the contacts name the same person: a shared address, or for
-/// contacts without any the same name.
-fn same_contact(a: &ContactFields, b: &ContactFields) -> bool {
-    if a.emails.is_empty() || b.emails.is_empty() {
-        return a.emails.is_empty() && b.emails.is_empty() && a.name == b.name;
-    }
-    a.emails.iter().any(|left| {
-        b.emails
-            .iter()
-            .any(|right| left.address.eq_ignore_ascii_case(&right.address))
-    })
+/// Whether the contacts have the same name and share an address.
+fn same_person(a: &ContactFields, b: &ContactFields) -> bool {
+    a.name == b.name
+        && a.emails.iter().any(|left| {
+            b.emails
+                .iter()
+                .any(|right| left.address.eq_ignore_ascii_case(&right.address))
+        })
+}
+
+/// Whether the contact or group is on this device only.
+fn is_local(stored: &StoredContact) -> bool {
+    stored.link.is_none() && stored.contact.source.is_none()
 }
 
 /// A certificate's DER as PEM, which the engine's readers take.

@@ -488,8 +488,9 @@ so mailbox names cannot be exchanged with it",
     }
 
     /// `COPYUID` of an answer: the code of an untagged `OK` (what `MOVE`
-    /// sends) or of the tagged completion (`COPY`).
-    fn copied(answer: &Answer) -> Option<CopyUid> {
+    /// sends) or of the tagged completion (`COPY`), for the `sent` messages
+    /// of the command at most.
+    fn copied(answer: &Answer, sent: usize) -> Option<CopyUid> {
         let from_untagged = answer.untagged.iter().find_map(|line| {
             match response::parse(line) {
                 Some(Response::State(completion)) => completion.code,
@@ -503,7 +504,7 @@ so mailbox names cannot be exchanged with it",
                 from,
                 to,
             }) => {
-                let pairs = pairs(&from, &to);
+                let pairs = pairs(&from, &to, sent);
                 (uid_validity != 0 && !pairs.is_empty()).then_some(CopyUid {
                     uid_validity,
                     pairs,
@@ -513,17 +514,20 @@ so mailbox names cannot be exchanged with it",
         }
     }
 
+    /// Sends `command` for each of `sets`, which name `count` messages.
     fn transfer_uids(
         &mut self,
         command: &str,
         sets: &[String],
+        count: usize,
         to: &str,
     ) -> Result<Option<CopyUid>, RemoteError> {
         let mut mapped: Option<CopyUid> = None;
         let mut conflicting = false;
         for set in sets {
             let answer = self.exec_or_create(&Command::new(command).arg(set).mailbox(to)?, to)?;
-            let Some(mut next) = Self::copied(&answer) else {
+            let known = mapped.as_ref().map_or(0, |mapped| mapped.pairs.len());
+            let Some(mut next) = Self::copied(&answer, count.saturating_sub(known)) else {
                 continue;
             };
             match &mut mapped {
@@ -551,7 +555,7 @@ so mailbox names cannot be exchanged with it",
         }
         let answer = self.exec(&Command::new("UID SEARCH").arg("DELETED"))?;
         let wanted: HashSet<Uid> = uids.iter().copied().collect();
-        if expand(&Self::ranges_of(&answer))
+        if expand(&Self::ranges_of(&answer))?
             .iter()
             .all(|uid| wanted.contains(uid))
         {
@@ -712,7 +716,7 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
         let mut refused = Vec::new();
         for answer in self.exec_all(&commands)? {
             if let Some(Code::Modified(ranges)) = &answer.completion.code {
-                refused.extend(expand(ranges));
+                refused.extend(expand(ranges)?);
             }
         }
         Ok(refused)
@@ -990,6 +994,46 @@ fn quoted_id(id: &str) -> Option<String> {
     (id.is_ascii() && !id.contains(['"', '\\', '\r', '\n'])).then(|| format!("\"<{id}>\""))
 }
 
+/// The searches for the messages that are, or whose headers name, one of
+/// `message_ids`: as many ids in each command as a server must take in one
+/// line. An id that is too long for a command of its own is not searched
+/// for.
+fn thread_searches(message_ids: &[String]) -> Vec<Command<'static>> {
+    let mut commands = Vec::new();
+    let mut keys = String::new();
+    let mut count = 0_usize;
+    // `OR` takes two keys: n keys need n - 1 of them in front.
+    let search = |keys: &str, count: usize| {
+        Command::new("UID SEARCH")
+            .raw(&" OR".repeat(count.saturating_sub(1)))
+            .raw(keys)
+    };
+    for value in message_ids.iter().filter_map(|id| quoted_id(id)) {
+        let fields = ["Message-ID", "References", "In-Reply-To"];
+        let named: String = fields
+            .iter()
+            .map(|field| format!(" HEADER {field} {value}"))
+            .collect();
+        let ors = " OR"
+            .len()
+            .saturating_mul(count.saturating_add(fields.len()));
+        if !keys.is_empty() && keys.len() + named.len() + ors > command::MAX_SET_BYTES {
+            commands.push(search(&keys, count));
+            keys.clear();
+            count = 0;
+        }
+        if named.len() + " OR".len() * fields.len() > command::MAX_SET_BYTES {
+            continue;
+        }
+        keys.push_str(&named);
+        count += fields.len();
+    }
+    if count > 0 {
+        commands.push(search(&keys, count));
+    }
+    commands
+}
+
 impl MailSession for ImapSession {
     fn features(&self) -> SessionFeatures {
         self.features
@@ -1226,7 +1270,7 @@ impl MailSession for ImapSession {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(expand(&self.search_range(&uids)?))
+        expand(&self.search_range(&uids)?)
     }
 
     fn search_message_id(&mut self, message_id: &str) -> Result<Vec<Uid>, RemoteError> {
@@ -1238,26 +1282,20 @@ impl MailSession for ImapSession {
             .arg("Message-ID")
             .arg(&value);
         let answer = self.exec(&command)?;
-        Ok(expand(&Self::ranges_of(&answer)))
+        expand(&Self::ranges_of(&answer))
     }
 
     fn search_thread(&mut self, message_ids: &[String]) -> Result<Vec<Uid>, RemoteError> {
-        let values: Vec<String> = message_ids.iter().filter_map(|id| quoted_id(id)).collect();
-        if values.is_empty() {
+        let commands = thread_searches(message_ids);
+        if commands.is_empty() {
             return Ok(Vec::new());
         }
-        // `OR` takes two keys: n keys need n - 1 of them in front.
-        let mut command = Command::new("UID SEARCH");
-        for _ in 1..values.len().saturating_mul(3) {
-            command = command.arg("OR");
+        let mut found = Vec::new();
+        for answer in self.exec_all(&commands)? {
+            found.extend(expand(&Self::ranges_of(&answer))?);
         }
-        for value in &values {
-            for field in ["Message-ID", "References", "In-Reply-To"] {
-                command = command.arg("HEADER").arg(field).arg(value);
-            }
-        }
-        let answer = self.exec(&command)?;
-        let found = expand(&Self::ranges_of(&answer));
+        found.sort_unstable();
+        found.dedup();
         if found.is_empty() || !self.features.thread {
             return Ok(found);
         }
@@ -1285,7 +1323,7 @@ impl MailSession for ImapSession {
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError> {
         let search = search::command(criteria, self.features, Return::All)?;
         let answer = self.exec(&search.command)?;
-        let found = expand(&Self::ranges_of(&answer));
+        let found = expand(&Self::ranges_of(&answer))?;
         let Some(wanted) = search.attachments else {
             return Ok(found);
         };
@@ -1326,7 +1364,7 @@ impl MailSession for ImapSession {
         if cuttable && self.features.partial && self.features.esearch {
             let search = search::command(criteria, self.features, Return::Newest(count))?;
             let answer = self.exec(&search.command)?;
-            return Ok(Self::window_of(&answer));
+            return Self::window_of(&answer);
         }
         if cuttable && self.features.sort {
             if self.features.esort && self.features.context_sort {
@@ -1334,7 +1372,7 @@ impl MailSession for ImapSession {
                 // `count` newest by date come back.
                 let search = search::command(criteria, self.features, Return::NewestByDate(count))?;
                 let answer = self.exec(&search.command)?;
-                return Ok(Self::window_of(&answer));
+                return Self::window_of(&answer);
             }
             let search = search::command(criteria, self.features, Return::ByDate)?;
             let answer = self.exec(&search.command)?;
@@ -1569,7 +1607,7 @@ impl MailSession for ImapSession {
             else {
                 continue;
             };
-            let mut uids = expand(&data.all);
+            let mut uids = expand(&data.all)?;
             uids.drain(..uids.len().saturating_sub(keep));
             if !uids.is_empty() {
                 hits.push(MailboxHits {
@@ -1607,7 +1645,7 @@ impl MailSession for ImapSession {
             "UID COPY"
         };
         let sets = uid_sets(uids);
-        let moved = self.transfer_uids(command, &sets, to)?;
+        let moved = self.transfer_uids(command, &sets, uids.len(), to)?;
         if !self.features.uid_move {
             // Nothing is deleted unless all copies worked.
             self.delete_marked(&sets)?;
@@ -1616,7 +1654,7 @@ impl MailSession for ImapSession {
     }
 
     fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
-        self.transfer_uids("UID COPY", &uid_sets(uids), to)
+        self.transfer_uids("UID COPY", &uid_sets(uids), uids.len(), to)
     }
 
     fn expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {
@@ -2416,7 +2454,7 @@ impl ImapSession {
             // The server cuts the window itself (RFC 9394).
             let search = search::command(&criteria, self.features, Return::Newest(count))?;
             let answer = self.exec(&search.command)?;
-            Self::window_of(&answer)
+            Self::window_of(&answer)?
         } else {
             let search = search::command(&criteria, self.features, Return::All)?;
             let answer = self.exec(&search.command)?;
@@ -2431,18 +2469,18 @@ impl ImapSession {
 
     /// The uids of the window an `ESEARCH ... PARTIAL` answer holds,
     /// ascending.
-    fn window_of(answer: &Answer) -> Vec<Uid> {
+    fn window_of(answer: &Answer) -> Result<Vec<Uid>, RemoteError> {
         let mut uids = Vec::new();
         for line in &answer.untagged {
             if let Some(Response::Esearch(data)) = response::parse(line)
                 && let Some(window) = data.partial
             {
-                uids.extend(expand(&window));
+                uids.extend(expand(&window)?);
             }
         }
         uids.sort_unstable();
         uids.dedup();
-        uids
+        Ok(uids)
     }
 
     /// The numbers of a `SORT` answer, in the order the server sorted them.

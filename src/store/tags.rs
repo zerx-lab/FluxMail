@@ -48,22 +48,6 @@ impl Store {
         self.send(Command::RemoveTag { id }).await
     }
 
-    /// Remembers the messages a "new tag…" menu is about to tag.
-    pub(crate) fn set_pending_tag_messages(self, messages: Vec<MessageSummary>) {
-        self.pending_tag_messages
-            .set(messages.into_iter().map(|message| message.id).collect());
-    }
-
-    /// Takes the messages a new tag should be put on, once.
-    pub(crate) fn take_pending_tag_messages(self) -> Vec<MessageId> {
-        self.pending_tag_messages.with(|messages| messages.clone())
-    }
-
-    /// Forgets the pending messages when the new tag editor closes.
-    pub(crate) fn clear_pending_tag_messages(self) {
-        self.pending_tag_messages.set(Vec::new());
-    }
-
     /// Puts the newly created tag named `name` on `messages`, as soon as the
     /// engine's tag list carries it.
     pub(crate) fn remember_new_tag(self, name: String, messages: Vec<MessageId>) {

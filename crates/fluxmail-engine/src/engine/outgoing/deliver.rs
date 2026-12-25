@@ -10,7 +10,8 @@ use fluxmail_proto::{
 use super::invitation::remember_sent_invitation;
 use super::relay::{Failed, Relay, Route};
 use super::{
-    MDN_SENT, announce_outbox, cannot_hide_recipients, configured, delivers_copies, finish_cancel,
+    MDN_SENT, announce_outbox, answer_lost, cannot_hide_recipients, configured, delivers_copies,
+    finish_cancel,
 };
 use crate::compose::{self, receipt_note};
 use crate::driver::imap::structure;
@@ -23,7 +24,7 @@ use crate::{
     AuthErrorKind, CatenatePart, CopyState, Envelope, Error, HiddenCopy, Login, MailSession,
     MailboxRecord, MessageUrl, NewMessage, OutboxCopy, OutboxEntry, OutboxPhase, PartEncoding,
     RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession, StoredMailbox, SubmissionStatus,
-    ThreadLinks, TokenPurpose, Uid, UrlAccess, parse,
+    ThreadLinks, TokenPurpose, Uid, UrlAccess, parse, retry,
 };
 
 struct Delivery {
@@ -31,27 +32,120 @@ struct Delivery {
     account: Account,
 }
 
-/// Attempts each eligible entry once. Returns whether sync should replay changes immediately.
-pub(crate) fn drain(ctx: &Ctx<'_>, mut between: impl FnMut() -> bool) -> Result<bool, Error> {
+/// What a pass over the outbox leaves to the sync.
+#[derive(Default)]
+pub(crate) struct Drained {
+    /// Changes were queued that a replay should send at once.
+    pub(crate) changed: bool,
+    /// An entry waits until what is queued for the draft it replaces has
+    /// been replayed.
+    pub(crate) held_back: bool,
+    /// An entry could not reach its server and no deadline of its own says
+    /// when to try again: the least wait a server asked for, if any did.
+    pub(crate) unreachable: Option<Duration>,
+}
+
+/// Attempts each eligible entry once. Call it after the queued operations
+/// were replayed; [`drain_ahead`] runs at any other time.
+pub(crate) fn drain(ctx: &Ctx<'_>, between: impl FnMut() -> bool) -> Result<Drained, Error> {
+    pass(ctx, false, between)
+}
+
+/// [`drain`] without a replay before it: an entry that replaces a draft with
+/// a change still queued (a move, say) is left for a later pass, as the
+/// server knows the draft by its old place until then.
+pub(crate) fn drain_ahead(ctx: &Ctx<'_>, between: impl FnMut() -> bool) -> Result<Drained, Error> {
+    pass(ctx, true, between)
+}
+
+fn pass(ctx: &Ctx<'_>, ahead: bool, mut between: impl FnMut() -> bool) -> Result<Drained, Error> {
     let entries = ctx.lock()?.outbox(Some(ctx.account))?;
-    let mut changed = false;
+    let mut drained = Drained::default();
     // One SMTP session serves the round, and ends with it.
     let mut relay = Relay::default();
     for entry in entries {
         if !between() {
             break;
         }
+        if ahead && is_due(&entry, ctx.shared.clock.now()) && follows_queued_change(ctx, &entry)? {
+            drained.held_back = true;
+            continue;
+        }
         let id = entry.item.id;
         let Some(Delivery { entry, account }) = claim(ctx, id)? else {
             continue;
         };
         match deliver(ctx, &account, &entry, &mut relay) {
-            Ok(delivered) => changed |= delivered,
+            Ok(delivered) => drained.changed |= delivered,
             Err(Error::SyncStopped) => break,
-            Err(error) => mark_failed(ctx, &entry, error)?,
+            Err(error) => {
+                let unreachable = is_unreachable(&error);
+                let asked = retry::requested_by(&error);
+                mark_failed(ctx, &entry, error)?;
+                if unreachable && waits_for_a_pass(ctx, id)? {
+                    let asked = Some(asked.unwrap_or_default());
+                    drained.unreachable = drained.unreachable.max(asked);
+                }
+            }
         }
     }
-    Ok(changed)
+    Ok(drained)
+}
+
+fn is_unreachable(error: &Error) -> bool {
+    match error {
+        Error::Remote(remote) => remote.kind == RemoteErrorKind::Unreachable,
+        Error::Auth(auth) => auth.kind == AuthErrorKind::Unreachable,
+        _ => false,
+    }
+}
+
+/// Whether the next pass tries the entry again, whenever that is: it did not
+/// fail for good, and no hold or check of the server sets a time.
+fn waits_for_a_pass(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool, Error> {
+    let entry = ctx.lock()?.outbox_entry(id)?;
+    Ok(entry.is_some_and(|entry| {
+        !matches!(
+            entry.phase,
+            OutboxPhase::ServerPending { .. } | OutboxPhase::HoldSubmitting { retry: true, .. }
+        ) && is_due(&entry, ctx.shared.clock.now())
+    }))
+}
+
+/// Whether the draft `entry` replaces has a change queued for the server.
+/// Taking a message back touches no draft and never waits.
+fn follows_queued_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool, Error> {
+    let Some(replaces) = entry.replaces else {
+        return Ok(false);
+    };
+    if matches!(entry.phase, OutboxPhase::ServerPending { cancel: true, .. }) {
+        return Ok(false);
+    }
+    let storage = ctx.lock()?;
+    Ok(ops::busy(&*storage, ctx.account)?.contains(&replaces))
+}
+
+/// Whether there is something to do for `entry` at `now`: no hold runs, and
+/// it did not fail for good.
+fn is_due(entry: &OutboxEntry, now: i64) -> bool {
+    match &entry.phase {
+        // Polling does not clear a failed cancellation or exclude a new cancel request.
+        OutboxPhase::ServerPending { until, cancel, .. } => return *cancel || *until <= now,
+        OutboxPhase::LocalHold { until, .. } | OutboxPhase::ServerHeld { until }
+            if *until > now =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+    // One copy that ran into a rate limit holds the others back too.
+    let limited = entry
+        .copies
+        .iter()
+        .any(|copy| matches!(copy.state, CopyState::Held { until, .. } if until > now));
+    let failed = matches!(&entry.item.state, OutboxState::Failed(failure)
+        if !matches!(failure.kind, FailureKind::Unavailable | FailureKind::RateLimited));
+    !limited && !failed
 }
 
 /// Claims work under one lock, against cancellation or explicit retry.
@@ -60,37 +154,13 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     let Some(entry) = storage.outbox_entry(id)? else {
         return Ok(None);
     };
-    let now = ctx.shared.clock.now();
-    match &entry.phase {
-        OutboxPhase::ServerPending { until, cancel, .. } => {
-            if !cancel && *until > now {
-                return Ok(None);
-            }
-            let account = configured(&*storage, entry.item.account)?;
-            // Polling does not clear a failed cancellation or exclude a new cancel request.
-            return Ok(Some(Delivery { entry, account }));
-        }
-        OutboxPhase::LocalHold { until, .. } | OutboxPhase::ServerHeld { until }
-            if *until > now =>
-        {
-            return Ok(None);
-        }
-        _ => {}
-    }
-    // One copy that ran into a rate limit holds the others back too.
-    if entry
-        .copies
-        .iter()
-        .any(|copy| matches!(copy.state, CopyState::Held { until, .. } if until > now))
-    {
-        return Ok(None);
-    }
-    if matches!(&entry.item.state, OutboxState::Failed(failure)
-        if !matches!(failure.kind, FailureKind::Unavailable | FailureKind::RateLimited))
-    {
+    if !is_due(&entry, ctx.shared.clock.now()) {
         return Ok(None);
     }
     let account = configured(&*storage, entry.item.account)?;
+    if matches!(entry.phase, OutboxPhase::ServerPending { .. }) {
+        return Ok(Some(Delivery { entry, account }));
+    }
     let changed = entry.item.state != OutboxState::Working;
     let entry = storage
         .set_outbox_state(id, &OutboxState::Working)?
@@ -117,6 +187,21 @@ enum DeliveryAction<'a> {
     FindCopy(&'a OutboxCopy),
     UnconfirmedCopy,
     UnconfirmedSend,
+}
+
+/// The time of a scheduled send whose handover to the server was put off:
+/// until then the server is asked again to hold it, and it is not sent.
+fn handover_time(entry: &OutboxEntry, now: i64) -> Option<i64> {
+    let put_off = matches!(entry.phase, OutboxPhase::LocalHold { limited: 1.., .. });
+    scheduled_after(entry, now).filter(|_| put_off)
+}
+
+/// The time the person chose for the message, while it is after `now`.
+fn scheduled_after(entry: &OutboxEntry, now: i64) -> Option<i64> {
+    entry
+        .schedule
+        .map(|schedule| schedule.at)
+        .filter(|at| *at > now)
 }
 
 fn delivery_action(phase: &OutboxPhase, sending: bool, smtp: bool) -> DeliveryAction<'_> {
@@ -201,6 +286,11 @@ fn deliver(
         .copies
         .iter()
         .any(|copy| matches!(copy.state, CopyState::Waiting | CopyState::Held { .. }));
+    // The recipients still to go may have been given up: no submission has
+    // recorded what the others were sent.
+    if entry.reached && entry.phase.accepted() {
+        remember_sent_invitation(ctx, entry)?;
+    }
     // The account may have moved to another server since the send.
     if waiting && !delivers_copies(settings) {
         return Err(cannot_hide_recipients());
@@ -212,7 +302,11 @@ fn deliver(
     } else {
         Ok(())
     };
-    let (raw, copy) = match delivery_action(&entry.phase, sending, settings.smtp().is_some()) {
+    let action = match handover_time(entry, ctx.shared.clock.now()) {
+        Some(at) => DeliveryAction::Hold(at),
+        None => delivery_action(&entry.phase, sending, settings.smtp().is_some()),
+    };
+    let (raw, copy) = match action {
         DeliveryAction::Hold(until) => {
             return start_hold(ctx, account, entry, settings, until, relay);
         }
@@ -355,6 +449,8 @@ fn send_copies(
                     }
                     // Put off for this recipient; the others may get theirs.
                     Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred => {
+                        let error = Error::Remote(error);
+                        hold_copy(ctx, entry.item.id, copy, &error)?;
                         deferred = Some(error);
                         false
                     }
@@ -372,7 +468,7 @@ fn send_copies(
         }
     }
     if let Some(error) = deferred {
-        return Err(error.into());
+        return Err(error);
     }
     if missing {
         // Who they are is on the entry, for the sender alone.
@@ -381,14 +477,14 @@ fn send_copies(
     Ok(())
 }
 
-/// Holds `copy` for as long as a rate limit asks; any other `error` leaves it
-/// to the next round.
+/// Holds `copy` for as long as a rate limit or a refusal for now asks; any
+/// other `error` leaves it to the next round.
 fn hold_copy(ctx: &Ctx<'_>, id: OutboxId, copy: &HiddenCopy, error: &Error) -> Result<(), Error> {
     let limited = match copy.state {
         CopyState::Held { limited, .. } => limited.saturating_add(1),
         _ => 1,
     };
-    if let Some(wait) = rate_limit_wait(error, limited) {
+    if let Some(wait) = retry_wait(error, limited) {
         let until = wake_at(ctx.shared.clock.now(), wait);
         ctx.lock()?
             .set_outbox_copy(id, &copy.recipient, &CopyState::Held { until, limited })?;
@@ -861,6 +957,14 @@ fn hold_locally(
     relay: &mut Relay,
 ) -> Result<bool, Error> {
     let mut storage = ctx.lock()?;
+    // The undo window may have been ended while the server was asked.
+    let until = match storage
+        .outbox_entry(entry.item.id)?
+        .map(|current| current.phase)
+    {
+        Some(OutboxPhase::UndoWindow { until: ended }) => until.min(ended),
+        _ => until,
+    };
     let waiting = until > ctx.shared.clock.now();
     let state = waiting.then_some(OutboxState::Queued);
     let phase = if waiting {
@@ -2191,7 +2295,8 @@ fn mark_submitted(
     remember_sent_invitation(ctx, entry)
 }
 
-/// The wait after a rate limit that does not say how long it lasts.
+/// The wait after a rate limit that does not say how long it lasts, and after
+/// the first refusal for now (4xx).
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 
 /// The longest wait that grows by itself; a server may ask for a longer one.
@@ -2206,12 +2311,22 @@ const SILENT_WAIT: Duration = Duration::from_secs(15);
 /// soon it says to come back.
 const SILENT_RATE_LIMITS: u32 = 2;
 
-/// How long to wait after the rate was limited for the `limited`th time in a
-/// row: as long as the server, or the pace kept for its sake, asks, and once
-/// that has not helped at least a time that doubles, since each attempt
-/// uploads the whole message.
-fn rate_limit_wait(error: &Error, limited: u32) -> Option<Duration> {
+/// How long to wait after the server put the message off for the `limited`th
+/// time in a row. After a rate limit: as long as the server, or the pace kept
+/// for its sake, asks, and once that has not helped at least a time that
+/// doubles, since each attempt uploads the whole message. After a refusal for
+/// now, a time that doubles from the start.
+fn retry_wait(error: &Error, limited: u32) -> Option<Duration> {
+    let doubled = |doublings| {
+        RATE_LIMIT_WAIT
+            .saturating_mul(2_u32.saturating_pow(doublings))
+            .min(MAX_RATE_LIMIT_WAIT)
+    };
     match error {
+        Error::Remote(remote) if remote.kind == RemoteErrorKind::Deferred => {
+            let least = doubled(limited.saturating_sub(1));
+            Some(remote.retry_after.map_or(least, |asked| asked.max(least)))
+        }
         Error::Remote(remote)
             if matches!(
                 remote.kind,
@@ -2222,9 +2337,7 @@ fn rate_limit_wait(error: &Error, limited: u32) -> Option<Duration> {
             let Some(doublings) = limited.checked_sub(SILENT_RATE_LIMITS + 1) else {
                 return Some(asked.unwrap_or(RATE_LIMIT_WAIT));
             };
-            let least = RATE_LIMIT_WAIT
-                .saturating_mul(2_u32.saturating_pow(doublings))
-                .min(MAX_RATE_LIMIT_WAIT);
+            let least = doubled(doublings);
             Some(asked.map_or(least, |asked| asked.max(least)))
         }
         _ => None,
@@ -2232,21 +2345,29 @@ fn rate_limit_wait(error: &Error, limited: u32) -> Option<Duration> {
 }
 
 /// The phase that keeps an entry nothing has taken yet here for `wait`: the
-/// worker wakes at its end. A hold that lasts longer is not cut short.
-fn wait_here(phase: &OutboxPhase, now: i64, wait: Duration, limited: u32) -> Option<OutboxPhase> {
-    let held = match phase {
-        OutboxPhase::Ready => now,
-        OutboxPhase::LocalHold { until, .. } | OutboxPhase::UndoWindow { until } => *until,
+/// worker wakes at its end. A hold that lasts longer is not cut short, but
+/// for a message `scheduled` for later: the server is asked again to hold it
+/// after the wait, and it leaves at its time whatever the wait.
+fn wait_here(
+    phase: &OutboxPhase,
+    now: i64,
+    wait: Duration,
+    limited: u32,
+    scheduled: Option<i64>,
+) -> Option<OutboxPhase> {
+    let wake = wake_at(now, wait);
+    let until = match phase {
+        OutboxPhase::Ready => wake,
+        OutboxPhase::LocalHold { until, .. } | OutboxPhase::UndoWindow { until } => {
+            scheduled.map_or(wake.max(*until), |at| wake.min(at))
+        }
         _ => return None,
     };
-    Some(OutboxPhase::LocalHold {
-        until: wake_at(now, wait).max(held),
-        limited,
-    })
+    Some(OutboxPhase::LocalHold { until, limited })
 }
 
-/// The end of `wait`: the next whole second, so that the retry is never early.
-fn wake_at(now: i64, wait: Duration) -> i64 {
+/// The end of `wait`: the next whole second, so that it never ends early.
+pub(super) fn wake_at(now: i64, wait: Duration) -> i64 {
     let seconds = i64::try_from(wait.as_secs())
         .unwrap_or(i64::MAX)
         .saturating_add(1);
@@ -2265,14 +2386,34 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
         CopyState::Held { until, limited } if until > now => Some(limited),
         _ => None,
     });
+    let scheduled = scheduled_after(entry, now);
+    // A hold that ended by the time of a scheduled send counted the refusals
+    // to hold the message, not those to send it.
+    let before_its_time = |until: i64| {
+        scheduled.is_none() && entry.schedule.is_some_and(|schedule| until <= schedule.at)
+    };
     // The claimed entry still has the count: an attempt replaces the hold in
     // the stored one.
     let limited = copy_limited.unwrap_or_else(|| match &entry.phase {
-        OutboxPhase::LocalHold { limited, .. } => limited.saturating_add(1),
+        OutboxPhase::LocalHold { until, limited } if !before_its_time(*until) => {
+            limited.saturating_add(1)
+        }
         _ => 1,
     });
-    let wait = rate_limit_wait(&error, limited);
-    let hold = wait.and_then(|wait| wait_here(&current.phase, now, wait, limited));
+    // A draft put off for now is not held: the next round stores it.
+    let next_round = entry.item.kind != OutboxKind::Send
+        && matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Deferred);
+    let wait = retry_wait(&error, limited).filter(|_| !next_round);
+    let hold = wait.and_then(|wait| wait_here(&current.phase, now, wait, limited, scheduled));
+    // Nothing is late yet: the message stays scheduled.
+    if hold.is_some() && scheduled.is_some() {
+        log::info!(
+            "account {}: the server put off holding a scheduled message: {error}",
+            ctx.account
+        );
+        storage.set_outbox_progress(id, Some(&OutboxState::Queued), hold.as_ref())?;
+        return announce_outbox(&storage);
+    }
     if (hold.is_some() || copy_limited.is_some())
         && limited <= SILENT_RATE_LIMITS
         && wait.is_some_and(|wait| wait <= SILENT_WAIT)
@@ -2290,7 +2431,7 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
         | OutboxPhase::Staged {
             submitting: true, ..
         } => Failure::new(
-            FailureKind::Conflict,
+            FailureKind::Unconfirmed,
             format!("Delivery could not be confirmed. Retrying may send a duplicate. {error}"),
         ),
         OutboxPhase::Appending(Some(OutboxCopy::Imap { .. })) if matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Unreachable) =>
@@ -2305,13 +2446,19 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
             ),
         ),
         _ => {
-            let temporary = matches!(&error,
-                Error::Remote(remote) if matches!(remote.kind, RemoteErrorKind::Unreachable | RemoteErrorKind::Deferred)
-            ) || matches!(&error, Error::Auth(auth) if auth.kind == AuthErrorKind::Unreachable)
+            let temporary = is_unreachable(&error)
+                || matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Deferred)
                 || matches!(&error, Error::Storage(_) | Error::Poisoned);
             let failure = Failure::from(error);
             if !temporary && failure.kind == FailureKind::Unavailable {
-                Failure::new(FailureKind::Conflict, failure.message)
+                // It is not tried again by itself, so this is what the person
+                // goes by.
+                let kind = if answer_lost(&current) {
+                    FailureKind::Unconfirmed
+                } else {
+                    FailureKind::Conflict
+                };
+                Failure::new(kind, failure.message)
             } else {
                 failure
             }

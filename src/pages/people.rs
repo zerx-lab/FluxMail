@@ -166,18 +166,23 @@ fn matches_section(
             async move { store.contacts_by_email(address).await }
         },
     );
+    // Every change in the address book reads the matches again. Compared by
+    // what they show, unchanged ones keep their view and a press in progress.
+    let failed = computed(move || matches.with_error(|error| error.is_some()));
+    let cards = computed(move || {
+        matches.with(|cards| cards.map(|cards| cards.iter().map(Match::new).collect::<Vec<_>>()))
+    });
     styled::person_card_section()
         .child(ui::caption(tr("contacts.person.matches")))
         .child(dynamic(move || {
-            if matches.loading() {
-                return ui::loading_state("contacts.loading").into_element();
-            }
-            if matches.with_error(|error| error.is_some()) {
+            if failed.get() {
                 return ui::retry_state("contacts.load_failed", move || matches.refetch())
                     .into_element();
             }
-            matches.with(|result| {
-                let cards: &[Contact] = result.map_or(&[], Vec::as_slice);
+            cards.with(|cards| {
+                let Some(cards) = cards else {
+                    return ui::loading_state("contacts.loading").into_element();
+                };
                 let create = (can_save && cards.is_empty()).then(|| {
                     let name = name.clone();
                     let address = address.clone();
@@ -189,13 +194,12 @@ fn matches_section(
                     )
                     .on_press(move || {
                         edit.set(Some(EditContact {
-                            existing: None,
                             fields: ContactFields {
                                 name: name.to_string(),
                                 emails: vec![new_email(address.as_str())],
                                 ..ContactFields::default()
                             },
-                            account: None,
+                            ..EditContact::default()
                         }));
                     })
                 });
@@ -236,19 +240,41 @@ fn matches_section(
         }))
 }
 
-fn match_row(accounts: &[Account], card: &Contact, on_edit: impl Fn() + 'static) -> AnyElement {
-    let fallback = card
-        .fields
-        .emails
-        .first()
-        .map_or("", |email| email.address.as_str());
-    let title = card_title(&card.fields.name, fallback, &card.fields.organization);
+/// What a matching card shows.
+#[derive(PartialEq)]
+struct Match {
+    id: ContactId,
+    title: SharedString,
+    organization: SharedString,
+    collected: bool,
+    source: Option<ContactSource>,
+}
+
+impl Match {
+    fn new(card: &Contact) -> Self {
+        let fields = &card.fields;
+        let address = fields
+            .emails
+            .first()
+            .map_or("", |email| email.address.as_str());
+        Self {
+            id: card.id,
+            title: card_title(&fields.name, address, &fields.organization),
+            organization: display_header(&fields.organization).into(),
+            collected: card.collected,
+            source: card.source.clone(),
+        }
+    }
+}
+
+fn match_row(accounts: &[Account], card: &Match, on_edit: impl Fn() + 'static) -> AnyElement {
+    let title = card.title.clone();
     let label = if card.collected {
         "contacts.person.save"
     } else {
         "contacts.person.edit"
     };
-    let details = display_header(&card.fields.organization).into();
+    let details = card.organization.clone();
     let source = source_label(accounts, card.source.as_ref(), card.collected);
     view()
         .flex_row()
@@ -310,17 +336,35 @@ fn existing_contact_picker(
     let page = resource(
         move || Some((submitted.get(), offset.get(), store.contacts_revision())),
         move |(search, offset, _), _| async move {
-            store
+            let page = store
                 .contact_page(ContactPageRequest {
-                    search,
+                    search: search.clone(),
                     sort: ContactSort::Name,
                     offset,
                     limit: PICKER_PAGE_SIZE,
                     ..ContactPageRequest::default()
                 })
-                .await
+                .await?;
+            Ok::<_, Message>((search, page))
         },
     );
+    // Arriving mail reads the page again and counts its people's messages,
+    // which no row shows: unchanged rows keep their place and focus.
+    let failed = computed(move || page.with_error(|error| error.is_some()));
+    let items = computed(move || {
+        page.with(|page| {
+            page.map(|(_, page)| {
+                page.items
+                    .iter()
+                    .map(|item| ContactSummary {
+                        uses: 0,
+                        last_used: None,
+                        ..item.clone()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
     let submit = move || {
         batch(|| {
             choice.update(PickerChoice::cancel);
@@ -334,15 +378,12 @@ fn existing_contact_picker(
         choosing.set(false);
     };
     let card_list = dynamic(move || {
-        if page.loading() {
-            return ui::loading_state("contacts.loading").into_element();
-        }
-        if page.with_error(|error| error.is_some()) {
+        if failed.get() {
             return ui::retry_state("contacts.load_failed", move || page.refetch()).into_element();
         }
-        let rows = page.with(|page| {
-            let items: &[ContactSummary] = page.map_or(&[], |page| page.items.as_slice());
-            view()
+        let rows = items.with(|items| {
+            let items = items.as_ref()?;
+            let rows = view()
                 .gap_1()
                 .child(
                     items
@@ -407,8 +448,12 @@ fn existing_contact_picker(
                             })
                         });
                     })
-                }))
+                }));
+            Some(rows)
         });
+        let Some(rows) = rows else {
+            return ui::loading_state("contacts.loading").into_element();
+        };
         scroll()
             .flex_grow(1.0)
             .min_h(px(0.0))
@@ -470,11 +515,12 @@ fn existing_contact_picker(
                     ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("contacts.person.next"))
                         .disabled(move || {
                             pending()
-                                || page.loading()
-                                || page.with_error(|error| error.is_some())
+                                || failed.get()
                                 || page.with(|result| {
-                                    result.is_none_or(|page| {
-                                        offset.get().saturating_add(PICKER_PAGE_SIZE) >= page.total
+                                    result.is_none_or(|(search, page)| {
+                                        submitted.with(|submitted| submitted != search)
+                                            || offset.get().saturating_add(PICKER_PAGE_SIZE)
+                                                >= page.total
                                     })
                                 })
                         })
@@ -528,6 +574,7 @@ fn edit_request(card: Contact) -> EditContact {
         fields: card.fields.clone(),
         account: card.source.as_ref().map(|source| source.account),
         existing: Some(card),
+        ..EditContact::default()
     }
 }
 
@@ -599,8 +646,139 @@ pub(super) fn mailbox_label(person: &Correspondent) -> SharedString {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::RefCell,
+        future::ready,
+        rc::Rc,
+        sync::atomic::{AtomicU32, Ordering},
+        time::{Duration, SystemTime},
+    };
+
+    use async_channel::{Receiver, Sender};
+    use fluxmail_proto::{
+        AccountId, Command, ContactPage, Event, Failure, FailureKind, Query, Response,
+    };
+    use nsh_engine::{Clock, EngineConfig, Root};
+    use nsh_testing::Headless;
+
     use super::*;
-    use fluxmail_proto::AccountId;
+    use crate::{
+        backend::{Backend, BoxFuture, SharedBackend},
+        nav::Nav,
+        store::{Load, Preferences},
+    };
+
+    static PAGES: AtomicU32 = AtomicU32::new(0);
+
+    /// An address book of one person, written to between any two answers.
+    struct OnePerson {
+        sender: Sender<Event>,
+        events: Receiver<Event>,
+    }
+
+    impl Backend for OnePerson {
+        fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+            Box::pin(ready(match query {
+                Query::ContactPage { .. } => {
+                    let uses = PAGES.fetch_add(1, Ordering::SeqCst);
+                    Ok(Response::ContactPage(ContactPage {
+                        items: vec![ContactSummary {
+                            id: ContactId::new(1),
+                            uid: "ada".to_owned(),
+                            name: "Ada".to_owned(),
+                            organization: String::new(),
+                            emails: vec![new_email("ada@example.org")],
+                            collected: false,
+                            uses,
+                            last_used: Some(i64::from(uses)),
+                            source: None,
+                        }],
+                        total: 1,
+                        initials: Vec::new(),
+                    }))
+                }
+                Query::Accounts => Ok(Response::Accounts(Vec::new())),
+                Query::Outbox => Ok(Response::Outbox(Vec::new())),
+                Query::Mailboxes => Ok(Response::Mailboxes(Vec::new())),
+                Query::SyncStates => Ok(Response::SyncStates(Vec::new())),
+                Query::SenderLogos => Ok(Response::SenderLogos(Vec::new())),
+                Query::SiteIcons => Ok(Response::SiteIcons(Vec::new())),
+                Query::Tags => Ok(Response::Tags(Vec::new())),
+                Query::SavedSearches => Ok(Response::SavedSearches(Vec::new())),
+                Query::ReplyReminders => Ok(Response::ReplyReminders(Vec::new())),
+                Query::PendingOperations => Ok(Response::PendingOperations(Vec::new())),
+                Query::SenderPolicies => Ok(Response::SenderPolicies(Default::default())),
+                Query::ScreenedSenders => Ok(Response::ScreenedSenders(Vec::new())),
+                _ => Err(Failure::new(FailureKind::Unavailable, "not scripted")),
+            }))
+        }
+
+        fn send(&self, _: Command) -> BoxFuture<Result<(), Failure>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn subscribe(&self) -> Receiver<Event> {
+            self.events.clone()
+        }
+    }
+
+    thread_local! {
+        /// The store opens its backend through a plain function.
+        static BOOK: RefCell<Option<Rc<OnePerson>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn Picker() -> impl IntoElement {
+        let (sender, events) = async_channel::unbounded();
+        let book = Rc::new(OnePerson { sender, events });
+        BOOK.set(Some(Rc::clone(&book)));
+        let store = Store::start(|| {
+            let book = BOOK.with_borrow(Clone::clone).unwrap();
+            Box::pin(ready(Ok(book as SharedBackend)))
+        });
+        let prefs = Preferences::load();
+        provide_context(store);
+        provide_context(prefs);
+        provide_context(Nav::new());
+        provide_context(crate::extensions::Extensions::new());
+        ui::appearance::apply(prefs);
+        on_host_event("mail arrives", move |_| {
+            book.sender.try_send(Event::ContactsChanged).unwrap();
+        });
+        // As in the app, where only a loaded store shows a person's card.
+        when(
+            move || store.load() == Load::Ready,
+            move || {
+                existing_contact_picker(
+                    store,
+                    "new@example.org".into(),
+                    signal(true),
+                    signal(None::<EditContact>),
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn arriving_mail_leaves_the_pickers_rows_in_place() {
+        let config = EngineConfig {
+            clock: Clock::manual(SystemTime::UNIX_EPOCH),
+            ..EngineConfig::new(Root::of::<Picker>().translations(crate::i18n::translations()))
+        };
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:button[Ada]").unwrap();
+        let row = app.screen().id("role:button[Ada]").unwrap();
+        let before = PAGES.load(Ordering::SeqCst);
+        app.send_host_event("mail arrives", nsh_core::JsonValue::Null)
+            .unwrap();
+        app.wait_until("the page read again", Duration::from_secs(5), |_| {
+            PAGES.load(Ordering::SeqCst) > before
+        })
+        .unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        // A row made again would have lost its focus and a press on it.
+        assert_eq!(app.screen().id("role:button[Ada]").unwrap(), row);
+    }
 
     #[test]
     fn dismissing_or_reselecting_discards_late_picker_results() {

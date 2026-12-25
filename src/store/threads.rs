@@ -1,4 +1,4 @@
-//! Local conversations and commands that operate on a selected set of messages.
+//! Local conversations, and what the servers add to them.
 
 use fluxmail_proto::{
     AccountId, Command, CorrespondenceCursor, CorrespondencePage, MessageId, Query, RemoteSearch,
@@ -69,17 +69,6 @@ impl Store {
             RemoteSearch::Failed(error) => Err(mail_error(super::describe(&error))),
             RemoteSearch::NotRequested => Err(Message::MailOperation),
         }
-    }
-
-    /// Runs `commands` in order up to the first that fails; also returns how
-    /// many went through.
-    pub(crate) async fn run_mail_batch(self, commands: &[Command]) -> (usize, Result<(), Message>) {
-        for (done, command) in commands.iter().enumerate() {
-            if let Err(error) = self.send_mail(command.clone()).await {
-                return (done, Err(error));
-            }
-        }
-        (commands.len(), Ok(()))
     }
 }
 

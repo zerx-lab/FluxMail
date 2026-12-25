@@ -36,9 +36,11 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fluxmail_proto::{
-    Correspondent, DraftHeader, InvitationMethod, Priority, ReceiptKind, Sensitivity,
+    Correspondent, DeliverBy, DraftHeader, DsnRequest, EmailAddress, InvitationMethod, Priority,
+    ReceiptKind, Sensitivity,
 };
 use mail_builder::MessageBuilder;
+use mail_builder::headers::HeaderType;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::date::Date;
@@ -47,6 +49,7 @@ use mail_builder::headers::raw::Raw;
 use mail_builder::headers::text::Text;
 use mail_builder::mime::{BodyPart, MimePart};
 use mail_parser::html_to_text;
+use serde::{Deserialize, Serialize};
 
 use crate::invites;
 use crate::parse::{flowed, is_token_char};
@@ -57,7 +60,9 @@ mod protected;
 pub(crate) mod quote;
 
 pub(crate) use abuse::{AbuseReport, abuse_report};
-pub(crate) use protected::{HIDDEN_SUBJECT, Protected, inline_message, protected_entity};
+pub(crate) use protected::{
+    HIDDEN_SUBJECT, Protected, inline_message, protected_entity, without_blind,
+};
 
 /// How many ids a `References` header keeps: the first one, which names the
 /// thread, and the newest ones. Servers and clients limit the line, and a
@@ -264,7 +269,8 @@ pub fn wrap(headers: &[u8], entity: &[u8]) -> Vec<u8> {
 
 /// Where the message goes: every `To`, `Cc` and `Bcc` address once, the
 /// first spelling kept; addresses are the same when they differ in case
-/// only.
+/// only, or in how an international domain is spelled. The domains are as
+/// the person wrote them: the outbox queues them in ASCII.
 pub fn envelope(outgoing: &Outgoing<'_>) -> Envelope {
     let mut seen = HashSet::new();
     let recipients = outgoing
@@ -273,7 +279,7 @@ pub fn envelope(outgoing: &Outgoing<'_>) -> Envelope {
         .chain(&outgoing.cc)
         .chain(&outgoing.bcc)
         .map(|mailbox| bare(&mailbox.address))
-        .filter(|address| !address.is_empty() && seen.insert(address.to_lowercase()))
+        .filter(|address| !address.is_empty() && seen.insert(wire_address(address).to_lowercase()))
         .map(Cow::into_owned)
         .collect();
     let mut envelope = Envelope::new(bare(&outgoing.from.address).into_owned(), recipients);
@@ -529,7 +535,7 @@ pub fn receipt(mdn: &Receipt) -> Vec<u8> {
     push_field(
         &mut fields,
         "Final-Recipient",
-        &format!("rfc822;{}", bare(&mdn.from.address)),
+        &format!("rfc822;{}", wire_address(&mdn.from.address)),
     );
     if let Some(id) = mdn
         .original_message_id
@@ -668,11 +674,47 @@ const RESERVED_HEADERS: &[&str] = &[
     "dkim-signature",
     "authentication-results",
     "received-spf",
+    "x-fluxmail-delivery",
 ];
 
 /// Header field name prefixes a draft cannot add: the MIME fields, the
 /// resent block and the ARC chain.
 const RESERVED_PREFIXES: &[&str] = &["content-", "resent-", "arc-"];
+
+/// The header field a stored draft keeps its [`Delivery`] in.
+const DELIVERY_HEADER: &str = "X-FluxMail-Delivery";
+
+/// What a draft asks of the server that sends it. A message says none of it,
+/// so a stored draft keeps it in a header field of its own, which a message
+/// that is sent never has.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Delivery {
+    pub(crate) dsn: Option<DsnRequest>,
+    pub(crate) require_tls: bool,
+    pub(crate) deliver_by: Option<DeliverBy>,
+}
+
+impl Delivery {
+    /// The field that keeps it; `None` when nothing is asked for.
+    pub(crate) fn header(&self) -> Result<Option<DraftHeader>, serde_json::Error> {
+        if *self == Self::default() {
+            return Ok(None);
+        }
+        Ok(Some(DraftHeader {
+            name: DELIVERY_HEADER.to_owned(),
+            value: serde_json::to_string(self)?,
+        }))
+    }
+
+    /// What the field `name` keeps, if it is the one.
+    pub(crate) fn read(name: &str, value: &str) -> Option<Self> {
+        if !name.eq_ignore_ascii_case(DELIVERY_HEADER) {
+            return None;
+        }
+        serde_json::from_str(value).ok()
+    }
+}
 
 /// Why the engine cannot write `header` into a message, or `None` when it
 /// can: the name must be a field name of printable characters, not one the
@@ -793,7 +835,7 @@ fn top<'b>(
         );
     }
     for header in &outgoing.headers {
-        builder = builder.header(header.name.as_str(), Text::new(line(&header.value)));
+        builder = builder.header(header.name.as_str(), added_value(header));
     }
     if let Some(autocrypt) = autocrypt {
         // The header writer folds at the spaces; a fold the caller made is
@@ -805,6 +847,23 @@ fn top<'b>(
         builder = builder.header("Autocrypt", Raw::new(unfolded.trim().to_owned()));
     }
     builder
+}
+
+/// The value of a header field the draft adds. Plain ASCII is only folded:
+/// encoded words are for text (RFC 2047 section 5), and a URL written as one
+/// is lost. A word too long for a line of 998 octets cannot be folded, so it
+/// is encoded all the same.
+fn added_value(header: &DraftHeader) -> HeaderType<'_> {
+    let value = line(header.value.trim_matches([' ', '\t']));
+    let foldable = value.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+        && value
+            .split(' ')
+            .all(|word| word.len().saturating_add(header.name.len()) <= 990);
+    if foldable {
+        Raw::new(value).into()
+    } else {
+        Text::new(value).into()
+    }
 }
 
 /// `builder` with the address header `name`, unless `list` is empty.
@@ -912,7 +971,8 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
 /// A file as a part: base64, or text when it is text, with its name in
 /// `Content-Disposition`. A message goes in as it is, since RFC 2046 section
 /// 5.2.1 allows `message/rfc822` no base64; one that does not fit a 7-bit
-/// body as it is goes as a plain file.
+/// body as it is goes as a plain file. Text with a NUL or a carriage return
+/// of its own, which `7bit` forbids and a relay may change, is base64 too.
 fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
     let declared = file.mime_type.trim();
     let mime_type = if is_mime_type(declared) {
@@ -927,15 +987,19 @@ fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
     } else {
         mime_type
     });
-    if content_type
+    let is_text = content_type
         .c_type
         .to_ascii_lowercase()
-        .starts_with("text/")
-        && std::str::from_utf8(file.data).is_ok()
-    {
+        .starts_with("text/");
+    if is_text && std::str::from_utf8(file.data).is_ok() {
         content_type = content_type.attribute("charset", "utf-8");
     }
-    let part = MimePart::new(content_type, BodyPart::Binary(Cow::Borrowed(file.data)));
+    let part = if is_text && has_stray_control(file.data) {
+        let encoded = BodyPart::Binary(Cow::Owned(base64_lines(file.data)));
+        MimePart::new(content_type, encoded).transfer_encoding("base64")
+    } else {
+        MimePart::new(content_type, BodyPart::Binary(Cow::Borrowed(file.data)))
+    };
     let disposition = ContentType::new(if inline { "inline" } else { "attachment" });
     let name = line(&file.name);
     let disposition = if name.trim().is_empty() {
@@ -953,6 +1017,27 @@ fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
         Some(id) if inline && !id.is_empty() => part.cid(id),
         _ => part,
     }
+}
+
+/// Whether `data` has a NUL, or a carriage return that no line feed follows:
+/// the message writer takes both for plain text.
+fn has_stray_control(data: &[u8]) -> bool {
+    let following = data.iter().skip(1).map(Some).chain([None]);
+    data.iter()
+        .zip(following)
+        .any(|(byte, next)| *byte == 0 || (*byte == b'\r' && next != Some(&b'\n')))
+}
+
+/// `data` as a base64 body, in lines of 76 characters (RFC 2045 section 6.8).
+fn base64_lines(data: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+
+    let mut out = String::with_capacity(data.len().saturating_mul(3) / 2);
+    for line in data.chunks(57) {
+        base64::engine::general_purpose::STANDARD.encode_string(line, &mut out);
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
 }
 
 /// Whether `data` can be a body with the `7bit` transfer encoding (RFC 2045
@@ -990,7 +1075,7 @@ fn mailbox(mailbox: &Correspondent) -> Address<'_> {
             .as_deref()
             .map(line)
             .filter(|name| !name.trim().is_empty()),
-        bare(&mailbox.address),
+        wire_address(&mailbox.address),
     )
 }
 
@@ -1016,8 +1101,8 @@ fn line(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// An address as the envelope and the headers carry it: trimmed, with no
-/// white space, control characters or angle brackets in it.
+/// An address trimmed, with no white space, control characters or angle
+/// brackets in it.
 pub(crate) fn bare(address: &str) -> Cow<'_, str> {
     let address = address.trim();
     let unfit = |ch: char| ch.is_control() || ch.is_whitespace() || matches!(ch, '<' | '>');
@@ -1026,6 +1111,56 @@ pub(crate) fn bare(address: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(address)
     }
+}
+
+/// An address as the envelope and the headers carry it: [`bare`], and an
+/// international domain in its ASCII form (`xn--`, RFC 5890), which every
+/// server takes. An address with other characters before the `@` needs a
+/// server with SMTPUTF8 in any case and stays as it is.
+pub(crate) fn wire_address(address: &str) -> Cow<'_, str> {
+    let address = bare(address);
+    if address.is_ascii() {
+        return address;
+    }
+    let ascii = address
+        .rsplit_once('@')
+        .filter(|(local, _)| local.is_ascii())
+        .and_then(|(local, domain)| {
+            let domain = idna::domain_to_ascii_strict(domain).ok()?;
+            Some(format!("{local}@{domain}"))
+        });
+    ascii.map_or(address, Cow::Owned)
+}
+
+/// An address the person wrote, read back from [`wire_address`]: an
+/// international domain in its own script. Not for the addresses of received
+/// mail, where a domain that looks like another must stay recognizable.
+pub(crate) fn shown_address(address: &str) -> Cow<'_, str> {
+    address
+        .rsplit_once('@')
+        .filter(|(_, domain)| domain.to_ascii_lowercase().contains("xn--"))
+        .and_then(|(local, domain)| {
+            let (domain, valid) = idna::domain_to_unicode(domain);
+            let shown = format!("{local}@{domain}");
+            (valid.is_ok() && EmailAddress::parse(&shown).is_ok()).then_some(shown)
+        })
+        .map_or(Cow::Borrowed(address), Cow::Owned)
+}
+
+/// Whether two spellings are one address: they may differ in ASCII case and in
+/// how an international domain is written.
+pub fn same_address(one: &str, other: &str) -> bool {
+    wire_address(one).eq_ignore_ascii_case(&wire_address(other))
+}
+
+/// The `Autocrypt` value `value`, made for `address`, naming the address as
+/// the `From` field does ([`wire_address`]).
+pub(crate) fn wire_autocrypt(value: String, address: &str) -> String {
+    let listed = address.trim().to_lowercase();
+    if listed.is_ascii() {
+        return value;
+    }
+    value.replacen(listed.as_str(), &wire_address(&listed), 1)
 }
 
 /// A message or content id without angle brackets, white space or control
@@ -1468,6 +1603,43 @@ mod tests {
             header_block(&raw).contains("charset")
                 || String::from_utf8_lossy(&raw).contains("charset=\"utf-8\"")
         );
+    }
+
+    #[test]
+    fn an_international_domain_is_ascii_on_the_wire_and_reads_back_as_written() {
+        let mut draft = draft();
+        draft.to = vec![mailbox(Some("Bob"), "bob@b\u{fc}cher.example")];
+        draft.cc = vec![mailbox(None, "BOB@xn--bcher-kva.example")];
+        let raw = build(&draft);
+        assert_seven_bit(&raw);
+        assert!(
+            header_block(&raw).contains("<bob@xn--bcher-kva.example>"),
+            "{}",
+            header_block(&raw)
+        );
+        assert_eq!(
+            shown_address("bob@xn--bcher-kva.example"),
+            "bob@b\u{fc}cher.example"
+        );
+        // Two spellings of one address are one recipient.
+        assert_eq!(envelope(&draft).recipients, ["bob@b\u{fc}cher.example"]);
+        // No ASCII form exists for what stands before the `@`.
+        let local = "j\u{fc}rgen@b\u{fc}cher.example";
+        assert_eq!(wire_address(local), local);
+    }
+
+    #[test]
+    fn text_files_with_a_lone_carriage_return_or_a_nul_arrive_byte_for_byte() {
+        for data in [&b"a,b\r\r\n1,2\r\n"[..], b"a\0b\r\n", b"ends in\r"] {
+            let mut draft = draft();
+            draft.files = vec![file("table.csv", "text/csv", None, data)];
+            let raw = build(&draft);
+            assert_seven_bit(&raw);
+            assert!(!raw.contains(&0), "a NUL went out");
+            let body = parse::body(MessageId::new(1), &raw);
+            let part = &body.attachments.first().unwrap().part;
+            assert_eq!(parse::part(&raw, part).unwrap(), data);
+        }
     }
 
     #[test]
@@ -2135,6 +2307,25 @@ mod tests {
             .filter(|header| header.name().as_str().eq_ignore_ascii_case("x-tag"))
             .collect();
         assert_eq!(tags.len(), 2);
+    }
+
+    #[test]
+    fn a_long_ascii_header_is_folded_and_not_encoded() {
+        let url = format!("<https://lists.example.org/u/{}>", "a1".repeat(60));
+        let mut outgoing = draft();
+        outgoing.headers = vec![header(
+            "List-Unsubscribe",
+            &format!("<mailto:leave@example.org>, {url}"),
+        )];
+        let raw = build(&outgoing);
+        assert_seven_bit(&raw);
+        let block = header_block(&raw).replace("\r\n ", " ");
+        assert!(
+            block.contains(&format!(
+                "List-Unsubscribe: <mailto:leave@example.org>, {url}\r\n"
+            )),
+            "{block}"
+        );
     }
 
     fn header(name: &str, value: &str) -> DraftHeader {

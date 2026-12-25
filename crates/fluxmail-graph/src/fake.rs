@@ -1095,9 +1095,20 @@ fn encode(value: &str) -> String {
 }
 
 fn create_folder(state: &mut State, parent: &str, body: &Value) -> Response {
+    let name = body["displayName"].as_str().unwrap().to_owned();
+    if state
+        .folders
+        .iter()
+        .any(|f| f.parent == parent && f.name.eq_ignore_ascii_case(&name))
+    {
+        return Response::error(
+            409,
+            "ErrorFolderExists",
+            "A folder with the specified name already exists.",
+        );
+    }
     state.counter += 1;
     let id = format!("f{}", state.counter);
-    let name = body["displayName"].as_str().unwrap().to_owned();
     state.folder(&id, &name, parent);
     state.folder_changed(&id);
     let folder = state.folders.last().unwrap();

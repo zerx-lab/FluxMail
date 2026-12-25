@@ -38,6 +38,8 @@ fn fill_panel<S: Styled>(panel: S) -> S {
         .flex_1()
         .min_h(px(0.0))
         .pt(move || safe_area().top)
+        .pl(move || safe_area().left)
+        .pr(move || safe_area().right)
         .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
 }
 
@@ -304,6 +306,52 @@ pub(crate) async fn confirm_text(
     action: &'static str,
 ) -> Result<bool, Message> {
     ask(title, consequence, action, false).await
+}
+
+/// Asks which of `actions` (their ids and the keys of their labels) to take,
+/// in the platform's alert. `None` when the person takes none of them.
+pub(crate) async fn choose_text<const N: usize>(
+    title: String,
+    consequence: String,
+    actions: [(&'static str, &'static str); N],
+) -> Result<Option<SharedString>, Message> {
+    let alert = alert_dialog()
+        .title(title)
+        .description(consequence)
+        .cancel("cancel", nsh_core::t!("common.cancel"));
+    let result = actions
+        .into_iter()
+        .fold(alert, |alert, (id, label)| {
+            alert.action(id, nsh_core::t!(label))
+        })
+        .show()
+        .await
+        .map_err(|error| Message::Internal(error.to_string()))?;
+    Ok(result.action.filter(|action| action.as_ref() != "cancel"))
+}
+
+/// Asks which of two versions of something to keep: `mine` and `theirs` are
+/// the keys of their actions. `Some(true)` is `mine`; `None` is Cancel.
+pub(crate) async fn choose_version(
+    title: String,
+    consequence: String,
+    mine: &'static str,
+    theirs: &'static str,
+) -> Result<Option<bool>, Message> {
+    let result = alert_dialog()
+        .title(title)
+        .description(consequence)
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .action("theirs", nsh_core::t!(theirs))
+        .action("mine", nsh_core::t!(mine))
+        .show()
+        .await
+        .map_err(|error| Message::Internal(error.to_string()))?;
+    Ok(match result.action.as_deref() {
+        Some("mine") => Some(true),
+        Some("theirs") => Some(false),
+        _ => None,
+    })
 }
 
 async fn ask(

@@ -63,6 +63,10 @@ pub enum FailureKind {
     NotFound,
     /// It collides with existing state, such as a duplicate account.
     Conflict,
+    /// A message was handed to a server whose answer was lost: it may have
+    /// been sent. It cannot be taken back, and sending it again may deliver
+    /// it twice.
+    Unconfirmed,
     /// The account's credentials are refused by its mail server, or none
     /// are kept for it; ask for them again.
     Unauthenticated,
@@ -114,6 +118,7 @@ impl fmt::Display for FailureKind {
             Self::InvalidInput => "invalid input",
             Self::NotFound => "not found",
             Self::Conflict => "conflict",
+            Self::Unconfirmed => "unconfirmed",
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
             Self::RateLimited => "rate limited",

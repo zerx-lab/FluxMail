@@ -5,15 +5,24 @@
 //! meeting at 09:00 stays at 09:00 across a daylight-saving change. A time
 //! with no zone (floating) is read in the reader's zone; an all-day event is
 //! a date. Exceptions (`EXDATE`) remove instances and overrides
-//! (`RECURRENCE-ID`) move or cancel one.
+//! (`RECURRENCE-ID`) move or cancel one. An event without a rule that has
+//! overrides stands for single instances of a series that was never sent.
 //!
 //! The common rules are supported: `DAILY`, `WEEKLY`, `MONTHLY` and `YEARLY`
 //! with `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY` (with ordinals), `BYMONTHDAY`,
 //! `BYMONTH`, `BYSETPOS` and `WKST`. Parts this does not understand are
 //! ignored where they do not change the days, so a rule from another client
 //! still yields its instances.
+//!
+//! Rules and exceptions come from mail: the work for one period is bounded
+//! by the distinct values a rule can have, not by the length of its lists.
 
-use fluxmail_proto::{CalendarEvent, CalendarOccurrence, EventOverride, EventTime, EventZone};
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+
+use fluxmail_proto::{
+    CalendarEvent, CalendarOccurrence, EventOverride, EventTime, EventZone, Participant,
+};
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time, Weekday};
 use jiff::tz::TimeZone;
@@ -21,6 +30,10 @@ use jiff::tz::TimeZone;
 /// How many candidate instances are examined before giving up: a broken rule
 /// far in the past must not hold the engine.
 const MAX_STEPS: usize = 200_000;
+
+/// The longest step a rule takes. In days it already passes the last year a
+/// date can have, so a longer one repeats nothing either.
+const MAX_INTERVAL: i64 = 4_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Freq {
@@ -36,7 +49,10 @@ struct Rule {
     interval: i64,
     count: Option<u32>,
     until: Option<Until>,
+    /// Sorted by [`byday_key`], each once.
     byday: Vec<(Option<i8>, Weekday)>,
+    /// The weekdays of `byday`, each once.
+    weekdays: Vec<Weekday>,
     bymonthday: Vec<i8>,
     bymonth: Vec<i8>,
     bysetpos: Vec<i32>,
@@ -61,6 +77,29 @@ fn parse_weekday(text: &str) -> Option<Weekday> {
         "SU" => Weekday::Sunday,
         _ => return None,
     })
+}
+
+fn byday_key(&(ordinal, weekday): &(Option<i8>, Weekday)) -> (i64, Option<i8>) {
+    (weekday_code(weekday), ordinal)
+}
+
+/// Adds the numbers of a `BY*` list to `held`, which keeps each once and
+/// sorted. `None` when one cannot be read or is not `allowed`.
+fn add_numbers<T: FromStr + Ord + Copy>(
+    held: &mut Vec<T>,
+    value: &str,
+    allowed: impl Fn(T) -> bool,
+) -> Option<()> {
+    for item in value.split(',').filter(|item| !item.is_empty()) {
+        let number: T = item.trim().parse().ok()?;
+        if !allowed(number) {
+            return None;
+        }
+        held.push(number);
+    }
+    held.sort_unstable();
+    held.dedup();
+    Some(())
 }
 
 fn parse_until(text: &str) -> Option<Until> {
@@ -108,6 +147,7 @@ fn parse_rule(text: &str) -> Option<Rule> {
         count: None,
         until: None,
         byday: Vec::new(),
+        weekdays: Vec::new(),
         bymonthday: Vec::new(),
         bymonth: Vec::new(),
         bysetpos: Vec::new(),
@@ -129,7 +169,8 @@ fn parse_rule(text: &str) -> Option<Rule> {
                 });
             }
             "INTERVAL" => {
-                rule.interval = value.trim().parse().ok().filter(|&n| n >= 1)?;
+                let interval: i64 = value.trim().parse().ok().filter(|&n| n >= 1)?;
+                rule.interval = interval.min(MAX_INTERVAL);
             }
             "COUNT" => {
                 rule.count = Some(value.trim().parse().ok()?);
@@ -149,26 +190,26 @@ fn parse_rule(text: &str) -> Option<Rule> {
                     let ordinal = if ordinal.is_empty() {
                         None
                     } else {
-                        Some(ordinal.parse::<i8>().ok()?)
+                        let nth = ordinal.parse::<i8>().ok()?;
+                        if nth == 0 || !(-53..=53).contains(&nth) {
+                            return None;
+                        }
+                        Some(nth)
                     };
                     rule.byday.push((ordinal, weekday));
                 }
+                rule.byday.sort_unstable_by_key(byday_key);
+                rule.byday.dedup();
+                rule.weekdays = rule.byday.iter().map(|&(_, weekday)| weekday).collect();
+                rule.weekdays.dedup();
             }
-            "BYMONTHDAY" => {
-                for item in value.split(',').filter(|item| !item.is_empty()) {
-                    rule.bymonthday.push(item.trim().parse().ok()?);
-                }
-            }
-            "BYMONTH" => {
-                for item in value.split(',').filter(|item| !item.is_empty()) {
-                    rule.bymonth.push(item.trim().parse().ok()?);
-                }
-            }
-            "BYSETPOS" => {
-                for item in value.split(',').filter(|item| !item.is_empty()) {
-                    rule.bysetpos.push(item.trim().parse().ok()?);
-                }
-            }
+            "BYMONTHDAY" => add_numbers(&mut rule.bymonthday, value, |day| {
+                day != 0 && (-31..=31).contains(&day)
+            })?,
+            "BYMONTH" => add_numbers(&mut rule.bymonth, value, |month| (1..=12).contains(&month))?,
+            "BYSETPOS" => add_numbers(&mut rule.bysetpos, value, |position| {
+                position != 0 && (-366..=366).contains(&position)
+            })?,
             "WKST" => {
                 if let Some(weekday) = parse_weekday(value.trim()) {
                     rule.wkst = weekday;
@@ -319,7 +360,7 @@ fn month_days(rule: &Rule, year: i16, month: i8) -> Vec<Date> {
                 continue;
             }
             if let Ok(date) = Date::new(year, month, i8::try_from(day).unwrap_or(1))
-                && (rule.byday.is_empty() || byday_matches(rule, date, year, month))
+                && (rule.byday.is_empty() || byday_matches(rule, date))
             {
                 dates.push(date);
             }
@@ -329,9 +370,9 @@ fn month_days(rule: &Rule, year: i16, month: i8) -> Vec<Date> {
         for &(ordinal, weekday) in &rule.byday {
             match ordinal {
                 Some(nth) => {
-                    if let Ok(first) = Date::new(year, month, 1)
+                    if (-5..=5).contains(&nth)
+                        && let Ok(first) = Date::new(year, month, 1)
                         && let Ok(date) = first.nth_weekday_of_month(nth, weekday)
-                        && !dates.contains(&date)
                     {
                         dates.push(date);
                     }
@@ -340,7 +381,6 @@ fn month_days(rule: &Rule, year: i16, month: i8) -> Vec<Date> {
                     for day in 1..=i16::from(last) {
                         if let Ok(date) = Date::new(year, month, i8::try_from(day).unwrap_or(1))
                             && date.weekday() == weekday
-                            && !dates.contains(&date)
                         {
                             dates.push(date);
                         }
@@ -354,20 +394,17 @@ fn month_days(rule: &Rule, year: i16, month: i8) -> Vec<Date> {
     dates
 }
 
-fn byday_matches(rule: &Rule, date: Date, year: i16, month: i8) -> bool {
-    rule.byday.iter().any(|&(ordinal, weekday)| {
-        if date.weekday() != weekday {
-            return false;
-        }
-        match ordinal {
-            None => true,
-            Some(nth) => Date::new(year, month, 1).is_ok_and(|first| {
-                first
-                    .nth_weekday_of_month(nth, weekday)
-                    .is_ok_and(|target| target == date)
-            }),
-        }
-    })
+/// Whether `BYDAY` holds `date`'s weekday, alone or with its place in the
+/// month from the start or from the end.
+fn byday_matches(rule: &Rule, date: Date) -> bool {
+    let from_start = (date.day() - 1) / 7 + 1;
+    let from_end = -((date.days_in_month() - date.day()) / 7 + 1);
+    [None, Some(from_start), Some(from_end)]
+        .into_iter()
+        .any(|ordinal| {
+            let wanted = byday_key(&(ordinal, date.weekday()));
+            rule.byday.binary_search_by_key(&wanted, byday_key).is_ok()
+        })
 }
 
 fn apply_setpos(rule: &Rule, mut dates: Vec<Date>) -> Vec<Date> {
@@ -427,17 +464,17 @@ fn period_dates(rule: &Rule, start: Date, step: i64) -> Vec<Date> {
             let Some(week_start) = week_start else {
                 return Vec::new();
             };
-            let weekdays: Vec<Weekday> = if rule.byday.is_empty() {
-                vec![start.weekday()]
-            } else {
-                rule.byday.iter().map(|(_, weekday)| *weekday).collect()
-            };
             let mut dates = Vec::new();
             for offset in 0..7 {
                 let Some(date) = date_from_ordinal(date_ordinal(week_start) + offset) else {
                     continue;
                 };
-                if !weekdays.contains(&date.weekday()) {
+                let wanted = if rule.byday.is_empty() {
+                    date.weekday() == start.weekday()
+                } else {
+                    byday_plain_matches(rule, date)
+                };
+                if !wanted {
                     continue;
                 }
                 if !rule.bymonth.is_empty() && !rule.bymonth.contains(&date.month()) {
@@ -474,9 +511,7 @@ fn period_dates(rule: &Rule, start: Date, step: i64) -> Vec<Date> {
             // A yearly rule with BYDAY and no BYMONTH counts its ordinals
             // over the whole year (`20MO` is the 20th Monday of the year).
             if rule.bymonth.is_empty() && rule.bymonthday.is_empty() && !rule.byday.is_empty() {
-                let mut dates = year_byday_dates(rule, year);
-                dates.sort_by_key(|date| date_ordinal(*date));
-                return apply_setpos(rule, dates);
+                return apply_setpos(rule, year_byday_dates(rule, year));
             }
             let months: Vec<i8> = if !rule.bymonth.is_empty() {
                 rule.bymonth.clone()
@@ -503,7 +538,7 @@ fn month_day(year: i16, month: i8, day: i8) -> Option<Date> {
     Date::new(year, month, day).ok()
 }
 
-/// The days a yearly rule's `BYDAY` selects over the whole `year`.
+/// The days a yearly rule's `BYDAY` selects over the whole `year`, in order.
 fn year_byday_dates(rule: &Rule, year: i16) -> Vec<Date> {
     let (Ok(first), Ok(last)) = (Date::new(year, 1, 1), Date::new(year, 12, 31)) else {
         return Vec::new();
@@ -530,22 +565,21 @@ fn year_byday_dates(rule: &Rule, year: i16) -> Vec<Date> {
                 if index >= 0
                     && index < count
                     && let Some(date) = date_from_ordinal(date_ordinal(first_match) + index * 7)
-                    && !dates.contains(&date)
                 {
                     dates.push(date);
                 }
             }
             None => {
                 for index in 0..count {
-                    if let Some(date) = date_from_ordinal(date_ordinal(first_match) + index * 7)
-                        && !dates.contains(&date)
-                    {
+                    if let Some(date) = date_from_ordinal(date_ordinal(first_match) + index * 7) {
                         dates.push(date);
                     }
                 }
             }
         }
     }
+    dates.sort_unstable();
+    dates.dedup();
     dates
 }
 
@@ -562,9 +596,7 @@ fn monthday_matches(rule: &Rule, date: Date) -> bool {
 }
 
 fn byday_plain_matches(rule: &Rule, date: Date) -> bool {
-    rule.byday
-        .iter()
-        .any(|&(_, weekday)| date.weekday() == weekday)
+    rule.weekdays.contains(&date.weekday())
 }
 
 /// Whether the first day of the period `step` is already past `limit`.
@@ -596,6 +628,124 @@ fn until_allows(rule: &Rule, wall: DateTime, instant: i64) -> bool {
     }
 }
 
+/// Calls `visit` with the start of each instance `rule` gives an event that
+/// starts at `start_wall` in `zone`, in order, at least up to `to`.
+fn each_instance(
+    rule: &Rule,
+    start_wall: DateTime,
+    all_day: bool,
+    zone: &TimeZone,
+    to: i64,
+    mut visit: impl FnMut(i64),
+) {
+    let time: Time = start_wall.time();
+    let until_date = match rule.until {
+        Some(Until::Date(date)) => date,
+        Some(Until::Floating(at)) => at.date(),
+        Some(Until::Utc(seconds)) => {
+            // The cut is in UTC; the date a period can reach is the one
+            // that instant falls on in the event's own zone.
+            let date = Timestamp::from_second(seconds)
+                .ok()
+                .map(|stamp| stamp.to_zoned_datetime(zone.clone()).date());
+            match date {
+                Some(date) => date,
+                None => start_wall.date(),
+            }
+        }
+        None => Date::new(9999, 12, 31).unwrap_or(start_wall.date()),
+    };
+
+    // No occurrence starting after `to` can fall in the range: stop once a
+    // period begins past the day of `to` in the event's zone.
+    let stop_date = Timestamp::from_second(to)
+        .ok()
+        .map(|stamp| stamp.to_zoned_datetime(zone.clone()).date())
+        .and_then(|date| date.tomorrow().ok())
+        .unwrap_or(until_date);
+    let last_date = if stop_date < until_date {
+        stop_date
+    } else {
+        until_date
+    };
+    let mut yielded: u64 = 0;
+    let mut step = 0i64;
+    let mut steps = 0usize;
+    while steps < MAX_STEPS {
+        steps += 1;
+        if step > 0 && period_starts_after(rule, start_wall.date(), step, last_date) {
+            break;
+        }
+        let dates = period_dates(rule, start_wall.date(), step);
+        step += 1;
+        for date in dates {
+            let wall = date.at(time.hour(), time.minute(), time.second(), 0);
+            if wall < start_wall {
+                continue;
+            }
+            let Some(original) = resolve_wall(wall, all_day, zone) else {
+                continue;
+            };
+            if !until_allows(rule, wall, original) {
+                break;
+            }
+            if rule.count.is_some_and(|count| yielded >= u64::from(count)) {
+                break;
+            }
+            yielded += 1;
+            visit(original);
+        }
+        if rule.count.is_some_and(|count| yielded >= u64::from(count)) {
+            break;
+        }
+    }
+}
+
+/// Whether two times name the same instance.
+pub(crate) fn same_instance(left: &EventTime, right: &EventTime) -> bool {
+    left.seconds == right.seconds && left.all_day == right.all_day
+}
+
+/// Whether `event` is not a series or a single event itself but stands for
+/// the single instances its overrides are: the account was invited to them
+/// and never got the series. Its start is then the start of one of them.
+pub(crate) fn holds_lone_instances(event: &CalendarEvent) -> bool {
+    event.recurrence.is_none()
+        && event.overrides.iter().any(|change| {
+            same_instance(&change.recurrence_id, &event.start)
+                || change
+                    .start
+                    .as_ref()
+                    .is_some_and(|start| same_instance(start, &event.start))
+        })
+}
+
+/// The overrides of an event without a rule that fall in `[from, to)`: with
+/// no series to change, each is an instance of its own.
+fn lone_instances(
+    event: &CalendarEvent,
+    from: i64,
+    to: i64,
+    reader: &TimeZone,
+) -> Vec<CalendarOccurrence> {
+    let mut occurrences = Vec::new();
+    for change in event.overrides.iter().filter(|change| !change.cancelled) {
+        let start_time = change.start.as_ref().unwrap_or(&change.recurrence_id);
+        let start = instant(start_time, reader);
+        let end = change.end.as_ref().map_or_else(
+            || start.saturating_add(if start_time.all_day { 86_400 } else { 3_600 }),
+            |time| instant(time, reader),
+        );
+        if start < to && end > from {
+            let original = instant(&change.recurrence_id, reader);
+            let mut item = occurrence(event, start, end, original, start_time.all_day, true);
+            apply_override(&mut item, change);
+            occurrences.push(item);
+        }
+    }
+    occurrences
+}
+
 /// The instances of `event` that can fall in `[from, to)`, ordered by start.
 pub(crate) fn expand(
     event: &CalendarEvent,
@@ -611,15 +761,13 @@ pub(crate) fn expand(
     let start_instant = instant(&event.start, reader);
     let end_instant = instant(&event.end, reader);
     let duration = end_instant.saturating_sub(start_instant).max(0);
-    let exdates: Vec<i64> = event
-        .exdates
-        .iter()
-        .map(|time| instant(time, reader))
-        .collect();
     let mut occurrences = Vec::new();
 
     let Some(rule) = event.recurrence.as_deref().and_then(parse_rule) else {
-        if start_instant < to && end_instant > from {
+        if event.recurrence.is_none() {
+            occurrences = lone_instances(event, from, to, reader);
+        }
+        if !holds_lone_instances(event) && start_instant < to && end_instant > from {
             occurrences.push(occurrence(
                 event,
                 start_instant,
@@ -629,109 +777,47 @@ pub(crate) fn expand(
                 false,
             ));
         }
+        occurrences.sort_by_key(|occurrence| (occurrence.start, occurrence.instance));
         return occurrences;
     };
 
-    let time: Time = start_wall.time();
-    let until_date = match rule.until {
-        Some(Until::Date(date)) => date,
-        Some(Until::Floating(at)) => at.date(),
-        Some(Until::Utc(seconds)) => {
-            // The cut is in UTC; the date a period can reach is the one
-            // that instant falls on in the event's own zone.
-            let date = Timestamp::from_second(seconds)
-                .ok()
-                .map(|stamp| stamp.to_zoned_datetime(event_zone.clone()).date());
-            match date {
-                Some(date) => date,
-                None => start_wall.date(),
-            }
-        }
-        None => Date::new(9999, 12, 31).unwrap_or(start_wall.date()),
-    };
-
-    // No occurrence starting after `to` can fall in the range: stop once a
-    // period begins past the day of `to` in the event's zone.
-    let stop_date = Timestamp::from_second(to)
-        .ok()
-        .map(|stamp| stamp.to_zoned_datetime(event_zone.clone()).date())
-        .and_then(|date| date.tomorrow().ok())
-        .unwrap_or(until_date);
-    let last_date = if stop_date < until_date {
-        stop_date
-    } else {
-        until_date
-    };
-    let mut yielded: u64 = 0;
-    let mut step = 0i64;
-    let mut steps = 0usize;
-    while steps < MAX_STEPS {
-        steps += 1;
-        if step > 0 && period_starts_after(&rule, start_wall.date(), step, last_date) {
-            break;
-        }
-        let dates = period_dates(&rule, start_wall.date(), step);
-        step += 1;
-        for date in dates {
-            let wall = date.at(time.hour(), time.minute(), time.second(), 0);
-            if wall < start_wall {
-                continue;
-            }
-            let Some(original) = resolve_wall(wall, all_day, &event_zone) else {
-                continue;
-            };
-            if !until_allows(&rule, wall, original) {
-                break;
-            }
-            if rule.count.is_some_and(|count| yielded >= u64::from(count)) {
-                break;
-            }
-            yielded += 1;
-            if exdates.contains(&original) {
-                continue;
-            }
-            let override_match = event
-                .overrides
-                .iter()
-                .find(|change| instance_matches(change, original, reader));
-            let (start, end, muted) = match override_match {
-                Some(change) if change.cancelled => (0, 0, true),
-                Some(change) => {
-                    let moved_start = change
-                        .start
-                        .as_ref()
-                        .map_or(original, |time| instant(time, reader));
-                    let moved_end = change.end.as_ref().map_or_else(
-                        || moved_start.saturating_add(duration),
-                        |time| instant(time, reader),
-                    );
-                    (moved_start, moved_end, false)
-                }
-                None => (original, original.saturating_add(duration), false),
-            };
-            if !muted && start < to && end > from {
-                let changed_all_day = override_match
-                    .and_then(|change| change.start.as_ref())
-                    .map_or(all_day, |time| time.all_day);
-                let mut item = occurrence(event, start, end, original, changed_all_day, true);
-                if let Some(change) = override_match {
-                    apply_override(&mut item, change);
-                }
-                occurrences.push(item);
-            }
-        }
-        if rule.count.is_some_and(|count| yielded >= u64::from(count)) {
-            break;
-        }
-    }
-    // A single instance moved from outside the expanded range still shows in
-    // the range it was moved to.
+    let exdates: HashSet<i64> = event
+        .exdates
+        .iter()
+        .map(|time| instant(time, reader))
+        .collect();
+    let mut changes: HashMap<i64, &EventOverride> = HashMap::new();
     for change in &event.overrides {
-        if change.cancelled {
-            continue;
+        changes
+            .entry(instant(&change.recurrence_id, reader))
+            .or_insert(change);
+    }
+    each_instance(&rule, start_wall, all_day, &event_zone, to, |original| {
+        let change = changes.get(&original).copied();
+        if exdates.contains(&original) || change.is_some_and(|change| change.cancelled) {
+            return;
         }
-        let original = instant(&change.recurrence_id, reader);
-        if exdates.contains(&original) || occurrences.iter().any(|item| item.instance == original) {
+        let moved = change.and_then(|change| change.start.as_ref());
+        let start = moved.map_or(original, |time| instant(time, reader));
+        let end = change.and_then(|change| change.end.as_ref()).map_or_else(
+            || start.saturating_add(duration),
+            |time| instant(time, reader),
+        );
+        if start < to && end > from {
+            let all_day = moved.map_or(all_day, |time| time.all_day);
+            let mut item = occurrence(event, start, end, original, all_day, true);
+            if let Some(change) = change {
+                apply_override(&mut item, change);
+            }
+            occurrences.push(item);
+        }
+    });
+    // A single instance moved from outside the expanded range still shows in
+    // the range it was moved to, when the rule has it.
+    let shown: HashSet<i64> = occurrences.iter().map(|item| item.instance).collect();
+    let mut moved_in: HashMap<i64, CalendarOccurrence> = HashMap::new();
+    for (&original, &change) in &changes {
+        if change.cancelled || exdates.contains(&original) || shown.contains(&original) {
             continue;
         }
         let Some(start_time) = change.start.as_ref().or(change.end.as_ref()) else {
@@ -745,29 +831,20 @@ pub(crate) fn expand(
             || moved_start.saturating_add(duration),
             |time| instant(time, reader),
         );
-        if moved_start < to && moved_end > from && rule_has_instance(event, original, reader) {
+        if moved_start < to && moved_end > from {
             let all_day = start_time.all_day;
             let mut item = occurrence(event, moved_start, moved_end, original, all_day, true);
             apply_override(&mut item, change);
-            occurrences.push(item);
+            moved_in.insert(original, item);
         }
     }
-    occurrences.sort_by_key(|occurrence| (occurrence.start, occurrence.event));
+    if let Some(last) = moved_in.keys().max().copied() {
+        each_instance(&rule, start_wall, all_day, &event_zone, last, |original| {
+            occurrences.extend(moved_in.remove(&original));
+        });
+    }
+    occurrences.sort_by_key(|occurrence| (occurrence.start, occurrence.instance));
     occurrences
-}
-
-fn rule_has_instance(event: &CalendarEvent, original: i64, reader: &TimeZone) -> bool {
-    let mut probe = event.clone();
-    probe.overrides.clear();
-    probe.exdates.clear();
-    expand(
-        &probe,
-        original.saturating_sub(1),
-        original.saturating_add(2),
-        reader,
-    )
-    .iter()
-    .any(|item| item.instance == original)
 }
 
 fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
@@ -783,10 +860,35 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
     if let Some(reminders) = &change.reminders {
         item.reminders.clone_from(reminders);
     }
+    if change.message.is_some() {
+        item.message = change.message;
+    }
+    apply_attendees(&mut item.attendees, &change.attendees);
 }
 
-fn instance_matches(change: &EventOverride, original: i64, reader: &TimeZone) -> bool {
-    instant(&change.recurrence_id, reader) == original
+/// Puts the attendees an instance has of its own in the place of the event's
+/// with the same address, and adds the others.
+fn apply_attendees(held: &mut Vec<Participant>, own: &[Participant]) {
+    if own.is_empty() {
+        return;
+    }
+    let key = |person: &Participant| person.address.trim().to_ascii_lowercase();
+    let mut places: HashMap<String, usize> = held
+        .iter()
+        .enumerate()
+        .map(|(place, person)| (key(person), place))
+        .collect();
+    for person in own {
+        let address = key(person);
+        if let Some(&place) = places.get(&address) {
+            if let Some(known) = held.get_mut(place) {
+                known.clone_from(person);
+            }
+        } else {
+            places.insert(address, held.len());
+            held.push(person.clone());
+        }
+    }
 }
 
 fn occurrence(
@@ -930,6 +1032,8 @@ mod tests {
             description: None,
             reminders: None,
             cancelled: false,
+            attendees: Vec::new(),
+            message: None,
         });
         event.overrides.push(EventOverride {
             recurrence_id: utc(start + 3 * 86_400),
@@ -940,6 +1044,8 @@ mod tests {
             description: None,
             reminders: None,
             cancelled: true,
+            attendees: Vec::new(),
+            message: None,
         });
         let occurrences = expand(&event, start - 86_400, start + 10 * 86_400, &utc_zone);
         assert_eq!(occurrences.len(), 2);
@@ -1178,6 +1284,8 @@ mod tests {
             description: None,
             reminders: None,
             cancelled: false,
+            attendees: Vec::new(),
+            message: None,
         });
         let occurrences = expand(&event, start - 86_400, start + 9 * 86_400, &utc_zone);
         assert_eq!(occurrences.len(), 2);
@@ -1200,6 +1308,8 @@ mod tests {
             description: None,
             reminders: None,
             cancelled: false,
+            attendees: Vec::new(),
+            message: None,
         });
         let occurrences = expand(&event, start - 3600, start + 2 * 86_400, &utc_zone);
         assert_eq!(occurrences.len(), 3);
@@ -1207,6 +1317,119 @@ mod tests {
             occurrences
                 .iter()
                 .any(|item| item.summary == "Moved in" && item.start == start + 86_400 + 12 * 3600)
+        );
+    }
+
+    #[test]
+    fn a_step_beyond_the_calendar_repeats_nothing() {
+        let start = stamp("2026-01-05T09:00:00Z");
+        let from = stamp("2026-01-01T00:00:00Z");
+        let to = stamp("2027-01-01T00:00:00Z");
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            let rule = format!("FREQ={freq};INTERVAL={}", i64::MAX);
+            let series = event(utc(start), utc(start + 3600), Some(&rule));
+            let starts: Vec<i64> = expand(&series, from, to, &TimeZone::UTC)
+                .iter()
+                .map(|item| item.start)
+                .collect();
+            assert_eq!(starts, [start], "{freq}");
+        }
+    }
+
+    #[test]
+    fn a_padded_rule_expands_like_the_plain_one() {
+        let start = stamp("0001-01-01T09:00:00Z");
+        let series = |rule: &str| event(utc(start), utc(start + 3600), Some(rule));
+        let from = stamp("2026-01-01T00:00:00Z");
+        let to = stamp("2027-01-01T00:00:00Z");
+        let starts = |rule: &str| -> Vec<i64> {
+            expand(&series(rule), from, to, &TimeZone::UTC)
+                .iter()
+                .map(|item| item.start)
+                .collect()
+        };
+        let padded = |item: &str| vec![item; 300_000].join(",");
+        let mondays = starts("FREQ=YEARLY;BYDAY=MO");
+        assert_eq!(mondays.len(), 52);
+        assert_eq!(
+            starts(&format!("FREQ=YEARLY;BYDAY={}", padded("MO"))),
+            mondays
+        );
+        let firsts = starts("FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=1;BYSETPOS=1");
+        assert_eq!(firsts, [stamp("2026-03-01T09:00:00Z")]);
+        assert_eq!(
+            starts(&format!(
+                "FREQ=YEARLY;BYMONTH={};BYMONTHDAY={};BYSETPOS={}",
+                padded("3"),
+                padded("1"),
+                padded("1")
+            )),
+            firsts
+        );
+    }
+
+    #[test]
+    fn many_exceptions_cost_no_more_than_their_number() {
+        let start = stamp("2000-01-01T09:00:00Z");
+        let day = |n: i64| utc(start + n * 86_400);
+        let mut event = event(day(0), utc(start + 3600), Some("FREQ=DAILY"));
+        // Every day but the last is excluded, moved to after it or cancelled.
+        event.exdates = (0..5_000).map(day).collect();
+        event.overrides = (5_000..9_000)
+            .map(|n| EventOverride {
+                recurrence_id: day(n),
+                start: Some(utc(start + 9_000 * 86_400 + n)),
+                end: None,
+                summary: None,
+                location: None,
+                description: None,
+                reminders: None,
+                cancelled: n % 2 == 0,
+                attendees: Vec::new(),
+                message: None,
+            })
+            .collect();
+        let shown = expand(
+            &event,
+            start + 9_000 * 86_400,
+            start + 9_001 * 86_400,
+            &TimeZone::UTC,
+        );
+        assert_eq!(shown.len(), 2_001);
+        let early = expand(&event, start, start + 8_999 * 86_400, &TimeZone::UTC);
+        assert!(early.is_empty());
+    }
+
+    #[test]
+    fn days_of_the_month_and_weekdays_are_both_required() {
+        let start = stamp("2026-01-01T09:00:00Z");
+        let starts = |rule: &str| -> Vec<i64> {
+            expand(
+                &event(utc(start), utc(start + 3600), Some(rule)),
+                start,
+                stamp("2026-12-31T00:00:00Z"),
+                &TimeZone::UTC,
+            )
+            .iter()
+            .map(|item| item.start)
+            .collect()
+        };
+        assert_eq!(
+            starts("FREQ=MONTHLY;BYMONTHDAY=13;BYDAY=FR"),
+            [
+                stamp("2026-02-13T09:00:00Z"),
+                stamp("2026-03-13T09:00:00Z"),
+                stamp("2026-11-13T09:00:00Z")
+            ]
+        );
+        // The last Friday of the month, where it is the 27th.
+        assert_eq!(
+            starts("FREQ=MONTHLY;BYMONTHDAY=27;BYDAY=-1FR"),
+            [
+                stamp("2026-02-27T09:00:00Z"),
+                stamp("2026-03-27T09:00:00Z"),
+                stamp("2026-11-27T09:00:00Z")
+            ]
         );
     }
 

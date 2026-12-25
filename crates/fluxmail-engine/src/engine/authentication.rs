@@ -95,7 +95,7 @@ impl Engine {
             return Ok(results);
         }
         let source = self.message_source(id)?;
-        Ok(authenticate(&self.shared, id, &account, &source.raw))
+        authenticate(&self.shared, id, &account, &source.raw)
     }
 
     /// The brand logo the message's author domain earned, if any; what it
@@ -110,7 +110,7 @@ impl Engine {
             .and_then(|summary| summary.from.as_ref())
             .and_then(|from| author_domain(&from.address));
         let source = self.message_source(message)?;
-        let authentication = authentication_of(&self.shared, message, &account, &source.raw);
+        let authentication = authentication_of(&self.shared, message, &account, &source.raw)?;
         let logo = self
             .shared
             .mail_auth
@@ -155,7 +155,7 @@ impl Engine {
         };
         let account = self.message_account(message)?;
         let source = self.message_source(message)?;
-        let authentication = authentication_of(&self.shared, message, &account, &source.raw);
+        let authentication = authentication_of(&self.shared, message, &account, &source.raw)?;
         let logo = self
             .shared
             .mail_auth
@@ -181,9 +181,9 @@ fn authentication_of(
     id: MessageId,
     account: &Account,
     raw: &[u8],
-) -> MessageAuthentication {
+) -> Result<MessageAuthentication, Error> {
     match shared.authentications.get(id, shared.clock.now()) {
-        Some(results) => results,
+        Some(results) => Ok(results),
         None => authenticate(shared, id, account, raw),
     }
 }
@@ -193,12 +193,21 @@ fn authenticate(
     id: MessageId,
     account: &Account,
     raw: &[u8],
-) -> MessageAuthentication {
+) -> Result<MessageAuthentication, Error> {
+    let arrived_at = arrival(shared, id)?;
     let results = shared
         .mail_auth
-        .authenticate(raw, &receiving_hosts(account));
+        .authenticate(raw, &receiving_hosts(account), arrived_at);
     shared.authentications.put(id, shared.clock.now(), &results);
-    results
+    Ok(results)
+}
+
+/// When the account's server took the message in, if the server said.
+pub(super) fn arrival(shared: &Shared, id: MessageId) -> Result<Option<i64>, Error> {
+    Ok(shared
+        .lock()?
+        .message_location(id)?
+        .and_then(|location| location.arrived))
 }
 
 /// The author domain of `summary` when its logo is worth checking now: the
@@ -330,7 +339,7 @@ pub(crate) fn learn_arrivals(
                 continue;
             }
         };
-        let authentication = authenticate(shared, id, &record, &raw);
+        let authentication = authenticate(shared, id, &record, &raw)?;
         match shared.mail_auth.sender_logo(&raw, &authentication) {
             Ok(logo) => remember_logo(shared, &domain, &authentication, logo)?,
             Err(error) => log::info!("cannot look up the logo of {domain}: {error}"),

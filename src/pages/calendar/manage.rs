@@ -1,15 +1,15 @@
-//! The calendars down the sidebar: showing or hiding each, and naming,
-//! coloring and deleting the person's own.
+//! The sidebar: the small month over the calendars, which are shown or
+//! hidden there; the person's own are named, colored and deleted.
 
 use std::rc::Rc;
 
 use fluxmail_proto::{Calendar, CalendarId, CalendarKind, KeywordHue};
 use nsh_core::prelude::*;
 
-use super::Planner;
+use super::{Planner, navigator::navigator};
 use crate::{
     i18n::tr,
-    store::{Message, Store, use_store},
+    store::{Message, Store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
 
@@ -22,7 +22,8 @@ pub(super) struct EditCalendar {
     enabled: bool,
 }
 
-pub(super) fn sidebar(store: Store, planner: Planner) -> impl IntoElement {
+pub(super) fn sidebar(planner: Planner) -> impl IntoElement {
+    let store = planner.store;
     let of = move |kind: CalendarKind| {
         planner.calendars.with(|calendars| {
             calendars
@@ -41,7 +42,9 @@ pub(super) fn sidebar(store: Store, planner: Planner) -> impl IntoElement {
                 enabled: true,
             })));
         });
-    scroll().flex_1().child(
+    // The small month stays in sight: a drag takes events to its days.
+    let small_month = view().flex_shrink(0.0).px_2().child(navigator(planner));
+    let calendars = scroll().flex_1().min_h(px(0.0)).child(
         view()
             .px_2()
             .pb_3()
@@ -62,32 +65,33 @@ pub(super) fn sidebar(store: Store, planner: Planner) -> impl IntoElement {
                         .gap_1()
                         .child(toggle(store, calendar).flex_1().min_w(px(0.0)))
                         .child(
-                            ui::trailing_menu(ui::menu_trigger(
-                                ButtonSize::Xs,
-                                Icon::More,
-                                move || nsh_core::t!("calendar.actions", name = name()),
-                            ))
-                            .child(ui::menu_item(
-                                None,
-                                tr("calendar.edit_calendar"),
-                                move || {
-                                    let calendar = calendar.get_untracked();
-                                    planner.calendar_editor.set(Some(Rc::new(EditCalendar {
-                                        id: Some(calendar.id),
-                                        name: calendar.name,
-                                        color: calendar.color,
-                                        enabled: calendar.enabled,
-                                    })));
-                                },
-                            ))
-                            .child(
-                                ui::danger_menu_item(
-                                    Some(Icon::Trash),
-                                    tr("calendar.delete_calendar"),
-                                    move || delete(store, calendar.get_untracked()),
-                                )
-                                .disabled(last),
-                            ),
+                            planner
+                                .menu(ui::trailing_menu(ui::menu_trigger(
+                                    ButtonSize::Xs,
+                                    Icon::More,
+                                    move || nsh_core::t!("calendar.actions", name = name()),
+                                )))
+                                .child(ui::menu_item(
+                                    None,
+                                    tr("calendar.edit_calendar"),
+                                    move || {
+                                        let calendar = calendar.get_untracked();
+                                        planner.calendar_editor.set(Some(Rc::new(EditCalendar {
+                                            id: Some(calendar.id),
+                                            name: calendar.name,
+                                            color: calendar.color,
+                                            enabled: calendar.enabled,
+                                        })));
+                                    },
+                                ))
+                                .child(
+                                    ui::danger_menu_item(
+                                        Some(Icon::Trash),
+                                        tr("calendar.delete_calendar"),
+                                        move || delete(store, calendar.get_untracked()),
+                                    )
+                                    .disabled(last),
+                                ),
                         )
                 },
             ))
@@ -100,7 +104,12 @@ pub(super) fn sidebar(store: Store, planner: Planner) -> impl IntoElement {
                 |calendar: &Calendar| calendar.id,
                 move |calendar, _| toggle(store, calendar),
             )),
-    )
+    );
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(small_month)
+        .child(calendars)
 }
 
 fn toggle(store: Store, calendar: ReadSignal<Calendar>) -> nsh_base::SwitchElement {
@@ -142,16 +151,16 @@ fn delete(store: Store, calendar: Calendar) {
 }
 
 pub(super) fn overlay(planner: Planner) -> impl IntoElement {
-    let store = use_store();
     dynamic(move || {
         planner
             .calendar_editor
             .get()
-            .map(|edit| untracked(|| dialog(store, planner, edit)))
+            .map(|edit| untracked(|| dialog(planner, edit)))
     })
 }
 
-fn dialog(store: Store, planner: Planner, edit: Rc<EditCalendar>) -> impl IntoElement {
+fn dialog(planner: Planner, edit: Rc<EditCalendar>) -> impl IntoElement {
+    let store = planner.store;
     let owner = Owner::current();
     let (id, enabled) = (edit.id, edit.enabled);
     let name = signal(edit.name.clone());

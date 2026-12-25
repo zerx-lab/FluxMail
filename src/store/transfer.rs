@@ -8,6 +8,7 @@
 mod files;
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -15,13 +16,14 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, ArchiveFormat, BackupExport, BackupIssue, Command, ExportReport, ImportReport,
-    MailboxId, MailboxRole, MessageFormat, MessageId, Query, Response, RestoreReport,
-    RetentionAction, RetentionPolicy, Search, SearchCriteria, SearchScope, ServerSettings,
+    MailboxId, MailboxRole, MessageFormat, MessageId, MessageSummary, Query, Response,
+    RestoreReport, RetentionAction, RetentionPolicy, Search, SearchCriteria, SearchScope,
+    ServerSettings,
 };
-use nsh_core::{platform::Os, prelude::*};
+use nsh_core::prelude::*;
 
 use super::{Message, Store, describe, message};
-use crate::mail_security::sanitize_filename;
+use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
 
 pub(crate) use files::{BackupFile, write_file, write_private};
 
@@ -185,11 +187,11 @@ pub(crate) enum ExportSource {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum ImportSource {
     /// mbox and eml files.
     Files {
-        paths: Vec<PathBuf>,
+        files: Vec<PickedFile>,
         mailbox: MailboxId,
     },
     Maildir {
@@ -258,11 +260,6 @@ fn file_name(path: &Path) -> SharedString {
 
 fn unexpected() -> Message {
     Message::Internal("the engine gave another answer than asked for".to_owned())
-}
-
-/// A phone's picker hands out copies that the app must remove.
-fn picker_copies() -> bool {
-    matches!(os(), Os::Ios | Os::Android)
 }
 
 impl Store {
@@ -406,8 +403,7 @@ impl Store {
 
     /// Reads a chosen backup without restoring any of it.
     pub(crate) async fn open_backup(self, path: PathBuf) -> Result<BackupFile, Message> {
-        let temporary = picker_copies();
-        disk(move || files::read_backup(&path, temporary)).await
+        PickedFile::new(path).read(files::read_backup).await?
     }
 
     /// Whether an account of a backup is here already (tracked).
@@ -526,7 +522,9 @@ impl Store {
                 ..SearchCriteria::default()
             },
         };
-        let (messages, _) = self.matching(mailbox, criteria, usize::MAX).await?;
+        let (messages, _) = self
+            .matching(mailbox, criteria, usize::MAX, |_| true)
+            .await?;
         if messages.is_empty() {
             return Err(Message::Label("data.export.none"));
         }
@@ -546,6 +544,7 @@ impl Store {
             folders: 1,
             messages: count,
             skipped: 0,
+            unreadable: 0,
             bytes,
         })
     }
@@ -590,11 +589,11 @@ impl Store {
     pub(crate) fn import_mail(self, source: ImportSource, name: SharedString) {
         self.run_transfer(TransferJob::Import, name, move |id| async move {
             let (account, ended) = match source {
-                ImportSource::Files { paths, mailbox } => {
-                    let mut ended = Vec::with_capacity(paths.len());
-                    for path in paths {
-                        let result = self.import_file(id, &path, mailbox).await;
-                        ended.push((file_name(&path), result));
+                ImportSource::Files { files, mailbox } => {
+                    let mut ended = Vec::with_capacity(files.len());
+                    for file in files {
+                        let name = file_name(file.path());
+                        ended.push((name, self.import_file(id, file, mailbox).await));
                     }
                     (self.account_of(mailbox), ended)
                 }
@@ -678,12 +677,10 @@ impl Store {
     async fn import_file(
         self,
         id: u64,
-        path: &Path,
+        file: PickedFile,
         mailbox: MailboxId,
     ) -> Result<ImportReport, Message> {
-        let path = path.to_owned();
-        let temporary = picker_copies();
-        let file = disk(move || files::read_mail(&path, temporary)).await?;
+        let file = file.read(files::read_mail).await??;
         self.update_transfer(id, |progress| {
             progress.messages = Some(progress.messages.unwrap_or(0).saturating_add(file.messages));
         });
@@ -716,13 +713,14 @@ impl Store {
         })
     }
 
-    /// The folder's messages that match, at most about `cap`, and whether
-    /// there are more.
+    /// The folder's messages that match and that `keep` accepts, at most
+    /// about `cap`, and whether there may be more.
     async fn matching(
         self,
         mailbox: MailboxId,
         criteria: SearchCriteria,
         cap: usize,
+        keep: impl Fn(&MessageSummary) -> bool,
     ) -> Result<(Vec<MessageId>, bool), Message> {
         let mut found = Vec::new();
         let mut cursor = None;
@@ -736,7 +734,12 @@ impl Store {
                     cursor,
                 })
                 .await?;
-            found.extend(page.messages.iter().map(|message| message.id));
+            found.extend(
+                page.messages
+                    .iter()
+                    .filter(|message| keep(message))
+                    .map(|message| message.id),
+            );
             cursor = page.next;
             if cursor.is_none() || found.len() >= cap {
                 return Ok((found, cursor.is_some()));
@@ -768,51 +771,98 @@ impl Store {
         self.transfers.policies.set(Some(policies));
     }
 
-    /// Why the action cannot clean the folder, as a locale key (tracked).
-    pub(crate) fn retention_refusal(
+    /// The folder the action moves the folder's mail to, `None` when it moves
+    /// none; or why it cannot clean the folder, as a locale key (tracked).
+    /// `archive` is the folder the person chose to archive in: it goes before
+    /// the server's own, as it does for the engine and the Archive button.
+    pub(crate) fn retention_target(
         self,
         mailbox: MailboxId,
         action: RetentionAction,
-    ) -> Option<&'static str> {
+        archive: Option<MailboxId>,
+    ) -> Result<Option<MailboxId>, &'static str> {
         self.mailboxes.with(|folders| {
-            let account = folders.iter().find(|folder| folder.id == mailbox)?.account;
-            let with_role = |role| {
+            let Some(source) = folders.iter().find(|folder| folder.id == mailbox) else {
+                return Ok(None);
+            };
+            let account = source.account;
+            let own = || {
                 folders
                     .iter()
-                    .find(|folder| folder.account == account && folder.role == role)
+                    .filter(move |folder| folder.account == account)
+            };
+            let with_role = |role| {
+                own()
+                    .find(|folder| folder.role == role && folder.selectable)
                     .map(|folder| folder.id)
             };
             let (target, missing) = match action {
-                RetentionAction::Delete => return None,
+                RetentionAction::Delete => return Ok(None),
                 RetentionAction::Trash => {
                     (with_role(MailboxRole::Trash), "data.retention.no_trash")
                 }
+                RetentionAction::Archive if source.role == MailboxRole::Archive => {
+                    return Err("data.retention.same_folder");
+                }
                 RetentionAction::Archive => (
-                    with_role(MailboxRole::Archive).or_else(|| with_role(MailboxRole::All)),
+                    own()
+                        .find(|folder| Some(folder.id) == archive && folder.can_be_archive())
+                        .map(|folder| folder.id)
+                        .or_else(|| with_role(MailboxRole::Archive))
+                        .or_else(|| with_role(MailboxRole::All)),
                     "data.retention.no_archive",
                 ),
             };
             match target {
-                None => Some(missing),
-                Some(target) if target == mailbox => Some("data.retention.same_folder"),
-                Some(_) => None,
+                None => Err(missing),
+                Some(target) if target == mailbox => Err("data.retention.same_folder"),
+                Some(target) => Ok(Some(target)),
             }
         })
     }
 
     /// How many messages the policy takes now, and whether there are more
-    /// than were counted.
+    /// than were counted. It takes what the engine's cleanup takes: nothing
+    /// put by for later, a message back from a snooze by the time it came
+    /// back, and in Trash by the time a message got there.
     pub(crate) async fn retention_matches(
         self,
         policy: RetentionPolicy,
     ) -> Result<(usize, bool), Message> {
+        let in_trash = self.mailboxes.with_untracked(|folders| {
+            folders
+                .iter()
+                .any(|folder| folder.id == policy.mailbox && folder.role == MailboxRole::Trash)
+        });
+        let age = policy.older_than_days.saturating_mul(DAY_SECS);
+        let cutoff = crate::ui::now_seconds()
+            .map(|now| now.saturating_sub(i64::from(age)).saturating_add(1));
+        let saved_before = cutoff.filter(|_| in_trash);
+        let awaiting_reply: HashSet<MessageId> = self.reply_reminders.with_untracked(|reminders| {
+            reminders
+                .iter()
+                .filter(|reminder| !reminder.fired)
+                .map(|reminder| reminder.message)
+                .collect()
+        });
         let criteria = SearchCriteria {
-            older_than: Some(policy.older_than_days.saturating_mul(DAY_SECS)),
+            older_than: saved_before.is_none().then_some(age),
+            saved_before,
             unread: policy.only_read.then_some(false),
             flagged: policy.skip_flagged.then_some(false),
             ..SearchCriteria::default()
         };
-        let (messages, more) = self.matching(policy.mailbox, criteria, 1000).await?;
+        let (messages, more) = self
+            .matching(policy.mailbox, criteria, 1000, |message| {
+                message.snoozed_until.is_none()
+                    && message
+                        .returned_at
+                        .is_none_or(|at| cutoff.is_none_or(|cutoff| at < cutoff))
+                    && !message.set_aside
+                    && !message.pinned
+                    && !awaiting_reply.contains(&message.id)
+            })
+            .await?;
         Ok((messages.len(), more))
     }
 

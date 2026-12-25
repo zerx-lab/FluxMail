@@ -279,7 +279,8 @@ pub struct SenderLogo {
     /// its organizational domain.
     pub domain: String,
     pub selector: String,
-    /// The logo: an SVG Tiny PS document.
+    /// The logo: an SVG document of plain shapes, copied from the published
+    /// one.
     pub svg: Bytes,
     /// A mark certificate chaining to a trusted BIMI root names this
     /// domain and embeds this very logo.

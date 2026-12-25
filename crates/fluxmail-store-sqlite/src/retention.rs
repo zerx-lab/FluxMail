@@ -34,6 +34,7 @@ fn convert(row: policy_table::Model) -> Result<RetentionPolicy, StorageError> {
         mailbox: MailboxId::new(row.mailbox_id),
         older_than_days: u32::try_from(row.older_than_days).map_err(StorageError::backend)?,
         action,
+        archive: row.archive_id.map(MailboxId::new),
         only_read: row.only_read,
         skip_flagged: row.skip_flagged,
     })
@@ -57,6 +58,7 @@ pub(crate) fn put(db: &DatabaseConnection, policy: &RetentionPolicy) -> Result<(
             action: Set(action_text(policy.action).to_owned()),
             only_read: Set(policy.only_read),
             skip_flagged: Set(policy.skip_flagged),
+            archive_id: Set(policy.archive.map(MailboxId::get)),
         })
         .on_conflict(
             OnConflict::column(policy_table::Column::MailboxId)
@@ -65,6 +67,7 @@ pub(crate) fn put(db: &DatabaseConnection, policy: &RetentionPolicy) -> Result<(
                     policy_table::Column::Action,
                     policy_table::Column::OnlyRead,
                     policy_table::Column::SkipFlagged,
+                    policy_table::Column::ArchiveId,
                 ])
                 .to_owned(),
         )

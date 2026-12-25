@@ -248,6 +248,47 @@ pub struct QuoteRequest {
     pub style: QuoteStyle,
 }
 
+/// A message written here that can be edited again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum DraftSource {
+    /// A message saved among the drafts.
+    Message(MessageId),
+    /// A message waiting in the outbox.
+    Outbox(OutboxId),
+}
+
+/// What [`Query::EditableDraft`](crate::Query::EditableDraft) makes of a
+/// message written here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditableDraft {
+    /// The message without the words the person wrote: its `text` and `html`
+    /// hold only the message it quotes, as
+    /// [`Query::QuotedDraft`](crate::Query::QuotedDraft) gives it, or are
+    /// `None`. Attachments carry their bytes, so the draft outlives the
+    /// message it was made from.
+    pub draft: Draft,
+    /// What the person wrote, as plain text and without the identity's
+    /// signature, which is added again when the draft is saved or sent.
+    pub text: String,
+    /// The same as HTML; `None` for a message that is plain text only.
+    pub html: Option<String>,
+    /// The saved draft that saving or sending this one replaces.
+    pub replaces: Option<MessageId>,
+    /// The quote of `draft` without the signature of the identity that wrote
+    /// it, for when the writer changes the sender and the quoted message is
+    /// not here to be quoted again. `None` when the quote holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned: Option<QuotedBody>,
+}
+
+/// The two bodies of a quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedBody {
+    pub text: String,
+    pub html: String,
+}
+
 /// How urgent the sender calls a message. A recipient's client may sort or
 /// flag by it, and a submission server that offers `MT-PRIORITY` (RFC
 /// 6710) lets it overtake other mail in its queue. `None` in a draft is
@@ -397,6 +438,9 @@ pub enum OutboxState {
 pub struct SendUndo {
     /// Requested release time, in Unix seconds. The server confirms the final outcome.
     pub until: i64,
+    /// A server holds the message, so it leaves even while this app is closed.
+    #[serde(default)]
+    pub on_server: bool,
     /// A request to cancel the server-held message awaits confirmation.
     pub cancellation_requested: bool,
 }
@@ -441,6 +485,11 @@ pub struct OutboxItem {
     /// anew would reach them twice.
     #[serde(default)]
     pub accepted: bool,
+    /// The server took the message in several groups of recipients, and some
+    /// of the groups are still to go. Sending it again reaches only those;
+    /// canceling leaves them out and keeps the message as sent.
+    #[serde(default)]
+    pub partial: bool,
     /// The `Bcc` recipients who are sent a copy of their own and have not
     /// got it yet. This is for the sender alone: no recipient may learn of
     /// them.

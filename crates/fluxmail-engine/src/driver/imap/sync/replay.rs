@@ -21,9 +21,12 @@
 //! be shown to mean the same messages is given up, never carried out.
 //!
 //! The server may have carried out a command whose answer was lost, and
-//! `APPEND`, `COPY`, `MOVE` and `CREATE` cannot simply be sent again: an
-//! [`Attempt`] is kept with the operation before one goes out, and a retry
-//! first looks for what the earlier one left on the server.
+//! `APPEND`, `COPY`, `MOVE`, `CREATE` and `RENAME` cannot simply be sent
+//! again: a mark (an [`Attempt`] where messages land) is kept with the
+//! operation before one goes out, and a retry first looks for what the
+//! earlier one left on the server. So does a refused `COPY` or `MOVE`, which
+//! can have placed some of its messages: these are settled, and only the
+//! others are taken back.
 
 use std::collections::{HashMap, HashSet};
 
@@ -211,12 +214,14 @@ impl Round<'_> {
                             "account {account}: the server refused a queued {:?}: {refusal}",
                             entry.kind
                         );
-                        self.give_up(entry, op, remaining, &mut taken_back)
-                            .map(|()| {
-                                if !op.is_quiet() {
-                                    self.progress.refusal.get_or_insert(refusal);
-                                }
-                            })
+                        self.settle_landed(entry, op).and_then(|rest| {
+                            let refused = rest.as_ref().unwrap_or(&*op);
+                            self.give_up(entry, refused, remaining, &mut taken_back)?;
+                            if !op.is_quiet() {
+                                self.progress.refusal.get_or_insert(refusal);
+                            }
+                            Ok(())
+                        })
                     }
                     outcome => outcome,
                 }
@@ -520,6 +525,18 @@ impl Round<'_> {
         remote: &str,
         ids: impl Iterator<Item = MessageId>,
     ) -> Result<Option<Landed>, Error> {
+        self.landed_besides(entry, remote, ids, &HashSet::new())
+    }
+
+    /// [`landed`](Self::landed), without the messages at the uids `taken`:
+    /// others than `ids` are known to be there.
+    fn landed_besides(
+        &mut self,
+        entry: &QueuedOp,
+        remote: &str,
+        ids: impl Iterator<Item = MessageId>,
+        taken: &HashSet<Uid>,
+    ) -> Result<Option<Landed>, Error> {
         let mark = self.ctx.lock()?.op_mark(entry.id)?;
         let Some(attempt) = mark.as_deref().and_then(Attempt::decode) else {
             return Ok(None);
@@ -531,6 +548,7 @@ impl Round<'_> {
             .session
             .fetch_from(attempt.from)?
             .iter()
+            .filter(|message| !taken.contains(&message.uid))
             .map(parse::envelope)
             .collect();
         candidates.sort_unstable_by_key(|candidate| candidate.uid);
@@ -556,16 +574,18 @@ impl Round<'_> {
         }))
     }
 
-    /// Which of `ids` the command just carried out left in `remote`, where
-    /// the server did not say so. `None` also when it does not let the
-    /// mailbox be read: the messages are there all the same.
+    /// Which of `ids` the command just answered left in `remote`, at other
+    /// uids than `taken`, where the server did not say so. `None` also when
+    /// it does not let the mailbox be read: the messages can be there all
+    /// the same.
     fn look_up(
         &mut self,
         entry: &QueuedOp,
         remote: &str,
         ids: impl Iterator<Item = MessageId>,
+        taken: &HashSet<Uid>,
     ) -> Result<Option<Landed>, Error> {
-        match self.landed(entry, remote, ids) {
+        match self.landed_besides(entry, remote, ids, taken) {
             Err(Error::Remote(refusal)) if refusal.is_refusal() => Ok(None),
             found => found,
         }
@@ -589,10 +609,144 @@ impl Round<'_> {
         if missing.is_empty() {
             return Ok(mapping);
         }
+        let taken: HashSet<Uid> = mapping
+            .iter()
+            .flat_map(|mapping| mapping.pairs.iter().map(|(_, there)| *there))
+            .collect();
         let found = self
-            .look_up(entry, target, missing.iter().map(|(id, _)| *id))?
+            .look_up(entry, target, missing.iter().map(|(id, _)| *id), &taken)?
             .map(|landed| landed.mapping(missing.into_iter()));
         Ok(joined(mapping, found))
+    }
+
+    /// Settles the messages that the refused transfer `op` put into their
+    /// target all the same: a server can take some and refuse the next, or
+    /// copy them and then not let the originals be deleted. Taking these
+    /// back would leave copies there that nothing here knows of, and add
+    /// more each time the person tries again. Returns what of `op` is left
+    /// to take back, `None` for all of it.
+    ///
+    /// The operation keeps its mark, and its messages until they are
+    /// settled, so a connection lost in between starts this over.
+    fn settle_landed(&mut self, entry: &QueuedOp, op: &Op) -> Result<Option<Op>, Error> {
+        let (to, placed) = match op {
+            Op::Move { items, to, .. } => (
+                *to,
+                by_source(items.iter().map(|origin| (origin.id, origin.uid))),
+            ),
+            Op::Copy { items, to } => (
+                *to,
+                by_source(items.iter().map(|copied| (copied.copy, copied.origin.uid))),
+            ),
+            _ => return Ok(None),
+        };
+        let target = match self.target(to) {
+            Ok(Some(target)) => target,
+            Ok(None) => return Ok(None),
+            Err(Error::Remote(refusal)) if refusal.is_refusal() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let ids = placed.iter().map(|(id, _)| *id);
+        let Some(mut landed) = self.look_up(entry, &target, ids, &HashSet::new())? else {
+            return Ok(None);
+        };
+        if let Op::Move { items, .. } = op {
+            self.clear_originals(items, to, &mut landed)?;
+        }
+        if landed.uids.is_empty() {
+            return Ok(None);
+        }
+        let mut rest = op.clone();
+        match &mut rest {
+            Op::Move { items, .. } => {
+                items.retain(|origin| !landed.uids.contains_key(&origin.id));
+            }
+            Op::Copy { items, .. } => {
+                items.retain(|copied| !landed.uids.contains_key(&copied.copy));
+            }
+            _ => {}
+        }
+        let there: Vec<(MessageId, Uid)> = placed
+            .into_iter()
+            .filter(|(id, _)| landed.uids.contains_key(id))
+            .collect();
+        let mapping = landed.mapping(there.iter().copied());
+        let mut storage = self.ctx.lock()?;
+        self.settle_mapped(&mut storage, entry, to, Some(mapping), there.into_iter())?;
+        ops::shorten(&mut storage, entry, &rest)?;
+        Ok(Some(rest))
+    }
+
+    /// Deletes the originals of those of the moved `items` that `landed` in
+    /// `to`, and takes the ones that stay where they were off `landed`: they
+    /// did not move.
+    fn clear_originals(
+        &mut self,
+        items: &[Origin],
+        to: MailboxId,
+        landed: &mut Landed,
+    ) -> Result<(), Error> {
+        let there: Vec<&Origin> = items
+            .iter()
+            .filter(|origin| landed.uids.contains_key(&origin.id))
+            .collect();
+        let held = self.still_held(&there)?;
+        if held.is_empty() {
+            return Ok(());
+        }
+        // `MOVE` leaves no message in both mailboxes (RFC 6851 section 3.3):
+        // what is still here is not the one found there.
+        let copied = !self.features.uid_move;
+        if copied {
+            match self.session.expunge(&held) {
+                Ok(()) => return Ok(()),
+                Err(refusal) if refusal.is_refusal() => log::warn!(
+                    "account {}: messages were copied, but the server would not delete the \
+                     originals: {refusal}",
+                    self.ctx.account
+                ),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let held: HashSet<Uid> = held.into_iter().collect();
+        for origin in there.iter().filter(|origin| held.contains(&origin.uid)) {
+            landed.uids.remove(&origin.id);
+            if copied {
+                // The next sync finds the copy, which is not news.
+                let own = Fingerprint::of(&*self.ctx.lock()?, origin.id)?;
+                self.progress
+                    .placed
+                    .entry(to)
+                    .or_default()
+                    .extend(own.map(|own| Placed { own, copied }));
+                self.transfer_refetch.insert(to);
+            }
+        }
+        Ok(())
+    }
+
+    /// The uids of those of `origins` that are still where they were. None
+    /// where the mailbox cannot be opened, or is numbered anew: nothing can
+    /// be done about them there.
+    fn still_held(&mut self, origins: &[&Origin]) -> Result<Vec<Uid>, Error> {
+        let uids: HashSet<Uid> = origins.iter().map(|origin| origin.uid).collect();
+        let (Some(&first), Some(&last)) = (uids.iter().min(), uids.iter().max()) else {
+            return Ok(Vec::new());
+        };
+        match self.enter_origin(origins.iter().map(|origin| (*origin, origin.id))) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Vec::new()),
+            Err(Error::Remote(refusal)) if refusal.is_refusal() => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+        match self.session.search_uids(first..=last) {
+            Ok(mut found) => {
+                found.retain(|uid| uids.contains(uid));
+                Ok(found)
+            }
+            Err(refusal) if refusal.is_refusal() => Ok(uids.into_iter().collect()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn replay_move(
@@ -658,7 +812,10 @@ impl Round<'_> {
                 return Err(error.into());
             }
         }
-        self.mark_attempt(entry, to)?;
+        // What an earlier attempt placed is found by its mark alone.
+        if earlier.is_none() {
+            self.mark_attempt(entry, to)?;
+        }
         let moved = self.session.move_messages(&uids, &target)?;
         let mapping = self.completed(entry, &target, joined(earlier, moved), placed())?;
         self.settle_transfer(entry, to, mapping, placed())
@@ -695,7 +852,10 @@ impl Round<'_> {
             let there = there.iter().map(|copied| (copied.copy, copied.origin.uid));
             return self.settle_transfer(entry, to, earlier, there);
         }
-        self.mark_attempt(entry, to)?;
+        // What an earlier attempt placed is found by its mark alone.
+        if earlier.is_none() {
+            self.mark_attempt(entry, to)?;
+        }
         let copied = self.session.copy_messages(&uids, &target)?;
         let mapping = self.completed(entry, &target, joined(earlier, copied), placed())?;
         self.settle_transfer(entry, to, mapping, placed())
@@ -856,8 +1016,91 @@ impl Round<'_> {
         Ok((!known).then_some(found.remote))
     }
 
+    /// The server name of the folder `mailbox`, called `was`, when an earlier
+    /// attempt whose answer was lost renamed it to `full`. `None` when it
+    /// still has its old name, or another folder has the new one.
+    fn renamed_before(
+        &mut self,
+        mailbox: MailboxId,
+        was: &str,
+        (full, delimiter): (&str, Option<char>),
+        recorded: Option<u32>,
+    ) -> Result<Option<String>, Error> {
+        let separator = delimiter.map(String::from).unwrap_or_default();
+        let listing = self.session.list()?;
+        let Some(found) = listing
+            .iter()
+            .find(|remote| remote.path.join(&separator) == full)
+            .map(|remote| remote.remote.clone())
+        else {
+            return Ok(None);
+        };
+        if found == was {
+            // Recorded here already; only the queue entry was left.
+            return Ok(Some(found));
+        }
+        let known = self
+            .ctx
+            .lock()?
+            .mailboxes(Some(self.ctx.account))?
+            .iter()
+            .any(|stored| stored.remote == found && stored.mailbox.id != mailbox);
+        if known {
+            return Ok(None);
+        }
+        let old_listed = listing.iter().any(|remote| remote.remote == was);
+        let Some(recorded) = recorded else {
+            return Ok((!old_listed).then_some(found));
+        };
+        if self.numbering(&found)? != Some(recorded) {
+            return Ok(None);
+        }
+        // Folders can share a UIDVALIDITY: one that still has the old name
+        // and the recorded number was not renamed.
+        let stayed = old_listed && self.numbering(was)? == Some(recorded);
+        Ok((!stayed).then_some(found))
+    }
+
+    /// The UIDVALIDITY of a mailbox; `None` when the server refuses to tell.
+    fn numbering(&mut self, remote: &str) -> Result<Option<u32>, Error> {
+        match self.session.status(remote) {
+            Ok(status) => Ok(Some(status.uid_validity)),
+            Err(refusal) if refusal.is_refusal() => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Follows renamed folders, each `(old, new)`, under their new names. A
+    /// server need not do so by itself (RFC 3501 section 6.3.5 does not say
+    /// that it does), and must not drop the old names (section 6.3.6). One
+    /// that will not leaves the folders as they are.
+    fn carry_subscriptions(&mut self, renamed: &[(String, String)]) -> Result<(), Error> {
+        for (was, now) in renamed {
+            let carried = match self.session.subscribe(now) {
+                Ok(()) => self.session.unsubscribe(was),
+                refused => refused,
+            };
+            match carried {
+                Ok(()) => {}
+                // Not worth waiting for: the folder has its new name, which
+                // has to be recorded before the next listing.
+                Err(error) if error.is_refusal() || error.kind == RemoteErrorKind::Deferred => {
+                    log::warn!(
+                        "account {}: the server would not carry a subscription over to a \
+                         renamed folder: {error}",
+                        self.ctx.account
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Renames a mailbox. The server goes by its name, which another one can
-    /// have by now: that one keeps it.
+    /// have by now: that one keeps it. One deleted here since is renamed no
+    /// more, but its queued deletion has to know the name that an earlier
+    /// attempt may have given it.
     fn replay_rename(
         &mut self,
         entry: &QueuedOp,
@@ -866,45 +1109,92 @@ impl Round<'_> {
         name: &str,
         recorded: Option<u32>,
     ) -> Result<(), Error> {
-        let Some(stored) = self.ctx.lock()?.mailbox(mailbox)? else {
+        let stored = self.ctx.lock()?.mailbox(mailbox)?.is_some();
+        let attempted = self.ctx.lock()?.op_mark(entry.id)?.is_some();
+        if !stored && !attempted {
+            return Ok(());
+        }
+        let Some(Place { remote: was, .. }) = self.place(mailbox)? else {
             return Ok(());
         };
-        if ops::is_placeholder(&stored.remote) {
+        if ops::is_placeholder(&was) {
             return Ok(());
         }
         let (full, delimiter) = self.full_name(entry, parent, name)?;
-        if let Some(recorded) = recorded
-            && self.session.status(&stored.remote)?.uid_validity != recorded
-        {
-            return Err(refused(RENUMBERED));
+        let earlier = if attempted {
+            self.renamed_before(mailbox, &was, (full.as_str(), delimiter), recorded)?
+        } else {
+            None
+        };
+        let renamed = match earlier {
+            Some(renamed) => renamed,
+            None if !stored => return Ok(()),
+            None => {
+                if let Some(recorded) = recorded
+                    && self.session.status(&was)?.uid_validity != recorded
+                {
+                    return Err(refused(RENUMBERED));
+                }
+                self.ctx.lock()?.set_op_mark(entry.id, Vec::new())?;
+                self.session.rename(&was, &full)?
+            }
+        };
+        if renamed == was {
+            return Ok(());
         }
-        let renamed = self.session.rename(&stored.remote, &full)?;
         // The server renames what is below the folder with it: so do the
         // stored folders, keeping their messages, and the queued deletions
         // of folders that are not stored any more.
-        if let Some(delimiter) = delimiter {
-            let below = format!("{}{delimiter}", stored.remote);
-            {
-                let mut storage = self.ctx.lock()?;
-                for (queued, mut op) in ops::queued(&mut *storage, self.ctx.account)? {
-                    if let Op::DeleteMailbox { remote, .. } = &mut op
-                        && let Some(tail) = remote.strip_prefix(below.as_str())
-                    {
-                        *remote = format!("{renamed}{delimiter}{tail}");
+        let below = delimiter.map(|delimiter| format!("{was}{delimiter}"));
+        let moved = |remote: &str| {
+            let tail = remote.strip_prefix(below.as_deref()?)?;
+            Some(format!("{renamed}{}{tail}", delimiter?))
+        };
+        let mut folders = Vec::new();
+        let mut followed = Vec::new();
+        let all = self.ctx.lock()?.mailboxes(Some(self.ctx.account))?;
+        for folder in all {
+            let now = if folder.mailbox.id == mailbox {
+                renamed.clone()
+            } else if let Some(now) = moved(&folder.remote) {
+                now
+            } else {
+                continue;
+            };
+            if folder.mailbox.subscribed {
+                followed.push((folder.remote, now.clone()));
+            }
+            folders.push((folder.mailbox.id, now));
+        }
+        self.carry_subscriptions(&followed)?;
+        {
+            let mut storage = self.ctx.lock()?;
+            for (queued, mut op) in ops::queued(&mut *storage, self.ctx.account)? {
+                if let Op::DeleteMailbox {
+                    remote,
+                    mailbox: deleted,
+                    ..
+                } = &mut op
+                {
+                    let now = if *deleted == Some(mailbox) && *remote == was {
+                        Some(renamed.clone())
+                    } else {
+                        moved(remote)
+                    };
+                    if let Some(now) = now {
+                        *remote = now;
                         op.checkpoint(&mut *storage, queued.id)?;
                     }
                 }
             }
-            let all = self.ctx.lock()?.mailboxes(Some(stored.mailbox.account))?;
-            for child in all {
-                let Some(tail) = child.remote.strip_prefix(below.as_str()) else {
-                    continue;
-                };
-                let remote = format!("{renamed}{delimiter}{tail}");
-                self.rename_stored(child.mailbox.id, remote)?;
-            }
         }
-        self.rename_stored(mailbox, renamed)
+        // The folder itself last: until it has its new name, a retry finds
+        // the others by the old one.
+        folders.sort_by_key(|(id, _)| *id == mailbox);
+        for (id, now) in folders {
+            self.rename_stored(id, now)?;
+        }
+        Ok(())
     }
 
     /// Deletes a mailbox by the name a rename before it left it with. The
@@ -1067,15 +1357,28 @@ impl Round<'_> {
         placed: impl Iterator<Item = (MessageId, Uid)>,
     ) -> Result<(), Error> {
         let mut storage = self.ctx.lock()?;
+        self.settle_mapped(&mut storage, entry, to, mapping, placed)?;
+        ops::finish(&mut storage, entry)
+    }
+
+    /// The part of [`settle_transfer`](Self::settle_transfer) that leaves
+    /// the queue entry as it is.
+    fn settle_mapped(
+        &mut self,
+        storage: &mut Locked<'_>,
+        entry: &QueuedOp,
+        to: MailboxId,
+        mapping: Option<CopyUid>,
+        placed: impl Iterator<Item = (MessageId, Uid)>,
+    ) -> Result<(), Error> {
         let mut uids = HashMap::new();
         if let Some(mapping) = mapping
-            && Self::adopt_epoch(&mut storage, to, mapping.uid_validity)?
+            && Self::adopt_epoch(storage, to, mapping.uid_validity)?
         {
             uids.extend(mapping.pairs);
         }
         let placed = placed.map(|(id, uid)| (id, uids.get(&uid).copied()));
-        self.settle(&mut storage, to, entry.kind == OpKind::Copy, placed)?;
-        ops::finish(&mut storage, entry)
+        self.settle(storage, to, entry.kind == OpKind::Copy, placed)
     }
 
     /// Gives messages the server took into `to` their uids there. Those
@@ -1269,6 +1572,11 @@ impl Round<'_> {
             })
             .collect();
         let relocated = storage.relocate_messages(&back)?;
+        let moved: HashSet<MessageId> = relocated.moved.iter().map(|message| message.id).collect();
+        ops::restore_saved(
+            &mut **storage,
+            items.iter().filter(|origin| moved.contains(&origin.id)),
+        )?;
         let found: HashSet<MessageId> = relocated
             .moved
             .iter()
@@ -1345,6 +1653,9 @@ impl Round<'_> {
     /// deleted here since come back, and those a rule moves on after copying
     /// them stay where they are: the copies were to be what is left there.
     fn undo_copies(&mut self, items: &[Copied], to: MailboxId) -> Result<(), Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let ids: Vec<MessageId> = items.iter().map(|copied| copied.copy).collect();
         let origins = origins_of(items);
         self.bring_back(&origins)?;
@@ -1454,7 +1765,7 @@ impl Round<'_> {
         let landed = if missing.is_empty() {
             None
         } else {
-            self.look_up(entry, &stored.remote, missing.into_iter())?
+            self.look_up(entry, &stored.remote, missing.into_iter(), &HashSet::new())?
         };
         let next = landed.as_ref().and_then(|landed| {
             Some(Attempt {

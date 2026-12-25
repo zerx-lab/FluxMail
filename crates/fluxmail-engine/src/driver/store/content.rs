@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
 use super::{
-    Protected, Reply, Request, announce_upserts, protocol,
+    Protected, Reply, Request, announce_mailboxes, announce_upserts, protocol,
     sync::{Reset, store_items},
     throttled, unsupported, usable,
 };
@@ -26,7 +26,7 @@ pub(super) fn answer(
         Request::Body { id, location } => body(session, ctx, *id, location),
         Request::Source { id, location } => {
             let generation = generation_of(ctx, *id)?;
-            let raw = download(session, *id, location)?;
+            let raw = download(session, ctx, *id, location)?;
             let (body, listing) = parse::body_and_listing(*id, &raw);
             save(ctx, *id, generation, raw.clone(), &body, listing)?;
             Ok(Reply::Source(raw))
@@ -133,12 +133,16 @@ fn remote(id: MessageId, location: &MessageLocation) -> Result<&str, Error> {
 
 fn download(
     session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
 ) -> Result<Vec<u8>, Error> {
-    session
-        .fetch_raw(remote(id, location)?)?
-        .ok_or(Error::MessageGone(id))
+    if let Some(raw) = session.fetch_raw(remote(id, location)?)? {
+        return Ok(raw);
+    }
+    // Its folder's deltas may never tell: the next sync asks for it.
+    Reset::check(&mut ctx.lock()?, location.mailbox, id)?;
+    Err(Error::MessageGone(id))
 }
 
 fn size_of(ctx: &Ctx<'_>, id: MessageId) -> Result<u64, Error> {
@@ -169,7 +173,7 @@ fn body(
         save_text(ctx, id, generation, &body)?;
         return Ok(Reply::Body(Box::new(body)));
     }
-    let raw = download(session, id, location)?;
+    let raw = download(session, ctx, id, location)?;
     let (body, listing) = parse::body_and_listing(id, &raw);
     save(ctx, id, generation, raw, &body, listing)?;
     Ok(Reply::Body(Box::new(body)))
@@ -270,7 +274,7 @@ fn part_reply(
     };
 
     let (bytes, body) = if download_mime {
-        let raw = download(session, id, location)?;
+        let raw = download(session, ctx, id, location)?;
         let data = parse::part(&raw, part).ok_or_else(missing)?;
         let (body, listing) = parse::body_and_listing(id, &raw);
         (data, Some((raw, text_of(&body), listing)))
@@ -356,7 +360,9 @@ fn older(
     }
     let stored_items = store_items(&mut storage, &stored, &protected, page.items)?;
     announce_upserts(&storage, stored_items.changed);
-    storage.set_mailbox_has_older(mailbox, has_older)?;
+    if storage.set_mailbox_has_older(mailbox, has_older)? {
+        announce_mailboxes(&storage, ctx.account)?;
+    }
     if let Some(rebuilding) = &mut reset {
         // A foreground page may rediscover old rows while a reset is paused.
         // Preserve both those rows and the unfinished background listing.
@@ -408,6 +414,7 @@ fn search(
         let protected = Protected::of(&*storage, &stored)?;
         let stored_items = store_items(&mut storage, &stored, &protected, hits.items)?;
         announce_upserts(&storage, stored_items.changed);
+        Reset::follow(&mut storage, &*session, mailbox, stored_items.added)?;
         found.extend(
             storage
                 .summaries(&stored_items.hits)?
@@ -475,6 +482,12 @@ fn thread(
             let protected = Protected::of(&*storage, &stored)?;
             let stored_items = store_items(&mut storage, &stored, &protected, members)?;
             announce_upserts(&storage, stored_items.changed);
+            Reset::follow(
+                &mut storage,
+                &*session,
+                stored.mailbox.id,
+                stored_items.added,
+            )?;
         }
     }
     Ok(())

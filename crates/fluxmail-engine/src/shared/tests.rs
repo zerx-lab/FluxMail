@@ -16,8 +16,10 @@ fn queued(inbox: &mpsc::Receiver<Control>) -> Vec<&'static str> {
     std::iter::from_fn(|| inbox.try_recv().ok())
         .map(|control| match control {
             Control::Sync => "sync",
+            Control::Outbox => "outbox",
             Control::PushFlags => "push",
             Control::SyncMailbox(_) => "mailbox",
+            Control::SyncContacts => "contacts",
             Control::Reschedule => "reschedule",
             Control::Reconnect => "reconnect",
             Control::Request(_) => "request",

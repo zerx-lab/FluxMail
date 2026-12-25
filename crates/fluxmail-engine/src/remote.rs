@@ -1009,9 +1009,9 @@ impl BodyPart {
     /// Counted: parts marked `attachment`, and
     /// parts that are neither text, signatures, reports nor inline content
     /// of the HTML (`inline` with a content id). Not counted: the text
-    /// bodies (`text/plain`, `text/html` and `text/calendar` without a file
-    /// name), OpenPGP and S/MIME signatures and encryption envelopes, and
-    /// delivery reports.
+    /// bodies (`text/plain`, `text/html`, its AMP and watch forms, and
+    /// `text/calendar` without a file name), OpenPGP and S/MIME signatures
+    /// and encryption envelopes, and delivery reports.
     pub fn has_attachments(&self) -> bool {
         if self.parts.is_empty()
             || matches!(self.mime_type.as_str(), "message/rfc822" | "message/global")
@@ -1052,7 +1052,8 @@ impl BodyPart {
             return false;
         }
         match mime_type {
-            "text/plain" | "text/html" | "text/calendar" => named,
+            "text/plain" | "text/html" | "text/x-amp-html" | "text/watch-html"
+            | "text/calendar" => named,
             _ => true,
         }
     }
@@ -1195,7 +1196,12 @@ mod tests {
     fn text_bodies_are_not_attachments() {
         let alternative = multipart(
             "multipart/alternative",
-            vec![part("text/plain"), part("text/html")],
+            vec![
+                part("text/plain"),
+                part("text/x-amp-html"),
+                part("text/watch-html"),
+                part("text/html"),
+            ],
         );
         assert!(!alternative.has_attachments());
         assert!(!part("text/plain").has_attachments());

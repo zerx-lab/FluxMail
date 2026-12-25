@@ -37,6 +37,7 @@ use crate::{
     },
 };
 
+pub(crate) use labels::{label_dialogs, provide_label_dialogs};
 pub(crate) use screening::block_sender_dialog;
 
 /// Standalone hot-swappable mail workspace surface.
@@ -57,7 +58,6 @@ pub(crate) fn mail_sidebar_surface() -> AnyElement {
 fn mail_view() -> impl IntoElement {
     let nav = ensure_nav();
     let store = use_store();
-    let _dialogs = labels::LabelDialogs::ensure();
     let layout =
         is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
     let ws = provide_mail_workspace(layout);
@@ -98,7 +98,6 @@ fn mail_view() -> impl IntoElement {
         .min_h(px(0.0))
         .child(columns)
         .child(outbox_dialog(ws.outbox))
-        .child(labels::dialogs(store))
 }
 
 /// The extension workspaces off the desktops, where the activity rail's
@@ -202,8 +201,8 @@ pub(super) fn follow_mail_target(store: Store, nav: Nav) {
     });
 }
 
-/// The account whose folders the sidebar's management panel shows, if it
-/// is open. The workbench's rail opens it too, so the window shares one.
+/// The account whose folders the management panel shows, if it is open. The
+/// workbench's rail and the sidebar both open it, so the window shares one.
 #[derive(Clone, Copy)]
 pub(super) struct FolderManagement(Signal<Option<AccountId>>);
 
@@ -216,6 +215,13 @@ impl FolderManagement {
             management
         })
     }
+}
+
+/// The folder management panel, for the workbench: its rail opens the panel
+/// while the sidebar is folded away or another tab shows.
+pub(super) fn folder_management(store: Store) -> impl IntoElement {
+    let FolderManagement(managing) = FolderManagement::ensure();
+    folders::management(store, managing)
 }
 
 /// A standalone sidebar or a phone has no activity rail of its own.
@@ -315,7 +321,10 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
             scroll().flex_1().child(
                 view()
                     .px_2()
-                    .pb_3()
+                    // The phone's drawer reaches the screen's bottom edge;
+                    // elsewhere the pane's footer clears it.
+                    .when(phone, |places| places.pb_safe_area_plus(px(12.0)))
+                    .when(!phone, |places| places.pb_3())
                     .child(extensions.render_slot(SlotId::SidebarTop))
                     .child(unified)
                     .child((!scoped).then(|| ui::sidebar_heading(tr("sidebar.folders"), None)))
@@ -361,7 +370,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         .flex_1()
         .min_h(px(0.0))
         .child(content)
-        .child(folders::management(store, managing))
+        .child((!nav.has_account_rail()).then(|| folders::management(store, managing)))
         .into_element()
 }
 
@@ -592,7 +601,7 @@ fn folder_row(
     let unread = move || folder.with(|folder| folder.unread);
     let glyph = computed(move || folder.with(|folder| folder_glyph(folder.role)));
     let selected = move || current.get() == Some(id()) && nav.gmail_view().is_none();
-    let row = ui::sidebar_row_with_leading(
+    let row = ui::sidebar_path_row(
         dynamic(move || {
             ui::theme::folder_glyph(glyph.get(), move || {
                 folder

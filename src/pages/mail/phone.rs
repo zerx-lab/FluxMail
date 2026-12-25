@@ -19,9 +19,7 @@ use crate::{
         mail_list::{MailWorkspace, mail_list_surface},
         mail_reader::mail_reader_surface,
         pinned_bar,
-        settings::{
-            MobileOver, close_over, compact_page, mobile_attachments, over_stack, settings_home,
-        },
+        settings::{MobileOver, compact_page, mobile_attachments, over_stack, settings_home},
     },
     store::{Store, use_preferences},
     ui::{self, Icon, phone},
@@ -362,9 +360,7 @@ fn back(
             on_back_press(move || {
                 untracked(|| {
                     if place.get() != Place::Mail {
-                        if let Some(top) = over_stack(nav, book, false).last().copied() {
-                            close_over(nav, book, top);
-                        }
+                        go(nav, book, Place::Mail);
                     } else {
                         ws.list.step_back();
                     }

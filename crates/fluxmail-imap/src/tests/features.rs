@@ -574,6 +574,23 @@ mod moving {
     }
 
     #[test]
+    fn a_copyuid_that_names_billions_of_messages_maps_no_more_than_were_sent() {
+        let steps = vec![expect(
+            "UID COPY 1:2 \"Backup\"",
+            "<TAG> OK [COPYUID 1 1:4294967295 1:4294967295] Copied\r\n",
+        )];
+        after_login(steps, |session| {
+            assert_eq!(
+                session.copy_messages(&[1, 2], "Backup").unwrap(),
+                Some(CopyUid {
+                    uid_validity: 1,
+                    pairs: vec![(1, 1), (2, 2)],
+                })
+            );
+        });
+    }
+
+    #[test]
     fn copy_reports_the_new_uids_and_expunge_removes_only_those_messages() {
         let steps = vec![
             expect(

@@ -17,6 +17,7 @@
       "monochrome": "assets/icon/android/monochrome.png"
     }
   },
+  "android": { "allowBackup": false },
   "capabilities": {
     "application": true,
     "clipboard": true,
@@ -25,7 +26,7 @@
     "notifications": true,
     "picker": true,
     "windows": { "max": 3, "overlay": true },
-    "openUrl": { "schemes": ["https", "http"] },
+    "openUrl": { "schemes": ["https", "http", "tel"] },
     "webview": { "hosts": [] }
   },
   "theme": "theme.json",

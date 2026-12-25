@@ -3,23 +3,233 @@
 //! and remembering the events the account invites to.
 
 use fluxmail_proto::{
-    AccountId, ComposeId, Correspondent, InvitationMethod, InvitationResponse, MessageBody,
-    MessageId, OutboxKind, Participant, ParticipationStatus,
+    AccountId, ComposeId, Correspondent, Invitation, InvitationMethod, InvitationResponse,
+    MessageBody, MessageId, OutboxKind, Participant, ParticipationStatus,
 };
 
+use super::super::calendar::{deleted_here, invitation_event, lone_instance, mirror_invitation};
 use super::{Engine, choose_identity, configured, enqueue, invalid, sender, validate_address};
 use crate::compose::{self, Calendar, Outgoing, Reply};
 use crate::engine::keys;
-use crate::invites::{self, Event};
-use crate::shared::Ctx;
-use crate::{Error, NewOutbox, OutboxEntry, OutboxPhase, parse};
+use crate::invites::{self, Event, Mailed};
+use crate::shared::{Ctx, Locked};
+use crate::{Error, InvitationRecord, NewOutbox, OutboxEntry, OutboxPhase, parse};
+
+/// Who mailed `message` of `account`, which holds `invitation` and asks for
+/// answers at `reply_to`. `Sender` is known only of a message whose raw
+/// bytes are kept.
+fn mailed(
+    storage: &Locked<'_>,
+    account: AccountId,
+    message: MessageId,
+    invitation: &Invitation,
+    reply_to: &[Correspondent],
+) -> Result<Mailed, Error> {
+    let mut mailed = Mailed::by(&from_address(storage, message)?.unwrap_or_default());
+    if invitation.method == InvitationMethod::Reply {
+        mailed.own = storage
+            .identities(Some(account))?
+            .iter()
+            .map(|identity| identity.address.as_str().to_owned())
+            .collect();
+    }
+    let in_person = invitation
+        .organizer
+        .as_ref()
+        .is_some_and(|organizer| compose::same_address(&organizer.address, &mailed.from));
+    if in_person {
+        return Ok(mailed);
+    }
+    mailed.reply_to = reply_to
+        .iter()
+        .map(|person| person.address.clone())
+        .collect();
+    if invitation.method != InvitationMethod::Reply {
+        mailed.sender = storage
+            .message_body(message)?
+            .and_then(|raw| parse::reply_to_and_sender(&raw).1);
+    }
+    Ok(mailed)
+}
+
+fn from_address(storage: &Locked<'_>, message: MessageId) -> Result<Option<String>, Error> {
+    Ok(storage
+        .summaries(&[message])?
+        .pop()
+        .and_then(|summary| summary.from)
+        .map(|from| from.address))
+}
+
+/// Fills in who may change the event of `record` when it is from before that
+/// was kept: what the event in the calendar and the message it came from say.
+fn recover(
+    storage: &Locked<'_>,
+    account: AccountId,
+    record: Option<&mut InvitationRecord>,
+) -> Result<(), Error> {
+    let Some(record) =
+        record.filter(|record| record.organizer.is_none() || record.sender.is_none())
+    else {
+        return Ok(());
+    };
+    let Some(event) = invitation_event(storage, account, &record.uid)? else {
+        return Ok(());
+    };
+    if record.organizer.is_none() {
+        record.organizer = event.organizer.map(|organizer| organizer.address);
+    }
+    let Some(organizer) = record.organizer.as_deref() else {
+        return Ok(());
+    };
+    if record.sender.is_some() {
+        return Ok(());
+    }
+    let own = storage
+        .identities(Some(account))?
+        .iter()
+        .any(|identity| compose::same_address(identity.address.as_str(), organizer));
+    if own {
+        record.sender = Some(String::new());
+        return Ok(());
+    }
+    let Some(message) = event.message else {
+        return Ok(());
+    };
+    let Some(from) = from_address(storage, message)? else {
+        return Ok(());
+    };
+    if compose::same_address(&from, organizer) {
+        record.sender = Some(String::new());
+    } else if let Some(raw) = storage.message_body(message)? {
+        let (reply_to, sender) = parse::reply_to_and_sender(&raw);
+        let mailed = Mailed {
+            from,
+            reply_to,
+            sender,
+            own: Vec::new(),
+        };
+        record.sender = Some(invites::acting_sender(&mailed, organizer, &event.attendees));
+    }
+    Ok(())
+}
+
+/// The account's record of the event of `invitation`, and the one that says
+/// who may change it along with that: for an instance that of the event
+/// itself, without one that of an instance that came before.
+fn known_records(
+    storage: &Locked<'_>,
+    account: AccountId,
+    invitation: &Invitation,
+) -> Result<(Option<InvitationRecord>, Option<InvitationRecord>), Error> {
+    let uid = invitation.uid.as_str();
+    let instance = invites::instance_key(invitation.recurrence_id.as_ref());
+    let mut held = storage.invitation(account, uid, &instance)?;
+    let mut series = if instance.is_empty() {
+        lone_instance_record(storage, account, uid)?
+    } else {
+        match storage.invitation(account, uid, "")? {
+            Some(series) => Some(series),
+            None => lone_instance_record(storage, account, uid)?,
+        }
+    };
+    recover(storage, account, held.as_mut())?;
+    recover(storage, account, series.as_mut())?;
+    Ok((held, series))
+}
+
+/// Updates the account's record of the event of `invitation`, mailed as
+/// `mailed` says, and the event in its calendar, exceptions included (see
+/// [`invites::track`]). An event the person deleted comes back only with a
+/// later version. Returns the record; `None` when there is none.
+fn remember(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    message: Option<MessageId>,
+    invitation: &mut Invitation,
+    mailed: &Mailed,
+    now: i64,
+) -> Result<Option<InvitationRecord>, Error> {
+    let uid = invitation.uid.as_str();
+    let instance = invites::instance_key(invitation.recurrence_id.as_ref());
+    let (held, series) = known_records(storage, account, invitation)?;
+    // Where the record's own `DTSTAMP` is not known, that of the message
+    // does not make it a later one.
+    let later = held.as_ref().is_none_or(|held| {
+        invitation.sequence > held.sequence
+            || (held.stamp.is_some() && invites::newer(held, invitation))
+    });
+    let refused = invites::refuses(held.as_ref(), series.as_ref(), invitation, mailed);
+    let answering = (invitation.method == InvitationMethod::Reply)
+        .then(|| invites::answering(held.as_ref(), series.as_ref(), invitation, mailed))
+        .flatten()
+        .map(|person| person.address.clone());
+    let tracked = invites::track(account, held.as_ref(), series.as_ref(), invitation, mailed);
+    let changed = tracked.is_some();
+    if let Some(record) = &tracked
+        && !storage.put_invitation(record)?
+    {
+        return Ok(None);
+    }
+    let Some(record) = tracked.or(held) else {
+        invitation.state.refused = refused;
+        return Ok(None);
+    };
+    let mut exceptions = Vec::new();
+    if instance.is_empty() && invites::brings_exceptions(&record, invitation, mailed, changed) {
+        let organizer = Mailed::by(record.organizer.as_deref().unwrap_or(&mailed.from));
+        for exception in &invitation.exceptions {
+            if exception.recurrence_id.is_none() {
+                continue;
+            }
+            let instance = invites::instance_key(exception.recurrence_id.as_ref());
+            let held = storage.invitation(account, uid, &instance)?;
+            if let Some(tracked) =
+                invites::track(account, held.as_ref(), Some(&record), exception, &organizer)
+            {
+                storage.put_invitation(&tracked)?;
+                let mut exception = exception.clone();
+                invites::overlay(&tracked, &mut exception);
+                exceptions.push((exception, tracked.cancelled));
+            }
+        }
+    }
+    invites::overlay(&record, invitation);
+    invitation.state.refused = refused;
+    if (changed || !exceptions.is_empty()) && (later || !deleted_here(storage, account, &record)?) {
+        let answer = answering.map(|address| invites::own_answer(invitation, &address));
+        mirror_invitation(
+            storage,
+            account,
+            message,
+            answer.as_ref().unwrap_or(invitation),
+            &exceptions,
+            &record,
+            now,
+        )?;
+    }
+    Ok(Some(record))
+}
+
+/// The record of an instance the account holds of the event `uid` whose
+/// series it never got.
+fn lone_instance_record(
+    storage: &Locked<'_>,
+    account: AccountId,
+    uid: &str,
+) -> Result<Option<InvitationRecord>, Error> {
+    let Some(instance) = lone_instance(storage, account, uid)? else {
+        return Ok(None);
+    };
+    let instance = invites::instance_key(Some(&instance));
+    Ok(storage.invitation(account, uid, &instance)?)
+}
 
 impl Engine {
     /// Reads the invitation of `body` against the account's record of the
     /// event and updates the record: a later message, an answer or a
     /// cancellation changes what an earlier one means (see
-    /// [`invites::track`]). The invitation gets its [`state`] and the
-    /// answers of the attendees.
+    /// [`invites::track`]), when its sender may say so. The invitation gets
+    /// its [`state`] and the answers of the attendees.
     ///
     /// [`state`]: fluxmail_proto::Invitation::state
     pub(in crate::engine) fn track_invitation(
@@ -31,32 +241,19 @@ impl Engine {
         let Some(invitation) = body.invitation.as_deref_mut() else {
             return Ok(());
         };
-        let instance = invites::instance_key(invitation.recurrence_id.as_ref());
+        let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        let held = storage.invitation(account, &invitation.uid, &instance)?;
-        let (record, changed) = match invites::track(account, held.as_ref(), invitation) {
-            Some(changed) => {
-                if !storage.put_invitation(&changed)? {
-                    return Ok(());
-                }
-                (changed, true)
-            }
-            None => match held {
-                Some(held) => (held, false),
-                None => return Ok(()),
-            },
-        };
-        invites::overlay(&record, invitation);
-        if changed {
-            let now = self.shared.clock.now();
-            super::super::calendar::mirror_invitation(
-                &mut storage,
-                account,
-                Some(message),
-                invitation,
-                &record,
-                now,
-            )?;
+        let mailed = mailed(&storage, account, message, invitation, &body.reply_to)?;
+        let record = remember(
+            &mut storage,
+            account,
+            Some(message),
+            invitation,
+            &mailed,
+            now,
+        )?;
+        if record.is_none() {
+            invitation.state.cancelled = invites::withdraws(invitation);
         }
         Ok(())
     }
@@ -222,16 +419,34 @@ impl Engine {
             },
         )?;
         let mut storage = self.shared.lock()?;
-        let instance = invites::instance_key(invitation.recurrence_id.as_ref());
-        let held = storage.invitation(account, &invitation.uid, &instance)?;
-        let record = invites::answered(account, held, &invitation, &me.address, response, now);
+        let (held, series) = known_records(&storage, account, &invitation)?;
+        let record = invites::answered(
+            account,
+            held,
+            series.as_ref(),
+            &invitation,
+            &me.address,
+            response,
+            now,
+        );
         storage.put_invitation(&record)?;
         invites::overlay(&record, &mut invitation);
-        super::super::calendar::mirror_invitation(
+        if invites::outdated(&record, &invitation)
+            || (response == InvitationResponse::Declined
+                && deleted_here(&storage, account, &record)?)
+        {
+            // A later copy of the same version is known: the answer counts
+            // for it, and what this one says of the event does not. Nor does
+            // declining bring back an event the person deleted.
+            invitation.method = InvitationMethod::Reply;
+            invitation.attendees = vec![me];
+        }
+        mirror_invitation(
             &mut storage,
             account,
             Some(message),
             &invitation,
+            &[],
             &record,
             now,
         )?;
@@ -275,7 +490,7 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     } else {
         raw
     };
-    let Some(invitation) = parse::body(MessageId::new(0), &entity).invitation else {
+    let Some(mut invitation) = parse::body(MessageId::new(0), &entity).invitation else {
         return Ok(());
     };
     // An answer was recorded when it was given, and an event of someone else
@@ -283,29 +498,22 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     let own = matches!(
         invitation.method,
         InvitationMethod::Request | InvitationMethod::Cancel
-    ) && invitation.organizer.as_ref().is_some_and(|organizer| {
-        organizer
-            .address
-            .trim()
-            .eq_ignore_ascii_case(&entry.envelope.from)
-    });
+    ) && invitation
+        .organizer
+        .as_ref()
+        .is_some_and(|organizer| compose::same_address(&organizer.address, &entry.envelope.from));
     if !own {
         return Ok(());
     }
+    let now = ctx.shared.clock.now();
     let mut storage = ctx.lock()?;
-    let instance = invites::instance_key(invitation.recurrence_id.as_ref());
-    let held = storage.invitation(ctx.account, &invitation.uid, &instance)?;
-    if let Some(record) = invites::track(ctx.account, held.as_ref(), &invitation) {
-        storage.put_invitation(&record)?;
-        let now = ctx.shared.clock.now();
-        super::super::calendar::mirror_invitation(
-            &mut storage,
-            ctx.account,
-            None,
-            &invitation,
-            &record,
-            now,
-        )?;
-    }
+    remember(
+        &mut storage,
+        ctx.account,
+        None,
+        &mut invitation,
+        &Mailed::by(&entry.envelope.from),
+        now,
+    )?;
     Ok(())
 }

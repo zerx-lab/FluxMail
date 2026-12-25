@@ -8,8 +8,8 @@ use std::{
     net::TcpStream,
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -18,14 +18,15 @@ use std::{
 
 use clap::Parser;
 use fluxmail_engine::{
-    Credential, Engine, EngineOptions, Envelope, Interrupt, Login, PopConnector, PopEntry,
-    PopFeatures, PopSession, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures,
-    Submitter,
+    AuthError, AuthErrorKind, Authorizer, Credential, Discovery, DiscoveryError, Engine,
+    EngineOptions, Envelope, Grant, Interrupt, Login, PendingGrant, PopConnector, PopEntry,
+    PopFeatures, PopSession, Refreshed, RemoteError, RemoteErrorKind, Services, Submission,
+    SubmissionFeatures, Submitter, TokenPurpose,
 };
 use fluxmail_host::Keychain;
 use fluxmail_proto::{
-    Auth, Command, EmailAddress, Endpoint, Failure, NewAccount, Pop3Retention, Pop3Settings, Query,
-    Response, Security, ServerSettings,
+    Auth, Command, EmailAddress, Endpoint, Failure, NewAccount, OAuthProvider, Pop3Retention,
+    Pop3Settings, Query, Response, Security, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use rmcp::{RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService};
@@ -37,7 +38,7 @@ use crate::{
     accounts::{self, Person, Wanted},
     daemon::{self, Service},
     ipc::{self, Client},
-    server::{MailServer, Options},
+    server::{MailServer, Options, UNHEARD},
 };
 
 const INVOICE: &str = "From: Grace <grace@example.org>\r\n\
@@ -116,6 +117,8 @@ impl PopSession for Maildrop {
 struct Relay {
     taken: Arc<Mutex<Vec<(Envelope, String)>>>,
     down: Arc<AtomicBool>,
+    /// How many recipients it takes in one transaction.
+    at_once: Arc<Mutex<Option<u32>>>,
 }
 
 impl Submitter for Relay {
@@ -129,7 +132,10 @@ impl Submitter for Relay {
 
 impl Submission for Relay {
     fn features(&self) -> SubmissionFeatures {
-        SubmissionFeatures::default()
+        SubmissionFeatures {
+            max_recipients: *self.at_once.lock().unwrap(),
+            ..SubmissionFeatures::default()
+        }
     }
 
     fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
@@ -161,6 +167,91 @@ impl Submission for Relay {
     fn quit(&mut self) {}
 }
 
+/// Discovery that finds nothing, and only once the test lets go of it.
+struct SlowDiscovery(Mutex<mpsc::Receiver<()>>);
+
+impl Discovery for SlowDiscovery {
+    fn discover(&self, _: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
+        // An error is the sender being dropped, which is the signal.
+        self.0.lock().unwrap().recv().unwrap_err();
+        Ok(Vec::new())
+    }
+}
+
+/// A provider whose page nobody ever finishes; each sign-in has its own.
+#[derive(Default)]
+struct Unattended(AtomicU32);
+
+impl Authorizer for Unattended {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        let number = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(OpenPage {
+            url: format!("https://provider.example/{number}"),
+            closed: Arc::default(),
+        }))
+    }
+
+    fn refresh(&self, _: &OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
+        Err(AuthError::new(AuthErrorKind::Denied, "nobody signed in"))
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+struct OpenPage {
+    url: String,
+    closed: Arc<Closed>,
+}
+
+#[derive(Default)]
+struct Closed(Mutex<bool>, Condvar);
+
+impl Interrupt for Closed {
+    fn interrupt(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+}
+
+impl PendingGrant for OpenPage {
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn wait(&mut self, timeout: Duration) -> Result<Grant, AuthError> {
+        let closed = self.closed.0.lock().unwrap();
+        let (closed, _) = self
+            .closed
+            .1
+            .wait_timeout_while(closed, timeout, |closed| !*closed)
+            .unwrap();
+        Err(if *closed {
+            AuthError::new(AuthErrorKind::Denied, "canceled")
+        } else {
+            AuthError::new(AuthErrorKind::TimedOut, "nobody signed in")
+        })
+    }
+
+    fn complete(&mut self, _: &str) -> Result<Grant, AuthError> {
+        Err(AuthError::new(AuthErrorKind::Invalid, "not an answer"))
+    }
+
+    fn is_open(&self) -> bool {
+        !*self.closed.0.lock().unwrap()
+    }
+
+    fn interrupter(&self) -> Arc<dyn Interrupt> {
+        Arc::<Closed>::clone(&self.closed)
+    }
+}
+
 struct Rig {
     data: TempDir,
     files: TempDir,
@@ -170,6 +261,10 @@ struct Rig {
 
 impl Rig {
     fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+
+    fn start_with(change: impl FnOnce(&mut Services)) -> Self {
         let relay = Relay::default();
         let mut services = fluxmail_host::services(
             Box::new(SqliteStorage::open_in_memory().unwrap()),
@@ -179,6 +274,7 @@ impl Rig {
         );
         services.pop3 = Box::new(Maildrop);
         services.submitter = Box::new(relay.clone());
+        change(&mut services);
         let data = tempfile::tempdir().unwrap();
         let engine = Engine::new(services, EngineOptions::default());
         let service = daemon::serve(data.path(), engine).unwrap();
@@ -235,18 +331,28 @@ impl Rig {
             read_only,
             browse: Arc::new(|_| {}),
             patience: Duration::from_secs(20),
+            unheard: UNHEARD,
         })
         .await
     }
 
     /// A session whose browser hands over the addresses it is sent to.
     async fn browsing(&self, patience: Duration) -> (Session, mpsc::Receiver<String>) {
+        self.browsing_for(patience, UNHEARD).await
+    }
+
+    async fn browsing_for(
+        &self,
+        patience: Duration,
+        unheard: Duration,
+    ) -> (Session, mpsc::Receiver<String>) {
         let (visit, visits) = mpsc::channel();
         let options = Options {
             files: None,
             read_only: false,
             browse: Arc::new(move |url| visit.send(url.to_owned()).unwrap()),
             patience,
+            unheard,
         };
         (self.serve(options).await, visits)
     }
@@ -430,6 +536,140 @@ fn a_slow_person_is_waited_for_and_a_changed_request_starts_over() {
 }
 
 #[test]
+fn an_outcome_nobody_heard_does_not_answer_a_later_request() {
+    run(async {
+        let rig = Rig::start();
+        let patience = Duration::from_millis(300);
+        let (session, visits) = rig.browsing(patience).await;
+        session.json("add_account", setup_of("Ada")).await;
+        let (url, visits) = next_visit(visits).await;
+        assert!(visit(&url, Some("secret")).await.contains("is signed in"));
+        // The agent never asks how it ended, and removes the account.
+        let accounts = session.json("list_accounts", json!({})).await;
+        let id = json!({"account_id": accounts[0]["id"]});
+        session.call("remove_account", id).await.unwrap();
+        let again = session.json("add_account", setup_of("Ada")).await;
+        assert_eq!(again["status"], "waiting_for_user", "{again}");
+        let (new, _visits) = next_visit(visits).await;
+        assert_ne!(new, url);
+
+        // The account that is being set up can be removed too, once.
+        let accounts = session.json("list_accounts", json!({})).await;
+        let id = json!({"account_id": accounts[0]["id"]});
+        session.call("remove_account", id.clone()).await.unwrap();
+        session.call("list_accounts", json!({})).await.unwrap_err();
+        session.call("remove_account", id).await.unwrap_err();
+
+        // Access expired again long after the last sign-in.
+        let rig = Rig::start().with_account("ada@example.org");
+        let (session, visits) = rig.browsing_for(patience, Duration::ZERO).await;
+        let accounts = session.json("list_accounts", json!({})).await;
+        let id = json!({"account_id": accounts[0]["id"]});
+        session.json("sign_in_account", id.clone()).await;
+        let (url, visits) = next_visit(visits).await;
+        assert!(visit(&url, Some("secret")).await.contains("is signed in"));
+        // The page is answered just before the outcome is kept.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let again = session.json("sign_in_account", id).await;
+        assert_eq!(again["status"], "waiting_for_user", "{again}");
+        assert_ne!(next_visit(visits).await.0, url);
+    });
+}
+
+#[test]
+fn an_abandoned_provider_page_keeps_nobody_from_removing_or_starting_over() {
+    run(async {
+        let rig = Rig::start_with(|services| {
+            services.authorizer = Box::new(Unattended::default());
+        });
+        let (session, visits) = rig.browsing(Duration::from_millis(300)).await;
+        let setup = |name: &str| json!({"address": "ada@gmail.com", "name": name});
+        session.json("add_account", setup("Ada")).await;
+        let (first, visits) = next_visit(visits).await;
+        let accounts = session.json("list_accounts", json!({})).await;
+        let id = json!({"account_id": accounts[0]["id"]});
+        session.call("remove_account", id).await.unwrap();
+        session.call("list_accounts", json!({})).await.unwrap_err();
+
+        let again = session.json("add_account", setup("Ada")).await;
+        assert_eq!(again["status"], "waiting_for_user", "{again}");
+        let (second, visits) = next_visit(visits).await;
+        assert_ne!(second, first);
+
+        // Another request takes the place of the one that waits.
+        let other = session.json("add_account", setup("Grace")).await;
+        assert_eq!(other["status"], "waiting_for_user", "{other}");
+        assert_ne!(next_visit(visits).await.0, second);
+        let accounts = session.json("list_accounts", json!({})).await;
+        assert_eq!(accounts.as_array().unwrap().len(), 1);
+        assert_eq!(accounts[0]["name"], "Grace");
+    });
+}
+
+#[test]
+fn an_added_account_is_reported_however_late_the_agent_asks() {
+    run(async {
+        let rig = Rig::start();
+        let patience = Duration::from_millis(300);
+        let (session, visits) = rig.browsing_for(patience, Duration::ZERO).await;
+        session.json("add_account", setup_of("Ada")).await;
+        let (url, visits) = next_visit(visits).await;
+        assert!(visit(&url, Some("secret")).await.contains("is signed in"));
+        // The page is answered just before the outcome is kept.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let done = session.call("add_account", setup_of("Ada")).await;
+        assert!(done.unwrap().starts_with("Added ada@example.org"));
+
+        // Not when another session has removed the account by then.
+        let accounts = session.json("list_accounts", json!({})).await;
+        let id = json!({"account_id": accounts[0]["id"]});
+        session.call("remove_account", id).await.unwrap();
+        session.json("add_account", setup_of("Ada")).await;
+        let (url, visits) = next_visit(visits).await;
+        assert!(visit(&url, Some("secret")).await.contains("is signed in"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (elsewhere, _visits) = rig.browsing(patience).await;
+        let accounts = elsewhere.json("list_accounts", json!({})).await;
+        let id = json!({"account_id": accounts[0]["id"]});
+        elsewhere.call("remove_account", id).await.unwrap();
+        let again = session.json("add_account", setup_of("Ada")).await;
+        assert_eq!(again["status"], "waiting_for_user", "{again}");
+        assert_ne!(next_visit(visits).await.0, url);
+    });
+}
+
+#[test]
+fn no_page_is_announced_while_the_servers_are_looked_up() {
+    run(async {
+        let (release, held) = mpsc::channel();
+        let rig = Rig::start_with(|services| {
+            services.discovery = Box::new(SlowDiscovery(Mutex::new(held)));
+        });
+        let (session, visits) = rig.browsing(Duration::from_millis(300)).await;
+        let address = json!({"address": "ada@example.org"});
+        let waiting = session.json("add_account", address.clone()).await;
+        assert_eq!(waiting["status"], "waiting_for_user");
+        assert_eq!(waiting["url"], Value::Null);
+        let note = waiting["note"].as_str().unwrap();
+        assert!(note.contains("no page is open yet"), "{note}");
+        visits.try_recv().unwrap_err();
+
+        drop(release);
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let answer = session.call("add_account", address.clone()).await;
+                if answer.is_err() {
+                    break answer;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ended.unwrap_err().contains("no servers are known"));
+    });
+}
+
+#[test]
 fn a_setup_with_half_the_servers_is_refused() {
     run(async {
         let rig = Rig::start();
@@ -483,6 +723,41 @@ fn a_mistyped_password_is_asked_for_again_before_the_setup_is_undone() {
     let mut answers = ["wrong", "secret"].into_iter();
     accounts::run(&client, add(), &mut Typist(|| answers.next().unwrap())).unwrap();
     assert_eq!(known(), 1);
+}
+
+/// Someone who leaves the page open while another session, which types the
+/// right password, sets the same account up.
+struct Abandoning<'a>(&'a Rig);
+
+impl Person for Abandoning<'_> {
+    fn browse(&mut self, _: &str) -> Result<(), Failure> {
+        Err(ipc::unavailable("there is no browser"))
+    }
+
+    fn enter_code(&mut self, _: &str, _: &str) -> Result<(), Failure> {
+        Err(ipc::unavailable("there is no other device"))
+    }
+
+    fn secret(&mut self, _: &Wanted<'_>) -> Result<String, Failure> {
+        let host = "mail.example.org";
+        let add = account_command(&["add", "ada@example.org", "--pop3", host, "--smtp", host]);
+        accounts::run(&self.0.client(), add, &mut Typist(|| "secret")).unwrap();
+        Err(ipc::unavailable("nobody filled in the page"))
+    }
+}
+
+#[test]
+fn an_abandoned_setup_leaves_the_account_another_session_finished() {
+    let rig = Rig::start();
+    let client = rig.client();
+    let host = "mail.example.org";
+    let add = account_command(&["add", "ada@example.org", "--pop3", host, "--smtp", host]);
+    accounts::run(&client, add, &mut Abandoning(&rig)).unwrap();
+    let Response::Accounts(known) = client.query(Query::Accounts).unwrap() else {
+        panic!("no accounts");
+    };
+    assert_eq!(known.len(), 1);
+    assert!(known[0].settings.is_some());
 }
 
 #[test]
@@ -564,6 +839,16 @@ fn mail_is_synced_listed_searched_and_read() {
             .call("search_messages", json!({"since": "yesterday"}))
             .await;
         assert!(refused.unwrap_err().contains("yesterday"));
+
+        // After the last message the folder ends; after one that is gone it
+        // is not known to.
+        let last = json!({"before_id": invoice["id"]});
+        let end = session.json("list_messages", last).await;
+        assert_eq!(end, json!({"messages": []}));
+        let gone = session
+            .call("list_messages", json!({"before_id": 999}))
+            .await;
+        assert!(gone.unwrap_err().contains("without before_id"));
 
         let id = &invoice["id"];
         let whole = session
@@ -714,6 +999,62 @@ fn what_cannot_be_sent_says_so_and_nothing_leaves() {
         let error = refused(json!({"from": "ada@example.org", "to": ["lost@example.org"]})).await;
         assert!(error.contains("could not be confirmed"), "{error}");
         assert!(!error.contains("not sent"), "{error}");
+    });
+}
+
+#[test]
+fn a_message_that_reached_only_some_recipients_is_not_called_sent() {
+    run(async {
+        let rig = Rig::start().with_account("ada@example.org");
+        *rig.relay.at_once.lock().unwrap() = Some(1);
+        let session = rig.session(false, false).await;
+        let mail = json!({
+            "to": ["alan@example.org", "nobody@example.org"],
+            "subject": "Hi",
+            "text": "Hi",
+        });
+        let answer = session.json("send_message", mail).await;
+        assert_eq!(answer["status"], "partly_sent", "{answer}");
+        let note = answer["note"].as_str().unwrap();
+        assert!(note.contains("no such user"), "{note}");
+        assert!(note.contains("not tried again"), "{note}");
+        let outbox = session.json("list_outbox", json!({})).await;
+        assert_eq!(outbox[0]["id"], answer["outbox_id"]);
+        assert_eq!(outbox[0]["state"], "failed");
+        assert_eq!(outbox[0]["partly_delivered"], true);
+        assert_eq!(outbox[0]["already_delivered"], Value::Null);
+        let taken = rig.relay.taken.lock().unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0.recipients, ["alan@example.org"]);
+    });
+}
+
+#[test]
+fn several_recipients_in_one_entry_are_refused_before_anything_is_queued() {
+    run(async {
+        let rig = Rig::start().with_account("ada@example.org");
+        let session = rig.session(false, false).await;
+        let mail = |to: &str| json!({"to": [to], "subject": "Hi", "text": "Hi"});
+        for several in [
+            "Bob <bob@example.org>, Alan <alan@example.org>",
+            "\"Bob\" <bob@example.org>, \"Alan\" <alan@example.org>",
+            "bob@example.org, Alan <alan@example.org>",
+            "bob@example.org, alan@example.org",
+            "Smith, Alan <alan@example.org>",
+        ] {
+            let refused = session.call("send_message", mail(several)).await;
+            refused.unwrap_err();
+        }
+        assert_eq!(session.json("list_outbox", json!({})).await, json!([]));
+        assert!(rig.relay.taken.lock().unwrap().is_empty());
+
+        // A quoted name may hold what separates mailboxes elsewhere.
+        let named = mail("\"Smith, \\\"Al\\\" Alan\" <alan@example.org>");
+        let sent = session.json("send_message", named).await;
+        assert_eq!(sent, json!({"status": "sent"}));
+        let taken = rig.relay.taken.lock().unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0.recipients, ["alan@example.org"]);
     });
 }
 

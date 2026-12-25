@@ -385,6 +385,36 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
 }
 
 #[test]
+fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
+    const ROWS: usize = 6;
+    let (rig, _) = Rig::sending(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+    rig.drain();
+
+    rig.engine
+        .execute(Command::SendMerge {
+            request: MergeRequest {
+                template,
+                account: rig.account,
+                identity: None,
+                compose: ComposeId(100),
+                rows: (0..ROWS)
+                    .map(|at| row(&format!("reader{at}@example.org"), &[("name", "Ann")]))
+                    .collect(),
+            },
+        })
+        .unwrap();
+
+    // The worker announces what it does with the messages after that.
+    let first = rig.drain().into_iter().find_map(|event| match event {
+        Event::OutboxChanged(items) => Some(items.len()),
+        _ => None,
+    });
+    assert_eq!(first, Some(ROWS));
+}
+
+#[test]
 fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
     let (rig, _) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();

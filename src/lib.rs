@@ -21,6 +21,8 @@ mod mail_html_translate;
 mod mail_security;
 mod nav;
 mod pages;
+mod picked_file;
+mod private_files;
 mod recipient;
 mod store;
 mod ui;
@@ -140,7 +142,7 @@ pub fn test_root_with_extensions(setup: impl FnOnce(Extensions) + Send + 'static
 }
 
 /// Capabilities declared by FluxMail (kept in sync with `nsh.json`).
-pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"notifications":true,"picker":true,"openUrl":{"schemes":["https","http"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
+pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
 
 /// Configures any custom [`Root`] with FluxMail's theme tokens, translations,
 /// capabilities, and main window defaults.
@@ -240,13 +242,15 @@ fn app_shell(
     let prefs = Preferences::load();
     provide_context(prefs);
     ui::appearance::apply(prefs);
+    ui::provide_today();
     store.follow_site_icons(prefs);
-    pages::clean_up_printed_pages(store);
+    private_files::clean_up(store);
     store.forget_colors_of_removed_accounts(prefs);
     let nav = Nav::new();
     provide_context(nav);
     pages::ensure_compose_cache(nav);
     pages::provide_book();
+    pages::provide_label_dialogs();
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
@@ -292,6 +296,7 @@ fn app_shell(
             .child(pages::standalone_mail_pages())
             .child((!is_desktop()).then(pages::mobile_compose_dialog))
             .child(pages::contact_editor_overlay())
+            .child(pages::label_dialogs())
             .child(pages::block_sender_dialog())
             // Over any dialog: a refused certificate is judged where the
             // error shows, without losing what that dialog holds.
@@ -322,4 +327,16 @@ fn app_shell(
         // person chose (`ui::appearance::window_attributes` keeps it open).
         .on_close_press(move |reason| residency.close_main_window(reason))
         .content(content)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn android_keeps_mail_out_of_backups_and_transfers() {
+        let app: serde_json::Value = serde_json::from_str(include_str!("../nsh.json")).unwrap();
+        assert_eq!(
+            app.pointer("/android/allowBackup"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
 }

@@ -2,7 +2,10 @@
 //! archive recursive browsing, image zoom/rotate, virtualized tables/code/diff,
 //! native video/audio playback, and pluggable extension viewer slots.
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell, collections::BTreeMap, future::poll_fn, rc::Rc, sync::Arc, task::Poll,
+    time::Duration,
+};
 
 use base64::Engine as _;
 use fluxmail_proto::{
@@ -10,13 +13,14 @@ use fluxmail_proto::{
     AttachmentThreatKind,
 };
 use nsh_base::{
-    DataTableColumn, DataTableRows, DiffInline, DiffLayout, TreeEntry, TreeItem, button,
-    data_table, diff_view, editor, text_view, theme, tree,
+    DataTableClasses, DataTableColumn, DataTableRows, DiffInline, DiffLayout, MarkdownOptions,
+    TreeEntry, TreeItem, TreeItemPress, button, data_table, diff_view, editor, text_view, theme,
+    tree,
 };
 use nsh_core::{
     LineHeight,
-    audio::PlayerSettings,
-    element::{AudioPlayer, ImageSrc, audio_player, image, svg, video, web_view_html},
+    audio::{AudioEvent, PlayerSettings},
+    element::{AudioPlayer, ImageSrc, audio_player, image, video, web_view_html},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -34,7 +38,7 @@ use crate::{
         ArchiveEntry, CalendarEventPreview, ContactCardPreview, OfdPagePreview, ParsedPreview,
         PdfSummary, SheetData, TreeNodeData,
     },
-    attachment_security::{PolicyDecision, evaluate_action},
+    attachment_security::{PolicyDecision, evaluate_action, finding_text},
     extensions::{SlotId, ensure_extensions},
     i18n::tr,
     mail_security::format_file_size,
@@ -44,6 +48,10 @@ use crate::{
 /// window shrinks the stage and the viewer in it ([`shrinks`]).
 const PREVIEW_STAGE_HEIGHT: f32 = 520.0;
 const PDF_PREVIEW_SCHEME: &str = "fluxmail-att";
+/// How high an image is at most before the person zooms in.
+const IMAGE_HEIGHT: f32 = 460.0;
+/// The room around an image on its stage, on each side.
+const IMAGE_INSET: f32 = 12.0;
 
 /// Rendered stage payload inside [`attachment_preview_modal`].
 #[derive(Clone)]
@@ -466,10 +474,8 @@ fn render_security_banner(
         }
     };
 
-    let summary_line = findings
-        .first()
-        .map(|f| f.summary.clone())
-        .unwrap_or_default();
+    let first = findings.first().cloned();
+    let summary_line = move || first.as_ref().map(finding_text).unwrap_or_default();
 
     view()
         .gap_2()
@@ -540,12 +546,12 @@ fn render_security_banner(
                 .border_color(move || theme().border);
             for finding in &findings {
                 let badge = threat_badge(&finding.kind);
+                let reason = finding_text(finding);
                 let line = match &finding.detail {
-                    Some(detail) => format!(
-                        "[{badge} · {}] {} ({detail})",
-                        finding.detector, finding.summary
-                    ),
-                    None => format!("[{badge} · {}] {}", finding.detector, finding.summary),
+                    Some(detail) => {
+                        format!("[{badge} · {}] {reason} ({detail})", finding.detector)
+                    }
+                    None => format!("[{badge} · {}] {reason}", finding.detector),
                 };
                 list = list.child(
                     text(line)
@@ -629,20 +635,7 @@ fn render_parsed_stage(
             let src = ImageSrc::from(format!("data:{mime};base64,{encoded}"));
             render_image_stage(src, dimensions)
         }
-        ParsedPreview::Svg { sanitized_markup } => shrinks(view())
-            .w_full()
-            .max_h(px(520.0))
-            .p_4()
-            .items_center()
-            .justify_center()
-            .rounded(small_radius)
-            .bg(move || theme().muted.opacity(0.45))
-            .child(
-                shrinks(svg(ImageSrc::svg_markup(&sanitized_markup)))
-                    .w_full()
-                    .h(px(440.0)),
-            )
-            .into_element(),
+        ParsedPreview::Svg { sanitized_markup } => render_svg_stage(&sanitized_markup, opens),
         ParsedPreview::Markdown {
             source,
             charset,
@@ -742,38 +735,127 @@ fn render_parsed_stage(
             cards,
             raw_fallback,
         } => render_contact_stage(cards, raw_fallback),
-        ParsedPreview::Unsupported { mime } => view()
-            .w_full()
-            .py_10()
-            .px_4()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .rounded(small_radius)
-            .bg(move || theme().muted.opacity(0.45))
-            .child(icon(Icon::File, IconSize::Lg).text_color(move || theme().muted_foreground))
-            .child(
-                text(tr(if opens {
-                    "mail.reader.attachment_no_preview"
-                } else {
-                    "mail.reader.attachment_cannot_open"
-                }))
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().popover_foreground),
-            )
-            .child(
-                text(mime)
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .into_element(),
+        ParsedPreview::Unsupported { mime } => render_unsupported_stage(mime.into(), opens),
     }
+}
+
+fn render_unsupported_stage(mime: SharedString, opens: bool) -> AnyElement {
+    view()
+        .w_full()
+        .py_10()
+        .px_4()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .rounded(small_radius)
+        .bg(move || theme().muted.opacity(0.45))
+        .child(icon(Icon::File, IconSize::Lg).text_color(move || theme().muted_foreground))
+        .child(
+            text(tr(if opens {
+                "mail.reader.attachment_no_preview"
+            } else {
+                "mail.reader.attachment_cannot_open"
+            }))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().popover_foreground),
+        )
+        .child(
+            text(mime)
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .into_element()
+}
+
+/// An SVG can make NSH's renderer overflow its stack, which ends the app. The
+/// web view draws in a process of its own, and an image there runs and loads
+/// nothing.
+fn render_svg_stage(markup: &str, opens: bool) -> AnyElement {
+    let image = base64::engine::general_purpose::STANDARD.encode(markup);
+    let document = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">
+<style>
+html, body {{ height: 100%; margin: 0; background: transparent; }}
+img {{ display: block; width: 100%; height: 100%; object-fit: contain; }}
+</style>
+</head>
+<body><img alt="" src="data:image/svg+xml;base64,{image}"></body>
+</html>"#
+    );
+    let available = signal(true);
+    shrinks(view())
+        .w_full()
+        .child(dynamic(move || {
+            if !available.get() {
+                return render_unsupported_stage("image/svg+xml".into(), opens);
+            }
+            shrinks(view())
+                .test_id("attachment-svg")
+                .w_full()
+                .h(px(460.0))
+                .p_4()
+                .rounded(small_radius)
+                .overflow_hidden()
+                .bg(move || theme().muted.opacity(0.45))
+                .child(
+                    web_view_html(document.clone(), None)
+                        .incognito(true)
+                        .java_script_enabled(false)
+                        .scrollable(true)
+                        .allow_navigation::<&str>([])
+                        .on_unavailable(move |_: &str| available.set(false))
+                        .w_full()
+                        .h_full(),
+                )
+                .into_element()
+        }))
+        .into_element()
+}
+
+/// The width and height at which an image shows whole in `room`, times
+/// `zoom`. A `turned` one lies on its side: its width runs down the stage.
+/// An image of unknown size gets all the room.
+fn fitted_size(
+    dimensions: Option<(u32, u32)>,
+    room: (f32, f32),
+    zoom: f32,
+    turned: bool,
+) -> (f32, f32) {
+    let room = if turned { (room.1, room.0) } else { room };
+    let Some((width, height)) = dimensions else {
+        return (room.0 * zoom, room.1 * zoom);
+    };
+    // The preview refuses images with more pixels on a side, or with none.
+    let side = |pixels: u32| f32::from(u16::try_from(pixels).unwrap_or(u16::MAX).max(1));
+    let (width, height) = (side(width), side(height));
+    let scale = (room.0 / width).min(room.1 / height) * zoom;
+    (width * scale, height * scale)
 }
 
 fn render_image_stage(src: ImageSrc, dimensions: Option<(u32, u32)>) -> AnyElement {
     let zoom = signal(1.0_f32);
-    let rotation_deg = signal(0.0_f32);
+    let quarter_turns = signal(0_u8);
+    let stage_width = signal(0.0_f32);
+    let size = computed(move || {
+        let room = (stage_width.get() - 2.0 * IMAGE_INSET).max(0.0);
+        let turned = quarter_turns.get() % 2 == 1;
+        fitted_size(dimensions, (room, IMAGE_HEIGHT), zoom.get(), turned)
+    });
+    // What the image covers of the stage: turning it does not lay it out
+    // again.
+    let frame = computed(move || {
+        let (width, height) = size.get();
+        if quarter_turns.get() % 2 == 1 {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    });
     let dim_label = dimensions.map(|(w, h)| format!("{w} × {h} px"));
 
     shrinks(view())
@@ -839,7 +921,7 @@ fn render_image_stage(src: ImageSrc, dimensions: Option<(u32, u32)>) -> AnyEleme
                                 tr("mail.reader.attachment_rotate"),
                             )
                             .on_press(move || {
-                                rotation_deg.update(|r| *r = (*r + 90.0) % 360.0);
+                                quarter_turns.update(|turns| *turns = (*turns + 1) % 4);
                             }),
                         ),
                 ),
@@ -850,22 +932,59 @@ fn render_image_stage(src: ImageSrc, dimensions: Option<(u32, u32)>) -> AnyEleme
                 .max_h(px(500.0))
                 .rounded(small_radius)
                 .bg(move || theme().muted.opacity(0.5))
+                .on_layout(move |bounds: &Bounds<Points>| stage_width.set(bounds.size.width.0))
                 .child(
-                    view()
+                    scroll()
+                        .horizontal()
                         .w_full()
-                        .min_h(px(260.0))
-                        .p_3()
-                        .items_center()
-                        .justify_center()
+                        .flex_shrink(0.0)
+                        .flex_grow(0.0)
                         .child(
-                            image(src)
-                                .w_full()
-                                .max_h(move || px(460.0 * zoom.get()))
-                                .rotate(move || deg(rotation_deg.get()))
-                                .object_fit(ResizeMode::Contain),
+                            view()
+                                .w(move || {
+                                    px((frame.get().0 + 2.0 * IMAGE_INSET).max(stage_width.get()))
+                                })
+                                .min_h(px(260.0))
+                                .p(px(IMAGE_INSET))
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    view()
+                                        .test_id("attachment-image")
+                                        .w(move || px(frame.get().0))
+                                        .h(move || px(frame.get().1))
+                                        .flex_shrink(0.0)
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            image(src)
+                                                .w(move || px(size.get().0))
+                                                .h(move || px(size.get().1))
+                                                .flex_shrink(0.0)
+                                                .rotate(move || {
+                                                    deg(f32::from(quarter_turns.get()) * 90.0)
+                                                })
+                                                .object_fit(ResizeMode::Contain),
+                                        ),
+                                ),
                         ),
                 ),
         )
+        .into_element()
+}
+
+/// The Markdown of an attachment, with its images by their names: loading one
+/// would tell its sender that the file was opened, and it may be an SVG, which
+/// NSH should not draw (see [`render_svg_stage`]).
+fn markdown_text(markdown: String) -> AnyElement {
+    text_view()
+        .markdown(SharedString::from(markdown))
+        .options(MarkdownOptions {
+            images: false,
+            ..MarkdownOptions::default()
+        })
+        .selectable(true)
+        .w_full()
         .into_element()
 }
 
@@ -888,14 +1007,7 @@ fn render_markdown_stage(
                 .max_h(px(480.0))
                 .rounded(small_radius)
                 .bg(move || theme().muted.opacity(0.35))
-                .child(
-                    view().p_4().child(
-                        text_view()
-                            .markdown(SharedString::from(markdown))
-                            .selectable(true)
-                            .w_full(),
-                    ),
-                ),
+                .child(view().p_4().child(markdown_text(markdown))),
         )
         .child(render_truncation_footer(truncated, on_load_full))
         .into_element()
@@ -1261,18 +1373,30 @@ svg {{ width: 100%; height: auto; max-width: 820px; background: white; box-shado
                     .h(px(480.0))
                     .rounded(small_radius)
                     .bg(move || theme().muted.opacity(0.35))
-                    .child(
-                        view().p_4().child(
-                            text_view()
-                                .markdown(SharedString::from(summary_markdown.clone()))
-                                .selectable(true)
-                                .w_full(),
-                        ),
-                    )
+                    .child(view().p_4().child(markdown_text(summary_markdown.clone())))
                     .into_element()
             }
         }))
         .into_element()
+}
+
+/// The look of a spreadsheet's table, which NSH leaves to the app. Every cell
+/// keeps a clear border, so that selecting one does not move its text.
+fn table_classes() -> DataTableClasses {
+    let mut classes = DataTableClasses::default();
+    classes.header = Some("bg-muted border-b border-border".into());
+    classes.header_cell =
+        Some("px-2 text-xs font-medium text-muted-foreground border border-transparent".into());
+    classes.header_cell_selected = Some("text-foreground".into());
+    classes.row_odd = Some("bg-muted/40".into());
+    classes.cell = Some("px-2 text-xs text-foreground border border-transparent".into());
+    classes.cell_selected = Some("bg-primary/15 border-primary".into());
+    classes.selection_fill = Some("bg-primary/15".into());
+    classes.selection_outline = Some("border border-primary".into());
+    classes.row_header = Some("bg-muted text-xs text-muted-foreground".into());
+    classes.row_header_highlighted = Some("text-foreground".into());
+    classes.row_header_corner = Some("bg-muted".into());
+    classes
 }
 
 fn render_table_stage(
@@ -1284,6 +1408,7 @@ fn render_table_stage(
     let sheets_rc = Rc::new(sheets);
     let tab_sheets = Rc::clone(&sheets_rc);
     let body_sheets = Rc::clone(&sheets_rc);
+    let note_sheets = Rc::clone(&sheets_rc);
 
     shrinks(view())
         .gap_2()
@@ -1319,7 +1444,6 @@ fn render_table_stage(
                     let mut col = DataTableColumn::default();
                     col.key = SharedString::from(format!("c{col_idx}"));
                     col.title = Some(SharedString::from(title.clone()));
-                    col.sortable = true;
                     col.width = Some(px(140.0));
                     col
                 })
@@ -1345,6 +1469,7 @@ fn render_table_stage(
                     data_table()
                         .columns(columns)
                         .data(data)
+                        .classes(table_classes())
                         .stripe(true)
                         .cell_selectable(true)
                         .row_height(px(28.0))
@@ -1353,7 +1478,24 @@ fn render_table_stage(
                 )
                 .into_element()
         }))
-        .child(render_truncation_footer(truncated, on_load_full))
+        .child(dynamic(move || {
+            let cut = note_sheets
+                .get(active_sheet.get())
+                .filter(|sheet| sheet.truncated)
+                .map(|sheet| sheet.rows.len());
+            // The full file would show no more rows than these.
+            match cut {
+                Some(count) => Some(
+                    text(move || {
+                        nsh_core::t!("mail.reader.attachment_rows_truncated", count = count)
+                    })
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+                    .into_element(),
+                ),
+                None => render_truncation_footer(truncated.clone(), Rc::clone(&on_load_full)),
+            }
+        }))
         .into_element()
 }
 
@@ -1387,8 +1529,11 @@ fn render_archive_stage(
             .map(|e| e.path.clone())
             .collect(),
     );
-    let paths_for_select = Rc::clone(&file_paths);
-    let open_for_select = Rc::clone(&on_open_entry);
+    let paths_for_tap = Rc::clone(&file_paths);
+    let open_for_tap = Rc::clone(&on_open_entry);
+    // A finger opens a file with one tap, a pointer with a double click;
+    // Enter opens it everywhere, and the arrow keys only select.
+    let tap_opens = !is_desktop();
 
     shrinks(view())
         .gap_2()
@@ -1417,13 +1562,17 @@ fn render_archive_stage(
                         )
                         .render_item(render_styled_tree_row)
                         .on_action(move |id: &SharedString| {
-                            if paths_for_select.contains(id.as_ref()) {
-                                open_for_select(id.to_string());
-                            }
-                        })
-                        .on_selected_change(move |id: &SharedString| {
                             if file_paths.contains(id.as_ref()) {
                                 on_open_entry(id.to_string());
+                            }
+                        })
+                        .on_item_press(move |press: &TreeItemPress| {
+                            // The second press of a double tap is an action.
+                            if tap_opens
+                                && press.clicks < 2
+                                && paths_for_tap.contains(press.id.as_ref())
+                            {
+                                open_for_tap(press.id.to_string());
                             }
                         }),
                 ),
@@ -1626,6 +1775,7 @@ fn render_html_stage(sanitized_html: String) -> AnyElement {
 
 fn render_audio_stage(uri: String, mime: String) -> AnyElement {
     let playing = signal(false);
+    let failed = signal(false);
     let player_cell: Rc<RefCell<Option<AudioPlayer>>> = Rc::new(RefCell::new(Some(audio_player(
         &uri,
         PlayerSettings::default(),
@@ -1633,6 +1783,34 @@ fn render_audio_stage(uri: String, mime: String) -> AnyElement {
     let cleanup_cell = Rc::clone(&player_cell);
     cleanup(move || {
         cleanup_cell.borrow_mut().take();
+    });
+    let events_cell = Rc::clone(&player_cell);
+    spawn(async move {
+        // Borrowed for each poll only: the button uses the player meanwhile.
+        while let Some(event) = poll_fn(|cx| match events_cell.borrow_mut().as_mut() {
+            Some(player) => player.poll_next(cx),
+            None => Poll::Ready(None),
+        })
+        .await
+        {
+            match event {
+                AudioEvent::Ended => {
+                    // The next press plays it again.
+                    if let Some(player) = events_cell.borrow().as_ref() {
+                        player.seek(Duration::ZERO);
+                    }
+                    playing.set(false);
+                }
+                AudioEvent::Failed { message, .. } => {
+                    log::warn!("an audio attachment does not play: {message}");
+                    playing.set(false);
+                    failed.set(true);
+                }
+                _ => {}
+            }
+        }
+        // A refused player reports nothing more and never plays.
+        events_cell.borrow_mut().take();
     });
 
     view()
@@ -1658,17 +1836,25 @@ fn render_audio_stage(uri: String, mime: String) -> AnyElement {
                 }
             })
             .on_press(move || {
+                let player = player_cell.borrow();
+                let Some(player) = player.as_ref() else {
+                    return;
+                };
                 let next = !playing.get_untracked();
-                if let Some(player) = player_cell.borrow_mut().as_mut() {
-                    if next {
-                        player.play();
-                    } else {
-                        player.pause();
-                    }
+                if next {
+                    player.play();
+                } else {
+                    player.pause();
                 }
+                failed.set(false);
                 playing.set(next);
             }),
         )
+        .child(when(failed, || {
+            text(tr("mail.reader.attachment_play_failed"))
+                .text_xs()
+                .text_color(move || theme().destructive)
+        }))
         .into_element()
 }
 
@@ -1910,4 +2096,118 @@ fn render_truncation_footer(
             )
             .into_element()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        Size,
+        element::desktop::window as app_window,
+        platform::{Idiom, Os},
+    };
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+    use crate::{store::Palette, ui::theme::app_theme};
+
+    #[component]
+    fn TableFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let sheet = SheetData {
+                name: "People".to_owned(),
+                headers: vec!["Name".to_owned(), "City".to_owned()],
+                rows: vec![
+                    vec!["Ada".to_owned(), "London".to_owned()],
+                    vec!["Grace".to_owned(), "Arlington".to_owned()],
+                ],
+                truncated: false,
+            };
+            render_table_stage(vec![sheet], None, Rc::new(|| {}))
+        })
+    }
+
+    #[component]
+    fn ArchiveFixture() -> impl IntoElement {
+        let opened = signal(String::new());
+        let entries = ["a.txt", "b.txt"]
+            .map(|path| ArchiveEntry {
+                path: path.to_owned(),
+                size: 12,
+                compressed_size: 12,
+                is_dir: false,
+                encrypted: false,
+            })
+            .to_vec();
+        view()
+            .child(text(move || format!("opened:{}", opened.get())))
+            .child(render_archive_stage(
+                entries,
+                false,
+                false,
+                Rc::new(move |path: String| opened.set(path)),
+            ))
+    }
+
+    fn table() -> Headless {
+        let root = Root::of::<TableFixture>().tokens(app_theme(Palette::default()).into_tokens());
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(600.0)),
+            ..EngineConfig::new(root)
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Ada").unwrap();
+        app
+    }
+
+    #[test]
+    fn a_table_preview_offers_no_sorting_it_cannot_do() {
+        let app = table();
+        assert!(app.screen().matches("text:Name").unwrap());
+        assert_eq!(app.screen().count("id:sort:c0").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_selected_table_cell_looks_different_from_its_neighbor() {
+        let mut app = table();
+        let background = |app: &Headless, cell: &str| {
+            app.screen()
+                .view_style(cell)
+                .unwrap()
+                .unwrap()
+                .background_color
+        };
+        assert_eq!(background(&app, "role:cell[Ada]"), None);
+
+        app.press("text:Ada").unwrap();
+
+        assert!(background(&app, "role:cell[Ada]").is_some());
+        assert_eq!(background(&app, "role:cell[London]"), None);
+    }
+
+    #[test]
+    fn on_touch_a_tap_opens_an_archived_file_and_the_arrow_keys_only_select() {
+        const FIRST: &str = "role:treeitem[/^a\\.txt/]";
+        let mut config = EngineConfig {
+            viewport: Size::new(px(834.0), px(1194.0)),
+            ..EngineConfig::new(Root::of::<ArchiveFixture>())
+        };
+        // A tablet's browser: touch as on an iPad, where the headless Tab
+        // stops only at inputs and so never reaches the tree.
+        config.environment.os = Os::Web;
+        config.environment.idiom = Idiom::Pad;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for(FIRST).unwrap();
+
+        app.press_key("tab").unwrap();
+        app.press_key("down").unwrap();
+        assert!(app.screen().selected(FIRST).unwrap());
+        assert!(app.screen().matches("text:opened:").unwrap());
+
+        // A tap on the row already selected opens it too.
+        app.press(FIRST).unwrap();
+        app.wait_for("text:opened:a.txt").unwrap();
+    }
 }

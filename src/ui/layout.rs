@@ -24,3 +24,11 @@ pub(crate) fn is_cramped() -> bool {
 pub(crate) fn is_regular_mobile() -> bool {
     !is_desktop() && horizontal_size_class() == SizeClass::Regular
 }
+
+/// Keeps what `surface` holds clear of what covers its screen's sides (a
+/// notch, a side navigation bar), while its own background reaches them.
+/// For a surface as wide as its screen, once: a view inside it is clear
+/// already.
+pub(super) fn clear_sides<S: Styled>(surface: S) -> S {
+    surface.pl_safe_area().pr_safe_area()
+}

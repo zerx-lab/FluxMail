@@ -67,6 +67,11 @@ struct State {
     connect_gate: Option<Gate>,
     capability_gate: Option<Gate>,
     status_gate: Option<Gate>,
+    /// Whether there is an Archive folder besides Sent.
+    archive: bool,
+    /// Holds the next reads of a folder's changes, one gate each, and fails
+    /// those that have an error.
+    changes: VecDeque<(Gate, Option<RemoteError>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +100,8 @@ impl Jmap {
             connect_gate: None,
             capability_gate: None,
             status_gate: None,
+            archive: false,
+            changes: VecDeque::new(),
         })))
     }
 
@@ -106,6 +113,19 @@ impl Jmap {
             max_until: i64::MAX,
         });
         self
+    }
+
+    /// Holds the next read of a folder's changes, which then ends with
+    /// `error`, if any.
+    fn hold_changes(&self, error: Option<RemoteError>) -> (GateReceiver<()>, Sender<()>) {
+        let (gate, entered, release) = Gate::new();
+        self.0.lock().unwrap().changes.push_back((gate, error));
+        (entered, release)
+    }
+
+    fn count(&self, call: &Call) -> usize {
+        let state = self.0.lock().unwrap();
+        state.calls.iter().filter(|made| *made == call).count()
     }
 
     fn assert_calls(&self, expected: &[Call]) {
@@ -135,21 +155,33 @@ impl StoreSession for Jmap {
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        Ok(vec![RemoteFolder {
-            id: "sent".into(),
+        let folder = |id: &str, name: &str, role| RemoteFolder {
+            id: id.into(),
             parent: None,
-            name: "Sent".into(),
-            role: Some(MailboxRole::Sent),
+            name: name.into(),
+            role: Some(role),
             total: 0,
             unread: 0,
             subscribed: true,
             color: None,
             shared: false,
             rights: None,
-        }])
+        };
+        let mut folders = vec![folder("sent", "Sent", MailboxRole::Sent)];
+        if self.0.lock().unwrap().archive {
+            folders.push(folder("archive", "Archive", MailboxRole::Archive));
+        }
+        Ok(folders)
     }
 
     fn changes(&mut self, _: &str, _: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
+        let step = self.0.lock().unwrap().changes.pop_front();
+        if let Some((gate, error)) = step {
+            gate.wait();
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
         Ok(Delta {
             arrived: Vec::new(),
             upserted: Vec::new(),
@@ -426,12 +458,22 @@ fn idle(events: &Receiver<Event>) {
     });
 }
 
+/// Waits until the worker has seen to what was asked of the outbox before:
+/// it answers a request only after that. A pass over the outbox announces no
+/// `Idle` of its own.
+fn settled(engine: &Engine, account: AccountId) {
+    let nothing = crate::driver::Request::Thread { links: Vec::new() };
+    engine.shared.ask(account, nothing).unwrap();
+}
+
+/// Queues a message whose hold ends at [`UNTIL`], [`WINDOW`] whole seconds
+/// away: one more than was asked for, as the current one may be nearly over.
 fn queue_undo(engine: &Engine, account: AccountId) -> OutboxId {
     engine
         .execute(Command::SendWithUndo {
             draft: draft(account),
             replaces: None,
-            seconds: WINDOW,
+            seconds: WINDOW - 1,
         })
         .unwrap();
     outbox(engine).first().unwrap().id
@@ -484,7 +526,7 @@ fn undo_holds_locally_when_jmap_delay_is_too_short() {
     assert!(outbox(&engine).is_empty());
 
     let id = queue_undo(&engine, account);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(
         phase(&fixture, id),
         OutboxPhase::LocalHold {
@@ -504,6 +546,109 @@ fn undo_holds_locally_when_jmap_delay_is_too_short() {
 }
 
 #[test]
+fn an_undo_hold_never_ends_before_the_time_that_was_asked_for() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(1);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    engine
+        .execute(Command::SendWithUndo {
+            draft: draft(account),
+            replaces: None,
+            seconds: 5,
+        })
+        .unwrap();
+    settled(&engine, account);
+
+    // The clock may have been about to turn to the next second.
+    fixture.clock.set(START + 5);
+    sync(&engine, &events, account);
+    assert_eq!(jmap.count(&Call::Immediate), 0);
+    fixture.clock.set(START + 6);
+    sync(&engine, &events, account);
+    assert_eq!(jmap.count(&Call::Immediate), 1);
+}
+
+#[test]
+fn a_message_leaves_between_two_folders_of_a_round() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    jmap.0.lock().unwrap().archive = true;
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let (first, release_first) = jmap.hold_changes(None);
+    let (second, release_second) = jmap.hold_changes(None);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    first.recv_timeout(Duration::from_secs(5)).unwrap();
+    queue(&engine, draft(account));
+    release_first.send(()).unwrap();
+
+    // The round is stuck in its second folder.
+    second.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(jmap.count(&Call::Immediate), 1);
+    assert!(outbox(&engine).is_empty());
+
+    release_second.send(()).unwrap();
+    sync(&engine, &events, account);
+    assert_eq!(jmap.count(&Call::Immediate), 1);
+}
+
+#[test]
+fn a_message_is_taken_back_from_the_server_between_two_folders_of_a_round() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    jmap.0.lock().unwrap().archive = true;
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_undo(&engine, account);
+    settled(&engine, account);
+    assert_eq!(phase(&fixture, id), pending(false));
+    let (first, release_first) = jmap.hold_changes(None);
+    let (second, release_second) = jmap.hold_changes(None);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    first.recv_timeout(Duration::from_secs(5)).unwrap();
+    request_cancel(&engine, id);
+    release_first.send(()).unwrap();
+
+    second.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(jmap.count(&Call::Cancel), 1);
+    assert!(outbox(&engine).is_empty());
+    confirmed_cancel(&events, id, account);
+    release_second.send(()).unwrap();
+}
+
+#[test]
+fn a_message_leaves_while_the_sync_waits_for_its_quota() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let paced = RemoteError::new(RemoteErrorKind::Paced, "test: quota used up")
+        .with_retry_after(Duration::from_secs(60));
+    let (entered, release) = jmap.hold_changes(Some(paced));
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    release.send(()).unwrap();
+    settled(&engine, account);
+
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    assert_eq!(jmap.count(&Call::Immediate), 1);
+}
+
+#[test]
 fn undo_cancels_while_jmap_capabilities_are_being_read() {
     let (fixture, account) = jmap_fixture();
     let jmap = Jmap::new(WINDOW);
@@ -517,9 +662,27 @@ fn undo_cancels_while_jmap_capabilities_are_being_read() {
     request_cancel(&engine, id);
     confirmed_cancel(&events, id, account);
     release.send(()).unwrap();
-    idle(&events);
+    settled(&engine, account);
     assert!(outbox(&engine).is_empty());
     jmap.assert_calls(&[Call::Capability]);
+}
+
+#[test]
+fn an_undo_window_ended_while_the_server_is_asked_does_not_start_again_here() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW - 1);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let (gate, entered, release) = Gate::new();
+    jmap.0.lock().unwrap().capability_gate = Some(gate);
+    queue_undo(&engine, account);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    engine.execute(Command::EndUndoWindows).unwrap();
+    release.send(()).unwrap();
+    settled(&engine, account);
+    jmap.assert_calls(&[Call::Capability, Call::Immediate]);
+    assert!(outbox(&engine).is_empty());
 }
 
 #[test]
@@ -529,7 +692,7 @@ fn undo_request_during_status_poll_reaches_the_server() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_undo(&engine, account);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(phase(&fixture, id), pending(false));
 
     let (gate, entered, release) = Gate::new();
@@ -564,10 +727,10 @@ fn undo_restart_recovers_a_cancellation_whose_reply_was_lost() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_undo(&engine, account);
-    idle(&events);
+    settled(&engine, account);
     request_cancel(&engine, id);
     assert_eq!(failed(&events, FailureKind::Unavailable), id);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(phase(&fixture, id), pending(true));
     drop(engine);
 
@@ -591,10 +754,10 @@ fn undo_rejection_preserves_submission_until_final_status() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_undo(&engine, account);
-    idle(&events);
+    settled(&engine, account);
     request_cancel(&engine, id);
     assert_eq!(failed(&events, FailureKind::Conflict), id);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(phase(&fixture, id), pending(false));
 
     fixture.clock.set(UNTIL);
@@ -635,7 +798,7 @@ fn a_submission_the_server_forgot_after_its_time_counts_as_sent() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_undo(&engine, account);
-    idle(&events);
+    settled(&engine, account);
     jmap.0.lock().unwrap().status = SubmissionStatus::Unknown;
 
     // It may only be between two folders.
@@ -665,15 +828,15 @@ fn a_message_wanted_back_that_the_server_forgot_is_left_to_the_person() {
         let (engine, events) = start_jmap(&fixture, &jmap);
         idle(&events);
         let id = queue_undo(&engine, account);
-        idle(&events);
+        settled(&engine, account);
         jmap.0.lock().unwrap().status = SubmissionStatus::Unknown;
         request_cancel(&engine, id);
-        idle(&events);
+        settled(&engine, account);
         assert_eq!(phase(&fixture, id), pending(true));
 
         fixture.clock.set(UNTIL + 600);
         sync(&engine, &events, account);
-        assert_eq!(failure_of(&engine, id).kind, FailureKind::Conflict);
+        assert_eq!(failure_of(&engine, id).kind, FailureKind::Unconfirmed);
         assert_eq!(outbox(&engine).first().unwrap().undo, None);
 
         if resend {
@@ -698,16 +861,16 @@ fn a_far_scheduled_message_the_server_forgot_does_not_stay_canceling_until_its_t
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, AT, false);
-    idle(&events);
+    settled(&engine, account);
     jmap.0.lock().unwrap().status = SubmissionStatus::Unknown;
     request_cancel(&engine, id);
-    idle(&events);
+    settled(&engine, account);
     assert!(scheduled(&engine).unwrap().cancellation_requested);
 
     fixture.clock.set(START + 600);
     sync(&engine, &events, account);
 
-    assert_eq!(failure_of(&engine, id).kind, FailureKind::Conflict);
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::Unconfirmed);
     request_cancel(&engine, id);
     assert!(outbox(&engine).is_empty());
 }
@@ -720,7 +883,7 @@ fn a_server_that_takes_no_requests_now_leaves_the_hold_to_this_device() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_undo(&engine, account);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(
         phase(&fixture, id),
         OutboxPhase::LocalHold {
@@ -751,7 +914,7 @@ fn a_refused_hold_can_be_undone_but_one_whose_answer_was_lost_is_unconfirmed() {
         let (engine, events) = start_jmap(&fixture, &jmap);
         idle(&events);
         let id = queue_undo(&engine, account);
-        idle(&events);
+        settled(&engine, account);
         assert_eq!(phase(&fixture, id), expected, "{kind:?}");
         let unconfirmed = failure_of(&engine, id).message.contains("duplicate");
         assert_eq!(
@@ -783,8 +946,8 @@ fn unanswered_hold(now: i64) -> (Fixture, AccountId, Jmap, Engine, Receiver<Even
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_undo(&engine, account);
-    assert_eq!(failed(&events, FailureKind::Conflict), id);
-    idle(&events);
+    assert_eq!(failed(&events, FailureKind::Unconfirmed), id);
+    settled(&engine, account);
     assert_eq!(phase(&fixture, id), unanswered(false, false));
     fixture.clock.set(now);
     jmap.0.lock().unwrap().calls.clear();
@@ -800,6 +963,30 @@ fn sent(events: &Receiver<Event>, id: OutboxId) {
         events,
         |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
     );
+}
+
+#[test]
+fn a_message_the_server_may_hold_is_not_given_back_to_be_written_again() {
+    let (_fixture, _, jmap, engine, _events, id) = unanswered_hold(START + 1);
+
+    let edited = engine
+        .query(Query::EditableDraft {
+            source: fluxmail_proto::DraftSource::Outbox(id),
+            compose: ComposeId(77),
+        })
+        .unwrap_err();
+    let taken_back = engine
+        .execute(Command::TakeBackOutgoing { id })
+        .unwrap_err();
+
+    assert_eq!(Failure::from(edited).kind, FailureKind::Unconfirmed);
+    assert_eq!(Failure::from(taken_back).kind, FailureKind::Unconfirmed);
+    assert_eq!(outbox(&engine).len(), 1);
+    jmap.assert_calls(&[]);
+
+    // The person may still give the entry up, knowing that.
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert!(outbox(&engine).is_empty());
 }
 
 #[test]
@@ -883,8 +1070,8 @@ fn a_message_the_server_has_no_record_of_is_sent_again_only_when_the_person_insi
             state.status = SubmissionStatus::Unknown;
         }
         retry(&engine, id);
-        assert_eq!(failed(&events, FailureKind::Conflict), id);
-        idle(&events);
+        assert_eq!(failed(&events, FailureKind::Unconfirmed), id);
+        settled(&engine, account);
         assert!(failure_of(&engine, id).message.contains("duplicate"));
         assert_eq!(phase(&fixture, id), unanswered(false, true));
         sync(&engine, &events, account);
@@ -910,18 +1097,18 @@ fn a_message_the_server_has_no_record_of_is_sent_again_only_when_the_person_insi
 #[test]
 fn only_a_first_try_the_server_gave_back_lets_a_later_one_be_called_taken_back() {
     for given_back in [true, false] {
-        let (_fixture, _, jmap, engine, events, id) = unanswered_hold(UNTIL + 1);
+        let (_fixture, account, jmap, engine, events, id) = unanswered_hold(UNTIL + 1);
         // The second try is refused before it leaves.
         jmap.0.lock().unwrap().max_upload = Some(10);
         if !given_back {
             jmap.0.lock().unwrap().found = false;
             retry(&engine, id);
-            assert_eq!(failed(&events, FailureKind::Conflict), id);
-            idle(&events);
+            assert_eq!(failed(&events, FailureKind::Unconfirmed), id);
+            settled(&engine, account);
         }
         retry(&engine, id);
         assert_eq!(failed(&events, FailureKind::InvalidInput), id);
-        idle(&events);
+        settled(&engine, account);
 
         engine.execute(Command::CancelOutgoing { id }).unwrap();
         assert!(outbox(&engine).is_empty());
@@ -964,6 +1151,19 @@ fn nothing_is_sent_again_while_the_server_cannot_be_asked_about_the_first_try() 
 }
 
 #[test]
+fn a_hold_the_server_gives_no_usable_answer_about_stays_unconfirmed() {
+    let (fixture, account, jmap, engine, events, id) = unanswered_hold(UNTIL + 1);
+    jmap.0.lock().unwrap().find_error = Some(RemoteErrorKind::Protocol);
+    retry(&engine, id);
+    assert_eq!(failed(&events, FailureKind::Unconfirmed), id);
+    settled(&engine, account);
+
+    assert_eq!(phase(&fixture, id), unanswered(true, false));
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::Unconfirmed);
+    jmap.assert_calls(&[Call::Find]);
+}
+
+#[test]
 fn a_message_whose_taking_back_was_not_confirmed_is_asked_about_again() {
     let (_fixture, account, jmap, engine, events, id) = unanswered_hold(UNTIL + 1);
     jmap.0.lock().unwrap().cancellation = CancelResult::LostReply;
@@ -995,12 +1195,12 @@ fn a_scheduled_send_the_server_took_for_good_is_not_handed_over_again() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, UNTIL, true);
-    assert_eq!(failed(&events, FailureKind::Conflict), id);
-    idle(&events);
+    assert_eq!(failed(&events, FailureKind::Unconfirmed), id);
+    settled(&engine, account);
     jmap.0.lock().unwrap().status = SubmissionStatus::Final;
 
     retry(&engine, id);
-    idle(&events);
+    settled(&engine, account);
 
     assert_eq!(
         phase(&fixture, id),
@@ -1135,6 +1335,21 @@ fn scheduled(engine: &Engine) -> Option<Scheduled> {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].undo, None);
     items[0].scheduled
+}
+
+#[test]
+fn ending_the_undo_windows_sends_what_is_held_here_and_leaves_what_was_put_off() {
+    let (fixture, account, smtp, _) = held_across_a_restart();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue_later(&engine, account, AT, false);
+    sync(&engine, &events, account);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+
+    engine.execute(Command::EndUndoWindows).unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    settled(&engine, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert_eq!(scheduled(&engine).map(|held| held.at), Some(AT));
 }
 
 fn smtp_hold(smtp: &Smtp, max_interval: u32) {
@@ -1294,6 +1509,109 @@ fn an_smtp_server_with_future_release_holds_the_message_and_it_cannot_be_cancele
 }
 
 #[test]
+fn a_handover_the_server_puts_off_is_made_again_and_the_message_stays_scheduled() {
+    let (fixture, account, smtp) = setup();
+    smtp_hold(&smtp, 86_400);
+    smtp.0
+        .lock()
+        .unwrap()
+        .send_errors
+        .push_back(RemoteErrorKind::Deferred);
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, true);
+    sync(&engine, &events, account);
+    assert_eq!(
+        phase(&fixture, id),
+        OutboxPhase::LocalHold {
+            until: START + 61,
+            limited: 1
+        }
+    );
+    assert!(matches!(outbox(&engine)[0].state, OutboxState::Queued));
+    assert_eq!(
+        scheduled(&engine).map(|s| (s.at, s.on_server)),
+        Some((AT, false))
+    );
+
+    fixture.clock.set(START + 60);
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+
+    fixture.clock.set(START + 61);
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::ServerHeld { until: AT });
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 2);
+    assert_eq!(state.sends[1].0.hold_until, Some(AT));
+}
+
+#[test]
+fn a_handover_put_off_past_the_scheduled_time_does_not_delay_the_message() {
+    let (fixture, account, smtp) = setup();
+    smtp_hold(&smtp, 86_400);
+    smtp.0
+        .lock()
+        .unwrap()
+        .send_errors
+        .push_back(RemoteErrorKind::Deferred);
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue_later(&engine, account, START + 30, true);
+    sync(&engine, &events, account);
+
+    fixture.clock.set(START + 29);
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+
+    fixture.clock.set(START + 30);
+    sync(&engine, &events, account);
+    sync(&engine, &events, account);
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 2);
+    assert_eq!(state.sends[1].0.hold_until, None);
+    drop(state);
+    assert!(outbox(&engine).is_empty());
+}
+
+#[test]
+fn refused_handovers_do_not_lengthen_the_wait_of_the_send_itself() {
+    let (fixture, account, smtp) = setup();
+    smtp_hold(&smtp, 86_400);
+    // Eight handovers, then the send at its time.
+    smtp.0
+        .lock()
+        .unwrap()
+        .send_errors
+        .extend([RemoteErrorKind::Deferred; 9]);
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let at = START + 9000;
+    let id = queue_later(&engine, account, at, true);
+    for handover in 1..=8 {
+        sync(&engine, &events, account);
+        let OutboxPhase::LocalHold { until, limited } = phase(&fixture, id) else {
+            panic!("the message is not held here")
+        };
+        assert_eq!(limited, handover);
+        fixture.clock.set(until);
+    }
+    assert_eq!(fixture.clock.now(), at);
+
+    sync(&engine, &events, account);
+    assert_eq!(
+        phase(&fixture, id),
+        OutboxPhase::LocalHold {
+            until: at + 61,
+            limited: 1
+        }
+    );
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 9);
+    assert_eq!(state.sends[8].0.hold_until, None);
+}
+
+#[test]
 fn retry_of_an_unconfirmed_scheduled_send_preserves_its_release_time() {
     let (fixture, account, smtp) = setup();
     smtp_hold(&smtp, 86_400);
@@ -1305,7 +1623,7 @@ fn retry_of_an_unconfirmed_scheduled_send_preserves_its_release_time() {
     fixture.clock.set(START);
     let (engine, events) = start(&fixture, &smtp, Http::default());
     let id = queue_later(&engine, account, AT, true);
-    assert_eq!(failed(&events, FailureKind::Conflict), id);
+    assert_eq!(failed(&events, FailureKind::Unconfirmed), id);
     assert_eq!(phase(&fixture, id), OutboxPhase::Submitting);
 
     smtp.0.lock().unwrap().future_release = None;
@@ -1380,7 +1698,7 @@ fn a_scheduled_send_within_the_jmap_delay_limit_is_held_by_the_server_and_can_be
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, UNTIL, false);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(phase(&fixture, id), pending(false));
     assert_eq!(
         scheduled(&engine),
@@ -1410,7 +1728,7 @@ fn a_scheduled_send_beyond_the_jmap_delay_limit_is_held_on_this_device() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, UNTIL, false);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(
         phase(&fixture, id),
         OutboxPhase::LocalHold {
@@ -1433,7 +1751,7 @@ fn a_scheduled_send_beyond_the_jmap_delay_limit_is_held_by_a_server_that_holds_u
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, UNTIL, true);
-    idle(&events);
+    settled(&engine, account);
     // Past the delay a person can cancel, the server's FUTURERELEASE keeps
     // the message, and files the sent copy.
     jmap.assert_calls(&[Call::Capability, Call::Held(UNTIL)]);
@@ -1452,7 +1770,7 @@ fn a_scheduled_send_past_what_the_jmap_server_holds_stays_on_this_device() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, UNTIL, true);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(
         phase(&fixture, id),
         OutboxPhase::LocalHold {
@@ -1474,7 +1792,7 @@ fn a_jmap_server_that_does_not_hold_until_a_time_is_not_asked_to() {
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
     let id = queue_later(&engine, account, UNTIL, true);
-    idle(&events);
+    settled(&engine, account);
     assert_eq!(
         phase(&fixture, id),
         OutboxPhase::LocalHold {

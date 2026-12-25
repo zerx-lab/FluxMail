@@ -9,6 +9,17 @@ use nsh_core::prelude::*;
 
 use super::{Message, Store};
 
+/// The text of a reminder that comes `since_start` seconds after its event
+/// starts, negative before that.
+fn reminder_text(since_start: i64, all_day: bool) -> &'static str {
+    match since_start {
+        ..0 => "notifications.calendar.soon",
+        0..86_400 if all_day => "notifications.calendar.today",
+        0..60 => "notifications.calendar.started",
+        _ => "notifications.calendar.under_way",
+    }
+}
+
 impl Store {
     /// Incremented whenever a calendar or its events change (tracked).
     pub(crate) fn calendar_revision(self) -> u64 {
@@ -84,21 +95,20 @@ impl Store {
     }
 
     /// Announces a calendar reminder in the app and, when permitted, as a
-    /// system notification.
+    /// system notification. `start` is when the occurrence starts here; a
+    /// reminder missed while the app was closed comes after it.
     pub(super) fn calendar_reminder(
         self,
         event: CalendarEventId,
         occurrence: i64,
-        minutes_before: u32,
+        start: i64,
+        all_day: bool,
         summary: String,
         location: Option<String>,
     ) {
         let subject: SharedString = summary.into();
-        let body_key = if minutes_before == 0 {
-            "notifications.calendar.started"
-        } else {
-            "notifications.calendar.soon"
-        };
+        let since_start = crate::ui::now_seconds().map_or(0, |now| now.saturating_sub(start));
+        let body_key = reminder_text(since_start, all_day);
         self.notifications.push(
             "notifications.calendar",
             Some(subject.clone()),
@@ -117,5 +127,25 @@ impl Store {
                 let _ = show_notification(Notification::new(id, title, body)).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reminder_text;
+
+    #[test]
+    fn a_reminder_says_whether_its_event_is_ahead_or_under_way() {
+        for (since_start, all_day, text) in [
+            (-600, false, "notifications.calendar.soon"),
+            (-600, true, "notifications.calendar.soon"),
+            (0, false, "notifications.calendar.started"),
+            (1_200, false, "notifications.calendar.under_way"),
+            (0, true, "notifications.calendar.today"),
+            (9 * 3_600, true, "notifications.calendar.today"),
+            (30 * 3_600, true, "notifications.calendar.under_way"),
+        ] {
+            assert_eq!(reminder_text(since_start, all_day), text, "{since_start}");
+        }
     }
 }

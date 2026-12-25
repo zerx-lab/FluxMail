@@ -8,20 +8,21 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use fluxmail_engine::Storage;
+use fluxmail_engine::{Clock as _, Storage, SystemClock};
 use fluxmail_proto::{
-    CalendarEvent, CalendarEventId, CalendarKind, EventStatus, EventTime, EventZone, KeywordHue,
-    Participant, ParticipantRole, ParticipationStatus,
+    AccountId, CalendarEvent, CalendarEventId, CalendarId, CalendarKind, EmailAddress,
+    EventOverride, EventReminder, EventStatus, EventTime, EventZone, IdentityFields, KeywordHue,
+    NewAccount, Participant, ParticipantRole, ParticipationStatus,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
-    Size,
-    platform::{Idiom, Os, TimeZone},
-    prelude::{Bounds, Points, point, px},
+    Command, Size,
+    platform::{Idiom, Languages, Locale, Os, TimeZone},
+    prelude::{Bounds, Point, Points, point, px},
     time::Clock,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DialogAnswer, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use tempfile::tempdir;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,13 +33,40 @@ const DAY: i64 = 24 * HOUR;
 
 const NEW: &str = "role:button[New event]";
 const SAVE: &str = "role:button[Save event]";
-const REVIEW: &str = "role:button[9:00 AM – 10:00 AM, Review, Personal]";
+const EDIT: &str = "role:button[Edit event]";
+const UNDO: &str = "role:button[Undo]";
+const REVIEW: &str = "role:button[/^9:00 AM – 10:00 AM, Review, Personal, /]";
 
 fn open(dir: &Path) -> Headless {
     open_sized(dir, 1200.0, 800.0)
 }
 
 fn open_sized(dir: &Path, width: f32, height: f32) -> Headless {
+    open_at(dir, width, height, "January 2030")
+}
+
+fn open_titled(dir: &Path, title: &str) -> Headless {
+    open_at(dir, 1200.0, 800.0, title)
+}
+
+fn open_at(dir: &Path, width: f32, height: f32, title: &str) -> Headless {
+    let mut app = start(dir, width, height);
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(title).unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    app
+}
+
+fn start(dir: &Path, width: f32, height: f32) -> Headless {
+    start_in(dir, width, height, "UTC")
+}
+
+fn start_in(dir: &Path, width: f32, height: f32, zone: &str) -> Headless {
+    Headless::start(config(dir, width, height, zone)).unwrap()
+}
+
+fn config(dir: &Path, width: f32, height: f32, zone: &str) -> EngineConfig {
     let mut cfg = EngineConfig {
         viewport: Size::new(px(width), px(height)),
         clock: Clock::manual(UNIX_EPOCH + Duration::from_secs(NEW_YEAR.unsigned_abs())),
@@ -47,13 +75,81 @@ fn open_sized(dir: &Path, width: f32, height: f32) -> Headless {
     cfg.data_dir = Some(dir.to_owned());
     cfg.environment.os = Os::MacOs;
     cfg.environment.idiom = Idiom::Desktop;
-    cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
-    let mut app = Headless::start(cfg).unwrap();
-    app.wait_for("Welcome to FluxMail").unwrap();
-    app.press("role:tab[Calendar]").unwrap();
-    app.wait_for("Jan 2030").unwrap();
-    app.wait_for("role:switch[Personal]").unwrap();
-    app
+    cfg.environment.locale_settings.time_zone = TimeZone::parse(zone).unwrap();
+    cfg
+}
+
+fn person(address: &str, status: ParticipationStatus) -> Participant {
+    Participant {
+        address: address.to_owned(),
+        name: None,
+        role: ParticipantRole::Required,
+        status,
+        rsvp: true,
+    }
+}
+
+/// `hour` hours after New Year.
+fn at(hour: i64) -> EventTime {
+    EventTime {
+        seconds: NEW_YEAR + hour * HOUR,
+        zone: EventZone::Utc,
+        all_day: false,
+    }
+}
+
+/// An event of `calendar` that takes an hour, `hour` hours after New Year.
+fn hour_long(calendar: CalendarId, summary: &str, hour: i64) -> CalendarEvent {
+    CalendarEvent {
+        id: CalendarEventId::new(0),
+        calendar,
+        uid: format!("{summary}@example.org"),
+        summary: summary.to_owned(),
+        description: None,
+        location: None,
+        start: at(hour),
+        end: at(hour + 1),
+        recurrence: None,
+        exdates: Vec::new(),
+        overrides: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        attendees: Vec::new(),
+        reminders: Vec::new(),
+        message: None,
+        created: NEW_YEAR,
+        updated: NEW_YEAR,
+    }
+}
+
+fn database(dir: &Path) -> SqliteStorage {
+    SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
+}
+
+/// The calendar of the person's own that the first start makes.
+fn personal(db: &mut SqliteStorage) -> CalendarId {
+    db.insert_calendar(
+        "Personal",
+        KeywordHue::Blue,
+        CalendarKind::Local,
+        None,
+        true,
+    )
+    .unwrap()
+    .id
+}
+
+/// The calendar of the invitations in the mail of `account`.
+fn invitations(db: &mut SqliteStorage, name: &str, account: Option<AccountId>) -> CalendarId {
+    db.insert_calendar(
+        name,
+        KeywordHue::Teal,
+        CalendarKind::Invitations,
+        account,
+        true,
+    )
+    .unwrap()
+    .id
 }
 
 fn create(app: &mut Headless, title: &str) {
@@ -66,6 +162,48 @@ fn create(app: &mut Headless, title: &str) {
 fn save(app: &mut Headless) {
     app.press(SAVE).unwrap();
     app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+}
+
+/// Opens the card of the event `selector`, then its form.
+fn edit(app: &mut Headless, selector: &str) {
+    app.press(selector).unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.press(EDIT).unwrap();
+    app.wait_for("text:Edit event").unwrap();
+    app.wait_for_gone(EDIT, TIMEOUT).unwrap();
+}
+
+/// Whether a view that `selector` names is on the screen.
+fn has(app: &Headless, selector: &str) -> bool {
+    app.screen().matches(selector).unwrap()
+}
+
+/// Whether a text on the screen starts with `start`.
+fn says(app: &Headless, start: &str) -> bool {
+    app.screen()
+        .texts()
+        .iter()
+        .any(|text| text.starts_with(start))
+}
+
+/// The frame of the one view `selector` names, on the screen.
+fn bounds(app: &Headless, selector: &str) -> Bounds<Points> {
+    app.screen().layout(selector).unwrap().unwrap().bounds
+}
+
+fn center(app: &Headless, selector: &str) -> Point<Points> {
+    bounds(app, selector).center()
+}
+
+/// Drags what `from` names by `by`, then lets it go.
+fn drag(app: &mut Headless, from: &str, by: Point<Points>) {
+    app.drag(from, by, DragOptions::default()).unwrap();
+}
+
+/// How far `to` is from `from`, between their centers.
+fn between(app: &Headless, from: &str, to: &str) -> Point<Points> {
+    let (from, to) = (center(app, from), center(app, to));
+    point(to.x - from.x, to.y - from.y)
 }
 
 fn stored(dir: &Path) -> Vec<CalendarEvent> {
@@ -88,21 +226,20 @@ fn an_event_is_created_shown_edited_hidden_and_deleted() {
     app.wait_for(REVIEW).unwrap();
 
     app.press("role:button[Next]").unwrap();
-    app.wait_for("Feb 2030").unwrap();
+    app.wait_for("February 2030").unwrap();
     app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
     app.press("role:button[Previous]").unwrap();
-    app.wait_for("Jan 2030").unwrap();
+    app.wait_for("January 2030").unwrap();
     app.wait_for(REVIEW).unwrap();
 
-    app.press("role:radio[Agenda]").unwrap();
+    app.press("role:tab[Agenda]").unwrap();
     app.wait_for("Tuesday, Jan 1, 2030").unwrap();
-    app.press(REVIEW).unwrap();
-    app.wait_for("text:Edit event").unwrap();
+    edit(&mut app, REVIEW);
     app.clear("label:Title").unwrap();
     app.type_text("label:Title", "Retrospective").unwrap();
     app.type_text("label:Location", "Room 4").unwrap();
     save(&mut app);
-    let edited = "role:button[9:00 AM – 10:00 AM, Retrospective, Room 4, Personal]";
+    let edited = "role:button[/^9:00 AM – 10:00 AM, Retrospective, Room 4, Personal, /]";
     app.wait_for(edited).unwrap();
 
     app.press("role:switch[Personal]").unwrap();
@@ -110,11 +247,18 @@ fn an_event_is_created_shown_edited_hidden_and_deleted() {
     app.press("role:switch[Personal]").unwrap();
     app.wait_for(edited).unwrap();
 
-    app.press("role:radio[Week]").unwrap();
+    // Deleting is done at once, from the form as from the card, and undone.
+    app.press("role:tab[Week]").unwrap();
     app.wait_for(edited).unwrap();
+    edit(&mut app, edited);
+    app.press("role:button[Delete]").unwrap();
+    app.wait_for_gone(edited, TIMEOUT).unwrap();
+    app.wait_for("Deleted “Retrospective”").unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for(edited).unwrap();
+    app.wait_for_gone("role:button[Delete]", TIMEOUT).unwrap();
     app.press(edited).unwrap();
     app.wait_for("role:button[Delete]").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Delete".to_owned()));
     app.press("role:button[Delete]").unwrap();
     app.wait_for_gone(edited, TIMEOUT).unwrap();
     drop(app);
@@ -128,10 +272,16 @@ fn a_day_opens_a_prefilled_event_that_warns_of_a_conflict() {
     let day = "role:button[New event on Wednesday, Jan 9, 2030]";
     app.press(day).unwrap();
     app.type_text("label:Title", "Review").unwrap();
-    assert!(!app.shows("Overlaps"));
     save(&mut app);
     app.wait_for(REVIEW).unwrap();
 
+    app.press("role:button[New event on Thursday, Jan 10, 2030]")
+        .unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!says(&app, "Overlaps"));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
     app.press(day).unwrap();
     app.wait_for("Overlaps “Review” (9:00 AM – 10:00 AM).")
         .unwrap();
@@ -140,12 +290,11 @@ fn a_day_opens_a_prefilled_event_that_warns_of_a_conflict() {
     app.wait_for("Overlaps “Review” (9:00 AM – 10:00 AM).")
         .unwrap();
     save(&mut app);
-    app.wait_for("role:button[All day, Holiday, Personal]")
+    app.wait_for("role:button[/^All day, Holiday, Personal, /]")
         .unwrap();
 
     // An event does not conflict with itself.
-    app.press("role:button[All day, Holiday, Personal]")
-        .unwrap();
+    edit(&mut app, "role:button[/^All day, Holiday, Personal, /]");
     app.wait_for("role:switch[All day]").unwrap();
     app.press("role:switch[All day]").unwrap();
     app.wait_for("Overlaps “Review” (9:00 AM – 10:00 AM).")
@@ -179,8 +328,8 @@ fn deleting_one_occurrence_keeps_the_series_through_an_edit() {
     app.wait_for("role:button[Reminder: 30 minutes before]")
         .unwrap();
     save(&mut app);
-    let standup = "role:button[9:00 AM – 10:00 AM, Standup, Personal]";
-    // The five Tuesdays of January; the grid ends on Sunday, February 3.
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, Personal, /]";
+    // The five Tuesdays of January.
     app.wait_until("five occurrences", TIMEOUT, |screen| {
         screen.count(standup).is_ok_and(|count| count == 5)
     })
@@ -189,14 +338,13 @@ fn deleting_one_occurrence_keeps_the_series_through_an_edit() {
     app.press(&format!("{standup} >> nth=1")).unwrap();
     app.wait_for("role:button[Delete]").unwrap();
     app.press("role:button[Delete]").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Delete".to_owned()));
-    app.press("Delete this occurrence…").unwrap();
+    app.press("role:menuitem[Delete this event]").unwrap();
     app.wait_until("four occurrences", TIMEOUT, |screen| {
         screen.count(standup).is_ok_and(|count| count == 4)
     })
     .unwrap();
 
-    app.press(&format!("{standup} >> nth=0")).unwrap();
+    edit(&mut app, &format!("{standup} >> nth=0"));
     app.wait_for("role:button[Edit: This event]").unwrap();
     app.press("role:button[Edit: This event]").unwrap();
     app.press("All events").unwrap();
@@ -228,20 +376,20 @@ fn editing_one_occurrence_keeps_the_other_weeks() {
     app.press("role:button[Repeat: Does not repeat]").unwrap();
     app.press("Every week").unwrap();
     save(&mut app);
-    let standup = "role:button[9:00 AM – 10:00 AM, Standup, Personal]";
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, Personal, /]";
     app.wait_until("five occurrences", TIMEOUT, |screen| {
         screen.count(standup).is_ok_and(|count| count == 5)
     })
     .unwrap();
 
-    app.press(&format!("{standup} >> nth=1")).unwrap();
+    edit(&mut app, &format!("{standup} >> nth=1"));
     app.wait_for("role:button[Edit: This event]").unwrap();
     app.clear("label:Title").unwrap();
     app.type_text("label:Title", "Moved").unwrap();
     save(&mut app);
     app.wait_until("one moved week", TIMEOUT, |screen| {
         screen
-            .count("role:button[9:00 AM – 10:00 AM, Moved, Personal]")
+            .count("role:button[/^9:00 AM – 10:00 AM, Moved, Personal, /]")
             .is_ok_and(|count| count == 1)
             && screen.count(standup).is_ok_and(|count| count == 4)
     })
@@ -265,14 +413,14 @@ fn keys_move_and_switch_views_but_never_while_typing() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
     app.press_key("right").unwrap();
-    app.wait_for("Feb 2030").unwrap();
+    app.wait_for("February 2030").unwrap();
     app.press_key("left").unwrap();
     app.press_key("left").unwrap();
-    app.wait_for("Dec 2029").unwrap();
+    app.wait_for("December 2029").unwrap();
     app.press_key("t").unwrap();
-    app.wait_for("Jan 2030").unwrap();
+    app.wait_for("January 2030").unwrap();
     app.press_key("w").unwrap();
-    app.wait_for("Dec 31, 2029 – Jan 6, 2030").unwrap();
+    app.wait_for("Dec 30, 2029 – Jan 5, 2030").unwrap();
     app.press_key("d").unwrap();
     app.wait_for("Tuesday, Jan 1, 2030").unwrap();
     app.press_key("right").unwrap();
@@ -286,7 +434,7 @@ fn keys_move_and_switch_views_but_never_while_typing() {
     app.press_key("a").unwrap();
     app.wait_for("Nothing planned").unwrap();
     app.press_key("m").unwrap();
-    app.wait_for("Jan 2030").unwrap();
+    app.wait_for("January 2030").unwrap();
 
     app.press_key("n").unwrap();
     app.wait_for("label:Title").unwrap();
@@ -295,7 +443,7 @@ fn keys_move_and_switch_views_but_never_while_typing() {
     app.press_key("d").unwrap();
     app.press_key("y").unwrap();
     app.press_key("right").unwrap();
-    assert!(app.shows("Jan 2030"));
+    assert!(app.shows("January 2030"));
     app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
     app.press_key("escape").unwrap();
     app.wait_for_gone(SAVE, TIMEOUT).unwrap();
@@ -305,16 +453,11 @@ fn keys_move_and_switch_views_but_never_while_typing() {
     app.wait_for_gone(SAVE, TIMEOUT).unwrap();
 }
 
-/// Where the one view `selector` names is on the screen.
-fn bounds(app: &Headless, selector: &str) -> Bounds<Points> {
-    app.screen().layout(selector).unwrap().unwrap().bounds
-}
-
 #[test]
 fn the_hour_grid_places_what_is_pressed_into_it() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
-    app.press("role:radio[Week]").unwrap();
+    app.press("role:tab[Week]").unwrap();
     let wednesday = "id:calendar-day-2030-01-02";
     app.wait_for(wednesday).unwrap();
     assert_eq!(app.screen().count("id:calendar-now"), Ok(1));
@@ -327,7 +470,7 @@ fn the_hour_grid_places_what_is_pressed_into_it() {
         save(app);
     };
     add(&mut app, 14.0 * 48.0 + 30.0, "Review");
-    let review = "role:button[2:30 PM – 3:30 PM, Review, Personal]";
+    let review = "role:button[/^2:30 PM – 3:30 PM, Review, Personal, /]";
     app.wait_for(review).unwrap();
     let alone = bounds(&app, review);
     let column = bounds(&app, wednesday);
@@ -336,7 +479,7 @@ fn the_hour_grid_places_what_is_pressed_into_it() {
 
     add(&mut app, 15.0 * 48.0 + 40.0, "Late");
     add(&mut app, 15.0 * 48.0 + 5.0, "Call");
-    let call = "role:button[3:00 PM – 4:00 PM, Call, Personal]";
+    let call = "role:button[/^3:00 PM – 4:00 PM, Call, Personal, /]";
     app.wait_for(call).unwrap();
     let (left, right) = (bounds(&app, review), bounds(&app, call));
     assert!(left.origin.x + left.size.width <= right.origin.x);
@@ -344,7 +487,7 @@ fn the_hour_grid_places_what_is_pressed_into_it() {
 
     // An event over midnight goes on at the top of the next day.
     add(&mut app, 23.0 * 48.0 + 40.0, "Release");
-    let release = "role:button[11:30 PM – 12:30 AM, Release, Personal]";
+    let release = "role:button[/^11:30 PM – 12:30 AM, Release, Personal, /]";
     app.wait_until("both days", TIMEOUT, |screen| {
         screen.count(release).is_ok_and(|count| count == 2)
     })
@@ -362,8 +505,7 @@ fn the_hour_grid_places_what_is_pressed_into_it() {
 
     app.press("role:button[Previous]").unwrap();
     app.wait_for(review).unwrap();
-    app.press(review).unwrap();
-    app.wait_for("text:Edit event").unwrap();
+    edit(&mut app, review);
 }
 
 #[test]
@@ -372,13 +514,16 @@ fn the_smallest_window_fits_the_toolbar_and_opens_on_the_working_day() {
     let mut app = open_sized(dir.path(), 900.0, 560.0);
     let new = bounds(&app, NEW);
     assert!(new.origin.x + new.size.width <= px(900.0), "{new:?}");
-    let today = bounds(&app, "role:button[Today]");
-    let title = bounds(&app, "text:Jan 2030");
-    assert!(title.origin.x + title.size.width <= today.origin.x);
+    let title = bounds(&app, "role:header[January 2030]");
+    let back = bounds(&app, "role:button[Previous]");
+    assert!(title.origin.x + title.size.width <= back.origin.x);
 
+    // The periods fold into a menu.
+    assert!(!has(&app, "role:tab[Day]"));
     app.press("role:button[Next]").unwrap();
-    app.wait_for("text:Feb 2030").unwrap();
-    app.press("role:radio[Day]").unwrap();
+    app.wait_for("role:header[February 2030]").unwrap();
+    app.press("role:button[View: Month]").unwrap();
+    app.press("role:menuitemradio[Day]").unwrap();
     app.wait_for("id:calendar-day-2030-02-01").unwrap();
     // 07:30 is the first half hour in sight.
     app.wait_until("the working day", TIMEOUT, |screen| {
@@ -397,20 +542,44 @@ fn the_smallest_window_fits_the_toolbar_and_opens_on_the_working_day() {
 }
 
 #[test]
+fn the_smallest_window_has_room_for_the_widest_hour() {
+    let dir = tempdir().unwrap();
+    let mut app = open_sized(dir.path(), 900.0, 560.0);
+    app.press("role:button[View: Month]").unwrap();
+    app.press("role:menuitemradio[Week]").unwrap();
+    app.wait_for("id:calendar-day-2030-01-05").unwrap();
+    app.settle();
+    // CoreText sets a semibold “上午11:00” 60.8 points wide; the tests' own
+    // text is narrower. It ends 10 points before the days.
+    let hours = bounds(&app, "id:calendar-hours");
+    let first = bounds(&app, "id:calendar-day-2029-12-30");
+    let room = first.origin.x - hours.origin.x - px(10.0);
+    assert!(room >= px(60.8), "{room:?}");
+    let last = bounds(&app, "id:calendar-day-2030-01-05");
+    assert!(last.origin.x + last.size.width <= px(900.0), "{last:?}");
+    assert!(last.size.width >= px(56.0), "{last:?}");
+}
+
+#[test]
 fn a_whole_day_event_sits_over_the_hours() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
-    app.press("role:radio[Day]").unwrap();
+    app.press("role:tab[Day]").unwrap();
     app.wait_for("text:Tuesday, Jan 1, 2030").unwrap();
     app.press(NEW).unwrap();
     app.type_text("label:Title", "Holiday").unwrap();
     app.press("role:switch[All day]").unwrap();
     save(&mut app);
-    let holiday = "role:button[All day, Holiday, Personal]";
+    let holiday = "role:button[/^All day, Holiday, Personal, /]";
     app.wait_for(holiday).unwrap();
     let event = bounds(&app, holiday);
     let hours = bounds(&app, "id:calendar-hours");
     assert!(event.origin.y + event.size.height <= hours.origin.y);
+    // Let go over the hours it takes one of them.
+    let ten = hours.origin.y + px(10.25 * 48.0);
+    drag(&mut app, holiday, point(px(0.0), ten - event.center().y));
+    app.wait_for("role:button[/^10:00 AM – 11:00 AM, Holiday, /]")
+        .unwrap();
 }
 
 #[test]
@@ -420,105 +589,169 @@ fn the_year_marks_days_and_opens_months_and_days() {
     create(&mut app, "Review");
     app.wait_for(REVIEW).unwrap();
 
-    app.press("role:radio[Year]").unwrap();
+    app.press("role:tab[Year]").unwrap();
     app.wait_for("text:2030").unwrap();
     for month in [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ] {
         let title = format!("role:button[{month} 2030]");
         assert_eq!(app.screen().count(&title), Ok(1), "{month}");
     }
     let marked = "role:button[Tuesday, Jan 1, 2030, events: 1]";
     app.wait_for(marked).unwrap();
-    assert_eq!(app.screen().count("id:calendar-dot"), Ok(1));
+    assert_eq!(
+        app.screen().count("id:calendar-year >> id:calendar-dot"),
+        Ok(1)
+    );
     // Months stand side by side.
     let (jan, feb) = (
-        bounds(&app, "role:button[Jan 2030]"),
-        bounds(&app, "role:button[Feb 2030]"),
+        bounds(&app, "role:button[January 2030]"),
+        bounds(&app, "role:button[February 2030]"),
     );
     assert_eq!(jan.origin.y, feb.origin.y);
 
-    app.press("role:button[Mar 2030]").unwrap();
+    app.press("role:button[March 2030]").unwrap();
     app.wait_for("role:button[New event on Friday, Mar 15, 2030]")
         .unwrap();
-    app.press("role:radio[Year]").unwrap();
+    app.press("role:tab[Year]").unwrap();
     app.press("role:button[Friday, Mar 15, 2030]").unwrap();
     app.wait_for("id:calendar-day-2030-03-15").unwrap();
     assert!(app.shows("Friday, Mar 15, 2030"));
 
-    app.press("role:radio[Year]").unwrap();
+    app.press("role:tab[Year]").unwrap();
     app.press(marked).unwrap();
     app.wait_for(REVIEW).unwrap();
 }
 
+/// The engine keeps the machine's time, whatever the clock of the window.
 #[test]
-fn an_event_from_mail_is_shown_but_never_edited() {
+fn a_reminder_missed_while_the_app_was_closed_says_the_event_has_started() {
     let dir = tempdir().unwrap();
-    let person = |name: &str, address: &str, status| Participant {
-        address: address.to_owned(),
-        name: Some(name.to_owned()),
-        role: ParticipantRole::Required,
-        status,
-        rsvp: true,
-    };
-    let at = |seconds| EventTime {
+    let now = SystemClock.now();
+    let time = |seconds| EventTime {
         seconds,
         zone: EventZone::Utc,
         all_day: false,
     };
-    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
-    let calendar = db
-        .insert_calendar(
-            "Work mail",
-            KeywordHue::Teal,
-            CalendarKind::Invitations,
-            None,
-            true,
-        )
-        .unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
     db.insert_calendar_event(&CalendarEvent {
-        id: CalendarEventId::new(0),
-        calendar: calendar.id,
-        uid: "kickoff@example.org".to_owned(),
-        summary: "Kickoff".to_owned(),
-        description: None,
+        start: time(now - 20 * 60),
+        end: time(now + 40 * 60),
+        reminders: vec![EventReminder { minutes_before: 10 }],
+        ..hour_long(calendar, "Standup", 0)
+    })
+    .unwrap();
+    drop(db);
+
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("Already started").unwrap();
+    assert!(!has(&app, "text:Starting soon"));
+}
+
+#[test]
+fn an_event_from_mail_is_never_edited_but_can_be_deleted() {
+    let dir = tempdir().unwrap();
+    let named = |name: &str, address, status| Participant {
+        name: Some(name.to_owned()),
+        ..person(address, status)
+    };
+    let mut db = database(dir.path());
+    let calendar = invitations(&mut db, "Work mail", None);
+    db.insert_calendar_event(&CalendarEvent {
         location: Some("Hall".to_owned()),
-        start: at(NEW_YEAR + 9 * HOUR),
-        end: at(NEW_YEAR + 10 * HOUR),
-        recurrence: None,
-        exdates: Vec::new(),
-        overrides: Vec::new(),
-        status: EventStatus::Confirmed,
-        organizer: Some(person(
+        organizer: Some(named(
             "Ada",
             "ada@example.org",
             ParticipationStatus::Accepted,
         )),
-        attendees: vec![person(
-            "Bo",
-            "bo@example.org",
-            ParticipationStatus::Declined,
-        )],
-        reminders: Vec::new(),
-        message: None,
-        created: NEW_YEAR,
-        updated: NEW_YEAR,
+        attendees: vec![named("Bo", "bo@example.org", ParticipationStatus::Declined)],
+        ..hour_long(calendar, "Kickoff", 9)
     })
     .unwrap();
     drop(db);
 
     let mut app = open(dir.path());
     app.wait_for("role:switch[Work mail]").unwrap();
-    app.press("role:button[9:00 AM – 10:00 AM, Kickoff, Hall, Work mail]")
+    app.press("role:button[/^9:00 AM – 10:00 AM, Kickoff, Hall, Work mail, /]")
         .unwrap();
     app.wait_for("Ada <ada@example.org>").unwrap();
     app.wait_for("Bo <bo@example.org>: Declined").unwrap();
     app.wait_for("This event follows your mail and cannot be edited.")
         .unwrap();
-    assert!(!app.shows(SAVE));
-    assert!(!app.shows("role:button[Delete]"));
+    assert!(!has(&app, SAVE));
+    assert!(!has(&app, EDIT));
+    // The question comes once the engine has said what would go.
+    app.answer_dialogs_myself();
+    app.press("role:button[Delete]").unwrap();
+    app.wait_until("the question", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Delete".to_owned()))
+        .unwrap();
+    app.wait_for_gone("role:button[/, Kickoff, /]", TIMEOUT)
+        .unwrap();
+    assert!(!has(&app, UNDO));
+}
+
+#[test]
+fn the_link_of_an_event_opens_and_a_doubtful_one_asks_first() {
+    const CALL: &str = "https://meet.example.com/design";
+    const PLAIN: &str = "http://meet.example.com/retro";
+    const OPEN_LINK: &str = "role:button[Open link]";
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    for (summary, link, hour) in [("Design", CALL, 9), ("Retro", PLAIN, 13)] {
+        db.insert_calendar_event(&CalendarEvent {
+            location: Some(format!("Video: {link}, room 4")),
+            ..hour_long(calendar, summary, hour)
+        })
+        .unwrap();
+    }
+    drop(db);
+
+    let mut app = open(dir.path());
+    app.answer_dialogs_myself();
+    app.press("role:button[/^9:00 AM – 10:00 AM, Design, /]")
+        .unwrap();
+    app.wait_for(OPEN_LINK).unwrap();
+    app.press(OPEN_LINK).unwrap();
+    app.wait_until("the call", TIMEOUT, |screen| screen.opened_urls() == [CALL])
+        .unwrap();
+    assert!(app.screen().dialogs().is_empty());
     app.press_key("escape").unwrap();
-    app.wait_for_gone("Ada <ada@example.org>", TIMEOUT).unwrap();
+    app.wait_for_gone(OPEN_LINK, TIMEOUT).unwrap();
+
+    // One that is not encrypted opens only after a yes.
+    app.press("role:button[/^1:00 PM – 2:00 PM, Retro, /]")
+        .unwrap();
+    app.wait_for(OPEN_LINK).unwrap();
+    for (answer, opened) in [("Cancel", &[CALL][..]), ("Open link", &[CALL, PLAIN])] {
+        let asked = app.screen().dialogs().len();
+        app.press(OPEN_LINK).unwrap();
+        app.wait_until("a question", TIMEOUT, |screen| {
+            screen.dialogs().len() > asked
+        })
+        .unwrap();
+        assert_eq!(app.screen().opened_urls(), [CALL]);
+        app.answer_dialog(DialogAnswer::Press(answer.to_owned()))
+            .unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert_eq!(app.screen().opened_urls(), opened);
+    }
 }
 
 #[test]
@@ -536,7 +769,7 @@ fn a_calendar_of_ones_own_takes_events_and_goes_with_them() {
     app.press("role:menuitemradio[Team]").unwrap();
     app.wait_for("role:button[Calendar: Team]").unwrap();
     save(&mut app);
-    let planning = "role:button[9:00 AM – 10:00 AM, Planning, Team]";
+    let planning = "role:button[/^9:00 AM – 10:00 AM, Planning, Team, /]";
     app.wait_for(planning).unwrap();
     create(&mut app, "Review");
     app.wait_for(REVIEW).unwrap();
@@ -556,4 +789,1637 @@ fn a_calendar_of_ones_own_takes_events_and_goes_with_them() {
         .filter(|calendar| calendar.kind == CalendarKind::Local)
         .count();
     assert_eq!(local, 1);
+}
+
+/// The cell of a day of January 2030 in the month.
+fn cell(day: u8) -> String {
+    let weekday = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ][usize::from(day % 7)];
+    format!("role:button[New event on {weekday}, Jan {day}, 2030]")
+}
+
+/// Waits until the event `selector` is drawn on `day` of January 2030.
+#[track_caller]
+fn wait_on(app: &mut Headless, selector: &str, day: u8) {
+    let day = cell(day);
+    app.wait_until("the event on its day", TIMEOUT, |screen| {
+        let layout = |selector: &str| screen.layout(selector).ok().flatten().map(|l| l.bounds);
+        layout(selector)
+            .zip(layout(&day))
+            .is_some_and(|(event, day)| day.contains(&event.center()))
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_press_opens_an_events_card_and_the_next_one_closes_it() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+
+    app.press(REVIEW).unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.wait_for("Tuesday, Jan 1, 2030").unwrap();
+    app.wait_for("10 minutes before").unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for_gone(EDIT, TIMEOUT).unwrap();
+
+    // A press on free room only closes the card; the next makes an event.
+    app.press(REVIEW).unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.press(&cell(9)).unwrap();
+    app.wait_for_gone(EDIT, TIMEOUT).unwrap();
+    assert!(!has(&app, SAVE));
+    // Nor does one that slides a little; a drag over days does.
+    app.press(REVIEW).unwrap();
+    app.wait_for(EDIT).unwrap();
+    drag(&mut app, &cell(9), point(px(12.0), px(0.0)));
+    app.wait_for_gone(EDIT, TIMEOUT).unwrap();
+    assert!(!has(&app, SAVE));
+    app.press(REVIEW).unwrap();
+    app.wait_for(EDIT).unwrap();
+    let by = between(&app, &cell(9), &cell(11));
+    drag(&mut app, &cell(9), by);
+    app.wait_for("Jan 9 – 11, 2030").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    app.press(&cell(9)).unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+
+    // The card's keys act on its event.
+    app.press(REVIEW).unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.press_key("e").unwrap();
+    app.wait_for("text:Edit event").unwrap();
+}
+
+#[test]
+fn a_small_form_keeps_a_titled_event_when_clicked_away_from() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    // No title: nothing is made.
+    app.press(&cell(9)).unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.press(&cell(16)).unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+
+    app.press(&cell(9)).unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Title", "Lunch").unwrap();
+    app.press(&cell(16)).unwrap();
+    app.wait_for("role:button[/^9:00 AM – 10:00 AM, Lunch, Personal, /]")
+        .unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+
+    // More options carries what is typed into the whole form.
+    app.press(&cell(10)).unwrap();
+    app.type_text("label:Title", "Dinner").unwrap();
+    app.press("role:button[More options]").unwrap();
+    app.wait_for("text:New event").unwrap();
+    app.wait_for("label:Location").unwrap();
+    // What was typed before it opened is not dropped unasked either.
+    app.answer_dialogs_myself();
+    app.press_key("escape").unwrap();
+    app.wait_until("a question", TIMEOUT, |screen| !screen.dialogs().is_empty())
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    save(&mut app);
+    app.wait_for("role:button[/^9:00 AM – 10:00 AM, Dinner, Personal, /]")
+        .unwrap();
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].start.seconds, NEW_YEAR + 8 * DAY + 9 * HOUR);
+}
+
+/// A day of the small month.
+const FAR: &str = "role:button[Go to Saturday, Jan 19, 2030]";
+
+/// The surface of the view `selector` names.
+fn tint(app: &Headless, selector: &str) -> Option<u32> {
+    let style = app.screen().view_style(selector).unwrap();
+    style.unwrap().background_color
+}
+
+#[test]
+fn dragging_across_days_makes_one_event_of_them() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    // The small month takes events alone.
+    let by = between(&app, &cell(8), FAR);
+    let rest = tint(&app, &cell(19));
+    app.drag_and_hold(&cell(8), by, DragOptions::default())
+        .unwrap();
+    assert_eq!(tint(&app, &cell(19)), rest);
+    app.drop_held().unwrap();
+    assert!(!has(&app, SAVE));
+    let by = between(&app, &cell(8), &cell(10));
+    drag(&mut app, &cell(8), by);
+    app.wait_for(SAVE).unwrap();
+    app.wait_for("Jan 8 – 10, 2030").unwrap();
+    app.type_text("label:Title", "Trip").unwrap();
+    save(&mut app);
+    let trip = "role:button[All day, Trip, Personal, Jan 8 – 10, 2030]";
+    app.wait_for(trip).unwrap();
+    // One bar over its three days.
+    assert_eq!(app.screen().count(trip), Ok(1));
+    let (bar, day) = (bounds(&app, trip), bounds(&app, &cell(8)));
+    assert!(bar.size.width > day.size.width * 2.8);
+
+    // It is one bar over the hours too, and a drag there moves it a day.
+    app.press(&cell(9)).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    app.press("role:button[Open Wednesday, Jan 9, 2030]")
+        .unwrap();
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for("id:calendar-day-2030-01-09").unwrap();
+    assert_eq!(app.screen().count(trip), Ok(1));
+    let width = bounds(&app, "id:calendar-day-2030-01-09").size.width;
+    drag(&mut app, trip, point(width, px(0.0)));
+    app.wait_for("role:button[All day, Trip, Personal, Jan 9 – 11, 2030]")
+        .unwrap();
+    drop(app);
+    let events = stored(dir.path());
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.start.seconds, NEW_YEAR + 8 * DAY);
+    assert_eq!(event.end.seconds, NEW_YEAR + 11 * DAY);
+}
+
+#[test]
+fn an_event_is_dragged_to_another_day_and_back_by_undo() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    let by = between(&app, REVIEW, &cell(17));
+    drag(&mut app, REVIEW, by);
+    app.wait_for("“Review” is now on Thursday, Jan 17, 2030, 9:00 AM – 10:00 AM")
+        .unwrap();
+    wait_on(&mut app, REVIEW, 17);
+    app.press(UNDO).unwrap();
+    wait_on(&mut app, REVIEW, 1);
+
+    // The small month takes it to any day.
+    let by = between(&app, REVIEW, FAR);
+    let rest = tint(&app, &cell(19));
+    app.drag_and_hold(REVIEW, by, DragOptions::default())
+        .unwrap();
+    assert_ne!(tint(&app, &cell(19)), rest);
+    app.drop_held().unwrap();
+    app.wait_for("“Review” is now on Saturday, Jan 19, 2030, 9:00 AM – 10:00 AM")
+        .unwrap();
+    drop(app);
+    assert_eq!(
+        stored(dir.path())[0].start.seconds,
+        NEW_YEAR + 18 * DAY + 9 * HOUR
+    );
+}
+
+#[test]
+fn the_hours_move_and_stretch_events_and_make_new_ones() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    app.scroll("id:calendar-hours", px(384.0)).unwrap();
+
+    // Two hours down and a day on, then its end an hour and a half later.
+    let width = bounds(&app, "id:calendar-day-2030-01-01").size.width;
+    drag(&mut app, REVIEW, point(width, px(96.0)));
+    let moved = "role:button[/^11:00 AM – 12:00 PM, Review, Personal, /]";
+    app.wait_for(moved).unwrap();
+    drag(&mut app, "id:calendar-end", point(px(0.0), px(72.0)));
+    let longer = "role:button[/^11:00 AM – 1:30 PM, Review, Personal, /]";
+    app.wait_for(longer).unwrap();
+    // The start never passes the end.
+    drag(&mut app, "id:calendar-start", point(px(0.0), px(300.0)));
+    let short = "role:button[/^1:15 PM – 1:30 PM, Review, Personal, /]";
+    app.wait_for(short).unwrap();
+
+    // Down from noon on the fourth, the middle of its column.
+    drag(
+        &mut app,
+        "id:calendar-day-2030-01-04",
+        point(px(0.0), px(72.0)),
+    );
+    app.wait_for(SAVE).unwrap();
+    app.wait_for("12 – 1:30 PM").unwrap();
+    app.type_text("label:Title", "Lunch").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[/^12:00 PM – 1:30 PM, Lunch, Personal, /]")
+        .unwrap();
+
+    drop(app);
+    let events = stored(dir.path());
+    let review = events.iter().find(|e| e.summary == "Review").unwrap();
+    assert_eq!(review.start.seconds, NEW_YEAR + DAY + 13 * HOUR + HOUR / 4);
+}
+
+/// Drags what `from` names by `by`, then presses `button` of the question
+/// the app asks for it.
+fn drag_answering(app: &mut Headless, from: &str, by: Point<Points>, button: &str) {
+    let asked = app.screen().dialogs().len();
+    drag(app, from, by);
+    app.wait_until("a question", TIMEOUT, |screen| {
+        screen.dialogs().len() > asked
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press(button.to_owned()))
+        .unwrap();
+}
+
+#[test]
+fn dragging_one_of_a_series_asks_whether_all_go() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Standup").unwrap();
+    app.press("role:button[Repeat: Does not repeat]").unwrap();
+    app.press("Every week").unwrap();
+    save(&mut app);
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, Personal, /]";
+    app.wait_until("five occurrences", TIMEOUT, |screen| {
+        screen.count(standup).is_ok_and(|count| count == 5)
+    })
+    .unwrap();
+    let second = format!("{standup} >> nth=1");
+    let day = bounds(&app, &cell(8)).size.width;
+
+    // Called off, it stays, and nothing of the drag does.
+    app.answer_dialogs_myself();
+    drag_answering(&mut app, &second, point(day, px(0.0)), "Cancel");
+    wait_on(&mut app, &second, 8);
+    turn(&mut app, "id:calendar-month", 0.0, 80.0);
+    app.wait_for("role:header[February 2030]").unwrap();
+    app.press_key("t").unwrap();
+    wait_on(&mut app, &second, 8);
+
+    drag_answering(&mut app, &second, point(day, px(0.0)), "This event");
+    app.wait_for("This “Standup” is now on Wednesday, Jan 9, 2030, 9:00 AM – 10:00 AM")
+        .unwrap();
+    wait_on(&mut app, &second, 9);
+    // On a day of its own it goes on alone, and nothing asks.
+    let asked = app.screen().dialogs().len();
+    drag(&mut app, &second, point(day, px(0.0)));
+    wait_on(&mut app, &second, 10);
+    assert_eq!(app.screen().dialogs().len(), asked);
+    app.press(UNDO).unwrap();
+    wait_on(&mut app, &second, 9);
+    drag(&mut app, &second, point(-day, px(0.0)));
+    wait_on(&mut app, &second, 8);
+    app.press(&second).unwrap();
+    app.press("role:button[Delete]").unwrap();
+    app.press("role:menuitem[Delete this event]").unwrap();
+    app.wait_until("the changed one gone", TIMEOUT, |screen| {
+        screen.count(standup).is_ok_and(|count| count == 4)
+    })
+    .unwrap();
+
+    drag_answering(&mut app, &second, point(day, px(0.0)), "All events");
+    wait_on(&mut app, &format!("{standup} >> nth=0"), 2);
+    drop(app);
+    let events = stored(dir.path());
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.start.seconds, NEW_YEAR + DAY + 9 * HOUR);
+    assert_eq!(event.recurrence.as_deref(), Some("FREQ=WEEKLY;BYDAY=WE"));
+}
+
+#[test]
+fn a_crowded_day_lists_all_its_events() {
+    let dir = tempdir().unwrap();
+    let mut app = open_sized(dir.path(), 1200.0, 600.0);
+    let titles = ["One", "Two", "Three", "Four", "Five", "Six"];
+    let named = |title: &str| format!("role:button[/^9:00 AM – 10:00 AM, {title}, Personal, /]");
+    for title in titles {
+        create(&mut app, title);
+    }
+    // What a day has no room for, its last line counts.
+    let left_out = |screen: &nsh_testing::Screen| {
+        let shown = titles
+            .iter()
+            .filter(|title| screen.matches(&named(title)).unwrap_or(false))
+            .count();
+        (1..titles.len()).find(|left| screen.shows(&format!("+{left} more")) && shown + left == 6)
+    };
+    app.wait_until("a count of the others", TIMEOUT, |screen| {
+        left_out(screen).is_some()
+    })
+    .unwrap();
+    let left = left_out(app.screen()).unwrap();
+    assert!(!app.screen().matches(&named("Six")).unwrap());
+
+    app.press(&format!("role:button[{left} more on Tuesday, Jan 1, 2030]"))
+        .unwrap();
+    app.wait_for("role:header[Tuesday, Jan 1, 2030]").unwrap();
+    app.press(&named("Six")).unwrap();
+    app.wait_for(EDIT).unwrap();
+}
+
+/// Whether the view `selector` names was given the keyboard focus last.
+fn focused(app: &Headless, selector: &str) -> bool {
+    let Ok(Some(id)) = app.screen().press_target(selector) else {
+        return false;
+    };
+    app.screen()
+        .commands()
+        .iter()
+        .rfind(|(_, command)| matches!(command, Command::Focus))
+        .is_some_and(|(target, _)| *target == id)
+}
+
+/// Goes on by Tab until `key` gives `selector` the focus: after how many.
+fn tab_until(app: &mut Headless, key: &str, selector: &str) -> usize {
+    for stops in 1..=80 {
+        app.press_key("tab").unwrap();
+        app.press_key(key).unwrap();
+        if focused(app, selector) {
+            return stops;
+        }
+    }
+    panic!("{selector} never had the focus");
+}
+
+#[test]
+fn the_arrows_go_from_day_to_day() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    let day = |title: &str| format!("role:button[New event on {title}, 2030]");
+    // The small month first, then the month's days: one stop each.
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[Go to Friday, Feb 1, 2030]",
+    );
+    tab_until(&mut app, "pagedown", &day("Friday, Mar 1"));
+    app.press_key("down").unwrap();
+    assert!(focused(&app, &day("Friday, Mar 8")));
+    app.press_key("right").unwrap();
+    assert!(focused(&app, &day("Saturday, Mar 9")));
+    app.press_key("home").unwrap();
+    assert!(focused(&app, &day("Sunday, Mar 3")));
+
+    // Past the month's end the month turns with the focus.
+    for _ in 0..5 {
+        app.press_key("down").unwrap();
+    }
+    app.wait_for("role:header[April 2030]").unwrap();
+    assert!(focused(&app, &day("Sunday, Apr 7")));
+    app.press_key("enter").unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Title", "Walk").unwrap();
+    app.submit("label:Title").unwrap();
+    app.wait_for("role:button[/^9:00 AM – 10:00 AM, Walk, Personal, /]")
+        .unwrap();
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events[0].start.seconds, 1_901_782_800);
+}
+
+/// Turns a wheel by `dx` and `dy` points over what `selector` names, once
+/// the touchpad has rested.
+fn turn(app: &mut Headless, selector: &str, dx: f32, dy: f32) {
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wheel(selector, point(px(dx), px(dy))).unwrap();
+}
+
+#[test]
+fn a_wheel_turns_months_and_weeks_but_scrolls_the_hours() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    let month = "id:calendar-month";
+    turn(&mut app, month, 0.0, 80.0);
+    app.wait_for("role:header[February 2030]").unwrap();
+    turn(&mut app, month, 0.0, -80.0);
+    app.wait_for("role:header[January 2030]").unwrap();
+    turn(&mut app, month, -80.0, 0.0);
+    app.wait_for("role:header[December 2029]").unwrap();
+    app.press_key("t").unwrap();
+
+    app.press_key("w").unwrap();
+    let week = "role:header[Dec 30, 2029 – Jan 5, 2030]";
+    let tuesday = "id:calendar-day-2030-01-01";
+    app.wait_for(tuesday).unwrap();
+    let before = bounds(&app, tuesday).origin.y;
+    turn(&mut app, "id:calendar-hours", 0.0, 96.0);
+    assert!(has(&app, week));
+    assert!(bounds(&app, tuesday).origin.y < before);
+    turn(&mut app, "id:calendar-hours", 80.0, 0.0);
+    app.wait_for("role:header[Jan 6 – 12, 2030]").unwrap();
+    turn(&mut app, "id:calendar-hours", -80.0, 0.0);
+    app.wait_for(week).unwrap();
+}
+
+#[test]
+fn a_view_changed_during_a_drag_keeps_nothing_of_it() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    let by = between(&app, REVIEW, &cell(9));
+    app.drag_and_hold(REVIEW, by, DragOptions::default())
+        .unwrap();
+    app.press_key("a").unwrap();
+    app.wait_for_gone("id:calendar-month", TIMEOUT).unwrap();
+    app.press_key("escape").unwrap();
+    // The wheel waits for a drag; none is left to wait for.
+    app.press_key("m").unwrap();
+    app.wait_for("id:calendar-month").unwrap();
+    turn(&mut app, "id:calendar-month", 0.0, 80.0);
+    app.wait_for("role:header[February 2030]").unwrap();
+    app.press_key("t").unwrap();
+    wait_on(&mut app, REVIEW, 1);
+
+    app.drag_and_hold(REVIEW, by, DragOptions::default())
+        .unwrap();
+    let place = |name: &str| format!("role:tablist[Places] >> role:tab[{name}]");
+    app.press(&place("Mail")).unwrap();
+    app.wait_for_gone("id:calendar-month", TIMEOUT).unwrap();
+    app.press(&place("Calendar")).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    turn(&mut app, "id:calendar-month", 0.0, 80.0);
+    app.wait_for("role:header[February 2030]").unwrap();
+}
+
+#[test]
+fn a_wheel_never_takes_a_new_event_away() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(&cell(9)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    turn(&mut app, "id:calendar-month", 0.0, 80.0);
+    assert!(has(&app, "role:header[January 2030]"));
+    app.submit("label:Title").unwrap();
+    wait_on(&mut app, REVIEW, 9);
+}
+
+#[test]
+fn a_drag_moves_only_what_it_took_hold_of() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let mail = invitations(&mut db, "Work mail", None);
+    db.insert_calendar_event(&hour_long(mail, "Kickoff", 24 + 9))
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    let day = bounds(&app, &cell(8)).size.width;
+    for view in ["Month", "Week"] {
+        app.press(&format!("role:tab[{view}]")).unwrap();
+        app.wait_for(REVIEW).unwrap();
+        // A press held this one, which the next drag is not about.
+        app.press(REVIEW).unwrap();
+        app.wait_for(EDIT).unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(EDIT, TIMEOUT).unwrap();
+        drag(&mut app, "role:button[/, Kickoff, /]", point(day, px(0.0)));
+    }
+    app.press("role:tab[Month]").unwrap();
+    let number = "role:button[Open Wednesday, Jan 9, 2030]";
+    app.wait_for(number).unwrap();
+    drag(&mut app, number, point(day, px(0.0)));
+    assert!(!has(&app, SAVE));
+    // Saved after anything the drags could have changed.
+    create(&mut app, "Later");
+    assert!(!has(&app, UNDO));
+    drop(app);
+    let events = stored(dir.path());
+    let review = events.iter().find(|e| e.summary == "Review").unwrap();
+    assert_eq!(review.start.seconds, NEW_YEAR + 9 * HOUR);
+}
+
+#[test]
+fn a_drop_lands_only_on_what_is_in_sight() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let midnight = |day: i64| EventTime {
+        all_day: true,
+        ..at(24 * day)
+    };
+    for number in 1..=12 {
+        db.insert_calendar_event(&CalendarEvent {
+            start: midnight(0),
+            end: midnight(1),
+            ..hour_long(own, &format!("Day {number}"), 0)
+        })
+        .unwrap();
+    }
+    db.insert_calendar_event(&hour_long(own, "Review", 9))
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    let hours = bounds(&app, "id:calendar-hours").origin.y;
+    // Eight in the morning first: a drag near an edge scrolls them too.
+    let from_eight = |app: &mut Headless| {
+        let shown = hours - bounds(app, "id:calendar-day-2030-01-01").origin.y;
+        app.scroll("id:calendar-hours", px(384.0) - shown).unwrap();
+    };
+
+    // The hours before are scrolled away under the headings.
+    for over in ["role:button[Tuesday, Jan 1, 2030]", "role:tab[Week]"] {
+        from_eight(&mut app);
+        let by = between(&app, REVIEW, over);
+        drag(&mut app, REVIEW, by);
+        app.run_for(Duration::from_millis(300)).unwrap();
+        assert!(!has(&app, UNDO), "{over}");
+    }
+    // The band has more lines than it shows, which are not over the hours.
+    from_eight(&mut app);
+    let by = hours + px(84.0) - center(&app, REVIEW).y;
+    drag(&mut app, REVIEW, point(px(0.0), by));
+    app.wait_for("role:button[/^9:15 AM – 10:15 AM, Review, /]")
+        .unwrap();
+}
+
+#[test]
+fn the_keyboard_goes_into_a_card_and_comes_back() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    let day = |title: &str| format!("role:button[New event on {title}, 2030]");
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[Go to Friday, Feb 1, 2030]",
+    );
+    tab_until(&mut app, "pagedown", &day("Friday, Mar 1"));
+    app.press_key("enter").unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    app.submit("label:Title").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    // Back on the day it came from, whose arrows go on from there.
+    app.press_key("right").unwrap();
+    assert!(focused(&app, &day("Saturday, Mar 2")));
+    // Away from the days the arrows are the page's again.
+    app.press_key("w").unwrap();
+    app.wait_for("role:header[Feb 24 – Mar 2, 2030]").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("role:header[Mar 3 – 9, 2030]").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("m").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[Go to Tuesday, Apr 2, 2030]",
+    );
+    tab_until(&mut app, "pagedown", &day("Thursday, May 2"));
+    for _ in 0..2 {
+        app.press_key("pageup").unwrap();
+    }
+    assert!(focused(&app, &day("Saturday, Mar 2")));
+
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for(EDIT).unwrap();
+    assert!(focused(&app, EDIT));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(EDIT, TIMEOUT).unwrap();
+    assert!(focused(&app, REVIEW));
+    app.press_key("enter").unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.press_key("e").unwrap();
+    app.wait_for("text:Edit event").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for(EDIT).unwrap();
+}
+
+#[test]
+fn the_keyboard_skips_the_weekends_that_do_not_show() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press("role:button[View options]").unwrap();
+    app.press("role:menuitemcheckbox[Show weekends]").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(&cell(5), TIMEOUT).unwrap();
+    // The small month has them all. From one of them the month's days are
+    // still reached, at the Friday before.
+    let far = |title: &str| format!("role:button[Go to {title}, 2030]");
+    tab_until(&mut app, "pagedown", &far("Friday, Feb 1"));
+    app.press_key("right").unwrap();
+    assert!(focused(&app, &far("Saturday, Feb 2")));
+    app.press_key("pageup").unwrap();
+    app.press_key("end").unwrap();
+    assert!(focused(&app, &far("Saturday, Jan 5")));
+    let day = |title: &str| format!("role:button[New event on {title}, 2030]");
+    tab_until(&mut app, "pagedown", &day("Monday, Feb 4"));
+    app.press_key("end").unwrap();
+    assert!(focused(&app, &day("Friday, Feb 8")));
+    app.press_key("home").unwrap();
+    assert!(focused(&app, &day("Monday, Feb 4")));
+    app.press_key("left").unwrap();
+    assert!(focused(&app, &day("Friday, Feb 1")));
+    app.press_key("enter").unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.wait_for("text:Friday, Feb 1, 2030").unwrap();
+}
+
+#[test]
+fn an_edit_ends_the_offer_to_undo_a_move() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    let by = between(&app, REVIEW, &cell(17));
+    drag(&mut app, REVIEW, by);
+    app.wait_for(UNDO).unwrap();
+    wait_on(&mut app, REVIEW, 17);
+    edit(&mut app, REVIEW);
+    app.type_text("label:Description", "Bring the plan.")
+        .unwrap();
+    save(&mut app);
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!has(&app, UNDO));
+}
+
+#[test]
+fn an_open_card_follows_its_event() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    drag(&mut app, REVIEW, point(px(0.0), px(96.0)));
+    let moved = "role:button[/^11:00 AM – 12:00 PM, Review, /]";
+    app.wait_for(moved).unwrap();
+    app.press(moved).unwrap();
+    app.wait_for("text:11:00 AM – 12:00 PM").unwrap();
+    app.press_key("Meta+z").unwrap();
+    app.wait_for("text:9:00 AM – 10:00 AM").unwrap();
+    assert!(has(&app, EDIT));
+}
+
+#[test]
+fn a_typed_title_outlasts_page_keys_and_the_calendar() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(&cell(9)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    // With the focus on a switch, letters are not typed.
+    app.press("role:switch[All day]").unwrap();
+    app.press("role:switch[All day]").unwrap();
+    for key in ["d", "t", "n", "right"] {
+        app.press_key(key).unwrap();
+    }
+    assert!(has(&app, SAVE));
+    assert!(has(&app, "role:header[January 2030]"));
+
+    app.press_key("Meta+k").unwrap();
+    app.type_text("text:Type a command", "Contacts").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone("id:calendar-month", TIMEOUT).unwrap();
+    app.press("role:tablist[Places] >> role:tab[Calendar]")
+        .unwrap();
+    app.wait_for(REVIEW).unwrap();
+    wait_on(&mut app, REVIEW, 9);
+}
+
+#[test]
+fn a_new_event_that_cannot_be_saved_is_not_lost() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(&cell(9)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", &"x".repeat(201)).unwrap();
+    app.submit("label:Title").unwrap();
+    // The whole form has it, to be put right.
+    app.wait_for("label:Location").unwrap();
+    app.wait_for("The event title is too long.").unwrap();
+    app.wait_for_gone("role:button[More options]", TIMEOUT)
+        .unwrap();
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    save(&mut app);
+    app.wait_for(REVIEW).unwrap();
+    wait_on(&mut app, REVIEW, 9);
+
+    // With another form open by then, it comes after that one.
+    app.press(&cell(10)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", &"y".repeat(201)).unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.type_text("text:Type a command", "New event").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("label:Location").unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(!app.shows("The event title is too long."));
+    app.press_key("escape").unwrap();
+    app.wait_for("The event title is too long.").unwrap();
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Retro").unwrap();
+    save(&mut app);
+    let retro = "role:button[/^9:00 AM – 10:00 AM, Retro, Personal, /]";
+    app.wait_for(retro).unwrap();
+    wait_on(&mut app, retro, 10);
+}
+
+#[test]
+fn an_open_menu_keeps_the_calendar_still() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press("role:button[View options]").unwrap();
+    app.wait_for("role:menuitemcheckbox[Show weekends]")
+        .unwrap();
+    for key in ["d", "right"] {
+        app.press_key(key).unwrap();
+    }
+    turn(&mut app, "id:calendar-month", 0.0, 80.0);
+    assert!(has(&app, "role:header[January 2030]"));
+    assert!(has(&app, "id:calendar-month"));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitemcheckbox[Show weekends]", TIMEOUT)
+        .unwrap();
+
+    // The press that closes one makes no event.
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    app.right_click(REVIEW).unwrap();
+    app.wait_for("role:menuitem[Delete]").unwrap();
+    app.press(&cell(16)).unwrap();
+    app.wait_for_gone("role:menuitem[Delete]", TIMEOUT).unwrap();
+    assert!(!has(&app, SAVE));
+
+    // Nor do the days go on under one.
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[Go to Friday, Feb 1, 2030]",
+    );
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[New event on Friday, Mar 1, 2030]",
+    );
+    app.press("role:button[View options]").unwrap();
+    app.wait_for("role:menuitemcheckbox[Show weekends]")
+        .unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitemcheckbox[Show weekends]", TIMEOUT)
+        .unwrap();
+    app.press("role:tab[Day]").unwrap();
+    app.wait_for("role:header[Friday, Mar 1, 2030]").unwrap();
+}
+
+#[test]
+fn an_event_over_midnight_keeps_its_ends() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    db.insert_calendar_event(&CalendarEvent {
+        end: at(25),
+        ..hour_long(own, "Shift", 23)
+    })
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    app.press("role:tab[Week]").unwrap();
+    let shift = "role:button[/^11:00 PM – 1:00 AM, Shift, /]";
+    app.wait_until("both days", TIMEOUT, |screen| {
+        screen.count(shift).is_ok_and(|count| count == 2)
+    })
+    .unwrap();
+    app.scroll("id:calendar-hours", px(600.0)).unwrap();
+    // On one day now, its end is there to be dragged.
+    drag(
+        &mut app,
+        &format!("{shift} >> nth=0"),
+        point(px(0.0), px(-96.0)),
+    );
+    app.wait_for("role:button[/^9:00 PM – 11:00 PM, Shift, /]")
+        .unwrap();
+    drag(&mut app, "id:calendar-end", point(px(0.0), px(-48.0)));
+    app.wait_for("role:button[/^9:00 PM – 10:00 PM, Shift, /]")
+        .unwrap();
+
+    // Late hours that become whole days take the day they start on.
+    app.press_at(
+        "id:calendar-day-2030-01-03",
+        point(px(10.0), px(23.0 * 48.0 + 40.0)),
+    )
+    .unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Holiday").unwrap();
+    app.press("role:switch[All day]").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[All day, Holiday, Personal, Thursday, Jan 3, 2030]")
+        .unwrap();
+}
+
+#[test]
+fn new_events_are_as_long_as_drawn_where_the_clocks_change() {
+    let dir = tempdir().unwrap();
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "America/New_York");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    app.press_key("y").unwrap();
+    app.wait_for("role:header[2029]").unwrap();
+    app.press_key("right").unwrap();
+
+    // From noon up to half past midnight: an hour of it comes twice.
+    app.press("role:button[Sunday, Nov 3, 2030]").unwrap();
+    let autumn = "id:calendar-day-2030-11-03";
+    app.wait_for(autumn).unwrap();
+    app.settle();
+    app.scroll("id:calendar-hours", px(-600.0)).unwrap();
+    drag(&mut app, autumn, point(px(0.0), px(-11.5 * 48.0)));
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Title", "Walk").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[/^12:30 AM – 12:00 PM, Walk, /]")
+        .unwrap();
+
+    // At an hour the day leaves out.
+    app.press_key("y").unwrap();
+    app.press("role:button[Sunday, Mar 10, 2030]").unwrap();
+    let spring = "id:calendar-day-2030-03-10";
+    app.wait_for(spring).unwrap();
+    app.press_at(spring, point(px(10.0), px(2.0 * 48.0 + 4.0)))
+        .unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Title", "Run").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[/^3:00 AM – 4:00 AM, Run, /]")
+        .unwrap();
+    drop(app);
+    let events = stored(dir.path());
+    let walk = events.iter().find(|e| e.summary == "Walk").unwrap();
+    assert_eq!(walk.end.seconds - walk.start.seconds, 25 * HOUR / 2);
+}
+
+/// A series of an hour each, by `rule` from `hour` hours after New Year.
+fn series(calendar: CalendarId, summary: &str, hour: i64, rule: &str) -> CalendarEvent {
+    CalendarEvent {
+        recurrence: Some(rule.to_owned()),
+        ..hour_long(calendar, summary, hour)
+    }
+}
+
+#[test]
+fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let week = 7 * 24;
+    db.insert_calendar_event(&CalendarEvent {
+        overrides: vec![EventOverride {
+            recurrence_id: at(week + 9),
+            start: Some(at(week + 9)),
+            end: Some(at(week + 10)),
+            summary: Some("Retro".to_owned()),
+            location: None,
+            description: None,
+            reminders: None,
+            cancelled: false,
+            attendees: Vec::new(),
+            message: None,
+        }],
+        ..series(own, "Standup", 9, "FREQ=WEEKLY;BYDAY=TU")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    app.press("role:tab[Week]").unwrap();
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, /]";
+    app.wait_for(standup).unwrap();
+    app.answer_dialogs_myself();
+    let up = center(&app, "id:calendar-whole-days").y - center(&app, standup).y;
+    drag_answering(&mut app, standup, point(px(0.0), up), "All events");
+    app.wait_for("role:button[All day, Standup, Personal, Tuesday, Jan 1, 2030]")
+        .unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("role:button[All day, Retro, Personal, Tuesday, Jan 8, 2030]")
+        .unwrap();
+}
+
+#[test]
+fn one_of_a_series_that_cannot_follow_goes_alone() {
+    // No day of the month is both the rule's and the one it goes to.
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    db.insert_calendar_event(&series(
+        own,
+        "Rent",
+        29 * 24 + 9,
+        "FREQ=MONTHLY;BYMONTHDAY=30",
+    ))
+    .unwrap();
+    db.insert_calendar_event(&series(own, "Pay", 9, "FREQ=MONTHLY;BYMONTHDAY=1"))
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    app.answer_dialogs_myself();
+    let pay = "role:button[/, Pay, Personal, Tuesday, Jan 1, 2030/]";
+    app.wait_for(pay).unwrap();
+    let day = bounds(&app, &cell(8)).size.width;
+    drag(&mut app, pay, point(-day, px(0.0)));
+    app.wait_for("This “Pay” is now on Monday, Dec 31, 2029, 9:00 AM – 10:00 AM")
+        .unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    for month in ["February", "March", "April"] {
+        app.press_key("right").unwrap();
+        app.wait_for(&format!("role:header[{month} 2030]")).unwrap();
+    }
+    let rent = "role:button[/, Rent, Personal, Tuesday, Apr 30, 2030/]";
+    app.wait_for(rent).unwrap();
+    drag(&mut app, rent, point(day, px(0.0)));
+    app.wait_for("This “Rent” is now on Wednesday, May 1, 2030, 9:00 AM – 10:00 AM")
+        .unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    drop(app);
+
+    // The rule names its Mondays by New York's clocks, where it is still
+    // the evening before.
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let evening = |hour: i64| EventTime {
+        zone: EventZone::Named("America/New_York".to_owned()),
+        ..at(7 * 24 + hour)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: evening(2),
+        end: evening(3),
+        ..series(own, "Call", 0, "FREQ=WEEKLY;BYDAY=MO")
+    })
+    .unwrap();
+    // It reads as weekly here too, an hour later in New York's winter.
+    let summer = |hour: i64| EventTime {
+        zone: EventZone::Named("America/New_York".to_owned()),
+        ..at(-183 * 24 + hour)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: summer(13),
+        end: summer(14),
+        ..series(own, "Sync", 0, "FREQ=WEEKLY;BYDAY=MO")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let call = "role:button[10:00 AM – 11:00 AM, Call, Personal, Tuesday, Jan 8, 2030]";
+    app.wait_for(call).unwrap();
+    app.answer_dialogs_myself();
+    drag(&mut app, call, point(day, px(0.0)));
+    app.wait_for("This “Call” is now on Wednesday, Jan 9, 2030, 10:00 AM – 11:00 AM")
+        .unwrap();
+    app.press("role:tab[Day]").unwrap();
+    for _ in 0..6 {
+        app.press_key("right").unwrap();
+    }
+    let sync = "role:button[10:00 PM – 11:00 PM, Sync, Personal, Monday, Jan 7, 2030]";
+    app.wait_for(sync).unwrap();
+    app.scroll("id:calendar-hours", px(400.0)).unwrap();
+    drag(&mut app, sync, point(px(0.0), px(-48.0)));
+    app.wait_for("This “Sync” is now on Monday, Jan 7, 2030, 9:00 PM – 10:00 PM")
+        .unwrap();
+    app.wait_for("role:button[9:00 PM – 10:00 PM, Sync, Personal, Monday, Jan 7, 2030]")
+        .unwrap();
+    assert!(app.screen().dialogs().is_empty());
+}
+
+#[test]
+fn a_series_of_another_zone_keeps_its_days_through_an_edit() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    // Monday evening in New York, Tuesday morning in Shanghai.
+    let evening = |hour: i64| EventTime {
+        zone: EventZone::Named("America/New_York".to_owned()),
+        ..at(7 * 24 + hour)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: evening(2),
+        end: evening(3),
+        ..series(own, "Call", 0, "FREQ=WEEKLY;BYDAY=MO")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let call = "role:button[10:00 AM – 11:00 AM, Call, Personal, Tuesday, Jan 8, 2030]";
+    app.wait_for(call).unwrap();
+    edit(&mut app, call);
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Edit: All events]").unwrap();
+    app.press("label:Ends").unwrap();
+    app.wait_for("label:Time").unwrap();
+    app.type_text("label:Time", "1130").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Time", TIMEOUT).unwrap();
+    save(&mut app);
+    for day in [8, 15] {
+        app.wait_for(&format!(
+            "role:button[10:00 AM – 11:30 AM, Call, Personal, Tuesday, Jan {day}, 2030]"
+        ))
+        .unwrap();
+    }
+    drop(app);
+
+    let events = stored(dir.path());
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.start, evening(2));
+    assert_eq!(event.end.zone, evening(3).zone);
+    assert_eq!(event.end.seconds, evening(3).seconds + HOUR / 2);
+    assert_eq!(event.recurrence.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
+}
+
+#[test]
+fn an_event_of_another_zone_begins_to_repeat_by_the_clocks_here() {
+    for (typed, hour) in [(None, 9), (Some("800"), 8)] {
+        let dir = tempdir().unwrap();
+        let mut db = database(dir.path());
+        let own = personal(&mut db);
+        let shanghai = |hour: i64| EventTime {
+            zone: EventZone::Named("Asia/Shanghai".to_owned()),
+            ..at(7 * 24 + hour)
+        };
+        // Nine in the morning in New York.
+        db.insert_calendar_event(&CalendarEvent {
+            start: shanghai(14),
+            end: shanghai(15),
+            ..hour_long(own, "Call", 0)
+        })
+        .unwrap();
+        drop(db);
+        let mut app = start_in(dir.path(), 1200.0, 800.0, "America/New_York");
+        app.wait_for("Welcome to FluxMail").unwrap();
+        app.press("role:tab[Calendar]").unwrap();
+        app.wait_for("role:header[December 2029]").unwrap();
+        app.press_key("right").unwrap();
+        let call = "role:button[9:00 AM – 10:00 AM, Call, Personal, Tuesday, Jan 8, 2030]";
+        app.wait_for(call).unwrap();
+        edit(&mut app, call);
+        if let Some(typed) = typed {
+            app.press("label:Starts").unwrap();
+            app.wait_for("label:Time").unwrap();
+            app.type_text("label:Time", typed).unwrap();
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("label:Time", TIMEOUT).unwrap();
+        }
+        app.press("role:button[Repeat: Does not repeat]").unwrap();
+        app.press("Every week").unwrap();
+        save(&mut app);
+        // The clocks have changed by then.
+        for month in ["February", "March", "April"] {
+            app.press_key("right").unwrap();
+            app.wait_for(&format!("role:header[{month} 2030]")).unwrap();
+        }
+        app.wait_for(&format!(
+            "role:button[{hour}:00 AM – {}:00 AM, Call, Personal, Tuesday, Apr 9, 2030]",
+            hour + 1
+        ))
+        .unwrap();
+        drop(app);
+
+        let events = stored(dir.path());
+        let [event] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let here = EventZone::Named("America/New_York".to_owned());
+        assert_eq!(event.start.zone, here);
+        assert_eq!(event.end.zone, here);
+        assert_eq!(event.start.seconds, at(7 * 24 + 5 + hour).seconds);
+        assert_eq!(event.recurrence.as_deref(), Some("FREQ=WEEKLY;BYDAY=TU"));
+    }
+}
+
+#[test]
+fn whole_days_of_one_event_give_all_of_them_their_own_hours() {
+    let week = 7 * 24;
+    for (usual, moved, shown, hours_again) in [
+        (9, 14, "2:00 PM – 3:00 PM", true),
+        (9, 7, "7:00 AM – 8:00 AM", true),
+        // Its hours end on the next day: still one whole day.
+        (23, 10, "10:00 AM – 11:00 AM", false),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut db = database(dir.path());
+        let own = personal(&mut db);
+        db.insert_calendar_event(&CalendarEvent {
+            overrides: vec![EventOverride {
+                recurrence_id: at(week + usual),
+                start: Some(at(week + moved)),
+                end: Some(at(week + moved + 1)),
+                summary: None,
+                location: None,
+                description: None,
+                reminders: None,
+                cancelled: false,
+                attendees: Vec::new(),
+                message: None,
+            }],
+            ..series(own, "Standup", usual, "FREQ=WEEKLY;BYDAY=TU")
+        })
+        .unwrap();
+        drop(db);
+        let mut app = open(dir.path());
+        let standup = format!("role:button[{shown}, Standup, Personal, Tuesday, Jan 8, 2030]");
+        app.wait_for(&standup).unwrap();
+        edit(&mut app, &standup);
+        app.press("role:switch[All day]").unwrap();
+        app.press("role:button[Edit: This event]").unwrap();
+        app.press("All events").unwrap();
+        app.wait_for("role:button[Edit: All events]").unwrap();
+        if hours_again {
+            app.press("role:switch[All day]").unwrap();
+        }
+        save(&mut app);
+        drop(app);
+
+        let events = stored(dir.path());
+        let [event] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let (start, length) = if hours_again {
+            (at(usual).seconds, HOUR)
+        } else {
+            (NEW_YEAR, DAY)
+        };
+        assert_eq!(event.start.seconds, start, "{shown}");
+        assert_eq!(event.end.seconds - event.start.seconds, length, "{shown}");
+    }
+}
+
+#[test]
+fn what_was_typed_for_one_event_goes_to_all_of_them() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    db.insert_calendar_event(&series(own, "Standup", 9, "FREQ=WEEKLY;BYDAY=TU"))
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let standup = "role:button[9:00 AM – 10:00 AM, Standup, Personal, Tuesday, Jan 8, 2030]";
+    app.wait_for(standup).unwrap();
+    edit(&mut app, standup);
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Planning").unwrap();
+    app.press("label:Ends").unwrap();
+    app.wait_for("label:Time").unwrap();
+    app.type_text("label:Time", "1030").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Time", TIMEOUT).unwrap();
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Edit: All events]").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[9:00 AM – 10:30 AM, Planning, Personal, Tuesday, Jan 1, 2030]")
+        .unwrap();
+    drop(app);
+
+    let events = stored(dir.path());
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.summary, "Planning");
+    assert_eq!(event.start.seconds, NEW_YEAR + 9 * HOUR);
+    assert_eq!(event.end.seconds, NEW_YEAR + 10 * HOUR + HOUR / 2);
+    assert_eq!(event.recurrence.as_deref(), Some("FREQ=WEEKLY;BYDAY=TU"));
+    assert!(event.overrides.is_empty());
+}
+
+#[test]
+fn a_new_event_from_another_tab_takes_the_present_hour() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press_key("Meta+k").unwrap();
+    app.press("role:option[Contacts]").unwrap();
+    app.wait_for_gone("id:calendar-month", TIMEOUT).unwrap();
+    app.fast_forward(Duration::from_secs(15 * 3_600 + 20 * 60))
+        .unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.press("role:option[New event]").unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    save(&mut app);
+    drop(app);
+
+    let events = stored(dir.path());
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.start.seconds, NEW_YEAR + 16 * HOUR);
+    assert_eq!(event.end.seconds, NEW_YEAR + 17 * HOUR);
+}
+
+#[test]
+fn whole_days_leave_out_an_end_at_midnight() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.fast_forward(Duration::from_secs(22 * 3_600 + 30 * 60))
+        .unwrap();
+    // Hours again, the end is midnight as before.
+    for (title, presses) in [("Holiday", 1), ("Party", 2), ("Trip", 3)] {
+        app.press_key("n").unwrap();
+        app.wait_for(SAVE).unwrap();
+        app.type_text("label:Title", title).unwrap();
+        for _ in 0..presses {
+            app.press("role:switch[All day]").unwrap();
+        }
+        save(&mut app);
+    }
+    drop(app);
+
+    let events = stored(dir.path());
+    for (title, start, length) in [
+        ("Holiday", NEW_YEAR, DAY),
+        ("Party", NEW_YEAR + 23 * HOUR, HOUR),
+        ("Trip", NEW_YEAR, DAY),
+    ] {
+        let event = events.iter().find(|e| e.summary == title).unwrap();
+        assert_eq!(event.start.seconds, start, "{title}");
+        assert_eq!(event.end.seconds - event.start.seconds, length, "{title}");
+    }
+}
+
+#[test]
+fn the_small_form_saves_the_end_it_shows() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(&cell(9)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Call").unwrap();
+    app.type_text("label:Ends", "910").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[/^9:00 AM – 9:10 AM, Call, Personal, /]")
+        .unwrap();
+    drop(app);
+
+    let events = stored(dir.path());
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.end.seconds - event.start.seconds, 600);
+}
+
+#[test]
+fn chinese_puts_the_half_of_the_day_first() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let half_past = |hour: i64| EventTime {
+        seconds: at(hour).seconds + HOUR / 2,
+        ..at(hour)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        end: half_past(10),
+        ..hour_long(own, "Review", 9)
+    })
+    .unwrap();
+    db.insert_calendar_event(&CalendarEvent {
+        end: at(13),
+        ..hour_long(own, "Lunch", 11)
+    })
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+    cfg.environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+    cfg.environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[日历]").unwrap();
+    app.press("role:tab[日历]").unwrap();
+    app.wait_for("role:tab[日]").unwrap();
+    app.press("role:tab[日]").unwrap();
+    // An hour's name, a range within a half and one across noon.
+    for shown in ["上午9:00", "上午9:00 – 10:30", "上午11:00 – 下午1:00"] {
+        app.wait_until(shown, TIMEOUT, |screen| screen.texts().contains(&shown))
+            .unwrap();
+    }
+    // What is read aloud has both halves in full.
+    app.wait_for("role:button[/^上午9:00 – 上午10:30/]")
+        .unwrap();
+    // The time fields of a new event.
+    app.press_at(
+        "id:calendar-day-2030-01-01",
+        point(px(10.0), px(7.0 * 48.0 + 4.0)),
+    )
+    .unwrap();
+    app.wait_until("the half in the fields", TIMEOUT, |screen| {
+        screen.texts().contains(&"上午")
+    })
+    .unwrap();
+    assert!(!app.screen().texts().contains(&"AM"));
+}
+
+#[test]
+fn an_open_account_menu_keeps_the_calendar_still() {
+    const ACCOUNT: &str = "role:button[bo@example.org]";
+
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    drop(db);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:header[January 2030]").unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    for (menu, item) in [
+        (ACCOUNT, "text:Account settings"),
+        ("role:button[All accounts]", "text:Mark all as read"),
+    ] {
+        app.right_click(menu).unwrap();
+        app.wait_for(item).unwrap();
+        for key in ["n", "d"] {
+            app.press_key(key).unwrap();
+        }
+        app.settle();
+        assert!(!has(&app, SAVE), "{menu}");
+        assert!(has(&app, "id:calendar-month"), "{menu}");
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(item, TIMEOUT).unwrap();
+    }
+    // Closed, they give the keys back.
+    app.press_key("n").unwrap();
+    app.wait_for(SAVE).unwrap();
+}
+
+#[test]
+fn a_drag_held_at_the_edge_lands_where_the_hours_went() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    // Held by its middle over the last of the hours, which scroll under it.
+    let hours = bounds(&app, "id:calendar-hours");
+    let pointer = hours.origin.y + hours.size.height - px(8.0);
+    let by = pointer - center(&app, REVIEW).y;
+    app.drag_and_hold(REVIEW, point(px(0.0), by), DragOptions::default())
+        .unwrap();
+    let before = bounds(&app, "id:calendar-day-2030-01-01").origin.y;
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(bounds(&app, "id:calendar-day-2030-01-01").origin.y < before);
+    app.drop_held().unwrap();
+    app.wait_for(UNDO).unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    let top = bounds(&app, "role:button[/, Review, Personal, /] >> nth=0")
+        .origin
+        .y;
+    assert!((top + px(24.0) - pointer).0.abs() <= 8.0);
+}
+
+#[test]
+fn a_titled_event_is_kept_as_another_begins() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(&cell(9)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.type_text("text:Type a command", "New event").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("label:Location").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    wait_on(&mut app, REVIEW, 9);
+
+    // Also when the keyboard goes out of its form to other days.
+    app.press(&cell(10)).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Holiday").unwrap();
+    app.press("role:switch[All day]").unwrap();
+    tab_until(
+        &mut app,
+        "pagedown",
+        "role:button[Go to Friday, Feb 1, 2030]",
+    );
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    app.press_key("pageup").unwrap();
+    app.wait_for("role:button[All day, Holiday, Personal, Thursday, Jan 10, 2030]")
+        .unwrap();
+}
+
+#[test]
+fn the_small_month_follows_the_arrows_out_of_the_month_it_was_turned_to() {
+    let first = tempdir().unwrap();
+    let stops = tab_until(
+        &mut open(first.path()),
+        "pagedown",
+        "role:button[Go to Friday, Feb 1, 2030]",
+    );
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    // The stop before the days turns it on, the calendar stays.
+    for _ in 1..stops {
+        app.press_key("tab").unwrap();
+    }
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Open February 2030]").unwrap();
+    assert!(has(&app, "role:header[January 2030]"));
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("role:button[Open January 2030]").unwrap();
+    // The day has the focus: past it the arrows are the page's again.
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("role:header[February 2030]").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("role:header[January 2030]").unwrap();
+
+    // Today brings it back, also where the calendar is there already.
+    app.press_key("t").unwrap();
+    app.press("role:button[Next month]").unwrap();
+    app.wait_for("role:button[Open February 2030]").unwrap();
+    app.press_key("t").unwrap();
+    app.wait_for("role:button[Open January 2030]").unwrap();
+}
+
+#[test]
+fn a_whole_day_series_says_how_it_repeats_west_of_greenwich() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let midnight = |day: i64| EventTime {
+        all_day: true,
+        ..at(24 * day)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: midnight(7),
+        end: midnight(8),
+        ..series(own, "Bins", 0, "FREQ=WEEKLY;BYDAY=TU")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "America/New_York");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    app.press_key("right").unwrap();
+    app.press("role:button[All day, Bins, Personal, Tuesday, Jan 8, 2030]")
+        .unwrap();
+    app.wait_for("Every week").unwrap();
+}
+
+#[test]
+fn a_right_click_offers_what_the_card_does() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    for view in ["Month", "Week", "Agenda"] {
+        app.press(&format!("role:tab[{view}]")).unwrap();
+        app.wait_for(REVIEW).unwrap();
+        app.right_click(REVIEW).unwrap();
+        app.press("role:menuitem[Delete]").unwrap();
+        app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+        app.press(UNDO).unwrap();
+        app.wait_for(REVIEW).unwrap();
+        app.wait_for_gone(UNDO, TIMEOUT).unwrap();
+    }
+    app.right_click(REVIEW).unwrap();
+    app.press("role:menuitem[Edit event]").unwrap();
+    app.wait_for(SAVE).unwrap();
+}
+
+#[test]
+fn an_invitation_says_whether_the_person_goes() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let account = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Bo".to_owned(),
+            address: EmailAddress::parse("bo@example.org").unwrap(),
+        })
+        .unwrap()
+        .0
+        .id;
+    db.insert_identity(
+        account,
+        &IdentityFields {
+            name: "Support".to_owned(),
+            address: EmailAddress::parse("support@example.org").unwrap(),
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: false,
+            signature_position: Default::default(),
+        },
+    )
+    .unwrap();
+    let calendar = invitations(&mut db, "Invites", Some(account));
+    for (summary, hour, status) in [
+        ("Kickoff", 9, ParticipationStatus::NeedsAction),
+        ("Party", 9, ParticipationStatus::Declined),
+        ("Retro", 10, ParticipationStatus::Tentative),
+        ("Sync", 12, ParticipationStatus::Accepted),
+    ] {
+        db.insert_calendar_event(&CalendarEvent {
+            organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
+            // Another's answer says nothing about the person's own, nor
+            // does one of their aliases where their usual address is asked.
+            attendees: vec![
+                person("cleo@example.org", ParticipationStatus::Declined),
+                person("support@example.org", ParticipationStatus::NeedsAction),
+                person("BO@example.org", status),
+            ],
+            ..hour_long(calendar, summary, hour)
+        })
+        .unwrap();
+    }
+    drop(db);
+
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:tab[Day]").unwrap();
+    app.press("role:tab[Day]").unwrap();
+    for event in [
+        "9:00 AM – 10:00 AM, Kickoff, Invites, No reply yet",
+        "9:00 AM – 10:00 AM, Party, Invites, Declined",
+        "10:00 AM – 11:00 AM, Retro, Invites, Tentatively accepted",
+        "12:00 PM – 1:00 PM, Sync, Invites",
+    ] {
+        app.wait_for(&format!("role:button[{event}, Tuesday, Jan 1, 2030]"))
+            .unwrap();
+    }
+
+    // What was declined is in nobody's way.
+    app.press(NEW).unwrap();
+    app.wait_for("Overlaps “Kickoff” (9:00 AM – 10:00 AM).")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    app.press("role:button[/, Party, /]").unwrap();
+    app.wait_for("BO@example.org: Declined").unwrap();
+}
+
+#[test]
+fn the_palette_makes_an_event_from_anywhere() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("Welcome to FluxMail").unwrap();
+    // The calendar has not shown yet: the form waits for the calendars.
+    app.press_key("Meta+k").unwrap();
+    app.press("role:option[New event]").unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.wait_for("role:button[Calendar: Personal]").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    save(&mut app);
+    app.wait_for(REVIEW).unwrap();
+}
+
+#[test]
+fn the_calendar_comes_back_as_it_was_left() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press("role:button[View options]").unwrap();
+    app.press("role:menuitemcheckbox[Show weekends]").unwrap();
+    app.press("role:menuitemcheckbox[Show week numbers]")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(&cell(5), TIMEOUT).unwrap();
+    app.wait_for(&cell(4)).unwrap();
+    app.press("role:tab[Week]").unwrap();
+    app.wait_for("Week 1").unwrap();
+    assert!(!has(&app, "id:calendar-day-2030-01-05"));
+    drop(app);
+
+    let mut cfg_app = open_titled(dir.path(), "Dec 30, 2029 – Jan 5, 2030");
+    cfg_app.wait_for("Week 1").unwrap();
+    assert!(!has(&cfg_app, "id:calendar-day-2030-01-05"));
 }

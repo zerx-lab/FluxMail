@@ -64,37 +64,27 @@ pub(super) fn picker(
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn choose() -> Result<Option<ContactPhoto>, ()> {
-    use nsh_core::{
-        element::{blocking, pick_paths},
-        file_dialog::{FileFilter, OpenDialog},
-        platform::Os,
-    };
+    use crate::picked_file::PickedFile;
+    use nsh_core::file_dialog::FileFilter;
     use std::io::Read;
-    let dialog = OpenDialog::files().filter(FileFilter::new("JPEG / PNG", ["jpg", "jpeg", "png"]));
-    let Some(path) = pick_paths(dialog)
-        .await
-        .map_err(|_| ())?
-        .and_then(|paths| paths.into_iter().next())
-    else {
+    let dialog = file_dialog().filter(FileFilter::new("JPEG / PNG", ["jpg", "jpeg", "png"]));
+    let Some(path) = dialog.open_file().await.map_err(|_| ())? else {
         return Ok(None);
     };
-    let temporary = matches!(os(), Os::Ios | Os::Android);
-    blocking(move || {
-        let mut bytes = Vec::new();
-        let result = std::fs::File::open(&path)
-            .and_then(|f| f.take(5 * 1024 * 1024 + 1).read_to_end(&mut bytes));
-        if temporary && let Err(error) = std::fs::remove_file(path) {
-            log::warn!("could not remove temporary contact photo: {error}");
-        }
-        result.map_err(|_| ())?;
-        let media_type = ui::contacts::photo_type(&bytes).ok_or(())?.to_owned();
-        Ok(Some(ContactPhoto {
-            media_type,
-            data: fluxmail_proto::Bytes(bytes),
-        }))
-    })
-    .await
-    .map_err(|_| ())?
+    PickedFile::new(path)
+        .read(|path| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|f| f.take(5 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+                .map_err(|_| ())?;
+            let media_type = ui::contacts::photo_type(&bytes).ok_or(())?.to_owned();
+            Ok(Some(ContactPhoto {
+                media_type,
+                data: fluxmail_proto::Bytes(bytes),
+            }))
+        })
+        .await
+        .map_err(|_| ())?
 }
 
 #[cfg(test)]

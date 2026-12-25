@@ -96,14 +96,15 @@ pub use calendar::{
 };
 pub use compose::{
     AttachmentContent, BlindCopy, BlindCopyState, ComposeId, DeliverBy, DeliverByMode, Draft,
-    DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity, IdentityFields, IdentityId,
-    NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState, Priority, Protection, QuoteKind,
-    QuoteLabels, QuoteRequest, QuoteStyle, Scheduled, SendUndo, Sensitivity, SignaturePosition,
+    DraftHeader, DraftSource, DsnNotify, DsnRequest, DsnReturn, EditableDraft, Identity,
+    IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
+    Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody, Scheduled,
+    SendUndo, Sensitivity, SignaturePosition,
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
-    ContactGroup, ContactId, ContactPage, ContactPageRequest, ContactPhone, ContactPhoto,
-    ContactScope, ContactSort, ContactSource, ContactSummary, ContactUrl,
+    ContactGroup, ContactId, ContactImport, ContactPage, ContactPageRequest, ContactPhone,
+    ContactPhoto, ContactScope, ContactSort, ContactSource, ContactSummary, ContactUrl,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,
@@ -133,7 +134,9 @@ pub use network::{
     PinKind, Proxy, ProxyKind, ProxyLogin, ProxyMode, ProxyRoute, ProxyTraffic, RevocationPolicy,
     ServerProtocol, SystemProxy, SystemProxyEntry, SystemProxyProblem, SystemProxySource,
 };
-pub use operation::{OperationId, OperationKind, PendingOperation};
+pub use operation::{
+    MessageMove, OperationId, OperationKind, PendingOperation, UndoOutcome, UndoneMove,
+};
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::ReplyReminder;
 pub use retention::{RetentionAction, RetentionPolicy};

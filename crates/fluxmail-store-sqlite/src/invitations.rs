@@ -35,7 +35,8 @@ pub(crate) fn get(
 ) -> Result<Option<InvitationRecord>, StorageError> {
     let rows = query(
         db,
-        "SELECT sequence, cancelled, organizer, response, attendees FROM invitations
+        "SELECT sequence, cancelled, organizer, sent_by, sender, stamp, response, attendees
+         FROM invitations
          WHERE account_id = ? AND uid = ? AND instance = ?",
         vec![account.get().into(), uid.into(), instance.into()],
     )?;
@@ -54,6 +55,9 @@ pub(crate) fn get(
         sequence: u32::try_from(sequence).map_err(StorageError::backend)?,
         cancelled: cancelled != 0,
         organizer,
+        sent_by: column(row, "sent_by")?,
+        sender: column(row, "sender")?,
+        stamp: column(row, "stamp")?,
         response: response.as_deref().map(response_from_text).transpose()?,
         attendees: decode(&attendees)?,
     }))
@@ -77,11 +81,14 @@ pub(crate) fn put(
         exec(
             txn,
             "INSERT INTO invitations
-                 (account_id, uid, instance, sequence, cancelled, organizer, response, attendees)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 (account_id, uid, instance, sequence, cancelled, organizer, sent_by, sender,
+                  stamp, response, attendees)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (account_id, uid, instance) DO UPDATE SET
                  sequence = excluded.sequence, cancelled = excluded.cancelled,
-                 organizer = excluded.organizer, response = excluded.response,
+                 organizer = excluded.organizer, sent_by = excluded.sent_by,
+                 sender = excluded.sender, stamp = excluded.stamp,
+                 response = excluded.response,
                  attendees = excluded.attendees",
             vec![
                 record.account.get().into(),
@@ -90,6 +97,9 @@ pub(crate) fn put(
                 i64::from(record.sequence).into(),
                 i64::from(record.cancelled).into(),
                 record.organizer.clone().into(),
+                record.sent_by.clone().into(),
+                record.sender.clone().into(),
+                record.stamp.into(),
                 response.map(str::to_owned).into(),
                 attendees.as_str().into(),
             ],

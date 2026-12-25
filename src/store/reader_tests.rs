@@ -3,7 +3,7 @@
 //! server would decide.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     rc::Rc,
     sync::{
@@ -16,10 +16,12 @@ use std::{
 use fluxmail_engine::{MailboxRecord, NewKey, NewMessage, Storage};
 use fluxmail_proto::{
     Correspondent, CryptoScheme, GmailSettings, KeyOrigin, MailboxRole, MessageAuthentication,
-    MessageFlags, MessageSecurity, NewAccount, ServerSettings,
+    MessageFlags, MessageSecurity, NewAccount, ProtectedHeaders, ServerSettings,
+    TranslationProvider, TranslationRequest, TranslationResult,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
+    EventKind, EventPayload, PayloadValue,
     file_dialog::FileRequest,
     platform::{Idiom, Os},
 };
@@ -32,7 +34,8 @@ use tempfile::{TempDir, tempdir};
 use super::*;
 use crate::{
     backend::{Backend, open_ephemeral},
-    nav::Nav,
+    extensions::{ExtensionId, Extensions, TranslationOutcome, TranslatorRegistration},
+    nav::{Nav, SettingsSection},
 };
 
 const OWNER: &str = "ada@example.org";
@@ -53,6 +56,9 @@ const UNLOCK: &str = "id:reader-protection >> role:button[Unlock key…]";
 const RETRY: &str = "id:reader-protection >> role:button[Try again]";
 const OPTIONS: &str = "role:button[More reading options]";
 const SEND_REPORT: &str = "role:button[Send report]";
+const HTML: &str = "id:reader-html";
+const PAY: &str = "https://example.com/pay";
+const PAY_PAGE: &str = "<p><a href=\"https://example.com/pay\">Pay now</a></p>";
 
 /// What the engine answers about [`FIRST`] instead of the truth.
 #[derive(Default, Deserialize)]
@@ -62,6 +68,14 @@ struct Script {
     authentication: Option<MessageAuthentication>,
     /// Who asks for a read receipt.
     receipt_to: Option<Correspondent>,
+    /// The subject its sender signed or encrypted.
+    protected_subject: Option<String>,
+    /// Its page, already safe to show.
+    html: Option<String>,
+    /// The person allowed its sender one remote image.
+    remote_allowed: bool,
+    /// The address it names for complaints.
+    abuse_contact: Option<String>,
     /// Only the text is stored, as of a message with large attachments.
     text_only: bool,
     /// The keys are not told until the release.
@@ -70,11 +84,22 @@ struct Script {
     hold_commands: bool,
     /// The first question for the keys fails.
     refuse_keys: RefCell<bool>,
+    /// The first check of the sender fails, and the next one is not done
+    /// until the release.
+    refuse_authentication: RefCell<bool>,
+    /// The check of the sender is not done until the release.
+    hold_authentication: bool,
+    /// Once a key was unlocked or removed, the body is not told until the
+    /// release.
+    hold_reopening: bool,
 }
 
 struct ScriptedBackend {
     engine: SharedBackend,
     script: Rc<Script>,
+    keys_changed: Rc<Cell<bool>>,
+    /// Whether the check of the sender was refused once.
+    refused: Cell<bool>,
     /// Closed by the release.
     gate: Receiver<()>,
 }
@@ -110,13 +135,29 @@ impl Backend for ScriptedBackend {
                     answer.await
                 })
             }
+            Query::MessageAuthentication { id: FIRST }
+                if self.script.refuse_authentication.replace(false) =>
+            {
+                self.refused.set(true);
+                Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "no network")) })
+            }
             Query::MessageAuthentication { id: FIRST } if self.script.authentication.is_some() => {
                 let script = Rc::clone(&self.script);
+                let released = self.released(self.refused.get() || self.script.hold_authentication);
                 Box::pin(async move {
+                    released.await;
                     Ok(Response::MessageAuthentication(
                         script.authentication.clone().unwrap(),
                     ))
                 })
+            }
+            Query::RemoteHtml { id: FIRST } if self.script.html.is_some() => {
+                let html = self.script.html.clone();
+                Box::pin(async move { Ok(Response::RemoteHtml(html)) })
+            }
+            Query::AbuseContact { message: FIRST } if self.script.abuse_contact.is_some() => {
+                let contact = self.script.abuse_contact.clone();
+                Box::pin(async move { Ok(Response::AbuseContact(contact)) })
             }
             Query::ReaderBody {
                 id: FIRST,
@@ -124,17 +165,42 @@ impl Backend for ScriptedBackend {
             } if self.script.text_only => Box::pin(async { Ok(Response::ReaderBody(None)) }),
             Query::ReaderBody { id: FIRST, .. } => {
                 let (script, answer) = (Rc::clone(&self.script), self.engine.request(query));
+                let released = self.released(script.hold_reopening && self.keys_changed.get());
                 Box::pin(async move {
+                    released.await;
                     let mut answer = answer.await?;
                     if let Response::ReaderBody(Some(body)) = &mut answer {
                         body.security.clone_from(&script.security);
+                        if script.html.is_some() {
+                            body.safe_html.clone_from(&script.html);
+                        }
+                        if script.remote_allowed {
+                            body.remote_allowed = true;
+                            body.loadable_remote = 1;
+                        }
                         if script.receipt_to.is_some() {
                             body.receipt_to.clone_from(&script.receipt_to);
+                        }
+                        if script.protected_subject.is_some() {
+                            body.protected_headers = Some(Box::new(ProtectedHeaders {
+                                subject: script.protected_subject.clone(),
+                                ..ProtectedHeaders::default()
+                            }));
                         }
                     }
                     Ok(answer)
                 })
             }
+            Query::Translate(request) => Box::pin(async move {
+                if request.texts.len() > TranslationRequest::MAX_SEGMENTS {
+                    return Err(Failure::new(FailureKind::InvalidInput, "too many segments"));
+                }
+                Ok(Response::Translate(TranslationResult {
+                    provider: request.provider,
+                    detected_source: None,
+                    translations: request.texts.iter().map(|text| translated(text)).collect(),
+                }))
+            }),
             query => self.engine.request(query),
         }
     }
@@ -143,10 +209,16 @@ impl Backend for ScriptedBackend {
         match command {
             Command::UnlockKey { .. } => {
                 let released = self.released(self.script.hold_commands);
+                let keys_changed = Rc::clone(&self.keys_changed);
                 Box::pin(async move {
                     released.await;
+                    keys_changed.set(true);
                     Ok(())
                 })
+            }
+            Command::RemoveKey { .. } => {
+                self.keys_changed.set(true);
+                self.engine.send(command)
             }
             Command::ReportAbuse { .. } => {
                 let released = self.released(self.script.hold_commands);
@@ -165,6 +237,11 @@ impl Backend for ScriptedBackend {
     }
 }
 
+/// What the script makes of `text` in every language.
+fn translated(text: &str) -> String {
+    format!("[{text}]")
+}
+
 fn open_scripted() -> BoxFuture<Result<SharedBackend, Failure>> {
     let script = std::fs::read(data_dir().unwrap().join(SCRIPT)).unwrap();
     let script = Rc::new(serde_json::from_slice(&script).unwrap());
@@ -175,6 +252,8 @@ fn open_scripted() -> BoxFuture<Result<SharedBackend, Failure>> {
         Ok(Rc::new(ScriptedBackend {
             engine: engine.await?,
             script,
+            keys_changed: Rc::default(),
+            refused: Cell::new(false),
             gate,
         }) as SharedBackend)
     })
@@ -189,6 +268,52 @@ fn ScriptedApp() -> impl IntoElement {
         nav.open_message(None, serde_json::from_value(id.clone()).unwrap());
     });
     on_host_event("release", |_| drop(GATE.take()));
+    let (store, prefs) = (use_store(), use_preferences());
+    on_host_event("remove-keys", move |_| {
+        spawn(async move {
+            for key in store.message_keys().await.unwrap_or_default() {
+                assert!(store.remove_key(key.id).await.is_ok());
+            }
+        });
+    });
+    on_host_event("translator", move |id| {
+        prefs.set_translation_provider(id.as_str().unwrap().to_owned());
+    });
+    on_host_event("translation-settings", move |_| {
+        nav.open_settings(SettingsSection::Translation);
+    });
+    on_host_event("translate-513", move |_| {
+        spawn(async move {
+            let texts: Vec<String> = (0..513).map(|line| format!("line {line}")).collect();
+            let expected: Vec<String> = texts.iter().map(|text| translated(text)).collect();
+            let result = store
+                .translate(TranslationRequest {
+                    provider: TranslationProvider::GoogleFree,
+                    source: None,
+                    target: "en".to_owned(),
+                    texts,
+                })
+                .await;
+            store.notifications().done(match result {
+                Ok(result) if result.translations == expected => "All in order",
+                Ok(_) => "Mixed up",
+                Err(_) => "Refused",
+            });
+        });
+    });
+    use_context::<Extensions>()
+        .unwrap()
+        .register_translator(TranslatorRegistration::new(
+            ExtensionId::new("short"),
+            "Short",
+            |_| async {
+                Ok(TranslationOutcome {
+                    detected_source: None,
+                    translations: vec!["Only the subject".to_owned()],
+                })
+            },
+        ))
+        .leak();
     shell
 }
 
@@ -287,7 +412,12 @@ fn start(from: &str, script: &serde_json::Value) -> (TempDir, Headless) {
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).unwrap();
     app.wait_for(SECOND_TEXT).unwrap();
-    open(&mut app, FIRST, FIRST_TEXT);
+    let shown = if script.get("html").is_some() {
+        HTML
+    } else {
+        FIRST_TEXT
+    };
+    open(&mut app, FIRST, shown);
     (dir, app)
 }
 
@@ -298,6 +428,17 @@ fn open(app: &mut Headless, id: MessageId, text: &str) {
 
 fn release(app: &mut Headless) {
     app.send_host_event("release", json!(null)).unwrap();
+}
+
+/// Clicks a link to [`PAY`] in the message's page.
+fn click_link(app: &mut Headless) {
+    let page = app.screen().id(HTML).unwrap();
+    let click = json!({"type": "link", "href": PAY, "text": "Pay now"}).to_string();
+    app.engine().control().dispatch_event(
+        page,
+        EventKind::Message,
+        EventPayload::Map(vec![("data", PayloadValue::Str(click.as_str().into()))]),
+    );
 }
 
 /// Gives what should not happen the time to happen.
@@ -351,6 +492,66 @@ fn rejected(arrived: bool) -> serde_json::Value {
     })
 }
 
+/// Notices show one at a time, and the account here cannot sync: with its
+/// notice gone, only the test's own can show.
+fn dismiss_sync_notice(app: &mut Headless) {
+    const SYNC: &str = "Couldn’t sync mail";
+    app.wait_for(SYNC).unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone(SYNC, GONE).unwrap();
+}
+
+fn translate(app: &mut Headless) {
+    app.press(OPTIONS).unwrap();
+    app.press("role:menuitem[Translate this message]").unwrap();
+}
+
+#[test]
+fn more_segments_than_one_request_holds_translate_in_order() {
+    let (_dir, mut app) = start(SENDER, &json!({}));
+    app.send_host_event("translate-513", json!(null)).unwrap();
+    app.wait_for("All in order").unwrap();
+}
+
+#[test]
+fn the_protected_subject_is_the_one_translated() {
+    let (_dir, mut app) = start(SENDER, &json!({"protected_subject": "Real plans"}));
+    app.wait_for("Real plans").unwrap();
+    translate(&mut app);
+    app.wait_for(&translated(FIRST_TEXT)).unwrap();
+    assert!(app.shows(&translated("Real plans")));
+    assert!(!app.shows(&translated("Subject 1")));
+}
+
+#[test]
+fn a_missing_translation_service_gets_no_replacement() {
+    let (_dir, mut app) = start(SENDER, &json!({}));
+    dismiss_sync_notice(&mut app);
+    app.send_host_event("translator", json!("ext.gone"))
+        .unwrap();
+    translate(&mut app);
+    app.wait_for("text:/The chosen translation service isn’t available/")
+        .unwrap();
+    linger(&mut app);
+    assert!(app.shows(FIRST_TEXT));
+    assert!(!app.shows(&translated(FIRST_TEXT)));
+    app.send_host_event("translation-settings", json!(null))
+        .unwrap();
+    app.wait_for("ext.gone (not available)").unwrap();
+}
+
+#[test]
+fn a_translation_with_texts_missing_is_an_error_and_keeps_the_original() {
+    let (_dir, mut app) = start(SENDER, &json!({}));
+    dismiss_sync_notice(&mut app);
+    app.send_host_event("translator", json!("short")).unwrap();
+    translate(&mut app);
+    app.wait_for("text:/returned an incomplete answer/")
+        .unwrap();
+    assert!(app.shows(FIRST_TEXT));
+    assert!(!app.shows("Only the subject"));
+}
+
 #[test]
 fn a_key_that_opens_after_the_message_was_left_changes_nothing() {
     const PASSPHRASE: &str = "label:Passphrase";
@@ -370,6 +571,200 @@ fn a_key_that_opens_after_the_message_was_left_changes_nothing() {
     linger(&mut app);
     assert!(app.shows(SECOND_TEXT));
     assert_no_panics();
+}
+
+#[test]
+fn an_unlocked_key_is_not_called_wrong_while_the_message_reopens() {
+    const PASSPHRASE: &str = "label:Passphrase";
+    const WRONG: &str = "text:/it doesn't open this message/";
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({"security": security(false, None), "hold_reopening": true}),
+    );
+    app.wait_for(UNLOCK).unwrap();
+    app.press(UNLOCK).unwrap();
+    app.wait_for(PASSPHRASE).unwrap();
+    app.type_text(PASSPHRASE, "the right one").unwrap();
+    app.press("role:button[Unlock]").unwrap();
+    app.wait_for("Opening the message…").unwrap();
+    assert!(!app.screen().matches(WRONG).unwrap());
+    // The script keeps the message closed: now another key is needed.
+    release(&mut app);
+    app.wait_for(WRONG).unwrap();
+}
+
+#[test]
+fn a_link_clicked_during_the_sender_check_asks_and_says_why() {
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({
+            "html": PAY_PAGE, "authentication": rejected(true), "hold_authentication": true
+        }),
+    );
+    click_link(&mut app);
+    app.wait_for_within(
+        "The sender check hadn't finished when you opened this link.",
+        GONE,
+    )
+    .unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+    // The open question tells what the check found.
+    release(&mut app);
+    app.wait_for("This message may not come from the sender it shows.")
+        .unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+}
+
+#[test]
+fn a_link_clicked_during_the_sender_check_opens_once_the_sender_is_cleared() {
+    let mut authentication = rejected(true);
+    authentication["dmarc"]["result"] = json!("pass");
+    authentication["dmarc"]["dkim_aligned"] = json!(true);
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({
+            "html": PAY_PAGE, "authentication": authentication, "hold_authentication": true
+        }),
+    );
+    // A double click opens one page.
+    click_link(&mut app);
+    click_link(&mut app);
+    assert!(app.screen().opened_urls().is_empty());
+    release(&mut app);
+    app.wait_until("the page", GONE, |screen| screen.opened_urls() == [PAY])
+        .unwrap();
+    linger(&mut app);
+    assert_eq!(app.screen().opened_urls(), [PAY]);
+}
+
+#[test]
+fn a_link_opens_as_usual_when_the_sender_cannot_be_checked() {
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({"html": PAY_PAGE, "refuse_authentication": true}),
+    );
+    app.wait_for(MARK).unwrap();
+    click_link(&mut app);
+    app.wait_until("the page", GONE, |screen| screen.opened_urls() == [PAY])
+        .unwrap();
+}
+
+#[test]
+fn an_allowed_senders_images_are_not_called_blocked_during_the_check() {
+    const REMOTE: &str = "id:reader-remote-content";
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({
+            "html": "<img src=\"https://pics.example/sky.png\" width=\"300\" height=\"200\">",
+            "remote_allowed": true,
+            "authentication": rejected(true),
+            "hold_authentication": true
+        }),
+    );
+    linger(&mut app);
+    assert!(!app.screen().matches(REMOTE).unwrap());
+    release(&mut app);
+    app.wait_for("role:button[Blocked 1 remote item · Suspicious]")
+        .unwrap();
+}
+
+#[test]
+fn an_allowed_sender_loads_nothing_in_mail_that_fails_a_check_nobody_enforces() {
+    const REMOTE: &str = "id:reader-remote-content";
+    const LOAD_ONCE: &str = "role:menuitem[Load once]";
+    let mut failed_here = rejected(true);
+    failed_here["dmarc"]["policy"] = json!("none");
+    failed_here["dmarc"]["effective_policy"] = json!("none");
+    // SPF passes here for a server that the receiving one did not see.
+    let mut failed_there = failed_here.clone();
+    failed_there["dmarc"]["result"] = json!("pass");
+    failed_there["dmarc"]["spf_aligned"] = json!(true);
+    failed_there["reported"] = json!([{
+        "authserv_id": "mx.example.org", "spf": null, "dkim": [], "dmarc": "fail",
+        "dmarc_domain": "example.org"
+    }]);
+    for authentication in [failed_here, failed_there] {
+        let (_dir, mut app) = start(
+            SENDER,
+            &json!({
+                "html": "<img src=\"https://pics.example/sky.png\" width=\"300\" height=\"200\">",
+                "remote_allowed": true,
+                "authentication": authentication
+            }),
+        );
+        app.wait_for("role:button[Blocked 1 remote item]").unwrap();
+        // The verdict stays quiet: the domain asks for nothing to be done.
+        app.press(MARK).unwrap();
+        app.wait_for("id:reader-trust-card >> text:Sender not confirmed")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:reader-trust-card", GONE).unwrap();
+
+        app.press(REMOTE).unwrap();
+        app.wait_for(LOAD_ONCE).unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Always allow this sender]")
+                .unwrap()
+        );
+        app.press(LOAD_ONCE).unwrap();
+        app.wait_for_gone(REMOTE, GONE).unwrap();
+    }
+}
+
+#[test]
+fn an_abuse_report_is_not_addressed_before_the_sender_is_checked() {
+    const TO: &str = "label:Send to";
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({
+            "authentication": rejected(true),
+            "hold_authentication": true,
+            "abuse_contact": "attacker@evil.example"
+        }),
+    );
+    app.press(OPTIONS).unwrap();
+    app.press("role:menuitem[Report abuse…]").unwrap();
+    app.wait_for("text:/names attacker@evil.example for complaints/")
+        .unwrap();
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some(""));
+    release(&mut app);
+    linger(&mut app);
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some(""));
+}
+
+#[test]
+fn a_change_of_other_keys_leaves_the_message_on_screen() {
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({"security": security(true, Some("valid")), "hold_reopening": true}),
+    );
+    app.send_host_event("remove-keys", json!(null)).unwrap();
+    linger(&mut app);
+    assert!(app.shows(FIRST_TEXT));
+    release(&mut app);
+    linger(&mut app);
+    assert!(app.shows(FIRST_TEXT));
+}
+
+#[test]
+fn trying_the_sender_check_again_shows_that_it_runs() {
+    const AGAIN: &str = "id:reader-trust-card >> role:button[Try again]";
+    let (_dir, mut app) = start(
+        SENDER,
+        &json!({"authentication": rejected(true), "refuse_authentication": true}),
+    );
+    app.wait_for(MARK).unwrap();
+    app.press(MARK).unwrap();
+    app.wait_for(AGAIN).unwrap();
+    assert!(app.screen().enabled(AGAIN).unwrap());
+    app.press(AGAIN).unwrap();
+    app.wait_until("the check to run", GONE, |screen| {
+        screen.enabled(AGAIN) == Ok(false)
+    })
+    .unwrap();
+    release(&mut app);
+    app.wait_for("Suspicious").unwrap();
 }
 
 #[test]
@@ -502,7 +897,7 @@ fn a_receipt_is_asked_for_without_the_whole_message_and_only_once() {
 #[test]
 fn printing_what_was_decrypted_asks_first() {
     let (_dir, mut app) = start(SENDER, &json!({"security": security(true, None)}));
-    app.on_pick_paths(Vec::new()).unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
     app.answer_dialogs_myself();
     let asked = |app: &mut Headless| {
         app.press_key("Meta+p").unwrap();
@@ -558,9 +953,10 @@ fn a_suspicious_sender_stands_out_and_leads_to_a_fraud_report() {
     app.press(OPTIONS).unwrap();
     app.press("role:menuitem[Report abuse…]").unwrap();
     app.wait_for(SEND_REPORT).unwrap();
-    // The message names no complaint address: the form says so and stays.
+    // The message names no complaint address: the form asks for one.
     app.press(SEND_REPORT).unwrap();
-    app.wait_for("text:/names no complaint address/").unwrap();
+    app.wait_for("Enter the address to send the report to.")
+        .unwrap();
     assert!(outbox().is_empty());
     app.type_text("label:Send to", "abuse@example.net").unwrap();
 

@@ -575,12 +575,42 @@ fn older(
             storage.publish(Event::MessagesUpserted(announced));
         }
         storage.set_mailbox_history_from(mailbox, from)?;
-        storage.set_mailbox_has_older(mailbox, from > 1)?;
+        if storage.set_mailbox_has_older(mailbox, from > 1)? {
+            sync::announce_mailboxes(&storage, ctx.account)?;
+        }
         if grown || from <= 1 {
             return Ok(());
         }
         last = from.saturating_sub(1);
         count = count.saturating_mul(2);
+    }
+}
+
+/// Whether the account may read `stored`, as far as its server tells.
+fn readable(stored: &StoredMailbox) -> bool {
+    stored.mailbox.selectable && stored.mailbox.rights.is_none_or(|rights| rights.read)
+}
+
+/// Selects one of several mailboxes to search and returns its UIDVALIDITY.
+/// `None` when the server refuses it or puts it off, which keeps nobody
+/// from searching the others; the first such answer is left in `refused`.
+fn enter_one(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    remote: &str,
+    refused: &mut Option<RemoteError>,
+) -> Result<Option<u32>, Error> {
+    match session.enter(remote) {
+        Ok(uid_validity) => Ok(Some(uid_validity)),
+        Err(error) if error.is_refusal() || error.kind == RemoteErrorKind::Deferred => {
+            log::warn!(
+                "account {}: not searching {remote}, which the server refused: {error}",
+                ctx.account
+            );
+            refused.get_or_insert(error);
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -590,7 +620,8 @@ fn older(
 ///
 /// A server with MULTISEARCH answers for every mailbox in one command, and
 /// only a mailbox with hits that are not stored yet is selected after it;
-/// any other server is asked mailbox by mailbox.
+/// any other server is asked mailbox by mailbox. One it does not open is
+/// left out, unless it opens none.
 fn search(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
@@ -605,25 +636,24 @@ fn search(
     } else {
         Cow::Owned(criteria.resolve_relative(ctx.shared.clock.now()))
     };
-    let mut targets: Vec<(MailboxId, StoredMailbox)> = Vec::new();
+    let mut targets: Vec<StoredMailbox> = Vec::new();
     for &mailbox in mailboxes {
         if let Some(stored) = ctx.lock()?.mailbox(mailbox)?
-            && stored.mailbox.selectable
+            && readable(&stored)
         {
-            targets.push((mailbox, stored));
+            targets.push(stored);
         }
     }
     let mut found: Vec<MessageSummary> = Vec::new();
-    let remotes: Vec<String> = targets
-        .iter()
-        .map(|(_, stored)| stored.remote.clone())
-        .collect();
+    let remotes: Vec<String> = targets.iter().map(|stored| stored.remote.clone()).collect();
     let together = if remotes.len() > 1 {
         session.search_mailboxes(&remotes, &criteria, limit)?
     } else {
         None
     };
-    for (mailbox, stored) in &targets {
+    let mut searched = together.is_some();
+    let mut refused = None;
+    for stored in &targets {
         let hits = match &together {
             Some(answers) => {
                 let Some(hit) = answers.iter().find(|hit| hit.remote == stored.remote) else {
@@ -637,7 +667,11 @@ fn search(
                 }
             }
             None => {
-                let uid_validity = session.enter(&stored.remote)?;
+                let Some(uid_validity) = enter_one(session, ctx, &stored.remote, &mut refused)?
+                else {
+                    continue;
+                };
+                searched = true;
                 if stored.uid_validity != Some(uid_validity) {
                     // Renumbered: what is stored cannot be matched with the
                     // server's uids until the next sync starts the mailbox
@@ -663,7 +697,12 @@ fn search(
         if stored.uid_validity != Some(hits.uid_validity) {
             continue;
         }
-        store_hits(session, ctx, *mailbox, stored, hits, &mut found)?;
+        store_hits(session, ctx, stored, hits, &mut found, &mut refused)?;
+    }
+    if let Some(refused) = refused
+        && !searched
+    {
+        return Err(refused.into());
     }
     found.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
     found.truncate(keep);
@@ -681,16 +720,18 @@ struct Hits {
     selected: bool,
 }
 
-/// Stores the hits of `mailbox` that are not stored yet and adds all of
-/// them, as stored, to `found`.
+/// Stores the hits of the mailbox `stored` that are not stored yet and adds
+/// all of them, as stored, to `found`. Only those stored already where the
+/// server does not open the mailbox (see [`enter_one`]).
 fn store_hits(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
-    mailbox: MailboxId,
     stored: &StoredMailbox,
     hits: Hits,
     found: &mut Vec<MessageSummary>,
+    refused: &mut Option<RemoteError>,
 ) -> Result<(), Error> {
+    let mailbox = stored.mailbox.id;
     let Hits {
         uids,
         chained,
@@ -722,12 +763,11 @@ fn store_hits(
                 .copied()
                 .filter(|uid| !known.contains_key(uid))
                 .collect();
-            if missing.is_empty() {
+            if missing.is_empty()
+                || !(selected || enter_one(session, ctx, &stored.remote, refused)?.is_some())
+            {
                 Vec::new()
             } else {
-                if !selected {
-                    session.enter(&stored.remote)?;
-                }
                 session
                     .fetch_uids(&missing)?
                     .iter()
@@ -799,7 +839,8 @@ fn quota_roots(session: &mut dyn MailSession, ctx: &Ctx<'_>) -> Result<Vec<Quota
 
 /// Finds the members of the conversation of the stored messages with these
 /// `links` in every stored mailbox, by the `Message-ID`, `References` and
-/// `In-Reply-To` headers, and stores those not stored yet.
+/// `In-Reply-To` headers, and stores those not stored yet. A mailbox the
+/// server does not open is left out, unless it opens none.
 fn thread(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
@@ -821,13 +862,17 @@ fn thread(
         return Ok(());
     }
     let mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?;
+    let mut searched = false;
+    let mut refused = None;
     for stored in mailboxes {
         let mailbox = stored.mailbox.id;
-        if !stored.mailbox.selectable || stored.local || crate::ops::is_placeholder(&stored.remote)
-        {
+        if !readable(&stored) || stored.local || crate::ops::is_placeholder(&stored.remote) {
             continue;
         }
-        let uid_validity = session.enter(&stored.remote)?;
+        let Some(uid_validity) = enter_one(session, ctx, &stored.remote, &mut refused)? else {
+            continue;
+        };
+        searched = true;
         if stored.uid_validity != Some(uid_validity) {
             // Renumbered: the next sync starts the mailbox over.
             continue;
@@ -865,5 +910,8 @@ fn thread(
             storage.publish(Event::MessagesUpserted(announced));
         }
     }
-    Ok(())
+    match refused {
+        Some(refused) if !searched => Err(refused.into()),
+        _ => Ok(()),
+    }
 }

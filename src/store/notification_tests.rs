@@ -12,7 +12,7 @@ use fluxmail_proto::{
 };
 use nsh_core::{
     element::desktop::{current_window, window as app_window},
-    platform::{Idiom, Languages, Locale, Os},
+    platform::{Idiom, Languages, Locale, Os, TimeZone},
 };
 use nsh_engine::{Clock, EngineConfig, Root};
 use nsh_testing::{DragOptions, Headless};
@@ -30,6 +30,39 @@ const WINDOW_GONE: Duration = Duration::from_secs(2);
 // isolates a metadata read failure from a backend or account teardown.
 thread_local! {
     static CATALOG_OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn delivery(id: i64) -> MessageSummary {
+    MessageSummary {
+        id: MessageId::new(id),
+        tags: Vec::new(),
+        account: ACCOUNT,
+        mailbox: MailboxId::new(1),
+        thread: ThreadId::new(id),
+        subject: format!("Delivery {id}"),
+        from: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        date: id,
+        flags: Default::default(),
+        keywords: Vec::new(),
+        size: 0,
+        has_attachments: None,
+        preview: None,
+        snoozed_until: None,
+        returned_at: None,
+        pinned: false,
+        set_aside: false,
+        muted: false,
+        screening: fluxmail_proto::Screening::Clear,
+        focused: None,
+        priority: None,
+        sensitivity: None,
+        list_id: None,
+        unsubscribe_hint: None,
+        follow_up: None,
+    }
 }
 
 fn catalog_page() -> Response {
@@ -142,7 +175,8 @@ impl Backend for ScriptedBackend {
             Query::QuotedDraft { request } => Response::QuotedDraft(
                 serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
-                    "to": [], "cc": [], "bcc": [], "subject": "Re: First message",
+                    "to": [], "cc": [], "bcc": [],
+                    "subject": format!("Re: UTC{:+}", request.style.utc_offset_minutes),
                     "text": null, "html": null, "attachments": [], "reply_of": request.message,
                     "forward_of": null, "request_receipt": false, "protection": null
                 }))
@@ -200,10 +234,23 @@ impl Backend for ScriptedBackend {
                     undo: None,
                     scheduled: None,
                     accepted: false,
+                    partial: false,
                     undelivered: Vec::new(),
                 }]))
                 .unwrap();
             return Box::pin(ready(Ok(())));
+        }
+        // Taking the request is no confirmation: `reply-canceled` is.
+        if let Command::CancelOutgoing { id } = command {
+            assert_eq!(id, OutboxId::new(1));
+            return Box::pin(ready(if REFUSE_CANCEL.get() {
+                Err(Failure::new(
+                    FailureKind::InvalidInput,
+                    "the outbox entry is being worked on",
+                ))
+            } else {
+                Ok(())
+            }));
         }
         if let Command::Authorize {
             account, provider, ..
@@ -229,34 +276,7 @@ impl Backend for ScriptedBackend {
             assert!(matches!(command, Command::Sync { account: None }));
             let mut rows = inbox.borrow_mut();
             let id = i64::try_from(rows.len()).unwrap() + 1;
-            let row = MessageSummary {
-                id: MessageId::new(id),
-                tags: Vec::new(),
-                account: ACCOUNT,
-                mailbox: MailboxId::new(1),
-                thread: ThreadId::new(id),
-                subject: format!("Delivery {id}"),
-                from: None,
-                to: Vec::new(),
-                cc: Vec::new(),
-                date: id,
-                flags: Default::default(),
-                keywords: Vec::new(),
-                size: 0,
-                has_attachments: None,
-                preview: None,
-                snoozed_until: None,
-                pinned: false,
-                set_aside: false,
-                muted: false,
-                screening: fluxmail_proto::Screening::Clear,
-                focused: None,
-                priority: None,
-                sensitivity: None,
-                list_id: None,
-                unsubscribe_hint: None,
-                follow_up: None,
-            };
+            let row = delivery(id);
             rows.insert(0, row.clone());
             self.sender
                 .try_send(Event::MessagesUpserted(vec![row]))
@@ -279,6 +299,7 @@ impl Backend for ScriptedBackend {
 
 fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedBackend, Failure>> {
     CATALOG_OFFLINE.set(false);
+    REFUSE_CANCEL.set(false);
     let (sender, events) = async_channel::unbounded();
     let backend: SharedBackend = Rc::new(ScriptedBackend {
         events,
@@ -349,11 +370,59 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
             None,
         );
     });
+    on_host_event("server-alert", move |_| {
+        store.apply(Event::ServerAlert {
+            account: ACCOUNT,
+            message: "Maintenance tonight".to_owned(),
+        });
+    });
+    on_host_event("fail-command", move |title| {
+        let title = match title.as_str().unwrap() {
+            "send" => "compose.undo.failed",
+            _ => "mail.move.undo_failed",
+        };
+        store.report(title, Message::NotReady);
+    });
     on_host_event("reply-sent", move |_| {
         store.apply(Event::MessageSent {
             id: OutboxId::new(1),
             account: ACCOUNT,
         });
+    });
+    // One message is in the outbox and failed for this reason, or none is.
+    on_host_event("outbox-failure", move |reason| {
+        let failed = reason.as_str().map(|reason| OutboxItem {
+            id: OutboxId::new(9),
+            compose: fluxmail_proto::ComposeId(9),
+            account: ACCOUNT,
+            kind: OutboxKind::Send,
+            subject: "From before".to_owned(),
+            to: Vec::new(),
+            queued_at: 0,
+            state: OutboxState::Failed(Failure::new(FailureKind::Unavailable, reason)),
+            undo: None,
+            scheduled: None,
+            accepted: false,
+            partial: false,
+            undelivered: Vec::new(),
+        });
+        store.apply(Event::OutboxChanged(failed.into_iter().collect()));
+    });
+    on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
+    on_host_event("reply-canceled", move |_| {
+        store.apply(Event::OutboxChanged(Vec::new()));
+        store.apply(Event::OutgoingCanceled {
+            id: OutboxId::new(1),
+            account: ACCOUNT,
+        });
+    });
+    on_host_event("remove-message", move |value| {
+        store.apply(Event::MessagesRemoved {
+            ids: vec![MessageId::new(value.as_i64().unwrap())],
+        });
+    });
+    on_host_event("island-unsigned", move |_| {
+        alerts.present_alert(IncomingMailAlert::from_summary(&delivery(43), false));
     });
     let fail_reply = move |kind| {
         let mut items = store.outbox.get_untracked();
@@ -375,6 +444,19 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     });
     on_host_event("reply-offline", move |_| {
         fail_reply(FailureKind::Unavailable)
+    });
+    // The server's answer to the cancel got lost; the engine asks again.
+    on_host_event("cancel-unanswered", move |_| {
+        let mut items = store.outbox.get_untracked();
+        for item in &mut items {
+            item.undo = Some(fluxmail_proto::SendUndo {
+                until: 0,
+                on_server: true,
+                cancellation_requested: true,
+            });
+            item.state = OutboxState::Failed(Failure::new(FailureKind::Unavailable, "timed out"));
+        }
+        store.apply(Event::OutboxChanged(items));
     });
     on_host_event("island-code", move |value| {
         let id = value.as_i64().unwrap();
@@ -423,6 +505,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
                 alerts.present_alert(IncomingMailAlert {
                     message_id: Some(MessageId::new(42)),
                     subject: "First message".into(),
+                    date: Some(0),
                     ..IncomingMailAlert::preview_sample()
                 });
                 alerts.expand();
@@ -430,6 +513,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
                 alerts.present_alert(IncomingMailAlert {
                     message_id: Some(MessageId::new(43)),
                     subject: "Queued message".into(),
+                    date: Some(0),
                     ..IncomingMailAlert::preview_sample()
                 });
             }),
@@ -452,9 +536,14 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
 }
 
 fn start() -> Headless {
+    start_in("UTC")
+}
+
+fn start_in(zone: &str) -> Headless {
     let mut config = fixture_config(Root::of::<Fixture>());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
+    config.environment.locale_settings.time_zone = TimeZone::parse(zone).unwrap();
     Headless::start(config).unwrap()
 }
 
@@ -462,7 +551,7 @@ fn fixture_config(root: Root) -> EngineConfig {
     EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
-        ..EngineConfig::new(root.translations(crate::i18n::translations()))
+        ..EngineConfig::new(crate::configure_root(root))
     }
 }
 
@@ -498,7 +587,7 @@ fn attachment_center_discards_deleted_rows_even_when_the_next_query_fails() -> R
     app.wait_for("Checking the mail server…")?;
     app.press("role:tab[Attachment Center]")?;
     app.wait_for("budget.csv")?;
-    app.wait_for("Synced mail · Excludes junk, trash and snoozed messages")?;
+    app.wait_for("Synced mail · Excludes spam, trash and snoozed messages")?;
     app.send_host_event("saved-search-change", nsh_core::JsonValue::Null)?;
     app.run_for(Duration::from_millis(400))?;
     if !app.shows("budget.csv") || app.shows("Couldn’t finish loading attachments") {
@@ -566,7 +655,7 @@ fn island_copy_keeps_draft_and_clears_action_on_queue_advance() -> Result<(), St
     if app.screen().input_text("id:dynamic-island-input")? != Some("Unsent reply") {
         return Err("Copying a code changed the quick reply draft".into());
     }
-    app.press("id:dynamic-island-dismiss")?;
+    discard_draft(&mut app)?;
     app.wait_for("Queued message")?;
     if app
         .screen()
@@ -575,6 +664,233 @@ fn island_copy_keeps_draft_and_clears_action_on_queue_advance() -> Result<(), St
         return Err("The next notification inherited the copy action".into());
     }
     Ok(())
+}
+
+const REPLY: &str = "id:dynamic-island-input";
+const DISCARD_HINT: &str = "Close again to discard your reply";
+
+/// Closes the island over a typed reply, which takes two presses.
+fn discard_draft(app: &mut Headless) -> Result<(), String> {
+    app.press("id:dynamic-island-dismiss")?;
+    app.wait_for(DISCARD_HINT)?;
+    app.press("id:dynamic-island-dismiss")
+}
+
+/// The island with a typed reply to "First message" and another alert queued.
+fn typed_reply() -> Result<Headless, String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Incoming mail")?;
+    app.wait_for(REPLY)?;
+    Ok(app)
+}
+
+#[track_caller]
+fn expect_reply(app: &Headless, text: &str) -> Result<(), String> {
+    match app.screen().input_text(REPLY)? {
+        Some(shown) if shown == text => Ok(()),
+        shown => Err(format!(
+            "line {}: the reply field holds {shown:?}, not {text:?}; on screen: {:?}",
+            std::panic::Location::caller().line(),
+            app.screen().texts()
+        )),
+    }
+}
+
+fn expect_no_input(app: &Headless) -> Result<(), String> {
+    if app.screen().matches(REPLY)? {
+        return Err("the text of a reply that goes out was offered again".into());
+    }
+    Ok(())
+}
+
+/// A quick reply whose Undo was just pressed.
+fn undone_reply(refused: bool) -> Result<Headless, String> {
+    let mut app = typed_reply()?;
+    if refused {
+        app.send_host_event("refuse-cancel", nsh_core::JsonValue::Null)?;
+    }
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("id:dynamic-island-undo")?;
+    app.press("id:dynamic-island-undo")?;
+    Ok(app)
+}
+
+#[test]
+fn an_undo_that_comes_too_late_says_so_and_does_not_offer_the_text_again() -> Result<(), String> {
+    let mut app = undone_reply(true)?;
+    app.wait_for("Couldn’t undo the reply")?;
+    expect_no_input(&app)?;
+    if app.screen().count(DISMISS)? != 1 || app.screen().matches("id:dynamic-island-undo")? {
+        return Err("expected one notice and no second Undo".into());
+    }
+    app.send_host_event("reply-sent", nsh_core::JsonValue::Null)?;
+    app.wait_for("Sent!")
+}
+
+#[test]
+fn a_reply_sent_in_spite_of_undo_is_called_sent() -> Result<(), String> {
+    let mut app = undone_reply(false)?;
+    app.wait_for("Undoing…")?;
+    expect_no_input(&app)?;
+    app.send_host_event("reply-sent", nsh_core::JsonValue::Null)?;
+    app.wait_for("Sent!")?;
+    expect_no_input(&app)
+}
+
+#[test]
+fn a_confirmed_undo_returns_the_text() -> Result<(), String> {
+    let mut app = undone_reply(false)?;
+    app.wait_for("Undoing…")?;
+    app.send_host_event("reply-canceled", nsh_core::JsonValue::Null)?;
+    app.wait_for(REPLY)?;
+    expect_reply(&app, "Unsent reply")
+}
+
+#[test]
+fn an_undo_nobody_answers_points_to_the_outbox() -> Result<(), String> {
+    let mut app = undone_reply(false)?;
+    app.wait_for("Undoing…")?;
+    app.run_for(Duration::from_secs(30))?;
+    app.wait_for("Couldn’t undo. Check the outbox.")?;
+    expect_no_input(&app)?;
+    // The confirmation deletes the entry, so the text must come back.
+    app.send_host_event("reply-canceled", nsh_core::JsonValue::Null)?;
+    app.wait_for(REPLY)?;
+    expect_reply(&app, "Unsent reply")
+}
+
+#[test]
+fn an_undo_confirmed_after_the_island_moved_on_returns_the_text() -> Result<(), String> {
+    let mut app = undone_reply(false)?;
+    app.wait_for("Undoing…")?;
+    app.run_for(Duration::from_secs(34))?;
+    app.wait_for("Queued message")?;
+    app.send_host_event("reply-canceled", nsh_core::JsonValue::Null)?;
+    // The alert on show has its time first.
+    expect_no_input(&app)?;
+    app.run_for(Duration::from_secs(7))?;
+    app.wait_for(REPLY)?;
+    app.wait_for("First message")?;
+    expect_reply(&app, "Unsent reply")
+}
+
+#[test]
+fn an_undo_whose_answer_got_lost_waits_for_the_next_one() -> Result<(), String> {
+    let mut app = undone_reply(false)?;
+    app.wait_for("Undoing…")?;
+    app.send_host_event("cancel-unanswered", nsh_core::JsonValue::Null)?;
+    app.wait_for("Undoing…")?;
+    expect_no_input(&app)?;
+    app.send_host_event("reply-canceled", nsh_core::JsonValue::Null)?;
+    app.wait_for(REPLY)?;
+    expect_reply(&app, "Unsent reply")
+}
+
+#[test]
+fn new_mail_waits_while_the_island_is_hovered() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("island-code", 43.into())?;
+    app.wait_for("Message 43")?;
+    app.hover("id:dynamic-island-header")?;
+    app.send_host_event("island-code", 42.into())?;
+    app.run_for(Duration::from_secs(10))?;
+    if !app.shows("Message 43") || app.shows("Message 42") {
+        return Err("new mail took the place of the alert under the pointer".into());
+    }
+    app.hover("role:button[Limit sync]")?;
+    app.run_for(Duration::from_secs(6))?;
+    app.wait_for("Message 42")
+}
+
+#[test]
+fn new_mail_waits_while_an_empty_reply_is_open() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("island-code", 43.into())?;
+    app.wait_for("Message 43")?;
+    app.press("id:dynamic-island-reply")?;
+    app.wait_for(REPLY)?;
+    app.send_host_event("island-code", 42.into())?;
+    app.run_for(Duration::from_millis(400))?;
+    if !app.shows("Message 43") || !app.screen().matches(REPLY)? {
+        return Err("new mail closed the reply being started".into());
+    }
+    app.press("id:dynamic-island-dismiss")?;
+    app.wait_for("Message 42")
+}
+
+#[test]
+fn marking_as_read_and_opening_the_mail_keep_a_typed_reply() -> Result<(), String> {
+    let mut app = typed_reply()?;
+    app.press("id:dynamic-island-mark-read")?;
+    app.run_for(Duration::from_millis(500))?;
+    app.wait_for("Couldn’t update the message")?;
+    expect_reply(&app, "Unsent reply")?;
+    app.press("id:dynamic-island-header")?;
+    app.run_for(Duration::from_millis(500))?;
+    expect_reply(&app, "Unsent reply")
+}
+
+#[test]
+fn escape_asks_before_it_discards_a_typed_reply() -> Result<(), String> {
+    let mut app = typed_reply()?;
+    app.press("id:dynamic-island-reply")?;
+    expect_reply(&app, "Unsent reply")?;
+    // The first one leaves the field.
+    app.press_key("Escape")?;
+    expect_reply(&app, "Unsent reply")?;
+    app.press_key("Escape")?;
+    app.wait_for(DISCARD_HINT)?;
+    expect_reply(&app, "Unsent reply")?;
+    // Typing on takes the question back.
+    app.type_text(REPLY, "!")?;
+    app.wait_for_gone(DISCARD_HINT, WINDOW_GONE)?;
+    expect_reply(&app, "Unsent reply!")?;
+    app.press_key("Escape")?;
+    app.press_key("Escape")?;
+    app.wait_for(DISCARD_HINT)?;
+    app.press_key("Escape")?;
+    app.wait_for("Queued message")
+}
+
+#[test]
+fn a_queued_alert_shows_how_old_its_mail_is() -> Result<(), String> {
+    let mut app = typed_reply()?;
+    app.run_for(Duration::from_secs(600))?;
+    discard_draft(&mut app)?;
+    app.wait_for("Queued message")?;
+    app.wait_for("10 min ago")
+}
+
+#[test]
+fn mail_deleted_while_its_alert_waited_is_not_announced() -> Result<(), String> {
+    let mut app = typed_reply()?;
+    app.send_host_event("remove-message", 43.into())?;
+    discard_draft(&mut app)?;
+    app.wait_for_gone("id:dynamic-island", WINDOW_GONE)
+}
+
+#[test]
+fn an_alert_without_a_sender_says_so() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("island-unsigned", nsh_core::JsonValue::Null)?;
+    app.wait_for("Delivery 43")?;
+    app.wait_for("Unknown sender")
+}
+
+#[test]
+fn a_quick_reply_quotes_the_date_in_local_time() -> Result<(), String> {
+    let mut app = start_in("Asia/Shanghai");
+    app.wait_for("Checking the mail server…")?;
+    app.press("Incoming mail")?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("id:dynamic-island-undo")?;
+    app.send_host_event("reply-failed", nsh_core::JsonValue::Null)?;
+    // The scripted quote names the offset it was asked for.
+    app.wait_for("Re: UTC+480")
 }
 
 /// A quick reply sent from the island, just after its undo window.
@@ -640,11 +956,13 @@ fn island_read_failure_survives_retraction_without_affecting_the_next_message() 
 {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
-    app.press("Incoming mail")?;
-    app.wait_for("First message")?;
+    app.send_host_event("island-code", 42.into())?;
+    app.wait_for("Message 42")?;
+    app.hover("id:dynamic-island-header")?;
+    app.send_host_event("island-code", 43.into())?;
     app.press("role:button[Mark as read]")?;
     app.run_for(Duration::from_millis(300))?;
-    app.wait_for("Queued message")?;
+    app.wait_for("Message 43")?;
     app.run_for(Duration::from_millis(200))?;
     app.wait_for("Couldn’t update the message")?;
     app.press("id:dynamic-island-dismiss")?;
@@ -717,8 +1035,7 @@ fn repeated_rate_limit_waits_for_recovery_before_notifying_again() -> Result<(),
 }
 
 #[test]
-fn a_command_failure_survives_navigation_and_waits_behind_the_previous_error() -> Result<(), String>
-{
+fn a_command_failure_survives_navigation_and_comes_before_a_background_one() -> Result<(), String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
     app.press("Finish sync")?;
@@ -728,10 +1045,70 @@ fn a_command_failure_survives_navigation_and_waits_behind_the_previous_error() -
     app.press_key("Meta+,")?;
     app.wait_for("role:tab[Account info]")?;
     app.run_for(Duration::from_millis(400))?;
-    app.press(DISMISS)?;
     app.wait_for("FluxMail couldn’t finish this right now: the sync request was refused.")?;
+    app.press(DISMISS)?;
+    app.wait_for(BATCH_DETAIL)?;
     app.set_viewport(Size::new(px(340.0), px(720.0)))?;
     app.press(DISMISS)?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)
+}
+
+#[test]
+fn an_outbox_failure_gives_way_to_a_newer_one_and_goes_with_its_entry() -> Result<(), String> {
+    const NO_ROUTE: &str = "FluxMail couldn’t finish this right now: no route.";
+    const TIMED_OUT: &str = "FluxMail couldn’t finish this right now: timed out.";
+    const ALERT: &str = "Message from the mail server";
+
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("outbox-failure", "no route".into())?;
+    app.wait_for(NO_ROUTE)?;
+    app.send_host_event("server-alert", nsh_core::JsonValue::Null)?;
+    // The newer reason stands where the older did, ahead of the alert.
+    app.send_host_event("outbox-failure", "timed out".into())?;
+    app.wait_for(TIMED_OUT)?;
+    app.press(DISMISS)?;
+    app.wait_for(ALERT)?;
+    app.press(DISMISS)?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)?;
+    // It was acknowledged: failing the same way again is no news.
+    app.send_host_event("outbox-failure", "timed out".into())?;
+    app.settle();
+    if app.shows(DISMISS) {
+        return Err("an acknowledged failure was told again".into());
+    }
+
+    app.send_host_event("outbox-failure", "no route".into())?;
+    app.wait_for(NO_ROUTE)?;
+    app.send_host_event("server-alert", nsh_core::JsonValue::Null)?;
+    app.send_host_event("outbox-failure", nsh_core::JsonValue::Null)?;
+    app.wait_for(ALERT)?;
+    app.press(DISMISS)?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)
+}
+
+#[test]
+fn only_answers_pass_a_background_sync_failure_and_every_notice_shows() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Fail sync")?;
+    app.wait_for(BATCH_DETAIL)?;
+    app.send_host_event("server-alert", nsh_core::JsonValue::Null)?;
+    app.settle();
+    if app.shows("Message from the mail server") {
+        return Err("news from the server passed the notice before it".into());
+    }
+    app.send_host_event("fail-command", "send".into())?;
+    app.send_host_event("fail-command", "move".into())?;
+    for title in [
+        "Couldn’t undo sending",
+        "Couldn’t undo the mail change",
+        "Couldn’t sync mail",
+        "Message from the mail server",
+    ] {
+        app.wait_for(title)?;
+        app.press(DISMISS)?;
+    }
     app.wait_for_gone(DISMISS, WINDOW_GONE)
 }
 

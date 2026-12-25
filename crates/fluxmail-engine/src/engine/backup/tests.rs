@@ -1,14 +1,15 @@
 use fluxmail_proto::{
-    AccountId, BackupIssue, BackupItem, BackupReason, Bytes, Command, ContactEmail, ContactFields,
-    EmailAddress, Event, Failure, FailureKind, IdentityFields, IdentityId, KeyInfo, KeywordHue,
-    MailboxRole, MatchKind, NewAccount, NewProxy, NewProxyRoute, Proxy, ProxyKind, ProxyLogin,
-    ProxyRoute, Query, Response, RestoreReport, RestoredAccountOutcome, Rule, RuleAction,
-    RuleCondition, Search, SearchCriteria, SearchScope, SenderDecision, TextMatch,
+    AccountId, BackupIssue, BackupItem, BackupReason, Bytes, Command, Contact, ContactEmail,
+    ContactFields, ContactId, ContactPhone, ContactSource, EmailAddress, Event, Failure,
+    FailureKind, IdentityFields, IdentityId, KeyInfo, KeywordHue, MailboxRole, MatchKind,
+    NewAccount, NewProxy, NewProxyRoute, Proxy, ProxyKind, ProxyLogin, ProxyRoute, Query, Response,
+    RestoreReport, RestoredAccountOutcome, Rule, RuleAction, RuleCondition, Search, SearchCriteria,
+    SearchScope, SenderDecision, TextMatch,
 };
 
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Fixture, PASSWORD, ScriptedPgp, manual_sync};
-use crate::{Engine, SecretSlot, Secrets, SecretsError, Storage};
+use crate::{ContactState, Engine, SecretSlot, Secrets, SecretsError, Storage, StoredContact};
 
 fn address(text: &str) -> EmailAddress {
     EmailAddress::parse(text).unwrap()
@@ -115,6 +116,7 @@ fn a_backup_restores_into_another_engine_without_any_password() {
                 ..ContactFields::default()
             },
             account: None,
+            group: None,
         })
         .unwrap();
     rig.engine
@@ -443,6 +445,7 @@ fn two_accounts_file() -> serde_json::Value {
                 ..ContactFields::default()
             },
             account: None,
+            group: None,
         })
         .unwrap();
     let mut file: serde_json::Value = serde_json::from_slice(&export(&rig.engine, None)).unwrap();
@@ -507,6 +510,251 @@ fn a_restore_that_stops_midway_reports_what_it_did_and_can_be_done_again() {
         [RestoredAccountOutcome::Kept, RestoredAccountOutcome::Added]
     );
     assert_eq!(report.contacts, 1);
+}
+
+fn person(name: &str, email: Option<&str>, phone: &str) -> ContactFields {
+    ContactFields {
+        name: name.to_owned(),
+        emails: email
+            .map(|address| ContactEmail {
+                address: address.to_owned(),
+                label: None,
+            })
+            .into_iter()
+            .collect(),
+        phones: vec![ContactPhone {
+            number: phone.to_owned(),
+            label: None,
+        }],
+        ..ContactFields::default()
+    }
+}
+
+fn save(engine: &Engine, fields: ContactFields) {
+    engine
+        .execute(Command::AddContact {
+            fields,
+            account: None,
+            group: None,
+        })
+        .unwrap();
+}
+
+/// The name and phone of every contact, sorted, and whether mail collected
+/// it.
+fn people(engine: &Engine) -> Vec<(String, String, bool)> {
+    let mut people: Vec<_> = engine
+        .contacts("", 100)
+        .unwrap()
+        .into_iter()
+        .map(|contact| {
+            let phone = contact.fields.phones.first();
+            (
+                contact.fields.name.clone(),
+                phone.map(|phone| phone.number.clone()).unwrap_or_default(),
+                contact.collected,
+            )
+        })
+        .collect();
+    people.sort();
+    people
+}
+
+#[test]
+fn contacts_that_share_an_address_or_a_name_all_come_back_once() {
+    let rig = Rig::new(server());
+    for fields in [
+        person("Ann", Some("family@example.org"), "1"),
+        person("Bob", Some("family@example.org"), "2"),
+        person("Mom", None, "3"),
+        person("Mom", None, "4"),
+        person("Grace", Some("grace@example.org"), "5"),
+    ] {
+        save(&rig.engine, fields);
+    }
+    let file = export(&rig.engine, None);
+
+    // Mail has collected one of them here already.
+    let fx = Fixture::new();
+    fx.storage
+        .clone()
+        .insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields: ContactFields {
+                    phones: Vec::new(),
+                    ..person("", Some("grace@example.org"), "")
+                },
+                uid: "collected".to_owned(),
+                collected: true,
+                uses: 3,
+                last_used: Some(1),
+                source: None,
+            },
+            link: None,
+            vcard: None,
+            members: None,
+            state: ContactState::Clean,
+        })
+        .unwrap();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+
+    let report = restore(&engine, &file, None);
+    assert_eq!(report.contacts, 5, "{report:?}");
+    let all = [
+        ("Ann", "1"),
+        ("Bob", "2"),
+        ("Grace", "5"),
+        ("Mom", "3"),
+        ("Mom", "4"),
+    ]
+    .map(|(name, phone)| (name.to_owned(), phone.to_owned(), false));
+    assert_eq!(people(&engine), all);
+
+    let again = restore(&engine, &file, None);
+    assert_eq!(again.contacts, 0, "{again:?}");
+    assert_eq!(people(&engine), all);
+}
+
+#[test]
+fn a_contact_group_comes_back_with_its_members() {
+    let rig = Rig::new(server());
+    save(&rig.engine, person("Ann", None, "1"));
+    save(&rig.engine, person("Bob", None, "2"));
+    let synced = |account| StoredContact {
+        contact: Contact {
+            id: ContactId::new(0),
+            fields: person("Cleo", None, "3"),
+            uid: "cleo".to_owned(),
+            collected: false,
+            uses: 0,
+            last_used: None,
+            source: Some(ContactSource {
+                account,
+                addressbook: "Book".to_owned(),
+            }),
+        },
+        link: None,
+        vcard: None,
+        members: None,
+        state: ContactState::Clean,
+    };
+    rig.fx
+        .storage
+        .clone()
+        .insert_contact(&synced(rig.account))
+        .unwrap();
+    let members = rig
+        .engine
+        .contacts("", 100)
+        .unwrap()
+        .into_iter()
+        .map(|contact| contact.id)
+        .collect();
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Family".to_owned(),
+            members,
+            account: None,
+        })
+        .unwrap();
+    let file = export(&rig.engine, None);
+
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let groups = || -> Vec<(String, Vec<String>)> {
+        let people = engine.contacts("", 100).unwrap();
+        engine
+            .contact_groups()
+            .unwrap()
+            .into_iter()
+            .map(|group| {
+                let mut names: Vec<String> = people
+                    .iter()
+                    .filter(|contact| group.members.contains(&contact.id))
+                    .map(|contact| contact.fields.name.clone())
+                    .collect();
+                names.sort();
+                (group.name, names)
+            })
+            .collect()
+    };
+    let family = |names: &[&str]| {
+        let names = names.iter().map(|&name| name.to_owned()).collect();
+        vec![("Family".to_owned(), names)]
+    };
+
+    // A second restore makes no second group.
+    for _ in 0..2 {
+        let report = restore(&engine, &file, None);
+        assert!(
+            report
+                .issues
+                .iter()
+                .all(|issue| issue.item != BackupItem::ContactGroup),
+            "{report:?}"
+        );
+        assert_eq!(groups(), family(&["Ann", "Bob"]));
+    }
+    // The member its server keeps joins once it is synced.
+    let account = fx.storage.accounts().unwrap()[0].id;
+    fx.storage.clone().insert_contact(&synced(account)).unwrap();
+    assert_eq!(groups(), family(&["Ann", "Bob", "Cleo"]));
+}
+
+#[test]
+fn a_contact_edited_since_the_backup_stays_as_it_is() {
+    let rig = Rig::new(server());
+    save(&rig.engine, person("Ann", Some("ann@example.org"), "1"));
+    let ann = rig.engine.contacts("", 100).unwrap()[0].id;
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Family".to_owned(),
+            members: vec![ann],
+            account: None,
+        })
+        .unwrap();
+    let file = export(&rig.engine, None);
+    // As versions that kept no UIDs wrote it.
+    let mut older: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    let uid = older["contacts"][0].as_object_mut().unwrap().remove("uid");
+    assert!(uid.is_some());
+    let older = serde_json::to_vec(&older).unwrap();
+
+    rig.engine
+        .execute(Command::UpdateContact {
+            id: ann,
+            fields: person("Ann", Some("ann@example.org"), "2"),
+        })
+        .unwrap();
+    for file in [&file, &older] {
+        let report = restore(&rig.engine, file, None);
+        assert_eq!(report.contacts, 0, "{report:?}");
+        assert_eq!(
+            people(&rig.engine),
+            [("Ann".to_owned(), "2".to_owned(), false)]
+        );
+        let groups = rig.engine.contact_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, [ann]);
+    }
+
+    // On another device it is known by the same UID, whatever changes.
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    assert_eq!(restore(&engine, &file, None).contacts, 1);
+    let id = engine.contacts("", 100).unwrap()[0].id;
+    engine
+        .execute(Command::UpdateContact {
+            id,
+            fields: person("Anna", Some("anna@example.org"), "3"),
+        })
+        .unwrap();
+    assert_eq!(restore(&engine, &file, None).contacts, 0);
+    assert_eq!(
+        people(&engine),
+        [("Anna".to_owned(), "3".to_owned(), false)]
+    );
 }
 
 fn pgp_engine(fx: &Fixture) -> Engine {

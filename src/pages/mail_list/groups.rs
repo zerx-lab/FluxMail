@@ -17,7 +17,7 @@ use nsh_core::prelude::*;
 use super::{
     MailList, Patch, RowChange, Source,
     batch::{self, Action},
-    empty_results, message_subject, row_data, swipes,
+    empty_results, message_subject, retry_strip, row_data, swipes,
 };
 use crate::{
     i18n::tr,
@@ -773,7 +773,11 @@ pub(super) fn groups(
         .test_id("grouped-inbox")
         .element_ref(&scroller)
         .flex_1();
-        ui::phone::under_bars(rows, scroller)
+        if ui::phone::in_phone_shell() {
+            ui::phone::under_compose(rows, scroller, move || !list.batch.active.get())
+        } else {
+            ui::phone::under_bars(rows, scroller)
+        }
     };
     view()
         .flex_1()
@@ -799,7 +803,7 @@ pub(super) fn groups(
         }))
         .child(when(
             move || count() > 0 && failed.get() && !reading.get(),
-            move || ui::retry_state("mail.list_failed", move || groups.refresh()),
+            move || retry_strip(move || groups.refresh()),
         ))
 }
 
@@ -997,7 +1001,9 @@ fn message(
             store,
             Rc::clone(&targets),
         ))
-        .child(batch::row_menu(store, list, prefs, pane, row))
+        .child(batch::row_menu(store, list, prefs, pane, move || {
+            row.with(|row| row.iter().cloned().collect())
+        }))
         .child(crate::pages::message_actions::block_item(store, &targets))
         .child(ui::menu_separator())
         .child(ui::danger_menu_item(

@@ -11,6 +11,7 @@
 //! when that was downloaded) and never fetches anything for it.
 
 use std::collections::HashSet;
+use std::sync::PoisonError;
 
 use fluxmail_proto::MessageSummary;
 use fluxmail_proto::{AccountId, Event, JunkFilter, JunkState, MailboxId, MailboxRole, MessageId};
@@ -95,7 +96,9 @@ fn tokens_of(
 
 /// Learns `messages` of `account` as junk or as not junk, taking back what
 /// an earlier marking of any of them taught, and tells the subscribers.
+/// [`unlearn`] can take it back.
 pub(super) fn learn(
+    shared: &Shared,
     storage: &mut Locked<'_>,
     account: AccountId,
     messages: &[MessageId],
@@ -103,10 +106,43 @@ pub(super) fn learn(
 ) -> Result<(), Error> {
     for summary in storage.summaries(messages)? {
         let tokens = tokens_of(storage.mail_auth(), &**storage, &summary)?;
-        storage.train_junk(account, summary.id, junk, &tokens)?;
+        let earlier = storage.junk_training(summary.id)?;
+        if storage.train_junk(account, summary.id, junk, &tokens)? {
+            shared
+                .junk_undo
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(summary.id, earlier);
+        }
     }
     let state = state(&**storage, account)?;
     storage.publish(Event::JunkFilterChanged(state));
+    Ok(())
+}
+
+/// Takes back what the last marking of `messages` of `account` taught: each
+/// counts again as it did before, and tells the subscribers when any does.
+pub(super) fn unlearn(
+    shared: &Shared,
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    messages: &[MessageId],
+) -> Result<(), Error> {
+    let mut changed = false;
+    for &message in messages {
+        let earlier = shared
+            .junk_undo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&message);
+        if let Some(earlier) = earlier {
+            changed |= storage.restore_junk_training(account, message, earlier.as_ref())?;
+        }
+    }
+    if changed {
+        let state = state(&**storage, account)?;
+        storage.publish(Event::JunkFilterChanged(state));
+    }
     Ok(())
 }
 

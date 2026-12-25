@@ -286,7 +286,8 @@ impl GraphSession {
     }
 
     /// Moves or copies (`action`) messages to `to`; Graph answers each with
-    /// the message in its new place.
+    /// the message in its new place. A message to move that is gone is left
+    /// out.
     pub(crate) fn relocate(
         &self,
         ids: &[String],
@@ -320,7 +321,12 @@ impl GraphSession {
         // the engine is told that what was copied is unknown, not that
         // nothing was.
         let landed = copying && answers.iter().any(Answer::is_success);
+        let mut missing = Vec::new();
         for (id, answer) in ids.iter().zip(answers) {
+            if !copying && answer.status == 404 {
+                missing.push((id.as_str(), answer.error()));
+                continue;
+            }
             let unknown = answer.outcome_unknown();
             let answer = answer.ok().map_err(|error| {
                 if copying && (landed || unknown) {
@@ -337,6 +343,13 @@ impl GraphSession {
                 }
             })?;
             placed.push((id.clone(), new));
+        }
+        // Either the message is gone or the folder `to`, which is an error.
+        let ids: Vec<&str> = missing.iter().map(|&(id, _)| id).collect();
+        for ((_, refused), place) in missing.into_iter().zip(self.places(&ids)?) {
+            if place?.is_some() {
+                return Err(refused);
+            }
         }
         Ok(placed)
     }

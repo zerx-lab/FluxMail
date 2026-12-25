@@ -118,14 +118,51 @@ pub(crate) fn train(
             forget(txn, account, &earlier)?;
         }
         learn(txn, account, junk, tokens)?;
-        exec(
-            txn,
-            "INSERT INTO junk_trainings (message_id, junk, tokens) VALUES (?, ?, ?)
-             ON CONFLICT (message_id) DO UPDATE SET junk = excluded.junk, tokens = excluded.tokens",
-            vec![message.get().into(), junk.into(), encode(&tokens)?.into()],
-        )?;
+        record(txn, message, junk, tokens)?;
         Ok(true)
     })
+}
+
+/// Puts back how the message was learned before; `None`: it was not.
+pub(crate) fn restore(
+    db: &DatabaseConnection,
+    account: AccountId,
+    message: MessageId,
+    earlier: Option<&JunkTraining>,
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        let Some(current) = training(txn, message)? else {
+            return Ok(false);
+        };
+        forget(txn, account, &current)?;
+        if let Some(earlier) = earlier {
+            learn(txn, account, earlier.junk, &earlier.tokens)?;
+            record(txn, message, earlier.junk, &earlier.tokens)?;
+        } else {
+            exec(
+                txn,
+                "DELETE FROM junk_trainings WHERE message_id = ?",
+                vec![message.get().into()],
+            )?;
+        }
+        Ok(true)
+    })
+}
+
+/// Keeps how the message was learned, in place of what was kept of it.
+fn record(
+    db: &impl ConnectionTrait,
+    message: MessageId,
+    junk: bool,
+    tokens: &[String],
+) -> Result<(), StorageError> {
+    exec(
+        db,
+        "INSERT INTO junk_trainings (message_id, junk, tokens) VALUES (?, ?, ?)
+         ON CONFLICT (message_id) DO UPDATE SET junk = excluded.junk, tokens = excluded.tokens",
+        vec![message.get().into(), junk.into(), encode(&tokens)?.into()],
+    )?;
+    Ok(())
 }
 
 /// Counts one more message of the kind, and `tokens` in it.

@@ -18,8 +18,10 @@ getrandom.workspace = true
 hmac.workspace = true
 html5ever.workspace = true
 http.workspace = true
+idna.workspace = true
 image.workspace = true
-jiff.workspace = true
+# The device's own zone, which floating and whole-day events are read in.
+jiff = { workspace = true, features = ["tz-system"] }
 log.workspace = true
 mail-builder.workspace = true
 mail-parser.workspace = true
@@ -28,16 +30,20 @@ md-5.workspace = true
 md4.workspace = true
 percent-encoding.workspace = true
 pinyin.workspace = true
+psl.workspace = true
 regex.workspace = true
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+simplecss.workspace = true
+svgtypes.workspace = true
 stringprep.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
 unicode-properties.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

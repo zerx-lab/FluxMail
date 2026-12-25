@@ -322,6 +322,11 @@ impl Round<'_, '_, '_> {
                     .session
                     .create_folder(parent.as_deref(), name, *role)?;
                 let mut storage = self.ctx.lock()?;
+                // A session answers with the folder that has the name already
+                // when the server refuses another one.
+                if is_spoken_for(&mut storage, self.ctx.account, &remote)? {
+                    return Err(protocol(format!("a folder named {name} exists already")));
+                }
                 storage.update_mailbox(
                     *mailbox,
                     &MailboxUpdate {
@@ -1165,6 +1170,10 @@ impl Round<'_, '_, '_> {
             .iter()
             .map(|message| (message.id, i64::from(u8::from(!message.flags.seen))))
             .collect();
+        ops::restore_saved(
+            &mut *storage,
+            items.iter().filter(|item| arrived.contains_key(&item.id)),
+        )?;
         let mut restored = original.moved;
         if !keywords.is_empty() {
             restored = storage.set_keywords(&keywords, true)?;
@@ -1477,6 +1486,28 @@ impl Round<'_, '_, '_> {
         }
         Ok(ControlFlow::Continue(()))
     }
+}
+
+/// Whether the folder `remote` cannot become that of a new mailbox: another
+/// one has it, or its deletion is queued and would take the new one along.
+fn is_spoken_for(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    remote: &str,
+) -> Result<bool, Error> {
+    if storage
+        .mailboxes(Some(account))?
+        .iter()
+        .any(|stored| stored.remote == remote)
+    {
+        return Ok(true);
+    }
+    Ok(ops::queued(&mut **storage, account)?
+        .iter()
+        .any(|(entry, op)| {
+            !entry.discarded
+                && matches!(op, Op::DeleteMailbox { remote: deleted, .. } if deleted == remote)
+        }))
 }
 
 /// The folders of the operations the server put off this round, and of

@@ -415,6 +415,7 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
             .mailbox(inbox)
             .unwrap()
             .unwrap()
+            .mailbox
             .has_older
     );
     assert_eq!(
@@ -463,7 +464,7 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
     );
     let row = storage.mailbox(inbox).unwrap().unwrap();
     assert_eq!((row.mailbox.total, row.mailbox.unread), (5, 5));
-    assert!(!row.has_older);
+    assert!(!row.mailbox.has_older);
 }
 
 #[test]
@@ -505,6 +506,7 @@ fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
             .mailbox(inbox)
             .unwrap()
             .unwrap()
+            .mailbox
             .has_older
     );
     rig.serve(&Request::Older {
@@ -517,7 +519,7 @@ fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
     assert!(calls.contains(&Call::Retr(3)));
     let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
     assert_eq!(row.mailbox.total, 4);
-    assert!(!row.has_older);
+    assert!(!row.mailbox.has_older);
 }
 
 #[test]
@@ -595,7 +597,7 @@ fn automatic_history_pages_after_server_deletion_are_not_new_mail() {
     let inbox = rig.inbox();
     let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
     assert_eq!(row.mailbox.total, 3);
-    assert!(!row.has_older);
+    assert!(!row.mailbox.has_older);
 }
 
 #[test]
@@ -832,7 +834,7 @@ fn another_port_of_the_same_server_keeps_what_was_downloaded() {
             .all(|id| id.starts_with(&prefix))
     );
     let row = inbox();
-    assert!(row.has_older);
+    assert!(row.mailbox.has_older);
     let history = History::read(row.sync_state.as_deref()).unwrap().unwrap();
     assert_eq!(history.maildrop, prefix);
     assert_eq!(history.deferred, HashSet::from(["a".to_owned()]));
@@ -1143,7 +1145,7 @@ fn search_keeps_even_nonmatching_messages_if_the_server_expires_retrieved_mail()
     assert!(rig.fake.remaining().is_empty());
     let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
     assert_eq!(row.mailbox.total, 3);
-    assert!(!row.has_older);
+    assert!(!row.mailbox.has_older);
 }
 
 #[test]

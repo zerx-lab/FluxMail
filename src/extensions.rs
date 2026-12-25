@@ -11,17 +11,20 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     rc::Rc,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
+    time::Duration,
 };
 
 use nsh_core::prelude::*;
 
 use crate::{
+    attachment_security::UNINSPECTED,
     commands::Group,
     ui::{self, Icon, UiLabel},
 };
@@ -680,6 +683,23 @@ impl CommandRegistration {
     }
 }
 
+/// How long a translation provider may take: a large message goes to it in
+/// one request.
+const TRANSLATION_PATIENCE: Duration = Duration::from_secs(120);
+/// How long a security inspector may take over one attachment.
+const INSPECTION_PATIENCE: Duration = Duration::from_secs(30);
+
+/// What `answer` gives, or none once `patience` has passed.
+async fn answer_within<T>(answer: impl Future<Output = T>, patience: Duration) -> Option<T> {
+    let mut answer = pin!(answer);
+    let mut deadline = pin!(timer(patience));
+    std::future::poll_fn(|cx| match answer.as_mut().poll(cx) {
+        Poll::Ready(answer) => Poll::Ready(Some(answer)),
+        Poll::Pending => deadline.as_mut().poll(cx).map(|()| None),
+    })
+    .await
+}
+
 /// Input passed to a dynamically registered translation provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationPayload {
@@ -744,9 +764,20 @@ impl TranslatorRegistration {
         self
     }
 
-    /// Executes this provider on `payload`.
+    /// Executes this provider on `payload`. One that stays silent or answers
+    /// with another number of texts than it was given has failed.
     pub fn translate(&self, payload: TranslationPayload) -> TranslationFuture {
-        (self.handler)(payload)
+        let asked = payload.texts.len();
+        let answer = (self.handler)(payload);
+        Box::pin(async move {
+            let outcome = answer_within(answer, TRANSLATION_PATIENCE)
+                .await
+                .unwrap_or_else(|| Err(nsh_core::t!("translation.provider.silent")))?;
+            if outcome.translations.len() != asked {
+                return Err(nsh_core::t!("translation.provider.incomplete"));
+            }
+            Ok(outcome)
+        })
     }
 }
 
@@ -1535,7 +1566,8 @@ impl Extensions {
     }
 
     /// Runs every registered external security inspector over `input` and merges
-    /// their findings and policy blocks into `report`.
+    /// their findings and policy blocks into `report`. One that fails or stays
+    /// silent leaves a high-risk finding, so the person is warned or asked.
     pub async fn run_security_inspectors(
         self,
         input: AttachmentInspectionInput,
@@ -1545,13 +1577,25 @@ impl Extensions {
             .with_table(|table| table.security_inspectors.clone())
             .unwrap_or_default();
         for inspector in inspectors {
-            match inspector.inspect(input.clone()).await {
+            let answer = answer_within(inspector.inspect(input.clone()), INSPECTION_PATIENCE)
+                .await
+                .unwrap_or_else(|| Err("no answer in time".to_owned()));
+            match answer {
                 Ok(extra) => report.merge(extra),
                 Err(err) => {
                     log::warn!(
                         "attachment security inspector '{}' failed: {err}",
                         inspector.id.as_str()
                     );
+                    report.push(fluxmail_proto::AttachmentFinding {
+                        kind: fluxmail_proto::AttachmentThreatKind::Custom(
+                            "uninspected".to_owned(),
+                        ),
+                        level: fluxmail_proto::AttachmentRiskLevel::HighRisk,
+                        detector: UNINSPECTED.to_owned(),
+                        summary: nsh_core::t!("mail.reader.threat.uninspected"),
+                        detail: Some(inspector.label.resolve().to_string()),
+                    });
                 }
             }
         }

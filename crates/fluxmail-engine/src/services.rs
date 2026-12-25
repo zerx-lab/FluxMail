@@ -4,8 +4,8 @@ use fluxmail_proto::{TranslationRequest, TranslationResult};
 
 use crate::{
     AddressBookConnector, Authorizer, Clock, Connector, Crypto, DirectoryConnector, Discovery,
-    Files, MailAuth, Network, PopConnector, RemoteError, Secrets, SieveConnector, Storage,
-    StoreConnector, Submitter,
+    Files, MailAuth, Network, PopConnector, RemoteError, RemoteErrorKind, Secrets, SieveConnector,
+    Storage, StoreConnector, Submitter,
 };
 
 /// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
@@ -19,10 +19,15 @@ pub trait UnsubscribeHttp: Send + Sync {
 
 /// Checks whether a DKIM signature authenticates the one-click list headers.
 pub trait ListVerifier: Send + Sync {
-    /// `receiving` is as for [`MailAuth::authenticate`](crate::MailAuth::authenticate):
-    /// the time these hosts received the message decides whether a signature
-    /// had expired.
-    fn permits_one_click(&self, raw: &[u8], receiving: &[String]) -> Result<bool, RemoteError>;
+    /// `receiving` and `arrived_at` are as for
+    /// [`MailAuth::authenticate`](crate::MailAuth::authenticate): the time
+    /// the message was received decides whether a signature had expired.
+    fn permits_one_click(
+        &self,
+        raw: &[u8],
+        receiving: &[String],
+        arrived_at: Option<i64>,
+    ) -> Result<bool, RemoteError>;
 }
 
 /// Fetches what a certificate points to (an issuer certificate, an OCSP
@@ -34,11 +39,42 @@ pub trait ListVerifier: Send + Sync {
 /// implementation must not let them reach into the person's own network, and
 /// must bound the size and the time of an answer.
 pub trait CertificateFetcher: Send + Sync {
-    /// The body at `url`, for an `http` or `https` URL.
-    fn get(&self, url: &str) -> Result<Vec<u8>, RemoteError>;
+    /// What `url` answers, for an `http` or `https` URL, its redirects
+    /// followed. An HTTP error is an answer too.
+    fn fetch(&self, url: &str) -> Result<HttpAnswer, RemoteError>;
+
+    /// The body at `url`, as [`fetch`](Self::fetch) gets it.
+    fn get(&self, url: &str) -> Result<Vec<u8>, RemoteError> {
+        self.fetch(url)?.into_body()
+    }
 
     /// The answer to `body`, posted to `url` as `content_type`.
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, RemoteError>;
+}
+
+/// What a web server answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpAnswer {
+    /// Where the answer came from, after any redirects: what a relative link
+    /// in `body` starts from.
+    pub url: String,
+    pub status: u16,
+    /// Empty when `status` is an error.
+    pub body: Vec<u8>,
+}
+
+impl HttpAnswer {
+    /// The body, unless the status is an error.
+    pub fn into_body(self) -> Result<Vec<u8>, RemoteError> {
+        if self.status < 400 {
+            Ok(self.body)
+        } else {
+            Err(RemoteError::new(
+                RemoteErrorKind::Protocol,
+                format!("the server answered HTTP {}", self.status),
+            ))
+        }
+    }
 }
 
 /// Translates text segments through an external translation service.

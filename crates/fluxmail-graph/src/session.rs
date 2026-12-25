@@ -80,6 +80,10 @@ impl StoreSession for GraphSession {
         state.and_then(crate::sync::checkpoint_has_older)
     }
 
+    fn reports_whole_folder(&self, state: &str) -> bool {
+        crate::sync::reports_whole_folder(state)
+    }
+
     fn older(
         &mut self,
         folder: &str,

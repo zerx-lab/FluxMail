@@ -1,88 +1,263 @@
-//! The calendar workspace: the calendars beside a day, a week, a month, a
-//! year or an agenda. What it shows and its dialogs outlive tab changes;
-//! queries and keys live only while the tab shows.
+//! The calendar workspace: a small month and the calendars beside a day, a
+//! week, a month, a year or an agenda. What it shows and its dialogs outlive
+//! tab changes; queries and keys live only while the tab shows.
 
+mod agenda;
+mod cursor;
+mod drags;
 mod editor;
+mod events;
+mod hours;
+mod layout;
 mod manage;
 mod model;
-mod views;
+mod month;
+mod moves;
+mod navigator;
+mod peek;
+mod year;
 
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
-use fluxmail_proto::{Calendar, CalendarId, CalendarOccurrence, KeywordHue};
+use fluxmail_proto::{
+    AccountId, Calendar, CalendarEventId, CalendarId, CalendarKind, CalendarOccurrence, KeywordHue,
+    ParticipationStatus,
+};
 use jiff::civil::Date;
-use nsh_core::{keymap::When, prelude::*};
+use nsh_base::{ContextMenuElement, ContextMenuEvents, MenuElement, MenuEvent};
+use nsh_core::{TouchEvent, TouchPhase, keymap::When as KeyWhen, prelude::*};
 
 use self::{
+    drags::Drags,
     editor::Edit,
     manage::EditCalendar,
-    model::{Period, Range, Schedule},
+    model::{Draft, Period, Range, Schedule, When},
+    peek::Peeks,
 };
 use crate::{
     i18n::tr,
-    nav::{Tab, ensure_nav},
-    store::{Load, Message, Store, use_store},
-    ui::{self, ButtonSize, Icon, Variant},
+    nav::{Nav, Tab, ensure_nav},
+    store::{CalendarLook, Load, Message, Preferences, Store, use_preferences, use_store},
+    ui::{self, ButtonSize, Icon, Turn, Variant},
 };
 
-/// Where the person is in the calendar, and what they are editing.
+/// The header's width under which its period switcher folds into a menu and
+/// its New event button into an icon.
+const COMPACT_WIDTH: f32 = 840.0;
+
+/// How much of the next period shows as it starts to slide in: a step by a
+/// held key never blinks.
+const STEP_PRESENCE: f32 = 0.4;
+
+/// A step to another period: forward (1) or back (-1), which way it slides
+/// in, and how many there were.
+#[derive(Clone, Copy, PartialEq)]
+struct Step {
+    way: i64,
+    turn: Turn,
+    count: u64,
+}
+
+/// Where the person is in the calendar, and what they are doing there.
 #[derive(Clone, Copy)]
 pub(crate) struct Planner {
-    period: Signal<Period>,
+    store: Store,
+    preferences: Preferences,
+    period: Memo<Period>,
     anchor: Signal<Date>,
     today: Signal<Date>,
     /// The present minute of the day.
     minute: Signal<u16>,
+    /// The present, to the minute.
+    now: Memo<i64>,
     calendars: Signal<Rc<Vec<Calendar>>>,
+    /// The addresses each account is invited by, in the order the engine
+    /// looks for the one that answers.
+    addresses: Signal<Rc<Vec<(AccountId, String)>>>,
+    /// The event the last Undo is about, and which offer that is.
+    undoes: Stored<Option<(CalendarEventId, u64)>>,
+    /// A new event was asked for before the calendars came.
+    awaiting: Stored<bool>,
     editor: Signal<Option<Rc<Edit>>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
+    /// New events a save refused while a dialog was open: their forms open
+    /// as it closes.
+    refused: Stored<Vec<Edit>>,
     /// Counts the presses that open an event: only the last one's answer
     /// opens the editor.
     opening: Signal<u64>,
+    peeks: Peeks,
+    drags: Drags,
+    /// How many grids of days have the keyboard among them, which takes the
+    /// arrows: while it goes from one to another, both or none.
+    in_days: Signal<usize>,
+    /// How many menus of the calendar and of the activity bar beside it are
+    /// open, which take all keys.
+    menus: Signal<usize>,
+    /// The press under way went down while one was: it closes that and
+    /// makes nothing.
+    dismisses: Stored<bool>,
+    /// Counts the asks for today: the hours go to the present at each.
+    reveal: Signal<u64>,
+    /// How far down the hours are, for when they show again.
+    scrolled: Stored<Option<Points>>,
+    /// The last step through the periods.
+    stepped: Signal<Step>,
 }
 
 pub(crate) fn provide_planner() -> Planner {
     use_context::<Planner>().unwrap_or_else(|| {
-        let today = model::today();
+        let preferences = use_preferences();
+        let today = signal(model::today());
+        let minute = signal(0);
         let planner = Planner {
-            period: signal(Period::Month),
-            anchor: signal(today),
-            today: signal(today),
-            minute: signal(0),
+            store: use_store(),
+            preferences,
+            period: computed(move || preferences.calendar().period),
+            anchor: signal(today.get_untracked()),
+            today,
+            minute,
+            now: computed(move || model::at_minute(today.get(), minute.get()).unwrap_or_default()),
             calendars: signal(Rc::new(Vec::new())),
+            addresses: signal(Rc::new(Vec::new())),
+            undoes: stored(None),
+            awaiting: stored(false),
             editor: signal(None),
             calendar_editor: signal(None),
+            refused: stored(Vec::new()),
             opening: signal(0),
+            peeks: Peeks::new(),
+            drags: Drags::new(),
+            in_days: signal(0),
+            menus: signal(0),
+            dismisses: stored(false),
+            reveal: signal(0),
+            scrolled: stored(None),
+            stepped: signal(Step {
+                way: 0,
+                turn: Turn::Sideways,
+                count: 0,
+            }),
         };
         provide_context(planner);
         planner
     })
 }
 
+/// Tells `count` whether something counts in it: once at the most, and no
+/// more as its owner goes.
+fn counted(count: Signal<usize>) -> impl Fn(bool) + Clone + 'static {
+    // Not of the owner, whose cleanups find what it owned gone.
+    let counts = Rc::new(Cell::new(false));
+    let tell = move |next: bool| {
+        if counts.replace(next) == next {
+            return;
+        }
+        if let Some(held) = untracked(|| count.try_get()) {
+            count.try_set(if next {
+                held.saturating_add(1)
+            } else {
+                held.saturating_sub(1)
+            });
+        }
+    };
+    let gone = tell.clone();
+    cleanup(move || gone(false));
+    tell
+}
+
 impl Planner {
+    /// `menu` of the calendar, whose keys and wheel rest while it is open.
+    fn menu(self, menu: MenuElement) -> MenuElement {
+        let tell = counted(self.menus);
+        menu.on_open_change(move |event: &MenuEvent| {
+            if let MenuEvent::OpenChange(open, _) = event {
+                tell(*open);
+            }
+        })
+    }
+
+    /// [`Self::menu`] for a menu at the pointer, the activity bar's too:
+    /// those open beside the calendar.
+    pub(super) fn context_menu(self, menu: ContextMenuElement) -> ContextMenuElement {
+        let tell = counted(self.menus);
+        menu.on_open_change(move |event: &ContextMenuEvents| {
+            if let ContextMenuEvents::OpenChange(open, _) = event {
+                tell(*open);
+            }
+        })
+    }
+
     /// A dialog of the calendar is open (tracked).
     fn editing(self) -> bool {
         self.editor.with(Option::is_some) || self.calendar_editor.with(Option::is_some)
     }
 
-    fn step(self, steps: i64) {
-        let period = self.period.get_untracked();
-        self.anchor
-            .update(|anchor| *anchor = period.step(*anchor, steps));
+    /// How the calendar shows (tracked).
+    fn look(self) -> CalendarLook {
+        self.preferences.calendar()
     }
 
+    fn change_look(self, change: impl FnOnce(&mut CalendarLook)) {
+        let mut look = untracked(|| self.look());
+        change(&mut look);
+        self.preferences.set_calendar(look);
+    }
+
+    fn set_period(self, period: Period) {
+        self.put_away();
+        if self.period.get_untracked() != period {
+            self.change_look(|look| look.period = period);
+        }
+    }
+
+    /// To the next period (1) or the previous (-1).
+    fn step(self, way: i64) {
+        self.slide(way, Turn::Sideways);
+    }
+
+    fn slide(self, way: i64, turn: Turn) {
+        let period = self.period.get_untracked();
+        batch(|| {
+            self.put_away();
+            self.anchor
+                .update(|anchor| *anchor = period.step(*anchor, way));
+            self.stepped.update(|step| {
+                *step = Step {
+                    way,
+                    turn,
+                    count: step.count.wrapping_add(1),
+                };
+            });
+        });
+    }
+
+    /// [`Self::step`] by a wheel or a touchpad, unless an open card or menu
+    /// or a drag holds on to what shows.
+    fn turn(self, way: i64, turn: Turn) {
+        let held = untracked(|| {
+            self.peeks.is_open() || self.menus.get() > 0 || self.drags.landing().is_some()
+        });
+        if !held {
+            self.slide(way, turn);
+        }
+    }
+
+    /// Goes to today, and in the hours to the present.
     fn show_today(self) {
         let today = model::today();
         batch(|| {
+            self.put_away();
             self.today.set(today);
             self.anchor.set(today);
+            self.reveal.update(|count| *count = count.wrapping_add(1));
         });
     }
 
     fn show(self, period: Period, date: Date) {
         batch(|| {
             self.anchor.set(date);
-            self.period.set(period);
+            self.set_period(period);
         });
     }
 
@@ -98,41 +273,190 @@ impl Planner {
         }
     }
 
-    /// A new event from 09:00 to 10:00 on `date`.
-    fn create_on(self, date: Date) {
-        self.create_at(date, 9 * 60);
+    /// The present, to the minute (tracked).
+    fn now(self) -> i64 {
+        self.now.get()
     }
 
-    /// A new event of an hour from `minute` of `date`.
-    fn create_at(self, date: Date, minute: u16) {
+    /// Whether an event at `when` is over (tracked).
+    fn is_over(self, when: When) -> bool {
+        when.instants().is_some_and(|(_, end)| end <= self.now())
+    }
+
+    /// The hour a new event takes by itself on `date`.
+    fn usual_hour(self, date: Date) -> Option<When> {
+        model::usual_hour(
+            date,
+            self.today.get_untracked(),
+            self.minute.get_untracked(),
+        )
+    }
+
+    /// The first own calendar that shows, else the first.
+    fn usual_calendar(self) -> Option<CalendarId> {
+        self.calendars.with_untracked(|calendars| {
+            let own = || {
+                calendars
+                    .iter()
+                    .filter(|calendar| calendar.kind == CalendarKind::Local)
+            };
+            own()
+                .find(|calendar| calendar.enabled)
+                .or_else(|| own().next())
+                .map(|calendar| calendar.id)
+        })
+    }
+
+    /// Whether the person has a choice of calendars for a new event.
+    fn has_calendar_choice(self) -> bool {
+        self.calendars.with_untracked(|calendars| {
+            calendars
+                .iter()
+                .filter(|calendar| calendar.kind == CalendarKind::Local)
+                .count()
+                > 1
+        })
+    }
+
+    /// Opens the small form of a new event at `when`, pointing at `anchor`.
+    fn create_at(self, when: When, anchor: ElementRef, keyboard: bool) {
         if untracked(|| self.editing()) {
             return;
         }
-        let Some(start) = model::at_minute(date, minute) else {
-            return;
-        };
-        let end = start.saturating_add(3600);
-        self.opening.update(|count| *count = count.wrapping_add(1));
-        self.editor.set(Some(Rc::new(Edit::New { start, end })));
+        let draft = when
+            .days()
+            .and_then(|(first, _)| Draft::of(when, self.usual_hour(first)?));
+        if let Some(draft) = draft {
+            self.open_draft(draft, anchor, keyboard);
+        }
     }
 
-    /// A new event today where today shows, else on the first day meant by
-    /// the period shown.
-    fn create(self) {
-        let today = model::today();
+    /// The pointer goes down: what this press closes is remembered, and it
+    /// holds nothing until what it is on says so.
+    fn pressing(self) {
+        self.peeks.pressing();
+        self.dismisses.replace(self.menus.get_untracked() > 0);
+        self.drags.begin();
+    }
+
+    /// Whether the press under way closes a card or a menu, and is spent on
+    /// that.
+    fn spent(self) -> bool {
+        self.peeks.closed_by_press() || self.dismisses.with(|closes| *closes)
+    }
+
+    /// What a press on free room does: opens the small form of a new event
+    /// there, unless it is spent.
+    fn press_creates(self, press: &PressEvent, when: When, anchor: ElementRef) {
+        let keyboard = press.clicks == 0;
+        if keyboard || !self.spent() {
+            self.create_at(when, anchor, keyboard);
+        }
+    }
+
+    /// Whether the new event being made is on `date` (tracked).
+    fn drafts(self, date: Date) -> bool {
+        self.peeks
+            .draft()
+            .and_then(|draft| draft.when()?.days())
+            .is_some_and(|(first, last)| first <= date && date <= last)
+    }
+
+    /// [`Self::drafts`] for a new event of whole days.
+    fn drafts_whole(self, date: Date) -> bool {
+        self.peeks.draft().is_some_and(|draft| draft.all_day) && self.drafts(date)
+    }
+
+    /// The color a new event would have (tracked).
+    fn draft_color(self) -> AdaptiveColor {
+        match self.peeks.draft_calendar() {
+            Some(calendar) => self.color(calendar),
+            None => ui::hue_color(KeywordHue::Gray),
+        }
+    }
+
+    /// The title and color of what a drag holds (tracked): free room is a
+    /// new event.
+    fn held(self) -> (String, AdaptiveColor) {
+        match self.drags.held() {
+            Some(entry) => (
+                moves::titled(&entry.event.summary),
+                self.color(entry.event.calendar),
+            ),
+            None => (
+                nsh_core::t!("calendar.new_event"),
+                self.usual_calendar()
+                    .map_or_else(|| ui::hue_color(KeywordHue::Gray), |id| self.color(id)),
+            ),
+        }
+    }
+
+    /// The form of a new event, today where today shows, else on the first
+    /// day meant by the period shown. It opens once there are calendars to
+    /// choose from.
+    pub(crate) fn create(self) {
+        if self
+            .calendars
+            .with_untracked(|calendars| calendars.is_empty())
+        {
+            self.awaiting.replace(true);
+            return;
+        }
+        // Another tab may have been in front since the clock was last read.
+        self.tick();
+        let today = self.today.get_untracked();
         let anchor = self.anchor.get_untracked();
-        let shown = match self.period.get_untracked() {
-            Period::Month => today.first_of_month() == anchor.first_of_month(),
-            period => {
-                let (first, days) = period.days(anchor);
-                first <= today && today < model::add_days(first, days)
-            }
+        let date = if self.period.get_untracked().holds(anchor, today) {
+            today
+        } else {
+            anchor
         };
-        self.create_on(if shown { today } else { anchor });
+        if let Some(when) = self.usual_hour(date) {
+            self.edit(Edit::New {
+                when,
+                title: String::new(),
+                calendar: None,
+                failed: None,
+            });
+        }
+    }
+
+    /// Opens the form of `edit`, which has every field.
+    fn edit(self, edit: Edit) {
+        if untracked(|| self.editing()) {
+            return;
+        }
+        batch(|| {
+            self.put_away();
+            self.opening.update(|count| *count = count.wrapping_add(1));
+            self.editor.set(Some(Rc::new(edit)));
+        });
+    }
+
+    /// Opens the form of `edit`, which a save refused: now, or as the dialog
+    /// that is open closes.
+    fn reopen(self, edit: Edit) {
+        if untracked(|| self.editing()) {
+            self.refused.with(|refused| refused.push(edit));
+        } else {
+            self.edit(edit);
+        }
+    }
+
+    /// Opens the form of a new event that was refused, once no dialog is
+    /// open (tracked).
+    fn reopen_refused(self) {
+        if self.editing() {
+            return;
+        }
+        if let Some(edit) = self.refused.with(Vec::pop) {
+            untracked(|| self.edit(edit));
+        }
     }
 
     /// Reads the whole event of `occurrence`, then edits it.
-    fn open(self, store: Store, occurrence: Rc<CalendarOccurrence>) {
+    fn open(self, occurrence: Rc<CalendarOccurrence>) {
+        let store = self.store;
         if untracked(|| self.editing()) {
             return;
         }
@@ -162,6 +486,51 @@ impl Planner {
             .with(|calendars| calendars.iter().find(|calendar| calendar.id == id).cloned())
     }
 
+    /// The calendar is in front with nothing over it (tracked).
+    fn in_front(self, nav: Nav) -> bool {
+        nav.active() == Tab::Calendar
+            && !self.editing()
+            && self.menus.get() == 0
+            && !nav.palette_open()
+            && !nav.modal_owns_keyboard()
+    }
+
+    /// Takes back the offer to undo a change of `event`, which changed again:
+    /// it would undo that too.
+    fn withdraw_undo(self, event: CalendarEventId) {
+        let offer = self
+            .undoes
+            .with(|undoes| undoes.take_if(|(of, _)| *of == event));
+        if let Some((_, offer)) = offer {
+            self.store.notifications().consume_offer(offer);
+        }
+    }
+
+    /// How the person answered the invitation `occurrence` is from
+    /// (tracked); `None` where nobody asked them.
+    fn answer(self, occurrence: &CalendarOccurrence) -> Option<ParticipationStatus> {
+        if occurrence.attendees.is_empty() || occurrence.organizer.is_none() {
+            return None;
+        }
+        let account = self.calendars.with(|calendars| {
+            calendars
+                .iter()
+                .find(|calendar| calendar.id == occurrence.calendar)?
+                .account
+        })?;
+        self.addresses.with(|addresses| {
+            let own = addresses.iter().filter(|(of, _)| *of == account);
+            own.filter_map(|(_, own)| {
+                occurrence
+                    .attendees
+                    .iter()
+                    .find(|attendee| attendee.address.trim().eq_ignore_ascii_case(own))
+            })
+            .map(|attendee| attendee.status)
+            .next()
+        })
+    }
+
     /// The color of a calendar's events (tracked).
     fn color(self, id: CalendarId) -> AdaptiveColor {
         ui::hue_color(self.calendars.with(|calendars| {
@@ -173,10 +542,18 @@ impl Planner {
     }
 }
 
+/// Shows the calendar's tab (desktops), then runs `then`.
+pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner)) {
+    let planner = provide_planner();
+    nav.activate(Tab::Calendar);
+    then(planner);
+}
+
 /// The dialogs of the calendar, held by the workbench so another tab coming
 /// to the front never drops a draft.
 pub(crate) fn calendar_dialogs() -> [AnyElement; 2] {
     let planner = provide_planner();
+    effect(move || planner.reopen_refused());
     [
         editor::overlay(planner).into_element(),
         manage::overlay(planner).into_element(),
@@ -184,11 +561,16 @@ pub(crate) fn calendar_dialogs() -> [AnyElement; 2] {
 }
 
 pub(crate) fn calendar_surface() -> impl IntoElement {
-    let store = use_store();
     let planner = provide_planner();
+    let store = planner.store;
     let ready = move || matches!(store.load(), Load::Ready);
     planner.tick();
     set_interval(Duration::from_secs(30), move || planner.tick());
+    // A card belongs to what is on screen, which goes with the tab.
+    cleanup(move || {
+        peek::leave(planner);
+        let _ = planner.awaiting.try_with(|awaiting| *awaiting = false);
+    });
 
     let calendars = resource(
         move || ready().then(|| store.calendar_revision()),
@@ -197,6 +579,29 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     effect(move || {
         if let Some(calendars) = calendars.get() {
             planner.calendars.set(Rc::new(calendars));
+            if planner.awaiting.replace(false) {
+                untracked(|| planner.create());
+            }
+        }
+    });
+    // An invitation may be to any address the account sends from.
+    let identities = resource(
+        move || ready().then(|| store.calendar_revision()),
+        move |_, _| async move { store.identities().await },
+    );
+    effect(move || {
+        let mut identities = identities.get().unwrap_or_default();
+        identities.sort_by_key(|identity| !identity.is_default);
+        let identities = identities
+            .into_iter()
+            .map(|identity| (identity.account, identity.address.to_string()));
+        let accounts = store
+            .accounts()
+            .into_iter()
+            .map(|account| (account.id, account.address.to_string()));
+        let addresses: Vec<_> = identities.chain(accounts).collect();
+        if planner.addresses.with_untracked(|held| **held != addresses) {
+            planner.addresses.set(Rc::new(addresses));
         }
     });
 
@@ -216,13 +621,28 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
             Ok::<_, Message>(Rc::new(Schedule::new(range, occurrences)))
         },
     );
-    // An answer for a period left behind never shows as this one's, but one
-    // that holds all of this one's days shows until its own comes.
+    // The last answer shows while the next one is on its way, as long as it
+    // has the days that show. Events wait for their calendars, which say
+    // their color and whether they can change.
+    let latest = signal(None::<Shown>);
+    effect(move || {
+        if let Some(schedule) = events.get() {
+            latest.set(Some(Shown(schedule)));
+        }
+    });
     let schedule = computed(move || {
-        events
+        let shown = Range::shown(planner.period.get(), planner.anchor.get());
+        latest
             .get()
-            .filter(|schedule| schedule.range.covers(range.get()))
-            .map(Shown)
+            .filter(|schedule| schedule.0.range.covers(shown))
+            .filter(|_| planner.calendars.with(|calendars| !calendars.is_empty()))
+    });
+    // A dropped event shows at its new place now, or the calendar could not
+    // load it.
+    effect(move || {
+        if schedule.with(Option::is_some) || events.error().is_some() {
+            untracked(|| planner.drags.settle());
+        }
     });
     bind_keys(planner);
 
@@ -243,26 +663,64 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
             untracked(move || {
                 ui::cross_fade(match period {
                     Period::Day | Period::Week => {
-                        views::hours(store, planner, schedule, period).into_element()
+                        hours::hours(planner, schedule, period).into_element()
                     }
-                    Period::Month => views::month(store, planner, schedule).into_element(),
-                    Period::Year => views::year(planner, schedule).into_element(),
-                    Period::Agenda => views::agenda(store, planner, schedule).into_element(),
+                    Period::Month => month::month(planner, schedule).into_element(),
+                    Period::Year => year::year(planner, schedule).into_element(),
+                    Period::Agenda => agenda::agenda(planner, schedule).into_element(),
                 })
                 .flex_1()
                 .min_h(px(0.0))
             })
         }));
     ui::nav_columns(
-        manage::sidebar(store, planner),
+        manage::sidebar(planner),
         view()
             .flex_1()
             .min_h(px(0.0))
-            .child(ui::calendar_toolbar(
-                move || planner.period.get().title(planner.anchor.get()),
-                controls(planner),
-            ))
-            .child(body),
+            .on_touch(move |touch: &TouchEvent| {
+                if touch.phase == TouchPhase::Start {
+                    planner.pressing();
+                }
+            })
+            .child(toolbar(planner))
+            .child(stepping(planner, body))
+            .child(peek::overlay(planner, schedule)),
+    )
+}
+
+/// `body` sliding in a little from where a step came from: a side, or for
+/// a wheel turned down below. The keyboard can step faster than a slide
+/// lasts: each starts over from its side.
+fn stepping(planner: Planner, body: View) -> impl IntoElement {
+    let across = animated_value(0.0);
+    let down = animated_value(0.0);
+    let presence = animated_value(1.0);
+    let seen = stored(planner.stepped.get_untracked().count);
+    effect(move || {
+        let step = planner.stepped.get();
+        if seen.replace(step.count) == step.count || reduce_motion() {
+            return;
+        }
+        let from = if step.way < 0 {
+            -ui::SLIDE_LG
+        } else {
+            ui::SLIDE_LG
+        };
+        let (shift, still) = match step.turn {
+            Turn::Sideways => (across, down),
+            Turn::Down => (down, across),
+        };
+        still.set(0.0);
+        shift.set(from);
+        presence.set(STEP_PRESENCE);
+        let _ = shift.timing(0.0, ui::BASE_MS, Easing::EaseOut);
+        let _ = presence.timing(1.0, ui::BASE_MS, Easing::EaseOut);
+    });
+    view().flex_1().min_h(px(0.0)).overflow_hidden().child(
+        body.bind_translate_x(&across)
+            .bind_translate_y(&down)
+            .bind_opacity(&presence),
     )
 }
 
@@ -276,85 +734,185 @@ impl PartialEq for Shown {
     }
 }
 
-fn controls(planner: Planner) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("calendar.today"))
-                .on_press(move || planner.show_today()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .child(
-                    ui::header_button(Icon::ChevronLeft, "calendar.period.previous", || false)
-                        .on_press(move || planner.step(-1)),
+/// The periods, what each is called and the key that shows it.
+const PERIODS: [(Period, &str, &str); 5] = [
+    (Period::Day, "calendar.period.day", "d"),
+    (Period::Week, "calendar.period.week", "w"),
+    (Period::Month, "calendar.period.month", "m"),
+    (Period::Year, "calendar.period.year", "y"),
+    (Period::Agenda, "calendar.period.agenda", "a"),
+];
+
+fn toolbar(planner: Planner) -> impl IntoElement {
+    let width = signal(Points::ZERO);
+    let compact = computed(move || {
+        let width = width.get().0;
+        // Not laid out yet: the window's, without the columns beside it.
+        let width = if width > 0.0 {
+            width
+        } else {
+            window().width.0 - 300.0
+        };
+        width < COMPACT_WIDTH
+    });
+    let compact = move || compact.get();
+    let numbered = move || planner.look().week_numbers && planner.period.get() == Period::Week;
+    ui::calendar_toolbar(
+        move || planner.period.get().title(planner.anchor.get()),
+        when(numbered, move || {
+            ui::week_badge(move || {
+                nsh_core::t!(
+                    "calendar.week_number",
+                    number = model::week_number(model::week_start(planner.anchor.get()))
                 )
-                .child(
-                    ui::header_button(Icon::ChevronRight, "calendar.period.next", || false)
-                        .on_press(move || planner.step(1)),
-                ),
-        )
-        .child(ui::period_switcher(
-            "calendar.period",
-            [
-                (Period::Day, "calendar.period.day"),
-                (Period::Week, "calendar.period.week"),
-                (Period::Month, "calendar.period.month"),
-                (Period::Year, "calendar.period.year"),
-                (Period::Agenda, "calendar.period.agenda"),
-            ],
-            move || planner.period.get(),
-            move |period| planner.period.set(period),
-        ))
-        .child(
-            ui::sized_icon_label_button(
-                Variant::Primary,
-                ButtonSize::Sm,
-                Icon::Plus,
-                tr("calendar.new_event"),
+            })
+        }),
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        ui::keyed_icon_button(
+                            Icon::ChevronLeft,
+                            "calendar.period.previous",
+                            "left",
+                        )
+                        .on_press(move || planner.step(-1)),
+                    )
+                    .child(
+                        ui::keyed_button("calendar.today", "t")
+                            .on_press(move || planner.show_today()),
+                    )
+                    .child(
+                        ui::keyed_icon_button(Icon::ChevronRight, "calendar.period.next", "right")
+                            .on_press(move || planner.step(1)),
+                    ),
             )
-            .on_press(move || planner.create()),
-        )
+            .child(
+                when(compact, move || period_menu(planner)).otherwise(move || {
+                    ui::period_switcher(
+                        "calendar.period",
+                        PERIODS,
+                        move || planner.period.get(),
+                        move |period| planner.set_period(period),
+                    )
+                }),
+            )
+            .child(look_menu(planner))
+            .child(
+                when(compact, move || {
+                    ui::sized_primary_icon_button(
+                        ButtonSize::Sm,
+                        Icon::Plus,
+                        tr("calendar.new_event"),
+                    )
+                    .on_press(move || planner.create())
+                })
+                .otherwise(move || {
+                    ui::sized_icon_label_button(
+                        Variant::Primary,
+                        ButtonSize::Sm,
+                        Icon::Plus,
+                        tr("calendar.new_event"),
+                    )
+                    .on_press(move || planner.create())
+                }),
+            ),
+        move |next| {
+            if width.get_untracked() != next {
+                width.set(next);
+            }
+        },
+    )
+}
+
+/// The periods as a menu, where the header has no room for all of them.
+fn period_menu(planner: Planner) -> impl IntoElement {
+    let current = move || {
+        let period = planner.period.get();
+        PERIODS
+            .iter()
+            .find(|(offered, ..)| *offered == period)
+            .map(|(_, name, _)| nsh_core::t!(*name))
+            .unwrap_or_default()
+    };
+    planner
+        .menu(ui::trailing_menu(ui::menu_button(
+            ButtonSize::Sm,
+            current,
+            move || {
+                nsh_core::t!(
+                    "calendar.field_value",
+                    field = nsh_core::t!("calendar.period"),
+                    value = current()
+                )
+            },
+        )))
+        .children(PERIODS.into_iter().map(move |(period, name, _)| {
+            ui::check_menu_item(
+                tr(name),
+                move || planner.period.get() == period,
+                move || planner.set_period(period),
+            )
+        }))
+}
+
+/// What the days show beside their events.
+fn look_menu(planner: Planner) -> impl IntoElement {
+    planner
+        .menu(ui::trailing_menu(ui::menu_trigger(
+            ButtonSize::Sm,
+            Icon::SlidersHorizontal,
+            tr("calendar.view_options"),
+        )))
+        .child(ui::toggle_menu_item(
+            tr("calendar.show_weekends"),
+            move || planner.look().weekends,
+            move || planner.change_look(|look| look.weekends = !look.weekends),
+        ))
+        .child(ui::toggle_menu_item(
+            tr("calendar.show_week_numbers"),
+            move || planner.look().week_numbers,
+            move || planner.change_look(|look| look.week_numbers = !look.week_numbers),
+        ))
 }
 
 /// The page's keys, bound only while it is in front with nothing over it: a
 /// bound key is taken even where its handler does nothing.
 fn bind_keys(planner: Planner) {
     let nav = ensure_nav();
-    let free = computed(move || {
-        nav.active() == Tab::Calendar
-            && !planner.editing()
-            && !nav.palette_open()
-            && !nav.modal_owns_keyboard()
-    });
+    // A new event in its small form is typed in, also where the focus is on
+    // one of its switches.
+    let free = computed(move || planner.in_front(nav) && planner.peeks.draft().is_none());
+    let once = KeyOptions {
+        when: KeyWhen::NotEditing,
+        ..Default::default()
+    };
+    // Among the days of a grid the arrows are the keyboard's own.
     effect(move || {
-        if !free.get() {
+        if !free.get() || planner.in_days.get() > 0 {
             return;
         }
-        let once = KeyOptions {
-            when: When::NotEditing,
-            ..Default::default()
-        };
         let held = KeyOptions {
             repeat: true,
             ..once
         };
         on_key_with("left", held, move |_| planner.step(-1));
         on_key_with("right", held, move |_| planner.step(1));
+    });
+    effect(move || {
+        if !free.get() {
+            return;
+        }
         on_key_with("t", once, move |_| planner.show_today());
         on_key_with("n", once, move |_| planner.create());
-        for (key, period) in [
-            ("d", Period::Day),
-            ("w", Period::Week),
-            ("m", Period::Month),
-            ("y", Period::Year),
-            ("a", Period::Agenda),
-        ] {
-            on_key_with(key, once, move |_| planner.period.set(period));
+        for (period, _, key) in PERIODS {
+            on_key_with(key, once, move |_| planner.set_period(period));
         }
     });
 }

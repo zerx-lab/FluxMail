@@ -70,8 +70,8 @@ impl Store {
     /// The picture of whoever uses `address`: their contact's photo, else,
     /// with `domain_pictures`, their domain's brand logo, else, with
     /// `site_icons` too, its website icon. Tracked. The first call for an
-    /// address asks for its contact's photo, the first for a domain without
-    /// a logo for its icon.
+    /// address asks for its contact's photo; once there is none, the first
+    /// for a domain without a logo asks for its icon.
     pub(crate) fn avatar(
         self,
         address: &str,
@@ -82,11 +82,12 @@ impl Store {
         if key.is_empty() {
             return None;
         }
-        let photo = self.contact_photos.with(|photos| photos.get(&key).cloned());
-        match photo {
-            Some(Some(photo)) => return Some(photo),
-            Some(None) => {}
-            None => self.ask_photo(key.clone()),
+        self.ask_photo(&key);
+        let photo = self
+            .contact_photos
+            .with(|photos| photos.get(&key).cloned().flatten());
+        if photo.is_some() {
+            return photo;
         }
         if !domain_pictures {
             return None;
@@ -99,7 +100,7 @@ impl Store {
             return None;
         }
         let icon = self.site_icons.with(|icons| icons.get(&domain).cloned());
-        if icon.is_none() {
+        if icon.is_none() && self.contact_photos.with(|photos| photos.contains_key(&key)) {
             self.ask_icon(domain);
         }
         icon
@@ -205,33 +206,39 @@ impl Store {
         });
     }
 
-    /// Forgets every photo: the next look asks again.
-    pub(super) fn forget_photos(self) {
+    /// Has every photo asked for again as it shows. Until its answer comes,
+    /// the known one stays.
+    pub(super) fn refresh_photos(self) {
         self.photo_requests.with(|requests| {
             requests.generation = requests.generation.wrapping_add(1);
             requests.asked.clear();
         });
-        self.contact_photos.update(HashMap::clear);
+        // The views that show one look again, and so ask.
+        self.contact_photos.update(|_| {});
     }
 
-    fn ask_photo(self, address: String) {
+    /// Asks for the photo of `address`, unless it was asked for since the
+    /// contacts last changed.
+    fn ask_photo(self, address: &str) {
         let generation = self.photo_requests.with(|requests| {
-            requests
-                .asked
-                .insert(address.clone())
-                .then_some(requests.generation)
+            if requests.asked.contains(address) {
+                return None;
+            }
+            requests.asked.insert(address.to_owned());
+            Some(requests.generation)
         });
         let Some(generation) = generation else {
             return;
         };
+        let address = address.to_owned();
         self.run_operation(async move {
             let photo = match self.contacts_by_email(address.clone()).await {
-                Ok(cards) => cards.iter().find_map(|card| {
+                Ok(cards) => Some(cards.iter().find_map(|card| {
                     card.fields
                         .photo
                         .as_ref()
                         .and_then(crate::ui::contacts::photo_src)
-                }),
+                })),
                 Err(error) => {
                     log::info!("cannot look up the contact photo of an address: {error:?}");
                     None
@@ -241,8 +248,14 @@ impl Store {
                 .photo_requests
                 .with(|requests| requests.generation == generation)
             {
-                self.contact_photos.update(|photos| {
-                    photos.insert(address, photo);
+                self.contact_photos.update(|photos| match photo {
+                    Some(photo) => {
+                        photos.insert(address, photo);
+                    }
+                    // No answer: a photo known from before stays.
+                    None => {
+                        photos.entry(address).or_insert(None);
+                    }
                 });
             }
         });

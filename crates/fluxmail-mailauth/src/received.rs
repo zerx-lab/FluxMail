@@ -120,6 +120,32 @@ impl Block<'_> {
         let date = DateTime::parse_rfc822(&date).filter(DateTime::is_valid)?;
         u64::try_from(date.to_timestamp()).ok()
     }
+
+    /// The times to judge a signature of the message by. The
+    /// infrastructure's own field says best when the message arrived, then
+    /// `arrived_at`, what the account's server says of it. Without either
+    /// it counts as arriving `now`.
+    pub(crate) fn times(&self, arrived_at: Option<i64>, now: u64) -> Times {
+        Times {
+            received: self
+                .received_at()
+                .or_else(|| u64::try_from(arrived_at?).ok())
+                .unwrap_or(now),
+            now,
+        }
+    }
+}
+
+/// What the validity of a signature is judged by.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Times {
+    /// When the message arrived: a signature has to be valid then, not when
+    /// the message is opened (RFC 6376 section 3.5).
+    pub(crate) received: u64,
+    /// Only what is later than this is in the future. An arrival time may be
+    /// earlier than the signature: a mailbox moved to another server often
+    /// has the messages' `Date` for it.
+    pub(crate) now: u64,
 }
 
 /// The receiving block of `message`, whose receiving infrastructure consists

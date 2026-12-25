@@ -1,6 +1,6 @@
 //! The transaction state (RFC 1939): listing, downloading and deleting.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -24,9 +24,10 @@ pub(crate) struct Pop3Session {
     conn: Conn,
     link: Arc<Link>,
     features: PopFeatures,
-    /// LIST sizes beyond the retrieval limit. Refuse before issuing RETR
-    /// so a message that cannot fit does not end this session.
-    oversized: HashSet<u32>,
+    /// The LIST sizes by message number. One beyond the retrieval limit is
+    /// refused before issuing RETR, so a message that cannot fit does not
+    /// end this session.
+    sizes: HashMap<u32, usize>,
     /// The session has ended or can no longer be trusted: a call fails at
     /// once.
     closed: bool,
@@ -38,7 +39,7 @@ impl Pop3Session {
             conn,
             link,
             features,
-            oversized: HashSet::new(),
+            sizes: HashMap::new(),
             closed: false,
         }
     }
@@ -97,10 +98,12 @@ impl PopSession for Pop3Session {
             };
             merge(&uidl, &sizes)
         })?;
-        self.oversized = entries
+        self.sizes = entries
             .iter()
-            .filter(|entry| usize::try_from(entry.size).map_or(true, |size| size > MAX_MESSAGE))
-            .map(|entry| entry.number)
+            .map(|entry| {
+                let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
+                (entry.number, size)
+            })
             .collect();
         Ok(entries)
     }
@@ -125,22 +128,16 @@ impl PopSession for Pop3Session {
     }
 
     fn retrieve(&mut self, number: u32) -> Result<Vec<u8>, RemoteError> {
-        let oversized = self.oversized.contains(&number);
+        let listed = self.sizes.get(&number).copied().filter(|size| *size > 0);
         self.guard(|conn, _| {
-            if oversized {
+            if listed.is_some_and(|size| size > MAX_MESSAGE) {
                 return Err(protocol(format!(
                     "message {number} is longer than {MAX_MESSAGE} octets"
                 )));
             }
             conn.send(&format!("RETR {number}"))?;
             let text = conn.ok(false)?;
-            // `+OK 1234 octets`: reserve the size the server announces.
-            let size = text
-                .split_ascii_whitespace()
-                .next()
-                .and_then(|word| word.parse().ok())
-                .unwrap_or(0);
-            conn.body(size, MAX_MESSAGE)
+            conn.message(announced_size(&text).or(listed), MAX_MESSAGE)
         })
     }
 
@@ -180,6 +177,18 @@ impl PopSession for Pop3Session {
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
         Some(Arc::clone(&self.link) as Arc<dyn Interrupt>)
     }
+}
+
+/// The size in the answer to a `RETR`, `+OK 1234 octets`. A number without
+/// its unit can be the message's own.
+fn announced_size(text: &str) -> Option<usize> {
+    let mut words = text.split_ascii_whitespace();
+    let size = words.next()?.parse::<usize>().ok()?;
+    let unit = words.next()?;
+    ["octets", "bytes"]
+        .iter()
+        .any(|known| size > 0 && unit.eq_ignore_ascii_case(known))
+        .then_some(size)
 }
 
 /// Whether `error` leaves nothing more to read from the connection.

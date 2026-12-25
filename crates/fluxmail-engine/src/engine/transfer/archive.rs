@@ -17,8 +17,8 @@ mod tests;
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, ExportReport, MailboxId, MailboxRole, MessageId, MessageScope,
-    MessageSummary,
+    AccountId, ArchiveFormat, ExportReport, MailboxId, MailboxRole, MessageId, MessageSummary,
+    SearchCriteria, SearchScope,
 };
 
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
@@ -127,7 +127,8 @@ impl Engine {
 
     /// Hands `visit` every message the folder holds now with its text,
     /// newest first, a page of summaries at a time. A message deleted
-    /// meanwhile is counted as skipped.
+    /// meanwhile is counted as skipped, and one whose text cannot be had now
+    /// (its server refuses it, or a move has yet to place it) as unreadable.
     fn each_message(
         &self,
         mailbox: MailboxId,
@@ -152,6 +153,10 @@ impl Engine {
                     Err(Error::MessageNotFound(_) | Error::MessageGone(_)) => {
                         report.skipped = report.skipped.saturating_add(1);
                     }
+                    Err(error) if is_unreadable(&error) => {
+                        log::warn!("message {} is left out of an export: {error}", summary.id);
+                        report.unreadable = report.unreadable.saturating_add(1);
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -159,21 +164,25 @@ impl Engine {
         Ok(())
     }
 
-    /// The ids of the folder's messages, newest first. They are listed under
-    /// one lock: a page continues after the last message of the one before,
-    /// which must not be deleted in between.
+    /// The ids of the folder's messages, newest first, those its list hides
+    /// (snoozed, set aside, held or blocked senders) included. They are
+    /// listed under one lock, so nothing changes between two pages.
     fn message_ids(&self, mailbox: MailboxId) -> Result<Vec<MessageId>, Error> {
         let storage = self.shared.lock()?;
+        let everything = SearchCriteria::default();
         let mut ids = Vec::new();
+        let mut after = None;
         loop {
-            let page = storage.messages(
-                MessageScope::Mailbox(mailbox),
-                ids.last().copied(),
+            let page = storage.search(
+                SearchScope::Mailbox(mailbox),
+                &everything,
+                after,
                 LISTING_PAGE,
             )?;
-            if page.is_empty() {
+            let Some(last) = page.last() else {
                 return Ok(ids);
-            }
+            };
+            after = Some((last.date, last.id));
             ids.extend(page.iter().map(|summary| summary.id));
         }
     }
@@ -267,7 +276,8 @@ impl Engine {
         let messages = found.into_iter().map(|found| {
             let raw = files.read(&found.path)?;
             Ok(mbox::Imported {
-                raw,
+                // Mail programs keep a Maildir's lines in LF.
+                raw: mbox::with_crlf(raw),
                 flags: maildir::flags_of(&found.name, found.directory),
             })
         });
@@ -391,6 +401,16 @@ impl Engine {
             });
         }
         parent.ok_or_else(|| Error::InvalidTransfer("a folder has no name".to_owned()))
+    }
+}
+
+/// Whether `error`, which asking for one message gave, says nothing of the
+/// others: they can still be exported.
+fn is_unreadable(error: &Error) -> bool {
+    match error {
+        Error::MessageBusy(_) | Error::MessageMoved(_) => true,
+        Error::Remote(remote) => remote.is_refusal(),
+        _ => false,
     }
 }
 

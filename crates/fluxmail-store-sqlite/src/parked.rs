@@ -35,17 +35,18 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
         db,
         &format!(
             "INSERT INTO parked_messages (account_id, opened, folder, remote_id, link, sender,
-                 date, snoozed_until, tags, reminder_due, reminder_fired)
+                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired)
              SELECT a.id, a.opened_mailbox, b.remote, m.remote_id,
                  (SELECT min(l.link) FROM message_links AS l
                   WHERE l.message_id = m.id AND l.kind = {OWN}),
-                 {}, m.date, m.snoozed_until, m.tags, r.due, coalesce(r.fired, 0)
+                 {}, m.date, m.snoozed_until, m.returned_at, m.tags, r.due, coalesce(r.fired, 0)
              FROM accounts AS a
              JOIN mailboxes AS b ON b.account_id = a.id AND b.local = 0
              JOIN messages AS m ON m.mailbox_id = b.id
              LEFT JOIN reply_reminders AS r ON r.message_id = m.id
              WHERE a.id = ? AND a.opened_mailbox IS NOT NULL
-               AND (m.snoozed_until IS NOT NULL OR m.tags <> '[]' OR r.message_id IS NOT NULL)
+               AND (m.snoozed_until IS NOT NULL OR m.returned_at IS NOT NULL
+                    OR m.tags <> '[]' OR r.message_id IS NOT NULL)
              ORDER BY m.id",
             key_sql("m.sender_address")
         ),
@@ -100,6 +101,7 @@ pub(crate) fn restore(
                 txn,
                 "UPDATE messages SET
                      snoozed_until = coalesce(messages.snoozed_until, p.snoozed_until),
+                     returned_at = coalesce(messages.returned_at, p.returned_at),
                      tags = (SELECT json_group_array(id) FROM (
                          SELECT t.id AS id FROM tags AS t
                          WHERE t.id IN (SELECT value FROM json_each(messages.tags))

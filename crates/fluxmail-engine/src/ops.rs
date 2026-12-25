@@ -16,18 +16,18 @@
 //! structural changes wait until the server has caught up ([`busy`]), so
 //! no operation ever names a place that only exists here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, Event, MailboxId, MailboxRole, MessageFlags, MessageId, OperationId, OperationKind,
     PendingOperation,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::driver::folders_are_labels;
 use crate::shared::Locked;
 use crate::{
-    DirtyMessage, Error, MailboxRecord, MessageLocation, NewMessage, OpId, OpKind, QueuedOp,
+    DirtyMessage, Error, MailboxRecord, MessageLocation, NewMessage, NewOp, OpId, OpKind, QueuedOp,
     RemoteError, RemoteErrorKind, Storage, StorageError, StoredMailbox, Uid,
 };
 
@@ -57,6 +57,19 @@ pub(crate) struct Origin {
     /// Flags before the placement changed. Old queue entries only hold `unread`.
     #[serde(default)]
     pub(crate) flags: Option<fluxmail_proto::MessageFlags>,
+    /// When it had reached the mailbox, `Some(None)` when that was not
+    /// known. Old queue entries lack it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) saved: Option<Option<i64>>,
+}
+
+/// Reads a field that is there, so that its `null` differs from its absence.
+fn present<'de, D: Deserializer<'de>>(field: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(field).map(Some)
 }
 
 impl Origin {
@@ -74,6 +87,7 @@ impl Origin {
                 .then_some(location.flags.seen == location.edits.flags.seen),
             keywords: location.keywords.clone(),
             flags: Some(location.flags),
+            saved: Some(location.saved),
         }
     }
 
@@ -472,6 +486,16 @@ impl Op {
         matches!(self, Self::Move { quiet: true, .. })
     }
 
+    /// The operation as storage queues it for the account.
+    pub(crate) fn to_queue(&self, account: AccountId, now: i64) -> Result<NewOp, StorageError> {
+        Ok(NewOp {
+            account,
+            kind: self.kind(),
+            payload: serde_json::to_vec(self).map_err(StorageError::backend)?,
+            queued_at: now,
+        })
+    }
+
     /// Appends the operation to the account's queue and tells subscribers.
     pub(crate) fn enqueue(
         &self,
@@ -479,8 +503,8 @@ impl Op {
         account: AccountId,
         now: i64,
     ) -> Result<QueuedOp, Error> {
-        let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
-        let queued = storage.enqueue_op(account, self.kind(), payload, now)?;
+        let new = self.to_queue(account, now)?;
+        let queued = storage.enqueue_op(new.account, new.kind, new.payload, new.queued_at)?;
         announce(storage, account);
         Ok(queued)
     }
@@ -732,6 +756,24 @@ pub(crate) fn forget_filings(
         {
             storage.set_outbox_filing(entry.item.id, None)?;
         }
+    }
+    Ok(())
+}
+
+/// Has messages that are back where `items` say they were count from when
+/// they had reached that mailbox, not from the move taken back.
+pub(crate) fn restore_saved<'a>(
+    storage: &mut dyn Storage,
+    items: impl Iterator<Item = &'a Origin>,
+) -> Result<(), StorageError> {
+    let mut times: BTreeMap<Option<i64>, Vec<MessageId>> = BTreeMap::new();
+    for item in items {
+        if let Some(saved) = item.saved {
+            times.entry(saved).or_default().push(item.id);
+        }
+    }
+    for (saved, ids) in times {
+        storage.set_saved(&ids, saved)?;
     }
     Ok(())
 }
@@ -1601,6 +1643,7 @@ mod tests {
             unread_there: Some(true),
             keywords: vec!["work".to_owned()],
             flags: None,
+            saved: Some(None),
         }
     }
 

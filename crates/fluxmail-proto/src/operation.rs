@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountId, MailboxId, MessageId};
+use crate::{AccountId, Failure, MailboxId, MessageId};
 
 id! {
     /// A queued server operation's identity, assigned by the engine. Opaque
@@ -48,4 +48,39 @@ pub struct PendingOperation {
     pub attempts: u32,
     /// Why the last attempt failed.
     pub failure: Option<String>,
+}
+
+/// One message a command moved, for
+/// [`Command::UndoMessageMoves`](crate::Command::UndoMessageMoves) to take
+/// back: from its folder `from` to `to`, both of its account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageMove {
+    pub message: MessageId,
+    pub from: MailboxId,
+    pub to: MailboxId,
+    /// For a junk action, which of `$Junk`, `$NotJunk` and `$Phishing` the
+    /// message had before it, even if the action did not change folders.
+    /// `None` leaves the keywords, and what the junk filter learned, alone.
+    pub junk_keywords: Option<Vec<String>>,
+}
+
+/// What [`Command::UndoMessageMoves`](crate::Command::UndoMessageMoves) did
+/// with one message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoneMove {
+    pub message: MessageId,
+    pub outcome: UndoOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UndoOutcome {
+    /// The message is back.
+    Undone,
+    /// A queued change its server may be carrying out already holds the
+    /// message, which stays where it is. Ask again once no
+    /// [`PendingOperation`] names it.
+    Busy,
+    /// The message stays where it is.
+    Refused(Failure),
 }

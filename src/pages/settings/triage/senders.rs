@@ -197,7 +197,7 @@ fn decided(store: Store, open: Signal<Option<bool>>, blocked: bool) -> impl Into
                 } else {
                     "triage.senders.accepted_hint"
                 })))
-                .child(ui::text_field("triage.senders.find", query)),
+                .child(ui::text_field("triage.senders.find", query).code()),
         )
         .child(list);
     ui::modal(

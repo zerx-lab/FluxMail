@@ -38,7 +38,7 @@ use super::place::{announce_mailboxes, placement_of};
 use crate::driver::{self, Placement};
 use crate::ops::{self, Op, Sourced};
 use crate::shared::Locked;
-use crate::{Error, MessageText, NewMessage, Storage, ThreadLinks, parse};
+use crate::{Error, MessageText, NewMessage, QueueImport, Storage, ThreadLinks, parse};
 
 /// The largest message an import accepts. A server's own limit is checked
 /// when the message is sent to it.
@@ -327,13 +327,14 @@ impl Engine {
         Ok(None)
     }
 
-    /// Stores `chunk` in `mailbox` and, when a server is to hear of it,
-    /// queues it. Returns the originals of the copies that no server has to
-    /// hear of: those are final here, so their originals go at once. (The
-    /// originals of the others go when their server holds the copy, see
-    /// [`Op::Append`].) Adds the messages to `stored` once they are there to
-    /// stay: a chunk that fails before that leaves none behind, which no
-    /// server would hear of and a second import would take for done.
+    /// Stores `chunk` in `mailbox` together with the operation that tells
+    /// the server, when one is to hear of it. Returns the originals of the
+    /// copies that no server has to hear of: those are final here, so their
+    /// originals go at once. (The originals of the others go when their
+    /// server holds the copy, see [`Op::Append`].) Adds the messages to
+    /// `stored` once they are there to stay: a chunk that fails, or is cut
+    /// off, before that leaves none behind, which no server would hear of
+    /// and a second import would take for done.
     fn store_chunk(
         &self,
         storage: &mut Locked<'_>,
@@ -351,53 +352,32 @@ impl Engine {
             texts.push(prepared.text);
             originals.push(prepared.source);
         }
-        let mut inserted = storage.insert_messages(mailbox, messages)?;
-        let ids: Vec<MessageId> = inserted.added.iter().map(|summary| summary.id).collect();
-        for (summary, text) in inserted.added.iter_mut().zip(&texts) {
-            match storage.set_message_text(summary.id, text) {
-                Ok(Some(updated)) => *summary = updated,
-                Ok(None) => {}
-                Err(error) => {
-                    take_back(storage, &ids);
-                    return Err(error.into());
-                }
-            }
-        }
-        let sourced: Vec<Sourced> = inserted
-            .added
-            .iter()
-            .zip(originals)
-            .filter_map(|(summary, source)| {
-                source.map(|source| Sourced {
-                    copy: summary.id,
-                    source,
-                })
-            })
-            .collect();
-        let (queued, settled) = if pending {
-            (sourced, Vec::new())
-        } else {
-            (
-                Vec::new(),
-                sourced.into_iter().map(|sourced| sourced.source).collect(),
-            )
-        };
-        if pending && !ids.is_empty() {
+        let mut settled = Vec::new();
+        let queue: Option<QueueImport> = if pending {
             let now = self.shared.clock.now();
-            let enqueued = Op::Append {
-                mailbox,
-                items: ids.clone(),
-                sources: queued,
-                started: None,
-            }
-            .enqueue(storage, account, now);
-            if let Err(error) = enqueued {
-                // The server never hears of these: forget them.
-                take_back(storage, &ids);
-                return Err(error);
-            }
+            Some(Box::new(move |ids: &[MessageId]| {
+                let sources = ids
+                    .iter()
+                    .zip(originals)
+                    .filter_map(|(&copy, source)| source.map(|source| Sourced { copy, source }))
+                    .collect();
+                Op::Append {
+                    mailbox,
+                    items: ids.to_vec(),
+                    sources,
+                    started: None,
+                }
+                .to_queue(account, now)
+            }))
+        } else {
+            settled.extend(originals.into_iter().flatten());
+            None
+        };
+        let mut inserted = storage.import_messages(mailbox, messages, texts, queue)?;
+        if pending {
+            ops::announce(storage, account);
         }
-        add(stored, ids.len());
+        add(stored, inserted.added.len());
         let unread = inserted
             .added
             .iter()
@@ -406,7 +386,7 @@ impl Engine {
         ops::shift_counts(
             &mut **storage,
             mailbox,
-            ops::count(ids.len()),
+            ops::count(inserted.added.len()),
             ops::count(unread),
         )?;
         inserted.added.append(&mut inserted.rethreaded);
@@ -494,15 +474,21 @@ impl Engine {
                 limit: MAX_IMPORT_MESSAGE,
             });
         }
-        let summary = self
-            .shared
-            .lock()?
+        let storage = self.shared.lock()?;
+        let summary = storage
             .summaries(&[id])?
             .into_iter()
             .next()
             .ok_or(Error::MessageNotFound(id))?;
+        let arrived = storage
+            .message_location(id)?
+            .and_then(|location| location.arrived);
+        drop(storage);
         let mut prepared = prepare(raw, summary.flags, summary.date, pending);
         prepared.message.date = summary.date;
+        let now = self.shared.clock.now();
+        prepared.message.saved = Some(now);
+        prepared.message.arrived = arrived.or(Some(now));
         prepared.source = removing.then_some(id);
         Ok(prepared)
     }
@@ -573,13 +559,6 @@ fn own_id(prepared: &Prepared) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Removes messages that were stored but cannot be finished.
-fn take_back(storage: &mut Locked<'_>, ids: &[MessageId]) {
-    if let Err(undo) = storage.delete_messages(ids) {
-        log::warn!("cannot take back the messages of a refused import: {undo}");
-    }
-}
-
 /// What storage keeps of the message `raw`.
 fn prepare(raw: Vec<u8>, flags: MessageFlags, now: i64, pending: bool) -> Prepared {
     let listing = parse::listing(&raw);
@@ -605,6 +584,9 @@ fn prepare(raw: Vec<u8>, flags: MessageFlags, now: i64, pending: bool) -> Prepar
                 server_thread: None,
             },
             raw: Some(raw),
+            // Its age in the folder counts from the import.
+            saved: Some(now),
+            arrived: Some(now),
             pending,
             ..NewMessage::default()
         },

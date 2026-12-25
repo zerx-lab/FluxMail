@@ -2,6 +2,7 @@
 //! a Setup Message holds its secret key in plain text, and what the engine
 //! hands to `protect` is kept for the test to read. Clones share state.
 
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
@@ -21,7 +22,11 @@ pub(crate) struct ScriptedPgp(Arc<Mutex<Script>>);
 struct Script {
     protected: Vec<Vec<u8>>,
     files: Vec<Vec<u8>>,
-    opened: Option<Vec<u8>>,
+    opened: Option<(CryptoScheme, Vec<u8>)>,
+    /// Told when the next `unprotect` begins, and what it waits for.
+    held: Option<(Sender<()>, Receiver<()>)>,
+    /// The same for the next `certificate_trusted`.
+    held_trust: Option<(Sender<()>, Receiver<()>)>,
 }
 
 fn script(pgp: &ScriptedPgp) -> MutexGuard<'_, Script> {
@@ -39,19 +44,47 @@ impl ScriptedPgp {
         script(self).files.clone()
     }
 
-    /// From now on `unprotect` finds every message encrypted and opens it to
-    /// `entity`.
+    /// From now on `unprotect` finds every message encrypted with OpenPGP
+    /// and opens it to `entity`.
     pub(crate) fn opens_as(&self, entity: &[u8]) {
-        script(self).opened = Some(entity.to_vec());
+        self.opens_with(CryptoScheme::OpenPgp, entity);
+    }
+
+    /// As [`Self::opens_as`], for a message encrypted with `scheme`.
+    pub(crate) fn opens_with(&self, scheme: CryptoScheme, entity: &[u8]) {
+        script(self).opened = Some((scheme, entity.to_vec()));
+    }
+
+    /// Makes the next `unprotect` say that it began, then wait for a word
+    /// (or for the sender to go away) before it answers.
+    pub(crate) fn hold_next_open(&self) -> (Receiver<()>, Sender<()>) {
+        let (begins, began) = channel();
+        let (release, released) = channel();
+        script(self).held = Some((begins, released));
+        (began, release)
+    }
+
+    /// [`Self::hold_next_open`] for the next `certificate_trusted`, as when
+    /// an issuer does not answer.
+    pub(crate) fn hold_next_trust(&self) -> (Receiver<()>, Sender<()>) {
+        let (begins, began) = channel();
+        let (release, released) = channel();
+        script(self).held_trust = Some((begins, released));
+        (began, release)
     }
 }
 
 /// The key whose public part is `public`: an address, with `+until:SECONDS`
-/// after it when the key expires. Its fingerprint is the address in capitals.
+/// after it when the key expires and `+revoked` at the end when it is
+/// revoked. Its fingerprint is the address in capitals.
 fn key(public: &str, secret: bool) -> KeyMaterial {
-    let (address, expires) = match public.split_once("+until:") {
+    let (stated, revoked) = match public.strip_suffix("+revoked") {
+        Some(stated) => (stated, true),
+        None => (public, false),
+    };
+    let (address, expires) = match stated.split_once("+until:") {
         Some((address, at)) => (address, at.parse().ok()),
-        None => (public, None),
+        None => (stated, None),
     };
     KeyMaterial {
         scheme: CryptoScheme::OpenPgp,
@@ -60,7 +93,7 @@ fn key(public: &str, secret: bool) -> KeyMaterial {
         names: Vec::new(),
         created: 1,
         expires,
-        revoked: false,
+        revoked,
         public: public.as_bytes().to_vec(),
         secret: secret.then(|| format!("{SECRET}{address}")),
     }
@@ -157,6 +190,11 @@ impl Crypto for ScriptedPgp {
         _address: &str,
         _keys: &dyn KeyLookup,
     ) -> Result<bool, CryptoError> {
+        let held = script(self).held_trust.take();
+        if let Some((begins, released)) = held {
+            begins.send(()).ok();
+            released.recv().ok();
+        }
         Ok(false)
     }
 
@@ -182,16 +220,24 @@ impl Crypto for ScriptedPgp {
         _sender: Option<&str>,
         _keys: &dyn KeyLookup,
     ) -> Result<Option<Unprotected>, CryptoError> {
-        Ok(script(self).opened.clone().map(|entity| Unprotected {
-            security: MessageSecurity {
-                scheme: CryptoScheme::OpenPgp,
-                encrypted: true,
-                decrypted: true,
-                signature: None,
-            },
-            entity: Some(entity),
-            learned: None,
-        }))
+        let held = script(self).held.take();
+        if let Some((begins, released)) = held {
+            begins.send(()).ok();
+            released.recv().ok();
+        }
+        Ok(script(self)
+            .opened
+            .clone()
+            .map(|(scheme, entity)| Unprotected {
+                security: MessageSecurity {
+                    scheme,
+                    encrypted: true,
+                    decrypted: true,
+                    signature: None,
+                },
+                entity: Some(entity),
+                learned: None,
+            }))
     }
 
     /// `addr=ADDRESS; prefer-encrypt=mutual; keydata=PUBLIC`, the public key
@@ -296,10 +342,11 @@ impl Crypto for ScriptedPgp {
     fn revoke(
         &self,
         public: &[u8],
-        secret: &str,
-        revocation: &Revoke<'_>,
+        _secret: &str,
+        _revocation: &Revoke<'_>,
     ) -> Result<KeyMaterial, CryptoError> {
-        UnusedService.revoke(public, secret, revocation)
+        let public = String::from_utf8_lossy(public);
+        Ok(key(&format!("{public}+revoked"), true))
     }
 
     fn set_expiry(
@@ -311,19 +358,27 @@ impl Crypto for ScriptedPgp {
         UnusedService.set_expiry(public, secret, expires_in_days)
     }
 
-    fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
-        UnusedService.update_secret(secret, public)
+    /// The secret part of a key names its whole public part from then on.
+    fn update_secret(&self, _secret: &str, public: &[u8]) -> Result<String, CryptoError> {
+        Ok(format!("{SECRET}{}", String::from_utf8_lossy(public)))
     }
 
-    /// The copy that lasts longer.
+    /// The copy that lasts longer, revoked if either is.
     fn renew(&self, held: &[u8], received: &[u8]) -> Result<KeyMaterial, CryptoError> {
         let [held, received] =
             [held, received].map(|public| key(&String::from_utf8_lossy(public), false));
+        let revoked = held.revoked || received.revoked;
         let ends = |key: &KeyMaterial| key.expires.unwrap_or(i64::MAX);
-        Ok(if ends(&received) > ends(&held) {
+        let kept = if ends(&received) > ends(&held) {
             received
         } else {
             held
+        };
+        Ok(if revoked && !kept.revoked {
+            let public = String::from_utf8_lossy(&kept.public);
+            key(&format!("{public}+revoked"), false)
+        } else {
+            kept
         })
     }
 

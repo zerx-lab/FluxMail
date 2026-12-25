@@ -26,6 +26,8 @@ pub struct Model {
     /// Flagged messages are left alone.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub skip_flagged: bool,
+    /// The mailbox the person archives in; `NULL` for the server's own.
+    pub archive_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -37,6 +39,13 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Mailbox,
+    #[sea_orm(
+        belongs_to = "super::mailbox::Entity",
+        from = "Column::ArchiveId",
+        to = "super::mailbox::Column::Id",
+        on_delete = "SetNull"
+    )]
+    Archive,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

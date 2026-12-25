@@ -401,6 +401,39 @@ pub(crate) enum InboxLayout {
     Domains,
 }
 
+/// How much of the calendar shows at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CalendarPeriod {
+    Day,
+    Week,
+    #[default]
+    Month,
+    Year,
+    Agenda,
+}
+
+/// How the calendar shows, as the person last left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct CalendarLook {
+    pub(crate) period: CalendarPeriod,
+    /// Saturday and Sunday have columns in the week and the month.
+    pub(crate) weekends: bool,
+    /// The weeks of the month and the week shown say their number.
+    pub(crate) week_numbers: bool,
+}
+
+impl Default for CalendarLook {
+    fn default() -> Self {
+        Self {
+            period: CalendarPeriod::default(),
+            weekends: true,
+            week_numbers: false,
+        }
+    }
+}
+
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -420,6 +453,7 @@ struct Saved {
     swipes: Swipes,
     inbox_layout: InboxLayout,
     pinned_folded: bool,
+    calendar: CalendarLook,
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -442,6 +476,7 @@ pub(crate) struct Preferences {
     swipes: Signal<Swipes>,
     inbox_layout: Signal<InboxLayout>,
     pinned_folded: Signal<bool>,
+    calendar: Signal<CalendarLook>,
     notifications: Option<super::Notifications>,
     save_failed: Stored<bool>,
 }
@@ -486,6 +521,7 @@ impl Preferences {
             swipes: signal(saved.swipes),
             inbox_layout: signal(saved.inbox_layout),
             pinned_folded: signal(saved.pinned_folded),
+            calendar: signal(saved.calendar),
             notifications: super::try_use_store().map(super::Store::notifications),
             save_failed: stored(false),
         }
@@ -552,6 +588,14 @@ impl Preferences {
 
     pub(crate) fn set_inbox_layout(self, layout: InboxLayout) {
         self.change(self.inbox_layout, layout);
+    }
+
+    pub(crate) fn calendar(self) -> CalendarLook {
+        self.calendar.get()
+    }
+
+    pub(crate) fn set_calendar(self, look: CalendarLook) {
+        self.change(self.calendar, look);
     }
 
     /// Whether the pinned messages over a list are folded away.
@@ -751,6 +795,7 @@ impl Preferences {
             swipes: self.swipes.get_untracked(),
             inbox_layout: self.inbox_layout.get_untracked(),
             pinned_folded: self.pinned_folded.get_untracked(),
+            calendar: self.calendar.get_untracked(),
         };
         let result = serde_json::to_string(&saved)
             .map_err(|error| error.to_string())
@@ -763,7 +808,7 @@ impl Preferences {
         {
             log::warn!("preferences: not saved: {error}");
             if let Some(notifications) = self.notifications {
-                notifications.push(
+                notifications.answer(
                     "notifications.preferences",
                     None,
                     super::Message::Label("notifications.preferences.detail"),

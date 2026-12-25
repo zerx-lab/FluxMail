@@ -231,7 +231,7 @@ pub(super) fn unsubscribing(
 
 fn unsubscribe_choice(method: UnsubscribeMethod) -> Result<UnsubscribeChoice, Message> {
     let (method, warnings) = match method {
-        UnsubscribeMethod::Web { url } => match inspect_link(&url, "", false) {
+        UnsubscribeMethod::Web { url } => match inspect_link(&url, "", None) {
             LinkDecision::Open(url) => (UnsubscribeMethod::Web { url }, Vec::new()),
             LinkDecision::Confirm { url, warnings } => (UnsubscribeMethod::Web { url }, warnings),
             _ => return Err(Message::Label("mail.reader.link_blocked")),
@@ -432,6 +432,12 @@ fn invitation_card(
                 .font_weight(FontWeight::SEMIBOLD),
             )
             .child(ui::note(tr(status)))
+            .child(
+                invite
+                    .state
+                    .refused
+                    .then(|| ui::note(tr("mail.reader.invitation.refused"))),
+            )
             .child(time.map(ui::note))
             .child(
                 invite
@@ -544,12 +550,7 @@ fn calendar_time(time: &EventTime, inclusive_end: bool) -> Option<String> {
     if time.all_day {
         Some(nsh_core::t!("mail.reader.invitation.all_day", date = date))
     } else {
-        let pattern = if locale_settings().hour_cycle.twelve_hour() {
-            "%-I:%M %p"
-        } else {
-            "%H:%M"
-        };
-        Some(format!("{date} {}", at.strftime(pattern)))
+        Some(format!("{date} {}", ui::wall_time(at.time())))
     }
 }
 

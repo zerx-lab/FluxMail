@@ -14,7 +14,7 @@ use std::{path::Path, time::Duration};
 use nsh_core::{
     Bounds, Points, Size, ViewKind,
     geometry::point,
-    platform::{Idiom, Os},
+    platform::{Idiom, Os, SizeClass},
     prelude::px,
 };
 use nsh_engine::EngineConfig;
@@ -89,6 +89,20 @@ fn tablet(data_dir: &Path) -> Headless {
 /// tests have none of.
 fn add_first_account(data_dir: &Path) {
     seed_accounts(data_dir, &["grace@example.org"]);
+}
+
+/// [`add_first_account`] with its servers set, so it can send.
+fn add_sending_account(data_dir: &Path) {
+    use fluxmail_engine::Storage;
+    use fluxmail_proto::{GmailSettings, ServerSettings};
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    add_first_account(data_dir);
+    let mut storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+    let account = storage.accounts().unwrap()[0].id;
+    storage
+        .set_account_settings(account, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
 }
 
 /// Keeps accounts of `addresses`, in order, in the data directory before
@@ -247,6 +261,21 @@ fn many_accounts_fold_on_the_rail_and_unfold_on_request() {
     );
     assert!(!app.screen().matches(&account("user5@example.org")).unwrap());
     assert!(!app.screen().matches(&account("user7@example.org")).unwrap());
+}
+
+#[test]
+fn one_folded_account_is_named_in_the_singular() {
+    let dir = tempdir().unwrap();
+    let addresses: Vec<String> = (1..=6).map(|n| format!("user{n}@example.org")).collect();
+    let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+    seed_accounts(dir.path(), &addresses);
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for("role:button[Show 2 more accounts]").unwrap();
+    app.press("role:button[Show 2 more accounts]").unwrap();
+    app.wait_for("role:button[user6@example.org]").unwrap();
+    app.press("role:button[user6@example.org]").unwrap();
+    app.press("role:button[Fold accounts]").unwrap();
+    app.wait_for("role:button[Show 1 more account]").unwrap();
 }
 
 #[test]
@@ -502,9 +531,25 @@ fn closing_from_the_keyboard_returns_focus_to_the_active_tab() -> Result<(), Str
 }
 
 #[test]
+fn the_rail_writes_only_with_an_account_that_can_send() {
+    const WRITE: &str = "role:tablist[Places] >> role:button[New message]";
+    for can_send in [false, true] {
+        let dir = tempdir().unwrap();
+        if can_send {
+            add_sending_account(dir.path());
+        } else {
+            add_first_account(dir.path());
+        }
+        let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+        app.wait_for(INBOX).unwrap();
+        assert_eq!(app.screen().enabled(WRITE).unwrap(), can_send);
+    }
+}
+
+#[test]
 fn opening_and_selecting_tabs_reveals_them_in_a_narrow_window() -> Result<(), String> {
     let dir = tempdir().unwrap();
-    add_first_account(dir.path());
+    add_sending_account(dir.path());
     let mut app = desktop(Os::MacOs, 900.0, dir.path());
     app.wait_for(INBOX)?;
     for _ in 0..10 {
@@ -591,9 +636,30 @@ fn the_command_palette_runs_a_command_and_closes() {
 }
 
 #[test]
+fn adding_an_account_from_the_palette_keeps_the_open_form() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(WELCOME).unwrap();
+    app.press(OTHER).unwrap();
+    app.type_text(ADDRESS, "ada@example.org").unwrap();
+
+    app.press_key("Meta+k").unwrap();
+    app.wait_for(PALETTE_SEARCH).unwrap();
+    app.type_text(PALETTE_SEARCH, "Add account").unwrap();
+    app.press("role:option[Add account]").unwrap();
+    app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
+
+    assert_eq!(
+        app.screen().input_text(ADDRESS).unwrap(),
+        Some("ada@example.org")
+    );
+}
+
+#[test]
 fn activity_rail_keeps_navigation_at_the_top_and_settings_at_the_bottom() {
     let dir = tempdir().unwrap();
-    add_first_account(dir.path());
+    // Write takes the keyboard only with an account that can send.
+    add_sending_account(dir.path());
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     app.wait_for(INBOX).unwrap();
     let rail = |screen: &Screen, control: &str| {
@@ -735,6 +801,52 @@ fn the_columns_open_again_at_the_widths_they_were_dragged_to() {
         handles_at(s, dragged)
     })
     .unwrap();
+}
+
+#[test]
+fn a_click_on_the_sidebar_edge_in_a_narrow_window_keeps_the_saved_width() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+    let edge = format!("{COLUMN_HANDLE} >> nth=0");
+    let sidebar = "id:pane-sidebar";
+    app.drag(&edge, point(px(200.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    let saved = bounds(app.screen(), sidebar).size.width;
+    app.set_viewport(Size::new(px(900.0), px(800.0))).unwrap();
+    app.wait_until("a narrower sidebar", GONE, |s| {
+        bounds(s, sidebar).size.width < saved
+    })
+    .unwrap();
+    app.drag(&edge, point(px(0.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.set_viewport(Size::new(px(1200.0), px(800.0))).unwrap();
+    app.wait_until("the saved width", GONE, |s| {
+        bounds(s, sidebar).size.width == saved
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_sidebar_edge_resizes_from_the_keyboard() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+    let width = |app: &Headless| bounds(app.screen(), "id:pane-sidebar").size.width;
+    let before = width(&app);
+    // Backwards from the window's end, the edge comes after the list.
+    for _ in 0..30 {
+        app.press_key("shift+tab").unwrap();
+        app.press_key("right").unwrap();
+        if width(&app) != before {
+            break;
+        }
+    }
+    assert_eq!(width(&app), before + px(16.0));
+    app.press_key("left").unwrap();
+    assert_eq!(width(&app), before);
 }
 
 #[test]
@@ -911,8 +1023,14 @@ fn the_titlebar_task_bell_opens_the_task_panel() {
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     app.wait_for(INBOX).unwrap();
 
-    app.press("role:button[Tasks & notifications]").unwrap();
-    app.wait_for("No active tasks").unwrap();
+    let bell = app
+        .screen()
+        .accessibility(Some("role:button[Outbox]"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bell.value, None);
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("Outbox is empty").unwrap();
 }
 
 #[test]
@@ -978,7 +1096,15 @@ fn the_task_panel_names_the_bcc_recipient_who_was_refused_and_why() {
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     app.wait_for(INBOX).unwrap();
 
-    app.press("role:button[Tasks & notifications]").unwrap();
+    app.wait_until("the bell says one task failed", GONE, |screen| {
+        screen
+            .accessibility(Some("role:button[Outbox]"))
+            .is_ok_and(|bell| {
+                bell.is_some_and(|bell| bell.value.as_deref() == Some("Items: 1. Failed: 1"))
+            })
+    })
+    .unwrap();
+    app.press("role:button[Outbox]").unwrap();
     app.wait_for("Sent, but not to every Bcc").unwrap();
     app.wait_for("Bcc dave@example.net: not delivered (no such user)")
         .unwrap();
@@ -1219,6 +1345,111 @@ mod over_page_regressions {
     }
 
     #[test]
+    fn an_iphone_on_its_side_keeps_its_controls_clear_of_the_notch() {
+        const NOTCH: f32 = 59.0;
+        const END: f32 = 844.0 - NOTCH;
+
+        let dir = tempdir().unwrap();
+        seed(dir.path(), true, &[(FIRST, BODY)]);
+        let mut config = EngineConfig {
+            viewport: Size::new(px(844.0), px(390.0)),
+            ..EngineConfig::new(nsh_app_fluxmail::test_root())
+        };
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Phone;
+        config.environment.horizontal_size_class = Some(SizeClass::Compact);
+        config.environment.vertical_size_class = Some(SizeClass::Compact);
+        config.environment.safe_area.left = px(NOTCH);
+        config.environment.safe_area.right = px(NOTCH);
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for(FIRST).unwrap();
+
+        let list = bounds(app.screen(), "id:pane-mailbox");
+        assert_eq!((list.origin.x.0, list.right().0), (0.0, 844.0));
+        // The subject follows the row's avatar, which is over 32pt wide.
+        let subject = bounds(app.screen(), "id:pane-mailbox >> text:First message");
+        assert!(subject.origin.x.0 >= NOTCH + 32.0, "{subject:?}");
+        let write = bounds(app.screen(), "role:button[New message…]");
+        assert!(write.right().0 <= END, "{write:?}");
+
+        app.press("role:button[New message…]").unwrap();
+        app.wait_for("label:Subject").unwrap();
+        let close = bounds(app.screen(), "role:button[Close]");
+        assert!(close.origin.x.0 >= NOTCH, "{close:?}");
+        assert!(close.right().0 <= END, "{close:?}");
+        let subject = bounds(app.screen(), "label:Subject");
+        assert!(subject.origin.x.0 >= NOTCH, "{subject:?}");
+    }
+
+    #[test]
+    fn an_android_phones_drawer_and_tabs_clear_the_windows_sides() {
+        const LEFT: f32 = 40.0;
+        const RIGHT: f32 = 48.0;
+
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        app.set_viewport(Size::new(px(590.0), px(360.0))).unwrap();
+        app.set_environment("a cutout and a side navigation bar", |env| {
+            env.safe_area.left = px(LEFT);
+            env.safe_area.right = px(RIGHT);
+        })
+        .unwrap();
+        let settings = bounds(app.screen(), SETTINGS_TAB);
+        assert!(settings.right().0 <= 590.0 - RIGHT, "{settings:?}");
+
+        app.press(MAILBOXES).unwrap();
+        app.wait_for(INBOX).unwrap();
+        app.wait_until("the drawer's rows beside the cutout", GONE, |screen| {
+            bounds(screen, INBOX).origin.x.0 >= LEFT
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_tablets_outer_columns_make_room_at_the_windows_sides() {
+        const SIDE: f32 = 48.0;
+
+        let dir = tempdir().unwrap();
+        seed(dir.path(), true, &[(FIRST, BODY)]);
+        let mut app = tablet(dir.path());
+        app.wait_for(FIRST).unwrap();
+        app.press(FIRST).unwrap();
+        app.wait_for(READER).unwrap();
+        let into_list = |app: &Headless| {
+            let pane = bounds(app.screen(), "id:pane-mailbox");
+            (bounds(app.screen(), LIST).origin.x - pane.origin.x).0
+        };
+        let before = into_list(&app);
+
+        app.set_environment("covered sides", |env| {
+            env.safe_area.left = px(SIDE);
+            env.safe_area.right = px(SIDE);
+        })
+        .unwrap();
+        // The surfaces still reach the window's sides.
+        let sidebar = bounds(app.screen(), "id:pane-sidebar");
+        let reader = bounds(app.screen(), "id:pane-reader");
+        assert!(sidebar.origin.x.0.abs() < 0.5, "{sidebar:?}");
+        assert!((reader.right().0 - 1024.0).abs() < 0.5, "{reader:?}");
+        // What they hold does not, and the column between keeps its place.
+        let inbox = bounds(app.screen(), INBOX);
+        assert!(inbox.origin.x.0 >= SIDE, "{inbox:?}");
+        assert!((into_list(&app) - before).abs() < 0.5);
+        let message = bounds(app.screen(), "id:reader-scroll");
+        assert!(message.right().0 <= 1024.0 - SIDE + 0.5, "{message:?}");
+        assert!(
+            (message.origin.x - reader.origin.x).0 < SIDE,
+            "{message:?} in {reader:?}"
+        );
+
+        app.press(SETTINGS).unwrap();
+        app.wait_for("role:button[Back]").unwrap();
+        let back = bounds(app.screen(), "role:button[Back]");
+        assert!(back.origin.x.0 >= SIDE, "{back:?}");
+    }
+
+    #[test]
     fn android_back_goes_through_the_columns_before_leaving() {
         let dir = tempdir().unwrap();
         let mut app = phone_with_mail(dir.path()).unwrap();
@@ -1239,6 +1470,21 @@ mod over_page_regressions {
         app.wait_for(LIST).unwrap();
         // Nothing listens on the mail: the system leaves the app.
         assert!(app.back().is_err());
+    }
+
+    #[test]
+    fn android_back_returns_to_the_mail_from_any_tab_at_once() {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        app.press("role:tab[Contacts]").unwrap();
+        app.wait_for("No contacts yet").unwrap();
+        app.press("role:tab[Attachments]").unwrap();
+        app.wait_for("id:attachment-center").unwrap();
+
+        app.back().unwrap();
+        app.wait_for(LIST).unwrap();
+        app.wait_for_gone("id:attachment-center", GONE).unwrap();
+        assert!(!app.shows("No contacts yet"));
     }
 
     #[test]

@@ -452,9 +452,14 @@ struct ServerData {
     /// Mailboxes whose next `UID FETCH from:*` answers empty even when newer
     /// messages exist.
     empty_fetch_from: Vec<String>,
-    /// The next command that adds a message or a mailbox is carried out, and
-    /// the connection is lost before its answer arrives.
+    /// The next command that adds a message or a mailbox, or renames one, is
+    /// carried out, and the connection is lost before its answer arrives.
     lose_reply: bool,
+    /// How many more messages `COPY` and `MOVE` take before they are refused
+    /// for want of space; `None` for any number.
+    room: Option<usize>,
+    /// The account may not delete messages: copying them still works.
+    keep_messages: bool,
     /// The calls answered with a temporary failure (`NO [SERVERBUG]`), not
     /// carried out.
     put_off: Option<fn(&Call) -> bool>,
@@ -777,6 +782,8 @@ impl FakeServer {
                 stale_statuses: Vec::new(),
                 empty_fetch_from: Vec::new(),
                 lose_reply: false,
+                room: None,
+                keep_messages: false,
                 put_off: None,
                 refuse: None,
                 fail: None,
@@ -1029,7 +1036,20 @@ impl FakeServer {
         self.with_mailbox(remote, |mailbox, _| mailbox.withheld.clear());
     }
 
-    /// The next `APPEND`, `COPY`, `MOVE`, `CREATE` or search for a
+    /// `COPY` and `MOVE` take this many more messages, and refuse the rest
+    /// of a command that names more (RFC 6851 lets a `MOVE` stop halfway; a
+    /// `COPY` stands for the several commands a long list of uids needs).
+    pub(crate) fn set_room(&self, room: Option<usize>) {
+        self.update(|data| data.room = room);
+    }
+
+    /// Refuses to delete messages, as without the `t` and `e` rights
+    /// (RFC 4314). A move without the MOVE extension fails after its `COPY`.
+    pub(crate) fn keep_messages(&self) {
+        self.update(|data| data.keep_messages = true);
+    }
+
+    /// The next `APPEND`, `COPY`, `MOVE`, `CREATE`, `RENAME` or search for a
     /// `Message-ID` is carried out, but the connection is lost before its
     /// answer arrives; new connections work.
     /// Without the MOVE extension a move is lost after its `COPY`, before
@@ -1498,6 +1518,10 @@ fn protocol(message: String) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
+fn not_permitted() -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Denied, "NO [NOPERM] not allowed")
+}
+
 /// What the owner of a session and whoever interrupts it share.
 #[derive(Default)]
 struct Link {
@@ -1658,18 +1682,34 @@ impl FakeSession {
             let target = position(data, to)
                 .filter(|at| data.mailboxes.get(*at).is_some_and(|m| m.selectable))
                 .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {to}")))?;
-            let found: Vec<FakeMessage> = data.mailboxes[source]
+            let mut found: Vec<FakeMessage> = data.mailboxes[source]
                 .messages
                 .iter()
                 .filter(|message| uids.contains(&message.uid))
                 .cloned()
                 .collect();
+            let wanted = found.len();
+            if let Some(room) = &mut data.room {
+                found.truncate(*room);
+                *room -= found.len();
+            }
+            let full = found.len() < wanted;
+            let over_quota =
+                || RemoteError::new(RemoteErrorKind::OverQuota, "NO [OVERQUOTA] no space left");
             let pairs: Vec<(Uid, Uid)> = found
                 .iter()
                 .map(|message| (message.uid, data.mailboxes[target].adopt(message)))
                 .collect();
-            if remove && !features.uid_move && data.lose_reply {
-                return Self::answer(data, None);
+            if remove && !features.uid_move {
+                if data.lose_reply {
+                    return Self::answer(data, None);
+                }
+                if full {
+                    return Err(over_quota());
+                }
+                if data.keep_messages {
+                    return Err(not_permitted());
+                }
             }
             if remove {
                 // MOVE and `UID EXPUNGE` take exactly these messages; a
@@ -1684,7 +1724,8 @@ impl FakeSession {
                 uid_validity: data.mailboxes[target].uid_validity,
                 pairs,
             });
-            Self::answer(data, mapping)
+            let mapping = Self::answer(data, mapping)?;
+            if full { Err(over_quota()) } else { Ok(mapping) }
         })
     }
 
@@ -2510,7 +2551,11 @@ impl MailSession for FakeSession {
             remote: self.selected_name()?.to_owned(),
             uids: uids.to_vec(),
         };
+        let kept = self.server.data().keep_messages;
         self.on_selected(call, |mailbox, features| {
+            if kept {
+                return Err(not_permitted());
+            }
             for message in mailbox
                 .messages
                 .iter_mut()
@@ -2826,16 +2871,20 @@ impl MailSession for FakeSession {
             if position(data, name).is_some() {
                 return Err(protocol(format!("NO [ALREADYEXISTS] {name} exists")));
             }
-            // The mailbox and everything below it.
+            // The mailbox and everything below it. Subscriptions are to
+            // names: nobody subscribed to the new ones.
             let below = format!("{remote}/");
             for mailbox in &mut data.mailboxes {
                 if mailbox.remote == remote {
                     mailbox.remote = name.to_owned();
                 } else if let Some(rest) = mailbox.remote.strip_prefix(&below) {
                     mailbox.remote = format!("{name}/{rest}");
+                } else {
+                    continue;
                 }
+                mailbox.subscribed = false;
             }
-            Ok(name.to_owned())
+            Self::answer(data, name.to_owned())
         })?;
         if self.selected.as_deref().is_some_and(|selected| {
             selected == remote || selected.starts_with(&format!("{remote}/"))
@@ -3128,6 +3177,7 @@ struct MailAuthData {
     logo: Option<fluxmail_proto::SenderLogo>,
     logo_error: bool,
     receiving: Vec<Vec<String>>,
+    arrivals: Vec<Option<i64>>,
     logo_lookups: usize,
     /// TXT records by name.
     dns: std::collections::HashMap<String, String>,
@@ -3148,6 +3198,7 @@ impl FakeMailAuth {
             logo: None,
             logo_error: false,
             receiving: Vec::new(),
+            arrivals: Vec::new(),
             logo_lookups: 0,
             dns: std::collections::HashMap::new(),
             keys: 0,
@@ -3212,6 +3263,11 @@ impl FakeMailAuth {
         locked(&self.0).receiving.clone()
     }
 
+    /// The arrival time of every `authenticate` call.
+    pub(crate) fn arrivals(&self) -> Vec<Option<i64>> {
+        locked(&self.0).arrivals.clone()
+    }
+
     pub(crate) fn logo_lookups(&self) -> usize {
         locked(&self.0).logo_lookups
     }
@@ -3242,9 +3298,11 @@ impl crate::MailAuth for FakeMailAuth {
         &self,
         _: &[u8],
         receiving: &[String],
+        arrived_at: Option<i64>,
     ) -> fluxmail_proto::MessageAuthentication {
         let mut data = locked(&self.0);
         data.receiving.push(receiving.to_vec());
+        data.arrivals.push(arrived_at);
         data.authentication.clone()
     }
 
@@ -3841,7 +3899,9 @@ mod fake_server_tests {
         let error = session.rename("Work", "Elsewhere").unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
 
-        session.unsubscribe("Projects").unwrap();
+        // A renamed folder has to be subscribed to anew.
+        assert_eq!(server.is_subscribed("Projects"), Some(false));
+        session.subscribe("Projects/Old").unwrap();
         let listing = session.list().unwrap();
         let subscribed: Vec<_> = listing
             .iter()

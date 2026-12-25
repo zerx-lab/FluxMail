@@ -9,16 +9,16 @@ use std::{
 
 use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
-    AccountId, Correspondent, EmailAddress, GmailSettings, MailboxId, MailboxRole, MessageFlags,
-    NewAccount, ServerSettings,
+    AccountId, Correspondent, EmailAddress, GmailSettings, KeywordHue, MailboxId, MailboxRole,
+    MessageFlags, NewAccount, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
-    Size,
+    Points, Size,
     platform::{Idiom, Os},
     prelude::px,
 };
-use nsh_engine::{Clock, EngineConfig};
+use nsh_engine::{CacheLocation, CacheOptions, Clock, EngineConfig};
 use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
@@ -260,6 +260,55 @@ fn list_layout_reuses_reader_tabs_and_preserves_the_source_list() {
     app.press("role:button[Close First message]").unwrap();
     app.press("role:button[Switch to split layout]").unwrap();
     app.wait_for("Second body.").unwrap();
+}
+
+#[test]
+fn a_reader_tab_keeps_its_quick_reply_after_it_closes() -> Result<(), String> {
+    const DRAFT: &str = "label:Quick reply…";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let id = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, id, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![
+                    cached_message(1, "First message", "First body."),
+                    cached_message(2, "Second message", "Second body."),
+                ],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Second body.")?;
+    app.press("role:button[Switch to list layout]")?;
+    app.wait_for_gone("Second body.", GONE)?;
+    app.press("First message")?;
+    app.wait_for("First body.")?;
+    app.type_text(DRAFT, "Bring the tripod")?;
+    app.press("role:button[Close First message]")?;
+    app.wait_for_gone("First body.", GONE)?;
+
+    app.press("Second message")?;
+    app.wait_for("Second body.")?;
+    check(
+        app.screen()
+            .input_text(DRAFT)?
+            .unwrap_or_default()
+            .is_empty(),
+        "the other message has no reply text",
+    )?;
+    app.press("role:button[Close Second message]")?;
+    app.wait_for_gone("Second body.", GONE)?;
+
+    app.press("First message")?;
+    app.wait_for("First body.")?;
+    check(
+        app.screen().input_text(DRAFT)? == Some("Bring the tripod"),
+        "the first message keeps its reply text",
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -618,6 +667,191 @@ fn narrow_inbox_keeps_date_and_account_beside_readable_message_text() {
 }
 
 #[test]
+fn older_mail_is_offered_only_while_the_server_holds_some() {
+    const ADA: &str = "role:button[ada@example.org]";
+    const OLDER: &str = "role:button[Download older messages]";
+    const KEPT: &str = "id:pane-mailbox >> text:Kept in the list";
+    let open_inbox = |dir: &Path| {
+        let mut app = desktop(dir);
+        app.wait_for(ADA).unwrap();
+        if !app.screen().selected(ADA).unwrap() {
+            app.press(ADA).unwrap();
+        }
+        app.wait_for(KEPT).unwrap();
+        app
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let inbox = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let stored = storage
+            .insert_messages(
+                inbox,
+                vec![summary(1, "Set aside"), summary(2, "Kept in the list")],
+            )
+            .unwrap();
+        // The folder counts a message its list does not show.
+        storage.set_aside(&[stored.added[0].id], true).unwrap();
+        storage.set_mailbox_counts(inbox, 2, 0).unwrap();
+        inbox
+    };
+    let mut app = open_inbox(dir.path());
+    app.settle();
+    assert!(!app.screen().matches(OLDER).unwrap());
+    drop(app);
+
+    SqliteStorage::open(&path)
+        .unwrap()
+        .set_mailbox_has_older(inbox, true)
+        .unwrap();
+    let mut app = open_inbox(dir.path());
+    app.wait_for(OLDER).unwrap();
+}
+
+#[test]
+fn a_subject_keeps_its_width_beside_four_tags() {
+    const SUBJECT: &str = "Observation schedule for the whole of next season";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let stored = storage
+            .insert_messages(inbox, vec![summary(1, SUBJECT)])
+            .unwrap();
+        let tags = [
+            ("Instruments", KeywordHue::Red),
+            ("Observatory", KeywordHue::Teal),
+            ("Night shift", KeywordHue::Blue),
+            ("Maintenance", KeywordHue::Green),
+        ]
+        .map(|(name, hue)| storage.insert_tag(name, hue).unwrap().id);
+        storage
+            .set_message_tags(&[(stored.added[0].id, tags.to_vec())])
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let subject = format!("id:pane-mailbox >> text:{SUBJECT}");
+    app.wait_for(&subject).unwrap();
+    app.wait_for("id:pane-mailbox >> text:Instruments").unwrap();
+    app.settle();
+    let width = |selector: &str| {
+        let layout = app.screen().layout(selector).unwrap().unwrap();
+        layout.bounds.size.width.0
+    };
+    // Half the line beside the avatar is well over a quarter of the pane.
+    assert!(width(&subject) > width("id:pane-mailbox") * 0.25);
+}
+
+#[test]
+fn a_row_date_turns_to_yesterday_at_midnight_and_moves_on_after_sleep() {
+    const YESTERDAY: &str = "id:pane-mailbox >> text:Yesterday";
+    // The message came at 22:13 UTC; the app opens an hour later.
+    let opened = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_003_600);
+    let hour = Duration::from_secs(3600);
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(inbox, vec![summary(1, "Late reading")])
+            .unwrap();
+    }
+    let mut app = Headless::start(EngineConfig {
+        clock: Clock::manual(opened),
+        ..desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs)
+    })
+    .unwrap();
+    app.wait_for("id:pane-mailbox >> text:Late reading")
+        .unwrap();
+    app.settle();
+    assert!(!app.screen().matches(YESTERDAY).unwrap());
+
+    app.fast_forward(hour).unwrap();
+    app.wait_for(YESTERDAY).unwrap();
+
+    // Asleep for a day: the wall clock moved on, the timers did not.
+    app.set_system_time(opened + hour * 25).unwrap();
+    app.set_environment("the device woke", |env| env.wake_count += 1)
+        .unwrap();
+    app.wait_for_gone(YESTERDAY, GONE).unwrap();
+}
+
+#[test]
+fn the_last_row_on_a_phone_rests_clear_of_the_compose_button() {
+    use nsh_core::{MountItem, NodeId};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    const COMPOSE: &str = "role:button[New message…]";
+    const NEWEST: &str = "text:Dispatch 30";
+    const OLDEST: &str = "text:Dispatch 01";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let messages = (1..=30)
+            .map(|uid| summary(uid, &format!("Dispatch {uid:02}")))
+            .collect();
+        storage.insert_messages(inbox, messages).unwrap();
+    }
+    let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::Android);
+    config.viewport = Size::new(px(390.0), px(844.0));
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(NEWEST).unwrap();
+    app.wait_for(COMPOSE).unwrap();
+    // The room each scroll view is told to keep below its content. Picking
+    // messages takes the button away and brings it back, room included.
+    let rooms = Arc::new(Mutex::new(HashMap::<NodeId, Points>::new()));
+    let told = Arc::clone(&rooms);
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ScrollBehavior { id, behavior } = item {
+                told.lock()
+                    .unwrap()
+                    .insert(*id, behavior.content_inset.bottom);
+            }
+        }
+    });
+    app.press("role:button[Select messages]").unwrap();
+    app.wait_for_gone(COMPOSE, GONE).unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.wait_for(COMPOSE).unwrap();
+    app.scroll(NEWEST, px(10_000.0)).unwrap();
+    app.wait_for(OLDEST).unwrap();
+    app.settle();
+    // Rows measured on the way can lengthen the list; at its end this one
+    // is refused.
+    if app.scroll(OLDEST, px(10_000.0)).is_ok() {
+        app.settle();
+    }
+
+    let screen = app.screen();
+    let nodes = screen.layout_nodes();
+    let node = |id: NodeId| nodes.iter().find(|node| node.id == id);
+    let row = node(screen.press_target(OLDEST).unwrap().unwrap()).unwrap();
+    let list = std::iter::successors(Some(row), |inner| node(inner.parent))
+        .find(|node| {
+            node.scroll
+                .as_ref()
+                .is_some_and(|scroll| !scroll.horizontal)
+        })
+        .unwrap();
+    // Headless scrolls to the end of the content only; the platforms go on
+    // by the room below it.
+    let room = rooms.lock().unwrap()[&list.id];
+    let compose = screen.layout(COMPOSE).unwrap().unwrap().bounds;
+    assert!(row.bounds.bottom() - room <= compose.top() + px(0.5));
+}
+
+#[test]
 fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() {
     let dir = tempdir().unwrap();
     {
@@ -795,7 +1029,7 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
     })
     .unwrap();
     let export = dir.path().join("original.eml");
-    app.on_pick_save_path(Some(export.clone())).unwrap();
+    app.on_save_dialog(Some(export.clone())).unwrap();
     app.press("Export .eml").unwrap();
     app.wait_until("original bytes exported", GONE, |_| {
         std::fs::read(&export).is_ok_and(|bytes| bytes == original.as_bytes())
@@ -804,11 +1038,17 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
     app.press_key("escape").unwrap();
     app.wait_for_gone("Message source", GONE).unwrap();
     app.press("id:reader-remote-content").unwrap();
-    app.wait_for("role:menuitem[Always allow this sender]")
+    app.wait_for("role:menuitem[Load once]").unwrap();
+    // Anyone can write the sender's address into a phishing message.
+    assert!(
+        !app.screen()
+            .matches("role:menuitem[Always allow this sender]")
+            .unwrap()
+    );
+    app.press("role:menuitem[Load once]").unwrap();
+    // The unencrypted image stays out, and the mark keeps saying so.
+    app.wait_for("role:button[1 remote item can't be loaded securely · Suspicious]")
         .unwrap();
-    app.press("role:menuitem[Always allow this sender]")
-        .unwrap();
-    app.wait_for_gone("id:reader-remote-content", GONE).unwrap();
 }
 
 #[test]
@@ -1084,6 +1324,31 @@ fn move_toast_pauses_on_hover_then_uses_only_remaining_time() {
 }
 
 #[test]
+fn starring_a_message_shows_no_moving_strip() -> Result<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (_dir, mut app) = move_fixture(Os::MacOs);
+    app.wait_for("Meet tomorrow.")?;
+    let shown = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&shown);
+    app.observe(move |_, batch| {
+        if format!("{batch:?}").contains("Updating message") {
+            seen.store(true, Ordering::Relaxed);
+        }
+    });
+    app.press("id:pane-reader >> role:button[Star]")?;
+    app.wait_for("id:pane-reader >> role:button[Unstar]")?;
+    app.settle();
+    check(
+        !shown.load(Ordering::Relaxed),
+        "starring shows no moving strip",
+    )
+}
+
+#[test]
 fn trash_is_reversible_but_permanent_deletion_only_offers_confirmation() {
     let (_dir, mut app) = move_fixture(Os::MacOs);
     app.wait_for("Meet tomorrow.").unwrap();
@@ -1097,9 +1362,13 @@ fn trash_is_reversible_but_permanent_deletion_only_offers_confirmation() {
     app.wait_for_gone(UNDO, GONE).unwrap();
     app.press("role:tab[Trash]").unwrap();
     app.wait_for("Permanently discard me.").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.answer_dialogs_myself();
     app.press("role:button[Delete permanently]").unwrap();
-    app.wait_for_gone("Updating message…", GONE).unwrap();
+    app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())
+        .unwrap();
+    assert!(!app.shows("Updating message…"));
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
     app.wait_for("Permanently discard me.").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Delete permanently".to_owned()));
     app.press("role:button[Delete permanently]").unwrap();
@@ -1243,7 +1512,7 @@ fn attachment_center_filters_expand_without_changing_the_selected_files() -> Res
     app.press("id:attachment-select-all")?;
     app.press("id:attachment-more")?;
     app.wait_for("address.txt")?;
-    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.on_open_dialog(vec![output.path().to_owned()])?;
     app.press("id:attachment-save-selected")?;
     app.wait_for("Saved 1 attachment")?;
     if std::fs::read(output.path().join("quote.txt")).unwrap() != b"Quarterly quotation"
@@ -1328,7 +1597,7 @@ fn attachment_center_selects_and_saves_unloaded_matches_across_a_sort() -> Resul
     app.wait_for_gone("id:attachment-save-selected", GONE)?;
     app.press("id:attachment-select-all")?;
     app.wait_for("53 selected")?;
-    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.on_open_dialog(vec![output.path().to_owned()])?;
     app.press("id:attachment-save-selected")?;
     app.wait_for("Saved 53 attachments")?;
     app.press("role:button[Dismiss notification]")?;
@@ -1421,7 +1690,7 @@ fn attachment_center_saves_two_distinct_parts_with_the_same_filename() -> Result
     app.wait_for("id:attachment-select-file >> nth=1")?;
     app.press("id:attachment-select-file >> nth=0")?;
     app.press("id:attachment-select-file >> nth=1")?;
-    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.on_open_dialog(vec![output.path().to_owned()])?;
     app.press("id:attachment-save-selected")?;
     app.wait_for("Saved 2 attachments")?;
     let mut payloads: Vec<_> = std::fs::read_dir(output.path())
@@ -1490,7 +1759,7 @@ fn attachment_center_saves_same_named_parts_from_different_accounts() -> Result<
     app.wait_for("id:attachment-center >> text:South report")?;
     app.wait_for("id:attachment-center >> text:North report")?;
     app.press("id:attachment-select-all")?;
-    app.on_pick_paths(vec![output.path().to_owned()])?;
+    app.on_open_dialog(vec![output.path().to_owned()])?;
     app.press("id:attachment-save-selected")?;
     app.wait_for("Saved 2 attachments")?;
     let mut payloads: Vec<_> = std::fs::read_dir(output.path())
@@ -1564,7 +1833,7 @@ fn check_bulk_confirmation(restricted: usize, approvals: usize) {
         };
         DialogAnswer::Press(choice.to_owned())
     });
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.wait_for(subject).unwrap();
     app.press(subject).unwrap();
     app.wait_for("Save all").unwrap();
@@ -1606,17 +1875,243 @@ fn saving_an_archive_entry_writes_the_selected_file_not_the_zip() {
     message_with_files(dir.path(), subject, &[("bundle.zip", &bytes)]);
     let mut app = desktop(dir.path());
     let path = dir.path().join("notes.txt");
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.wait_for(subject).unwrap();
     app.press(subject).unwrap();
     app.wait_for("role:button[Preview bundle.zip]").unwrap();
     app.press("role:button[Preview bundle.zip]").unwrap();
     app.wait_for("text:/notes\\.txt/").unwrap();
     app.press("text:/notes\\.txt/").unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("March readings").unwrap();
     app.press("Save as…").unwrap();
     app.wait_for("Saved notes.txt").unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"March readings");
+}
+
+/// The preview of a message's only file, opened in the mail reader.
+fn preview_file(dir: &Path, name: &str, bytes: &[u8]) -> Headless {
+    preview_file_in(nsh_app_fluxmail::test_root(), dir, name, bytes)
+}
+
+fn preview_file_in(
+    root: nsh_core::element::Root,
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Headless {
+    message_with_files(dir, "Field trip", &[(name, bytes)]);
+    let mut config = desktop_config(dir, root, Os::MacOs);
+    // Audio plays from the preview cache, which is off by default here.
+    config.cache = CacheOptions::at(CacheLocation::Dir(dir.join("cache")));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Field trip").unwrap();
+    app.press("Field trip").unwrap();
+    let button = format!("role:button[Preview {name}]");
+    app.wait_for(&button).unwrap();
+    app.press(&button).unwrap();
+    app
+}
+
+#[test]
+fn the_arrows_move_among_archive_entries_and_enter_opens_one() -> Result<(), String> {
+    use std::io::{Cursor, Write};
+
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in [("a.txt", "First entry"), ("b.txt", "Second entry")] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let dir = tempdir().unwrap();
+    let mut app = preview_file(dir.path(), "bundle.zip", &bytes);
+    app.wait_for("text:/a\\.txt/")?;
+    app.press("text:/a\\.txt/")?;
+    app.press_key("down")?;
+    app.run_for(Duration::from_millis(500))?;
+    app.wait_for("text:/a\\.txt/")?;
+    if app.shows("First entry") || app.shows("Second entry") {
+        return Err("Moving among the entries must not open one".into());
+    }
+    app.press_key("enter")?;
+    app.wait_for("Second entry")
+}
+
+#[test]
+fn a_long_table_says_how_many_rows_it_shows() -> Result<(), String> {
+    let mut csv = "hour,reading\n".to_owned();
+    for hour in 0..2_000 {
+        csv.push_str(&format!("{hour},7\n"));
+    }
+    let dir = tempdir().unwrap();
+    let mut app = preview_file(dir.path(), "readings.csv", csv.as_bytes());
+    app.wait_for("text:/Showing the first 1,?500 rows/")
+}
+
+#[test]
+fn a_previewed_markdown_file_names_its_images_and_loads_none() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = preview_file(
+        dir.path(),
+        "agenda.md",
+        b"Agenda\n\n![Team photo](https://tracker.example/pixel.png)",
+    );
+    app.wait_for("text:Team photo")?;
+    let nodes = app.screen().layout_nodes();
+    if nodes
+        .iter()
+        .any(|node| node.kind == nsh_core::ViewKind::Image)
+    {
+        return Err("The preview loads an image its sender hosts".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_svg_file_has_no_preview_where_there_is_no_web_view() -> Result<(), String> {
+    const NO_PREVIEW: &str = "text:/image/svg\\+xml/";
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="9"/></svg>"#;
+    let dir = tempdir().unwrap();
+    message_with_files(dir.path(), "Field trip", &[("map.svg", svg)]);
+    for web_views in [true, false] {
+        let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs);
+        config.environment.web_views = web_views;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Field trip")?;
+        app.press("Field trip")?;
+        app.wait_for("role:button[Preview map.svg]")?;
+        app.press("role:button[Preview map.svg]")?;
+        if web_views {
+            app.wait_for("id:attachment-svg")?;
+        } else {
+            app.wait_for(NO_PREVIEW)?;
+        }
+        if app.screen().matches(NO_PREVIEW)? == web_views {
+            return Err(format!("web views {web_views}: the wrong stage shows"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zooming_an_image_to_twice_its_size_doubles_its_frame() -> Result<(), String> {
+    const FRAME: &str = "id:attachment-image";
+    let width = |screen: &nsh_testing::Screen| {
+        screen
+            .layout(FRAME)
+            .ok()
+            .flatten()
+            .map_or(0.0, |layout| layout.bounds.size.width.0)
+    };
+    // The header is all that tells the size.
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    png.extend(1920_u32.to_be_bytes());
+    png.extend(1080_u32.to_be_bytes());
+    png.extend(b"\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00IEND\xae\x42\x60\x82");
+    let dir = tempdir().unwrap();
+    let mut app = preview_file(dir.path(), "screen.png", &png);
+    app.wait_until("the image", GONE, |screen| width(screen) > 100.0)?;
+    let fitted = width(app.screen());
+    for _ in 0..4 {
+        app.press("role:button[Zoom in]")?;
+    }
+    app.wait_for("200%")?;
+    let zoomed = width(app.screen());
+    if (zoomed - 2.0 * fitted).abs() >= 2.0 {
+        return Err(format!("{fitted} pt wide grew to {zoomed} pt"));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_reason_of_a_warning_is_in_the_shown_language() -> Result<(), String> {
+    use nsh_core::platform::{Languages, Locale};
+
+    let dir = tempdir().unwrap();
+    let mut app = preview_file(dir.path(), "minutes.docm", b"Minutes");
+    app.wait_for("This Office format can run macros.")?;
+    app.set_environment("the language is Chinese", |environment| {
+        environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+        environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    })?;
+    app.wait_for("此 Office 格式可以运行宏。")
+}
+
+#[test]
+fn audio_that_ended_plays_again_with_one_press() -> Result<(), String> {
+    const PLAY: &str = "role:button[Play]";
+    const PAUSE: &str = "role:button[Pause]";
+    let dir = tempdir().unwrap();
+    let mut app = preview_file(dir.path(), "birdsong.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ");
+    app.wait_for(PLAY)?;
+    app.press(PLAY)?;
+    app.wait_for(PAUSE)?;
+    app.end_audio()?;
+    app.wait_for(PLAY)?;
+    app.press(PLAY)?;
+    app.wait_for(PAUSE)
+}
+
+#[test]
+fn audio_that_cannot_play_keeps_saying_so() -> Result<(), String> {
+    const FAILED: &str = "Couldn’t play this audio file.";
+    let silent = nsh_app_fluxmail::CAPABILITIES_JSON.replace(r#""audio":true,"#, "");
+    let dir = tempdir().unwrap();
+    let mut app = preview_file_in(
+        nsh_app_fluxmail::test_root().capabilities_json(&silent),
+        dir.path(),
+        "birdsong.wav",
+        b"RIFF\x24\x00\x00\x00WAVEfmt ",
+    );
+    app.wait_for(FAILED)?;
+    app.press("role:button[Play]")?;
+    app.run_for(Duration::from_millis(500))?;
+    if !app.shows(FAILED) || app.shows("Pause") {
+        return Err("A file that cannot play must not look as if it did".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_disguised_file_asks_before_saving_and_the_save_outlives_the_message() -> Result<(), String> {
+    const PROGRAM: &[u8] = b"MZ\x90\x00\x03\x00\x00\x00";
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![
+                    bundle("Payment due", &[("invoice.pdf", PROGRAM)]),
+                    cached_message(2, "Lunch", "Soup at noon."),
+                ],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let path = output.path().join("invoice.pdf");
+    app.on_save_dialog(Some(path.clone()))?;
+    app.answer_dialogs_myself();
+    app.wait_for("id:pane-mailbox >> text:Payment due")?;
+    app.press("id:pane-mailbox >> text:Payment due")?;
+    app.wait_for("role:button[Save invoice.pdf]")?;
+    app.press("role:button[Save invoice.pdf]")?;
+    app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())?;
+    if path.exists() {
+        return Err("The file was saved before the question was answered".into());
+    }
+    app.press("id:pane-mailbox >> text:Lunch")?;
+    app.wait_for("Soup at noon.")?;
+    app.answer_dialog(DialogAnswer::Press("Save anyway".to_owned()))?;
+    app.wait_for("Saved invoice.pdf")?;
+    if std::fs::read(path).unwrap() != PROGRAM {
+        return Err("The saved file differs from the attachment".into());
+    }
+    Ok(())
 }
 
 #[test]
@@ -1794,10 +2289,10 @@ fn loading_remote_images_once_updates_the_translation_but_not_the_next_view() ->
     app.press("role:menuitem[Load once]")?;
     // A translated copy of the blocked document would still contain only
     // placeholders. The authorized document must strip the real tracking pixel.
-    app.wait_for("role:button[Stripped 1 suspected tracking pixels]")?;
+    app.wait_for("role:button[Stripped 1 suspected tracking pixel]")?;
     app.wait_for_gone("role:menuitem[Load once]", GONE)?;
     app.press("role:button[Close translation]")?;
-    app.wait_for("role:button[Stripped 1 suspected tracking pixels]")?;
+    app.wait_for("role:button[Stripped 1 suspected tracking pixel]")?;
     app.press("id:pane-mailbox >> text:Lens")?;
     app.wait_for("Clean the lens.")?;
     app.press("id:pane-mailbox >> text:Weekly chart")?;

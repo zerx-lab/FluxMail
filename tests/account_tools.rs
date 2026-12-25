@@ -7,7 +7,8 @@ use std::{path::Path, time::Duration};
 
 use fluxmail_engine::Storage;
 use fluxmail_proto::{
-    Auth, EmailAddress, Endpoint, ImapSettings, NewAccount, Security, ServerSettings,
+    Auth, EmailAddress, Endpoint, IdentityFields, ImapSettings, NewAccount, Security,
+    ServerSettings, SignaturePosition,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -140,6 +141,53 @@ fn a_signing_key_is_made_kept_and_removed() -> Outcome {
     app.on_dialog(|_| DialogAnswer::Press("Delete key".to_owned()));
     app.press("role:button[Stop signing]")?;
     app.wait_for("role:button[Start signing]")
+}
+
+#[test]
+fn choosing_the_same_identity_again_keeps_the_signing_form_and_its_guard() -> Outcome {
+    const DOMAIN: &str = "label:Domain";
+    let dir = tempdir().unwrap();
+    prepare(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let account = db.accounts().unwrap().first().unwrap().id;
+        db.insert_identity(
+            account,
+            &IdentityFields {
+                name: "News".to_owned(),
+                address: EmailAddress::parse("news@example.org").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: SignaturePosition::Below,
+            },
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path())?;
+    app.press(TOOLS)?;
+    app.wait_for("role:button[Mail signing (DKIM)]")?;
+    app.press("role:button[Mail signing (DKIM)]")?;
+    app.wait_for(DOMAIN)?;
+    app.clear(DOMAIN)?;
+    app.type_text(DOMAIN, "mail.example.org")?;
+
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press(&format!("role:button[Identity: {ADDRESS}]"))?;
+    app.press(&format!("role:menuitemradio[{ADDRESS}]"))?;
+    if !app.screen().dialogs().is_empty() {
+        return Err("choosing the same identity asked about the typed form".to_owned());
+    }
+    app.press_key("Escape")?;
+    let asked = app.screen().dialogs().len();
+    if asked != 1 {
+        return Err(format!("Escape asked {asked} times about the typed form"));
+    }
+    match app.screen().input_text(DOMAIN)? {
+        Some("mail.example.org") => Ok(()),
+        kept => Err(format!("the domain field holds {kept:?}")),
+    }
 }
 
 #[test]

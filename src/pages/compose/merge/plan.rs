@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use fluxmail_proto::{Correspondent, MergeRow};
 
-use crate::{pages::compose::csv::Table, recipient::recipient_address};
+use crate::{
+    pages::compose::csv::{Record, Table},
+    recipient::recipient_address,
+};
 
 /// Column names that hold the address, lowercase.
 const ADDRESS_HEADERS: [&str; 9] = [
@@ -37,31 +40,51 @@ impl Mapping {
             .iter()
             .map(|header| header.to_lowercase())
             .collect();
-        let named = |names: &[&str]| {
+        let named = |names: &'static [&'static str]| {
             headers
                 .iter()
-                .position(|header| names.contains(&header.as_str()))
+                .enumerate()
+                .filter(move |(_, header)| names.contains(&header.as_str()))
+                .map(|(at, _)| at)
         };
-        Self {
-            address: named(&ADDRESS_HEADERS).or_else(|| {
-                (0..headers.len()).find(|at| {
-                    table.rows.first().is_some_and(|row| {
-                        row.cells
-                            .get(*at)
-                            .is_some_and(|cell| recipient_address(cell).is_some())
-                    })
-                })
-            }),
-            name: named(&NAME_HEADERS),
-            values: placeholders
-                .into_iter()
-                .map(|name| {
+        let holds_address = |row: &Record, at: usize| {
+            row.cells
+                .get(at)
+                .is_some_and(|cell| recipient_address(cell).is_some())
+        };
+        let mut mapping = Self {
+            // "Address" may well be a street and "收件人" a name: of the
+            // columns named like one, the one with addresses in it.
+            address: named(&ADDRESS_HEADERS)
+                .find(|at| table.rows.iter().any(|row| holds_address(row, *at)))
+                .or_else(|| named(&ADDRESS_HEADERS).next())
+                .or_else(|| {
+                    let row = table.rows.first()?;
+                    (0..headers.len()).find(|at| holds_address(row, *at))
+                }),
+            name: named(&NAME_HEADERS).next(),
+            values: BTreeMap::new(),
+        };
+        mapping.fit(table, placeholders);
+        mapping
+    }
+
+    /// Asks for `placeholders` and no others: those already with a column
+    /// keep it, the rest take the column of their name.
+    pub(super) fn fit(&mut self, table: &Table, placeholders: BTreeSet<String>) {
+        self.values = placeholders
+            .into_iter()
+            .map(|name| {
+                let column = self.values.get(&name).copied().flatten().or_else(|| {
                     let wanted = name.to_lowercase();
-                    let column = headers.iter().position(|header| *header == wanted);
-                    (name, column)
-                })
-                .collect(),
-        }
+                    table
+                        .headers
+                        .iter()
+                        .position(|header| header.to_lowercase() == wanted)
+                });
+                (name, column)
+            })
+            .collect();
     }
 
     pub(super) fn complete(&self) -> bool {
@@ -142,6 +165,39 @@ mod tests {
         assert_eq!(plan.unusable, [3]);
         assert_eq!(plan.repeated, [4]);
         assert_eq!(plan.blank, [4]);
+    }
+
+    #[test]
+    fn the_address_column_is_the_one_that_holds_addresses() {
+        for text in [
+            "Name,Address,Email\nAda,12 Mill Lane,ada@example.org",
+            "Address,收件人,邮箱\n12 Mill Lane,Ada,ada@example.org",
+        ] {
+            let table = csv::parse(text).unwrap();
+            assert_eq!(Mapping::guess(&table, BTreeSet::new()).address, Some(2));
+        }
+        let table = csv::parse("收件人,邮箱\nAda,ada@example.org").unwrap();
+        assert_eq!(Mapping::guess(&table, BTreeSet::new()).address, Some(1));
+    }
+
+    #[test]
+    fn another_template_keeps_the_columns_chosen_for_shared_placeholders() {
+        let table = csv::parse("email,when,ref\nada@example.org,night,A17").unwrap();
+        let mut mapping = Mapping::guess(&table, BTreeSet::from(["shift".to_owned()]));
+        mapping.values.insert("shift".to_owned(), Some(1));
+        mapping.fit(
+            &table,
+            BTreeSet::from(["order".to_owned(), "ref".to_owned(), "shift".to_owned()]),
+        );
+        assert_eq!(
+            mapping.values,
+            BTreeMap::from([
+                ("order".to_owned(), None),
+                ("ref".to_owned(), Some(2)),
+                ("shift".to_owned(), Some(1)),
+            ])
+        );
+        assert!(!mapping.complete());
     }
 
     #[test]

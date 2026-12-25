@@ -331,14 +331,18 @@ fn open(
 
 /// One verdict for two nested layers: encrypted if either was, decrypted if
 /// every encrypted one was, signed by the outermost signature there is, and
-/// showing the innermost entity.
+/// showing the innermost entity. Where both are encrypted and one with
+/// S/MIME, that is the scheme: its usual cipher does not show that somebody
+/// changed the content, and what the message may load depends on it.
 fn merge(outer: Unprotected, inner: Unprotected) -> Unprotected {
     let encrypted = outer.security.encrypted || inner.security.encrypted;
     let opened = |security: &MessageSecurity| !security.encrypted || security.decrypted;
-    let scheme = if outer.security.encrypted || !inner.security.encrypted {
-        outer.security.scheme
-    } else {
+    let scheme = if inner.security.encrypted
+        && (!outer.security.encrypted || inner.security.scheme == CryptoScheme::Smime)
+    {
         inner.security.scheme
+    } else {
+        outer.security.scheme
     };
     Unprotected {
         security: MessageSecurity {
@@ -349,5 +353,32 @@ fn merge(outer: Unprotected, inner: Unprotected) -> Unprotected {
         },
         entity: inner.entity,
         learned: outer.learned.or(inner.learned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_engine::Unprotected;
+    use fluxmail_proto::{CryptoScheme, MessageSecurity};
+
+    #[test]
+    fn smime_encryption_shows_through_an_openpgp_layer_around_or_in_it() {
+        let layer = |scheme| Unprotected {
+            security: MessageSecurity {
+                scheme,
+                encrypted: true,
+                decrypted: true,
+                signature: None,
+            },
+            entity: Some(Vec::new()),
+            learned: None,
+        };
+        for (outer, inner) in [
+            (CryptoScheme::OpenPgp, CryptoScheme::Smime),
+            (CryptoScheme::Smime, CryptoScheme::OpenPgp),
+        ] {
+            let found = super::merge(layer(outer), layer(inner));
+            assert_eq!(found.security.scheme, CryptoScheme::Smime);
+        }
     }
 }

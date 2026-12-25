@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 use super::{Task, dialog_actions, discard_edits, form::ProxyDraft, system};
 use crate::{
     i18n::tr,
+    pages::accounts::guard::hold_settings,
     store::Store,
     ui::{self, ModalPlacement, Variant},
 };
@@ -189,16 +190,20 @@ fn editor(store: Store, row: Row, editing: Signal<Option<Row>>) -> impl IntoElem
         Some(ProxyRoute::Proxy(proxy)) => Some(proxy),
         _ => None,
     });
+    let ask = move |leave: Box<dyn FnOnce()>| {
+        task.run(discard_edits(), move |discard| {
+            if discard {
+                leave();
+            }
+        });
+    };
+    hold_settings(move || draft.changed(), ask);
     let close = move || {
         if task.busy.get_untracked() {
             return;
         }
         if untracked(|| draft.changed()) {
-            task.run(discard_edits(), move |discard| {
-                if discard {
-                    editing.set(None);
-                }
-            });
+            ask(Box::new(move || editing.set(None)));
         } else {
             editing.set(None);
         }

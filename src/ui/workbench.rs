@@ -4,11 +4,11 @@
 //! the accounts whose mail shows, light/dark toggle pill, appearance palette
 //! and settings).
 
-use std::hash::Hash;
+use std::{hash::Hash, sync::Arc};
 
 use nsh_base::{ButtonElement, button, tab, tabs, theme, title_bar};
 use nsh_core::{
-    RevealOptions,
+    AccessibilityValue, RevealOptions,
     element::{Style, StyleRefinement},
     geometry::Axis,
     prelude::*,
@@ -22,9 +22,10 @@ use super::{
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     pane::unread_value,
     provider::provider_badge,
+    theme::{primary_hover, primary_pressed},
     tokens::{
-        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_BUTTON, GROUP_INSET, HAIRLINE, RING_WIDTH,
-        TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, small_radius,
+        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, HAIRLINE,
+        RING_WIDTH, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, small_radius,
     },
     tooltip::tip,
 };
@@ -361,18 +362,34 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
         )
 }
 
+/// The bell's counts as screen readers hear them: none without a task.
+fn bell_value(active: usize, failed: usize) -> Option<AccessibilityValue> {
+    let text = match (active, failed) {
+        (0, 0) => return None,
+        (_, 0) => nsh_core::t!("tasks.bell_count", count = active),
+        _ => nsh_core::t!("tasks.bell_failed", count = active, failed = failed),
+    };
+    Some(AccessibilityValue {
+        text: Some(Arc::from(text)),
+        ..AccessibilityValue::default()
+    })
+}
+
 /// Title-bar bell trigger that opens the background task / outbox queue
-/// popover. Its tooltip stays away while `popup_open` (tracked): the
+/// popover, showing how many tasks are active and whether any of them
+/// failed. Its tooltip stays away while `popup_open` (tracked): the
 /// popover opens where the tooltip shows.
 pub(crate) fn notification_bell_trigger(
     active_count: impl Fn() -> usize + Copy + 'static,
-    has_failed: impl Fn() -> bool + Copy + 'static,
+    failed_count: impl Fn() -> usize + Copy + 'static,
     label: impl Fn() -> String + Copy + 'static,
     popup_open: impl Fn() -> bool + 'static,
 ) -> View {
+    let has_failed = move || failed_count() > 0;
     view()
         .role(AccessibilityRole::Button)
         .label(move || SharedString::from(label()))
+        .accessibility_value(move || bell_value(active_count(), failed_count()))
         .focusable(true)
         .flex_row()
         .items_center()
@@ -721,8 +738,9 @@ pub(crate) fn rail_primary(
             .justify_center()
             .rounded(move || theme().radius)
             .bg(move || theme().primary)
-            .hover(|s| s.opacity(0.9))
-            .active(|s| s.opacity(0.8))
+            .hover(|s| s.bg(primary_hover))
+            .active(|s| s.bg(primary_pressed))
+            .disabled_style(|s| s.opacity(DISABLED_OPACITY))
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
         reduce_motion(),
     )

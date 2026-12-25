@@ -373,14 +373,22 @@ fn a_burl_the_server_will_not_take_sends_the_text_and_keeps_the_one_copy() {
 #[test]
 fn a_refused_burl_takes_the_stored_copy_back_and_the_retry_stores_one() {
     let (fixture, account, smtp) = setup_burl();
+    fixture.clock.set(START);
     push_url_error(&smtp, RemoteErrorKind::Deferred);
     let (engine, events) = start(&fixture, &smtp, Http::default());
     queue(&engine, draft(account));
     failed(&events, FailureKind::Unavailable);
     // Nothing was sent, so the copy made for it is gone.
     assert!(fixture.server.uids_of("Sent").is_empty());
-    assert_eq!(phase_of_only_entry(&engine, &fixture), OutboxPhase::Ready);
+    assert_eq!(
+        phase_of_only_entry(&engine, &fixture),
+        OutboxPhase::LocalHold {
+            until: START + 61,
+            limited: 1
+        }
+    );
 
+    fixture.clock.set(START + 61);
     sync(&engine, &events, account);
     assert!(outbox(&engine).is_empty());
     assert_eq!(url_sends(&smtp), 2);
@@ -399,7 +407,7 @@ fn a_lost_burl_reply_keeps_the_stored_copy_and_the_retry_reuses_it() {
     push_url_error(&smtp, RemoteErrorKind::Unreachable);
     let (engine, events) = start(&fixture, &smtp, Http::default());
     queue(&engine, draft(account));
-    let id = failed(&events, FailureKind::Conflict);
+    let id = failed(&events, FailureKind::Unconfirmed);
     assert!(matches!(
         phase(&fixture, id),
         OutboxPhase::Staged {
@@ -431,7 +439,7 @@ fn a_stored_copy_whose_uid_was_lost_is_found_by_its_message_id() {
     push_url_error(&smtp, RemoteErrorKind::Unreachable);
     let (engine, events) = start(&fixture, &smtp, Http::default());
     queue(&engine, draft(account));
-    let id = failed(&events, FailureKind::Conflict);
+    let id = failed(&events, FailureKind::Unconfirmed);
     let OutboxPhase::Staged {
         copy:
             OutboxCopy::Imap {
@@ -491,7 +499,7 @@ fn a_held_send_is_stored_and_submitted_by_url_only_after_its_hold() {
         .execute(Command::SendWithUndo {
             draft: draft(account),
             replaces: None,
-            seconds: WINDOW,
+            seconds: WINDOW - 1,
         })
         .unwrap();
     let id = outbox(&engine).first().unwrap().id;

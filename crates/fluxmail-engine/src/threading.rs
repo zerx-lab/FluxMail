@@ -426,6 +426,7 @@ mod tests {
                 has_attachments: Some(false),
                 preview: None,
                 snoozed_until: None,
+                returned_at: None,
                 pinned: false,
                 set_aside: false,
                 muted: false,

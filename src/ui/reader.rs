@@ -28,8 +28,9 @@ use super::{
         spinner_animation, swap_in,
     },
     phone::{Bars, foot_room},
-    state::loading_state,
+    state::{loading_banner, loading_state},
     tabs::{TabsVariant, tab_item, tab_list},
+    theme::{primary_hover, primary_pressed},
     tokens::{
         DIALOG_WIDTH, DISABLED_OPACITY, ENVELOPE_AVATAR_SIZE, GROUP_BUTTON, GROUP_INSET, GUTTER,
         HAIRLINE, PANE_HEADER_HEIGHT, READING_MAX_WIDTH, RING_WIDTH, control_height, small_radius,
@@ -255,6 +256,24 @@ pub(crate) fn message(
                 .pointer_events(PointerEvents::BoxNone)
                 .child(corner),
         )
+}
+
+/// Says above the message that it is being moved or deleted. Under a phone's
+/// floating bars it floats just below them: in the flow it would start
+/// behind them.
+pub(crate) fn moving_strip() -> impl IntoElement {
+    view()
+        .when(Bars::current().is_some(), |strip| {
+            strip
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .z_index(1)
+                .pt_safe_area()
+                .bg(move || theme().background)
+        })
+        .child(loading_banner("mail.reader.moving"))
 }
 
 /// Keep the indicator in view even when a cached document spans many screens.
@@ -575,7 +594,8 @@ const ATTACHMENT_CARD_WIDTH: Points = px(248.0);
 
 /// Compact native reply input pinned to the bottom of the reading pane.
 pub(crate) fn quick_reply_bar(
-    draft: Signal<String>,
+    draft: Memo<String>,
+    on_change: impl Fn(&str) + 'static,
     on_submit: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
@@ -587,8 +607,8 @@ pub(crate) fn quick_reply_bar(
         .justify_center()
         .rounded(small_radius)
         .bg(move || theme().primary)
-        .hover(|s| s.bg(move || theme().primary.opacity(0.9)))
-        .active(|s| s.bg(move || theme().primary.opacity(0.8)))
+        .hover(|s| s.bg(primary_hover))
+        .active(|s| s.bg(primary_pressed))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .accessibility_label(move || {
             Some(SharedString::from(nsh_core::t!("mail.reader.send_reply")))
@@ -621,7 +641,7 @@ pub(crate) fn quick_reply_bar(
                     .self_stretch()
                     .value(move || draft.get())
                     .placeholder(tr("mail.reader.quick_reply"))
-                    .on_change(move |next: &str| draft.set(next.to_owned()))
+                    .on_change(on_change)
                     .on_submit(move |_: &str| on_submit())
                     .text_sm()
                     .when(!is_desktop(), |input| input.text_base())
@@ -691,8 +711,9 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
 /// content is blocked or tracking pixels were stripped: an icon in the color
 /// of the risk, and a menu that says what they are, loads them once or
 /// always for this sender, and shows the blocked source without loading
-/// anything. Red is a `suspicious` message, orange blocked tracking pixels,
-/// gray other blocked content, green nothing left to block.
+/// anything. Without `can_load`, none of the `blocked` items can ever load.
+/// Red is a `suspicious` message, orange blocked tracking pixels, gray other
+/// blocked content, green nothing left to block.
 #[expect(
     clippy::too_many_arguments,
     reason = "the mark combines the risk, blocked counts, loading state, sender capability, and three action callbacks"
@@ -700,6 +721,7 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
 pub(crate) fn remote_content_mark(
     suspicious: bool,
     blocked: u32,
+    can_load: bool,
     trackers: u32,
     hidden_images: u32,
     loading: impl Fn() -> bool + Copy + 'static,
@@ -722,31 +744,47 @@ pub(crate) fn remote_content_mark(
         };
         color.unwrap_or(theme().muted_foreground)
     };
+    let trackers_blocked = move || {
+        if trackers == 1 {
+            nsh_core::t!("mail.reader.trackers_blocked_one")
+        } else {
+            nsh_core::t!("mail.reader.trackers_blocked", count = trackers)
+        }
+    };
+    let hidden_blocked = move || {
+        if hidden_images == 1 {
+            nsh_core::t!("mail.reader.hidden_images_blocked_one")
+        } else {
+            nsh_core::t!("mail.reader.hidden_images_blocked", count = hidden_images)
+        }
+    };
     let summary = move || {
-        if blocked == 1 {
+        if blocked == 1 && !can_load {
+            nsh_core::t!("mail.reader.remote_unloadable_one")
+        } else if blocked > 1 && !can_load {
+            nsh_core::t!("mail.reader.remote_unloadable_many", count = blocked)
+        } else if blocked == 1 {
             nsh_core::t!("mail.reader.remote_blocked_one")
         } else if blocked > 1 {
             nsh_core::t!("mail.reader.remote_blocked_many", count = blocked)
         } else if trackers > 0 {
-            nsh_core::t!("mail.reader.trackers_blocked", count = trackers)
+            trackers_blocked()
         } else {
-            nsh_core::t!("mail.reader.hidden_images_blocked", count = hidden_images)
+            hidden_blocked()
         }
     };
     let description = move || {
         let mut label = summary();
         if blocked > 0 && trackers > 0 {
             label.push_str(" · ");
-            label.push_str(&nsh_core::t!(
-                "mail.reader.trackers_detected",
-                count = trackers
-            ));
+            label.push_str(&if trackers == 1 {
+                nsh_core::t!("mail.reader.trackers_detected_one")
+            } else {
+                nsh_core::t!("mail.reader.trackers_detected", count = trackers)
+            });
         } else if blocked == 0 && trackers > 0 && hidden_images > 0 {
             label.push_str(" · ");
-            label.push_str(&nsh_core::t!(
-                "mail.reader.hidden_images_blocked",
-                count = hidden_images
-            ));
+            label.push_str(&hidden_blocked());
         }
         // The color alone must not carry the warning.
         if suspicious {
@@ -811,10 +849,10 @@ pub(crate) fn remote_content_mark(
                     .text_xs()
                     .text_color(move || theme().muted_foreground),
             )
-            .child((blocked > 0).then(move || {
+            .child(can_load.then(move || {
                 menu_item(Some(Icon::Eye), once_label, on_load_once).disabled(loading)
             }))
-            .child((blocked > 0 && can_allow_sender).then(move || {
+            .child((can_load && can_allow_sender).then(move || {
                 menu_item(
                     Some(Icon::ShieldCheck),
                     tr("mail.reader.always_allow_sender"),
@@ -978,14 +1016,14 @@ pub(crate) struct AttachmentCardData {
     pub dangerous: bool,
 }
 
-/// Whether the person can choose where a file is saved. NSH 0.10 has no
+/// Whether the person can choose where a file is saved. NSH 0.11 has no
 /// save dialog on iOS and Android, and a folder picked there is the app's
 /// own copy, so nothing saved into it reaches the person.
 pub(crate) fn can_save_files() -> bool {
     !matches!(os(), Os::Ios | Os::Android)
 }
 
-/// Whether another app can open a file from here. NSH 0.10 opens no local
+/// Whether another app can open a file from here. NSH 0.11 opens no local
 /// paths on iOS, where the app's own preview is the one way in.
 pub(crate) fn can_open_files() -> bool {
     os() != Os::Ios
@@ -1448,9 +1486,10 @@ fn pager_height() -> Points {
 /// The sender's HTML. A touch screen pans a wide page inside the web view,
 /// which stays as wide as the pane. A desktop's WebKit passes both wheel axes
 /// to NSH with scrolling disabled: give just the HTML its own horizontal
-/// scroll view, not a second vertical one.
+/// scroll view, not a second vertical one. The first time the system ends
+/// the page's process the page loads again; `on_unavailable` hears the next.
 pub(crate) fn html_body(
-    html_doc: impl IntoReactive<String>,
+    html_doc: impl Fn() -> String + 'static,
     zoom: BodyZoom,
     height: Signal<f32>,
     ready: Signal<bool>,
@@ -1509,7 +1548,18 @@ pub(crate) fn html_body(
     // WebKit gives the page a trackpad's pinch itself. Other engines never
     // hear one over a page that does not scroll.
     let outside = is_desktop() && os() != Os::MacOs;
-    let document = web_view_html(html_doc, None)
+    // The view shows no page after its process ended. Only a changed source
+    // loads one again: WebKit's own reload has no address to return to.
+    let revived = signal(false);
+    let reviving = stored(false);
+    let source = move || {
+        let mut page = html_doc();
+        if revived.get() {
+            page.push_str("\n<!-- again -->");
+        }
+        page
+    };
+    let document = web_view_html(source, None)
         .test_id("reader-html")
         .element_ref(&web)
         .w(move || px(viewport.get().max(extent.get())))
@@ -1531,10 +1581,19 @@ pub(crate) fn html_body(
             web.post_message(viewport.get_untracked().to_string());
         })
         .on_message(on_message)
-        .on_process_terminated(on_unavailable)
+        .on_process_terminated(move |message: &str| {
+            if revived.get_untracked() {
+                on_unavailable(message);
+            } else {
+                reviving.replace(true);
+                revived.set(true);
+            }
+        })
         .on_unavailable(on_unavailable)
         .on_error(move |message: &str| {
-            if !ready.get_untracked() {
+            // Runs after the listener above for the same end of the process.
+            let handled = reviving.replace(false);
+            if !handled && !ready.get_untracked() {
                 on_unavailable(message);
             }
         });
@@ -1662,7 +1721,8 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
     })
 }
 
-/// Modal confirming whether to open a suspicious or cleartext HTTP link.
+/// Modal confirming whether to open a suspicious or cleartext HTTP link, or
+/// to call the number of a `tel:` link.
 pub(crate) fn link_confirm_dialog(
     url: SharedString,
     warnings: Vec<LinkWarning>,
@@ -1675,39 +1735,61 @@ pub(crate) fn link_confirm_dialog(
     let header_close = Rc::clone(&on_close);
     let cancel_close = Rc::clone(&on_close);
     let modal_close = Rc::clone(&on_close);
+    let number = url
+        .strip_prefix("tel:")
+        .map(|number| SharedString::from(number.to_owned()));
+    let (title, target, open) = if number.is_some() {
+        (
+            "mail.reader.call_title",
+            "mail.reader.call_number",
+            "mail.reader.call_confirm",
+        )
+    } else {
+        (
+            "mail.reader.link_warning_title",
+            "mail.reader.link_destination",
+            "mail.reader.link_open_anyway",
+        )
+    };
+    // An ordinary call is no danger.
+    let open_variant = if number.is_some() && warnings.is_empty() {
+        Variant::Primary
+    } else {
+        Variant::Danger
+    };
+    let shown = number.unwrap_or(url);
     let content = view()
-        .child(dialog_header(
-            tr("mail.reader.link_warning_title"),
-            move || header_close(),
-        ))
+        .child(dialog_header(tr(title), move || header_close()))
         .child(
             view()
                 .px_5()
                 .py_4()
                 .gap_3p5()
-                .child(view().gap_2().children(warnings.into_iter().map(|warning| {
-                    view()
-                        .flex_row()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            icon(Icon::ShieldAlert, IconSize::Sm)
-                                .mt_0p5()
-                                .text_color(move || theme().destructive),
-                        )
-                        .child(
-                            text(tr(warning.key()))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_sm()
-                                .text_color(move || theme().popover_foreground),
-                        )
-                })))
+                .child((!warnings.is_empty()).then(|| {
+                    view().gap_2().children(warnings.into_iter().map(|warning| {
+                        view()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                icon(Icon::ShieldAlert, IconSize::Sm)
+                                    .mt_0p5()
+                                    .text_color(move || theme().destructive),
+                            )
+                            .child(
+                                text(tr(warning.key()))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_sm()
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                    }))
+                }))
                 .child(
                     view()
                         .gap_1()
                         .child(
-                            text(tr("mail.reader.link_destination"))
+                            text(tr(target))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().muted_foreground),
@@ -1719,7 +1801,7 @@ pub(crate) fn link_confirm_dialog(
                                 .rounded(small_radius)
                                 .bg(move || theme().muted.opacity(0.5))
                                 .child(
-                                    text(url)
+                                    text(shown)
                                         .text_xs()
                                         .selectable(true)
                                         .text_color(move || theme().popover_foreground),
@@ -1750,17 +1832,12 @@ pub(crate) fn link_confirm_dialog(
                                 .on_press(move || cancel_close()),
                         )
                         .child(
-                            sized_button(
-                                Variant::Danger,
-                                ButtonSize::Sm,
-                                tr("mail.reader.link_open_anyway"),
-                            )
-                            .on_press(on_open),
+                            sized_button(open_variant, ButtonSize::Sm, tr(open)).on_press(on_open),
                         ),
                 ),
         ));
     modal(
-        tr("mail.reader.link_warning_title"),
+        tr(title),
         DIALOG_WIDTH,
         ModalPlacement::Center,
         move || modal_close(),

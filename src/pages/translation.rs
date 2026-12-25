@@ -45,43 +45,49 @@ fn translation_settings_view() -> impl IntoElement {
 
 fn provider(prefs: Preferences, extensions: Extensions) -> impl IntoElement {
     let builtin_id = ExtensionId::new(BUILTIN_GOOGLE_FREE_PROVIDER);
-    let selected = computed(move || {
-        let saved = prefs.translation();
-        extensions
-            .translator(&saved.provider)
-            .map(|provider| provider.id)
-    });
+    let selected = computed(move || ExtensionId::new(prefs.translation().provider));
+    let registered = move || extensions.translator(&selected.get().as_str()).is_some();
+    let missing = computed(move || selected.get() != builtin_id && !registered());
     view()
         .gap_3()
         .child(dynamic(move || {
             let dynamic_providers = extensions.translators();
-            let mut options = Vec::with_capacity(dynamic_providers.len() + 1);
-            let builtin_overridden = dynamic_providers.iter().any(|p| p.id == builtin_id);
-            // A missing provider uses Google directly, even if another
-            // extension has registered under Google's usual ID.
-            if !builtin_overridden || selected.get().is_none() {
+            let mut options = Vec::with_capacity(dynamic_providers.len() + 2);
+            if !dynamic_providers.iter().any(|p| p.id == builtin_id) {
                 options.push(option_label(
-                    None,
+                    builtin_id,
                     UiLabel::Key("translation.provider.google_free"),
                 ));
             }
             for ext in dynamic_providers {
-                options.push(option_label(Some(ext.id), ext.label));
+                options.push(option_label(ext.id, ext.label));
+            }
+            // The chosen one stays chosen, so nothing goes to another service
+            // before the person picks it.
+            if missing.get() {
+                let id = selected.get();
+                options.push(option_label(
+                    id,
+                    UiLabel::from(nsh_core::t!(
+                        "translation.provider.missing_option",
+                        id = id.as_str()
+                    )),
+                ));
             }
             ui::choice(
                 "translation.provider.title",
                 options,
                 move || selected.get(),
-                move |provider| {
-                    prefs.set_translation_provider(
-                        provider.unwrap_or(builtin_id).as_str().to_string(),
-                    )
-                },
+                move |provider| prefs.set_translation_provider(provider.as_str().to_string()),
             )
             .stacked()
         }))
         .child(when(
-            move || selected.get().is_none(),
+            move || missing.get(),
+            || ui::note(tr("translation.provider.missing")),
+        ))
+        .child(when(
+            move || selected.get() == builtin_id && !registered(),
             || ui::note(tr("translation.provider.hint")),
         ))
 }

@@ -7,7 +7,9 @@
 //! the keys that name the address and can encrypt; nothing is stored until
 //! the person imports a key, and an imported key is not verified.
 
-use fluxmail_proto::{CryptoScheme, EmailAddress, KeyOrigin, Keyserver, KeyserverProtocol};
+use fluxmail_proto::{
+    CryptoScheme, EmailAddress, KeyInfo, KeyOrigin, Keyserver, KeyserverProtocol,
+};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha1::{Digest, Sha1};
 
@@ -90,9 +92,9 @@ pub(super) fn lookup(shared: &Shared, address: &EmailAddress) -> Result<Vec<Foun
 }
 
 /// Stores the key `address`'s lookup finds with `fingerprint`, unverified,
-/// with the origin of the source that served it. A key the person chose
-/// (imported or generated) stays as it is; a key learned by itself is
-/// refreshed and keeps its origin.
+/// with the origin of the source that served it. A key held already keeps
+/// its origin: one learned by itself is refreshed, one the person chose
+/// (imported or generated) only renewed or revoked, see [`store`].
 pub(super) fn import(
     shared: &Shared,
     address: &EmailAddress,
@@ -114,18 +116,48 @@ pub(super) fn import(
     store(shared, found)
 }
 
-/// Stores a key a lookup found, unverified, with the origin of its source;
-/// see [`import`] for what stays as it is.
-pub(super) fn store(shared: &Shared, found: Found) -> Result<(), Error> {
+/// Stores a key a lookup found, unverified, with the origin of its source
+/// unless it is held already. A key the person chose takes only
+/// a longer validity or a revocation from it, and keeps its origin,
+/// verification and addresses.
+pub(super) fn store(shared: &Shared, mut found: Found) -> Result<(), Error> {
     let held = shared
         .lock()?
         .key_by_fingerprint(CryptoScheme::OpenPgp, &found.key.fingerprint)?;
     let origin = match held {
-        Some(held) if !held.info.origin.is_discovered() => return Ok(()),
+        Some(held) if !held.info.origin.is_discovered() => {
+            if !renews(&held.info, &found.key) {
+                return Ok(());
+            }
+            // A directory may publish the key without some of its user ids.
+            merge(&mut found.key.addresses, held.info.addresses);
+            merge(&mut found.key.names, held.info.names);
+            return super::keep_each(shared, vec![found.key], None, held.info.origin, false);
+        }
         Some(held) => held.info.origin,
         None => found.origin,
     };
     super::keep_all(shared, vec![found.key], None, origin)
+}
+
+/// Whether `found` lasts longer than the same key as `held`, or revokes it.
+fn renews(held: &KeyInfo, found: &KeyMaterial) -> bool {
+    if held.revoked {
+        return false;
+    }
+    found.revoked
+        || held
+            .expires
+            .is_some_and(|held| found.expires.is_none_or(|found| found > held))
+}
+
+/// Adds those of `held` that `found` lacks.
+fn merge(found: &mut Vec<String>, held: Vec<String>) {
+    for text in held {
+        if !found.iter().any(|known| known.eq_ignore_ascii_case(&text)) {
+            found.push(text);
+        }
+    }
 }
 
 /// Where to look for `address`, in order.

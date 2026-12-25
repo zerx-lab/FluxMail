@@ -132,7 +132,7 @@ fn theme_and_accent_choices_are_kept_across_a_restart() {
         app.press("role:radio[Violet]").unwrap();
         assert!(app.screen().selected("role:radio[Dark]").unwrap());
         assert!(app.screen().selected("role:radio[Violet]").unwrap());
-        assert!(!app.screen().selected("role:radio[Neutral]").unwrap());
+        assert!(!app.screen().selected("role:radio[Default]").unwrap());
     }
 
     let app = open(dir.path());

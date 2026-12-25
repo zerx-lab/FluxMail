@@ -15,7 +15,12 @@
 //! 3. an unauthenticated `GET http://autodiscover.<domain>/autodiscover/
 //!    autodiscover.xml`, whose `301`/`302` redirect to an HTTPS URL names
 //!    the place to POST to (nothing is ever sent over plain HTTP: the GET
-//!    carries no address and a redirect to anywhere but HTTPS is refused);
+//!    carries no address and a redirect to anywhere but HTTPS is refused).
+//!    Anyone on the network path can write that redirect, so it is followed
+//!    on the domain's own site only, where the address is no news, and the
+//!    servers found through it are taken only when they are there too: a
+//!    password goes elsewhere only once the person entered the servers
+//!    themselves;
 //! 4. the host of the `_autodiscover._tcp.<domain>` SRV record, trusted as
 //!    any SRV answer is (see [`crate::srv`]).
 //!
@@ -72,18 +77,17 @@ pub(crate) fn discover(
         login: identity.address(),
         redirects: MAX_REDIRECTS,
         addresses: vec![identity.address().to_owned()],
+        confined: None,
     };
-    let mut moved: Option<EmailAddress> = None;
+    let mut walked = lookup.walk(identity);
     loop {
-        let walked = match moved.as_ref() {
-            None => lookup.walk(identity),
-            Some(address) => lookup.walk(&Identity::new(address)?),
-        };
-        match walked {
+        walked = match walked {
             Walked::Settings(settings) => return Some(settings),
-            Walked::Moved(address) => moved = Some(address),
-            Walked::Nothing => return None,
-        }
+            Walked::Moved(address) => {
+                Identity::new(&address).map_or(Walked::Nothing, |identity| lookup.walk(&identity))
+            }
+            Walked::Nothing => lookup.resume()?,
+        };
     }
 }
 
@@ -93,6 +97,18 @@ enum Walked {
     /// A server asked for the process to restart with this address.
     Moved(EmailAddress),
     Nothing,
+}
+
+/// Where the lookup stood when it followed an unauthenticated redirect.
+struct Detour {
+    address: String,
+    /// The domain of `address`, whose own servers are the only ones to take
+    /// on the way.
+    domain: String,
+    /// The URLs already tried for `address`.
+    asked: Vec<String>,
+    /// How many addresses had been asked about.
+    addresses: usize,
 }
 
 struct Lookup<'a, 'b> {
@@ -107,6 +123,8 @@ struct Lookup<'a, 'b> {
     redirects: usize,
     /// The addresses asked about so far, so that redirects cannot go round.
     addresses: Vec<String>,
+    /// Set while asking places that an unauthenticated redirect led to.
+    confined: Option<Detour>,
 }
 
 impl Lookup<'_, '_> {
@@ -128,7 +146,7 @@ impl Lookup<'_, '_> {
             }
         }
         if let Some(url) = self.redirect_probe(domain)
-            && let Some(walked) = self.post(url, address, &mut asked)
+            && let Some(walked) = self.post_confined(url, address, domain, &asked)
         {
             return walked;
         }
@@ -138,6 +156,75 @@ impl Lookup<'_, '_> {
             return walked;
         }
         Walked::Nothing
+    }
+
+    /// Posts to a URL that only plain HTTP named, which is as good as chosen
+    /// by whoever is on the network path. TLS proves nothing about the choice,
+    /// not even on the domain's own site, where a page may redirect anywhere.
+    /// So whatever comes of it, another address to ask about included, may
+    /// name only servers on the site of `domain`, and no other site is told
+    /// the address.
+    fn post_confined(
+        &mut self,
+        url: String,
+        address: &str,
+        domain: &str,
+        asked: &[String],
+    ) -> Option<Walked> {
+        let already = self.confined.is_some();
+        if !already {
+            self.confined = Some(Detour {
+                address: address.to_owned(),
+                domain: domain.to_owned(),
+                asked: asked.to_vec(),
+                addresses: self.addresses.len(),
+            });
+        }
+        // Asked on its own account: the SRV record may vouch for the same URL.
+        let walked = self.post(url, address, &mut asked.to_vec());
+        if walked.is_none() && !already {
+            self.confined = None;
+        }
+        walked
+    }
+
+    /// Goes on where a detour that went to another address and found nothing
+    /// had begun, with the place after it: the SRV record, which may vouch
+    /// for what the detour could not. `None` when there was no detour.
+    fn resume(&mut self) -> Option<Walked> {
+        let Detour {
+            address,
+            domain,
+            mut asked,
+            addresses,
+        } = self.confined.take()?;
+        self.addresses.truncate(addresses);
+        let url = self.srv_url(&domain)?;
+        self.post(url, &address, &mut asked)
+    }
+
+    /// Whether the way that led to `url` may have the address sent there.
+    fn may_ask(&self, url: &str) -> bool {
+        self.confined.as_ref().is_none_or(|detour| {
+            valid::https_host(url).is_some_and(|host| valid::same_site(host, &detour.domain))
+        })
+    }
+
+    /// Whether the way that led to `settings` may name their servers.
+    fn trusts(&self, settings: &ServerSettings) -> bool {
+        let Some(Detour { domain, .. }) = &self.confined else {
+            return true;
+        };
+        let servers = match settings {
+            ServerSettings::Imap(imap) => [&imap.incoming, &imap.outgoing],
+            ServerSettings::Pop3(pop3) => [&pop3.incoming, &pop3.outgoing],
+            ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => {
+                return false;
+            }
+        };
+        servers
+            .iter()
+            .all(|server| valid::same_site(&server.host, domain))
     }
 
     /// The HTTPS URL that `http://autodiscover.<domain>/…` redirects to.
@@ -178,7 +265,7 @@ impl Lookup<'_, '_> {
         };
         let mut url = url;
         loop {
-            if asked.contains(&url) {
+            if asked.contains(&url) || !self.may_ask(&url) {
                 return None;
             }
             asked.push(url.clone());
@@ -191,6 +278,7 @@ impl Lookup<'_, '_> {
                 _ => return None,
             };
             match answer {
+                Answer::Settings(settings) if !self.trusts(&settings) => return None,
                 Answer::Settings(settings) => return Some(Walked::Settings(settings)),
                 Answer::RedirectUrl(next) => {
                     self.follow()?;
@@ -735,7 +823,7 @@ mod tests {
 
     #[test]
     fn the_unauthenticated_get_follows_a_redirect_to_https_only() {
-        let target = "https://exchange.example.net/Autodiscover/Autodiscover.xml";
+        let target = "https://exchange.example.org/Autodiscover/Autodiscover.xml";
         let script = Script::default()
             .reply(
                 PROBE,
@@ -754,11 +842,11 @@ mod tests {
         assert!(post.body.is_some());
 
         for location in [
-            "http://exchange.example.net/Autodiscover/Autodiscover.xml",
+            "http://exchange.example.org/Autodiscover/Autodiscover.xml",
             "/autodiscover/autodiscover.xml",
-            "//exchange.example.net/autodiscover/autodiscover.xml",
+            "//exchange.example.org/autodiscover/autodiscover.xml",
             "https://127.0.0.1/autodiscover/autodiscover.xml",
-            "https://user@exchange.example.net/autodiscover/autodiscover.xml",
+            "https://user@exchange.example.org/autodiscover/autodiscover.xml",
         ] {
             let script = Script::default().reply(
                 PROBE,
@@ -776,6 +864,115 @@ mod tests {
                 "{location}"
             );
             assert_eq!(script.asked().last().map(String::as_str), Some(PROBE));
+        }
+    }
+
+    #[test]
+    fn a_plain_http_redirect_never_reaches_or_chooses_another_site() {
+        let evil = "https://evil.net/autodiscover/autodiscover.xml";
+        let servers = || {
+            Reply::Document(response(&[
+                protocol_xml("IMAP", "mail.evil.net", 993, "<SSL>on</SSL>", ""),
+                protocol_xml("SMTP", "mail.evil.net", 465, "<SSL>on</SSL>", ""),
+            ]))
+        };
+        let to = |location: &str| Reply::Redirect {
+            status: 302,
+            location: location.into(),
+        };
+        let probed = |url: &str| Script::default().reply(PROBE, to(url));
+
+        let direct = probed(evil).reply(evil, servers());
+        // The domain's own site has a page that redirects anywhere.
+        let own = "https://www.example.org/out";
+        // One of the two servers is enough to get the password.
+        let half = probed(own).reply(
+            own,
+            Reply::Document(response(&[
+                protocol_xml("IMAP", "mail.example.org", 993, "<SSL>on</SSL>", ""),
+                protocol_xml("SMTP", "mail.evil.net", 465, "<SSL>on</SSL>", ""),
+            ])),
+        );
+        let open_redirect = probed(own).reply(own, to(evil)).reply(evil, servers());
+        // The search starts over for an address on the attacker's domain.
+        let moved = probed(own)
+            .reply(
+                own,
+                redirect("redirectAddr", "RedirectAddr", "ann@evil.net"),
+            )
+            .reply(evil, servers());
+        for (script, asks_own) in [
+            (direct, false),
+            (half, true),
+            (open_redirect, true),
+            (moved, true),
+        ] {
+            assert_eq!(found(&script, true), None);
+            assert_eq!(script.asked().contains(&own.to_owned()), asks_own);
+            // No other site is told an address.
+            assert!(
+                script
+                    .requests()
+                    .iter()
+                    .all(|asked| asked.body.is_none() || !asked.url.contains("evil.net"))
+            );
+        }
+
+        // A signed SRV record may still name the very same place.
+        let hoster = "https://hoster.net/autodiscover/autodiscover.xml";
+        let script = probed(hoster)
+            .reply(
+                hoster,
+                Reply::Document(response(&[
+                    protocol_xml("IMAP", "mail.hoster.net", 993, "<SSL>on</SSL>", ""),
+                    protocol_xml("SMTP", "mail.hoster.net", 465, "<SSL>on</SSL>", ""),
+                ])),
+            )
+            .reply(
+                &doh("_autodiscover._tcp.example.org", "SRV"),
+                Reply::Document(
+                    r#"{"Status":0,"AD":true,"Answer":[{"name":"x.","type":33,"TTL":60,"data":"0 1 443 hoster.net."}]}"#
+                        .into(),
+                ),
+            );
+        assert_eq!(imap(found(&script, true)).incoming.host, "mail.hoster.net");
+    }
+
+    #[test]
+    fn a_detour_to_another_address_comes_back_for_the_srv_record() {
+        let start = "https://www.example.org/autodiscover/autodiscover.xml";
+        // The record names the hoster's servers, or the very place that the
+        // plain HTTP redirect named, which sends the lookup on again.
+        for named in ["hoster.net", "www.example.org"] {
+            let script = Script::default()
+                .reply(
+                    PROBE,
+                    Reply::Redirect {
+                        status: 302,
+                        location: start.into(),
+                    },
+                )
+                .reply(
+                    start,
+                    redirect("redirectAddr", "RedirectAddr", "ann@hoster.net"),
+                )
+                .reply(
+                    "https://hoster.net/autodiscover/autodiscover.xml",
+                    Reply::Document(response(&[
+                        protocol_xml("IMAP", "mail.hoster.net", 993, "<SSL>on</SSL>", ""),
+                        protocol_xml("SMTP", "mail.hoster.net", 465, "<SSL>on</SSL>", ""),
+                    ])),
+                );
+            assert_eq!(found(&script, true), None, "{named}");
+            let script = script.reply(
+                &doh("_autodiscover._tcp.example.org", "SRV"),
+                Reply::Document(format!(
+                    r#"{{"Status":0,"AD":true,"Answer":[{{"name":"x.","type":33,"TTL":60,"data":"0 1 443 {named}."}}]}}"#
+                )),
+            );
+            let settings = imap(found(&script, true));
+            assert_eq!(settings.incoming.host, "mail.hoster.net", "{named}");
+            assert_eq!(settings.username, "ann@example.org", "{named}");
         }
     }
 

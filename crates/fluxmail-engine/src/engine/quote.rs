@@ -7,8 +7,8 @@
 //! sent.
 
 use fluxmail_proto::{
-    Attachment, AttachmentContent, Correspondent, Draft, MessageSummary, NewAttachment, QuoteKind,
-    QuoteRequest,
+    Attachment, AttachmentContent, Correspondent, Draft, Identity, MessageSummary, NewAttachment,
+    QuoteKind, QuoteRequest,
 };
 
 use super::Engine;
@@ -16,6 +16,7 @@ use super::outgoing::{
     addressed_identity, choose_identity, configured, html_signature, text_signature,
 };
 use crate::compose::quote::{self, Original};
+use crate::compose::same_address;
 use crate::sanitize::{self, Remote};
 use crate::{Error, parse};
 
@@ -23,6 +24,8 @@ impl Engine {
     /// A draft that answers or forwards the message as `request` asks.
     pub(super) fn quoted_draft(&self, request: &QuoteRequest) -> Result<Draft, Error> {
         let message = request.message;
+        let body = self.message_body(message)?;
+        let replies = matches!(request.kind, QuoteKind::Reply | QuoteKind::ReplyAll);
         let (summary, account, identity, own, (text_signature, html_signature, position)) = {
             let mut storage = self.shared.lock()?;
             let summary = storage
@@ -31,20 +34,31 @@ impl Engine {
                 .next()
                 .ok_or(Error::MessageNotFound(message))?;
             let account = configured(&*storage, summary.account)?;
+            let identities = storage.identities(Some(account.id))?;
+            let mut own: Vec<String> = identities
+                .iter()
+                .map(|identity| identity.address.as_str().to_lowercase())
+                .collect();
+            own.push(account.address.as_str().to_lowercase());
             let identity = if request.identity.is_some() {
                 choose_identity(&mut storage, &account, request.identity)?
             } else {
-                match addressed_identity(&storage, account.id, &summary)? {
+                // A follow-up to the account's own message goes out as the
+                // address that sent it.
+                let sent_as = if replies && answers_recipients(&summary, &body.reply_to, &own) {
+                    writer(identities, summary.from.as_ref())
+                } else {
+                    None
+                };
+                let known = match sent_as {
+                    Some(identity) => Some(identity),
+                    None => addressed_identity(&storage, account.id, &summary)?,
+                };
+                match known {
                     Some(identity) => identity,
                     None => choose_identity(&mut storage, &account, None)?,
                 }
             };
-            let mut own: Vec<String> = storage
-                .identities(Some(account.id))?
-                .into_iter()
-                .map(|identity| identity.address.as_str().to_lowercase())
-                .collect();
-            own.push(account.address.as_str().to_lowercase());
             let override_identity = request
                 .signature_identity
                 .filter(|id| *id != identity.id)
@@ -58,7 +72,6 @@ impl Engine {
             );
             (summary, account, identity, own, signature)
         };
-        let body = self.message_body(message)?;
 
         let style = &request.style;
         let original = Original {
@@ -142,7 +155,7 @@ impl Engine {
                         position,
                     )),
                     Some(html),
-                    carried(message, body.attachments.iter()),
+                    carried(message, body.attachments.iter().chain(&body.calendars)),
                     None,
                     Some(message),
                 )
@@ -190,30 +203,52 @@ impl Engine {
     }
 }
 
+fn is_own(own: &[String], person: &Correspondent) -> bool {
+    own.iter()
+        .any(|address| same_address(address, &person.address))
+}
+
+/// Whether an answer goes to the people the message went to: the account
+/// sent it to others, and its `Reply-To` says where they answer, not where
+/// the account does. A message only to the account itself is what a web form
+/// sends, whose `Reply-To` names the visitor.
+fn answers_recipients(
+    summary: &MessageSummary,
+    reply_to: &[Correspondent],
+    own: &[String],
+) -> bool {
+    summary.from.as_ref().is_some_and(|from| is_own(own, from))
+        && (reply_to.is_empty()
+            || summary
+                .to
+                .iter()
+                .chain(&summary.cc)
+                .any(|person| !is_own(own, person)))
+}
+
+/// The identity that wrote a message `from` someone. Two may share an
+/// address: the name tells them apart, else the default is taken.
+fn writer(identities: Vec<Identity>, from: Option<&Correspondent>) -> Option<Identity> {
+    let from = from?;
+    let name = from.name.as_deref().unwrap_or("");
+    identities
+        .into_iter()
+        .filter(|identity| same_address(identity.address.as_str(), &from.address))
+        .min_by_key(|identity| (identity.name != name, !identity.is_default))
+}
+
 /// The people an answer goes to (`to`) and, for everyone, the others the
 /// message went to (`cc`), none of them the account itself. An answer
-/// goes to the `Reply-To` addresses, else the sender. One to a message the
-/// account sent to others goes to them: its `Reply-To` says where they
-/// answer, not where the account does. A message only to the account itself
-/// is what a web form sends, whose `Reply-To` names the visitor.
+/// goes to the `Reply-To` addresses, else the sender, or to those the
+/// account sent the message to (see [`answers_recipients`]).
 fn recipients(
     everyone: bool,
     summary: &MessageSummary,
     reply_to: &[Correspondent],
     own: &[String],
 ) -> (Vec<Correspondent>, Vec<Correspondent>) {
-    let is_own = |person: &Correspondent| {
-        own.iter()
-            .any(|address| address.eq_ignore_ascii_case(person.address.trim()))
-    };
-    let sent_by_account = summary.from.as_ref().is_some_and(is_own);
-    let sent_to_others = sent_by_account
-        && summary
-            .to
-            .iter()
-            .chain(&summary.cc)
-            .any(|person| !is_own(person));
-    let to_recipients = sent_to_others || (sent_by_account && reply_to.is_empty());
+    let is_own = |person: &Correspondent| is_own(own, person);
+    let to_recipients = answers_recipients(summary, reply_to, own);
     let mut to: Vec<Correspondent> = if to_recipients {
         summary.to.clone()
     } else if !reply_to.is_empty() {

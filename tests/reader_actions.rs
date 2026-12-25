@@ -17,7 +17,7 @@ use nsh_core::{
     platform::{Idiom, Os},
     prelude::px,
 };
-use nsh_engine::{Clock, EngineConfig};
+use nsh_engine::{CacheLocation, CacheOptions, Clock, EngineConfig};
 use nsh_testing::Headless;
 use tempfile::tempdir;
 
@@ -53,6 +53,7 @@ fn android(data_dir: &Path, width: f32, height: f32) -> Headless {
         ..EngineConfig::new(nsh_app_fluxmail::test_root())
     };
     config.data_dir = Some(data_dir.to_owned());
+    config.cache = CacheOptions::at(CacheLocation::Dir(data_dir.join("cache")));
     config.environment.os = Os::Android;
     Headless::start(config).unwrap()
 }
@@ -167,7 +168,7 @@ fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     let dir = tempdir().unwrap();
     seed_files(dir.path());
     let mut app = android(dir.path(), 390.0, 844.0);
-    app.on_pick_paths(Vec::new()).unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
     app.wait_for(FILES).unwrap();
     app.press(FILES).unwrap();
     app.wait_for(PREVIEW).unwrap();
@@ -178,8 +179,13 @@ fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     app.wait_for(OPEN).unwrap();
     assert_eq!(app.screen().count(SAVE_AS).unwrap(), 0);
     app.press(OPEN).unwrap();
-    app.wait_until("the file handed to another app", GONE, |screen| {
-        matches!(screen.file_requests(), [FileRequest::OpenPath(_)])
+    // The system's temporary folder is closed to apps before Android 13.
+    let cache = dir.path().join("cache");
+    app.wait_until("the file in the app's cache", GONE, |screen| {
+        matches!(
+            screen.file_requests(),
+            [FileRequest::OpenPath(path)] if Path::new(path).starts_with(&cache)
+        )
     })
     .unwrap();
     app.press(CLOSE).unwrap();
@@ -380,6 +386,7 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     const LEFT: &str = "role:button[Scroll message left]";
     const RIGHT: &str = "role:button[Scroll message right]";
     const DRAFT: &str = "label:Quick reply…";
+    const PLAIN: &str = "id:pane-reader >> text:/Visible at sunset/";
     let dir = tempdir().unwrap();
     seed(
         dir.path(),
@@ -478,25 +485,74 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     let next = bounds(&app, HTML);
     assert!(app.screen().enabled(RIGHT).unwrap());
     assert!(next.left() < narrow.left() && next.left() + narrow.size.width > narrow.left());
-    app.engine().control().dispatch_event(
-        web,
-        EventKind::Error,
-        EventPayload::Map(vec![
-            (
-                "code",
-                PayloadValue::Str("ERR_NSH_WEBVIEW_TERMINATED".into()),
-            ),
-            ("message", PayloadValue::Str("Process ended".into())),
-        ]),
-    );
-    app.wait_for("id:pane-reader >> text:/Visible at sunset/")
-        .unwrap();
+    let end_process = |app: &Headless| {
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Error,
+            EventPayload::Map(vec![
+                (
+                    "code",
+                    PayloadValue::Str("ERR_NSH_WEBVIEW_TERMINATED".into()),
+                ),
+                ("message", PayloadValue::Str("Process ended".into())),
+            ]),
+        );
+    };
+    // The system may take the page's process once: the HTML loads again.
+    end_process(&app);
+    app.settle();
+    assert_eq!(app.screen().id(HTML).unwrap(), web);
+    assert!(!app.screen().matches(PLAIN).unwrap());
+    // Ended again, it gives way to the plain text.
+    end_process(&app);
+    app.wait_for(PLAIN).unwrap();
     assert!(!app.screen().matches(HTML).unwrap());
     assert!(!app.screen().matches(RIGHT).unwrap());
     assert_eq!(
         app.screen().input_text(DRAFT).unwrap(),
         Some("Meet at the observatory")
     );
+}
+
+#[test]
+fn reply_all_shows_when_a_list_is_the_only_recipient() {
+    const REPLY: &str = "role:button[Reply…]";
+    const REPLY_ALL: &str = "role:button[Reply all…]";
+    let person = |address: &str| Correspondent {
+        name: None,
+        address: address.to_owned(),
+    };
+    let dir = tempdir().unwrap();
+    let text = |body: &str| format!("Content-Type: text/plain\r\n\r\n{body}");
+    seed(
+        dir.path(),
+        false,
+        vec![
+            NewMessage {
+                to: vec![person("team@example.org")],
+                ..message(2, "Team plan", &text("For the whole team."))
+            },
+            NewMessage {
+                to: vec![person(EDITOR_ADDRESS)],
+                ..message(1, "Own note", &text("Only for Ada."))
+            },
+        ],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for("For the whole team.").unwrap();
+    app.wait_for(REPLY_ALL).unwrap();
+    app.press("id:pane-mailbox >> text:Own note").unwrap();
+    app.wait_for("id:pane-reader >> role:header[Own note]")
+        .unwrap();
+    app.wait_for_gone(REPLY_ALL, GONE).unwrap();
+    app.wait_for(REPLY).unwrap();
+    drop(app);
+
+    let mut app = android(dir.path(), 390.0, 844.0);
+    app.wait_for("Team plan").unwrap();
+    app.press("Team plan").unwrap();
+    app.wait_for("For the whole team.").unwrap();
+    app.wait_for(REPLY_ALL).unwrap();
 }
 
 #[test]

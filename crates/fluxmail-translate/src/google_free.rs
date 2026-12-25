@@ -404,11 +404,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // The head and the body may come in separate reads.
+            let expected = "q=Hello%20world&q=View%20details";
+            let mut raw = String::new();
             let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap();
-            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            while !raw.contains(expected) {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "the request ended early: {raw}");
+                raw.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
             assert!(raw.starts_with("POST /translate_a/t?client=gtx&sl=auto&tl=zh%2DCN"));
-            assert!(raw.contains("q=Hello%20world&q=View%20details"));
             let body = r#"[["你好世界","en"],["查看详情","en"]]"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

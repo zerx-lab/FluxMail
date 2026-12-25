@@ -144,7 +144,7 @@ pub(super) fn recipient_picker(
     })));
     let reviewing = signal(false);
     let changed = signal(false);
-    let used = computed(move || recipients.existing(field, true));
+    let used = computed(move || recipients.entered(field));
     effect(move || {
         let revision = store.contacts_revision();
         if selected.with_untracked(|selection| selection.revision != revision) {

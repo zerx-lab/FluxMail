@@ -24,10 +24,14 @@ mod compose;
 mod compose_tests;
 mod contact_tools;
 mod contacts;
+#[cfg(test)]
+mod event_tests;
 pub(crate) mod folders;
 mod gmail;
 pub(crate) mod identities;
 mod keys;
+#[cfg(test)]
+mod list_view_tests;
 mod mail;
 mod mail_alerts;
 mod message;
@@ -45,16 +49,17 @@ mod rules;
 mod saved_searches;
 pub(crate) mod security;
 #[cfg(test)]
-mod security_tests;
+pub(crate) mod security_tests;
 mod server_settings;
 #[cfg(test)]
 mod sign_in_tests;
 mod tags;
 mod threads;
 mod transfer;
+mod translate;
 pub(crate) mod triage;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 
@@ -75,22 +80,25 @@ pub(crate) use account_tools::{
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
-pub(crate) use compose::{ComposeSender, Submission, next_compose_id, reserve_compose_ids};
-pub(crate) use contact_tools::can_join_group;
+pub(crate) use compose::{
+    ComposeSender, Submission, next_compose_id, quote_offset_minutes, reserve_compose_ids,
+};
+pub(crate) use contact_tools::{can_join_group, fits_group};
 pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd, SignInMethod, SignInStep};
 pub(crate) use mail::text_search;
 pub(crate) use mail_alerts::{
     IncomingMailAlert, IslandPhase, MailAlerts, dynamic_island_supported, try_use_mail_alerts,
 };
-pub(crate) use message::{Message, failure as describe, outbox_failure};
+pub(crate) use message::{Message, failure as describe, outbox_failure, outbox_reason};
 pub(crate) use network::{CertificateCheck, Server};
 pub(crate) use notifications::{
     MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown,
 };
 pub(crate) use preferences::{
-    Blur, CloseAction, Glass, InboxLayout, Language, MailNotificationMode, Palette, Preferences,
-    SwipeAction, Swipes, ThemeMode, TranslationTarget, use_preferences,
+    Blur, CalendarLook, CalendarPeriod, CloseAction, Glass, InboxLayout, Language,
+    MailNotificationMode, Palette, Preferences, SwipeAction, Swipes, ThemeMode, TranslationTarget,
+    use_preferences,
 };
 pub(crate) use residency::{Residency, try_use_residency};
 pub(crate) use transfer::{
@@ -132,6 +140,11 @@ type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
 type EventListener = Rc<dyn Fn(&Event)>;
 
 const BODY_CACHE_CAPACITY: usize = 64;
+
+/// How long the mail must stay as it is before views read a burst of
+/// changes, and how many such pauses they wait for at most.
+const MAIL_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+const MAIL_PAUSES: u32 = 10;
 
 type BodyResult = Result<Option<Rc<MessageBody>>, Message>;
 
@@ -192,6 +205,11 @@ impl BodyCache {
 
     fn clear(&mut self) {
         self.pending.clear();
+        self.forget_read();
+    }
+
+    /// Drops what was read, but lets the reads under way finish.
+    fn forget_read(&mut self) {
         self.prefetch_queue.clear();
         self.entries.clear();
         self.heights.clear();
@@ -221,17 +239,26 @@ pub(crate) struct Store {
     accounts: Signal<Vec<Account>>,
     mailboxes: Signal<Vec<Mailbox>>,
     sync: Signal<Vec<AccountSync>>,
+    /// The accounts that completed a sync since the app opened.
+    synced: Signal<HashSet<AccountId>>,
     outbox: Signal<Vec<OutboxItem>>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
     session_drafts: Stored<compose::SessionDrafts>,
+    /// Unsent quick-reply text by message. Every reader of a message edits
+    /// the same text, which outlives the pane or tab it was typed in.
+    quick_replies: Signal<HashMap<MessageId, String>>,
     recent_tasks: Signal<Vec<TaskRecord>>,
     next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
+    /// While a burst of mail changes lasts, how many came since its first.
+    mail_burst: Stored<Option<u32>>,
     attachment_revision: Signal<u64>,
     attachment_saves: attachments::AttachmentSaves,
     contacts_revision: Signal<u64>,
     calendar_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
+    /// Whether the last save of `contact_prefs` failed.
+    contact_prefs_unsaved: Stored<bool>,
     /// The brand logos sender domains earned, by domain.
     sender_logos: Signal<HashMap<String, nsh_core::element::ImageSrc>>,
     /// The website icons of sender domains, by domain.
@@ -247,7 +274,6 @@ pub(crate) struct Store {
     reply_reminders: Signal<Vec<ReplyReminder>>,
     triage: triage::Triage,
     transfers: transfer::Transfers,
-    pending_tag_messages: Signal<Vec<MessageId>>,
     new_tag_memberships: Signal<Vec<(String, Vec<MessageId>)>>,
     body_cache: Stored<BodyCache>,
     backend: Stored<Option<SharedBackend>>,
@@ -258,6 +284,8 @@ pub(crate) struct Store {
     gmail_requests: Stored<Sender<gmail::Request>>,
     /// The addresses of cancelled setups whose account may still be listed.
     cancelled_setups: Stored<Vec<EmailAddress>>,
+    /// The accounts whose removal is being asked about or carried out.
+    removals: Stored<Vec<AccountId>>,
     /// The first account while it is still signing in: the welcome keeps
     /// its form until the account has servers.
     first_setup: Signal<Option<EmailAddress>>,
@@ -304,17 +332,21 @@ impl Store {
             accounts: signal(Vec::new()),
             mailboxes: signal(Vec::new()),
             sync: signal(Vec::new()),
+            synced: signal(HashSet::new()),
             outbox: signal(Vec::new()),
             known_outbox: stored(HashMap::new()),
             session_drafts: stored(HashMap::new()),
+            quick_replies: signal(HashMap::new()),
             recent_tasks: signal(Vec::new()),
             next_task_id: stored(1),
             mail_revision: signal(0),
+            mail_burst: stored(None),
             attachment_revision: signal(0),
             attachment_saves: attachments::AttachmentSaves::new(),
             contacts_revision: signal(0),
             calendar_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
+            contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
             site_icons: signal(HashMap::new()),
             icon_requests: stored(avatars::IconRequests::default()),
@@ -326,13 +358,13 @@ impl Store {
             reply_reminders: signal(Vec::new()),
             triage: triage::Triage::new(),
             transfers: transfer::Transfers::new(),
-            pending_tag_messages: signal(Vec::new()),
             new_tag_memberships: signal(Vec::new()),
             body_cache: stored(BodyCache::default()),
             backend: stored(None),
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
             cancelled_setups: stored(Vec::new()),
+            removals: stored(Vec::new()),
             first_setup: signal(None),
             next_listener_id: stored(1),
             event_listeners: stored(Vec::new()),
@@ -368,14 +400,14 @@ impl Store {
         self.outbox.with(Vec::len) + self.refused_operations()
     }
 
-    /// Whether any task in the outbox or any queued change has failed
-    /// (tracked).
-    pub(crate) fn has_failed_tasks(self) -> bool {
-        self.refused_operations() > 0
-            || self.outbox.with(|items| {
+    /// How many of [`Self::active_task_count`] have failed (tracked).
+    pub(crate) fn failed_task_count(self) -> usize {
+        self.refused_operations()
+            + self.outbox.with(|items| {
                 items
                     .iter()
-                    .any(|item| matches!(item.state, OutboxState::Failed(_)))
+                    .filter(|item| matches!(item.state, OutboxState::Failed(_)))
+                    .count()
             })
     }
 
@@ -418,12 +450,13 @@ impl Store {
         });
     }
 
+    /// Says that something the person did failed.
     pub(crate) fn report(self, title: &'static str, message: Message) {
-        self.notifications.push(title, None, message);
+        self.notifications.answer(title, None, message);
     }
 
     pub(crate) fn report_for(self, title: &'static str, subject: SharedString, message: Message) {
-        self.notifications.push(title, Some(subject), message);
+        self.notifications.answer(title, Some(subject), message);
     }
 
     fn account_address(self, id: AccountId) -> Option<SharedString> {
@@ -632,7 +665,7 @@ impl Store {
         batch(|| {
             self.sender_logos.set(avatars::logo_map(&logos));
             self.reset_icons(&icons);
-            self.forget_photos();
+            self.refresh_photos();
             self.mailboxes.set(mailboxes);
             self.sync_failures.with(|known| {
                 known.retain(|account, _| sync.iter().any(|state| state.account == *account))
@@ -640,6 +673,13 @@ impl Store {
             for state in &sync {
                 self.report_sync_failure(state);
             }
+            self.synced.update(|synced| {
+                synced.extend(
+                    sync.iter()
+                        .filter(|state| state.state == SyncState::Idle)
+                        .map(|state| state.account),
+                );
+            });
             self.sync.set(sync);
             self.update_outbox(outbox);
             self.tags.set(tags);
@@ -686,6 +726,16 @@ impl Store {
                 {
                     self.first_setup.set(None);
                 }
+                // Another server's folders are yet to be read.
+                if self.accounts.with(|accounts| {
+                    accounts
+                        .iter()
+                        .any(|known| known.id == account.id && known.settings != account.settings)
+                }) {
+                    self.synced.update(|synced| {
+                        synced.remove(&account.id);
+                    });
+                }
                 self.accounts.update(|accounts| {
                     match accounts.iter_mut().find(|known| known.id == account.id) {
                         Some(known) => *known = account,
@@ -694,7 +744,10 @@ impl Store {
                 });
             }),
             Event::AccountRemoved { id } => batch(|| {
-                self.body_cache.with(BodyCache::clear);
+                // A message of another account can be loading: the engine
+                // answers for those that went with this one.
+                self.body_cache.with(BodyCache::forget_read);
+                self.drop_reminders(|reminder| reminder.account == id);
                 if self.first_setup.with(|pending| {
                     self.accounts.with(|accounts| {
                         accounts.iter().any(|account| {
@@ -710,6 +763,9 @@ impl Store {
                     .update(|folders| folders.retain(|folder| folder.account != id));
                 self.sync
                     .update(|states| states.retain(|sync| sync.account != id));
+                self.synced.update(|synced| {
+                    synced.remove(&id);
+                });
                 self.sync_failures.with(|known| known.remove(&id));
                 self.notifications.clear_sync(id);
                 self.pending_failures.with(|known| known.remove(&id));
@@ -729,6 +785,7 @@ impl Store {
             Event::MessagesUpserted(_) => self.mail_changed(),
             Event::MessagesRemoved { ids, .. } => {
                 self.drafts_removed(&ids);
+                self.drop_reminders(|reminder| ids.contains(&reminder.message));
                 self.body_cache.with(|cache| {
                     for id in ids {
                         cache.remove(id);
@@ -738,6 +795,11 @@ impl Store {
             }
             Event::SyncStateChanged(state) => batch(|| {
                 self.report_sync_failure(&state);
+                if state.state == SyncState::Idle {
+                    self.synced.update(|synced| {
+                        synced.insert(state.account);
+                    });
+                }
                 self.sync.update(|known| {
                     if let Some(previous) =
                         known.iter_mut().find(|sync| sync.account == state.account)
@@ -783,7 +845,7 @@ impl Store {
                 self.record_task_outcome(id, TaskOutcome::Canceled);
             }
             Event::ContactsChanged => batch(|| {
-                self.forget_photos();
+                self.refresh_photos();
                 self.contacts_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
             }),
@@ -794,11 +856,12 @@ impl Store {
             Event::CalendarReminder {
                 event,
                 occurrence,
-                minutes_before,
+                start,
+                all_day,
                 summary,
                 location,
                 ..
-            } => self.calendar_reminder(event, occurrence, minutes_before, summary, location),
+            } => self.calendar_reminder(event, occurrence, start, all_day, summary, location),
             Event::SenderLogoChanged { domain, logo } => self.set_logo(domain, logo.as_ref()),
             Event::SiteIconChanged { domain, icon } => self.set_icon(domain, icon.as_ref()),
             // Process completion in the ordered event stream, before a new
@@ -820,6 +883,7 @@ impl Store {
             | Event::DeviceCodeIssued { .. }
             | Event::SieveScriptsChanged { .. }
             | Event::JunkFilterChanged(_)
+            | Event::MessageMovesUndone(_)
             | Event::RulesChanged { .. }
             | Event::VacationChanged { .. }
             | Event::SieveWarnings { .. }
@@ -852,6 +916,7 @@ impl Store {
             Event::RetentionChanged(policies) => self.retention_changed(policies),
             Event::BackupRestored(report) => self.backup_restored(report),
             Event::MailImported(report) => self.mail_imported(report),
+            Event::ContactsImported(report) => self.contacts_imported(report),
             Event::TemplatesChanged(_) | Event::NewMailSettingsChanged(_) => {}
             Event::SenderPoliciesChanged(policies) => self.triage.set_policies(policies),
             Event::ScreenedSendersChanged => self.refresh_screened(),
@@ -920,9 +985,11 @@ impl Store {
         self.outbox_failures.with(|known| {
             known.retain(|id, _| items.iter().any(|item| item.id == *id));
         });
+        self.notifications
+            .clear_outbox(|id| !items.iter().any(|item| item.id == id));
         for item in &items {
             if let OutboxState::Failed(failure) = &item.state {
-                let message = self.with_servers(item.account, describe(failure));
+                let message = self.with_servers(item.account, outbox_reason(failure));
                 if self
                     .outbox_failures
                     .with(|known| known.get(&item.id) != Some(&message))
@@ -932,7 +999,8 @@ impl Store {
                     let title = outbox_failure(item);
                     let subject =
                         (!item.subject.trim().is_empty()).then(|| item.subject.clone().into());
-                    self.notifications.push(title, subject, message);
+                    self.notifications
+                        .push_outbox(item.id, title, subject, message);
                 }
             }
         }
@@ -969,7 +1037,57 @@ impl Store {
         self.attachment_revision.get()
     }
 
+    /// The engine deletes a reminder with its message, and tells only of the
+    /// message.
+    fn drop_reminders(self, gone: impl Fn(&ReplyReminder) -> bool) {
+        if self
+            .reply_reminders
+            .with_untracked(|reminders| reminders.iter().any(&gone))
+        {
+            self.reply_reminders
+                .update(|reminders| reminders.retain(|reminder| !gone(reminder)));
+        }
+    }
+
+    /// Makes the views read the mail again: at once for a change on its own,
+    /// and for those that follow it closely, once they pause or have gone on
+    /// for [`MAIL_PAUSES`].
     fn mail_changed(self) {
+        let follows = self.mail_burst.with(|burst| match burst {
+            Some(held) => {
+                *held = held.wrapping_add(1);
+                true
+            }
+            None => {
+                *burst = Some(0);
+                false
+            }
+        });
+        if follows {
+            return;
+        }
+        self.renew_mail();
+        self.run_operation(async move {
+            let (mut shown, mut seen, mut pauses) = (0, 0, 0);
+            loop {
+                timer(MAIL_PAUSE).await;
+                let held = self.mail_burst.with(|burst| burst.unwrap_or(shown));
+                pauses += 1;
+                if held == shown {
+                    self.mail_burst.replace(None);
+                    return;
+                }
+                if held == seen || pauses >= MAIL_PAUSES {
+                    self.renew_mail();
+                    shown = held;
+                    pauses = 0;
+                }
+                seen = held;
+            }
+        });
+    }
+
+    fn renew_mail(self) {
         self.mail_revision
             .update(|revision| *revision = revision.wrapping_add(1));
     }

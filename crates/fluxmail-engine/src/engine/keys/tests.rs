@@ -20,7 +20,7 @@ use fluxmail_proto::{
 };
 
 const PRIVATE: &str = "test private key";
-const CLEAR: &[u8] = b"Content-Type: multipart/mixed; boundary=box\r\n\r\n--box\r\nContent-Type: text/plain\r\n\r\nclear text\r\n--box\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=test.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--box--\r\n";
+const CLEAR: &[u8] = b"Content-Type: multipart/mixed; boundary=box\r\n\r\n--box\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nclear text\r\n--alt\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1@example.com\r\nDTSTART:20260708T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--alt--\r\n--box\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=test.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC\r\n--box--\r\n";
 const SEALED: &[u8] =
     b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nciphertext\r\n";
 
@@ -153,14 +153,15 @@ impl Crypto for CryptoBox {
         })
     }
 
-    /// An authority vouches for a certificate whose bytes say `issued`.
+    /// An authority vouches for a certificate whose bytes say `issued`, for
+    /// the address it names and no other spelling of it.
     fn certificate_trusted(
         &self,
         public: &[u8],
-        _: &str,
+        address: &str,
         _: &dyn KeyLookup,
     ) -> Result<bool, CryptoError> {
-        Ok(String::from_utf8_lossy(public).contains("issued"))
+        Ok(String::from_utf8_lossy(public).contains("issued") && base_address(public) == address)
     }
 
     #[expect(
@@ -254,8 +255,9 @@ impl Crypto for CryptoBox {
     }
 
     /// What a directory serves is lines written `key:FINGERPRINT:ADDRESS,ADDRESS`,
-    /// one OpenPGP key each, with a user id per address. Like the real
-    /// reader, this one keeps the keys that name `address`, cut down to it.
+    /// one OpenPGP key each, with a user id per address; `FINGERPRINT@TIME`
+    /// is one that expires then. Like the real reader, this one keeps the
+    /// keys that name `address`, cut down to it.
     fn discovered_keys(&self, data: &[u8], address: &str) -> Result<Vec<KeyMaterial>, CryptoError> {
         let keys: Vec<(&str, Vec<&str>)> = std::str::from_utf8(data)
             .map_err(|_| CryptoError::Malformed("no OpenPGP public key found".into()))?
@@ -271,7 +273,12 @@ impl Crypto for CryptoBox {
             .filter(|(_, addresses)| addresses.contains(&address))
             .map(|(fingerprint, _)| {
                 let mut found = key(address, CryptoScheme::OpenPgp, false);
+                let (fingerprint, expires) = match fingerprint.split_once('@') {
+                    Some((fingerprint, time)) => (fingerprint, time.parse().ok()),
+                    None => (fingerprint, None),
+                };
                 found.fingerprint = fingerprint.to_owned();
+                found.expires = expires;
                 found.names = vec![format!("<{address}>")];
                 found
             })
@@ -451,18 +458,28 @@ fn encrypted_body_attachment_and_source_use_the_account_key() {
     assert!(body.security.unwrap().decrypted);
     assert_eq!(body.cc, [person(None, "team@example.com")]);
     assert_eq!(body.text.as_deref().map(str::trim), Some("clear text"));
-    let part = body.attachments.first().unwrap().part.clone();
-    let Response::Attachment(bytes) = engine
-        .query(Query::Attachment {
-            message: id,
-            part,
-            range: None,
-        })
-        .unwrap()
-    else {
-        panic!("wrong response")
+    // Nothing shows the event of an encrypted message, so its calendar is a
+    // file.
+    assert!(body.invitation.is_none());
+    let [file, calendar] = body.attachments.as_slice() else {
+        panic!("{:?}", body.attachments)
     };
-    assert_eq!(bytes.0, [0, 1, 2]);
+    assert_eq!(calendar.name.as_deref(), Some("invite.ics"));
+    let fetch = |part: &fluxmail_proto::PartId| {
+        let Response::Attachment(bytes) = engine
+            .query(Query::Attachment {
+                message: id,
+                part: part.clone(),
+                range: None,
+            })
+            .unwrap()
+        else {
+            panic!("wrong response")
+        };
+        bytes.0
+    };
+    assert_eq!(fetch(&file.part), [0, 1, 2]);
+    assert!(fetch(&calendar.part).starts_with(b"BEGIN:VCALENDAR"));
     let Response::MessageSource(source) = engine.query(Query::MessageSource { id }).unwrap() else {
         panic!("wrong response")
     };
@@ -2322,6 +2339,32 @@ fn a_certificate_learned_from_a_signature_never_replaces_a_trusted_one() {
         })
         .unwrap();
     assert!(render().unwrap().contains("bob@example.com+forged"));
+}
+
+#[test]
+fn an_issued_certificate_serves_an_address_written_in_its_own_script() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    certificate(
+        &fx,
+        "ada@example.com",
+        KeyOrigin::Imported,
+        1,
+        Some(account),
+    );
+    // A certificate names an international domain in ASCII.
+    let issued = "bob@xn--bcher-kva.example+issued";
+    certificate(&fx, issued, KeyOrigin::Signature, 2, None);
+    let raw = render_outgoing(
+        &engine.shared,
+        account,
+        &message_to(&["bob@b\u{fc}cher.example"], &[]),
+        Some(SMIME),
+        false,
+    )
+    .unwrap();
+    assert!(String::from_utf8(raw).unwrap().contains(issued));
 }
 
 #[test]

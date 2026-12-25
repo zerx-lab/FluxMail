@@ -9,9 +9,13 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
+use super::accounts::{
+    guard::{Guard, error_line},
+    sign_in::sign_in_panel,
+};
 use crate::{
     i18n::tr,
-    store::{Message, Store},
+    store::{AccountSetup, Attempt, Message, SetupEnd, Store},
     ui::{self, ModalPlacement, Variant},
 };
 
@@ -81,11 +85,9 @@ fn jmap_secret(settings: &ServerSettings) -> Option<&Auth> {
 /// The key of the action that gives an account a new password or token in
 /// its server settings; `None` where they cannot.
 pub(super) fn credential_action(settings: &ServerSettings) -> Option<&'static str> {
-    match jmap_secret(settings) {
-        Some(Auth::Token) => Some("accounts.auth.token_action"),
-        Some(_) => Some("accounts.auth.password_action"),
-        None => editable(settings).map(|_| "accounts.auth.password_action"),
-    }
+    (jmap_secret(settings).is_some() || editable(settings).is_some())
+        .then(|| ui::accounts::credential_label(&settings.auth()))
+        .flatten()
 }
 
 fn first_discovered(settings: &[ServerSettings]) -> Option<PasswordServers<'_>> {
@@ -217,6 +219,11 @@ pub(super) struct Fields {
     pub(super) password: Signal<String>,
 }
 
+type EndpointDraft = (String, String, Security);
+
+/// What [`Fields`] holds besides the password.
+type ServersDraft = (Protocol, EndpointDraft, EndpointDraft, String);
+
 impl Fields {
     fn new(account: &Account, saved: Option<&PasswordServers<'_>>) -> Self {
         Self::with(account.address.as_str(), saved)
@@ -269,6 +276,18 @@ impl Fields {
     /// can fill in.
     pub(super) fn can_prefill(found: &[ServerSettings]) -> bool {
         first_discovered(found).is_some()
+    }
+
+    /// The draft without its password (tracked).
+    fn servers(self) -> ServersDraft {
+        let endpoint =
+            |fields: EndpointFields| (fields.host.get(), fields.port.get(), fields.security.get());
+        (
+            self.protocol.get(),
+            endpoint(self.incoming),
+            endpoint(self.outgoing),
+            self.username.get(),
+        )
     }
 
     /// The hosts the draft names, incoming first (tracked).
@@ -334,6 +353,8 @@ impl Fields {
 enum Work {
     Idle,
     Finding,
+    /// Signing in in the browser an account that was never set up.
+    SigningIn,
     Saving,
 }
 
@@ -351,6 +372,126 @@ impl Feedback {
     }
 }
 
+/// A press of Return or of a button that runs `action`.
+pub(super) fn on_press(action: &Rc<dyn Fn()>) -> impl Fn() + 'static {
+    let action = Rc::clone(action);
+    move || action()
+}
+
+/// What the dialog's fields share with its footer and the ways out of it.
+#[derive(Clone, Copy)]
+struct Form {
+    store: Store,
+    owner: Owner,
+    /// The servers, and the password or token.
+    fields: Fields,
+    /// The servers as saved or found: leaving them loses nothing.
+    untouched: Signal<ServersDraft>,
+    work: Signal<Work>,
+    feedback: Signal<Option<Feedback>>,
+    error: Signal<Option<Message>>,
+    guard: Guard,
+    /// The running sign-in, while `work` is [`Work::SigningIn`].
+    attempt: Stored<Option<Attempt>>,
+}
+
+impl Form {
+    fn new(store: Store, fields: Fields) -> Self {
+        let error = signal(None);
+        let form = Self {
+            store,
+            owner: Owner::current(),
+            fields,
+            untouched: signal(untracked(|| fields.servers())),
+            work: signal(Work::Idle),
+            feedback: signal(None),
+            error,
+            guard: Guard::new(error),
+            attempt: stored(None),
+        };
+        form.guard.hold(
+            move || form.dirty(),
+            move || form.work.get() == Work::Saving,
+        );
+        form
+    }
+
+    /// Whether leaving loses something typed (tracked).
+    fn dirty(self) -> bool {
+        self.fields.password.with(|secret| !secret.is_empty())
+            || self.fields.servers() != self.untouched.get()
+    }
+
+    fn busy(self) -> bool {
+        self.work.get() != Work::Idle
+    }
+
+    fn edited(self) {
+        batch(|| {
+            self.feedback.set(None);
+            self.error.set(None);
+        });
+    }
+
+    /// Runs `close`: at once during a sign-in, which it ends, or with
+    /// nothing changed; otherwise once the person agrees to lose the
+    /// changes. A save under way keeps the dialog open.
+    fn dismiss(self, close: impl Fn() + 'static) {
+        match self.work.get_untracked() {
+            Work::Saving => {}
+            Work::SigningIn => {
+                self.cancel_sign_in();
+                close();
+            }
+            Work::Idle | Work::Finding => {
+                self.guard.leave(untracked(|| self.dirty()), close);
+            }
+        }
+    }
+
+    fn cancel_sign_in(self) {
+        if let Some(attempt) = self.attempt.get() {
+            self.store.cancel_setup(&attempt);
+        }
+    }
+
+    /// Finishes `account`, which was never set up, by signing in at the
+    /// provider of `settings` in the browser; then runs `close`.
+    fn sign_in(self, account: &Account, settings: ServerSettings, close: impl Fn() + 'static) {
+        if self.work.get_untracked() != Work::Idle {
+            return;
+        }
+        let id = account.id;
+        let attempt = Attempt::resuming(id, account.address.clone());
+        self.attempt.replace(Some(attempt.clone()));
+        batch(|| {
+            self.edited();
+            self.work.set(Work::SigningIn);
+        });
+        let setup = AccountSetup::Servers {
+            settings,
+            secret: None,
+        };
+        let store = self.store;
+        store.run_operation(async move {
+            let result = store.resume_setup(id, setup, &attempt).await;
+            if !self.owner.is_live() {
+                if let Err(message) = result {
+                    store.report("notifications.save_servers", message);
+                }
+                return;
+            }
+            self.attempt.replace(None);
+            self.work.set(Work::Idle);
+            match result {
+                Ok(SetupEnd::Added) => close(),
+                Ok(SetupEnd::Cancelled) => {}
+                Err(message) => self.error.set(Some(message)),
+            }
+        });
+    }
+}
+
 pub(super) fn server_settings_dialog(
     store: Store,
     account: ReadSignal<Account>,
@@ -358,20 +499,16 @@ pub(super) fn server_settings_dialog(
 ) -> impl IntoElement {
     let original = account.get_untracked();
     let title = tr("accounts.server.title");
-    let work = signal(Work::Idle);
-    let dismiss = move || {
-        if work.get_untracked() != Work::Saving {
-            close();
-        }
-    };
     let saved = original.settings.as_ref().and_then(editable);
     let supported = original.settings.is_none() || saved.is_some();
+    let form = Form::new(store, Fields::new(&original, saved.as_ref()));
+    let dismiss = move || form.dismiss(close);
     let secret = original
         .settings
         .as_ref()
         .and_then(|settings| Some((settings.clone(), jmap_secret(settings)?.clone())));
     let body = if let Some((settings, auth)) = secret {
-        credential_form(store, account, original, settings, auth, work, close).into_element()
+        credential_form(form, account, original, settings, auth, close).into_element()
     } else if !supported {
         ui::dialog_body()
             .gap_3()
@@ -379,8 +516,7 @@ pub(super) fn server_settings_dialog(
             .child(ui::note(tr("accounts.server.unsupported")))
             .into_element()
     } else {
-        let fields = Fields::new(&original, saved.as_ref());
-        server_form(store, account, original, fields, work, close).into_element()
+        server_form(form, account, original, close).into_element()
     };
     ui::modal(
         title,
@@ -397,16 +533,20 @@ pub(super) fn server_settings_dialog(
 }
 
 /// Saves what `read` returns to the account and closes the dialog; a draft
-/// that is not ready stays with its `feedback`.
+/// that is not ready stays with its feedback.
 fn save_action(
-    store: Store,
+    form: Form,
     account: ReadSignal<Account>,
     original: Account,
-    work: Signal<Work>,
-    feedback: Signal<Option<Feedback>>,
     close: impl Fn() + Copy + 'static,
     read: impl Fn(Option<&ServerSettings>) -> Result<(ServerSettings, String), Feedback> + 'static,
 ) -> Rc<dyn Fn()> {
+    let Form {
+        store,
+        work,
+        feedback,
+        ..
+    } = form;
     Rc::new(move || {
         if work.get_untracked() != Work::Idle {
             return;
@@ -426,7 +566,7 @@ fn save_action(
             }
         };
         batch(|| {
-            feedback.set(None);
+            form.edited();
             work.set(Work::Saving);
         });
         let owner = Owner::current();
@@ -449,11 +589,11 @@ fn save_action(
 
 /// The error and the actions, in reach under the dialog's fields.
 fn save_footer(
-    work: Signal<Work>,
-    feedback: Signal<Option<Feedback>>,
-    close: impl Fn() + 'static,
-    save: Rc<dyn Fn()>,
-) -> impl IntoElement {
+    form: Form,
+    close: impl Fn() + Copy + 'static,
+    save: &Rc<dyn Fn()>,
+) -> impl IntoElement + 'static {
+    let Form { work, feedback, .. } = form;
     ui::dialog_footer(
         view()
             .flex_1()
@@ -462,6 +602,7 @@ fn save_footer(
                 move || feedback.with(|value| matches!(value, Some(Feedback::Invalid(_)))),
                 move || ui::inline_error(feedback_text(feedback)),
             ))
+            .child(error_line(form.error))
             .child(
                 view()
                     .flex_row()
@@ -470,13 +611,13 @@ fn save_footer(
                     .child(
                         ui::button(Variant::Ghost, tr("common.cancel"))
                             .disabled(move || work.get() == Work::Saving)
-                            .on_press(close),
+                            .on_press(move || form.dismiss(close)),
                     )
                     .child(
                         ui::button(Variant::Primary, tr("accounts.server.save"))
                             .busy(move || work.get() == Work::Saving)
-                            .disabled(move || work.get() != Work::Idle)
-                            .on_press(move || save()),
+                            .disabled(move || form.busy())
+                            .on_press(on_press(save)),
                     ),
             ),
     )
@@ -492,12 +633,11 @@ fn feedback_text(feedback: Signal<Option<Feedback>>) -> impl Fn() -> SharedStrin
 
 /// A new password or token for an account whose other `settings` stay.
 fn credential_form(
-    store: Store,
+    form: Form,
     account: ReadSignal<Account>,
     original: Account,
     settings: ServerSettings,
     auth: Auth,
-    work: Signal<Work>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let (label, hint, missing) = if auth == Auth::Token {
@@ -513,10 +653,9 @@ fn credential_form(
             "accounts.server.password_error",
         )
     };
-    let secret = signal(String::new());
-    let feedback = signal(None::<Feedback>);
+    let secret = form.fields.password;
     let address = original.address.to_string();
-    let save = save_action(store, account, original, work, feedback, close, move |_| {
+    let save = save_action(form, account, original, close, move |_| {
         let secret = secret.get_untracked();
         if secret.is_empty() {
             Err(Feedback::Invalid(missing))
@@ -524,10 +663,6 @@ fn credential_form(
             Ok((settings.clone(), secret))
         }
     });
-    let on_submit = {
-        let save = Rc::clone(&save);
-        move || save()
-    };
     view()
         .child(
             ui::dialog_body()
@@ -538,26 +673,32 @@ fn credential_form(
                     ui::text_field(label, secret)
                         .masked()
                         .auto_focus()
-                        .disabled(move || work.get() != Work::Idle)
-                        .on_edit(move || feedback.set(None))
-                        .on_submit(on_submit),
+                        .disabled(move || form.busy())
+                        .on_edit(move || form.edited())
+                        .on_submit(on_press(&save)),
                 ),
         )
-        .child(save_footer(work, feedback, close, save))
+        .child(save_footer(form, close, &save))
 }
 
 fn server_form(
-    store: Store,
+    form: Form,
     account: ReadSignal<Account>,
     original: Account,
-    fields: Fields,
-    work: Signal<Work>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let Form {
+        store,
+        fields,
+        work,
+        feedback,
+        ..
+    } = form;
     let configured = original.settings.is_some();
-    let feedback = signal(None::<Feedback>);
-    let busy = move || work.get() != Work::Idle;
-    let edited = move || feedback.set(None);
+    let busy = move || form.busy();
+    let edited = move || form.edited();
+    // The best settings found, where they sign in through the browser.
+    let browser = signal(None::<ServerSettings>);
     let address = original.address.clone();
     let discover = {
         let address = address.clone();
@@ -567,21 +708,28 @@ fn server_form(
             }
             let address = address.clone();
             batch(|| {
-                feedback.set(None);
+                form.edited();
                 work.set(Work::Finding);
             });
-            let owner = Owner::current();
             store.run_operation(async move {
                 match store.discover_server_settings(address).await {
-                    Ok(settings) if owner.is_live() => batch(|| {
-                        let key = match first_discovered(&settings) {
-                            Some(servers) => {
-                                fields.prefill(servers);
+                    Ok(settings) if form.owner.is_live() => batch(|| {
+                        let found = fields.prefill_found(&settings);
+                        if found {
+                            form.untouched.set(untracked(|| fields.servers()));
+                        }
+                        let best = settings
+                            .into_iter()
+                            .next()
+                            .filter(|best| matches!(best.auth(), Auth::OAuth2(_)));
+                        if best.is_none() {
+                            feedback.set(Some(Feedback::Note(if found {
                                 "accounts.server.found"
-                            }
-                            None => "accounts.server.not_found",
-                        };
-                        feedback.set(Some(Feedback::Note(key)));
+                            } else {
+                                "accounts.server.not_found"
+                            })));
+                        }
+                        browser.set(best);
                         work.set(Work::Idle);
                     }),
                     Ok(_) => {}
@@ -593,26 +741,22 @@ fn server_form(
             });
         }
     };
-    let save = save_action(
-        store,
-        account,
-        original,
-        work,
-        feedback,
-        close,
-        move |settings| fields.read(settings),
-    );
-    let on_submit = {
-        let save = Rc::clone(&save);
-        move || save()
-    };
+    let unfinished = original.clone();
+    let sign_in: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(settings) = browser.get_untracked() {
+            form.sign_in(&unfinished, settings, close);
+        }
+    });
+    let save = save_action(form, account, original, close, move |settings| {
+        fields.read(settings)
+    });
     let is_note = move || feedback.with(|value| matches!(value, Some(Feedback::Note(_))));
     let password_hint = if configured {
         "accounts.server.reenter_password"
     } else {
         "accounts.server.shared_password"
     };
-    let form = ui::dialog_body()
+    let content = ui::dialog_body()
         .gap_4()
         .child(ui::note(address.to_string()))
         .child((!configured).then(|| {
@@ -623,11 +767,37 @@ fn server_form(
                 .on_press(discover)
         }))
         .child(when(is_note, move || ui::note(feedback_text(feedback))))
+        .child(when(
+            move || browser.with(Option::is_some),
+            move || {
+                view()
+                    .gap_3()
+                    .child(ui::note(tr("accounts.server.browser")))
+                    .child(
+                        ui::button(Variant::Primary, tr("accounts.add.sign_in"))
+                            .self_start()
+                            .busy(move || work.get() == Work::SigningIn)
+                            .disabled(busy)
+                            .on_press(on_press(&sign_in)),
+                    )
+                    .child(sign_in_panel(
+                        store,
+                        move || {
+                            if work.get() != Work::SigningIn {
+                                return None;
+                            }
+                            store.attempt_step(&form.attempt.get()?)
+                        },
+                        Some(Rc::new(move || form.cancel_sign_in())),
+                    ))
+            },
+        ))
         .child(server_sections(
             fields,
             configured,
             busy,
             edited,
+            Rc::clone(&save),
             view()
                 .gap_3()
                 .child(
@@ -635,7 +805,7 @@ fn server_form(
                         .masked()
                         .disabled(busy)
                         .on_edit(edited)
-                        .on_submit(on_submit),
+                        .on_submit(on_press(&save)),
                 )
                 .child(ui::note(tr(password_hint))),
         ));
@@ -648,19 +818,20 @@ fn server_form(
                 .flex_1()
                 .min_h(px(0.0))
                 .keyboard_taps(KeyboardTaps::Handled)
-                .child(form),
+                .child(content),
         )
-        .child(save_footer(work, feedback, close, save))
+        .child(save_footer(form, close, &save))
 }
 
 /// The incoming server and its protocol (fixed while `protocol_fixed`),
 /// the outgoing server, and the sign-in with the username first and
-/// `sign_in` under it.
+/// `sign_in` under it. Return in a field runs `submit`.
 pub(super) fn server_sections(
     fields: Fields,
     protocol_fixed: bool,
     busy: impl Fn() -> bool + Copy + 'static,
     edited: impl Fn() + Copy + 'static,
+    submit: Rc<dyn Fn()>,
     sign_in: impl IntoElement,
 ) -> impl IntoElement {
     let protocol = ui::choice(
@@ -691,6 +862,7 @@ pub(super) fn server_sections(
                 move |security| fields.protocol.get_untracked().port(security),
                 busy,
                 edited,
+                &submit,
             )),
         ))
         .child(ui::section(
@@ -701,6 +873,7 @@ pub(super) fn server_sections(
                 smtp_port,
                 busy,
                 edited,
+                &submit,
             ),
         ))
         .child(ui::section(
@@ -711,7 +884,8 @@ pub(super) fn server_sections(
                     ui::text_field("accounts.server.username", fields.username)
                         .code()
                         .disabled(busy)
-                        .on_edit(edited),
+                        .on_edit(edited)
+                        .on_submit(on_press(&submit)),
                 )
                 .child(sign_in),
         ))
@@ -729,7 +903,8 @@ fn endpoint_fields(
     default_port: impl Fn(Security) -> u16 + 'static,
     busy: impl Fn() -> bool + Copy + 'static,
     edited: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
+    submit: &Rc<dyn Fn()>,
+) -> impl IntoElement + 'static {
     let (host, port, encryption) = match role {
         EndpointRole::Incoming => (
             "accounts.server.incoming_host",
@@ -748,11 +923,13 @@ fn endpoint_fields(
             ui::text_field(host, fields.host)
                 .code()
                 .disabled(busy)
-                .on_edit(edited),
+                .on_edit(edited)
+                .on_submit(on_press(submit)),
             ui::text_field(port, fields.port)
                 .code()
                 .disabled(busy)
-                .on_edit(edited),
+                .on_edit(edited)
+                .on_submit(on_press(submit)),
         ))
         .child(
             view()

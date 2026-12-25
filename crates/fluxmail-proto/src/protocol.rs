@@ -248,6 +248,9 @@ pub enum Query {
     /// does not say whether the message asks for a receipt at all; that is
     /// [`MessageBody::receipt_to`](crate::MessageBody::receipt_to).
     ReceiptPending { message: MessageId },
+    /// The address the message itself names for abuse reports, which
+    /// [`Command::ReportAbuse`] without `to` sends to. Its sender chose it.
+    AbuseContact { message: MessageId },
     /// Whether a notification that quotes the message's subject and preview
     /// could show a one-time code. Reads the text, from the server when it
     /// is not stored.
@@ -388,6 +391,24 @@ pub enum Query {
     /// and sends it back with [`Command::SendMessage`] or
     /// [`Command::SaveDraft`].
     QuotedDraft { request: QuoteRequest },
+    /// A message written here, taken apart so that it can be edited again:
+    /// one saved among the drafts, or one in the outbox that no server has
+    /// taken. Nothing changes: the client saves or sends the draft with
+    /// [`EditableDraft::replaces`](crate::EditableDraft::replaces), and
+    /// takes an outbox entry back itself ([`Command::TakeBackOutgoing`]).
+    ///
+    /// Refused with [`FailureKind::Conflict`](crate::FailureKind::Conflict)
+    /// while the entry is being sent or a server holds it, with
+    /// [`FailureKind::Unconfirmed`](crate::FailureKind::Unconfirmed) when it
+    /// may have been sent, and with
+    /// [`FailureKind::InvalidInput`](crate::FailureKind::InvalidInput) when no
+    /// usable key here opens the message or a draft cannot hold what the
+    /// message is, such as an invitation.
+    EditableDraft {
+        source: crate::DraftSource,
+        /// The compose window the draft is for.
+        compose: crate::ComposeId,
+    },
     /// The senders and domains whose messages may load remote content.
     RemoteContentRules,
     /// The revocation certificate of a revoked key, armored: the public
@@ -545,6 +566,7 @@ pub enum Response {
     Quota(Vec<Quota>),
     ReceiptReport(Option<Report>),
     ReceiptPending(bool),
+    AbuseContact(Option<String>),
     CodeExposure(CodeExposure),
     SubmissionCapabilities(SubmissionCapabilities),
     ReceiptPolicy(ReceiptPolicy),
@@ -573,6 +595,7 @@ pub enum Response {
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
     QuotedDraft(Draft),
+    EditableDraft(Box<crate::EditableDraft>),
     RemoteContentRules(Vec<RemoteContentRule>),
     RevocationCertificate(String),
     JmapAccounts(Vec<JmapAccount>),
@@ -760,16 +783,13 @@ pub enum Command {
         messages: Vec<MessageId>,
         to: MailboxId,
     },
-    /// Restores one message from its current folder `to` to its original
-    /// folder `from`, within its account. It must still be in `to`.
-    /// For a junk action, `junk_keywords` holds its original subset of
-    /// `$Junk`, `$NotJunk` and `$Phishing`, even if the action did not
-    /// change folders. `None` leaves keywords alone.
-    UndoMessageMove {
-        message: MessageId,
-        from: MailboxId,
-        to: MailboxId,
-        junk_keywords: Option<Vec<String>>,
+    /// Puts messages back where a move took them from, within their
+    /// account; each must still be in the folder it was moved to. Undoing a
+    /// junk action also takes back what the junk filter learned from it. One
+    /// message that cannot return keeps none of the others away:
+    /// [`Event::MessageMovesUndone`] says what became of each.
+    UndoMessageMoves {
+        moves: Vec<crate::MessageMove>,
     },
     /// Copies messages to another folder, of their account or of another
     /// one, with their flags.
@@ -992,6 +1012,17 @@ pub enum Command {
     CancelOutgoing {
         id: OutboxId,
     },
+    /// [`CancelOutgoing`](Self::CancelOutgoing) for a message that is to be
+    /// written again: refused, with the entry left as it is, when someone has
+    /// the message, or may have it
+    /// ([`FailureKind::Unconfirmed`](crate::FailureKind::Unconfirmed)).
+    TakeBackOutgoing {
+        id: OutboxId,
+    },
+    /// Ends the undo window of every send this device holds, which then goes
+    /// out now: for an app about to be suspended. Scheduled sends, those a
+    /// server holds and those waiting for a rate limit stay as they are.
+    EndUndoWindows,
     /// Tries a failed outbox entry again now.
     RetryOutgoing {
         id: OutboxId,
@@ -1262,12 +1293,16 @@ pub enum Command {
     /// Adds a contact. With `account`, the contact is created in that
     /// account's first CardDAV address book at the next sync of its
     /// contacts; the account must have a CardDAV server. At least one
-    /// address or a name is needed. Answered with
+    /// address or a name is needed. With `group`, the contact joins that
+    /// group at once; a synced group takes only a contact of its own
+    /// account, which goes to the group's address book. Answered with
     /// [`Event::ContactsChanged`].
     AddContact {
         fields: ContactFields,
         #[serde(default)]
         account: Option<AccountId>,
+        #[serde(default)]
+        group: Option<ContactId>,
     },
     /// Replaces a contact's fields, and saves it if it was collected. A
     /// synced contact is uploaded at the next sync of its contacts.
@@ -1313,8 +1348,11 @@ pub enum Command {
     /// Imports the contacts of vCard text (versions 2.1, 3.0 and 4.0, one
     /// card or many). A matching `UID` updates a local card only, never
     /// an account's synced contact. A card with `KIND:group` (or Apple's
-    /// `X-ADDRESSBOOKSERVER-KIND:group`) becomes a contact group. Answered
-    /// with [`Event::ContactsChanged`]; a text that
+    /// `X-ADDRESSBOOKSERVER-KIND:group`) becomes a contact group. A card
+    /// without a `UID` gets one made from what it says: importing it again
+    /// changes nothing, and keeps what was edited here since. Answered with
+    /// [`Event::ContactsChanged`], then
+    /// [`Event::ContactsImported`]; a text that
     /// holds no card is refused with
     /// [`FailureKind::InvalidInput`](crate::FailureKind).
     ImportVcard {
@@ -1322,8 +1360,10 @@ pub enum Command {
     },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
-    /// store as the server's own password; `None` keeps the one held, and an
-    /// account without one signs in with its mail credentials. Answered with
+    /// store as the server's own password; `None` keeps the one held while
+    /// the URL stays on the same server (scheme, host and port) and forgets
+    /// it otherwise. An account without one signs in with its mail
+    /// credentials. Waits for a sync under way. Answered with
     /// [`Event::CardDavChanged`]; the first sync follows with the account's
     /// next round, or [`Command::SyncContacts`].
     SetCardDav {
@@ -1361,8 +1401,9 @@ pub enum Command {
         draft: CalendarEventDraft,
     },
     /// Removes an event, or one instance of a recurring event when
-    /// `recurrence_id` names it. Answered with
-    /// [`Event::CalendarEventsChanged`].
+    /// `recurrence_id` names it. Of a series in an invitation calendar only
+    /// all of it goes; an event deleted there comes back with a later version
+    /// of the invitation. Answered with [`Event::CalendarEventsChanged`].
     DeleteCalendarEvent {
         id: CalendarEventId,
         #[serde(default)]
@@ -1793,6 +1834,10 @@ pub enum Event {
         account: AccountId,
         operations: Vec<PendingOperation>,
     },
+    /// What became of each message of a [`Command::UndoMessageMoves`], in
+    /// the order it named them: published exactly once by each that is
+    /// answered `Ok`, after the events of its changes and before the answer.
+    MessageMovesUndone(Vec<crate::UndoneMove>),
     /// The account's whole identity list, replacing what was known of it.
     IdentitiesChanged {
         account: AccountId,
@@ -1903,6 +1948,9 @@ pub enum Event {
     /// The contacts changed (added, edited, removed, collected, imported or
     /// synced): ask again with [`Query::Contacts`].
     ContactsChanged,
+    /// What an import of contacts did: published exactly once by each
+    /// [`Command::ImportVcard`] that is answered `Ok`, before the answer.
+    ContactsImported(crate::ContactImport),
     /// The account's CardDAV server after a change made here.
     CardDavChanged {
         account: AccountId,
@@ -1921,6 +1969,12 @@ pub enum Event {
         /// The start of the occurrence the reminder is for, seconds since the
         /// Unix epoch.
         occurrence: i64,
+        /// The instant the occurrence starts where the person is; for a
+        /// whole day, the start of that day there. It may have passed.
+        #[serde(default)]
+        start: i64,
+        #[serde(default)]
+        all_day: bool,
         minutes_before: u32,
         summary: String,
         location: Option<String>,
@@ -2195,6 +2249,7 @@ mod tests {
             role: MailboxRole::Other,
             total: 12,
             size: Some(4_096),
+            has_older: true,
             unread: 2,
             subscribed: true,
             selectable: true,
@@ -2234,6 +2289,7 @@ mod tests {
             has_attachments: Some(true),
             preview: Some("Hello".to_owned()),
             snoozed_until: Some(1_764_633_600),
+            returned_at: None,
             focused: Some(true),
             priority: Some(crate::Priority::High),
             sensitivity: Some(crate::Sensitivity::Private),
@@ -2392,6 +2448,7 @@ mod tests {
             ),
             undo: Some(crate::SendUndo {
                 until: 1_764_547_320,
+                on_server: true,
                 cancellation_requested: true,
             }),
             scheduled: Some(crate::Scheduled {
@@ -2401,6 +2458,7 @@ mod tests {
                 cancellation_requested: false,
             }),
             accepted: true,
+            partial: true,
             undelivered: vec![
                 crate::BlindCopy {
                     address: "carol@example.org".to_owned(),
@@ -2752,6 +2810,7 @@ mod tests {
         round_trip(&Command::ReportPhishing { messages: vec![id] });
         round_trip(&Query::ReceiptReport { message: id });
         round_trip(&Query::ReceiptPending { message: id });
+        round_trip(&Query::AbuseContact { message: id });
         round_trip(&Query::CodeExposure { id });
         round_trip(&Query::SubmissionCapabilities { account });
         round_trip(&Query::ReceiptPolicy { account });
@@ -2841,6 +2900,15 @@ mod tests {
                 inline: false,
                 location: crate::AttachmentLocation::Remote,
             }],
+            calendars: vec![Attachment {
+                part: PartId("1.3".to_owned()),
+                name: Some("invite.ics".to_owned()),
+                mime_type: "text/calendar".to_owned(),
+                size: 10,
+                content_id: None,
+                inline: false,
+                location: crate::AttachmentLocation::Remote,
+            }],
             security: Some(MessageSecurity {
                 scheme: CryptoScheme::OpenPgp,
                 encrypted: true,
@@ -2924,15 +2992,20 @@ mod tests {
                     status: crate::ParticipationStatus::Accepted,
                     rsvp: false,
                 }),
+                sent_by: Some("grace@example.org".to_owned()),
                 attendees: Vec::new(),
+                exceptions: Vec::new(),
                 state: crate::InvitationState {
                     cancelled: false,
                     superseded: true,
                     response: Some(InvitationResponse::Tentative),
+                    refused: true,
                 },
             })),
             safe_html: Some("<p>Hello</p>".to_owned()),
             blocked_remote: 2,
+            loadable_remote: 1,
+            unloadable_remote: 1,
             remote_allowed: false,
             priority: Some(crate::Priority::Low),
             sensitivity: Some(crate::Sensitivity::Personal),
@@ -2959,6 +3032,8 @@ mod tests {
         assert_eq!(body.report, None);
         assert_eq!(body.protected_headers, None);
         assert_eq!(body.invitation, None);
+        assert!(body.calendars.is_empty());
+        assert_eq!((body.loadable_remote, body.unloadable_remote), (0, 0));
         assert!(
             !serde_json::to_string(&body).unwrap().contains("report"),
             "an absent report is not written"
@@ -3134,6 +3209,9 @@ mod tests {
         })));
         round_trip(&Response::ReceiptReport(None));
         round_trip(&Response::ReceiptPending(true));
+        round_trip(&Response::AbuseContact(Some(
+            "abuse@example.net".to_owned(),
+        )));
         round_trip(&Response::CodeExposure(CodeExposure::Possible));
         round_trip(&Response::DiscoverOAuth(custom_oauth()));
         round_trip(&Response::Rules(rule_set()));
@@ -3235,11 +3313,13 @@ mod tests {
                 messages: vec![id],
                 to: mailbox_id,
             },
-            Command::UndoMessageMove {
-                message: id,
-                from: mailbox_id,
-                to: MailboxId::new(2),
-                junk_keywords: Some(vec![crate::KEYWORD_NOT_JUNK.to_owned()]),
+            Command::UndoMessageMoves {
+                moves: vec![crate::MessageMove {
+                    message: id,
+                    from: mailbox_id,
+                    to: MailboxId::new(2),
+                    junk_keywords: Some(vec![crate::KEYWORD_NOT_JUNK.to_owned()]),
+                }],
             },
             Command::CopyMessages {
                 messages: vec![id],
@@ -3326,6 +3406,10 @@ mod tests {
             Command::CancelOutgoing {
                 id: OutboxId::new(5),
             },
+            Command::TakeBackOutgoing {
+                id: OutboxId::new(5),
+            },
+            Command::EndUndoWindows,
             Command::RetryOutgoing {
                 id: OutboxId::new(5),
             },
@@ -4074,6 +4158,7 @@ mod tests {
                 source: None,
             }],
             total: 4,
+            initials: vec!['Z'],
         };
         round_trip(&Query::ContactPage {
             request: ContactPageRequest {
@@ -4170,6 +4255,7 @@ mod tests {
             Command::AddContact {
                 fields: fields.clone(),
                 account: Some(AccountId::new(2)),
+                group: None,
             },
             Command::UpdateContact {
                 id: ContactId::new(7),
@@ -4200,6 +4286,10 @@ mod tests {
             round_trip(&command);
         }
         round_trip(&Event::ContactsChanged);
+        round_trip(&Event::ContactsImported(crate::ContactImport {
+            added: 2,
+            updated: 1,
+        }));
         round_trip(&Event::CardDavChanged {
             account: AccountId::new(2),
             settings: Some(settings),
@@ -4221,6 +4311,7 @@ mod tests {
                     ..ContactFields::default()
                 },
                 account: None,
+                group: None,
             }
         );
 
@@ -4372,6 +4463,8 @@ mod tests {
                 description: None,
                 reminders: None,
                 cancelled: false,
+                attendees: Vec::new(),
+                message: Some(MessageId::new(5)),
             }],
             status: EventStatus::Confirmed,
             organizer: None,
@@ -4454,6 +4547,8 @@ mod tests {
             event: event.id,
             calendar: calendar.id,
             occurrence: time.seconds,
+            start: time.seconds,
+            all_day: false,
             minutes_before: 10,
             summary: "Standup".to_owned(),
             location: Some("Room 1".to_owned()),
@@ -4491,6 +4586,25 @@ mod tests {
         });
         round_trip(&Query::RemoteContentRules);
         round_trip(&Response::QuotedDraft(draft()));
+        for source in [
+            crate::DraftSource::Message(MessageId::new(9)),
+            crate::DraftSource::Outbox(crate::OutboxId::new(4)),
+        ] {
+            round_trip(&Query::EditableDraft {
+                source,
+                compose: ComposeId(12),
+            });
+        }
+        round_trip(&Response::EditableDraft(Box::new(crate::EditableDraft {
+            draft: draft(),
+            text: "Hello".to_owned(),
+            html: Some("<p>Hello</p>".to_owned()),
+            replaces: Some(MessageId::new(9)),
+            unsigned: Some(crate::QuotedBody {
+                text: "> Hi".to_owned(),
+                html: "<blockquote>Hi</blockquote>".to_owned(),
+            }),
+        })));
         round_trip(&Response::RemoteContentRules(vec![
             rule.clone(),
             RemoteContentRule::Sender("bob@example.org".to_owned()),
@@ -4773,6 +4887,7 @@ mod tests {
             mailbox: MailboxId::new(4),
             older_than_days: 90,
             action: RetentionAction::Archive,
+            archive: Some(MailboxId::new(5)),
             only_read: true,
             skip_flagged: true,
         };
@@ -4817,6 +4932,7 @@ mod tests {
             folders: 2,
             messages: 9,
             skipped: 0,
+            unreadable: 0,
             bytes: 1234,
         }));
         round_trip(&Response::ExportBackup(BackupExport {
@@ -4988,6 +5104,18 @@ mod tests {
         });
         round_trip(&Event::SenderPoliciesChanged(policies));
         round_trip(&Event::ScreenedSendersChanged);
+        round_trip(&Event::MessageMovesUndone(
+            [
+                crate::UndoOutcome::Undone,
+                crate::UndoOutcome::Busy,
+                crate::UndoOutcome::Refused(Failure::new(FailureKind::NotFound, "gone")),
+            ]
+            .map(|outcome| crate::UndoneMove {
+                message: MessageId::new(1),
+                outcome,
+            })
+            .to_vec(),
+        ));
     }
 
     #[test]

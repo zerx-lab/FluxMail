@@ -15,7 +15,7 @@ use super::{
         organization::{Organization, organization_fields, signed_in_at},
         sign_in::sign_in_panel,
     },
-    server_settings::{Feedback, Fields, server_sections},
+    server_settings::{Feedback, Fields, on_press, server_sections},
 };
 use crate::{
     i18n::tr,
@@ -66,19 +66,20 @@ fn field_message(feedback: Feedback) -> Message {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
     Idle,
-    /// Looking up the servers of the address.
+    /// Looking up the servers of the address, or the organization's sign-in:
+    /// the person can cancel.
     Finding,
     /// Adding the account: until it is signed in, the person can cancel.
     SigningIn,
 }
 
-/// The form's draft, shared by both steps and by the dialog, which asks it
-/// before closing.
+/// The form's draft, shared by both steps and by the dialog, which keeps it
+/// from one way of adding to the other and asks it before closing.
 #[derive(Clone, Copy)]
 pub(super) struct Draft {
     owner: Owner,
     store: Store,
-    method: AddMethod,
+    method: Stored<AddMethod>,
     name: Signal<String>,
     address: Signal<String>,
     /// The address the second step adds, as checked by the first.
@@ -94,6 +95,9 @@ pub(super) struct Draft {
     servers_open: Signal<bool>,
     error: Signal<Option<Message>>,
     work: Signal<Work>,
+    /// The number of the last lookup; cancelling one takes the next number,
+    /// so its late answer is known to be over.
+    lookup: Stored<u64>,
     /// The running sign-in, while `work` is [`Work::SigningIn`].
     attempt: Stored<Option<Attempt>>,
     /// Whether the question about discarding the draft is open.
@@ -109,7 +113,7 @@ impl Draft {
         Self {
             owner: Owner::current(),
             store,
-            method,
+            method: stored(method),
             name: signal(String::new()),
             address: signal(String::new()),
             checked: signal(None),
@@ -120,10 +124,18 @@ impl Draft {
             servers_open: signal(false),
             error: signal(None),
             work: signal(Work::Idle),
+            lookup: stored(0),
             attempt: stored(None),
             asking: stored(false),
             forward: stored(true),
         }
+    }
+
+    /// Goes on with `method`, keeping what was typed for another one.
+    pub(super) fn start(self, method: AddMethod) {
+        self.method.replace(method);
+        self.forward.replace(true);
+        self.edited();
     }
 
     fn busy(self) -> bool {
@@ -141,9 +153,34 @@ impl Draft {
         typed(self.name) || typed(self.address) || self.checked.with_untracked(Option::is_some)
     }
 
-    /// Ends the running sign-in; `finish` then frees the form.
+    /// Starts to wait for a lookup, and returns its number.
+    fn find(self) -> u64 {
+        batch(|| {
+            self.error.set(None);
+            self.work.set(Work::Finding);
+        });
+        self.next_lookup()
+    }
+
+    fn next_lookup(self) -> u64 {
+        self.lookup.with(|number| {
+            *number = number.wrapping_add(1);
+            *number
+        })
+    }
+
+    /// Whether the form still waits for the lookup of this `number`.
+    fn awaits(self, number: u64) -> bool {
+        self.owner.is_live() && self.lookup.get() == number
+    }
+
+    /// Ends the running lookup at once, or the running sign-in, after which
+    /// `finish` frees the form.
     fn cancel(self) {
-        if let Some(attempt) = self.attempt.get() {
+        if self.work.get_untracked() == Work::Finding {
+            self.next_lookup();
+            self.work.set(Work::Idle);
+        } else if let Some(attempt) = self.attempt.get() {
             self.store.cancel_setup(&attempt);
         }
     }
@@ -204,18 +241,15 @@ impl Draft {
             self.error.set(Some(Message::Conflict));
             return;
         }
-        if self.method.uses_gmail(&address) {
+        if self.method.get().uses_gmail(&address) {
             self.sign_in(address, AccountSetup::Gmail, on_added);
             return;
         }
-        batch(|| {
-            self.error.set(None);
-            self.work.set(Work::Finding);
-        });
+        let lookup = self.find();
         let store = self.store;
         store.run_operation(async move {
             let found = store.discover_server_settings(address.clone()).await;
-            if !self.owner.is_live() {
+            if !self.awaits(lookup) {
                 return;
             }
             batch(|| {
@@ -314,14 +348,11 @@ impl Draft {
                 return;
             }
         };
-        batch(|| {
-            self.error.set(None);
-            self.work.set(Work::Finding);
-        });
+        let lookup = self.find();
         let store = self.store;
         store.run_operation(async move {
             let found = store.discover_oauth(issuer).await;
-            if !self.owner.is_live() {
+            if !self.awaits(lookup) {
                 return;
             }
             self.work.set(Work::Idle);
@@ -483,11 +514,6 @@ pub(super) fn account_form(
     })
 }
 
-fn on_press(action: &Rc<dyn Fn()>) -> impl Fn() + 'static {
-    let action = Rc::clone(action);
-    move || action()
-}
-
 /// What the sign-in under way asks of the person; the form's own Cancel
 /// ends it.
 fn sign_in_step(draft: Draft) -> impl IntoElement {
@@ -503,16 +529,14 @@ fn sign_in_step(draft: Draft) -> impl IntoElement {
     )
 }
 
-/// The step's way out: back, or ending the sign-in while one runs.
+/// The step's way out: back, or ending the lookup or sign-in while one runs.
 fn leave_button(draft: Draft, on_back: impl Fn() + Copy + 'static) -> impl IntoElement {
     when(
-        move || draft.work.get() == Work::SigningIn,
+        move || draft.busy(),
         move || ui::button(Variant::Ghost, tr("common.cancel")).on_press(move || draft.cancel()),
     )
     .otherwise(move || {
-        ui::icon_label_button(Variant::Ghost, Icon::Back, tr("nav.back"))
-            .disabled(move || draft.busy())
-            .on_press(on_back)
+        ui::icon_label_button(Variant::Ghost, Icon::Back, tr("nav.back")).on_press(on_back)
     })
 }
 
@@ -525,7 +549,7 @@ fn address_step(
     let busy = move || draft.busy();
     let edited = move || draft.edited();
     let proceed: Rc<dyn Fn()> = Rc::new(move || draft.proceed(Rc::clone(&on_added)));
-    let (hint, commit) = match draft.method {
+    let (hint, commit) = match draft.method.get() {
         AddMethod::Automatic => ("accounts.add.other_hint", "accounts.add.continue"),
         AddMethod::Gmail => ("accounts.add.google_hint", "accounts.form.google"),
     };
@@ -624,7 +648,17 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
     };
     let (note, body, commit) = match setup {
         Setup::Servers { note, found } => {
-            let sections = move || server_sections(draft.servers, false, busy, edited, view());
+            let submit = Rc::clone(&add);
+            let sections = move || {
+                server_sections(
+                    draft.servers,
+                    false,
+                    busy,
+                    edited,
+                    Rc::clone(&submit),
+                    view(),
+                )
+            };
             let servers = if found {
                 view()
                     .gap_3()

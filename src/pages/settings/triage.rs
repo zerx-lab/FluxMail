@@ -35,7 +35,8 @@ fn triage_settings_view() -> impl IntoElement {
             move || !accounts(store).is_empty(),
             move || ui::section(tr("triage.junk.title"), junk(store)),
         ))
-        .child(ui::section(tr("triage.swipe.title"), swipes(prefs)))
+        // Rows take swipes only where fingers press.
+        .child((!is_desktop()).then(|| ui::section(tr("triage.swipe.title"), swipes(prefs))))
         .child(colors::section(store))
 }
 

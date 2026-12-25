@@ -1,50 +1,73 @@
 //! A sender domain's website icon: the picture of its mail when the domain
 //! has no brand logo.
 //!
-//! The icon is fetched from the domain's own site (or its parents', up to
-//! the last two labels) through the host's [`CertificateFetcher`], which
-//! keeps requests out of the person's own network and bounds their size and
-//! time. PNG and JPEG are kept as they are; ICO, BMP, GIF, WebP and SVG
-//! icons, and those a page inlines as `data:` URLs, are re-encoded as PNG
-//! of at most [`ICON_SIDE`] pixels a side. What a domain showed is kept and
-//! asked again after a while.
+//! The icon is fetched from the domain's own site (or its parent's, or that
+//! of the domain its owner registered) through the host's
+//! [`CertificateFetcher`], which keeps requests out of the person's own
+//! network and bounds their size and time. PNG and JPEG are kept as they
+//! are; ICO, BMP, GIF, WebP and SVG icons, and those a page inlines as
+//! `data:` URLs, are re-encoded as PNG of at most [`ICON_SIDE`] pixels a
+//! side. What a domain showed is kept and asked again after a while.
 //!
 //! Fetching runs on a few short-lived threads that drain a queue, so that
 //! neither a request nor a sync round waits on a slow site. The domains of
 //! newly arrived mail are queued at the end of each sync round while the
 //! app has site icons on ([`Command::SetSiteIcons`]); the app queues the
-//! domains of older mail as it shows them ([`Command::FetchSiteIcon`]).
+//! domains of older mail as it shows them ([`Command::FetchSiteIcon`]). A
+//! domain none of whose sites answered (offline, or there is none) is asked
+//! again after rounds that did reach the mail server, ever less often, and
+//! in the end only when it sends mail or is shown again.
 //!
 //! [`CertificateFetcher`]: crate::CertificateFetcher
 //! [`Command::SetSiteIcons`]: fluxmail_proto::Command::SetSiteIcons
 //! [`Command::FetchSiteIcon`]: fluxmail_proto::Command::FetchSiteIcon
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{panic, thread};
 
 use fluxmail_proto::{
     AccountId, Bytes, DomainIcon, Event, JunkState, MailboxRole, MessageId, SiteIcon, author_domain,
 };
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, StartTag, Tag, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerResult,
+    states::RawKind,
+};
+use image::{DynamicImage, GenericImageView};
+use url::Url;
 
 use super::Engine;
 use crate::shared::Shared;
-use crate::{Error, SiteIconRecord, Storage};
+use crate::{Error, HttpAnswer, RemoteError, RemoteErrorKind, SiteIconRecord, Storage};
 
 /// How long a found icon holds before the site is asked again, in seconds.
 const FOUND_RECHECK: i64 = 7 * 24 * 60 * 60;
 /// How long a site without an icon is left alone, in seconds.
 const MISSING_RECHECK: i64 = 24 * 60 * 60;
-/// How many hosts of a domain are asked: the domain, then its parents.
-const MAX_HOSTS: usize = 3;
-/// The largest icon kept, in bytes.
+/// How long a domain is left alone after each time that none of its sites
+/// answered, in seconds; after the last it is forgotten. Each request tells
+/// the sender that the person is online.
+const UNANSWERED_RECHECKS: [i64; 3] = [60, 30 * 60, MISSING_RECHECK];
+/// The largest file kept as it is, in bytes.
 const MAX_ICON: usize = 512 * 1024;
-/// How much of a home page is searched for its icon links, in bytes.
-const MAX_PAGE: usize = 512 * 1024;
+/// How much of a home page is searched for its icon links, in bytes. Some
+/// put a megabyte of styles before them, some have them at its end.
+const MAX_PAGE: usize = 2 * 1024 * 1024;
+/// A page is read in steps of this many bytes.
+const STEP: usize = 512;
+/// How often a page may have an attribute compared with another. The
+/// tokenizer compares each one of a tag with all before it, so a tag costs
+/// the square of their number; this is one of 32,000.
+const MAX_COMPARED: usize = 512 * 1024 * 1024;
+/// How many of a page's touch icons are tried, and how many of its others.
+const MAX_LINKS: usize = 4;
+/// How many requests a host may leave unanswered before it is asked no more.
+const MAX_FAILED: usize = 2;
 /// How many domains are fetched at once.
 const FETCHERS: usize = 4;
-/// How many domains one round's arrivals queue at most.
+/// How many domains one round's arrivals queue at most, and how many
+/// postponed ones a round does.
 const DOMAINS_PER_ROUND: usize = 16;
 /// The largest side of a re-encoded icon, in pixels: a larger image is
 /// scaled down, an SVG is drawn at this size.
@@ -60,23 +83,82 @@ pub(crate) struct Queue(Mutex<QueueState>);
 
 #[derive(Default)]
 struct QueueState {
+    /// Whether the domains of arriving mail are queued.
+    on: bool,
+    /// How often that was turned off: a search that began before stops.
+    stops: u64,
     pending: VecDeque<String>,
     /// Pending or being fetched: queued again, a domain is skipped.
     known: HashSet<String>,
     /// How many fetcher threads run.
     running: usize,
+    /// The domains to ask again later: none of their sites answered, or
+    /// icons were turned off while they waited.
+    postponed: HashMap<String, Postponed>,
+}
+
+/// Since when a domain is left alone, for the wait of this number among the
+/// [`UNANSWERED_RECHECKS`].
+struct Postponed {
+    since: i64,
+    wait: usize,
+}
+
+impl Queue {
+    fn state(&self) -> MutexGuard<'_, QueueState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl QueueState {
+    /// Leaves a domain alone that did not answer, longer each time, and
+    /// forgets it in the end.
+    fn postpone(&mut self, domain: String, since: i64) {
+        let wait = self.postponed.get(&domain).map_or(0, |last| last.wait + 1);
+        if wait < UNANSWERED_RECHECKS.len() {
+            self.postponed.insert(domain, Postponed { since, wait });
+        } else {
+            self.postponed.remove(&domain);
+        }
+    }
+
+    /// Leaves a domain for later whose turn did not come.
+    fn put_off(&mut self, domain: String, since: i64) {
+        self.postponed
+            .entry(domain)
+            .or_insert(Postponed { since, wait: 0 });
+    }
+
+    /// Whether a domain was not left alone for long enough yet.
+    fn waits(&self, domain: &str, now: i64) -> bool {
+        self.postponed.get(domain).is_some_and(|last| {
+            let wait = UNANSWERED_RECHECKS.get(last.wait).copied().unwrap_or(0);
+            (0..wait).contains(&now.saturating_sub(last.since))
+        })
+    }
+
+    /// Some of the postponed domains left alone for long enough.
+    fn due(&self, now: i64) -> Vec<String> {
+        self.postponed
+            .keys()
+            .filter(|domain| !self.waits(domain, now) && !self.known.contains(*domain))
+            .take(DOMAINS_PER_ROUND)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Queues the domain's icon (`domain` is a normalized [`is_domain`] name),
-/// starting a fetcher thread when fewer than [`FETCHERS`] run.
-fn enqueue(shared: &Arc<Shared>, domain: String) {
+/// starting a fetcher thread when fewer than [`FETCHERS`] run. One that was
+/// `learned` of from mail is queued only while site icons are on, and not
+/// when another round had it asked meanwhile.
+fn enqueue(shared: &Arc<Shared>, domain: String, learned: bool) {
+    let now = shared.clock.now();
     let start = {
-        let mut queue = shared
-            .site_icon_queue
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !queue.known.insert(domain.clone()) {
+        let mut queue = shared.site_icon_queue.state();
+        if learned && (!queue.on || queue.waits(&domain, now))
+            || !queue.known.insert(domain.clone())
+        {
             return;
         }
         queue.pending.push_back(domain);
@@ -95,11 +177,7 @@ fn enqueue(shared: &Arc<Shared>, domain: String) {
         .spawn(move || drain(&fetcher));
     if let Err(error) = spawned {
         log::error!("cannot start a site icon fetcher: {error}");
-        let mut queue = shared
-            .site_icon_queue
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut queue = shared.site_icon_queue.state();
         queue.running -= 1;
         // With no fetcher left, nothing would ever take what waits.
         if queue.running == 0 {
@@ -112,32 +190,43 @@ fn enqueue(shared: &Arc<Shared>, domain: String) {
 /// A fetcher thread: fetches queued domains until none waits.
 fn drain(shared: &Shared) {
     loop {
-        let next = {
-            let mut queue = shared
-                .site_icon_queue
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+        let (next, stops) = {
+            let mut queue = shared.site_icon_queue.state();
             let next = queue.pending.pop_front();
             if next.is_none() {
                 queue.running -= 1;
             }
-            next
+            (next, queue.stops)
         };
         let Some(domain) = next else {
             return;
         };
-        if let Err(error) = fetch(shared, &domain) {
+        let fetched = fetch(shared, &domain, stops).unwrap_or_else(|error| {
             log::info!("cannot fetch the site icon of {domain}: {error}");
+            Fetched::Done
+        });
+        let now = shared.clock.now();
+        let mut queue = shared.site_icon_queue.state();
+        queue.known.remove(&domain);
+        match fetched {
+            Fetched::Done => {
+                queue.postponed.remove(&domain);
+            }
+            Fetched::Unanswered => queue.postpone(domain, now),
+            Fetched::Stopped => queue.put_off(domain, now),
         }
-        shared
-            .site_icon_queue
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .known
-            .remove(&domain);
     }
+}
+
+/// What became of a domain whose turn came.
+#[derive(Debug, PartialEq, Eq)]
+enum Fetched {
+    /// What its sites show is kept.
+    Done,
+    /// None of its sites answered: nothing is kept.
+    Unanswered,
+    /// Site icons were turned off before all its sites were asked.
+    Stopped,
 }
 
 /// Whether the domain's icon was looked for lately: found within
@@ -152,19 +241,35 @@ fn fresh(record: &SiteIconRecord, now: i64) -> bool {
 }
 
 /// Fetches the domain's icon unless it was asked lately; a change is told
-/// to the subscribers. When no site answered at all (offline, say),
-/// nothing is kept and the next request asks again.
-fn fetch(shared: &Shared, domain: &str) -> Result<(), Error> {
+/// to the subscribers. A known icon stays while the domain's own site is
+/// down, and until all its sites are read whole and show none. Asks nothing
+/// more once site icons were turned off more than `stops` times.
+fn fetch(shared: &Shared, domain: &str, stops: u64) -> Result<Fetched, Error> {
     let now = shared.clock.now();
     let previous = shared.lock()?.site_icon(domain)?;
     if previous.as_ref().is_some_and(|record| fresh(record, now)) {
-        return Ok(());
+        return Ok(Fetched::Done);
     }
-    let get = |url: &str| shared.certificates.get(url);
-    let Some(icon) = find_icon(domain, &get) else {
-        return Ok(());
-    };
+    let stopped = || shared.site_icon_queue.state().stops != stops;
+    let search = find_icon(domain, &|url| {
+        if stopped() {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "site icons were turned off",
+            ));
+        }
+        shared.certificates.fetch(url)
+    });
     let previous = previous.and_then(|record| record.icon);
+    let icon = match search {
+        Search::Found(icon) => Some(icon),
+        Search::Substitute(icon) => previous.clone().or(Some(icon)),
+        _ if stopped() => return Ok(Fetched::Stopped),
+        Search::Missing => None,
+        Search::CutOff if previous.is_none() => return Ok(Fetched::Unanswered),
+        Search::Unsure | Search::CutOff => previous.clone(),
+        Search::Unanswered => return Ok(Fetched::Unanswered),
+    };
     let mut storage = shared.lock()?;
     storage.put_site_icon(&SiteIconRecord {
         domain: domain.to_owned(),
@@ -177,24 +282,43 @@ fn fetch(shared: &Shared, domain: &str) -> Result<(), Error> {
             icon,
         });
     }
-    Ok(())
+    Ok(Fetched::Done)
 }
 
 /// Queues the icons of the domains that sent `arrivals`, mail that just
-/// arrived in `account`, while site icons are on: each sender domain
-/// without a brand logo whose icon was not looked for lately, junk aside.
+/// arrived in `account`, while site icons are on: each domain without a
+/// brand logo whose icon was not looked for lately, junk and senders whose
+/// contact has a photo aside.
+/// Also queues some of the postponed domains that are due when the round
+/// `reached` its server, so the network is there.
 pub(crate) fn learn_arrivals(
     shared: &Arc<Shared>,
     account: AccountId,
     arrivals: &[MessageId],
+    reached: bool,
 ) -> Result<(), Error> {
-    if arrivals.is_empty() || !shared.site_icons_on.load(Ordering::Acquire) {
+    let now = shared.clock.now();
+    let postponed = {
+        let queue = shared.site_icon_queue.state();
+        if !queue.on {
+            return Ok(());
+        }
+        if reached { queue.due(now) } else { Vec::new() }
+    };
+    if postponed.is_empty() && arrivals.is_empty() {
         return Ok(());
     }
-    let now = shared.clock.now();
+    let mut again: Vec<String> = Vec::new();
     let mut due: Vec<String> = Vec::new();
     {
         let storage = shared.lock()?;
+        for domain in postponed {
+            if worth_fetching(&*storage, &domain, now)? {
+                again.push(domain);
+            } else {
+                shared.site_icon_queue.state().postponed.remove(&domain);
+            }
+        }
         for summary in storage.summaries(arrivals)? {
             if due.len() >= DOMAINS_PER_ROUND {
                 break;
@@ -202,15 +326,22 @@ pub(crate) fn learn_arrivals(
             if summary.account != account || summary.junk_state() == JunkState::Junk {
                 continue;
             }
-            let Some(domain) = summary
-                .from
-                .as_ref()
-                .and_then(|from| author_domain(&from.address))
-                .filter(|domain| is_domain(domain))
+            let Some(from) = summary.from else {
+                continue;
+            };
+            let Some(domain) = author_domain(&from.address).filter(|domain| is_domain(domain))
             else {
                 continue;
             };
-            if due.contains(&domain) || !worth_fetching(&*storage, &domain, now)? {
+            if due.contains(&domain)
+                || shared
+                    .site_icon_queue
+                    .state()
+                    .postponed
+                    .contains_key(&domain)
+                || !worth_fetching(&*storage, &domain, now)?
+                || has_photo(&*storage, &from.address)?
+            {
                 continue;
             }
             if storage
@@ -222,10 +353,20 @@ pub(crate) fn learn_arrivals(
             due.push(domain);
         }
     }
-    for domain in due {
-        enqueue(shared, domain);
+    // New mail is what the person looks at first.
+    for domain in due.into_iter().chain(again) {
+        enqueue(shared, domain, true);
     }
     Ok(())
+}
+
+/// Whether a contact with this address has a photo, which goes before any
+/// icon.
+fn has_photo(storage: &dyn Storage, address: &str) -> Result<bool, Error> {
+    Ok(storage
+        .contacts_by_email(address)?
+        .iter()
+        .any(|stored| stored.contact.fields.photo.is_some()))
 }
 
 /// Whether the domain shows no brand logo and its icon was not looked for
@@ -266,20 +407,37 @@ impl Engine {
         if !is_domain(&domain) {
             return Err(Error::InvalidDomain(domain));
         }
-        enqueue(&self.shared, domain);
+        enqueue(&self.shared, domain, false);
         Ok(())
     }
 
-    /// Whether the domains of arriving mail get their icons fetched.
+    /// Whether the domains of arriving mail get their icons fetched. Turned
+    /// off, the domains that wait and those being asked are left until it is
+    /// on again.
     pub(super) fn set_site_icons(&self, enabled: bool) {
-        self.shared.site_icons_on.store(enabled, Ordering::Release);
+        let now = self.shared.clock.now();
+        let mut queue = self.shared.site_icon_queue.state();
+        queue.on = enabled;
+        if enabled {
+            return;
+        }
+        queue.stops += 1;
+        while let Some(domain) = queue.pending.pop_front() {
+            queue.known.remove(&domain);
+            queue.put_off(domain, now);
+        }
     }
 }
 
-/// Whether `name` looks like a public DNS name of two labels or more.
+/// Whether `name` looks like a public DNS name of two labels or more. One
+/// that ends in a number (`10.1`, `0x7f`) is an address in a URL.
 fn is_domain(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').count() >= 2
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|top| top.starts_with(|first: char| first.is_ascii_alphabetic()))
         && name.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -291,86 +449,266 @@ fn is_domain(name: &str) -> bool {
         })
 }
 
-/// The domain, then its parents down to two labels, [`MAX_HOSTS`] at most.
-fn hosts(domain: &str) -> Vec<&str> {
-    let mut hosts = vec![domain];
-    let mut rest = domain;
-    while hosts.len() < MAX_HOSTS {
-        match rest.split_once('.') {
-            Some((_, parent)) if parent.contains('.') => {
-                hosts.push(parent);
-                rest = parent;
-            }
-            _ => break,
-        }
+/// The domain its owner registered `domain` under; `None` for a suffix
+/// others register theirs under (`co.uk`, `github.io`).
+fn registered(domain: &str) -> Option<&str> {
+    psl::domain_str(domain)
+}
+
+/// The hosts that may have the domain's site: the domain, its parent and the
+/// registered domain, then that one's `www`, where many a site is only.
+fn hosts(domain: &str) -> Vec<String> {
+    let mut hosts = vec![domain.to_owned()];
+    // The `www` of a suffix is another's, like any name under it.
+    let Some(registered) = registered(domain) else {
+        return hosts;
+    };
+    if domain != registered {
+        hosts.extend(domain.split_once('.').map(|(_, parent)| parent.to_owned()));
+        hosts.push(registered.to_owned());
+        hosts.dedup();
+    }
+    let www = format!("www.{registered}");
+    if !hosts.contains(&www) {
+        hosts.push(www);
     }
     hosts
 }
 
-/// The icon of the domain's site: `Some(None)` when a site answered but
-/// has no icon, `None` when no request was answered at all.
-fn find_icon(
-    domain: &str,
-    get: &dyn Fn(&str) -> Result<Vec<u8>, crate::RemoteError>,
-) -> Option<Option<SiteIcon>> {
-    let mut answered = false;
-    let mut fetch = |url: &str| match get(url) {
-        Ok(body) => {
-            answered = true;
-            Some(body)
-        }
-        Err(error) => {
-            log::debug!("no site icon at {url}: {error}");
-            None
-        }
+/// What asking for a domain's icon came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Search {
+    Found(SiteIcon),
+    /// Found on a site above the domain's own, which is down for now.
+    Substitute(SiteIcon),
+    /// All was read whole and there is none.
+    Missing,
+    /// Something answered, but not all that may name an icon or be one.
+    Unsure,
+    /// As [`Unsure`](Self::Unsure), as a site fell silent while it was
+    /// asked: the network may have gone.
+    CutOff,
+    /// Nothing answered: offline, or there is no site.
+    Unanswered,
+}
+
+/// Looks for the icon on the sites of the domain's [`hosts`].
+fn find_icon(domain: &str, fetch: &dyn Fn(&str) -> Result<HttpAnswer, RemoteError>) -> Search {
+    let site = registered(domain).unwrap_or(domain);
+    let mut sites = Sites {
+        fetch,
+        site,
+        homes: HashSet::new(),
+        asked: HashSet::new(),
+        failed: HashMap::new(),
+        down: HashSet::new(),
+        cut_off: false,
     };
+    let mut all = None;
     for host in hosts(domain) {
-        let base = format!("https://{host}");
-        let (touch, raster) = fetch(&format!("{base}/"))
-            .map(|page| page_icons(page.get(..MAX_PAGE).unwrap_or(&page), &base))
-            .unwrap_or_default();
-        // Touch icons are large; a page's other icons are often 16 or 32
-        // pixels, so the well-known touch icon goes before them.
-        let mut urls: Vec<String> = Vec::new();
-        for url in touch
-            .into_iter()
-            .chain([format!("{base}/apple-touch-icon.png")])
-            .chain(raster)
-            .chain([format!("{base}/favicon.ico")])
-        {
-            if !urls.contains(&url) {
-                urls.push(url);
-            }
-        }
-        for url in urls {
-            let body = if url.starts_with("data:") {
-                data_url(&url)
+        let Some(latest) = sites.ask(&host) else {
+            continue;
+        };
+        if let Search::Found(icon) = latest {
+            return if host != domain && sites.down.contains(domain) {
+                Search::Substitute(icon)
             } else {
-                fetch(&url)
+                Search::Found(icon)
             };
-            if let Some(icon) = body.and_then(icon_of) {
-                return Some(Some(icon));
+        }
+        // Any of them may be the one that showed the known icon.
+        all = Some(match all {
+            Some(before) if before != latest => Search::Unsure,
+            _ => latest,
+        });
+    }
+    match all.unwrap_or(Search::Unanswered) {
+        Search::Unsure if sites.cut_off => Search::CutOff,
+        all => all,
+    }
+}
+
+/// The sites one search goes through.
+struct Sites<'a> {
+    fetch: &'a dyn Fn(&str) -> Result<HttpAnswer, RemoteError>,
+    /// The domain its owner registered.
+    site: &'a str,
+    /// The home pages read, and where their redirects led.
+    homes: HashSet<String>,
+    /// The icons asked for, and where their redirects led.
+    asked: HashSet<String>,
+    /// How many requests each host and port left unanswered.
+    failed: HashMap<String, usize>,
+    /// The hosts whose home page failed for now.
+    down: HashSet<String>,
+    /// Whether a host answered at first and then no more.
+    cut_off: bool,
+}
+
+impl Sites<'_> {
+    fn fetch(&mut self, url: &str) -> Option<HttpAnswer> {
+        let host = Url::parse(url).ok()?.authority().to_owned();
+        let failed = self.failed.entry(host).or_default();
+        if *failed >= MAX_FAILED {
+            return None;
+        }
+        match (self.fetch)(url) {
+            Ok(mut answer) => {
+                // A redirect may name the port that goes without saying.
+                if let Ok(url) = Url::parse(&answer.url) {
+                    answer.url = url.into();
+                }
+                Some(answer)
+            }
+            Err(error) => {
+                log::debug!("no answer from {url}: {error}");
+                *failed += 1;
+                None
             }
         }
     }
-    answered.then_some(None)
+
+    /// Whether `host` is the owner's main site, not a subdomain.
+    fn is_main(&self, host: &str) -> bool {
+        host.strip_prefix("www.").unwrap_or(host) == self.site
+    }
+
+    /// Looks for the icon on the site of `host`; `None` when another host
+    /// already led there.
+    fn ask(&mut self, host: &str) -> Option<Search> {
+        let home = Url::parse(&format!("https://{host}/")).ok()?;
+        if !self.homes.insert(home.as_str().to_owned()) {
+            return None;
+        }
+        // A subdomain that only leads to a service its owner uses (their
+        // webmail, a sign-in page) would show that one's icon.
+        let site = self.site;
+        let mut main = self.is_main(host);
+        let elsewhere = |url: &str, main: bool| {
+            let url = Url::parse(url).ok();
+            !main && url.as_ref().and_then(Url::domain).and_then(registered) != Some(site)
+        };
+        let mut answered = false;
+        let mut silent = false;
+        let mut whole = false;
+        let mut urls = Vec::new();
+        if let Some(answer) = self.fetch(home.as_str()) {
+            answered = true;
+            if matches!(answer.status, 429 | 500..=599) {
+                self.down.insert(host.to_owned());
+            }
+            whole = is_final(&answer);
+            if elsewhere(&answer.url, main) {
+                return Some(if whole {
+                    Search::Missing
+                } else {
+                    Search::Unsure
+                });
+            }
+            let landed = Url::parse(&answer.url).unwrap_or_else(|_| home.clone());
+            self.homes.insert(landed.as_str().to_owned());
+            main |= landed.host_str().is_some_and(|host| self.is_main(host));
+            // An error's page names none.
+            let icons = answer
+                .into_body()
+                .ok()
+                .map(|page| page_icons(&page, &landed));
+            whole &= icons.as_ref().is_none_or(|icons| icons.whole);
+            let icons = icons.unwrap_or_default();
+            // Touch icons are large; a page's other icons are often 16 or 32
+            // pixels, so the well-known touch icon goes before them.
+            urls.extend(icons.touch);
+            urls.extend(resolve(&landed, TOUCH_ICON));
+            urls.extend(icons.others);
+            urls.extend(resolve(&landed, FAVICON));
+            urls.extend(resolve(&home, TOUCH_ICON));
+        }
+        // The host may have what the site it leads to has not, and an icon
+        // where its home page fails.
+        urls.extend(resolve(&home, FAVICON));
+
+        for url in urls {
+            let body = if url.starts_with("data:") {
+                data_url(&url)
+            } else if !self.asked.insert(url.clone()) {
+                None
+            } else if let Some(answer) = self.fetch(&url) {
+                answered = true;
+                silent = false;
+                whole &= is_final(&answer);
+                // What a subdomain has itself is not the main site's, even
+                // if its home page leads there.
+                let own = Url::parse(&url).is_ok_and(|url| url.host() == home.host());
+                let main = if own { self.is_main(host) } else { main };
+                // Its page may name an icon kept elsewhere.
+                if elsewhere(&answer.url, main) && !elsewhere(&url, main) {
+                    // The main site may name the same one.
+                    self.asked.remove(&url);
+                    None
+                } else {
+                    self.asked.insert(answer.url.clone());
+                    answer.into_body().ok()
+                }
+            } else {
+                silent = true;
+                whole = false;
+                None
+            };
+            if let Some(icon) = body.and_then(icon_of) {
+                return Some(Search::Found(icon));
+            }
+        }
+        self.cut_off |= answered && silent;
+        Some(match (answered, whole) {
+            (false, _) => Search::Unanswered,
+            (true, false) => Search::Unsure,
+            (true, true) => Search::Missing,
+        })
+    }
 }
 
-/// The image of a fetched icon file as one the app shows: a PNG or a JPEG
-/// as it is, any other image (the largest of an ICO file, the first frame
-/// of an animation) as PNG. `None` for what is no image, or a blank one.
+const TOUCH_ICON: &str = "/apple-touch-icon.png";
+const FAVICON: &str = "/favicon.ico";
+
+/// Whether an answer says for good what is at its URL. One to who may be a
+/// robot does not: it is an error, or accepted with nothing in it.
+fn is_final(answer: &HttpAnswer) -> bool {
+    match answer.status {
+        200 => !answer.body.is_empty(),
+        404 | 410 => true,
+        _ => false,
+    }
+}
+
+/// The image of a fetched icon file as one the app shows: a PNG or a JPEG of
+/// up to [`MAX_ICON`] as it is, any other image (the largest of an ICO file,
+/// the first frame of an animation) as PNG. `None` for what is no image, or
+/// a blank one.
 fn icon_of(body: Vec<u8>) -> Option<SiteIcon> {
+    // The file is a stranger's: a decoder that panics on it read no image,
+    // and the thread goes on to the next domain.
+    panic::catch_unwind(|| decode(body)).ok().flatten()
+}
+
+fn decode(body: Vec<u8>) -> Option<SiteIcon> {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    let (media_type, data) = if body.starts_with(PNG) {
-        ("image/png", body)
-    } else if body.starts_with(&[0xff, 0xd8, 0xff]) {
-        ("image/jpeg", body)
-    } else if is_svg(&body) {
-        ("image/png", svg_png(&body)?)
+    let (media_type, data) = if is_svg(&body) {
+        ("image/png", png_of(&draw(&body)?)?)
     } else {
-        ("image/png", raster_png(&body)?)
+        let image = raster(&body)?;
+        if is_blank(&image) {
+            return None;
+        }
+        let keep = body.len() <= MAX_ICON;
+        if keep && body.starts_with(PNG) {
+            ("image/png", body)
+        } else if keep && body.starts_with(&[0xff, 0xd8, 0xff]) {
+            ("image/jpeg", body)
+        } else {
+            ("image/png", png_of(&scaled(image))?)
+        }
     };
-    (data.len() <= MAX_ICON).then(|| SiteIcon {
+    Some(SiteIcon {
         media_type: media_type.to_owned(),
         data: Bytes(data),
     })
@@ -386,20 +724,11 @@ fn is_svg(body: &[u8]) -> bool {
             .any(|window| window.eq_ignore_ascii_case(b"<svg"))
 }
 
-/// An SVG drawn as a square PNG of [`ICON_SIDE`] pixels, centered. Only
-/// images inside the file are drawn: an `href` naming a local file is not
-/// read.
-fn svg_png(svg: &[u8]) -> Option<Vec<u8>> {
-    use resvg::{tiny_skia, usvg};
+/// An SVG drawn as a square of [`ICON_SIDE`] pixels, centered.
+fn draw(svg: &[u8]) -> Option<DynamicImage> {
+    use resvg::tiny_skia;
 
-    let options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..usvg::Options::default()
-    };
-    let tree = usvg::Tree::from_data(svg, &options).ok()?;
+    let (_, tree) = crate::svg::drawable(std::str::from_utf8(svg).ok()?)?;
     let size = tree.size();
     let side = f32::from(ICON_SIDE);
     let scale = side / size.width().max(size.height());
@@ -409,14 +738,12 @@ fn svg_png(svg: &[u8]) -> Option<Vec<u8>> {
     );
     let mut pixmap = tiny_skia::Pixmap::new(u32::from(ICON_SIDE), u32::from(ICON_SIDE))?;
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let image =
-        image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take_demultiplied())?;
-    png_of(&image)
+    image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take_demultiplied())
+        .map(DynamicImage::ImageRgba8)
 }
 
-/// A raster image of any decoded format as PNG, scaled down to
-/// [`ICON_SIDE`] pixels a side.
-fn raster_png(body: &[u8]) -> Option<Vec<u8>> {
+/// A raster image of any decoded format.
+fn raster(body: &[u8]) -> Option<DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(body))
         .with_guessed_format()
         .ok()?;
@@ -425,22 +752,30 @@ fn raster_png(body: &[u8]) -> Option<Vec<u8>> {
     limits.max_image_height = Some(MAX_DECODED_SIDE);
     limits.max_alloc = Some(MAX_DECODED_BYTES);
     reader.limits(limits);
-    let image = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+/// The image within [`ICON_SIDE`] pixels a side, in its own shape.
+fn scaled(image: DynamicImage) -> DynamicImage {
     let side = u32::from(ICON_SIDE);
-    let image = if image.width() > side || image.height() > side {
+    if image.width() > side || image.height() > side {
         image.resize(side, side, image::imageops::FilterType::Triangle)
     } else {
         image
-    };
-    png_of(&image.into_rgba8())
+    }
 }
 
-/// The image as PNG; `None` when every pixel is transparent.
-fn png_of(image: &image::RgbaImage) -> Option<Vec<u8>> {
-    if image.pixels().all(|pixel| {
+/// Whether every pixel is transparent.
+fn is_blank(image: &DynamicImage) -> bool {
+    image.pixels().all(|(_, _, pixel)| {
         let [.., alpha] = pixel.0;
         alpha == 0
-    }) {
+    })
+}
+
+/// The image as PNG; `None` when it is blank.
+fn png_of(image: &DynamicImage) -> Option<Vec<u8>> {
+    if is_blank(image) {
         return None;
     }
     let mut png = Vec::new();
@@ -467,155 +802,181 @@ fn data_url(url: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// The icons a home page links to, as `https` or `data:` URLs: its touch
-/// icons, then its other icons, each larger first (a scalable one, SVG or
-/// of `sizes="any"`, largest). `base` is the page's `https://host`.
-fn page_icons(page: &[u8], base: &str) -> (Vec<String>, Vec<String>) {
-    let page = String::from_utf8_lossy(page);
-    let lower = page.to_ascii_lowercase();
-    let mut found: Vec<(u8, u32, String)> = Vec::new();
-    let mut rest = 0;
-    while let Some(start) = lower.get(rest..).and_then(|tail| tail.find("<link")) {
-        let start = rest + start;
-        let Some(end) = lower.get(start..).and_then(|tail| tail.find('>')) else {
-            break;
-        };
-        let end = start + end;
-        rest = end;
-        let (Some(tag), Some(tag_lower)) = (page.get(start..end), lower.get(start..end)) else {
-            continue;
-        };
-        let attributes = attributes(tag, tag_lower);
-        let value = |name: &str| {
-            attributes
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.as_str())
-        };
-        let rel = value("rel").unwrap_or_default().to_ascii_lowercase();
-        let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
-        let Some(href) = value("href").and_then(|href| absolute(href, base)) else {
-            continue;
-        };
-        let rank = if rels.iter().any(|rel| rel.starts_with("apple-touch-icon")) {
-            0
-        } else if rels.contains(&"icon") {
-            1
-        } else {
-            continue;
-        };
-        let sizes = value("sizes").unwrap_or_default();
-        let path = href
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+/// The icons a home page links to, as `https` or `data:` URLs, the first
+/// [`MAX_LINKS`] of each kind.
+#[derive(Default)]
+struct PageIcons {
+    touch: Vec<String>,
+    others: Vec<String>,
+    /// Whether the page was read to its end.
+    whole: bool,
+}
+
+/// The icons of the page at `url`, larger ones first (a scalable one, SVG or
+/// of `sizes="any"`, largest). As in a browser, its body may link to them
+/// too: some servers send the head before they know what goes there.
+fn page_icons(page: &[u8], url: &Url) -> PageIcons {
+    let text = String::from_utf8_lossy(page.get(..MAX_PAGE).unwrap_or(page));
+    let mut rest = text.as_ref();
+    let mut tokenizer = Tokenizer::new(Links::default(), Default::default());
+    let mut compared = 0;
+    while !rest.is_empty() && compared <= MAX_COMPARED {
+        let (step, after) = rest.split_at(rest.floor_char_boundary(STEP));
+        rest = after;
+        // One of these is before each attribute.
+        let marks = step
+            .bytes()
+            .filter(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'/'))
+            .count();
+        tokenizer.sink.marks += marks;
+        compared += tokenizer.sink.marks * marks;
+        let mut input = BufferQueue::default();
+        input.push_back(StrTendril::from_slice(step));
+        // The links treat scripts as raw text and never suspend parsing.
+        let result = tokenizer.feed(&mut input);
+        debug_assert!(matches!(result, TokenizerResult::Done));
+    }
+    let Links {
+        base, mut icons, ..
+    } = tokenizer.sink;
+    let whole = rest.is_empty() && page.len() <= MAX_PAGE;
+
+    let base = base
+        .and_then(|href| url.join(href.trim()).ok())
+        .filter(|base| !base.cannot_be_a_base());
+    let base = base.as_ref().unwrap_or(url);
+    // Stable: equal sizes keep the page's order.
+    icons.sort_by_key(|icon| std::cmp::Reverse(icon.size));
+    let (touch, others): (Vec<_>, Vec<_>) = icons.into_iter().partition(|icon| icon.touch);
+    let urls = |icons: Vec<IconLink>| -> Vec<String> {
+        icons
+            .iter()
+            .filter_map(|icon| resolve(base, &icon.href))
+            .take(MAX_LINKS)
+            .collect()
+    };
+    PageIcons {
+        touch: urls(touch),
+        others: urls(others),
+        whole,
+    }
+}
+
+/// What a page says of its icons.
+#[derive(Default)]
+struct Links {
+    /// The `href` of its first `<base>` with one, where its links start from.
+    base: Option<String>,
+    icons: Vec<IconLink>,
+    /// How many characters that may end an attribute were read since a token
+    /// ended.
+    marks: usize,
+}
+
+/// A `<link>` to an icon.
+struct IconLink {
+    href: String,
+    touch: bool,
+    /// The largest side it is said to have, in pixels; 0 when it is not.
+    size: u32,
+}
+
+impl IconLink {
+    /// `None` for a link to something else.
+    fn of(tag: &Tag) -> Option<Self> {
+        let href = attribute(tag, "href")?;
+        let rel = attribute(tag, "rel")?.to_ascii_lowercase();
+        let mut rels = rel.split_ascii_whitespace();
+        let touch = rels.clone().any(|rel| rel.starts_with("apple-touch-icon"));
+        if !touch && !rels.any(|rel| rel == "icon") {
+            return None;
+        }
+        let sizes = attribute(tag, "sizes").unwrap_or_default();
+        let media_type = attribute(tag, "type").unwrap_or_default();
+        let path = href.split(['?', '#']).next().unwrap_or_default();
         let scalable = sizes.trim().eq_ignore_ascii_case("any")
-            || value("type")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .contains("svg")
-            || path.ends_with(".svg")
-            || path.starts_with("data:image/svg");
+            || media_type.to_ascii_lowercase().contains("svg")
+            || path.to_ascii_lowercase().ends_with(".svg")
+            || is_image_data(href) && href.to_ascii_lowercase().contains("image/svg");
         let size = if scalable {
             u32::MAX
         } else {
             sizes
-                .split(['x', 'X'])
-                .next()
-                .and_then(|side| side.trim().parse().ok())
+                .split_ascii_whitespace()
+                .filter_map(|size| size.split(['x', 'X']).next()?.parse().ok())
+                .max()
                 .unwrap_or(0)
         };
-        found.push((rank, size, href));
+        Some(Self {
+            href: href.to_owned(),
+            touch,
+            size,
+        })
     }
-    // Stable: equal sizes keep the page's order.
-    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let (touch, icons): (Vec<_>, Vec<_>) = found.into_iter().partition(|(rank, ..)| *rank == 0);
-    let urls = |found: Vec<(u8, u32, String)>| -> Vec<String> {
-        found.into_iter().map(|(_, _, url)| url).collect()
-    };
-    (urls(touch), urls(icons))
 }
 
-/// The attributes of a tag's text (`<link …`), names lowercased and values
-/// with `&amp;` decoded.
-fn attributes(tag: &str, lower: &str) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let bytes = tag.as_bytes();
-    let mut at = tag.find(char::is_whitespace).unwrap_or(tag.len());
-    loop {
-        while bytes
-            .get(at)
-            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'/')
-        {
-            at += 1;
+/// The value of a tag's attribute.
+fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
+    tag.attrs
+        .iter()
+        .find(|attribute| attribute.name.local.as_ref() == name)
+        .map(|attribute| attribute.value.as_ref())
+}
+
+impl TokenSink for Links {
+    type Handle = ();
+
+    fn process_token(&mut self, token: Token, _: u64) -> TokenSinkResult<()> {
+        use TokenSinkResult::{Continue, RawData};
+        // An error may come in the middle of a tag.
+        if !matches!(token, Token::ParseError(_)) {
+            self.marks = 0;
         }
-        let name_start = at;
-        while bytes
-            .get(at)
-            .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'=' && *byte != b'/')
-        {
-            at += 1;
-        }
-        let Some(name) = lower.get(name_start..at).filter(|name| !name.is_empty()) else {
-            break;
+        let Token::TagToken(tag) = token else {
+            return Continue;
         };
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
+        if tag.kind != StartTag {
+            return Continue;
         }
-        let mut value = String::new();
-        if bytes.get(at) == Some(&b'=') {
-            at += 1;
-            while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-                at += 1;
+        match tag.name.as_ref() {
+            "script" => return RawData(RawKind::ScriptData),
+            "title" | "textarea" => return RawData(RawKind::Rcdata),
+            "style" | "noscript" | "iframe" | "xmp" | "noembed" | "noframes" => {
+                return RawData(RawKind::Rawtext);
             }
-            let (start, end) = match bytes.get(at) {
-                Some(quote @ (b'"' | b'\'')) => {
-                    let start = at + 1;
-                    let end = bytes
-                        .get(start..)
-                        .and_then(|tail| tail.iter().position(|byte| byte == quote))
-                        .map_or(bytes.len(), |end| start + end);
-                    at = end + 1;
-                    (start, end)
-                }
-                _ => {
-                    let start = at;
-                    while bytes
-                        .get(at)
-                        .is_some_and(|byte| !byte.is_ascii_whitespace())
-                    {
-                        at += 1;
-                    }
-                    (start, at)
-                }
-            };
-            value = tag
-                .get(start..end)
-                .unwrap_or_default()
-                .replace("&amp;", "&");
+            "base" if self.base.is_none() => {
+                self.base = attribute(&tag, "href").map(str::to_owned);
+            }
+            "link" => self.icons.extend(IconLink::of(&tag)),
+            _ => {}
         }
-        found.push((name.to_owned(), value));
+        Continue
     }
-    found
 }
 
-/// `href` as an `https` URL against `base` (`https://host`), or an image
-/// `data:` URL as it is; `None` for any other scheme.
-fn absolute(href: &str, base: &str) -> Option<String> {
+/// `href` on the page at `base` as an `https` URL (a site that still says
+/// `http` is asked over `https`), or an image `data:` URL as it is; `None`
+/// for any other scheme.
+fn resolve(base: &Url, href: &str) -> Option<String> {
     let href = href.trim();
-    let lower = href.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("data:image/") {
-        Some(href.to_owned())
-    } else if let Some(rest) = href.strip_prefix("//") {
-        Some(format!("https://{rest}"))
-    } else if href.starts_with('/') {
-        Some(format!("{base}{href}"))
-    } else if href.is_empty() || lower.contains(':') {
-        None
-    } else {
-        Some(format!("{base}/{href}"))
+    if href.is_empty() {
+        return None;
     }
+    if is_image_data(href) {
+        return href.split_once(':').map(|(_, data)| format!("data:{data}"));
+    }
+    let mut url = base.join(href).ok()?;
+    if url.scheme() == "http" {
+        url.set_scheme("https").ok()?;
+    }
+    (url.scheme() == "https").then(|| url.into())
+}
+
+/// Whether `href` holds an image itself.
+fn is_image_data(href: &str) -> bool {
+    href.trim_start()
+        .get(.."data:image/".len())
+        .is_some_and(|start| start.eq_ignore_ascii_case("data:image/"))
 }
 
 #[cfg(test)]

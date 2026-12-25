@@ -25,6 +25,7 @@ mod driver;
 mod engine;
 mod error;
 mod files;
+mod generated_address;
 mod idle;
 mod invites;
 mod junk;
@@ -49,6 +50,7 @@ mod sieve;
 mod storage;
 mod store_remote;
 mod submit;
+mod svg;
 #[cfg(test)]
 mod testing;
 pub mod threading;
@@ -77,6 +79,7 @@ pub use engine::rules::script as rule_script;
 pub use error::Error;
 pub use files::{FileEntry, FileError, FileErrorKind, FileWriter, Files};
 pub use fluxmail_proto::{DsnNotify, DsnRequest, DsnReturn};
+pub use generated_address::GeneratedAddress;
 pub use login::{BearerMechanism, ClientCertificate, Credential, Login, credential_origin_allowed};
 pub use mailauth::{DkimSigner, MailAuth, MailAuthError, NewDkimKey};
 pub use network::{Authority, Network, NetworkConfig};
@@ -97,18 +100,20 @@ pub use remote::{
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
 pub use services::{
-    CertificateFetcher, EngineOptions, ListVerifier, Services, Translator, UnsubscribeHttp,
+    CertificateFetcher, EngineOptions, HttpAnswer, ListVerifier, Services, Translator,
+    UnsubscribeHttp,
 };
+pub use shared::Abandon;
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AttachmentListing, AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage,
     DkimSetup, Filing, FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee,
     InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
     MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy,
-    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, SenderLogoRecord,
-    SiteIconRecord, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
-    ThreadLinks, TokenCounts, accepted, undelivered,
+    NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId, OpKind,
+    OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, Relocated, Relocation, Schedule,
+    SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredMailbox, StoredNetwork,
+    StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial, undelivered,
 };
 pub use store_remote::{
     BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem, RemoteReceipt,
@@ -119,3 +124,4 @@ pub use submit::{
     Envelope, FutureRelease, SmtpFinalReply, SmtpTransfer, StoredPart, Submission,
     SubmissionFeatures, Submitter, smtp_final_reply,
 };
+pub use svg::drawable_svg;

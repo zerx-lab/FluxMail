@@ -54,7 +54,8 @@ pub(crate) fn upload<T: DeserializeOwned>(
     raw: &[u8],
 ) -> Result<Option<T>, RemoteError> {
     let metadata = metadata.to_string();
-    // `path` may carry the method's own query parameters.
+    // `path` may carry the method's own query parameters. Gmail's quota is
+    // per method call: the start of an upload pays for all of its chunks.
     let cost = quota::cost(&method, path);
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let path = format!("/upload/gmail/v1/users/me{path}");
@@ -146,7 +147,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
                     ("Content-Range", &range),
                 ],
                 chunk,
-                cost,
+                0,
             );
             let interrupted = match &send {
                 Ok(response) => {
@@ -163,7 +164,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
                         &session,
                         &[("Content-Range", &format!("bytes */{}", raw.len()))],
                         &[],
-                        cost,
+                        0,
                     )
                     .and_then(|response| {
                         if response.status().as_u16() == 308 {
@@ -215,7 +216,10 @@ pub(crate) fn upload<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::quota::{Budget, Priority};
     use crate::tests::{serve_wire, wire};
     use serde_json::json;
 
@@ -305,6 +309,55 @@ mod tests {
             Some(json!({"id":"sent"}))
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn an_upload_is_charged_once_however_many_chunks_it_takes() {
+        let length = 20 * CHUNK;
+        let session = "/session?upload_id=1";
+        let mut steps = vec![wire(
+            "POST",
+            "/upload/gmail/v1/users/me/messages/send?uploadType=resumable",
+            200,
+            "Location: /session?upload_id=1\r\n",
+            String::new(),
+            |_, _| {},
+        )];
+        for end in (CHUNK..length).step_by(CHUNK) {
+            steps.push(wire(
+                "PUT",
+                session,
+                308,
+                &format!("Range: bytes=0-{}\r\n", end - 1),
+                String::new(),
+                |_, _| {},
+            ));
+        }
+        steps.push(wire(
+            "PUT",
+            session,
+            200,
+            "Content-Type: application/json\r\n",
+            json!({"id":"sent"}).to_string(),
+            |_, _| {},
+        ));
+        let (http, server) = serve_wire(steps);
+        let budget = Arc::new(Budget::default());
+        // What background work may use of a minute's quota.
+        budget.admit(4_800, Priority::Foreground).unwrap();
+        let http = http.with_budget(Arc::clone(&budget));
+        let sent = upload::<Value>(
+            &http,
+            Method::POST,
+            "/messages/send",
+            &json!({}),
+            &vec![b'x'; length],
+        );
+        assert_eq!(sent.unwrap(), Some(json!({"id":"sent"})));
+        server.join().unwrap();
+        // One send of 100 units leaves 1,100 of the 6,000.
+        budget.admit(1_100, Priority::Foreground).unwrap();
+        assert!(budget.admit(1, Priority::Foreground).is_err());
     }
 
     /// Uploads a message of several chunks; the server answers the start,

@@ -1,4 +1,4 @@
-use fluxmail_proto::{AbuseKind, Command, EmailAddress, MailboxRole};
+use fluxmail_proto::{AbuseKind, Command, EmailAddress, MailboxRole, Query, Response};
 
 use crate::engine::rig::{self, Rig};
 use crate::testing::unseen;
@@ -26,6 +26,12 @@ fn a_report_goes_to_the_address_the_message_names() {
     let (rig, sent, id) = start(&spam(
         "X-Report-Abuse: Please report to <mailto:abuse@spam.example?subject=x>\r\n",
     ));
+    assert_eq!(
+        rig.engine
+            .query(Query::AbuseContact { message: id })
+            .unwrap(),
+        Response::AbuseContact(Some("abuse@spam.example".to_owned()))
+    );
 
     rig.engine
         .execute(Command::ReportAbuse {

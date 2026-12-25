@@ -30,6 +30,8 @@ pub(crate) fn accept_code(intent: bool, in_body: bool, score: u16, runner_up: u1
 #[derive(Debug, Default)]
 struct Evidence {
     local_auth: bool,
+    /// The words beside it call it a code.
+    labelled: bool,
     standalone: bool,
     prominent: bool,
     subject_match: bool,
@@ -46,6 +48,10 @@ impl Candidate {
     fn score(&self, subject: Context, expiry: bool) -> (bool, u16) {
         let e = &self.evidence;
         if e.excluded || (subject.other && !e.local_auth) {
+            return (false, 0);
+        }
+        // `From May 2025 you need a passcode`, `Use Auth0 to log in`.
+        if candidate::is_year_or_name(&self.code) && !(e.labelled || e.standalone || e.grouped) {
             return (false, 0);
         }
         // A prominent isolated group repeated in the subject can identify a
@@ -119,6 +125,7 @@ impl Scan {
             } else {
                 Context::local(before, after)
             };
+            let labelled = semantics::labels(before, after);
             let candidate =
                 if let Some(existing) = self.candidates.iter_mut().find(|v| v.code == code) {
                     existing
@@ -139,6 +146,7 @@ impl Scan {
             let e = &mut candidate.evidence;
             e.excluded |= local.other;
             e.local_auth |= local.auth;
+            e.labelled |= labelled;
             e.standalone |= alone;
             e.prominent |= prominent;
             e.grouped |= line.len() > before.len() + code.len() + after.len();
@@ -163,9 +171,12 @@ impl Scan {
                 return;
             }
             let local = Context::local(before, after);
-            subject_code |= local.auth && !local.other;
+            let labelled = semantics::labels(before, after);
+            subject_code |=
+                local.auth && !local.other && (labelled || !candidate::is_year_or_name(code));
             if let Some(item) = self.candidates.iter_mut().find(|v| v.code == code) {
                 item.evidence.subject_match = true;
+                item.evidence.labelled |= labelled;
                 item.evidence.grouped |= subject.len() > before.len() + code.len() + after.len();
             }
         });

@@ -2,7 +2,11 @@
 
 mod picker;
 
-use std::{borrow::Cow, collections::HashSet, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use fluxmail_proto::Correspondent;
 use nsh_core::{keymap::When, prelude::*};
@@ -15,7 +19,7 @@ use crate::{
     ui::{self, ButtonSize},
 };
 
-use super::Issue;
+use super::{Issue, Landing};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Field {
@@ -60,42 +64,83 @@ impl Recipients {
         }
     }
 
+    /// Adds the people of `field` to `seen`, with `typed` those still being
+    /// typed too (tracked).
+    fn collect(self, field: Field, typed: bool, seen: &mut HashSet<String>) {
+        let Row { chips, input } = self.row(field);
+        chips.with(|list| {
+            seen.extend(
+                list.iter()
+                    .map(|person| mailbox_key(&person.address).into_owned()),
+            );
+        });
+        if typed {
+            input.with(|raw| {
+                // A valid mailbox in an unfinished list still belongs to this field.
+                seen.extend(tokens(raw).filter_map(|token| {
+                    let (_, address) = split_display_address(token)?;
+                    let address = recipient_address(address)?;
+                    Some(mailbox_key(address.as_str()).into_owned())
+                }));
+            });
+        }
+    }
+
+    /// Whom an addition to `target` leaves where they are: its own people,
+    /// and the blind ones, who never move into a header everyone reads.
+    /// Anyone else moves to `target`.
     fn existing(self, target: Field, include_target_input: bool) -> HashSet<String> {
         let mut seen = HashSet::new();
-        for field in Field::ALL {
-            // An explicit Bcc addition can move an existing visible recipient.
-            if target == Field::Bcc && field != Field::Bcc {
-                continue;
-            }
-            let Row { chips, input } = self.row(field);
-            chips.with(|list| {
-                seen.extend(
-                    list.iter()
-                        .map(|person| mailbox_key(&person.address).into_owned()),
-                );
-            });
-            if include_target_input || field != target {
-                input.with(|raw| {
-                    // A valid mailbox in an unfinished list still belongs to this field.
-                    seen.extend(tokens(raw).filter_map(|token| {
-                        let (_, address) = split_display_address(token)?;
-                        let address = recipient_address(address)?;
-                        Some(mailbox_key(address.as_str()).into_owned())
-                    }));
-                });
-            }
+        self.collect(target, include_target_input, &mut seen);
+        if target != Field::Bcc {
+            self.collect(Field::Bcc, true, &mut seen);
         }
         seen
+    }
+
+    /// Everyone in any field, those still being typed too (tracked).
+    fn everyone(self) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        for field in Field::ALL {
+            self.collect(field, true, &mut seen);
+        }
+        seen
+    }
+
+    /// Whom the contact picker shows as added when it adds to `target`.
+    /// Unlike an address typed there, a group chosen in it moves nobody
+    /// between the visible fields.
+    fn entered(self, target: Field) -> HashSet<String> {
+        match target {
+            Field::Bcc => self.existing(target, true),
+            Field::To | Field::Cc => self.everyone(),
+        }
+    }
+
+    /// The first of `people` who cannot join `field` because they get a
+    /// blind copy (untracked).
+    fn blind_among(self, field: Field, people: &[Correspondent]) -> Option<SharedString> {
+        if field == Field::Bcc {
+            return None;
+        }
+        let mut blind = HashSet::new();
+        untracked(|| self.collect(Field::Bcc, true, &mut blind));
+        people
+            .iter()
+            .find(|person| blind.contains(mailbox_key(&person.address).as_ref()))
+            .map(|person| SharedString::from(display_mailbox_address(&person.address)))
     }
 
     /// Everyone the message would go to now, tracked: committed people and the
     /// complete addresses still being typed, lowercase and in a stable order.
     pub(super) fn mailboxes(self) -> Vec<String> {
-        let mut all: Vec<String> = self.existing(Field::To, true).into_iter().collect();
+        let mut all: Vec<String> = self.everyone().into_iter().collect();
         all.sort_unstable();
         all
     }
 
+    /// Adds `people` to `field`, taking them out of the visible field they
+    /// were in. Returns how many were not there already.
     fn add(
         self,
         field: Field,
@@ -109,16 +154,36 @@ impl Recipients {
             if count == 0 {
                 return count;
             }
+            let added: HashSet<String> = people
+                .iter()
+                .map(|person| mailbox_key(&person.address).into_owned())
+                .collect();
+            let moves =
+                |person: &Correspondent| added.contains(mailbox_key(&person.address).as_ref());
             batch(|| {
-                if field == Field::Bcc {
-                    for row in [self.to, self.cc] {
-                        let is_blind = |person: &Correspondent| {
-                            used.contains(mailbox_key(&person.address).as_ref())
-                        };
-                        if row.chips.with(|list| list.iter().any(is_blind)) {
-                            row.chips
-                                .update(|list| list.retain(|person| !is_blind(person)));
-                        }
+                let mut names = HashMap::new();
+                for other in [Field::To, Field::Cc] {
+                    let chips = self.row(other).chips;
+                    if other == field || !chips.with(|list| list.iter().any(moves)) {
+                        continue;
+                    }
+                    chips.update(|list| {
+                        list.retain(|person| {
+                            let leaves = moves(person);
+                            if leaves && let Some(name) = &person.name {
+                                names.insert(
+                                    mailbox_key(&person.address).into_owned(),
+                                    name.clone(),
+                                );
+                            }
+                            !leaves
+                        });
+                    });
+                }
+                // An address typed on its own keeps the name it was known by.
+                for person in &mut people {
+                    if person.name.is_none() {
+                        person.name = names.remove(mailbox_key(&person.address).as_ref());
                     }
                 }
                 self.row(field).chips.update(|list| list.extend(people));
@@ -163,6 +228,14 @@ impl Recipients {
         let show_cc = session.show_cc;
         let show_bcc = session.show_bcc;
         let edit = session.edit;
+        let issue = session.issue;
+        let landing = session.landing;
+        // The pressed button goes away with its press: the keyboard goes on
+        // in the row it opened.
+        let open_row = move |field, shown: Signal<bool>| {
+            landing.with(|at| *at = Some(Landing::Recipients(field)));
+            shown.set(true);
+        };
         let recipient_row = move |field, anchor| {
             let row = self.row(field);
             let picker_trigger = ui::composer::recipient_picker_button(move || {
@@ -194,7 +267,7 @@ impl Recipients {
                                     tr("compose.cc"),
                                 )
                                 .disabled(busy)
-                                .on_press(move || show_cc.set(true))
+                                .on_press(move || open_row(Field::Cc, show_cc))
                             },
                         ))
                         .child(when(
@@ -206,7 +279,7 @@ impl Recipients {
                                     tr("compose.bcc"),
                                 )
                                 .disabled(busy)
-                                .on_press(move || show_bcc.set(true))
+                                .on_press(move || open_row(Field::Bcc, show_bcc))
                             },
                         ))
                 }))
@@ -222,6 +295,8 @@ impl Recipients {
                     picker: open,
                     hidden,
                     edit,
+                    issue,
+                    auto_focus: Landing::Recipients(field).take(landing),
                 },
                 trailing,
             )
@@ -255,6 +330,8 @@ pub(super) struct RecipientSession<E> {
     pub(super) busy: Signal<bool>,
     pub(super) picker: Signal<Option<Field>>,
     pub(super) edit: E,
+    pub(super) issue: Signal<Option<Issue>>,
+    pub(super) landing: Stored<Option<Landing>>,
 }
 
 pub(super) struct RecipientLists {
@@ -415,6 +492,8 @@ struct Autocomplete<E> {
     picker: Signal<Option<Field>>,
     hidden: Signal<HashSet<String>>,
     edit: E,
+    issue: Signal<Option<Issue>>,
+    auto_focus: bool,
 }
 
 fn recipient_header_row(
@@ -431,6 +510,8 @@ fn recipient_header_row(
         picker,
         hidden,
         edit,
+        issue,
+        auto_focus,
     } = settings;
     let suggestions = signal(None);
     let highlighted = signal(None::<String>);
@@ -556,27 +637,40 @@ fn recipient_header_row(
     let on_change = move |next: String| {
         batch(|| {
             dismissed.set(false);
+            let mut blind = None;
             if !composing.get_untracked()
                 && let Some((at, sep)) = delimiters(&next).last()
                 && let Some(head) = next.get(..at)
                 && let Ok(parsed) = parse_recipient_tokens(head, &[], field.label())
             {
-                if !parsed.is_empty() {
-                    animate_chips();
-                    recipients.add(field, parsed, false);
+                blind = recipients.blind_among(field, &parsed);
+                if blind.is_some() {
+                    input.set(next);
+                } else {
+                    if !parsed.is_empty() {
+                        animate_chips();
+                        recipients.add(field, parsed, false);
+                    }
+                    input.set(
+                        next.get(at + sep.len_utf8()..)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
                 }
-                input.set(
-                    next.get(at + sep.len_utf8()..)
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
             } else {
                 input.set(next);
             }
             edit();
+            if let Some(address) = blind {
+                issue.set(Some(Issue::AlreadyBlind(address)));
+            }
         });
     };
-    let commit = move |people| {
+    let commit = move |people: Vec<Correspondent>| {
+        if let Some(address) = recipients.blind_among(field, &people) {
+            issue.set(Some(Issue::AlreadyBlind(address)));
+            return;
+        }
         animate_chips();
         batch(|| {
             recipients.add(field, people, false);
@@ -672,6 +766,7 @@ fn recipient_header_row(
                 on_submit,
             )
             .element_ref(&input_ref)
+            .auto_focus(auto_focus)
             .submit_behavior(SubmitBehavior::Submit)
             .auto_capitalize(AutoCapitalize::None)
             .auto_correct(false)

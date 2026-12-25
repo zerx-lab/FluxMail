@@ -1,8 +1,9 @@
 //! The dialog that adds an account, over the window: first how (signing
 //! in with Google, or any other address), then the form of that way, which
 //! finds the servers and signs in before it closes. Each step slides in
-//! from the side it comes from; Back returns to the choice. Closing it ends
-//! a sign-in still waiting, and asks before losing what was typed.
+//! from the side it comes from; Back returns to the choice and keeps what
+//! was typed for either way. Closing it ends a sign-in still waiting, and
+//! asks before losing what was typed.
 
 use std::rc::Rc;
 
@@ -38,13 +39,15 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
     // Which way the step coming in slides from: forward from the end,
     // back from the start.
     let forward = stored(true);
-    // The form's draft while the form shows.
-    let form = stored(None::<Draft>);
+    let draft = Draft::new(
+        store,
+        match opened_at {
+            AddStep::Choose => AddMethod::Automatic,
+            AddStep::Form(method) => method,
+        },
+    );
     let dismiss = move || nav.close_add_account();
-    let close = move || match form.get() {
-        Some(draft) => draft.close(dismiss),
-        None => dismiss(),
-    };
+    let close = move || draft.close(dismiss);
     let on_added: Rc<dyn Fn()> = Rc::new(dismiss);
     let title = move || match step.get() {
         AddStep::Choose => nsh_core::t!("accounts.add.title"),
@@ -53,22 +56,18 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
     };
     let choose = move |method: AddMethod| {
         forward.replace(true);
+        draft.start(method);
         step.set(AddStep::Form(method));
     };
     let back = move || {
         forward.replace(false);
-        form.replace(None);
         step.set(AddStep::Choose);
     };
     let reduced = reduce_motion();
     let body = dynamic(move || {
         let content = match step.get() {
             AddStep::Choose => ui::dialog_body().child(choices(choose)).into_element(),
-            AddStep::Form(method) => {
-                let draft = Draft::new(store, method);
-                form.replace(Some(draft));
-                account_form(draft, back, Rc::clone(&on_added)).into_element()
-            }
+            AddStep::Form(_) => account_form(draft, back, Rc::clone(&on_added)).into_element(),
         };
         let distance = if forward.get() {
             ui::SLIDE_LG

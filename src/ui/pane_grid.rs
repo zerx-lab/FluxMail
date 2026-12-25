@@ -7,13 +7,13 @@
 use nsh_base::{resize_handle, theme};
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
-    element::{KeyOptions, LayoutCurve, LayoutTransition, StyleRefinement, on_key_with},
+    element::{LayoutCurve, LayoutTransition, StyleRefinement},
     geometry::Axis,
     prelude::*,
 };
 
 use super::{
-    columns::HANDLE_THUMB_CLASS,
+    columns::{HANDLE_THUMB_CLASS, RESIZE_STEP, nudge_by_keys},
     motion::{BASE_MS, fade_in, settle},
     tokens::RING_WIDTH,
 };
@@ -27,9 +27,6 @@ const PANE_MIN_WIDTH: Points = px(240.0);
 /// The least height a pane keeps where the grid has the room: the
 /// toolbar and the envelope's first lines.
 const PANE_MIN_HEIGHT: Points = px(200.0);
-
-/// Points per arrow press or assistive adjustment.
-const RESIZE_STEP: f32 = 16.0;
 
 /// The grip of a seam between stacked panes, lying across it.
 const HANDLE_THUMB_CLASS_STACKED: &str = "w-8 h-1 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
@@ -157,21 +154,66 @@ pub(crate) enum Node {
     },
 }
 
-/// The rects of `children` of a split along `stacked` within `area`.
+/// How a split shares its room out among its children.
+#[derive(Clone, Copy)]
+enum Shares {
+    /// Points per weight, and no child under its least length.
+    Weighted(f32),
+    /// Too little room for that: this share of its least length each.
+    Squeezed(f32),
+}
+
+impl Shares {
+    fn of(stacked: bool, children: &[(Node, f32)], extent: f32) -> Self {
+        let least: f32 = children
+            .iter()
+            .map(|(child, _)| child.least_extent(stacked))
+            .sum();
+        if least > extent {
+            return Self::Squeezed(extent / least);
+        }
+        // Raising a child to its least length takes room from the others,
+        // which can bring another one under its own.
+        let mut scale = f32::INFINITY;
+        for _ in 0..=children.len() {
+            let (mut room, mut weights) = (extent, 0.0);
+            for (child, weight) in children {
+                let least = child.least_extent(stacked);
+                if weight * scale < least {
+                    room -= least;
+                } else {
+                    weights += weight;
+                }
+            }
+            let next = if weights > 0.0 { room / weights } else { 0.0 };
+            if next >= scale {
+                break;
+            }
+            scale = next;
+        }
+        Self::Weighted(scale)
+    }
+
+    fn length(self, stacked: bool, child: &Node, weight: f32) -> f32 {
+        let least = child.least_extent(stacked);
+        match self {
+            Self::Weighted(scale) => (weight * scale).max(least),
+            Self::Squeezed(share) => least * share,
+        }
+    }
+}
+
+/// The rects of `children` of a split along `stacked` within `area`: by
+/// weight, each at least its least length where the area has the room.
 fn parts(
     stacked: bool,
     children: &[(Node, f32)],
     area: PaneRect,
 ) -> impl Iterator<Item = (&Node, PaneRect)> {
-    let total: f32 = children.iter().map(|(_, weight)| weight).sum();
-    let extent = area.extent(stacked);
+    let shares = Shares::of(stacked, children, area.extent(stacked));
     let mut offset = 0.0;
     children.iter().map(move |(child, weight)| {
-        let length = if total > 0.0 {
-            extent * weight / total
-        } else {
-            0.0
-        };
+        let length = shares.length(stacked, child, *weight);
         let rect = if stacked {
             PaneRect {
                 y: area.y + offset,
@@ -496,38 +538,43 @@ impl Node {
     }
 
     /// Moves `seam` `delta` points right or down within `area`, the two
-    /// children beside it keeping their least length where they have it.
+    /// children beside it keeping their least length. The lengths shown
+    /// become the weights, unless the seam stays where it is.
     pub(crate) fn resize(&mut self, seam: &Seam, delta: f32, area: PaneRect) {
-        let Some((_, rect)) = self.at(&seam.path, area) else {
-            return;
-        };
-        let extent = rect.extent(seam.stacked);
-        let Some(Self::Split { stacked, children }) = self.at_mut(&seam.path) else {
+        let Some((Self::Split { stacked, children }, rect)) = self.at(&seam.path, area) else {
             return;
         };
         let stacked = *stacked;
-        let total: f32 = children.iter().map(|(_, weight)| weight).sum();
-        let (Some((first, a)), Some((second, b))) =
-            (children.get(seam.index), children.get(seam.index + 1))
-        else {
+        let mut lengths: Vec<f32> = parts(stacked, children, rect)
+            .map(|(_, rect)| rect.extent(stacked))
+            .collect();
+        let (Some((first, _)), Some((second, _)), Some(&a), Some(&b)) = (
+            children.get(seam.index),
+            children.get(seam.index + 1),
+            lengths.get(seam.index),
+            lengths.get(seam.index + 1),
+        ) else {
             return;
         };
-        let (a, low) = (*a, first.least_extent(stacked));
-        let (pair, second_low) = (a + *b, second.least_extent(stacked));
-        if extent <= 0.0 || total <= 0.0 {
-            return;
-        }
-        let high = pair / total * extent - second_low;
+        let low = first.least_extent(stacked);
+        let high = a + b - second.least_extent(stacked);
         if low > high {
             return;
         }
-        let length = (a / total * extent + delta).clamp(low, high);
-        let weight = length / extent * total;
-        if let Some((_, a)) = children.get_mut(seam.index) {
-            *a = weight;
+        let length = (a + delta).clamp(low, high);
+        if length == a {
+            return;
         }
-        if let Some((_, b)) = children.get_mut(seam.index + 1) {
-            *b = pair - weight;
+        if let Some(first) = lengths.get_mut(seam.index) {
+            *first = length;
+        }
+        if let Some(second) = lengths.get_mut(seam.index + 1) {
+            *second = a + b - length;
+        }
+        if let Some(Self::Split { children, .. }) = self.at_mut(&seam.path) {
+            for ((_, weight), length) in children.iter_mut().zip(lengths) {
+                *weight = length;
+            }
         }
     }
 }
@@ -691,26 +738,8 @@ fn seam_handle(
         } else {
             view().w(px(1.0))
         });
-    // Only Linux hands a focused view its keys; the keymap works everywhere.
     let seam_ref = element_ref();
-    let focused = signal(false);
-    seam_ref.on_focus_in(move || focused.set(true));
-    seam_ref.on_focus_out(move || focused.set(false));
-    effect(move || {
-        if focused.get() {
-            let options = KeyOptions {
-                repeat: true,
-                ..KeyOptions::default()
-            };
-            let (back, forward) = if stacked {
-                ("up", "down")
-            } else {
-                ("left", "right")
-            };
-            on_key_with(back, options, move |_| nudge(-RESIZE_STEP));
-            on_key_with(forward, options, move |_| nudge(RESIZE_STEP));
-        }
-    });
+    nudge_by_keys(seam_ref, stacked, nudge);
     view()
         .absolute()
         .pointer_events(PointerEvents::BoxNone)
@@ -847,7 +876,12 @@ mod tests {
         grid.turn(2);
         assert_eq!(grid.stacked_around(2), Some(false));
         assert_eq!(grid.seams().len(), 2, "three side by side");
-        assert_eq!(grid.rect_of(2, AREA).map(|rect| rect.width), Some(225.0));
+        // Each has half the room of the first, but no less than its least.
+        let widths: Vec<f32> = keys(&grid, AREA)
+            .into_iter()
+            .map(|(_, rect)| rect.width.round())
+            .collect();
+        assert_eq!(widths, [420.0, PANE_MIN_WIDTH.0, PANE_MIN_WIDTH.0]);
     }
 
     #[test]
@@ -871,6 +905,58 @@ mod tests {
         grid.resize(&seam, 1000.0, AREA);
         let width = grid.rect_of(1, AREA).map_or(0.0, |rect| rect.width);
         assert!((width - PANE_MIN_WIDTH.0).abs() < 0.01, "{width}");
+    }
+
+    #[test]
+    fn panes_keep_their_least_size_as_the_grid_narrows_and_grow_back() {
+        let widths = |grid: &Node, area: PaneRect| -> Vec<f32> {
+            keys(grid, area)
+                .into_iter()
+                .map(|(_, rect)| rect.width.round())
+                .collect()
+        };
+        let wide = PaneRect {
+            width: 1076.0,
+            ..AREA
+        };
+        let narrow = PaneRect {
+            width: 828.0,
+            ..AREA
+        };
+        let mut grid = Node::Pane(0);
+        grid.insert(0, Edge::Right, 1);
+        let seam = grid.seams().pop().unwrap();
+        grid.resize(&seam, 1000.0, wide);
+        assert_eq!(widths(&grid, wide), [836.0, 240.0]);
+        assert_eq!(widths(&grid, narrow), [588.0, 240.0]);
+        // A press that moves nothing keeps the wide proportions.
+        grid.resize(&seam, 0.0, narrow);
+        assert_eq!(widths(&grid, wide), [836.0, 240.0]);
+        // The seam goes on from where it shows.
+        grid.resize(&seam, -100.0, narrow);
+        assert_eq!(widths(&grid, narrow), [488.0, 340.0]);
+
+        // A split inside keeps room for each of its panes, stacked or not.
+        let mut grid = Node::Split {
+            stacked: false,
+            children: vec![
+                (Node::Pane(0), 900.0),
+                (
+                    Node::Split {
+                        stacked: true,
+                        children: vec![(Node::Pane(1), 700.0), (Node::Pane(2), 100.0)],
+                    },
+                    100.0,
+                ),
+            ],
+        };
+        assert_eq!(widths(&grid, narrow), [588.0, 240.0, 240.0]);
+        assert_eq!(
+            grid.rect_of(2, narrow).map(|rect| rect.height.round()),
+            Some(200.0)
+        );
+        grid.turn(1);
+        assert_eq!(widths(&grid, narrow), [348.0, 240.0, 240.0]);
     }
 
     #[test]

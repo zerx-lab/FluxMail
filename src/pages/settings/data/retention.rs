@@ -7,7 +7,8 @@ use super::{folder_label, folder_name, form_dialog};
 use crate::{
     i18n::tr,
     nav::folder_sort_rank,
-    store::{Message, Store},
+    pages::accounts::guard::hold_settings,
+    store::{Message, Store, use_preferences},
     ui::{self, Icon, Variant},
 };
 
@@ -62,6 +63,7 @@ impl Draft {
             mailbox: self.mailbox.ok_or("data.retention.choose_folder")?,
             older_than_days,
             action: self.action,
+            archive: None,
             only_read: self.only_read,
             skip_flagged: self.skip_flagged,
         })
@@ -76,11 +78,43 @@ fn action_label(action: RetentionAction) -> &'static str {
     }
 }
 
-fn consequence(action: RetentionAction) -> &'static str {
-    match action {
-        RetentionAction::Archive => "data.retention.archive_consequence",
-        RetentionAction::Trash => "data.retention.trash_consequence",
-        RetentionAction::Delete => "data.retention.delete_consequence",
+/// What the rule does from now on. `target` is the folder it moves mail to,
+/// which archiving names: it can be the server's or one the person chose
+/// (tracked).
+fn consequence(store: Store, action: RetentionAction, target: Option<MailboxId>) -> String {
+    match (action, target) {
+        (RetentionAction::Archive, Some(folder)) => nsh_core::t!(
+            "data.retention.archive_consequence_to",
+            folder = folder_name(store, folder)
+        ),
+        (RetentionAction::Archive, None) => nsh_core::t!("data.retention.archive_consequence"),
+        (RetentionAction::Trash, _) => nsh_core::t!("data.retention.trash_consequence"),
+        (RetentionAction::Delete, _) => nsh_core::t!("data.retention.delete_consequence"),
+    }
+}
+
+/// What a stored rule does and when, naming the folder it archives in
+/// (tracked).
+fn summary(store: Store, policy: RetentionPolicy) -> String {
+    let archive = (policy.action == RetentionAction::Archive)
+        .then(|| store.retention_target(policy.mailbox, policy.action, policy.archive))
+        .and_then(Result::ok)
+        .flatten();
+    let action = match archive {
+        Some(folder) => nsh_core::t!(
+            "data.retention.archive_to",
+            folder = folder_name(store, folder)
+        ),
+        None => nsh_core::t!(action_label(policy.action)),
+    };
+    if policy.older_than_days == 1 {
+        nsh_core::t!("data.retention.summary_one", action = action)
+    } else {
+        nsh_core::t!(
+            "data.retention.summary",
+            action = action,
+            days = policy.older_than_days
+        )
     }
 }
 
@@ -223,17 +257,7 @@ fn row(
         index,
         ui::icon(Icon::Clock, ui::IconSize::Sm),
         move || SharedString::from(folder_name(store, mailbox)),
-        move || {
-            let policy = policy.get();
-            Some(
-                nsh_core::t!(
-                    "data.retention.summary",
-                    action = nsh_core::t!(action_label(policy.action)),
-                    days = policy.older_than_days
-                )
-                .into(),
-            )
-        },
+        move || Some(summary(store, policy.get()).into()),
         ui::list_status(
             move || {
                 store
@@ -284,24 +308,29 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
         draft.with(|_| ());
         issue.set(None);
     });
-    let refusal = computed(move || store.retention_refusal(mailbox.get()?, action.get()));
+    // The rule archives where the Archive button does.
+    let prefs = use_preferences();
+    let archive = move || prefs.archive_folder(store.folder_account(mailbox.get()?)?);
+    let target = computed(move || {
+        mailbox.get().map_or(Ok(None), |mailbox| {
+            store.retention_target(mailbox, action.get(), archive())
+        })
+    });
+    let refusal = computed(move || target.get().err());
     let ready = computed(move || {
-        refusal
-            .get()
-            .is_none()
-            .then(|| draft.with(Draft::policy).ok())
-            .flatten()
+        let target = target.get().ok()?;
+        let policy = draft.with(Draft::policy).ok()?;
+        Some(RetentionPolicy {
+            archive: archive().filter(|chosen| Some(*chosen) == target),
+            ..policy
+        })
     });
     let matches = resource(
         move || ready.get(),
         move |policy, _| async move { store.retention_matches(policy).await },
     );
-    let dismiss = move || {
+    let ask = move |leave: Box<dyn FnOnce()>| {
         if saving.get_untracked() || asking.get_untracked() {
-            return;
-        }
-        if draft.with_untracked(|draft| *draft == initial) {
-            close();
             return;
         }
         asking.set(true);
@@ -314,17 +343,19 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
             .await;
             asking.try_set(false);
             match answer {
-                Ok(true) => close(),
+                Ok(true) => leave(),
                 Ok(false) => {}
                 Err(message) => store.report("rules.discard.title", message),
             }
         });
     };
-    let dismiss = {
-        let dismiss = stored(std::rc::Rc::new(dismiss) as std::rc::Rc<dyn Fn()>);
-        move || {
-            let run = dismiss.get();
-            run();
+    let changed = computed(move || draft.with(|draft| *draft != initial));
+    hold_settings(move || changed.get(), ask);
+    let dismiss = move || {
+        if changed.get_untracked() {
+            ask(Box::new(close));
+        } else if !saving.get_untracked() && !asking.get_untracked() {
+            close();
         }
     };
     let save = move || {
@@ -350,7 +381,7 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
                 format!(
                     "{}\n\n{}",
                     effect_now(policy.action, matching),
-                    nsh_core::t!(consequence(policy.action))
+                    consequence(store, policy.action, target.get().ok().flatten())
                 ),
             )
         });
@@ -426,7 +457,9 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
                         )
                         .stacked(),
                     )
-                    .child(ui::note(move || nsh_core::t!(consequence(action.get())))),
+                    .child(ui::note(move || {
+                        consequence(store, action.get(), target.get().ok().flatten())
+                    })),
             )
             .child(when(
                 move || refusal.get().is_some(),

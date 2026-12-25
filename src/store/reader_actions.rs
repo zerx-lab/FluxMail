@@ -33,6 +33,32 @@ pub(crate) struct Outcomes {
 }
 
 impl Store {
+    /// The unsent quick-reply text of message `id` (tracked).
+    pub(crate) fn quick_reply(self, id: MessageId) -> String {
+        self.quick_replies
+            .with(|drafts| drafts.get(&id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Keeps message `id`'s unsent quick-reply text; empty forgets it.
+    pub(crate) fn set_quick_reply(self, id: MessageId, text: &str) {
+        self.quick_replies.update(|drafts| {
+            if text.is_empty() {
+                drafts.remove(&id);
+            } else {
+                drafts.insert(id, text.to_owned());
+            }
+        });
+    }
+
+    /// Hands message `id`'s unsent quick-reply text over to the composer.
+    pub(crate) fn take_quick_reply(self, id: MessageId) -> String {
+        let mut text = None;
+        self.quick_replies
+            .update(|drafts| text = drafts.remove(&id));
+        text.unwrap_or_default()
+    }
+
     /// How the message authenticates. Reads its source and DNS.
     pub(crate) async fn message_authentication(
         self,
@@ -67,6 +93,14 @@ impl Store {
     pub(crate) async fn receipt_wanted(self, id: MessageId) -> Result<bool, Message> {
         match self.request(Query::ReceiptPending { message: id }).await? {
             Response::ReceiptPending(pending) => Ok(pending),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// The address the message itself names for abuse reports.
+    pub(crate) async fn abuse_contact(self, id: MessageId) -> Result<Option<String>, Message> {
+        match self.request(Query::AbuseContact { message: id }).await? {
+            Response::AbuseContact(contact) => Ok(contact),
             _ => Err(Message::MailOperation),
         }
     }

@@ -61,6 +61,9 @@ pub struct Model {
     /// Until when the message is snoozed, seconds since the Unix epoch: lists
     /// leave it out until then. `NULL` when it is not snoozed.
     pub snoozed_until: Option<i64>,
+    /// When the message last came back from a snooze, seconds since the Unix
+    /// epoch; `NULL` when it never did.
+    pub returned_at: Option<i64>,
     /// Outlook's Focused Inbox classification: `1` Focused, `0` Other,
     /// `NULL` for a message that has none.
     #[sea_orm(column_type = "Integer")]
@@ -75,6 +78,10 @@ pub struct Model {
     /// since the Unix epoch. `NULL` when the server tells neither; searches
     /// by save date then go by `date`.
     pub saved_at: Option<i64>,
+    /// When the account's server received the message (IMAP `INTERNALDATE`),
+    /// seconds since the Unix epoch; `NULL` when it does not say. A move
+    /// leaves it alone: signatures are judged as of it.
+    pub arrived_at: Option<i64>,
     /// How urgent the sender calls the message: `-1` low, `1` high, `NULL`
     /// normal.
     #[sea_orm(column_type = "Integer")]

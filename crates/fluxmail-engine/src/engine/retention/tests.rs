@@ -1,13 +1,13 @@
 use fluxmail_proto::{
-    Command, Event, MailboxId, MailboxRole, MessageFlags, Query, Response, RetentionAction,
-    RetentionPolicy,
+    Command, Event, MailboxId, MailboxRole, MessageFlags, MessageId, Query, ReplyReminder,
+    Response, RetentionAction, RetentionPolicy,
 };
 
-use super::INTERVAL;
+use super::{DAY, INTERVAL};
 use crate::engine::rig::{self, Rig};
 use crate::engine::snooze::pass;
 use crate::testing::{Fixture, seen, unseen};
-use crate::{Clock, Error};
+use crate::{Clock, Error, Storage};
 
 /// The fixture's clock reads 2025-12-01 00:00 UTC: this is 91 days before.
 const SEPTEMBER: &str = "Mon, 01 Sep 2025 00:00:00 +0000";
@@ -51,6 +51,7 @@ fn policy(mailbox: MailboxId, days: u32, action: RetentionAction) -> RetentionPo
         mailbox,
         older_than_days: days,
         action,
+        archive: None,
         only_read: false,
         skip_flagged: false,
     }
@@ -99,6 +100,38 @@ fn old_messages_move_to_the_archive_on_the_server_too() {
     rig.sync();
     assert_eq!(rig.fx.server.uids_of("INBOX").len(), 1);
     assert_eq!(rig.fx.server.uids_of("Archive").len(), 3);
+}
+
+#[test]
+fn a_chosen_archive_folder_goes_before_the_servers_own() {
+    let fx = server_with_mail();
+    fx.server.add_mailbox("Receipts", None);
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let receipts = rig.mailbox("Receipts").id;
+    let filing = |mailbox, archive| RetentionPolicy {
+        archive: Some(archive),
+        ..policy(mailbox, 60, RetentionAction::Archive)
+    };
+
+    let unknown = set(&rig, filing(inbox, MailboxId::new(9999))).unwrap_err();
+    assert!(matches!(unknown, Error::MailboxNotFound(_)), "{unknown:?}");
+    let itself = set(&rig, filing(receipts, receipts)).unwrap_err();
+    assert!(matches!(itself, Error::InvalidRetention(_)), "{itself:?}");
+
+    set(&rig, filing(inbox, receipts)).unwrap();
+    assert_eq!(
+        subjects(&rig, "Receipts"),
+        ["Old read", "Old starred", "Old unread"]
+    );
+    assert!(subjects(&rig, "Archive").is_empty());
+
+    // A folder that cannot be an archive leaves it to the server's own.
+    rig.sync();
+    let trash = rig.mailbox("Trash").id;
+    set(&rig, filing(receipts, trash)).unwrap();
+    assert_eq!(subjects(&rig, "Archive").len(), 3);
+    assert!(subjects(&rig, "Trash").is_empty());
 }
 
 #[test]
@@ -169,13 +202,116 @@ fn trashing_and_deleting_go_through_the_move_and_delete_paths() {
     rig.sync();
     assert_eq!(rig.fx.server.uids_of("Trash").len(), 3);
 
-    // Deleting from the trash is for good.
+    // Deleting from the trash is for good. "Recent" is still too young for
+    // the inbox's rule, which the timer runs again by now.
+    rig.fx.clock.set(rig.fx.clock.now() + 20 * DAY);
     let trash = rig.mailbox("Trash").id;
-    set(&rig, policy(trash, 60, RetentionAction::Delete)).unwrap();
+    set(&rig, policy(trash, 20, RetentionAction::Delete)).unwrap();
     assert!(subjects(&rig, "Trash").is_empty());
     rig.sync();
     assert!(rig.fx.server.uids_of("Trash").is_empty());
     assert_eq!(rig.fx.server.uids_of("INBOX").len(), 1);
+}
+
+#[test]
+fn what_the_person_put_by_for_later_is_left_alone() {
+    let fx = server_with_mail();
+    for subject in ["Asked", "Plain"] {
+        fx.server
+            .deliver_raw("INBOX", &mail(subject, SEPTEMBER), seen());
+    }
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let [snoozed, aside, pinned, asked, plain] =
+        ["Old read", "Old unread", "Old starred", "Asked", "Plain"]
+            .map(|subject| rig.id_of(inbox, subject));
+    let now = rig.fx.clock.now();
+    let mut storage = rig.fx.storage.clone();
+    storage.set_snoozed(&[snoozed], Some(now + DAY)).unwrap();
+    storage.set_aside(&[aside], true).unwrap();
+    storage.set_pinned(&[pinned], true).unwrap();
+    let mut reminder = ReplyReminder {
+        message: asked,
+        account: rig.account,
+        due: now + DAY,
+        fired: false,
+    };
+    storage.put_reply_reminder(&reminder).unwrap();
+
+    set(&rig, policy(inbox, 60, RetentionAction::Delete)).unwrap();
+    assert!(storage.summaries(&[plain]).unwrap().is_empty());
+    for kept in [snoozed, aside, pinned, asked] {
+        assert_eq!(rig.stored(kept).mailbox, inbox);
+    }
+
+    // A reminder that fired holds the message no longer.
+    reminder.fired = true;
+    storage.put_reply_reminder(&reminder).unwrap();
+    set(&rig, policy(inbox, 60, RetentionAction::Delete)).unwrap();
+    assert!(storage.summaries(&[asked]).unwrap().is_empty());
+}
+
+#[test]
+fn the_days_of_a_message_back_from_a_snooze_count_from_its_return() {
+    let rig = Rig::new(server_with_mail());
+    let inbox = rig.mailbox("INBOX").id;
+    let start = rig.fx.clock.now();
+    let [read, unread] = ["Old read", "Old unread"].map(|subject| rig.id_of(inbox, subject));
+    let snooze = |messages: Vec<MessageId>, until| {
+        rig.engine
+            .execute(Command::Snooze { messages, until })
+            .unwrap();
+    };
+    snooze(vec![read, unread], Some(start + 10 * DAY));
+    set(&rig, policy(inbox, 60, RetentionAction::Archive)).unwrap();
+    assert_eq!(subjects(&rig, "INBOX"), ["Recent"]);
+
+    // One is brought back by hand, the other comes back at its time.
+    rig.fx.clock.set(start + DAY);
+    snooze(vec![unread], None);
+    pass(&rig.engine.shared);
+    assert_eq!(subjects(&rig, "INBOX"), ["Old unread", "Recent"]);
+    rig.fx.clock.set(start + 10 * DAY);
+    pass(&rig.engine.shared);
+    rig.sync();
+    assert_eq!(
+        subjects(&rig, "INBOX"),
+        ["Old read", "Old unread", "Recent"]
+    );
+
+    rig.fx.clock.set(start + 61 * DAY - 1);
+    pass(&rig.engine.shared);
+    assert_eq!(subjects(&rig, "INBOX"), ["Old read", "Old unread"]);
+    rig.fx.clock.set(start + 61 * DAY + INTERVAL);
+    pass(&rig.engine.shared);
+    assert_eq!(subjects(&rig, "INBOX"), ["Old read"]);
+    rig.fx.clock.set(start + 70 * DAY + INTERVAL);
+    pass(&rig.engine.shared);
+    assert!(subjects(&rig, "INBOX").is_empty());
+}
+
+#[test]
+fn the_days_in_the_trash_count_from_when_a_message_got_there() {
+    let rig = Rig::new(server_with_mail());
+    let inbox = rig.mailbox("INBOX").id;
+    let trash = rig.mailbox("Trash").id;
+    let start = rig.fx.clock.now();
+    rig.engine
+        .execute(Command::MoveMessages {
+            messages: vec![rig.id_of(inbox, "Old read")],
+            to: trash,
+        })
+        .unwrap();
+    rig.sync();
+
+    set(&rig, policy(trash, 30, RetentionAction::Delete)).unwrap();
+    assert_eq!(subjects(&rig, "Trash"), ["Old read"]);
+    rig.fx.clock.set(start + 30 * DAY - 1);
+    pass(&rig.engine.shared);
+    assert_eq!(subjects(&rig, "Trash"), ["Old read"]);
+    rig.fx.clock.set(start + 30 * DAY + INTERVAL);
+    pass(&rig.engine.shared);
+    assert!(subjects(&rig, "Trash").is_empty());
 }
 
 #[test]

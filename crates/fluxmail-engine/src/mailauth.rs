@@ -47,9 +47,19 @@ pub trait MailAuth: Send + Sync {
     /// field counts only when its `authserv-id` belongs to them and the
     /// receiving server wrote it.
     ///
+    /// `arrived_at` is when the account's server took the message in, as
+    /// the server itself says (seconds since the Unix epoch). A signature
+    /// is judged as of the time those hosts wrote into the message, else
+    /// as of `arrived_at`, else as of now.
+    ///
     /// A lookup that fails shows up as a `TempError` result of the check
     /// that needed it, never as a failure of the call.
-    fn authenticate(&self, raw: &[u8], receiving: &[String]) -> MessageAuthentication;
+    fn authenticate(
+        &self,
+        raw: &[u8],
+        receiving: &[String],
+        arrived_at: Option<i64>,
+    ) -> MessageAuthentication;
 
     /// The trusted `Authentication-Results` of the message and nothing
     /// else: no DNS lookup, no signature check. `receiving` is as for

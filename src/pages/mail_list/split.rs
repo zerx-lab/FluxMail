@@ -13,9 +13,9 @@
 //! pane closes as the newest pane beside it gives the main pane its
 //! message and goes.
 
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 
-use fluxmail_proto::{MessageId, MessageSummary};
+use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
 use nsh_base::{ColumnVisibility, MenuElement};
 use nsh_core::{
     TouchEvent, TouchPhase,
@@ -85,9 +85,6 @@ pub(crate) struct ReaderSplit {
     over: Signal<Option<Hover>>,
     size: Signal<Size<Points>>,
     shown: Signal<bool>,
-    /// Unsent quick-reply text, kept by message so a promotion or a reopened
-    /// reader keeps it.
-    quick_drafts: Signal<HashMap<MessageId, String>>,
     owner: Owner,
 }
 
@@ -107,27 +104,8 @@ impl ReaderSplit {
             over: signal(None),
             size: signal(Size::default()),
             shown: signal(false),
-            quick_drafts: signal(HashMap::new()),
             owner: Owner::current(),
         }
-    }
-
-    /// The unsent quick-reply text kept for message `id`.
-    pub(crate) fn quick_draft(self, id: MessageId) -> String {
-        self.quick_drafts
-            .with_untracked(|drafts| drafts.get(&id).cloned())
-            .unwrap_or_default()
-    }
-
-    /// Keeps message `id`'s unsent quick-reply text; empty forgets it.
-    pub(crate) fn set_quick_draft(self, id: MessageId, text: String) {
-        self.quick_drafts.update(|drafts| {
-            if text.is_empty() {
-                drafts.remove(&id);
-            } else {
-                drafts.insert(id, text);
-            }
-        });
     }
 
     /// Restores the grid and focuses the main pane: the main pane shows
@@ -336,20 +314,27 @@ pub(crate) fn split_reader_surface() -> AnyElement {
     let nav = ensure_nav();
     let ws = ensure_mail_workspace();
     let split = ws.split;
-    split.shown.set(true);
+    // A change of the environment (reduced motion) renders the panel of the
+    // old workspace once more after that is gone.
+    if !split.shown.try_set(true) {
+        return view().into_element();
+    }
     cleanup(move || {
         split.shown.try_set(false);
         split.over.try_set(None);
     });
     // Choosing a message in the list reads it in the main pane: a pane
     // filling the reader restores so the main is visible, and the focus
-    // goes back there.
+    // goes back there. The list going on by itself, once the message there
+    // left, takes the focus from no pane.
     let chosen = computed(move || {
         ws.selected
             .with(|message| message.as_ref().map(|message| message.id))
     });
     effect(move || {
-        let _ = chosen.get();
+        if chosen.get().is_none() || ws.auto_selected.get() {
+            return;
+        }
         untracked(|| {
             split.maximized.set(None);
             split.activate(MAIN);
@@ -661,6 +646,17 @@ fn kept(store: Store, nav: Nav, ws: MailWorkspace, key: PaneKey, id: MessageId) 
         move |_, _| async move { store.message_summary(id).await.map(Rc::new) },
     );
     let selected = computed(move || summary.with(|loaded| loaded.cloned()));
+    let home = stored(None::<MailboxId>);
+    effect(move || {
+        let Some(now) = selected.with(|message| message.as_ref().map(|message| message.mailbox))
+        else {
+            return;
+        };
+        let moved = home.with(|home| *home.get_or_insert(now) != now);
+        if moved {
+            split.close(key);
+        }
+    });
     effect(move || {
         if summary.with_error(|error| error == Some(&Message::NotFound)) {
             split.close(key);

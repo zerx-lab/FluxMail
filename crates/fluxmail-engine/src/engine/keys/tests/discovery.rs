@@ -282,6 +282,50 @@ fn a_key_the_person_chose_is_not_downgraded_by_a_lookup() {
     assert!(key.verification.is_verified());
 }
 
+#[test]
+fn a_lookup_renews_an_expired_key_the_person_chose_and_keeps_their_choices() {
+    const LATER: i64 = 4_000_000_000;
+    let fx = Fixture::new();
+    let other = "joe@home.example";
+    fx.storage
+        .clone()
+        .put_key(NewKey {
+            scheme: CryptoScheme::OpenPgp,
+            fingerprint: "BBBB2222".to_owned(),
+            addresses: vec![JOE.to_owned(), other.to_owned()],
+            names: Vec::new(),
+            secret: false,
+            account: None,
+            created: 1,
+            expires: Some(2),
+            origin: KeyOrigin::Imported,
+            protected: false,
+            pending: false,
+            revoked: false,
+            public: b"mine".to_vec(),
+        })
+        .unwrap();
+    fx.certificates
+        .serve(KEYSERVER, format!("key:BBBB2222@{LATER}:{JOE}").as_bytes());
+    let engine = engine(&fx);
+    engine
+        .execute(Command::SetKeyVerified {
+            fingerprint: "BBBB2222".to_owned(),
+            verified: true,
+        })
+        .unwrap();
+
+    import(&engine, "BBBB2222").unwrap();
+
+    let keys = keys_of(&engine);
+    assert_eq!(keys.len(), 1);
+    let key = keys.first().unwrap();
+    assert_eq!(key.expires, Some(LATER));
+    assert_eq!(key.addresses, [JOE, other]);
+    assert_eq!(key.origin, KeyOrigin::Imported);
+    assert!(key.verification.is_verified());
+}
+
 const HKP_URL: &str =
     "https://keys.example.org/pks/lookup?op=get&options=mr&search=joe.doe%40example.org";
 

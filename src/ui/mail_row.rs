@@ -16,9 +16,7 @@ use super::{
         GUTTER, HAIRLINE, MESSAGE_ROW_HEIGHT, RING_WIDTH, UNREAD_DOT, list_avatar_size,
         small_radius, surface_radius,
     },
-    tooltip::tip,
 };
-use crate::i18n::tr;
 
 /// What a message row shows, made by the page from the message.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -41,8 +39,6 @@ pub(crate) struct MessageRowData {
     /// New mail in its conversation is not announced.
     pub(crate) muted: bool,
     pub(crate) attachment: bool,
-    /// The message awaits an answer.
-    pub(crate) needs_reply: bool,
     /// Its state in words for screen readers ("Unread · Starred"), which
     /// see neither the dot nor the star.
     pub(crate) status: SharedString,
@@ -162,9 +158,9 @@ pub(crate) fn message_row(
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(subject(data).flex_1())
+                // Tags give way before the subject loses half the line.
+                .child(subject(data).flex_1().min_w(percentage(0.5)))
                 .child(tag_chips(data))
-                .child(needs_reply_icon(data))
                 .child(marks(data))
                 .child(attachment(data))
                 .child(star(data)),
@@ -224,23 +220,6 @@ fn subject(data: Memo<MessageRowData>) -> Text {
             |s| s.font_weight(FontWeight::MEDIUM),
         )
         .text_color(move || theme().foreground)
-}
-
-/// A compact icon after the subject ("Needs reply").
-fn needs_reply_icon(data: Memo<MessageRowData>) -> impl IntoElement {
-    when(
-        move || is_desktop() && data.with(|data| data.needs_reply),
-        || {
-            view()
-                .flex_shrink(0.0)
-                .tooltip(tip(tr("mail.needs_reply"), Placement::Bottom))
-                .child(
-                    icon(Icon::Reply, IconSize::Sm)
-                        .text_color(move || theme().secondary_foreground),
-                )
-                .accessibility_elements_hidden(true)
-        },
-    )
 }
 
 fn tag_chips(data: Memo<MessageRowData>) -> impl IntoElement {

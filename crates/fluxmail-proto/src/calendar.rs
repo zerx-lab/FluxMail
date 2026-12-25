@@ -108,8 +108,9 @@ pub enum EventZone {
     /// what a `TZID` is that neither the calendar's own `VTIMEZONE` nor the
     /// IANA database resolves.
     Floating,
-    /// An IANA zone name (`Europe/Berlin`) or the name the calendar's
-    /// `VTIMEZONE` defines.
+    /// An IANA zone name (`Europe/Berlin`): the one the event names, or the
+    /// one that keeps the time of the calendar's `VTIMEZONE`. Only when no
+    /// zone does is it the name the `VTIMEZONE` defines.
     Named(String),
 }
 
@@ -149,6 +150,10 @@ pub struct InvitationState {
     /// How the person answered the version this message holds; `None` when
     /// they did not.
     pub response: Option<InvitationResponse>,
+    /// The message would change the event, but its sender has no say in
+    /// that: the calendar was not changed.
+    #[serde(default)]
+    pub refused: bool,
 }
 
 /// The event of an iTIP message: the first `VEVENT` of its `text/calendar`
@@ -183,7 +188,17 @@ pub struct Invitation {
     /// answer.
     pub comment: Option<String>,
     pub organizer: Option<Participant>,
+    /// The address that acts for the organizer (`SENT-BY` of `ORGANIZER`),
+    /// without `mailto:`.
+    #[serde(default)]
+    pub sent_by: Option<String>,
     pub attendees: Vec<Participant>,
+    /// The instances of the recurring event that the same calendar changes
+    /// or cancels: its other `VEVENT`s of this `UID`, each with its own
+    /// `recurrence_id` and without exceptions of its own. Empty when the
+    /// message is about a single instance.
+    #[serde(default)]
+    pub exceptions: Vec<Invitation>,
     #[serde(default)]
     pub state: InvitationState,
 }
@@ -247,6 +262,13 @@ pub struct EventOverride {
     /// The organizer cancelled this instance.
     #[serde(default)]
     pub cancelled: bool,
+    /// Who stands differently for this instance than for the event, or is
+    /// invited to it alone; everybody else is as the event has them.
+    #[serde(default)]
+    pub attendees: Vec<Participant>,
+    /// The mail message this change came from, when it came from mail.
+    #[serde(default)]
+    pub message: Option<MessageId>,
 }
 
 /// An event as a calendar holds it.

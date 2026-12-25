@@ -15,8 +15,8 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use fluxmail_proto::{
-    Attachment, AttachmentLocation, Correspondent, Invitation, ListInfo, MessageBody, MessageId,
-    PartId, Priority, Report, ReportedAuthentication, Sensitivity, Unsubscribe,
+    Attachment, AttachmentLocation, Correspondent, DraftHeader, Invitation, ListInfo, MessageBody,
+    MessageId, PartId, Priority, Report, ReportedAuthentication, Sensitivity, Unsubscribe,
 };
 use http::{Uri, uri::Scheme};
 use mail_parser::{
@@ -30,6 +30,7 @@ use crate::{AttachmentListing, NewMessage, RemoteMessage, ThreadLinks, compose::
 
 pub(crate) mod arrival;
 mod charsets;
+mod closed;
 mod encoded;
 mod fields;
 pub(crate) mod flowed;
@@ -225,6 +226,24 @@ fn subject_of(message: &Message<'_>, headers: &Headers<'_>) -> String {
     message.subject().unwrap_or_default().trim().to_owned()
 }
 
+/// The addresses of `Reply-To`, and that of `Sender`, of a raw message.
+pub(crate) fn reply_to_and_sender(raw: &[u8]) -> (Vec<String>, Option<String>) {
+    let Some(head) = PARSER.parse_headers(raw) else {
+        return (Vec::new(), None);
+    };
+    let reply_to = head
+        .reply_to()
+        .into_iter()
+        .flat_map(correspondents)
+        .map(|person| person.address)
+        .collect();
+    let sender = head
+        .sender()
+        .and_then(|list| correspondents(list).next())
+        .map(|person| person.address);
+    (reply_to, sender)
+}
+
 /// Outer message metadata used for cryptographic verification and Autocrypt.
 #[derive(Default)]
 pub(crate) struct SecurityHeaders {
@@ -404,6 +423,7 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
         cc: listing.cc,
         date: listing.date.or(remote.internal_date).unwrap_or(0),
         saved: remote.saved.or(remote.internal_date),
+        arrived: remote.internal_date,
         flags: remote.flags,
         keywords,
         email_id: remote.email_id.clone(),
@@ -655,25 +675,67 @@ fn is_calendar_part(mime_type: &str) -> bool {
     mime_type == "text/calendar" || mime_type == "application/ics"
 }
 
+/// Whether the message offers a calendar as another form of its text (iMIP,
+/// RFC 6047), and not only as a file.
+pub(crate) fn offers_calendar(raw: &[u8]) -> bool {
+    fn within(part: MessagePart<'_>) -> bool {
+        let alternatives = mime_type(&part) == "multipart/alternative";
+        part.is_multipart()
+            && part.children().any(|child| {
+                (alternatives && is_calendar_part(&mime_type(&child))) || within(child)
+            })
+    }
+    PARSER
+        .parse(raw)
+        .is_some_and(|message| within(message.root().root_part()))
+}
+
+/// The header fields of a message built here that came from
+/// [`Draft::headers`](fluxmail_proto::Draft::headers): those the engine does
+/// not write itself.
+pub(crate) fn added_headers(raw: &[u8]) -> Vec<DraftHeader> {
+    let Some(message) = PARSER.parse_headers(raw) else {
+        return Vec::new();
+    };
+    message
+        .headers()
+        .iter()
+        .map(|header| DraftHeader {
+            name: header.name().as_str().to_owned(),
+            value: unfolded(header.raw_value()),
+        })
+        .filter(|header| crate::compose::header_refusal(header).is_none())
+        .collect()
+}
+
+/// What the stored draft `raw` asks of the server that sends it.
+pub(crate) fn draft_delivery(raw: &[u8]) -> Option<crate::compose::Delivery> {
+    let message = PARSER.parse_headers(raw)?;
+    message.headers().iter().find_map(|header| {
+        crate::compose::Delivery::read(header.name().as_str(), &unfolded(header.raw_value()))
+    })
+}
+
 fn invitation_of(content: &Message<'_>, declared: Declared<'_>) -> Option<Invitation> {
     let mut parts = Vec::new();
     number(entities(content.root()), "", false, &mut parts);
     parts
         .iter()
         .filter(|(_, part)| is_calendar_part(&mime_type(part)))
-        .find_map(|(_, part)| {
-            let method = part
-                .content_type()
-                .and_then(|content_type| content_type.attribute("method"));
-            // Unfolded first: a fold may stand inside a character.
-            let bytes = ical::unfold(&part.decoded());
-            // Calendars are UTF-8 unless declared otherwise (RFC 5545 section
-            // 3.1.4), and programs that write one leave the mail's default
-            // label on it.
-            let charset =
-                charset_of(part).filter(|label| !charsets::is_mislabeled_utf8(label, &bytes));
-            ical::read(decode_in(charset, &bytes, declared).as_bytes(), method)
-        })
+        .find_map(|(_, part)| calendar_in(part, declared))
+}
+
+/// The event of the calendar `part` holds.
+fn calendar_in(part: &MessagePart<'_>, declared: Declared<'_>) -> Option<Invitation> {
+    let method = part
+        .content_type()
+        .and_then(|content_type| content_type.attribute("method"));
+    // Unfolded first: a fold may stand inside a character.
+    let bytes = ical::unfold(&part.decoded());
+    ical::read(
+        decode_in(charset_of(part), &bytes, declared).as_bytes(),
+        method,
+    )
 }
 
 /// The decoded bytes of the part `part` names, from the message's raw
@@ -852,9 +914,12 @@ pub fn body_sections(structure: &Structure) -> Vec<String> {
 /// downloaded.
 pub(crate) fn holds_container(structure: &Structure) -> bool {
     let skeleton = skeleton(structure, &|_| None);
-    PARSER
-        .parse(&skeleton)
-        .is_some_and(|message| files(&message).iter().any(|(_, part)| tnef_part(part)))
+    PARSER.parse(&skeleton).is_some_and(|message| {
+        files(&message, &Vec::new)
+            .0
+            .iter()
+            .any(|(_, part)| tnef_part(part))
+    })
 }
 
 /// A message's content when only its structure and some of its parts were
@@ -878,7 +943,7 @@ pub fn body_from_structure<'a>(
         Some(content) => assemble(id, head.as_ref(), &content, false),
         None => empty_body(id),
     };
-    for attachment in &mut body.attachments {
+    for attachment in body.attachments.iter_mut().chain(&mut body.calendars) {
         if fetched(&attachment.part.0).is_some() {
             continue;
         }
@@ -986,7 +1051,7 @@ fn assemble(
     let (shown, pasted) = shown_texts(content, whole, &declared);
     let mut text = join(shown.iter().map(|(_, text)| text));
     let mut html = shown_html(content, &shown, &declared);
-    let numbered = files(content);
+    let (numbered, calendars) = files(content, &declared);
     let streams: Vec<Option<Cow<'_, [u8]>>> = numbered
         .iter()
         .map(|(_, part)| tnef_part(part).then(|| part.decoded()))
@@ -1009,6 +1074,33 @@ fn assemble(
             .clone()
             .or_else(|| html.as_deref().map(html_to_text));
     }
+    // Many invitations hold their calendar twice, as a file too. The file is
+    // enough when it holds the same event.
+    let calendars: Numbered<'_> = if calendars.is_empty() {
+        calendars
+    } else {
+        let contained = containers
+            .iter()
+            .flatten()
+            .flat_map(|container| &container.files)
+            .filter(|file| is_calendar_part(&file.mime_type))
+            .filter_map(|file| ical::read(&file.data, None));
+        let attached: Vec<String> = numbered
+            .iter()
+            .filter(|(_, part)| is_calendar_part(&mime_type(part)))
+            .filter_map(|(_, part)| calendar_in(part, &declared))
+            .chain(contained)
+            .map(|invitation| invitation.uid)
+            .collect();
+        calendars
+            .into_iter()
+            .filter(|(_, part)| {
+                attached.is_empty()
+                    || calendar_in(part, &declared)
+                        .is_none_or(|hidden| !attached.contains(&hidden.uid))
+            })
+            .collect()
+    };
     let mut attachments = attachments(numbered, &containers, html.as_deref(), &declared);
     for (section, files) in pasted {
         attachments.extend(files.iter().enumerate().map(|(index, file)| Attachment {
@@ -1021,6 +1113,18 @@ fn assemble(
             location: fluxmail_proto::AttachmentLocation::LocalMessage,
         }));
     }
+    let calendars: Vec<Attachment> = calendars
+        .into_iter()
+        .map(|(section, part)| Attachment {
+            part: PartId(section),
+            name: Some("invite.ics".to_owned()),
+            mime_type: mime_type(&part),
+            size: u64::try_from(part.decoded_len()).unwrap_or(u64::MAX),
+            content_id: None,
+            inline: false,
+            location: fluxmail_proto::AttachmentLocation::LocalMessage,
+        })
+        .collect();
     let report = report::read(content).map(Box::new);
     let invitation = invitation_of(content, &declared).map(Box::new);
     let Some(head) = head else {
@@ -1028,6 +1132,7 @@ fn assemble(
             text,
             html,
             attachments,
+            calendars,
             report,
             invitation,
             ..empty_body(id)
@@ -1051,6 +1156,7 @@ fn assemble(
         text,
         html,
         attachments,
+        calendars,
         security: None,
         receipt_to: receipt_to(&headers),
         unsubscribe: unsubscribe(&headers),
@@ -1060,6 +1166,8 @@ fn assemble(
         invitation,
         safe_html: None,
         blocked_remote: 0,
+        loadable_remote: 0,
+        unloadable_remote: 0,
         remote_allowed: false,
         priority: fields::priority(&headers),
         sensitivity: fields::sensitivity(&headers),
@@ -1076,6 +1184,7 @@ pub fn empty_body(id: MessageId) -> MessageBody {
         text: None,
         html: None,
         attachments: Vec::new(),
+        calendars: Vec::new(),
         security: None,
         receipt_to: None,
         unsubscribe: None,
@@ -1085,6 +1194,8 @@ pub fn empty_body(id: MessageId) -> MessageBody {
         invitation: None,
         safe_html: None,
         blocked_remote: 0,
+        loadable_remote: 0,
+        unloadable_remote: 0,
         remote_allowed: false,
         priority: None,
         sensitivity: None,
@@ -1125,14 +1236,24 @@ type Shown<'m> = Vec<(mail_parser::PartId, Cow<'m, str>)>;
 /// The HTML body: its HTML parts and, in the order of RFC 8621 `htmlBody`,
 /// the plain text parts shown beside them (a list's footer, a note above a
 /// forwarded page). `None` when no part is HTML.
+///
+/// The parts may come from different people: one the person's key opened can
+/// lie between two that anybody wrote. Each HTML part is closed on its own,
+/// or a tag one leaves open would take the text of the next into its URL.
 fn shown_html(content: &Message<'_>, shown: &Shown<'_>, declared: Declared<'_>) -> Option<String> {
     let is_html = |part: &MessagePart<'_>| matches!(part.kind(), PartKind::Html);
     if !content.html_body().any(|part| is_html(&part)) {
         return None;
     }
+    let several = content.html_body().nth(1).is_some();
     join(content.html_body().filter_map(|part| {
         if is_html(&part) {
-            return text_of(&part, declared);
+            let html = text_of(&part, declared)?;
+            return Some(if several {
+                Cow::Owned(closed::closed(&html))
+            } else {
+                html
+            });
         }
         // As the text body has it: without the files pasted into it.
         let text = match shown.iter().find(|(id, _)| *id == part.id()) {
@@ -1201,8 +1322,9 @@ fn flowed_text<'m>(part: &MessagePart<'m>, text: Cow<'m, str>) -> Cow<'m, str> {
     }
 }
 
-/// `bytes` as text in the charset a part declares; when that is missing or
-/// unknown and they are not UTF-8, in the one they name or look like.
+/// `bytes` as text in the charset a part declares; when that is missing,
+/// unknown or disproved by them and they are not UTF-8, in the one they name
+/// or look like.
 pub fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
     decode_in(charset, bytes, &Vec::new)
 }
@@ -1211,6 +1333,7 @@ pub fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
 /// `declared` elsewhere.
 fn decode_in(charset: Option<&str>, bytes: &[u8], declared: Declared<'_>) -> String {
     charset
+        .filter(|label| !charsets::is_mislabeled(label, bytes))
         .and_then(|label| charsets::decode_label(label, bytes))
         .or_else(|| charsets::undeclared(bytes, declared))
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
@@ -1222,18 +1345,23 @@ fn charset_of<'m>(part: &MessagePart<'m>) -> Option<&'m str> {
 }
 
 /// The text of a text or HTML part. `mail-parser` reads the charsets it knows;
-/// ISO-2022-KR, HZ-GB-2312 and text that declares none are for [`charsets`].
+/// ISO-2022-KR, HZ-GB-2312 and text that declares none, or one its bytes
+/// disprove, are for [`charsets`].
 fn text_of<'m>(part: &MessagePart<'m>, declared: Declared<'_>) -> Option<Cow<'m, str>> {
     if !part.is_text() {
         return None;
     }
+    let bytes = part.decoded();
     let read = match charset_of(part) {
+        Some(label) if charsets::is_mislabeled(label, &bytes) => {
+            Some(decode_in(None, &bytes, declared))
+        }
         Some(label) if Charset::from_label(label.as_bytes()).is_some() => {
-            charsets::decode(label, &part.decoded())
+            charsets::decode(label, &bytes)
         }
         label => label
-            .and_then(|label| charsets::decode(label, &part.decoded()))
-            .or_else(|| charsets::undeclared(&part.decoded(), declared)),
+            .and_then(|label| charsets::decode(label, &bytes))
+            .or_else(|| charsets::undeclared(&bytes, declared)),
     };
     read.map(Cow::Owned).or_else(|| part.text())
 }
@@ -1252,13 +1380,46 @@ fn flowed_delsp(part: &MessagePart<'_>) -> Option<bool> {
         })
 }
 
-/// The files of `message` (not those of messages attached to it) with their
-/// section numbers, in document order.
-fn files<'a>(message: &'a Message<'_>) -> Vec<(String, MessagePart<'a>)> {
+/// Parts with their section numbers.
+type Numbered<'a> = Vec<(String, MessagePart<'a>)>;
+
+/// The files of `message` (not those of messages attached to it) in document
+/// order, then the calendars that are no files but another form of its text
+/// (see [`is_other_form`]).
+fn files<'a>(message: &'a Message<'_>, declared: Declared<'_>) -> (Numbered<'a>, Numbered<'a>) {
     let mut numbered = Vec::new();
     number(entities(message.root()), "", false, &mut numbered);
     numbered.retain(|(_, part)| matches!(part.role(), PartRole::Attachment | PartRole::MediaBody));
-    numbered
+    let (mut forms, files): (Numbered<'a>, Numbered<'a>) = numbered
+        .into_iter()
+        .partition(|(_, part)| is_other_form(part, declared));
+    forms.retain(|(_, part)| is_calendar_part(&mime_type(part)));
+    (files, forms)
+}
+
+/// Whether `part` is no file but the message's text in another form (RFC 2046
+/// section 5.1.4): an unnamed alternative for programs that show AMP, for
+/// watches or for calendars. A calendar that cannot be read stays a file, for
+/// nothing else shows it.
+fn is_other_form(part: &MessagePart<'_>, declared: Declared<'_>) -> bool {
+    let alternative = part
+        .parent()
+        .is_some_and(|parent| mime_type(&parent) == "multipart/alternative");
+    let named = part
+        .attachment_name()
+        .is_some_and(|name| !name.trim().is_empty());
+    let attached = part
+        .content_disposition()
+        .is_some_and(|disposition| disposition.is_attachment());
+    if !alternative || named || attached {
+        return false;
+    }
+    match mime_type(part).as_str() {
+        "text/x-amp-html" | "text/watch-html" => true,
+        // One that was not downloaded is empty.
+        "text/calendar" => part.decoded_len() == 0 || calendar_in(part, declared).is_some(),
+        _ => false,
+    }
 }
 
 /// Whether `part` may be a TNEF container (`winmail.dat`).
@@ -1405,37 +1566,29 @@ fn number<'m>(
     }
 }
 
-/// The `cid:` references in `html`, percent-decoded.
+/// The `cid:` references in `html`, percent-decoded: one at most between two
+/// delimiters, so together they are never longer than `html`, whatever it
+/// repeats.
 pub fn cid_references(html: &str) -> Vec<String> {
-    let bytes = html.as_bytes();
-    let mut found = Vec::new();
-    for (start, window) in bytes.windows(4).enumerate() {
-        if !window.eq_ignore_ascii_case(b"cid:") {
-            continue;
-        }
-        if start
-            .checked_sub(1)
-            .and_then(|before| bytes.get(before))
-            .is_some_and(u8::is_ascii_alphanumeric)
-        {
-            continue;
-        }
-        let rest = bytes.get(start + 4..).unwrap_or_default();
-        let end = rest
-            .iter()
-            .position(|byte| {
-                matches!(
-                    byte,
-                    b'"' | b'\'' | b')' | b'<' | b'>' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
-                )
-            })
-            .unwrap_or(rest.len());
-        let reference = percent_decode(rest.get(..end).unwrap_or_default());
-        if !reference.is_empty() {
-            found.push(reference);
-        }
-    }
-    found
+    html.as_bytes()
+        .split(|byte| {
+            matches!(
+                byte,
+                b'"' | b'\'' | b')' | b'<' | b'>' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
+            )
+        })
+        .filter_map(|word| {
+            let start = word.windows(4).enumerate().position(|(start, window)| {
+                window.eq_ignore_ascii_case(b"cid:")
+                    && !start
+                        .checked_sub(1)
+                        .and_then(|before| word.get(before))
+                        .is_some_and(u8::is_ascii_alphanumeric)
+            })?;
+            let reference = percent_decode(word.get(start + 4..)?);
+            (!reference.is_empty()).then_some(reference)
+        })
+        .collect()
 }
 
 /// A message in which `structure`'s parts have headers, and the parts that
@@ -2846,6 +2999,139 @@ mod tests {
                 "{content_type}"
             );
         }
+    }
+
+    #[test]
+    fn body_text_whose_bytes_disprove_its_label_is_read_as_what_it_is() {
+        let read = |content_type: &str, content: &[u8]| {
+            let raw = [
+                format!("Content-Type: {content_type}\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
+                    .as_bytes(),
+                content,
+            ]
+            .concat();
+            body(MessageId::new(1), &raw)
+        };
+        for charset in ["us-ascii", "ANSI_X3.4-1968", "iso-8859-1", "windows-1251"] {
+            let plain = read(
+                &format!("text/plain; charset={charset}"),
+                "会议 é".as_bytes(),
+            );
+            assert_eq!(plain.text.as_deref(), Some("会议 é"), "{charset}");
+            let page = "<meta charset=utf-8><p>会议 é</p>";
+            let html = read(&format!("text/html; charset={charset}"), page.as_bytes());
+            assert_eq!(html.html.as_deref(), Some(page), "{charset}");
+        }
+        assert_eq!(
+            read("text/plain; charset=us-ascii", LINE).text.as_deref(),
+            Some("请各位同事准时参加今天下午的会议")
+        );
+        // The words around a pasted file too.
+        let pasted = read(
+            "text/plain; charset=us-ascii",
+            "会议\r\nbegin 644 a.txt\r\n\"86D \r\n`\r\nend\r\n".as_bytes(),
+        );
+        assert_eq!(pasted.text.as_deref().map(str::trim), Some("会议"));
+        assert_eq!(pasted.attachments.len(), 1);
+        // Labels nothing speaks against hold.
+        assert_eq!(
+            read("text/plain; charset=iso-8859-1", b"Caf\xE9")
+                .text
+                .as_deref(),
+            Some("Café")
+        );
+        assert_eq!(
+            read("text/plain; charset=us-ascii", b"Hello")
+                .text
+                .as_deref(),
+            Some("Hello")
+        );
+    }
+
+    #[test]
+    fn unnamed_alternatives_for_other_programs_are_no_files() {
+        let id = MessageId::new(1);
+        let with = |parts: &[String]| {
+            let mut all = vec![
+                text("text/plain", "Hello"),
+                text("text/html", "<p>Hello</p>"),
+            ];
+            all.extend_from_slice(parts);
+            top("", &multipart("alternative", "a", &all))
+        };
+        for form in ["text/x-amp-html", "text/watch-html"] {
+            let raw = with(&[text(form, "<html amp4email></html>")]);
+            assert!(body(id, &raw).attachments.is_empty(), "{form}");
+            assert!(files_of(id, &raw).files.is_empty(), "{form}");
+        }
+
+        let calendar = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1@example.com\r\n\
+                        DTSTART:20260708T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let kind = "text/calendar; charset=utf-8; method=REQUEST";
+        let invited = body(id, &with(&[text(kind, calendar)]));
+        assert!(invited.attachments.is_empty());
+        assert_eq!(invited.invitation.unwrap().uid, "1@example.com");
+
+        // One with a name was sent as a file, and one that does not read
+        // shows nowhere else.
+        for (kind, content) in [
+            ("text/calendar; name=invite.ics", calendar),
+            ("text/calendar", "no calendar"),
+        ] {
+            let raw = with(&[text(kind, content)]);
+            assert_eq!(body(id, &raw).attachments.len(), 1, "{kind}");
+        }
+
+        // The same before anything is downloaded.
+        let structure = multi(
+            "alternative",
+            vec![
+                leaf("text", "plain"),
+                leaf("text", "x-amp-html"),
+                leaf("text", "html"),
+                leaf("text", "calendar"),
+            ],
+        );
+        let listing = listing_from_structure(id, &structure, false);
+        assert!(listing.files.is_empty());
+        assert!(!listing.incomplete);
+    }
+
+    #[test]
+    fn cid_references_are_read_from_attributes_and_styles() {
+        let long = "a".repeat(2000);
+        let html = format!(
+            "<img src=\"cid:logo@x\"><td style='background:url(CID:bg%40x)'>\
+             <img src=cid:bare><img src=\"cid:{long}\"><p>acid:rain cid: </p>"
+        );
+        assert_eq!(
+            cid_references(&html),
+            ["logo@x", "bg@x", "bare", long.as_str()]
+        );
+    }
+
+    /// A reference to the end of the text for each `cid:` would be more than
+    /// 100 GB.
+    #[test]
+    fn repeated_cid_references_are_no_longer_than_the_html() {
+        let html = "cid:".repeat(250_000);
+        let copied: usize = cid_references(&html).iter().map(String::len).sum();
+        assert!(copied <= html.len(), "{copied}");
+
+        let raw = top(
+            "",
+            &multipart(
+                "related",
+                "r",
+                &[
+                    text("text/html", &html),
+                    entity(&["Content-Type: image/png", "Content-ID: <logo>"], "x"),
+                ],
+            ),
+        );
+        let body = body(MessageId::new(1), &raw);
+        assert_eq!(body.attachments.len(), 1);
+        assert!(!body.attachments[0].inline);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! How a message's date reads: short in the list (the time today,
 //! "Yesterday", the day this year, the full date before), long above the
 //! message. Both are in the system's time zone and hour cycle, and their
-//! patterns are translations (`mail.date.*`).
+//! patterns are translations (`mail.date.*`, `time.*`).
 
-use jiff::{SignedDuration, Timestamp, ZonedDateTime, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Time, tz::TimeZone};
 use nsh_core::prelude::*;
 
 /// The system's time zone: the platform's IANA name, else UTC (headless,
@@ -19,25 +19,100 @@ fn zoned(seconds: i64, zone: TimeZone) -> Option<ZonedDateTime> {
         .map(|at| at.to_zoned_datetime(zone))
 }
 
-/// How a time of day is written in the system's hour cycle.
-fn time_pattern() -> &'static str {
-    if locale_settings().hour_cycle.twelve_hour() {
-        "%-I:%M %p"
-    } else {
-        "%H:%M"
+/// `time` in the system's hour cycle, its half of the day where the app's
+/// language puts it. Every time of day the app writes comes from here.
+/// `brief` is for a dense grid: a full hour on a twelve-hour clock leaves out
+/// its minutes in the languages that do.
+fn written(time: Time, brief: bool) -> String {
+    if !locale_settings().hour_cycle.twelve_hour() {
+        return time.strftime("%H:%M").to_string();
     }
+    nsh_core::t!(
+        "time.with_half",
+        time = without_half(time, brief),
+        half = half(time)
+    )
+}
+
+/// `time` on a twelve-hour clock without its half of the day.
+fn without_half(time: Time, brief: bool) -> String {
+    let pattern = if brief && time.minute() == 0 {
+        "time.full_hour"
+    } else {
+        "time.clock"
+    };
+    time.strftime(&nsh_core::t!(pattern)).to_string()
+}
+
+/// What the half of the day `time` is in is called.
+fn half(time: Time) -> String {
+    nsh_core::t!(if time.hour() < 12 {
+        "time.am"
+    } else {
+        "time.pm"
+    })
+}
+
+/// A time on the wall in the system's hour cycle.
+pub(crate) fn wall_time(time: Time) -> String {
+    written(time, false)
 }
 
 /// The time of day in the system's hour cycle.
 fn time_of_day(at: &ZonedDateTime) -> String {
-    at.strftime(time_pattern()).to_string()
+    wall_time(at.time())
+}
+
+/// `minute` of a day (its first is 0).
+fn time_at(minute: u16) -> Option<Time> {
+    Time::new(
+        i8::try_from(minute / 60 % 24).ok()?,
+        i8::try_from(minute % 60).ok()?,
+        0,
+        0,
+    )
+    .ok()
 }
 
 /// `minute` of a day (its first is 0) as a time in the system's hour cycle.
 pub(crate) fn clock_time(minute: u16) -> String {
-    let part = |value: u16| i8::try_from(value).unwrap_or_default();
-    jiff::civil::Time::new(part(minute / 60 % 24), part(minute % 60), 0, 0)
-        .map(|at| at.strftime(time_pattern()).to_string())
+    time_at(minute).map(wall_time).unwrap_or_default()
+}
+
+/// The time of day of `seconds` for a dense grid ("9 AM"). Empty where
+/// `seconds` is out of range.
+pub(crate) fn brief_time(seconds: i64) -> String {
+    zoned(seconds, local_zone()).map_or_else(String::new, |at| written(at.time(), true))
+}
+
+/// The hours from `start` to `end` for a dense grid ("9 – 10:30 AM").
+/// Empty where either is out of range.
+pub(crate) fn brief_range(start: i64, end: i64) -> String {
+    let zone = local_zone();
+    let (Some(from), Some(to)) = (zoned(start, zone.clone()), zoned(end, zone)) else {
+        return String::new();
+    };
+    let same_half = from.date() == to.date() && (from.hour() < 12) == (to.hour() < 12);
+    let (from, to) = (from.time(), to.time());
+    if same_half && locale_settings().hour_cycle.twelve_hour() {
+        return nsh_core::t!(
+            "time.range_same_half",
+            start = without_half(from, true),
+            end = without_half(to, true),
+            half = half(to)
+        );
+    }
+    nsh_core::t!(
+        "calendar.range",
+        start = written(from, true),
+        end = written(to, true)
+    )
+}
+
+/// `hour` o'clock down the side of a day's hours.
+pub(crate) fn hour_label(hour: u16) -> String {
+    time_at(hour % 24 * 60)
+        .map(|time| written(time, true))
         .unwrap_or_default()
 }
 

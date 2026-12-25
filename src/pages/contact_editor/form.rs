@@ -237,7 +237,7 @@ impl Form {
                                 Labeled::empty,
                                 move |row| {
                                     labeled(
-                                        field("contact_editor.website", row.value),
+                                        field("contact_editor.website", row.value).code(),
                                         field("contact_editor.label", row.label),
                                     )
                                 },

@@ -8,17 +8,11 @@ use nsh_core::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use {
-    nsh_core::{
-        element::{blocking, pick_paths, pick_save_path},
-        file_dialog::{OpenDialog, SaveDialog},
-    },
-    std::io::Read,
-};
+use {nsh_core::element::blocking, std::io::Read};
 
 use crate::store::Message;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::store::write_private;
+use crate::{picked_file::PickedFile, store::write_private};
 
 /// Far above any key or certificate bundle, so a wrong pick is not read
 /// into memory whole.
@@ -46,13 +40,12 @@ pub(super) async fn copy(text: String) -> Result<(), Message> {
 /// Asks where to save `data`; `false` when the person cancelled.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn save(filename: String, data: Vec<u8>) -> Result<bool, Message> {
-    let picked = pick_save_path(
-        SaveDialog::new()
-            .title(nsh_core::t!("security.file.save_title"))
-            .file_name(filename),
-    )
-    .await
-    .map_err(Message::Unavailable)?;
+    let picked = file_dialog()
+        .title(nsh_core::t!("security.file.save_title"))
+        .file_name(filename)
+        .save_file()
+        .await
+        .map_err(Message::Unavailable)?;
     let Some(path) = picked else {
         return Ok(false);
     };
@@ -65,30 +58,25 @@ pub(super) async fn save(filename: String, data: Vec<u8>) -> Result<bool, Messag
 /// The file the person chose; `None` when they cancelled.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn pick() -> Result<Option<Picked>, Message> {
-    let picked = pick_paths(OpenDialog::files().title(nsh_core::t!("security.file.open_title")))
+    let picked = file_dialog()
+        .title(nsh_core::t!("security.file.open_title"))
+        .open_file()
         .await
         .map_err(Message::Unavailable)?;
-    let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+    let Some(path) = picked else {
         return Ok(None);
     };
-    // Mobile pickers return app-owned copies of the chosen file, and this
-    // one may hold a secret key.
-    let temporary = matches!(os(), Os::Ios | Os::Android);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let data = blocking(move || {
-        let result = std::fs::File::open(&path)
-            .map_err(|error| Message::Unavailable(error.to_string()))
-            .and_then(read);
-        if temporary && let Err(error) = std::fs::remove_file(path) {
-            log::warn!("could not remove the key picker's copy: {error}");
-        }
-        result
-    })
-    .await
-    .map_err(|error| Message::Internal(error.to_string()))??;
+    let data = PickedFile::new(path)
+        .read(|path| {
+            std::fs::File::open(path)
+                .map_err(|error| Message::Unavailable(error.to_string()))
+                .and_then(read)
+        })
+        .await??;
     Ok(Some(Picked { name, data }))
 }
 

@@ -69,7 +69,8 @@ struct Server {
     strands: Cell<bool>,
     /// How often DNS was asked for the DKIM record.
     lookups: Cell<u32>,
-    /// While set, sign-in servers answer only once the sender is dropped.
+    /// While set, sign-in servers and removals of someone's access answer
+    /// only once the sender is dropped.
     holding: Cell<bool>,
     held: RefCell<Vec<Sender<()>>>,
     log: RefCell<Vec<String>>,
@@ -223,6 +224,7 @@ impl Server {
             subscribed: true,
             selectable: true,
             color: None,
+            has_older: false,
             shared: false,
             rights: None,
         })
@@ -323,6 +325,7 @@ impl Server {
             Query::PendingOperations => Response::PendingOperations(Vec::new()),
             Query::SenderPolicies => Response::SenderPolicies(Default::default()),
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
+            Query::Keys => Response::Keys(Vec::new()),
             Query::ServerSettings { .. } => Response::ServerSettings(vec![imap(Auth::Password)]),
             Query::Identities => Response::Identities(vec![Identity {
                 id: IdentityId::new(1),
@@ -396,6 +399,7 @@ impl Server {
                     undo: None,
                     scheduled: None,
                     accepted: false,
+                    partial: false,
                     undelivered: Vec::new(),
                 }])
             }
@@ -660,7 +664,8 @@ struct Connection(Rc<Server>);
 
 impl Backend for Connection {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
-        let held = self.0.holding.get() && matches!(query, Query::DiscoverOAuth { .. });
+        let held =
+            self.0.holding.get() && matches!(query, Query::DiscoverOAuth { .. } | Query::Keys);
         let answer = self.0.query(query);
         if !held {
             return Box::pin(ready(answer));
@@ -674,7 +679,17 @@ impl Backend for Connection {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
-        Box::pin(ready(self.0.execute(command)))
+        let held = self.0.holding.get() && matches!(command, Command::DeleteMailboxAcl { .. });
+        let answer = self.0.execute(command);
+        if !held {
+            return Box::pin(ready(answer));
+        }
+        let (sender, released) = async_channel::bounded::<()>(1);
+        self.0.held.borrow_mut().push(sender);
+        Box::pin(async move {
+            released.recv().await.ok();
+            answer
+        })
     }
 
     fn subscribe(&self) -> Receiver<Event> {
@@ -1220,6 +1235,26 @@ fn a_folder_is_shared_changed_and_taken_back() -> Outcome {
     logged(&mut app, "unshare bob")
 }
 
+#[test]
+fn the_folder_stays_while_someones_access_to_it_is_removed() -> Outcome {
+    const FOLDER: &str = "role:button[Folder: Inbox]";
+    const ADD: &str = "role:button[Add person]";
+    let mut app = start(Root::of::<FullServer>(), true);
+    open_tool(&mut app, "Folder sharing")?;
+    app.wait_for("role:button[eve · Blocked]")?;
+    same(app.screen().enabled(FOLDER)?, true)?;
+    send(&mut app, "hold")?;
+    answer(&mut app, "Remove access");
+    app.press("role:button[eve · Blocked]")?;
+    logged(&mut app, "unshare -eve")?;
+    same(app.screen().enabled(FOLDER)?, false)?;
+    same(app.screen().enabled(ADD)?, false)?;
+    send(&mut app, "release")?;
+    app.wait_for_gone("role:button[eve · Blocked]", GONE)?;
+    app.wait_for(ADD)?;
+    same(app.screen().enabled(FOLDER)?, true)
+}
+
 const SAVE_ACCESS: &str = "role:button[Save]";
 
 fn open_person(app: &mut Headless, row: &str) -> Outcome {
@@ -1761,11 +1796,46 @@ fn a_name_and_color_are_kept_until_the_account_goes() -> Outcome {
         app.press("role:button[Cancel]")?;
         app.wait_for_gone(NAME, GONE)?;
 
-        app.on_dialog(|dialog| {
-            DialogAnswer::Press(dialog.buttons.last().unwrap().text.to_string())
-        });
+        // The question comes once the engine has said what would be lost.
+        let asked = app.screen().dialogs().len();
+        app.answer_dialogs_myself();
         app.press("role:button[/^Remove /]")?;
+        app.wait_until("the question", GONE, move |screen| {
+            screen.dialogs().len() > asked
+        })?;
+        let remove = app
+            .pending_dialog()
+            .and_then(|dialog| dialog.buttons.last())
+            .unwrap()
+            .text
+            .to_string();
+        app.answer_dialog(DialogAnswer::Press(remove))?;
         app.wait_for("color None")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pressing_remove_again_before_the_question_shows_asks_once() -> Outcome {
+    const REMOVE: &str = "role:button[/^Remove /]";
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(REMOVE)?;
+        app.answer_dialogs_myself();
+        send(&mut app, "hold")?;
+        app.press(REMOVE)?;
+        app.press(REMOVE)?;
+        same(app.screen().dialogs().len(), 0)?;
+        send(&mut app, "release")?;
+        app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())?;
+        app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+        same(app.screen().dialogs().len(), 1)?;
+
+        // Once answered, it can be asked again.
+        app.press(REMOVE)?;
+        app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 2)?;
+        app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
+        app.wait_for_gone(REMOVE, GONE)?;
     }
     Ok(())
 }

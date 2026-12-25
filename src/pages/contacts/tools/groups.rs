@@ -1,19 +1,22 @@
 //! Group names, membership and the recipient preview before opening a draft.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactSummary, Correspondent};
 use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    nav::{ComposeRequest, Nav},
+    nav::Nav,
     recipient::recipient_address,
     store::{Message, Store, can_join_group},
     ui::{self, Variant},
 };
 
-use super::{Operation, cancel, dialog};
+use super::{Operation, Purpose, cancel, dialog, reach};
 
 pub(super) fn edit_name(
     store: Store,
@@ -233,33 +236,68 @@ pub(super) fn add_member(
     )
 }
 
+/// Whose addresses a [`preview`] shows.
+pub(super) enum Audience {
+    Group(ContactId),
+    /// Chosen contacts; one without a usable address is left out.
+    People(Vec<ContactId>),
+}
+
+/// The people to reach and the address used for each, before `purpose` is
+/// done with them.
 pub(super) fn preview(
     store: Store,
     nav: Nav,
-    id: ContactId,
+    audience: Audience,
+    purpose: Purpose,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let group = matches!(audience, Audience::Group(_));
+    let audience = Rc::new(audience);
     let preview = resource(
         move || Some(store.contacts_revision()),
-        move |_, _| async move {
-            let (name, people) = store.group_recipients(id).await?;
-            Ok::<_, Message>(Preview::new(name, people, |id, address| {
-                store.primary_address(id, address)
-            }))
+        move |_, _| {
+            let audience = Rc::clone(&audience);
+            async move {
+                let (name, people) = match &*audience {
+                    Audience::Group(id) => store.group_recipients(*id).await?,
+                    Audience::People(ids) => {
+                        let mut people = store.contact_summaries(ids).await?;
+                        people.retain(|person| {
+                            person
+                                .emails
+                                .iter()
+                                .any(|email| recipient_address(&email.address).is_some())
+                        });
+                        (String::new(), people)
+                    }
+                };
+                Ok::<_, Message>(Preview::new(name, people, |id, address| {
+                    store.primary_address(id, address)
+                }))
+            }
         },
     );
+    let writing = purpose == Purpose::Write;
     let choices = signal(Choices::new());
     let review = computed(move || {
         preview.with(|value| value.map(|preview| choices.with(|choices| preview.review(choices))))
     });
     let title = move || {
+        if !group {
+            return nsh_core::t!(if writing {
+                "book.batch.write"
+            } else {
+                "book.batch.copy"
+            });
+        }
         preview.with(|preview| match preview {
             Some(preview) => nsh_core::t!("contacts.tools.write_title", name = &preview.name),
             None => nsh_core::t!("contacts.tools.write_title_loading"),
         })
     };
     let ready = move || {
-        store.has_sending_account()
+        (!writing || store.has_sending_account())
             && !preview.loading()
             && preview.error().is_none()
             && review.with(|value| value.as_ref().is_some_and(Review::ready))
@@ -347,7 +385,7 @@ pub(super) fn preview(
                         || ui::note(tr("contacts.tools.group_choose_hint")),
                     ))
                     .child(when(
-                        move || !store.has_sending_account(),
+                        move || writing && !store.has_sending_account(),
                         || ui::note(tr("book.add_account")),
                     ))
                     .child(when(
@@ -367,24 +405,30 @@ pub(super) fn preview(
                     .gap_2()
                     .child(cancel(|| false, close))
                     .child(
-                        ui::button(Variant::Primary, tr("contacts.tools.write_submit"))
-                            .disabled(move || !ready())
-                            .on_press(move || {
-                                if ready()
-                                    && let Some(recipients) = preview.with(|preview| {
-                                        review.with(|review| {
-                                            preview.zip(review.as_ref()).map(|(preview, review)| {
-                                                choices.with(|choices| {
-                                                    preview.recipients(choices, review)
-                                                })
-                                            })
+                        ui::button(
+                            Variant::Primary,
+                            tr(if writing {
+                                "contacts.tools.write_submit"
+                            } else {
+                                "book.copy"
+                            }),
+                        )
+                        .disabled(move || !ready())
+                        .on_press(move || {
+                            if ready()
+                                && let Some(recipients) = preview.with(|preview| {
+                                    review.with(|review| {
+                                        preview.zip(review.as_ref()).map(|(preview, review)| {
+                                            choices
+                                                .with(|choices| preview.recipients(choices, review))
                                         })
                                     })
-                                {
-                                    close();
-                                    nav.open_compose(ComposeRequest::NewToMany(recipients));
-                                }
-                            }),
+                                })
+                            {
+                                close();
+                                reach(store, nav, purpose, recipients);
+                            }
+                        }),
                     ),
             )),
         close,
@@ -409,10 +453,13 @@ fn recipient_row(
         [] => ui::note(tr("contacts.tools.missing_address")).into_element(),
         [address] => ui::note(address.clone()).into_element(),
         _ => {
-            let row = stored(row.clone());
-            let selected = computed(move || {
-                row.with(|row| choices.with(|choices| row.selected(choices).cloned()))
-            });
+            // Shared, not `stored`: the label and the check marks read the
+            // row and `selected` together, and `selected` reads it too.
+            let row = Rc::new(row.clone());
+            let person = Rc::clone(&row);
+            let selected =
+                computed(move || choices.with(|choices| person.selected(choices).cloned()));
+            let person = Rc::clone(&row);
             ui::menu(
                 ui::dropdown_field_trigger(
                     move || {
@@ -425,50 +472,40 @@ fn recipient_row(
                         })
                     },
                     move || {
-                        row.with(|row| {
-                            let name = if row.name.is_empty() {
-                                nsh_core::t!("contacts.tools.unnamed_member")
+                        let name = if person.name.is_empty() {
+                            nsh_core::t!("contacts.tools.unnamed_member")
+                        } else {
+                            person.name.to_string()
+                        };
+                        selected.with(|selected| {
+                            if let Some(address) = selected {
+                                nsh_core::t!(
+                                    "contacts.tools.member_address_label",
+                                    name = name,
+                                    address = address
+                                )
                             } else {
-                                row.name.to_string()
-                            };
-                            selected.with(|selected| {
-                                if let Some(address) = selected {
-                                    nsh_core::t!(
-                                        "contacts.tools.member_address_label",
-                                        name = name,
-                                        address = address
-                                    )
-                                } else {
-                                    nsh_core::t!(
-                                        "contacts.tools.choose_member_address_label",
-                                        name = name
-                                    )
-                                }
-                            })
+                                nsh_core::t!(
+                                    "contacts.tools.choose_member_address_label",
+                                    name = name
+                                )
+                            }
                         })
                     },
                     || true,
                 ),
                 false,
             )
-            .children(row.with(|person| {
-                person
-                    .addresses
+            .children(
+                row.addresses
                     .iter()
-                    .enumerate()
-                    .map(|(index, address)| {
+                    .map(|address| {
                         let label = address.clone();
+                        let own = address.clone();
                         let address = address.clone();
                         ui::check_menu_item(
                             move || label.to_string(),
-                            move || {
-                                row.with(|row| {
-                                    selected.with(|address| {
-                                        address.is_some()
-                                            && row.addresses.get(index) == address.as_ref()
-                                    })
-                                })
-                            },
+                            move || selected.with(|selected| selected.as_ref() == Some(&own)),
                             move || {
                                 choices.update(|choices| {
                                     choices.insert(id, address.clone());
@@ -476,8 +513,8 @@ fn recipient_row(
                             },
                         )
                     })
-                    .collect::<Vec<_>>()
-            }))
+                    .collect::<Vec<_>>(),
+            )
             .into_element()
         }
     };

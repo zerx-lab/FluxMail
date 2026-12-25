@@ -17,6 +17,8 @@
 //! Inline OpenPGP has no entity to put the headers in: it keeps them
 //! outside, as they are.
 
+use std::borrow::Cow;
+
 use mail_builder::MessageBuilder;
 
 use super::{File, Outgoing, TextFormat, file_part, inner_entity, top_headers};
@@ -151,6 +153,28 @@ fn with_hp(head: &[u8], value: &str) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     out
+}
+
+/// `message` without the header fields that name its blind recipients, to
+/// show it to someone else (RFC 5322 section 3.6.3). Only its own header is
+/// read: the body, signed or encrypted parts included, stays as it is.
+pub(crate) fn without_blind(message: &[u8]) -> Cow<'_, [u8]> {
+    let (head, rest) = split_head(message);
+    let fields = fields(head);
+    if !fields.iter().any(|field| is_blind(field)) {
+        return Cow::Borrowed(message);
+    }
+    let mut out = Vec::with_capacity(message.len());
+    for field in fields.into_iter().filter(|field| !is_blind(field)) {
+        out.extend_from_slice(field);
+    }
+    out.extend_from_slice(rest);
+    Cow::Owned(out)
+}
+
+fn is_blind(field: &[u8]) -> bool {
+    let name = field_name(field);
+    name.eq_ignore_ascii_case(b"Bcc") || name.eq_ignore_ascii_case(b"Resent-Bcc")
 }
 
 /// `entity` cut before its first empty line: the header lines, then the

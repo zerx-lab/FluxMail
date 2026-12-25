@@ -1693,11 +1693,29 @@ fn a_mailbox_whose_first_uids_are_gone_has_no_older_mail_once_all_is_read() {
 
     rig.older("INBOX", 1);
     let stored = rig.stored_mailbox("INBOX");
-    assert_eq!((stored.history_from, stored.has_older), (Some(3), true));
+    assert_eq!(
+        (stored.history_from, stored.mailbox.has_older),
+        (Some(3), true)
+    );
 
+    rig.events();
     rig.older("INBOX", 1);
+    let told = rig
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::MailboxesChanged { mailboxes, .. } => {
+                mailboxes.first().map(|inbox| inbox.has_older)
+            }
+            _ => None,
+        });
+    assert_eq!(told, Some(false));
     let stored = rig.stored_mailbox("INBOX");
-    assert_eq!((stored.history_from, stored.has_older), (Some(1), false));
+    assert_eq!(
+        (stored.history_from, stored.mailbox.has_older),
+        (Some(1), false)
+    );
     assert_eq!(rig.subjects("INBOX"), ["m5", "m4", "m3", "m2"]);
 }
 

@@ -14,7 +14,7 @@ use super::{
     command_keys::{bind_command_keys, command_palette},
     compose::{compose_tab, ensure_compose_cache},
     contacts::contacts_surface,
-    mail::{FolderManagement, account_actions, mail_surface},
+    mail::{FolderManagement, account_actions, folder_management, mail_surface},
     settings::settings_tab_surface,
     tasks::task_bell,
     welcome::welcome_panel_surface,
@@ -166,6 +166,7 @@ fn workbench_view() -> impl IntoElement {
                 .child(ui::activity_bar(
                     "workbench.places",
                     ui::rail_primary(Icon::Compose, "mail.compose_new", "mod+n")
+                        .disabled(move || !store.has_sending_account())
                         .on_press(move || nav.open_compose(ComposeRequest::New)),
                     top_activities,
                     rail_accounts(store, nav),
@@ -185,6 +186,7 @@ fn workbench_view() -> impl IntoElement {
         )
         .child(extensions.render_slot(SlotId::WorkbenchOverlay))
         .child(add_account_dialog())
+        .child(folder_management(store))
         .children(calendar_dialogs())
         .child(when(
             move || nav.palette_open(),
@@ -198,6 +200,7 @@ fn workbench_view() -> impl IntoElement {
 /// mail shows stays out of the fold.
 fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let management = FolderManagement::ensure();
+    let planner = provide_planner();
     let unfolded = signal(false);
     // `Some(None)`: every account's mail shows; `Some(Some(id))`: one
     // account's; `None`: another tab shows.
@@ -230,9 +233,11 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
     };
     let fold_label = move || {
         if unfolded.get() {
-            nsh_core::t!("accounts.rail.fold")
-        } else {
-            nsh_core::t!("accounts.rail.unfold", count = folded())
+            return nsh_core::t!("accounts.rail.fold");
+        }
+        match folded() {
+            1 => nsh_core::t!("accounts.rail.unfold_one"),
+            count => nsh_core::t!("accounts.rail.unfold", count = count),
         }
     };
     view()
@@ -246,17 +251,18 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     .gap_1()
                     .child(ui::rail_divider())
                     .child(
-                        ui::context_menu(
-                            ui::rail_all_accounts(
-                                tr("mail.all_accounts"),
-                                move || scope.get() == Some(None),
-                                all_unread,
-                            )
-                            .on_press(move || choose_account(nav, None)),
-                        )
-                        .child(super::mark_all_read_item(store, || {
-                            vec![MessageScope::Role(MailboxRole::Inbox)]
-                        })),
+                        planner
+                            .context_menu(ui::context_menu(
+                                ui::rail_all_accounts(
+                                    tr("mail.all_accounts"),
+                                    move || scope.get() == Some(None),
+                                    all_unread,
+                                )
+                                .on_press(move || choose_account(nav, None)),
+                            ))
+                            .child(super::mark_all_read_item(store, || {
+                                vec![MessageScope::Role(MailboxRole::Inbox)]
+                            })),
                     )
                     .child(each(
                         move || shown.get(),
@@ -300,16 +306,17 @@ fn rail_account(
     let id = account.with_untracked(|account| account.id);
     let address = move || account.with(|account| account.address.to_string());
     let preferences = use_preferences();
-    ui::context_menu(
-        ui::rail_account(
-            address,
-            move || scope.get() == Some(Some(id)),
-            move || store.inbox_unread(id),
-            move || preferences.account_color(id).map(ui::hue_color),
-        )
-        .on_press(move || choose_account(nav, Some(id))),
-    )
-    .children(account_actions(store, nav, account, management))
+    provide_planner()
+        .context_menu(ui::context_menu(
+            ui::rail_account(
+                address,
+                move || scope.get() == Some(Some(id)),
+                move || store.inbox_unread(id),
+                move || preferences.account_color(id).map(ui::hue_color),
+            )
+            .on_press(move || choose_account(nav, Some(id))),
+        ))
+        .children(account_actions(store, nav, account, management))
 }
 
 /// How a tab shows in the strip.
@@ -431,7 +438,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
         Tab::Compose(id) => Shown::Compose(id),
         Tab::Extension(id) => Shown::Extension(id),
     });
-    // The account workspace owns the list, split readers and their drafts.
+    // The account workspace owns the list and the split readers.
     // Only losing the last account disposes it, not switching tabs.
     let hidden = move || nav.active() != Tab::Mail;
     let settings_hidden = move || nav.active() != Tab::Settings;

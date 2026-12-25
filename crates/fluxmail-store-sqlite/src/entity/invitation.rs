@@ -1,8 +1,9 @@
 //! What an account remembers of a calendar event from the iTIP messages it
-//! saw and sent: the highest `SEQUENCE`, whether the event was withdrawn, how
-//! the person answered, and the attendees' answers (as JSON, a
-//! `Vec<InvitationAttendee>`). `instance` is the `RECURRENCE-ID` of one
-//! instance of a recurring event, empty for the event itself.
+//! saw and sent: the highest `SEQUENCE` and the `DTSTAMP` of its version, who
+//! may change the event (the organizer and who sends for them), whether it
+//! was withdrawn, how the person answered, and the attendees' answers (as
+//! JSON, a `Vec<InvitationAttendee>`). `instance` is the `RECURRENCE-ID` of
+//! one instance of a recurring event, empty for the event itself.
 
 use sea_orm::entity::prelude::*;
 
@@ -25,6 +26,13 @@ pub struct Model {
     pub response: Option<String>,
     #[sea_orm(column_type = "Text")]
     pub attendees: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub sent_by: Option<String>,
+    pub stamp: Option<i64>,
+    /// The service that sent the event for its organizer; empty when it came
+    /// from none, `NULL` when that is not known.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub sender: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

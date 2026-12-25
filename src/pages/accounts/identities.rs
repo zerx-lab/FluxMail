@@ -7,6 +7,7 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
+use super::guard::{Guard, error_line};
 use crate::{
     i18n::tr,
     store::{
@@ -38,18 +39,65 @@ impl EditIdentity {
     }
 }
 
+/// The identity being written, shared by the form and the dialog around it.
+#[derive(Clone, Copy)]
+struct Draft {
+    editing: Signal<Option<EditIdentity>>,
+    /// An identity is being saved or removed.
+    busy: Signal<bool>,
+    dirty: Signal<bool>,
+    error: Signal<Option<Message>>,
+    guard: Guard,
+}
+
+impl Draft {
+    fn new() -> Self {
+        let error = signal(None);
+        let draft = Self {
+            editing: signal(None),
+            busy: signal(false),
+            dirty: signal(false),
+            error,
+            guard: Guard::new(error),
+        };
+        draft
+            .guard
+            .hold(move || draft.dirty.get(), move || draft.busy.get());
+        draft
+    }
+
+    fn edited(self) {
+        batch(|| {
+            self.dirty.set(true);
+            self.error.set(None);
+        });
+    }
+
+    fn close(self) {
+        batch(|| {
+            self.dirty.set(false);
+            self.error.set(None);
+            self.editing.set(None);
+        });
+    }
+
+    /// Closes the form once nothing typed is lost, or the person agrees.
+    fn leave(self) {
+        if !self.busy.get_untracked() {
+            self.guard
+                .leave(self.dirty.get_untracked(), move || self.close());
+        }
+    }
+}
+
 /// On desktop the list stays in the selected mailbox's Signatures tab.
 /// Only a draft needs a modal and a separate focus scope.
 pub(super) fn signature_panel(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
     let id = account.with_untracked(|a| a.id);
     let identities = IdentityList::watch(store, id);
-    let editing = signal(None::<EditIdentity>);
-    let busy = signal(false);
-    let dismiss = move || {
-        if !busy.get_untracked() {
-            editing.set(None);
-        }
-    };
+    let draft = Draft::new();
+    let Draft { editing, busy, .. } = draft;
+    let dismiss = move || draft.leave();
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -72,7 +120,7 @@ pub(super) fn signature_panel(store: Store, account: ReadSignal<Account>) -> imp
                     view()
                         .h(move || px((window().height.0 - 48.0).clamp(0.0, 574.0)))
                         .child(ui::dialog_header(title, dismiss))
-                        .child(identity_form(store, id, target, editing, busy)),
+                        .child(identity_form(store, id, target, draft)),
                 )
             },
         ))
@@ -85,15 +133,13 @@ pub(super) fn identities_dialog(
 ) -> impl IntoElement {
     let account_id = account.with_untracked(|account| account.id);
     let identities = IdentityList::watch(store, account_id);
-    let editing = signal(None::<EditIdentity>);
-    let busy = signal(false);
+    let draft = Draft::new();
+    let Draft { editing, busy, .. } = draft;
     let dismiss = move || {
-        if !busy.get_untracked() {
-            if editing.with_untracked(Option::is_some) {
-                editing.set(None);
-            } else {
-                close();
-            }
+        if editing.with_untracked(Option::is_some) {
+            draft.leave();
+        } else if !busy.get_untracked() {
+            close();
         }
     };
     let title = move || {
@@ -123,9 +169,7 @@ pub(super) fn identities_dialog(
             .child(each(
                 move || editing.get().into_iter().collect::<Vec<_>>(),
                 EditIdentity::id,
-                move |target, _| {
-                    identity_form(store, account_id, target.get_untracked(), editing, busy)
-                },
+                move |target, _| identity_form(store, account_id, target.get_untracked(), draft),
             )),
     )
 }
@@ -481,10 +525,10 @@ fn identity_form(
     store: Store,
     account: AccountId,
     target: EditIdentity,
-    editing: Signal<Option<EditIdentity>>,
-    busy: Signal<bool>,
+    draft: Draft,
 ) -> impl IntoElement {
     store.notifications().defer_sync();
+    let Draft { busy, error, .. } = draft;
     let fields = Fields::new(target.original());
     let address_locked = target
         .original()
@@ -493,14 +537,8 @@ fn identity_form(
         .original()
         .is_some_and(|identity| identity.is_default);
     let id = target.id();
-    let error = signal(None::<Message>);
-    let edited = move || error.set(None);
+    let edited = move || draft.edited();
     let disabled = move || busy.get();
-    let cancel = move || {
-        if !busy.get_untracked() {
-            editing.set(None);
-        }
-    };
     let format = fields.format;
     let position = fields.position;
     let make_default = fields.make_default;
@@ -515,8 +553,10 @@ fn identity_form(
                 return;
             }
         };
-        edited();
-        busy.set(true);
+        batch(|| {
+            error.set(None);
+            busy.set(true);
+        });
         // The command can finish after settings closes.
         let owner = Owner::current();
         store.run_operation(async move {
@@ -524,7 +564,7 @@ fn identity_form(
             let result = store.save_identity(account, id, fields).await;
             busy.try_set(false);
             match result {
-                Ok(()) if owner.is_live() => editing.set(None),
+                Ok(()) if owner.is_live() => draft.close(),
                 Ok(()) => {}
                 Err(message) => {
                     store.report_for("accounts.identities.save_failed", address.into(), message)
@@ -581,6 +621,7 @@ fn identity_form(
                     move || format.get() == SignatureFormat::Html,
                     move || {
                         ui::text_field("accounts.identities.html_source", fields.html)
+                            .code()
                             .multiline()
                             .optional()
                             .disabled(disabled)
@@ -729,35 +770,23 @@ fn identity_form(
                 .child(form),
         )
         .child(ui::dialog_footer(
-            view()
-                .flex_1()
-                .gap_2()
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || {
-                        ui::inline_error(move || {
-                            error
-                                .with(|error| error.as_ref().map(Message::text).unwrap_or_default())
-                        })
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            ui::button(Variant::Ghost, tr("common.cancel"))
-                                .disabled(disabled)
-                                .on_press(cancel),
-                        )
-                        .child(
-                            ui::button(Variant::Primary, tr("accounts.identities.save"))
-                                .disabled(disabled)
-                                .busy(busy)
-                                .on_press(save),
-                        ),
-                ),
+            view().flex_1().gap_2().child(error_line(error)).child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ui::button(Variant::Ghost, tr("common.cancel"))
+                            .disabled(disabled)
+                            .on_press(move || draft.leave()),
+                    )
+                    .child(
+                        ui::button(Variant::Primary, tr("accounts.identities.save"))
+                            .disabled(disabled)
+                            .busy(busy)
+                            .on_press(save),
+                    ),
+            ),
         ))
 }

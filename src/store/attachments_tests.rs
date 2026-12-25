@@ -42,7 +42,7 @@ const SEARCH: Duration = Duration::from_millis(400);
 const CENTER: &str = "role:tab[Attachment Center]";
 const PROGRESS: &str = "id:attachment-save-progress";
 const UNRESOLVED: &str =
-    "Attachment details unavailable for 1 messages, such as encrypted or not yet downloaded mail";
+    "Attachment details unavailable for 1 message, such as encrypted or not yet downloaded mail";
 
 /// What a file holds, so a test can tell whose bytes were written.
 fn content(name: &str) -> Vec<u8> {
@@ -403,13 +403,26 @@ fn a_batch_outlives_the_tab_it_was_started_in() {
     let output = tempdir().unwrap();
     let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["slow-notes.txt"])]).unwrap();
     app.press("id:attachment-select-all").unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for(PROGRESS).unwrap();
     send(&mut app, "close-center").unwrap();
     app.wait_for_gone("id:attachment-center", GONE).unwrap();
     app.wait_for("Saved 2 attachments").unwrap();
     assert_eq!(names(output.path()), ["slow-notes.txt", "slow-plan.txt"]);
+}
+
+#[test]
+fn a_single_save_outlives_the_tab_it_was_started_in() {
+    let output = tempdir().unwrap();
+    let path = output.path().join("plan.txt");
+    let mut app = center(&[(1, &["slow-plan.txt"])]).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press("role:button[Save slow-plan.txt]").unwrap();
+    send(&mut app, "close-center").unwrap();
+    assert!(!path.exists());
+    app.wait_for("Saved plan.txt").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), content("slow-plan.txt"));
 }
 
 #[test]
@@ -422,7 +435,7 @@ fn cancelling_a_batch_keeps_the_files_that_are_done() {
     ])
     .unwrap();
     app.press("id:attachment-select-all").unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for("Saved 1 of 3").unwrap();
     app.press("id:attachment-save-cancel").unwrap();
@@ -445,7 +458,7 @@ fn a_cancelled_batch_asks_about_no_more_files() {
     let mut app = center(&[(1, &files)]).unwrap();
     app.answer_dialogs_myself();
     app.press("id:attachment-select-all").unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for(PROGRESS).unwrap();
     app.run_for(DOWNLOAD / 3).unwrap();
@@ -461,7 +474,7 @@ fn a_batch_can_be_followed_and_cancelled_while_nothing_matches() {
     let output = tempdir().unwrap();
     let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["slow-notes.txt"])]).unwrap();
     app.press("id:attachment-select-all").unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for(PROGRESS).unwrap();
     app.type_text("id:attachment-search", "zebra").unwrap();
@@ -484,15 +497,15 @@ fn single_saves_and_a_batch_do_not_wait_for_each_other() {
     .unwrap();
     let film = output.path().join("film.txt");
     let note = output.path().join("note.txt");
-    app.on_pick_save_path(Some(film.clone())).unwrap();
+    app.on_save_dialog(Some(film.clone())).unwrap();
     app.press("role:button[Save slow-film.txt]").unwrap();
-    app.on_pick_save_path(Some(note.clone())).unwrap();
+    app.on_save_dialog(Some(note.clone())).unwrap();
     app.press("role:button[Save note.txt]").unwrap();
     app.wait_for("Saved note.txt").unwrap();
     assert_eq!(std::fs::read(&note).unwrap(), content("note.txt"));
     assert!(!film.exists(), "the short file waited for the long one");
     let batch = tempdir().unwrap();
-    app.on_pick_paths(vec![batch.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![batch.path().to_owned()]).unwrap();
     app.press("id:attachment-save-group").unwrap();
     app.wait_for(PROGRESS).unwrap();
     app.wait_for("Saved 2 attachments").unwrap();
@@ -533,7 +546,7 @@ fn saving_over_a_file_replaces_it() {
     let path = output.path().join("note.txt");
     std::fs::write(&path, "An older note that is longer than the new one").unwrap();
     let mut app = center(&[(1, &["note.txt"])]).unwrap();
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press("role:button[Save note.txt]").unwrap();
     app.wait_for("Saved note.txt").unwrap();
     assert_eq!(names(output.path()), ["note.txt"]);
@@ -547,7 +560,7 @@ fn new_mail_does_not_fail_a_batch_and_lost_files_are_counted() {
     app.press("id:attachment-select-all").unwrap();
     app.wait_for("3 selected").unwrap();
     send(&mut app, "arrive").unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for("Saved 1 of 3").unwrap();
     send(&mut app, "arrive").unwrap();
@@ -556,7 +569,7 @@ fn new_mail_does_not_fail_a_batch_and_lost_files_are_counted() {
 
     let rest = tempdir().unwrap();
     app.send_host_event("lose", 1.into()).unwrap();
-    app.on_pick_paths(vec![rest.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![rest.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for("Attachments saved: 2 of 3. No longer available: 1.")
         .unwrap();
@@ -576,7 +589,7 @@ fn passes_over_all_pages_start_again_when_mail_arrives_between_them() {
     // Mail came twice, and all of it is part of what "all" means now.
     app.wait_for("62 selected").unwrap();
     send(&mut app, "arrive-between-pages").unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for("Saved 62 attachments").unwrap();
     assert_eq!(names(output.path()).len(), 62);
@@ -677,7 +690,7 @@ fn space_forgets_a_file_that_left_with_the_focus() {
 fn the_header_keeps_the_keyboard_through_a_batch() {
     let output = tempdir().unwrap();
     let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["slow-notes.txt"])]).unwrap();
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press_key("ctrl+f").unwrap();
     app.press_key("down").unwrap();
     app.press_key("space").unwrap();
@@ -705,7 +718,7 @@ fn a_row_keeps_the_keyboard_while_its_file_is_saved() {
     let output = tempdir().unwrap();
     let path = output.path().join("plan.txt");
     let mut app = center(&[(2, &["slow-plan.txt"]), (1, &["b.txt"])]).unwrap();
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press_key("ctrl+f").unwrap();
     app.press_key("down").unwrap();
     focused(&mut app, &preview("slow-plan.txt")).unwrap();
@@ -733,7 +746,7 @@ fn a_previewed_file_is_saved_without_a_second_download() {
     // The row learns the real size from the download.
     app.wait_for("id:attachment-center >> text:20 B").unwrap();
     send(&mut app, "offline").unwrap();
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press("role:button[Save as…]").unwrap();
     app.wait_for("Saved copy.txt").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), content("note.txt"));

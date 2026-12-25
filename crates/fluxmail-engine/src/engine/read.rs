@@ -10,13 +10,19 @@ use fluxmail_proto::{
     SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
 };
 
-use super::authentication::receiving_hosts;
+use super::authentication::{arrival, receiving_hosts};
 use super::{Engine, keys, outgoing};
 use crate::driver::{self, Capability, Reply, Request};
 use crate::ops;
 use crate::parse;
 use crate::threading;
-use crate::{BodyState, Error, MessageLocation, cut};
+use crate::{Abandon, BodyState, Error, MessageLocation, cut};
+
+/// What storage says to a request about one message.
+enum Stored {
+    Reply(Reply),
+    Missing(AccountId, Request),
+}
 
 impl Engine {
     /// Up to `limit` messages of `scope`, newest first, after `before`.
@@ -265,10 +271,10 @@ impl Engine {
             self.message_summary(id).map(|summary| summary.subject)
         })
         .map(Box::new);
-        if !body.attachments.is_empty() {
+        if !body.attachments.is_empty() || !body.calendars.is_empty() {
             let storage = self.shared.lock()?;
             let has_raw = storage.body_state(id)? == Some(BodyState::Complete);
-            for attachment in &mut body.attachments {
+            for attachment in body.attachments.iter_mut().chain(&mut body.calendars) {
                 attachment.location = if storage.part_cached(id, &attachment.part)? {
                     AttachmentLocation::Cached
                 } else if has_raw {
@@ -301,11 +307,12 @@ impl Engine {
                 .lock()?
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
+            let arrived_at = arrival(&self.shared, body.id)?;
             let _scope = self.shared.network.enter(account);
             options.one_click = self
                 .shared
                 .list_verifier
-                .permits_one_click(raw, &receiving_hosts(&record))
+                .permits_one_click(raw, &receiving_hosts(&record), arrived_at)
                 .unwrap_or(false);
         }
         keys::received_body(&self.shared, account, raw, body)
@@ -323,12 +330,14 @@ impl Engine {
     }
 
     /// One part of the message, decoded; with `range` (offset, length)
-    /// only those bytes of it, which an IMAP server cuts itself.
+    /// only those bytes of it, which an IMAP server cuts itself. The server
+    /// is not asked once the caller has given up with `abandon`.
     pub(super) fn attachment(
         &self,
         message: MessageId,
         part: PartId,
         range: Option<(u64, u64)>,
+        abandon: &Abandon,
     ) -> Result<Bytes, Error> {
         if let Some(section) = part.0.strip_prefix(keys::PROTECTED_PART) {
             let account = self
@@ -346,7 +355,7 @@ impl Engine {
         }
         if let Some((offset, length)) = range {
             let data = self
-                .ask_message(message, |id, location| Request::PartRange {
+                .ask_part(message, abandon, |id, location| Request::PartRange {
                     id,
                     location,
                     part,
@@ -357,7 +366,11 @@ impl Engine {
             return Ok(Bytes(data));
         }
         let data = self
-            .ask_message(message, |id, location| Request::Part { id, location, part })?
+            .ask_part(message, abandon, |id, location| Request::Part {
+                id,
+                location,
+                part,
+            })?
             .part()?;
         Ok(Bytes(data))
     }
@@ -369,6 +382,35 @@ impl Engine {
         id: MessageId,
         request: impl FnOnce(MessageId, MessageLocation) -> Request,
     ) -> Result<Reply, Error> {
+        match self.stored_or_request(id, request)? {
+            Stored::Reply(reply) => Ok(reply),
+            Stored::Missing(account, request) => self.shared.ask(account, request),
+        }
+    }
+
+    /// [`ask_message`](Self::ask_message) for a part of the message, which
+    /// may take long and be given up (see [`Shared::ask_part`]).
+    ///
+    /// [`Shared::ask_part`]: crate::shared::Shared::ask_part
+    fn ask_part(
+        &self,
+        id: MessageId,
+        abandon: &Abandon,
+        request: impl FnOnce(MessageId, MessageLocation) -> Request,
+    ) -> Result<Reply, Error> {
+        match self.stored_or_request(id, request)? {
+            Stored::Reply(reply) => Ok(reply),
+            Stored::Missing(account, request) => self.shared.ask_part(account, request, abandon),
+        }
+    }
+
+    /// What storage has to answer `request` with, else the request and the
+    /// account whose server to ask.
+    fn stored_or_request(
+        &self,
+        id: MessageId,
+        request: impl FnOnce(MessageId, MessageLocation) -> Request,
+    ) -> Result<Stored, Error> {
         let (account, request) = {
             let mut storage = self.shared.lock()?;
             let location = storage
@@ -386,7 +428,7 @@ impl Engine {
                     storage.set_message_part(id, part, data.clone())?;
                     storage.prune_parts(self.shared.options.part_cache_bytes)?;
                 }
-                return Ok(reply);
+                return Ok(Stored::Reply(reply));
             }
             // A message a queued change has yet to place has no uid to ask
             // the server for.
@@ -395,7 +437,7 @@ impl Engine {
             }
             (account, request)
         };
-        self.shared.ask(account, request)
+        Ok(Stored::Missing(account, request))
     }
 
     /// What matches `search`, newest first, at most its limit, after its
@@ -479,15 +521,33 @@ impl Engine {
                 },
                 after,
             );
-            match self.server_hits(account, &mailboxes, &narrowed, &criteria, after, limit) {
+            let page = SearchPage {
+                scope: search.scope,
+                criteria: &criteria,
+                after,
+                limit,
+            };
+            match self.server_hits(account, &mailboxes, &narrowed, &page) {
                 Ok(found) => {
                     snippets.extend(found.snippets);
                     more |= found.reached.is_some();
                     reached = reached.max(found.reached);
+                    let across = lists_one_copy(search.scope);
+                    let storage = self.shared.lock()?;
                     for summary in found.hits {
-                        if !hits.iter().any(|known| known.id == summary.id) {
-                            hits.push(summary);
+                        if hits.iter().any(|known| known.id == summary.id) {
+                            continue;
                         }
+                        // A search across folders lists one copy of a message.
+                        if across
+                            && storage
+                                .message_copies(summary.id)?
+                                .iter()
+                                .any(|copy| hits.iter().any(|known| known.id == copy.id))
+                        {
+                            continue;
+                        }
+                        hits.push(summary);
                     }
                 }
                 Err(
@@ -512,22 +572,21 @@ impl Engine {
         self.with_snippets(hits, more, remote, &criteria, snippets)
     }
 
-    /// The newest hits of an account's server past the cursor `after`.
+    /// The newest hits of an account's server past the cursor of `page`.
     ///
     /// A server may search by calendar day, so its page repeats messages of
-    /// the cursor's day already shown and holds some just outside the dates
-    /// of `criteria`; both are left out here. A full page of nothing else
-    /// would end the search early, so a larger one is asked for.
+    /// the cursor's day already shown, or other copies of them, and holds
+    /// some just outside the dates of the criteria; all are left out here. A
+    /// full page of nothing else would end the search early, so a larger one
+    /// is asked for.
     fn server_hits(
         &self,
         account: AccountId,
         mailboxes: &[MailboxId],
         narrowed: &SearchCriteria,
-        criteria: &SearchCriteria,
-        after: Option<(i64, MessageId)>,
-        limit: u32,
+        page: &SearchPage<'_>,
     ) -> Result<ServerHits, Error> {
-        let mut limit = limit;
+        let mut limit = page.limit;
         loop {
             let request = Request::Search {
                 mailboxes: mailboxes.to_vec(),
@@ -538,8 +597,12 @@ impl Engine {
             // A server that filled its page may hold more.
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
-            hits.retain(|hit| after.is_none_or(|after| (hit.date, hit.id) < after));
-            leave_out_other_dates(&*self.shared.lock()?, criteria, &mut hits)?;
+            hits.retain(|hit| page.after.is_none_or(|after| (hit.date, hit.id) < after));
+            {
+                let storage = self.shared.lock()?;
+                leave_out_other_dates(&*storage, page.criteria, &mut hits)?;
+                leave_out_shown_copies(&*storage, page, &mut hits)?;
+            }
             if full && hits.is_empty() {
                 limit = limit.saturating_mul(2);
                 continue;
@@ -642,6 +705,66 @@ impl Engine {
             None => Ok(()),
         }
     }
+}
+
+/// The page of a search that is asked for.
+struct SearchPage<'a> {
+    scope: SearchScope,
+    criteria: &'a SearchCriteria,
+    /// The last message of the page before.
+    after: Option<(i64, MessageId)>,
+    limit: u32,
+}
+
+/// Whether a search of `scope` goes across folders, and lists one of the
+/// copies of a message.
+fn lists_one_copy(scope: SearchScope) -> bool {
+    matches!(scope, SearchScope::All | SearchScope::Account(_))
+}
+
+/// Drops the `hits` that an earlier page listed by another copy.
+fn leave_out_shown_copies(
+    storage: &dyn crate::Storage,
+    page: &SearchPage<'_>,
+    hits: &mut Vec<MessageSummary>,
+) -> Result<(), Error> {
+    let Some(after) = page.after.filter(|_| lists_one_copy(page.scope)) else {
+        return Ok(());
+    };
+    let mut kept = Vec::with_capacity(hits.len());
+    for hit in hits.drain(..) {
+        if !shown_by_a_copy(storage, page, after, hit.id)? {
+            kept.push(hit);
+        }
+    }
+    *hits = kept;
+    Ok(())
+}
+
+/// Whether a copy of the message `id` was listed up to the cursor `after`.
+/// A copy that stands there but that the search does not list, as when only
+/// the server knows that its text matches, was not shown.
+fn shown_by_a_copy(
+    storage: &dyn crate::Storage,
+    page: &SearchPage<'_>,
+    after: (i64, MessageId),
+    id: MessageId,
+) -> Result<bool, Error> {
+    for copy in storage.message_copies(id)? {
+        let place = (copy.date, copy.id);
+        if place < after {
+            continue;
+        }
+        if place == after {
+            return Ok(true);
+        }
+        let from = (copy.date, MessageId::new(copy.id.get().saturating_add(1)));
+        let first = storage.search(page.scope, page.criteria, Some(from), 1)?;
+        if first.first().is_some_and(|found| found.id == copy.id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the server of one account found for a page of a search.

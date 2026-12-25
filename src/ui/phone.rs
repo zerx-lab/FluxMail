@@ -25,9 +25,11 @@ use super::{
     dialog::scrim,
     glass,
     icon::{Icon, IconSize, icon},
+    layout::clear_sides,
     menu::menu_trigger_sized,
     motion::{BASE_MS, PRESS_SCALE_ICON, fade_in, settle, swap_in},
     pane::unread_value,
+    theme::primary_pressed,
     tokens::{
         DISABLED_OPACITY, GUTTER, HAIRLINE, RING_WIDTH, control_height, surface_radius,
         touch_target,
@@ -155,12 +157,13 @@ impl BarSlot {
 }
 
 /// How much of a screen the floating bars cover at its top and bottom, from
-/// the screen's edges, and the scroll view that goes under them.
+/// the screen's edges, and the scroll views that go under them, the one on
+/// show last: a place stays mounted under the one opened over it.
 #[derive(Clone, Copy)]
 pub(crate) struct Bars {
     pub(crate) top: Signal<f32>,
     pub(crate) bottom: Signal<f32>,
-    scroller: Signal<Option<ElementRef>>,
+    scrollers: Signal<Vec<ElementRef>>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +174,7 @@ impl Bars {
         let bars = Self {
             top: signal(0.0),
             bottom: signal(0.0),
-            scroller: signal(None),
+            scrollers: signal(Vec::new()),
         };
         provide_context(BarsContext(Some(bars)));
         bars
@@ -188,15 +191,31 @@ impl Bars {
         use_context::<BarsContext>().and_then(|bars| bars.0)
     }
 
-    /// `scroller` is what passes under the bars.
+    /// `scroller` is what passes under the bars for as long as the current
+    /// scope lives; then the one before it is again.
     pub(crate) fn hold(self, scroller: ElementRef) {
-        self.scroller.set(Some(scroller));
+        self.scrollers.update(|held| held.push(scroller));
+        cleanup(move || {
+            let Some(mut held) = self.scrollers.try_get() else {
+                return;
+            };
+            // One entry only: a scope remade around the same scroller holds
+            // it again before the old scope ends.
+            if let Some(at) = held.iter().position(|held| *held == scroller) {
+                held.remove(at);
+                self.scrollers.try_set(held);
+            }
+        });
+    }
+
+    fn scroller(self) -> Option<ElementRef> {
+        self.scrollers.with(|held| held.last().copied())
     }
 
     /// A bar over the screen's content at `edge`: the system fades what
     /// scrolls under it.
     pub(crate) fn over_edge(self, bar: View, edge: ScrollEdge) -> View {
-        bar.scroll_edge_element(move || self.scroller.get(), edge)
+        bar.scroll_edge_element(move || self.scroller(), edge)
     }
 }
 
@@ -213,6 +232,27 @@ pub(crate) fn under_bars<S: Scrollable>(scroller: S, handle: ElementRef) -> S {
         ..EdgeInsets::default()
     };
     scroller.content_inset(insets).scrollbar_inset(insets)
+}
+
+/// [`under_bars`] for a list with [`compose_button`] over its end while
+/// `writing` holds: its last row also rests clear of the button.
+pub(crate) fn under_compose<S: Scrollable>(
+    scroller: S,
+    handle: ElementRef,
+    writing: impl Fn() -> bool + 'static,
+) -> S {
+    let bars = Bars::current();
+    if let Some(bars) = bars {
+        bars.hold(handle);
+    }
+    let insets = move |clearance: f32| EdgeInsets {
+        top: px(bars.map_or(0.0, |bars| bars.top.get())),
+        bottom: px(bars.map_or(0.0, |bars| bars.bottom.get()) + clearance),
+        ..EdgeInsets::default()
+    };
+    scroller
+        .content_inset(move || insets(if writing() { COMPOSE_CLEARANCE } else { 0.0 }))
+        .scrollbar_inset(move || insets(0.0))
 }
 
 /// The room a floating bar takes at the foot of the current scope's screen
@@ -492,7 +532,7 @@ pub(crate) fn tab_bar<T: Copy + PartialEq + 'static>(
                 .child(stacked_label(tr(label)).text_color(tint))
         },
     );
-    tabs()
+    clear_sides(tabs())
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
         .orientation(Axis::Horizontal)
         .flex_row()
@@ -597,9 +637,7 @@ pub(crate) fn compose_button(name: &'static str) -> ButtonElement {
         .justify_center()
         .rounded_full()
         .when(!floats, |button| {
-            button
-                .shadow_lg()
-                .active(|s| s.bg(move || theme().primary.opacity(0.85)))
+            button.shadow_lg().active(|s| s.bg(primary_pressed))
         })
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
@@ -631,8 +669,10 @@ pub(crate) fn drawer(
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .backdrop_style(|s: StyleRefinement| s.bg(scrim))
         .popup_style(move |s: StyleRefinement| {
-            let panel = glass::panel(s, || theme().sidebar)
-                .w(move || px((window().width.0 * DRAWER_SHARE).min(DRAWER_WIDTH.0)));
+            let panel = glass::panel(s, || theme().sidebar).w(move || {
+                let widest = DRAWER_WIDTH + safe_area().left;
+                px((window().width.0 * DRAWER_SHARE).min(widest.0))
+            });
             if native_bars() {
                 panel.rounded_r(px(32.0)).overflow_hidden()
             } else {
@@ -728,7 +768,7 @@ fn tile_count(unread: impl Fn() -> u32 + Copy + 'static) -> impl IntoElement {
 /// One of the app's places taking another's: it fades in where that was.
 pub(crate) fn place_body(content: impl IntoElement) -> View {
     let reduced = reduce_motion();
-    view()
+    clear_sides(view())
         .flex_1()
         .min_h(px(0.0))
         .when(!reduced, |body| {
@@ -754,4 +794,60 @@ pub(crate) fn bar_text_button(label: impl IntoReactive<SharedString>) -> ButtonE
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().primary),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        Size,
+        platform::{Idiom, Os},
+    };
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    #[component]
+    fn PlacesFixture() -> impl IntoElement {
+        let bars = Bars::provide();
+        let settings = signal(false);
+        let mail = element_ref();
+        view()
+            .flex_1()
+            .child(text(move || {
+                if bars.scroller() == Some(mail) {
+                    "Mail fades"
+                } else {
+                    "Settings fades"
+                }
+            }))
+            .child(
+                button()
+                    .on_press(move || settings.update(|open| *open = !*open))
+                    .child(text("Switch place")),
+            )
+            .child(under_bars(scroll().element_ref(&mail), mail))
+            .child(when(settings, || {
+                let page = element_ref();
+                under_bars(scroll().element_ref(&page), page)
+            }))
+    }
+
+    #[test]
+    fn leaving_a_place_gives_the_bars_their_scroller_back() {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(Root::of::<PlacesFixture>())
+        };
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Phone;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Mail fades").unwrap();
+
+        app.press("text:Switch place").unwrap();
+        app.wait_for("text:Settings fades").unwrap();
+
+        app.press("text:Switch place").unwrap();
+        app.wait_for("text:Mail fades").unwrap();
+    }
 }

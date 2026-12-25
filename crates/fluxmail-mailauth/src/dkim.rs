@@ -18,6 +18,7 @@ use sha2::Sha256;
 
 use crate::canon::{self, Canonicalization, Header, Message};
 use crate::net::Dns;
+use crate::received::Times;
 
 /// Bound the work a message with many signatures can cause.
 pub(crate) const MAX_SIGNATURES: usize = 16;
@@ -264,16 +265,16 @@ impl<'a> Signature<'a> {
         })
     }
 
-    /// Whether the signature is outside its validity at `now`.
-    pub(crate) fn out_of_time(&self, now: u64) -> Option<Refusal> {
+    /// Whether the signature is outside its validity.
+    pub(crate) fn out_of_time(&self, times: Times) -> Option<Refusal> {
         if self
             .timestamp
-            .is_some_and(|time| time > now.saturating_add(300))
+            .is_some_and(|time| time > times.now.saturating_add(300))
         {
             return Some(Refusal::fail("the signature is dated in the future"));
         }
         self.expiration
-            .is_some_and(|time| time <= now)
+            .is_some_and(|time| time <= times.received)
             .then(|| Refusal::fail("the signature expired"))
     }
 
@@ -420,7 +421,7 @@ impl Bodies {
 /// DNS lookup.
 pub(crate) fn verify(
     message: &Message<'_>,
-    now: u64,
+    times: Times,
     keys: &mut Keys<'_>,
     wanted: impl Fn(&Signature<'_>) -> bool,
 ) -> Vec<Checked> {
@@ -439,7 +440,7 @@ pub(crate) fn verify(
             }
             Ok(signature) => {
                 covered = bodies.covered(message.body, &signature);
-                check(message, index, &signature, now, keys, &bodies)
+                check(message, index, &signature, times, keys, &bodies)
             }
         };
         let mut result = describe(field);
@@ -464,11 +465,11 @@ fn check(
     message: &Message<'_>,
     index: usize,
     signature: &Signature<'_>,
-    now: u64,
+    times: Times,
     keys: &mut Keys<'_>,
     bodies: &Bodies,
 ) -> Result<(), Refusal> {
-    if let Some(refusal) = signature.out_of_time(now) {
+    if let Some(refusal) = signature.out_of_time(times) {
         return Err(refusal);
     }
     match bodies.hash(message.body, signature) {

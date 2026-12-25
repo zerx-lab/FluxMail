@@ -1,6 +1,6 @@
 //! Shared message-scoped attachment preview, inspection and export. Previews and
-//! single files belong to the page owner, not a transient result row, menu, or
-//! preview stage; a batch belongs to the store and outlives the page.
+//! files opened in other apps belong to the page owner, not a transient result
+//! row, menu, or preview stage; saves belong to the store and outlive the page.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,24 +14,26 @@ use fluxmail_proto::{
 };
 use nsh_core::{
     cache_dir,
-    element::{blocking, open_path, pick_paths, pick_save_path},
-    file_dialog::{OpenDialog, SaveDialog},
+    element::{blocking, open_path},
     prelude::*,
 };
 
 use crate::{
     attachment_preview::{
-        ArchiveFormat, AttachmentFormat, FetchStrategy, classify_format, extract_archive_entry,
-        parse_attachment_preview, parse_zip_central_directory_from_tail, plan_fetch_strategy,
+        ArchiveFormat, AttachmentFormat, FetchStrategy, PreviewLabels, classify_format,
+        extract_archive_entry, parse_attachment_preview, parse_zip_central_directory_from_tail,
+        plan_fetch_strategy,
     },
     attachment_security::{
-        PolicyDecision, evaluate_action, inspect_attachment_bytes, inspect_attachment_metadata,
+        PolicyDecision, evaluate_action, finding_text, inspect_attachment_bytes,
+        inspect_attachment_metadata,
     },
     extensions::{
         AttachmentInspectionInput, AttachmentViewerContext, Extensions, ensure_extensions,
     },
     mail_security::{format_file_size, sanitize_filename},
     nav::{Nav, ensure_nav},
+    private_files::{self, Purpose},
     store::{Message, Store, use_store, write_file},
     ui::{
         self,
@@ -162,6 +164,9 @@ pub(crate) struct AttachmentActions {
     /// The files being saved or opened one by one.
     busy: Signal<HashSet<(MessageId, PartId)>>,
     preview: Signal<Option<AttachmentPreviewState>>,
+    /// What fills the preview. Another preview takes its place, so that a
+    /// file nobody waits for holds up no other.
+    preview_task: Stored<Option<Spawned<()>>>,
     cache: Stored<PartCache>,
     owner: Owner,
 }
@@ -194,6 +199,7 @@ impl AttachmentActions {
             generation: None,
             busy: signal(HashSet::new()),
             preview: signal(None),
+            preview_task: stored(None),
             cache,
             owner: Owner::current(),
         }
@@ -241,9 +247,11 @@ impl AttachmentActions {
         })
     }
 
+    /// The bytes the page holds; none once it is gone.
     pub(crate) fn cached(self, message: MessageId, part: &PartId) -> Option<Arc<Vec<u8>>> {
         self.cache
-            .with(|cache| cache.get(message, self.generation, part))
+            .try_with(|cache| cache.get(message, self.generation, part))
+            .flatten()
     }
 
     pub(crate) async fn fetch(
@@ -262,7 +270,7 @@ impl AttachmentActions {
         );
         if self.generation.is_some() || untracked(|| self.store.attachment_revision()) == revision {
             self.cache
-                .with(|cache| cache.insert(message, self.generation, part, &bytes));
+                .try_with(|cache| cache.insert(message, self.generation, part, &bytes));
         }
         self.store.attachments_fetched();
         Ok(bytes)
@@ -273,7 +281,14 @@ impl AttachmentActions {
         open_preview(self, message, files, index, PreviewRequest::Automatic);
     }
 
+    fn cancel_preview_task(self) {
+        if let Some(task) = self.preview_task.replace(None) {
+            task.cancel();
+        }
+    }
+
     pub(crate) fn close(self) {
+        self.cancel_preview_task();
         self.preview.set(None);
         if self.original.is_some() {
             self.cache.with(|cache| cache.select(None));
@@ -408,30 +423,32 @@ impl AttachmentActions {
         )
     }
 
-    /// Runs `action` on one file. Others go on beside it.
-    fn run(
+    /// `action` on one file, which shows as busy from now until it ends.
+    /// Others go on beside it; `None` while one runs on this file. It may
+    /// outlive the page.
+    fn exclusive(
         self,
         message: MessageId,
         part: PartId,
         action: impl Future<Output = Result<(), Message>> + 'static,
-    ) {
+    ) -> Option<impl Future<Output = ()> + 'static> {
         if untracked(|| self.busy(message, &part)) {
-            return;
+            return None;
         }
         let file = (message, part);
         self.busy.update(|busy| {
             busy.insert(file.clone());
         });
-        self.owner.run(|| {
-            spawn(async move {
-                if let Err(error) = action.await {
-                    self.store.report("notifications.attachment", error);
-                }
+        Some(async move {
+            if let Err(error) = action.await {
+                self.store.report("notifications.attachment", error);
+            }
+            if self.owner.is_live() {
                 self.busy.update(|busy| {
                     busy.remove(&file);
                 });
-            });
-        });
+            }
+        })
     }
 
     async fn load(
@@ -457,9 +474,19 @@ impl AttachmentActions {
             return;
         }
         let part = source.attachment().part.clone();
-        self.run(message, part, async move {
+        // The page's cache is out of reach once another message is shown.
+        let source = match source {
+            AttachmentSource::Part(attachment) => match self.cached(message, &attachment.part) {
+                Some(bytes) => AttachmentSource::Entry(AttachmentData { attachment, bytes }),
+                None => AttachmentSource::Part(attachment),
+            },
+            entry @ AttachmentSource::Entry(_) => entry,
+        };
+        let save = self.exclusive(message, part, async move {
             let name = attachment_filename(source.attachment());
-            let Some(dest) = pick_save_path(SaveDialog::new().file_name(&name))
+            let Some(dest) = file_dialog()
+                .file_name(&name)
+                .save_file()
                 .await
                 .map_err(Message::Unavailable)?
             else {
@@ -489,6 +516,9 @@ impl AttachmentActions {
             ));
             Ok(())
         });
+        if let Some(save) = save {
+            self.store.run_operation(save);
+        }
     }
 
     fn open_external(self, message: MessageId, source: AttachmentSource) {
@@ -496,7 +526,7 @@ impl AttachmentActions {
             return;
         }
         let part = source.attachment().part.clone();
-        self.run(message, part, async move {
+        let open = self.exclusive(message, part, async move {
             let data = self.load(message, source).await?;
             match policy(
                 self.extensions,
@@ -525,18 +555,18 @@ impl AttachmentActions {
                 PolicyDecision::Allow | PolicyDecision::Warn => {}
             }
             let file_name = attachment_filename(&data.attachment);
-            let path = blocking(move || {
-                let dir = std::env::temp_dir()
-                    .join("fluxmail-attachments")
-                    .join(format!("msg-{}", message.get()));
-                std::fs::create_dir_all(&dir)?;
-                write_unique(&dir, &file_name, &data.bytes)
-            })
-            .await
-            .map_err(|e| Message::Internal(e.to_string()))?
-            .map_err(|e| Message::Unavailable(e.to_string()))?;
-            open_path(path).await.map_err(Message::Unavailable)
+            let path = private_files::write(Purpose::Attachment, file_name, data.bytes).await?;
+            if let Err(error) = open_path(path.clone()).await {
+                private_files::discard(path).await;
+                return Err(Message::Unavailable(error));
+            }
+            Ok(())
         });
+        if let Some(open) = open {
+            self.owner.run(|| {
+                spawn(open);
+            });
+        }
     }
 
     pub(crate) fn save_group(self, message: MessageId, files: &[Attachment]) {
@@ -643,13 +673,12 @@ async fn run_batch(store: Store, extensions: Extensions, files: Vec<BatchFile>, 
         );
         return;
     }
-    match pick_paths(OpenDialog::folders()).await {
-        Ok(dirs) => {
-            if let Some(dir) = dirs.and_then(|dirs| dirs.into_iter().next()) {
-                store.begin_attachment_batch(total, missing);
-                save_to_folder(store, extensions, &dir, files, missing).await;
-            }
+    match file_dialog().open_folder().await {
+        Ok(Some(dir)) => {
+            store.begin_attachment_batch(total, missing);
+            save_to_folder(store, extensions, &dir, files, missing).await;
         }
+        Ok(None) => {}
         Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
     }
 }
@@ -859,11 +888,8 @@ async fn save_in_folder(dir: &Path, data: AttachmentData) -> bool {
 fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
 
-    // Neither a path prefix nor a Windows alternate data stream is a file
-    // in the chosen directory. Validate here as well as sanitizing MIME names.
-    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
-        || (cfg!(windows) && name.contains(':'))
-    {
+    // Validate here as well as sanitizing MIME names.
+    if !private_files::is_file_name(name) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
 
@@ -896,8 +922,8 @@ fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-// Closing the modal clears its state but not the message owner's in-flight
-// tasks. Reopening must never let an older result supply the active bytes.
+// A stage of an earlier request may still act as the next one opens. It must
+// never supply the active bytes.
 fn next_preview_request() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -915,6 +941,7 @@ fn open_preview(
     let Some(attachment) = attachments.get(index).cloned() else {
         return;
     };
+    actions.cancel_preview_task();
     let seq = next_preview_request();
     let strategy = plan_fetch_strategy(&attachment, request == PreviewRequest::Full);
     let metadata_only =
@@ -949,7 +976,7 @@ fn open_preview(
         message,
         seq,
     };
-    actions.owner.run(|| {
+    let task = actions.owner.run(|| {
         spawn(async move {
             if let Err(error) = job.load(attachment, strategy, request).await
                 && job.current()
@@ -957,8 +984,9 @@ fn open_preview(
                 actions.store.report("notifications.attachment", error);
                 job.update(|state| state.stage = Rc::new(PreviewStage::Failed));
             }
-        });
+        })
     });
+    actions.preview_task.replace(Some(task));
 }
 
 #[derive(Clone, Copy)]
@@ -1111,7 +1139,7 @@ impl PreviewJob {
         let reason = report
             .findings
             .first()
-            .map(|f| SharedString::from(f.summary.clone()))
+            .map(|finding| SharedString::from(finding_text(finding)))
             .unwrap_or_else(|| {
                 SharedString::from(nsh_core::t!(
                     "mail.reader.attachment_security_blocked_preview"
@@ -1165,8 +1193,15 @@ impl PreviewJob {
 
         let att_for_parse = attachment.clone();
         let bytes = data.bytes;
+        let labels = PreviewLabels::current();
         let parsed = blocking(move || {
-            parse_attachment_preview(&att_for_parse, &bytes, is_partial, cache_root.as_deref())
+            parse_attachment_preview(
+                &att_for_parse,
+                &bytes,
+                is_partial,
+                cache_root.as_deref(),
+                &labels,
+            )
         })
         .await
         .map_err(|e| e.to_string())
@@ -1235,7 +1270,8 @@ async fn extract_entry(
 }
 
 /// A real MIME part can be fetched on demand. An extracted entry is already
-/// complete; its synthetic part id is only for viewers and inspectors.
+/// complete, as is a part the page had read; the synthetic part id of the
+/// former is only for viewers and inspectors.
 enum AttachmentSource {
     Part(Attachment),
     Entry(AttachmentData),

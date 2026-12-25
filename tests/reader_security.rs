@@ -11,7 +11,7 @@ use fluxmail_engine::{MailboxRecord, NewKey, NewMessage, OutboxEntry, Storage, T
 use fluxmail_proto::{
     AccountId, Correspondent, CryptoScheme, EmailAddress, GmailSettings, KEYWORD_MDN_SENT,
     KeyOrigin, MailboxId, MailboxRole, MessageFlags, MessageScope, NewAccount, ReceiptPolicy,
-    ServerSettings,
+    RemoteContentRule, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -34,9 +34,20 @@ const MARK: &str = "id:reader-trust";
 const CARD: &str = "id:reader-trust-card";
 const RECEIPT: &str = "id:reader-receipt";
 const SEND: &str = "id:reader-receipt >> role:button[Send]";
-const DECLINE: &str = "id:reader-receipt >> role:button[Decline]";
+const DECLINE: &str = "id:reader-receipt >> role:button[Decline and tell sender]";
 const IGNORE: &str = "id:reader-receipt >> role:button[Ignore]";
 const OPTIONS: &str = "role:button[More reading options]";
+const REMOTE: &str = "id:reader-remote-content";
+const LOAD_ONCE: &str = "role:menuitem[Load once]";
+const ALWAYS_ALLOW: &str = "role:menuitem[Always allow this sender]";
+const SEND_REPORT: &str = "role:button[Send report]";
+const REPORT_TO: &str = "label:Send to";
+/// Who a message with [`NAMES_CONTACT`] wants complaints sent to.
+const CONTACT: &str = "abuse@spam.example";
+const NAMES_CONTACT: &str =
+    "X-Report-Abuse: Please report to <mailto:abuse@spam.example?subject=x>\r\n";
+/// A second author field fails the check without asking DNS.
+const FORGED: &str = "From: billing@example.com\r\n";
 
 const PLAIN: &str = "Content-Type: text/plain\r\n\r\nThe lens is clean.";
 const WANTS_RECEIPT: &str = "Return-Path: <grace@example.org>\r\nDisposition-Notification-To: grace@example.org\r\nContent-Type: text/plain\r\n\r\nThe lens is clean.";
@@ -201,9 +212,184 @@ fn a_verified_sender_gets_a_quiet_mark_that_explains_itself_in_two_steps() {
 }
 
 #[test]
+fn a_link_in_a_suspicious_message_asks_first() {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    const HTML: &str = "id:reader-html";
+    const ASKS: &str = "Check this link before opening";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(
+            1,
+            "Lens",
+            // A second author field fails the check without asking DNS.
+            "From: billing@example.com\r\n",
+            "Content-Type: text/html\r\n\r\n<p><a href=\"https://example.com/pay\">Pay now</a></p>",
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    app.wait_for_within(MARK, CHECK).unwrap();
+    let web = app.screen().id(HTML).unwrap();
+    app.engine().control().dispatch_event(
+        web,
+        EventKind::Message,
+        EventPayload::Map(vec![(
+            "data",
+            PayloadValue::Str(
+                r#"{"type":"link","href":"https://example.com/pay","text":"Pay now"}"#.into(),
+            ),
+        )]),
+    );
+    app.wait_for(ASKS).unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+}
+
+#[test]
+fn a_phone_link_shows_its_number_before_it_calls() {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    const HTML: &str = "id:reader-html";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(
+            1,
+            "Lens",
+            &server_says("pass"),
+            "Content-Type: text/html\r\n\r\n<p><a href=\"tel:+1-555-010-0199\">Call us</a></p>",
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    let web = app.screen().id(HTML).unwrap();
+    app.engine().control().dispatch_event(
+        web,
+        EventKind::Message,
+        EventPayload::Map(vec![(
+            "data",
+            PayloadValue::Str(
+                r#"{"type":"link","href":"tel:+1-555-010-0199","text":"Call us"}"#.into(),
+            ),
+        )]),
+    );
+    app.wait_for("Call this number?").unwrap();
+    app.wait_for("+15550100199").unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+    app.press("role:button[Call]").unwrap();
+    app.wait_until("the call", GONE, |screen| {
+        screen.opened_urls() == ["tel:+15550100199"]
+    })
+    .unwrap();
+}
+
+/// An HTML message with one image at `source`.
+fn picture(top: &str, source: &str) -> NewMessage {
+    message(
+        1,
+        "Sky chart",
+        top,
+        &format!(
+            "Content-Type: text/html\r\n\r\n<p>Visible at sunset.</p><img src=\"{source}\" width=\"300\" height=\"200\">"
+        ),
+    )
+}
+
+#[test]
+fn an_unencrypted_image_offers_no_loading_and_keeps_its_notice() {
+    let dir = tempdir().unwrap();
+    let picture = picture(&server_says("pass"), "http://pics.example/sky.png");
+    seed(dir.path(), false, vec![picture]);
+    let mut app = desktop(dir.path());
+    app.wait_for("role:button[1 remote item can't be loaded securely]")
+        .unwrap();
+    app.press(REMOTE).unwrap();
+    app.wait_for("role:menuitem[Inspect source]").unwrap();
+    assert!(!app.screen().matches(LOAD_ONCE).unwrap());
+    assert!(!app.screen().matches(ALWAYS_ALLOW).unwrap());
+}
+
+#[test]
+fn an_allowed_sender_loads_images_only_in_mail_that_is_theirs() {
+    let dir = tempdir().unwrap();
+    let genuine = picture(&server_says("pass"), "https://pics.example/sky.png");
+    seed(dir.path(), false, vec![genuine]);
+    let mut app = desktop(dir.path());
+    app.wait_for(REMOTE).unwrap();
+    app.press(REMOTE).unwrap();
+    app.wait_for(ALWAYS_ALLOW).unwrap();
+    app.press(ALWAYS_ALLOW).unwrap();
+    app.wait_for_gone(REMOTE, CHECK).unwrap();
+    // The mark is also away while the sender is checked again.
+    app.wait_for_within(MARK, CHECK).unwrap();
+    assert!(!app.screen().matches(REMOTE).unwrap());
+    drop(app);
+
+    let dir = tempdir().unwrap();
+    let forged = picture(FORGED, "https://pics.example/sky.png");
+    seed(dir.path(), false, vec![forged]);
+    open(dir.path())
+        .put_remote_content_rule(&RemoteContentRule::Sender(SENDER.to_owned()))
+        .unwrap();
+    let mut app = desktop(dir.path());
+    app.wait_for_within("role:button[Blocked 1 remote item · Suspicious]", CHECK)
+        .unwrap();
+    app.press(REMOTE).unwrap();
+    app.wait_for(LOAD_ONCE).unwrap();
+    assert!(!app.screen().matches(ALWAYS_ALLOW).unwrap());
+}
+
+#[test]
+fn an_abuse_report_shows_who_gets_it_before_it_is_sent() {
+    let dir = tempdir().unwrap();
+    let top = format!("{}{NAMES_CONTACT}", server_says("pass"));
+    seed(dir.path(), true, vec![message(1, "Lens", &top, PLAIN)]);
+    let mut app = desktop(dir.path());
+    app.wait_for("The lens is clean.").unwrap();
+    app.press(OPTIONS).unwrap();
+    app.press("role:menuitem[Report abuse…]").unwrap();
+    // Filled in once the sender is checked.
+    app.wait_until("the recipient", CHECK, |screen| {
+        screen.input_text(REPORT_TO) == Ok(Some(CONTACT))
+    })
+    .unwrap();
+    assert!(outbox(dir.path()).is_empty());
+    app.press(SEND_REPORT).unwrap();
+    app.wait_for("Report queued").unwrap();
+    drop(app);
+    assert_eq!(outbox(dir.path())[0].envelope.recipients, [CONTACT]);
+}
+
+#[test]
+fn a_forged_message_does_not_choose_who_gets_its_report() {
+    let dir = tempdir().unwrap();
+    let top = format!("{FORGED}{NAMES_CONTACT}");
+    seed(dir.path(), true, vec![message(1, "Lens", &top, PLAIN)]);
+    let mut app = desktop(dir.path());
+    app.wait_for_within("Suspicious", CHECK).unwrap();
+    app.press(OPTIONS).unwrap();
+    app.press("role:menuitem[Report abuse…]").unwrap();
+    app.wait_for("text:/names abuse@spam.example for complaints/")
+        .unwrap();
+    assert_eq!(app.screen().input_text(REPORT_TO).unwrap(), Some(""));
+    app.press(SEND_REPORT).unwrap();
+    app.wait_for("Enter the address to send the report to.")
+        .unwrap();
+    assert!(outbox(dir.path()).is_empty());
+
+    app.press("role:button[Use this address]").unwrap();
+    app.press(SEND_REPORT).unwrap();
+    app.wait_for("Report queued").unwrap();
+    drop(app);
+    assert_eq!(outbox(dir.path())[0].envelope.recipients, [CONTACT]);
+}
+
+#[test]
 fn one_notice_shows_and_the_focus_follows_the_answers() {
     const INVITATION: &str = "role:header[Planning session]";
-    const REMOTE: &str = "id:reader-remote-content";
     const MORE: &str = "id:reader-more-notices";
     let dir = tempdir().unwrap();
     seed(
@@ -366,6 +552,8 @@ fn declining_a_receipt_tells_the_sender() {
     );
     let mut app = desktop(dir.path());
     app.wait_for(RECEIPT).unwrap();
+    app.wait_for("Declining also emails the sender. Ignore tells them nothing.")
+        .unwrap();
     app.press(DECLINE).unwrap();
     app.wait_for_gone(RECEIPT, GONE).unwrap();
     drop(app);
@@ -507,6 +695,83 @@ fn sealed_mime() -> String {
     )
 }
 
+/// A secret key of `account` that a passphrase locks.
+fn locked_key(account: AccountId) -> NewKey {
+    NewKey {
+        scheme: CryptoScheme::OpenPgp,
+        fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
+        addresses: vec![OWNER.to_owned()],
+        names: Vec::new(),
+        secret: true,
+        account: Some(account),
+        created: 1_700_000_000,
+        expires: None,
+        origin: KeyOrigin::Imported,
+        protected: true,
+        pending: false,
+        revoked: false,
+        public: Vec::new(),
+    }
+}
+
+#[test]
+fn a_key_of_another_account_is_not_called_missing_from_the_device() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(1, "Lens", "", &sealed_mime())],
+    );
+    let mut storage = open(dir.path());
+    let (other, _) = storage
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Work".to_owned(),
+            address: EmailAddress::parse("ada@work.example").unwrap(),
+        })
+        .unwrap();
+    storage.put_key(locked_key(other.id)).unwrap();
+    drop(storage);
+    let mut app = desktop(dir.path());
+    app.wait_for("text:/Keys of your other accounts weren't tried/")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("text:/No key on this device/")
+            .unwrap()
+    );
+}
+
+#[test]
+fn importing_its_key_opens_the_message_shown() {
+    const FIXTURES: &str = "crates/fluxmail-crypto/tests/fixtures/pgp";
+    const IMPORT: &str = "role:button[Import]";
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURES);
+    let sealed = std::fs::read_to_string(fixtures.join("encrypted.eml")).unwrap();
+    let dir = tempdir().unwrap();
+    seed(dir.path(), false, vec![message(1, "Lens", "", &sealed)]);
+    let mut app = desktop(dir.path());
+    app.wait_for("text:/No key on this device/").unwrap();
+    app.press("id:reader-protection >> role:button[Manage keys]")
+        .unwrap();
+    app.wait_for("role:button[Add a key…]").unwrap();
+    app.press("role:button[Add a key…]").unwrap();
+    app.press("role:radio[Import]").unwrap();
+    app.on_open_dialog(vec![fixtures.join("alice.sec.asc")])
+        .unwrap();
+    app.press("role:button[Choose file…]").unwrap();
+    app.wait_for("alice.sec.asc").unwrap();
+    app.press(IMPORT).unwrap();
+    app.wait_for_gone(IMPORT, CHECK).unwrap();
+
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for("text:/this is the plain text/").unwrap();
+    assert!(
+        !app.screen()
+            .matches("text:/No key on this device/")
+            .unwrap()
+    );
+}
+
 #[test]
 fn an_encrypted_message_offers_its_locked_key_and_refuses_a_wrong_passphrase() {
     const UNLOCK: &str = "id:reader-protection >> role:button[Unlock key…]";
@@ -516,23 +781,7 @@ fn an_encrypted_message_offers_its_locked_key_and_refuses_a_wrong_passphrase() {
         false,
         vec![message(1, "Lens", "", &sealed_mime())],
     );
-    open(dir.path())
-        .put_key(NewKey {
-            scheme: CryptoScheme::OpenPgp,
-            fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
-            addresses: vec![OWNER.to_owned()],
-            names: Vec::new(),
-            secret: true,
-            account: Some(account),
-            created: 1_700_000_000,
-            expires: None,
-            origin: KeyOrigin::Imported,
-            protected: true,
-            pending: false,
-            revoked: false,
-            public: Vec::new(),
-        })
-        .unwrap();
+    open(dir.path()).put_key(locked_key(account)).unwrap();
     let mut app = desktop(dir.path());
     app.wait_for("This message is encrypted").unwrap();
     app.wait_for(UNLOCK).unwrap();
@@ -563,7 +812,7 @@ fn printing_opens_a_private_page_that_keeps_remote_images_blocked() {
     );
     let mut app = desktop(dir.path());
     // Gives the test platform a file manager, which opens the page.
-    app.on_pick_paths(Vec::new()).unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
     app.wait_for("id:reader-html").unwrap();
     app.press_key("Meta+p").unwrap();
     app.wait_until("the page handed to the browser", GONE, |screen| {

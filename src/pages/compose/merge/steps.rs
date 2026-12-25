@@ -229,6 +229,7 @@ impl Merge {
             ))
             .child(
                 ui::text_field("compose.merge.table.paste", self.pasted)
+                    .code()
                     .placeholder("compose.merge.table.example")
                     .multiline()
                     .disabled(move || self.busy.get())
@@ -348,22 +349,7 @@ impl Merge {
                 },
             )
         }));
-        view()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .py_1()
-            .child(
-                text(label)
-                    .w(px(132.0))
-                    .flex_shrink(0.0)
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || nsh_base::theme().foreground),
-            )
-            .child(view().flex_1().min_w(px(0.0)).px_2().child(menu))
-            .into_element()
+        ui::composer::placeholder_row(label, menu).into_element()
     }
 
     /// A column's header, with the first row's cell to tell columns apart.
@@ -762,7 +748,7 @@ impl Merge {
                 })
                 .on_press(move || {
                     if untracked(|| self.keeps_file()) {
-                        self.go(Step::Columns);
+                        self.keep_table();
                     } else {
                         self.read_table(self.pasted.with_untracked(|text| csv::parse(text)), None);
                     }
@@ -793,23 +779,24 @@ impl Merge {
                 .flex_wrap()
                 .justify_end()
                 .gap_2()
+                .child(
+                    ui::sized_button(
+                        Variant::Outline,
+                        ButtonSize::Md,
+                        tr("compose.merge.results.new"),
+                    )
+                    .disabled(self.busy)
+                    .on_press(move || self.restart()),
+                )
                 .child(when(
                     move || !self.busy.get() && self.has_unqueued(),
                     move || {
-                        [
-                            ui::sized_button(
-                                Variant::Outline,
-                                ButtonSize::Md,
-                                tr("compose.merge.results.new"),
-                            )
-                            .on_press(move || self.restart()),
-                            ui::sized_button(
-                                Variant::Outline,
-                                ButtonSize::Md,
-                                tr("compose.merge.results.retry"),
-                            )
-                            .on_press(move || self.retry()),
-                        ]
+                        ui::sized_button(
+                            Variant::Outline,
+                            ButtonSize::Md,
+                            tr("compose.merge.results.retry"),
+                        )
+                        .on_press(move || self.retry())
                     },
                 ))
                 .child(when(

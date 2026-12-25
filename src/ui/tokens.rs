@@ -138,6 +138,10 @@ pub(crate) const THUMB_SIZE: Points = px(16.0);
 /// A color swatch in front of an option's label.
 pub(crate) const SWATCH_SIZE: Points = px(10.0);
 
+/// How opaque `muted_foreground` is as the track of a switch that is off
+/// and as a slider's rail: at least 3:1 against every surface under them.
+pub(crate) const TRACK_OPACITY: f32 = 0.7;
+
 /// How opaque a control is while it takes no input.
 pub(crate) const DISABLED_OPACITY: f32 = 0.5;
 
@@ -213,6 +217,12 @@ fn touch_reach(drawn: Points) -> Points {
 /// Tight controls sit one inset inside the standard control curve.
 pub(crate) fn small_radius() -> Points {
     px((theme().radius.0 - GROUP_INSET.0).max(0.0))
+}
+
+/// A block one line of text high (an event of the calendar) turns half the
+/// control curve, so it stays a rectangle beside the pills.
+pub(crate) fn chip_radius() -> Points {
+    px(theme().radius.0 / 2.0)
 }
 
 /// A panel enclosing standard controls has the broader of the two curves.

@@ -2,12 +2,27 @@
 
 use nsh_core::prelude::*;
 
-use crate::{store::Message, ui};
+use crate::{nav::ensure_nav, store::Message, ui};
+
+/// While `dirty` (tracked) holds, the settings stay mounted behind another
+/// tab, and what would close them hands its continuation to `ask` first.
+pub(in crate::pages) fn hold_settings(
+    dirty: impl Fn() -> bool + 'static,
+    ask: impl Fn(Box<dyn FnOnce()>) + Clone + 'static,
+) {
+    let nav = ensure_nav();
+    let dirty = computed(dirty);
+    effect(move || {
+        if dirty.get() {
+            nav.guard_settings(ask.clone());
+        }
+    });
+}
 
 /// Stands between a draft and the ways out of it (Escape, Cancel, the
 /// dimmed window, a step back).
 #[derive(Clone, Copy)]
-pub(super) struct Guard {
+pub(in crate::pages) struct Guard {
     owner: Owner,
     /// Whether the question is on screen.
     asking: Stored<bool>,
@@ -16,7 +31,7 @@ pub(super) struct Guard {
 
 impl Guard {
     /// Reports a question that could not be shown in `error`.
-    pub(super) fn new(error: Signal<Option<Message>>) -> Self {
+    pub(in crate::pages) fn new(error: Signal<Option<Message>>) -> Self {
         Self {
             owner: Owner::current(),
             asking: stored(false),
@@ -24,13 +39,31 @@ impl Guard {
         }
     }
 
+    /// Asks the same question before the settings close around the dialog
+    /// while `dirty` (tracked) holds. They stay open while it is `busy`.
+    pub(in crate::pages) fn hold(
+        self,
+        dirty: impl Fn() -> bool + 'static,
+        busy: impl Fn() -> bool + Clone + 'static,
+    ) {
+        hold_settings(dirty, move |leave| {
+            if !untracked(&busy) {
+                self.ask(leave);
+            }
+        });
+    }
+
     /// Runs `leave`: at once when nothing would be lost, otherwise when the
     /// person agrees to discard what they changed.
-    pub(super) fn leave(self, dirty: bool, leave: impl Fn() + 'static) {
-        if !dirty {
+    pub(in crate::pages) fn leave(self, dirty: bool, leave: impl FnOnce() + 'static) {
+        if dirty {
+            self.ask(leave);
+        } else {
             leave();
-            return;
         }
+    }
+
+    fn ask(self, leave: impl FnOnce() + 'static) {
         if self.asking.replace(true) {
             return;
         }
@@ -67,7 +100,7 @@ pub(super) fn message_text(
 }
 
 /// The refusal under a form, while there is one.
-pub(super) fn error_line(message: Signal<Option<Message>>) -> impl IntoElement {
+pub(in crate::pages) fn error_line(message: Signal<Option<Message>>) -> impl IntoElement {
     when(
         move || message.with(Option::is_some),
         move || ui::inline_error(message_text(message)),

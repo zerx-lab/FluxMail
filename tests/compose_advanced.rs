@@ -31,6 +31,7 @@ const SEND_LATER: &str = "role:button[Send later…]";
 const DATE: &str = "label:Local date and time";
 const SUBJECT: &str = "label:Subject";
 const TO: &str = "label:To";
+const CC: &str = "label:Cc";
 const BODY: &str = "label:Message";
 const NAME: &str = "label:Template name";
 const TEMPLATES: &str = "role:button[Templates…]";
@@ -212,10 +213,10 @@ fn custom_local_schedule_uses_alias_and_can_be_canceled_from_outbox() {
     );
     drop(db);
 
-    app.press("role:button[Tasks & notifications]").unwrap();
+    app.press("role:button[Outbox]").unwrap();
     app.wait_for("Scheduled").unwrap();
     app.wait_for("text:/On this device$/").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Cancel queued item".to_owned()));
+    app.on_dialog(|_| DialogAnswer::Press("Remove from outbox".to_owned()));
     app.press("role:button[Cancel…]").unwrap();
     app.wait_for("Canceled").unwrap();
     assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
@@ -426,12 +427,134 @@ fn templates_can_be_saved_renamed_applied_and_removed_without_silent_replacement
     app.on_dialog(|_| DialogAnswer::Press("Delete template".to_owned()));
     app.press("role:button[Delete template…]").unwrap();
     app.wait_for("No message templates").unwrap();
+    app.wait_until("the end of the removal", GONE, |screen| {
+        screen
+            .enabled("role:button[Save draft as template…]")
+            .unwrap_or(false)
+    })
+    .unwrap();
     app.press("label:Close").unwrap();
+    app.wait_for_gone("Message templates", GONE).unwrap();
     assert_eq!(
         app.screen().input_text(SUBJECT).unwrap(),
         Some("Shift for Grace")
     );
     assert!(storage(dir.path()).templates().unwrap().is_empty());
+}
+
+fn text_template(subject: &str, text: &str) -> TemplateDraft {
+    TemplateDraft {
+        identity: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: subject.to_owned(),
+        text: Some(text.to_owned()),
+        html: None,
+        attachments: Vec::new(),
+    }
+}
+
+#[test]
+fn a_template_with_only_a_body_keeps_the_recipients_and_subject_of_a_reply() {
+    let dir = tempdir().unwrap();
+    let mut app = start_inbox(dir.path(), "UTC");
+    storage(dir.path())
+        .insert_template("Thanks", &text_template("", "Thank you for the report."))
+        .unwrap();
+    app.wait_for("Observation request").unwrap();
+    app.press("Observation request").unwrap();
+    app.wait_for("Original observation.").unwrap();
+    app.type_text("label:Quick reply…", "Not this.").unwrap();
+    app.press("role:button[Reply…]").unwrap();
+    app.wait_for("role:button[Show quoted message]").unwrap();
+    app.press(TEMPLATES).unwrap();
+    app.wait_for("label:Thanks").unwrap();
+    app.press("label:Thanks").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Replace draft content".to_owned()));
+    app.press("role:button[Use template…]").unwrap();
+    app.wait_for_gone("Message templates", GONE).unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Re: Observation request")
+    );
+    app.press(SEND_LATER).unwrap();
+    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+
+    let db = storage(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    let entry = outbox.first().unwrap();
+    let to: Vec<&str> = entry
+        .item
+        .to
+        .iter()
+        .map(|person| person.address.as_str())
+        .collect();
+    assert_eq!(to, ["grace@example.org"]);
+    let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let body = parsed.body_text(0).unwrap();
+    assert!(body.contains("Thank you for the report."));
+    assert!(!body.contains("Not this."));
+}
+
+#[test]
+fn stepping_back_from_a_template_form_keeps_what_was_typed() {
+    const VISIT: &str = "label:Visit notice, Visit for {{name}}";
+    const DATE_VALUE: &str = "label:appointment_date";
+    let use_template = "role:button[Use template…]";
+    let save_as = "role:button[Save draft as template…]";
+    let bounds =
+        |app: &Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    storage(dir.path())
+        .insert_template(
+            "Visit notice",
+            &text_template("Visit for {{name}}", "On {{appointment_date}}."),
+        )
+        .unwrap();
+    app.press(TEMPLATES).unwrap();
+    app.wait_for(VISIT).unwrap();
+    app.press(VISIT).unwrap();
+    // What finishes the task is on the right, apart from the deletion.
+    app.wait_for("role:button[Delete template…]").unwrap();
+    assert!(
+        bounds(&app, use_template).left() >= bounds(&app, "role:button[Delete template…]").right()
+    );
+    app.press(use_template).unwrap();
+    app.wait_for(DATE_VALUE).unwrap();
+    // A long placeholder is named on one line, like a short one.
+    let height = |app: &Headless, selector: &str| {
+        let bounds = bounds(app, selector);
+        bounds.bottom() - bounds.top()
+    };
+    assert_eq!(
+        height(&app, "text:appointment_date"),
+        height(&app, "text:name")
+    );
+    app.type_text(DATE_VALUE, "May 4").unwrap();
+    app.press_key("Escape").unwrap();
+    app.wait_for(use_template).unwrap();
+    app.press(use_template).unwrap();
+    app.wait_for(DATE_VALUE).unwrap();
+    assert_eq!(app.screen().input_text(DATE_VALUE).unwrap(), Some("May 4"));
+
+    app.press_key("Escape").unwrap();
+    app.wait_for(save_as).unwrap();
+    app.press(save_as).unwrap();
+    app.type_text(NAME, "Second visit").unwrap();
+    app.press_key("Escape").unwrap();
+    app.wait_for(save_as).unwrap();
+    app.press(save_as).unwrap();
+    app.wait_for(NAME).unwrap();
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some("Second visit"));
+    app.press_key("Escape").unwrap();
+    app.wait_for(save_as).unwrap();
+    app.press_key("Escape").unwrap();
+    app.wait_for_gone("Message templates", GONE).unwrap();
 }
 
 #[test]
@@ -534,7 +657,7 @@ fn a_failed_send_finishing_after_the_tab_returns_still_updates_the_editor() {
     app.wait_for(SEND_LATER).unwrap();
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, b"note").unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press("Attach").unwrap();
     app.wait_for("notes.txt").unwrap();
     app.type_text(TO, "grace@example.org").unwrap();
@@ -575,7 +698,7 @@ fn attachment_import_survives_switching_away_from_the_compose_tab() {
     let dir = tempdir().unwrap();
     let fifo = make_fifo(dir.path(), "import.txt");
     let mut app = start(dir.path(), "UTC");
-    app.on_pick_paths(vec![fifo.clone()]).unwrap();
+    app.on_open_dialog(vec![fifo.clone()]).unwrap();
     app.press("Attach").unwrap();
 
     // The file has no writer yet, so the read blocks. Leave the compose tab
@@ -614,7 +737,7 @@ fn attachment_import_finishing_in_an_inactive_tab_marks_the_draft_dirty() {
     let dir = tempdir().unwrap();
     let fifo = make_fifo(dir.path(), "late.txt");
     let mut app = start(dir.path(), "UTC");
-    app.on_pick_paths(vec![fifo.clone()]).unwrap();
+    app.on_open_dialog(vec![fifo.clone()]).unwrap();
     app.press("Attach").unwrap();
     app.wait_for("Loading attachments…").unwrap();
 
@@ -677,7 +800,7 @@ fn a_phone_blocks_switching_replacing_and_sending_while_importing_attachments() 
         "the first message should be in front"
     );
 
-    app.on_pick_paths(vec![fifo.clone()]).unwrap();
+    app.on_open_dialog(vec![fifo.clone()]).unwrap();
     app.press("role:button[Attach]").unwrap();
     app.wait_for("Loading attachments…").unwrap();
     assert!(
@@ -772,9 +895,10 @@ fn a_phone_composer_keeps_send_attach_and_the_menu_in_one_row() {
 
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, b"note").unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file.clone()]).unwrap();
     app.press(ATTACH).unwrap();
     app.wait_for("notes.txt").unwrap();
+    assert!(!file.exists(), "the picker's copy stays on the phone");
     app.type_text(TO, "grace@example.org").unwrap();
     app.type_text(SUBJECT, "Phone message").unwrap();
     app.press(SEND).unwrap();
@@ -873,6 +997,158 @@ fn a_phone_markdown_body_fits_above_the_keyboard() {
     // The field scrolls its own caret, so all of it must fit the room left.
     assert!(body.size.height >= px(160.0));
     assert!(body.size.height <= px(544.0) - send.bottom());
+}
+
+#[test]
+fn files_that_could_not_be_attached_stay_named_beside_the_one_that_was() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    let file = |name: &str, size: u64| {
+        let path = dir.path().join(name);
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        path
+    };
+    let too_large = 25 * 1024 * 1024 + 1;
+    app.on_open_dialog(vec![
+        file("survey.bin", too_large),
+        file("plates.bin", too_large),
+        file("notes.txt", 4),
+    ])
+    .unwrap();
+    app.press("Attach").unwrap();
+    app.wait_for("notes.txt").unwrap();
+    for name in ["survey", "plates"] {
+        let problem = format!("text:/{name}\\.bin exceeds the 25 MB attachment limit/");
+        assert!(app.screen().matches(&problem).unwrap(), "{name}");
+    }
+    for name in ["survey.bin", "plates.bin", "notes.txt"] {
+        assert!(
+            dir.path().join(name).exists(),
+            "{name} was the person's own"
+        );
+    }
+
+    // The next pick starts over.
+    app.on_open_dialog(vec![file("orbit.txt", 4)]).unwrap();
+    app.press("Attach").unwrap();
+    app.wait_for("orbit.txt").unwrap();
+    assert!(
+        !app.screen()
+            .matches("text:/exceeds the 25 MB attachment limit/")
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_new_message_is_from_the_account_selected_as_it_opened() {
+    const SENDER: &str = "role:button[Choose sending account]";
+    let dir = tempdir().unwrap();
+    {
+        let mut db = storage(dir.path());
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                address: EmailAddress::parse("bob@example.org").unwrap(),
+                display_name: "Bob".to_owned(),
+            })
+            .unwrap();
+        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+    }
+    let mut app = start_inbox(dir.path(), "UTC");
+    let from = |address: &str| format!("{SENDER} >> text:{address}");
+
+    app.press("role:button[ada@example.org]").unwrap();
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(&from("ada@example.org")).unwrap();
+
+    // Selecting another account later leaves the open message alone.
+    app.press("role:button[bob@example.org]").unwrap();
+    app.wait_for_gone(SENDER, GONE).unwrap();
+    app.press("role:tab[New message]").unwrap();
+    app.wait_for(&from("ada@example.org")).unwrap();
+
+    app.press("role:button[bob@example.org]").unwrap();
+    app.wait_for_gone(SENDER, GONE).unwrap();
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(&from("bob@example.org")).unwrap();
+}
+
+#[test]
+fn opening_cc_from_the_keyboard_moves_the_keyboard_there() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    // A new message starts in To, whose row goes on with the contact picker
+    // and Cc. One key at a time: focus moves are heard once a frame.
+    for key in ["tab", "tab", "enter"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for(CC).unwrap();
+    app.press_keys(&["b", "o"]).unwrap();
+    assert_eq!(app.screen().input_text(CC).unwrap(), Some("bo"));
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some(""));
+}
+
+#[test]
+fn a_reply_starts_in_its_text_and_dates_the_original_in_local_time() {
+    let dir = tempdir().unwrap();
+    let mut app = start_inbox(dir.path(), "Asia/Shanghai");
+    app.wait_for("Observation request").unwrap();
+    app.press("Observation request").unwrap();
+    app.wait_for("Original observation.").unwrap();
+    app.type_text("label:Quick reply…", "Agreed").unwrap();
+    app.press("role:button[Reply…]").unwrap();
+    app.wait_for("role:button[Show quoted message]").unwrap();
+    // The keys go on after what was typed in the reader.
+    app.press_keys(&["o", "k"]).unwrap();
+    app.wait_for("Agreedok").unwrap();
+    app.press("role:button[Show quoted message]").unwrap();
+    app.wait_for("text:/2027-01-15 16:00 \\+08:00/").unwrap();
+}
+
+#[test]
+fn someone_in_cc_typed_into_to_moves_there() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.press("role:button[Cc]").unwrap();
+    app.type_text(CC, "Bob <bob@example.org>,").unwrap();
+    app.wait_for("Bob").unwrap();
+    app.type_text(TO, "bob@example.org").unwrap();
+    app.press_key("enter").unwrap();
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some(""));
+    app.type_text(SUBJECT, "Moved").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+
+    let db = storage(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    let entry = outbox.first().unwrap();
+    assert_eq!(
+        entry.item.to,
+        [Correspondent {
+            name: Some("Bob".to_owned()),
+            address: "bob@example.org".to_owned(),
+        }]
+    );
+    let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    assert!(parsed.cc().is_none());
+}
+
+#[test]
+fn someone_in_bcc_typed_into_to_stays_blind_and_the_writer_is_told() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.press("role:button[Bcc]").unwrap();
+    app.type_text("label:Bcc", "eve@example.org,").unwrap();
+    app.wait_for("eve@example.org").unwrap();
+    app.type_text(TO, "eve@example.org").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("eve@example.org is already in Bcc. Remove it there to add it here.")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text(TO).unwrap(),
+        Some("eve@example.org")
+    );
 }
 
 /// The composer follows the window as the device turns, with its work kept.

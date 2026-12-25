@@ -30,6 +30,13 @@ static OTHER: LazyLock<Option<Regex>> = LazyLock::new(|| {
         r"注文番号|電話番号|割引|注文コード|주문번호|할인|commande|facture|réduction|bestellnummer|rechnung|pedido|descuento|заказ|رقم الطلب"
     ))
 });
+/// What may stand between the words for a code and the code.
+static COPULA: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern(r"(?i)(?:[:：=]|\b(?:is|es|est|ist|é|è)|是|为|為|は|은|는)$"));
+/// What follows a code that stands before the words for it.
+static CALLED: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    pattern(r"(?i)^\W*(?:(?:is your|es (?:tu|su)|est votre|ist (?:ihr|dein))\b|是[您你]的)")
+});
 static EXPIRY: LazyLock<Option<Regex>> = LazyLock::new(|| {
     pattern(concat!(
         r"(?i)有效期|有效至|分钟内有效|分鐘內有效|有効期限|分間有効|유효|expires? (?:in|at|on)|valid (?:for|until)|",
@@ -63,6 +70,47 @@ pub(super) fn suggests_code(line: &str) -> bool {
     auth(line) || (has(&LOOSE) && !has(&OTHER))
 }
 
+/// Whether the words right beside a value call it a code: `your code is …`,
+/// `OTP: …`, `passcode …`, `… is your login code`. A clause that only speaks
+/// of codes does not.
+pub(super) fn labels(before: &str, after: &str) -> bool {
+    let (left, right) = clauses(before, after);
+    let left =
+        left.trim_end_matches(|c: char| c.is_whitespace() || "\"'“„«‘(（[【「『*-–—".contains(c));
+    let named = match COPULA.as_ref().and_then(|re| re.find(left)) {
+        Some(copula) => suggests_code(left.get(..copula.start()).unwrap_or_default()),
+        None => {
+            let ends = |words: &Option<Regex>| {
+                words
+                    .as_ref()
+                    .and_then(|re| re.find_iter(left).last())
+                    .is_some_and(|found| {
+                        // `to sign in` says what for, not what.
+                        found.end() == left.len()
+                            && !found.as_str().to_ascii_lowercase().starts_with("to ")
+                    })
+            };
+            ends(&AUTH) || ends(&LOOSE)
+        }
+    };
+    named || (CALLED.as_ref().is_some_and(|re| re.is_match(right)) && suggests_code(right))
+}
+
+/// The clause `before` ends with and the one `after` starts with.
+fn clauses<'a>(before: &'a str, after: &'a str) -> (&'a str, &'a str) {
+    let split = [',', ';', '!', '?', '.', '，', '。', '；', '！', '？', '、'];
+    let before = before
+        .get(before.ceil_char_boundary(before.len().saturating_sub(112))..)
+        .unwrap_or_default();
+    let after = after
+        .get(..after.floor_char_boundary(112))
+        .unwrap_or_default();
+    (
+        before.rsplit(split).next().unwrap_or_default(),
+        after.split(split).next().unwrap_or_default(),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Context {
     pub auth: bool,
@@ -80,15 +128,9 @@ impl Context {
     }
 
     pub fn local(before: &str, after: &str) -> Self {
-        let split = [',', ';', '!', '?', '.', '，', '。', '；', '！', '？', '、'];
-        let before = before
-            .get(before.ceil_char_boundary(before.len().saturating_sub(112))..)
-            .unwrap_or_default();
-        let after = after
-            .get(..after.floor_char_boundary(112))
-            .unwrap_or_default();
-        let left = Self::read(before.rsplit(split).next().unwrap_or_default());
-        let right = Self::read(after.split(split).next().unwrap_or_default());
+        let (left, right) = clauses(before, after);
+        let left = Self::read(left);
+        let right = Self::read(right);
         Self {
             auth: left.auth || right.auth,
             other: left.other || right.other,

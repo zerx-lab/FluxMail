@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 use crate::{
     i18n::tr,
     nav::{Nav, Tab},
-    store::{Store, use_store},
+    store::{Message, Store, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -47,14 +47,19 @@ pub(crate) use accounts::accounts_settings_surface;
 pub(crate) use add_account::add_account_dialog;
 pub(crate) use appearance::appearance_settings_surface;
 use attachments::attachment_center;
+pub(crate) use calendar::open_calendar;
 pub(crate) use command_keys::mobile_commands;
-pub(crate) use compose::{compose_standalone, ensure_compose_cache, mobile_compose_dialog};
+pub(crate) use compose::{
+    compose_standalone, edit_draft, edit_outgoing, ensure_compose_cache, mobile_compose_dialog,
+};
 pub(crate) use contacts::{contact_editor_overlay, contacts_surface, open_contacts, provide_book};
 pub(crate) use correspondence::standalone_mail_pages;
 pub(crate) use general::general_settings_surface;
-pub(crate) use mail::{block_sender_dialog, mail_sidebar_surface, mail_surface};
+pub(crate) use mail::{
+    block_sender_dialog, label_dialogs, mail_sidebar_surface, mail_surface, provide_label_dialogs,
+};
 pub(crate) use mail_list::mail_list_surface;
-pub(crate) use mail_reader::{clean_up_printed_pages, mail_reader_surface};
+pub(crate) use mail_reader::mail_reader_surface;
 pub(crate) use notifications::notifications_settings_surface;
 pub(crate) use settings::{
     certificate_review, over_pages, provide_over_pages, settings_tab_surface,
@@ -160,24 +165,64 @@ pub(crate) fn mark_all_read_item(
     .into_element()
 }
 
-/// Asks whether to remove `account`, and removes it when confirmed. Shared by
-/// independent account-displaying modules without coupling them.
+/// What removing `account` does, then a line for each thing that is lost for
+/// good with it.
+async fn removal_consequence(store: Store, account: &Account) -> Result<String, Message> {
+    let losses = store.removal_losses(account).await?;
+    let mut lines = vec![nsh_core::t!("accounts.list.remove_consequence")];
+    match losses.unsent {
+        0 => {}
+        1 => lines.push(nsh_core::t!("accounts.list.remove_unsent_one")),
+        count => lines.push(nsh_core::t!(
+            "accounts.list.remove_unsent_many",
+            count = count
+        )),
+    }
+    if losses.local_folders {
+        lines.push(nsh_core::t!("accounts.list.remove_folders"));
+    }
+    if losses.private_keys {
+        lines.push(nsh_core::t!("accounts.list.remove_keys"));
+    }
+    if losses.signing_keys {
+        lines.push(nsh_core::t!("accounts.list.remove_signing_keys"));
+    }
+    Ok(lines.join("\n"))
+}
+
+async fn ask_and_remove(store: Store, account: &Account) -> Result<(), Message> {
+    let consequence = removal_consequence(store, account).await?;
+    let confirmed = ui::confirm_destructive_text(
+        nsh_core::t!(
+            "accounts.list.remove_title",
+            address = account.address.to_string()
+        ),
+        consequence,
+        "accounts.list.remove",
+    )
+    .await?;
+    if confirmed {
+        store.remove_account(account.id).await?;
+    }
+    Ok(())
+}
+
+/// Asks whether to remove `account`, and removes it when confirmed. The
+/// question waits for the engine; asking again meanwhile adds no second one.
+/// Shared by independent account-displaying modules without coupling them.
 pub(crate) fn confirm_remove_account(store: Store, account: Account) {
+    if !store.begin_removal(account.id) {
+        return;
+    }
     store.run_operation(async move {
-        let address = account.address.to_string();
-        let confirmed = ui::confirm_destructive(
-            nsh_core::t!("accounts.list.remove_title", address = &address),
-            "accounts.list.remove_consequence",
-            "accounts.list.remove",
-        )
-        .await;
-        let result = match confirmed {
-            Ok(true) => store.remove_account(account.id).await,
-            Ok(false) => return,
-            Err(error) => Err(error),
-        };
+        let result = ask_and_remove(store, &account).await;
+        store.end_removal(account.id);
         if let Err(message) = result {
-            store.report_for("notifications.remove_account", address.into(), message);
+            store.report_for(
+                "notifications.remove_account",
+                account.address.to_string().into(),
+                message,
+            );
         }
     });
 }

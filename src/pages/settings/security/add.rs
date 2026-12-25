@@ -13,10 +13,11 @@ use crate::{
     ui::{self, Icon, Variant},
 };
 
+/// Whether any of the fields holds something (tracked).
 fn typed(fields: &[Signal<String>]) -> bool {
     fields
         .iter()
-        .any(|field| field.with_untracked(|text| !text.is_empty()))
+        .any(|field| field.with(|text| !text.is_empty()))
 }
 
 /// Authorities to judge, and the text they were read from: exactly what is
@@ -35,6 +36,7 @@ pub(super) fn authority(scope: Scope) -> impl IntoElement {
     let pasted = signal(String::new());
     let offered = signal(None::<Offered>);
     let compared = signal(false);
+    scope.hold(move || offered.with(Option::is_some) || typed(&[pasted]));
     let read = move |pem: String| match store.read_smime_authorities(&pem) {
         Ok(certificates) => batch(|| {
             work.turn();
@@ -50,7 +52,7 @@ pub(super) fn authority(scope: Scope) -> impl IntoElement {
                 offered.set(None);
             });
         } else {
-            scope.leave(typed(&[pasted]), move || scope.close());
+            scope.leave(untracked(|| typed(&[pasted])), move || scope.close());
         }
     };
     let trust = move || {
@@ -101,7 +103,11 @@ pub(super) fn authority(scope: Scope) -> impl IntoElement {
                         });
                     }),
                 )
-                .child(ui::text_field("security.authorities.paste", pasted).multiline())
+                .child(
+                    ui::text_field("security.authorities.paste", pasted)
+                        .code()
+                        .multiline(),
+                )
                 .into_element()
         },
         move || {
@@ -166,7 +172,8 @@ pub(super) fn keyserver(scope: Scope) -> impl IntoElement {
     let work = Work::new(store);
     let url = signal(String::new());
     let protocol = signal(KeyserverProtocol::Vks);
-    let dismiss = move || scope.leave(typed(&[url]), move || scope.close());
+    scope.hold(move || typed(&[url]));
+    let dismiss = move || scope.leave(untracked(|| typed(&[url])), move || scope.close());
     let add = move || {
         let text = url.get_untracked().trim().to_owned();
         if text.is_empty() {
@@ -195,6 +202,7 @@ pub(super) fn keyserver(scope: Scope) -> impl IntoElement {
                 .gap_4()
                 .child(
                     ui::text_field("security.keyservers.url", url)
+                        .code()
                         .placeholder("security.keyservers.url_example")
                         .auto_focus()
                         .disabled(work.locks())
@@ -283,6 +291,7 @@ pub(super) fn directory(scope: Scope) -> impl IntoElement {
     form.work.secrets.guard(move || {
         form.password.try_set(String::new());
     });
+    scope.hold(move || form.typed());
     super::sheet(
         scope,
         form.work,
@@ -301,8 +310,9 @@ pub(super) fn directory(scope: Scope) -> impl IntoElement {
 }
 
 impl DirectoryForm {
-    fn dismiss(self) {
-        let dirty = typed(&[
+    /// Whether anything was typed (tracked).
+    fn typed(self) -> bool {
+        typed(&[
             self.name,
             self.host,
             self.port,
@@ -312,7 +322,11 @@ impl DirectoryForm {
             self.limit,
             self.filter,
             self.attributes,
-        ]);
+        ])
+    }
+
+    fn dismiss(self) {
+        let dirty = untracked(|| self.typed());
         self.scope.leave(dirty, move || self.scope.close());
     }
 
@@ -419,6 +433,7 @@ impl DirectoryForm {
             )
             .child(ui::field_row(
                 ui::text_field("security.directories.host", self.host)
+                    .code()
                     .placeholder("security.directories.host_example")
                     .disabled(busy),
                 ui::text_field("security.directories.port", self.port)
@@ -442,6 +457,7 @@ impl DirectoryForm {
             ))
             .child(
                 ui::text_field("security.directories.base", self.base)
+                    .code()
                     .placeholder("security.directories.base_example")
                     .disabled(busy),
             )
@@ -471,7 +487,9 @@ impl DirectoryForm {
                         view()
                             .gap_4()
                             .child(
-                                ui::text_field("security.directories.dn", self.dn).disabled(busy),
+                                ui::text_field("security.directories.dn", self.dn)
+                                    .code()
+                                    .disabled(busy),
                             )
                             .child(
                                 ui::text_field("security.directories.password", self.password)
@@ -516,12 +534,14 @@ impl DirectoryForm {
                         )
                         .child(
                             ui::text_field("security.directories.filter", self.filter)
+                                .code()
                                 .placeholder("security.directories.filter_example")
                                 .optional()
                                 .disabled(busy),
                         )
                         .child(
                             ui::text_field("security.directories.attributes", self.attributes)
+                                .code()
                                 .optional()
                                 .disabled(busy),
                         ),

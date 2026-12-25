@@ -271,6 +271,41 @@ DTSTART;TZID=Custom Zone:20190115T120000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     assert_eq!(start("20221115T120000"), utc(2022, 11, 15, 11, 0));
 }
 
+/// Every combination of the repeated values would be an onset: gigabytes for
+/// each year.
+#[test]
+fn a_vtimezone_rule_that_repeats_its_values_reads_as_if_it_named_each_once() {
+    let start = |rule: &str| {
+        let calendar = format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\n\
+BEGIN:STANDARD\r\nDTSTART:20200101T000000\r\nTZOFFSETFROM:+0000\r\nTZOFFSETTO:+0300\r\n\
+RRULE:{rule}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:x@example.org\r\n\
+DTSTART;TZID=X:20260201T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        read_text(&calendar).unwrap().start.unwrap()
+    };
+    let repeated = format!(
+        "FREQ=YEARLY;BYMONTH={};BYDAY={}",
+        vec!["1"; 10_000].join(","),
+        vec!["MO"; 6_600].join(",")
+    );
+    let rule = parse_rule(&repeated).unwrap();
+    assert_eq!(rule.months, [1]);
+    assert_eq!(rule.days, [(0, Weekday::Monday)]);
+    assert_eq!(start(&repeated), start("FREQ=YEARLY;BYMONTH=1;BYDAY=MO"));
+    assert_eq!(start(&repeated).seconds, utc(2026, 2, 1, 7, 0));
+
+    // A rule may name every month, weekday and day of the month.
+    let all = parse_rule(
+        "FREQ=YEARLY;BYMONTH=1,2,3,4,5,6,7,8,9,10,11,12;BYDAY=1MO,-1MO,TU,WE,TH,FR,SA,SU;\
+         BYMONTHDAY=1,-1,31",
+    )
+    .unwrap();
+    assert_eq!(all.months.len(), 12);
+    assert_eq!(all.days.len(), 8);
+    assert_eq!(all.month_days, [1, -1, 31]);
+}
+
 #[test]
 fn a_tzid_without_a_vtimezone_resolves_through_the_iana_database_or_microsofts_names() {
     let start = |tzid: &str| {
@@ -541,4 +576,302 @@ fn an_invitation_reads_its_exdates() {
     assert_eq!(invitation.exdates.len(), 1);
     assert_eq!(invitation.exdates[0].seconds, utc(2026, 1, 2, 9, 0));
     assert_eq!(invitation.exdates[0].zone, EventZone::Utc);
+
+    // Every value of a line is in the zone the line names.
+    let zoned = raw.replace(
+        "EXDATE:20260102T090000Z",
+        "EXDATE;TZID=Europe/Berlin:20260102T100000, 20260703T100000",
+    );
+    let zone = EventZone::Named("Europe/Berlin".to_owned());
+    assert_eq!(
+        read_text(&zoned).unwrap().exdates,
+        [
+            instant(utc(2026, 1, 2, 9, 0), zone.clone()),
+            instant(utc(2026, 7, 3, 8, 0), zone),
+        ]
+    );
+}
+
+/// Each time holds the name of its zone, so a name of any length would be
+/// copied once per value.
+#[test]
+fn exdates_do_not_each_hold_a_zone_name_of_any_length() {
+    let exdates = |tzid: &str, values: &str| {
+        let calendar = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:{tzid}\r\nBEGIN:STANDARD\r\n\
+DTSTART:20200101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n\
+END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:ex@example.org\r\nEXDATE;TZID=\"{tzid}\":{values}\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        read_text(&calendar).unwrap().exdates
+    };
+    let long = exdates(
+        &"z".repeat(10_000),
+        &vec!["20260102T100000"; 1000].join(","),
+    );
+    let held: usize = long
+        .iter()
+        .map(|time| match &time.zone {
+            EventZone::Named(name) => name.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(long.len(), 1000);
+    assert!(held <= 1000 * MAX_TZID, "{held}");
+
+    // The long names Outlook writes hold.
+    let outlook = "(UTC+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna";
+    let read = exdates(outlook, "20260102T100000");
+    assert_eq!(read[0].seconds, utc(2026, 1, 2, 9, 0));
+}
+
+/// `rules` as the observances of a zone: when each starts, the offsets before
+/// and after it, and its rule.
+fn vtimezone(tzid: &str, rules: &[(&str, &str, &str, &str)]) -> String {
+    let observances: String = rules
+        .iter()
+        .map(|(start, from, to, rule)| {
+            format!(
+                "BEGIN:STANDARD\r\nDTSTART:{start}\r\nTZOFFSETFROM:{from}\r\nTZOFFSETTO:{to}\r\n\
+RRULE:FREQ=YEARLY;{rule}\r\nEND:STANDARD\r\n"
+            )
+        })
+        .collect();
+    format!("BEGIN:VTIMEZONE\r\nTZID:{tzid}\r\n{observances}END:VTIMEZONE\r\n")
+}
+
+const ADELAIDE: &[(&str, &str, &str, &str)] = &[
+    ("16010101T030000", "+1030", "+0930", "BYDAY=1SU;BYMONTH=4"),
+    ("16010101T020000", "+0930", "+1030", "BYDAY=1SU;BYMONTH=10"),
+];
+
+const BERLIN: &[(&str, &str, &str, &str)] = &[
+    ("16010101T030000", "+0200", "+0100", "BYDAY=-1SU;BYMONTH=10"),
+    ("16010101T020000", "+0100", "+0200", "BYDAY=-1SU;BYMONTH=3"),
+];
+
+const EVERY_DAY: &str = "BYMONTH=1,2,3,4,5,6,7,8,9,10,11,12;BYDAY=MO,TU,WE,TH,FR,SA,SU";
+
+/// Six weekly meetings on Monday at 09:00 from `date` on, in the zone `tzid`
+/// that `zone` defines: the name the zone gets, and when they start.
+fn mondays(zone: &str, tzid: &str, date: &str) -> (String, Vec<i64>) {
+    let invitation = read_text(&format!(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{zone}BEGIN:VEVENT\r\nUID:w@example.org\r\n\
+DTSTART;TZID=\"{tzid}\":{date}T090000\r\nDTEND;TZID=\"{tzid}\":{date}T100000\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=6\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    ))
+    .unwrap();
+    let start = invitation.start.unwrap();
+    let EventZone::Named(name) = start.zone.clone() else {
+        panic!("{tzid}: {start:?}");
+    };
+    let from = start.seconds;
+    let event = fluxmail_proto::CalendarEvent {
+        id: fluxmail_proto::CalendarEventId::new(1),
+        calendar: fluxmail_proto::CalendarId::new(1),
+        uid: invitation.uid,
+        summary: String::new(),
+        description: None,
+        location: None,
+        start,
+        end: invitation.end.unwrap(),
+        recurrence: invitation.recurrence,
+        exdates: Vec::new(),
+        overrides: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        attendees: Vec::new(),
+        reminders: Vec::new(),
+        message: None,
+        created: 0,
+        updated: 0,
+    };
+    let starts = crate::recurrence::expand(&event, from, from + 60 * 86_400, &TimeZone::UTC)
+        .iter()
+        .map(|occurrence| occurrence.start)
+        .collect();
+    (name, starts)
+}
+
+#[test]
+fn a_series_in_a_zone_without_an_iana_name_keeps_its_day_and_hour() {
+    let windows = "Cen. Australia Standard Time";
+    let long = "(UTC+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna";
+    // The first meeting, and the sixth: after the clocks changed.
+    let adelaide = [utc(2026, 3, 1, 22, 30), utc(2026, 4, 5, 23, 30)];
+    let berlin = [utc(2026, 3, 2, 8, 0), utc(2026, 4, 6, 7, 0)];
+    for (zone, tzid, name, [first, last]) in [
+        (String::new(), windows, "Australia/Adelaide", adelaide),
+        (
+            vtimezone(windows, ADELAIDE),
+            windows,
+            "Australia/Adelaide",
+            adelaide,
+        ),
+        (
+            vtimezone("Customized Time Zone", ADELAIDE),
+            "Customized Time Zone",
+            "Australia/Adelaide",
+            adelaide,
+        ),
+        (vtimezone(long, BERLIN), long, "Europe/Berlin", berlin),
+        // A comma in a TEXT is escaped, in a parameter it is not.
+        (
+            vtimezone(&long.replace(',', "\\,"), BERLIN),
+            long,
+            "Europe/Berlin",
+            berlin,
+        ),
+    ] {
+        let (named, starts) = mondays(&zone, tzid, "20260302");
+        assert_eq!(named, name, "{tzid}");
+        assert_eq!(starts.len(), 6, "{tzid}");
+        assert_eq!(starts[0], first, "{tzid}");
+        assert_eq!(starts[5], last, "{tzid}");
+    }
+
+    // The rules of today, on a series that began before IANA's zone had them.
+    let (named, _) = mondays(&vtimezone("Office", BERLIN), "Office", "19700706");
+    assert_eq!(named, "Europe/Berlin");
+}
+
+#[test]
+fn a_zone_no_iana_zone_matches_keeps_the_instants_its_rules_give() {
+    // Summer time in June only: a fixed offset is closest.
+    let june = [
+        ("16010101T000000", "+0200", "+0100", "BYDAY=1SU;BYMONTH=7"),
+        ("16010101T000000", "+0100", "+0200", "BYDAY=1SU;BYMONTH=6"),
+    ];
+    let (_, starts) = mondays(&vtimezone("Made up", &june), "Made up", "20260302");
+    assert_eq!(starts[0], utc(2026, 3, 2, 8, 0));
+    assert_eq!(starts[5], utc(2026, 4, 6, 8, 0));
+
+    // An offset nobody has, and changes twice a day.
+    let odd = [("16010101T000000", "+0115", "+0115", "BYMONTH=1")];
+    let restless = [
+        ("16010101T000000", "+0200", "+0100", EVERY_DAY),
+        ("16010101T120000", "+0100", "+0200", EVERY_DAY),
+    ];
+    for (rules, first) in [
+        (odd.as_slice(), utc(2026, 3, 2, 7, 45)),
+        (restless.as_slice(), utc(2026, 3, 2, 8, 0)),
+    ] {
+        let (named, starts) = mondays(&vtimezone("Made up", rules), "Made up", "20260302");
+        assert_eq!(named, "Made up");
+        assert_eq!(starts[0], first);
+    }
+}
+
+#[test]
+fn every_windows_zone_names_an_iana_zone() {
+    for (windows, iana) in WINDOWS_ZONES {
+        assert!(TimeZone::get(iana).is_ok(), "{windows}: {iana}");
+    }
+}
+
+/// Every onset of every rule worked out for every value would be tens of
+/// billions of dates: the test runner's time limit fails it.
+#[test]
+fn many_zone_rules_times_many_exdates_take_little_time() {
+    let zone = vtimezone(
+        "X",
+        &vec![("16010101T000000", "+0200", "+0200", EVERY_DAY); 2_900],
+    );
+    let one_year: Vec<String> = vec!["20260105T100000".to_owned(); 30_000];
+    let many_years = (0..30_000)
+        .map(|n| format!("{}0105T100000", 2000 + n % 7000))
+        .collect();
+    for values in [one_year, many_years] {
+        let calendar = format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{zone}BEGIN:VEVENT\r\nUID:x@example.org\r\n\
+DTSTART;TZID=X:20260201T100000\r\nEXDATE;TZID=X:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            values.join(",")
+        );
+        assert!(calendar.len() < MAX_BYTES);
+        let invitation = read_text(&calendar).unwrap();
+        assert_eq!(invitation.start.unwrap().seconds, utc(2026, 2, 1, 8, 0));
+        assert_eq!(invitation.exdates.len(), 30_000);
+    }
+}
+
+#[test]
+fn a_series_carries_the_changed_instances_sent_beside_it() {
+    let calendar = |events: &[&str]| {
+        format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{}END:VCALENDAR\r\n",
+            events.concat()
+        )
+    };
+    let event =
+        |uid: &str, lines: &str| format!("BEGIN:VEVENT\r\nUID:{uid}\r\n{lines}END:VEVENT\r\n");
+    let series = event(
+        "r@example.org",
+        "DTSTART:20261202T090000Z\r\nRRULE:FREQ=WEEKLY\r\n",
+    );
+    let moved = event(
+        "r@example.org",
+        "RECURRENCE-ID:20261209T090000Z\r\nDTSTART:20261210T140000Z\r\nSUMMARY:moved\r\n",
+    );
+    let cancelled = event(
+        "r@example.org",
+        "RECURRENCE-ID:20261216T090000Z\r\nSTATUS:CANCELLED\r\n",
+    );
+    let other = event("o@example.org", "RECURRENCE-ID:20261209T090000Z\r\n");
+    let unreadable = event("r@example.org", "RECURRENCE-ID:soon\r\n");
+
+    let alone = |event: &str| read_text(&calendar(&[event])).unwrap();
+    let whole = read_text(&calendar(&[
+        &moved,
+        &series,
+        &other,
+        &unreadable,
+        &cancelled,
+    ]))
+    .unwrap();
+    assert_eq!(whole.exceptions, [alone(&moved), alone(&cancelled)]);
+    assert_eq!(whole.recurrence_id, None);
+    assert_eq!(
+        whole.exceptions[0].start,
+        Some(instant(utc(2026, 12, 10, 14, 0), EventZone::Utc))
+    );
+    assert_eq!(whole.exceptions[1].status, Some(EventStatus::Cancelled));
+
+    // Without the series, the first instance is the event, and no other
+    // belongs to it.
+    let instances = read_text(&calendar(&[&moved, &cancelled])).unwrap();
+    assert_eq!(instances, alone(&moved));
+
+    let many = calendar(&[&series, &moved.repeat(MAX_EXCEPTIONS + 1)]);
+    assert_eq!(read_text(&many).unwrap().exceptions.len(), MAX_EXCEPTIONS);
+}
+
+#[test]
+fn an_organizer_names_who_sends_for_them() {
+    let sent_by = |parameter: &str| {
+        read_text(&format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s@example.org\r\n\
+ORGANIZER{parameter}:mailto:ada@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+        .unwrap()
+        .sent_by
+    };
+    assert_eq!(
+        sent_by(";SENT-BY=\"MAILTO:bob@example.org\"").as_deref(),
+        Some("bob@example.org")
+    );
+    assert_eq!(sent_by(";SENT-BY=\"mailto:nobody\""), None);
+    assert_eq!(sent_by(""), None);
+}
+
+/// A copy of the line for each value would be a terabyte: the test runner's
+/// time limit fails it.
+#[test]
+fn a_line_of_empty_exdates_takes_linear_time() {
+    let raw = format!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ex@example.org\r\nEXDATE:{}20260102T090000Z\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n",
+        ",".repeat(1_000_000)
+    );
+    let exdates = read_text(&raw).unwrap().exdates;
+    assert_eq!(exdates, [instant(utc(2026, 1, 2, 9, 0), EventZone::Utc)]);
 }

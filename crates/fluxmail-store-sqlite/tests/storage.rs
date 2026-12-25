@@ -11,9 +11,9 @@ use fluxmail_engine::{
     AttachmentListing, AutocryptPeer, BodyState, BookState, ContactLink, ContactState, DsnNotify,
     DsnRequest, DsnReturn, Engine, EngineOptions, Envelope, InvitationAttendee, InvitationRecord,
     MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MaildropRename, MessageText,
-    NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule, SecretSlot,
-    Secrets, SecretsError, Services, Storage, StorageError, StoredAddressBook, StoredContact,
-    StoredMailbox, StoredPart, SystemClock, ThreadLinks,
+    NewKey, NewMessage, NewOp, NewOutbox, OpId, OpKind, OutboxPhase, QueueImport, Relocation,
+    Schedule, SecretSlot, Secrets, SecretsError, Services, Storage, StorageError,
+    StoredAddressBook, StoredContact, StoredMailbox, StoredPart, SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
     Account, AccountId, Auth, CardDavSettings, CertificateInfo, CertificatePin, Command, ComposeId,
@@ -2668,10 +2668,10 @@ fn mailbox_state_strings_and_the_older_marker_are_kept_and_forgotten() {
             .unwrap()
     );
 
-    assert!(!storage.mailbox(inbox).unwrap().unwrap().has_older);
+    assert!(!storage.mailbox(inbox).unwrap().unwrap().mailbox.has_older);
     assert!(storage.set_mailbox_has_older(inbox, true).unwrap());
     assert!(!storage.set_mailbox_has_older(inbox, true).unwrap());
-    assert!(storage.mailbox(inbox).unwrap().unwrap().has_older);
+    assert!(storage.mailbox(inbox).unwrap().unwrap().mailbox.has_older);
     assert!(
         !storage
             .set_mailbox_has_older(MailboxId::new(99), true)
@@ -3058,6 +3058,8 @@ fn what_only_this_device_knows_comes_back_with_its_mailbox() {
         fired: false,
     };
     storage.put_reply_reminder(&reminder).unwrap();
+    storage.set_snoozed(&[id], Some(600)).unwrap();
+    storage.end_snoozes(&[id], 650).unwrap();
     storage.set_snoozed(&[id], Some(900)).unwrap();
 
     storage.switch_mailbox(ada, &next, &[]).unwrap().unwrap();
@@ -3081,6 +3083,7 @@ fn what_only_this_device_knows_comes_back_with_its_mailbox() {
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].date, 10);
     assert_eq!(back[0].snoozed_until, Some(900));
+    assert_eq!(back[0].returned_at, Some(650));
     assert_eq!(back[0].tags, [kept]);
     assert_eq!(
         storage.reply_reminders().unwrap(),
@@ -5645,6 +5648,32 @@ fn an_outbox_entry_keeps_what_becomes_of_the_message_it_forwards() {
 }
 
 #[test]
+fn an_outbox_entry_that_reached_some_recipients_says_so_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let entry = storage.enqueue_outbox(queued(ada.id, 1, "Hi", 10)).unwrap();
+    assert!(!entry.item.accepted && !entry.item.partial);
+    storage
+        .set_outbox_recipients(entry.item.id, &["later@example.org".to_owned()])
+        .unwrap();
+    drop(storage);
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let kept = storage.outbox_entry(entry.item.id).unwrap().unwrap();
+    assert_eq!(kept.envelope.recipients, ["later@example.org"]);
+    assert!(kept.item.accepted && kept.item.partial);
+    let sent = storage
+        .set_outbox_progress(entry.item.id, None, Some(&OutboxPhase::Submitted))
+        .unwrap()
+        .unwrap();
+    assert!(sent.item.accepted && !sent.item.partial);
+}
+
+#[test]
 fn outbox_copies_keep_their_text_and_state_and_go_with_the_entry() {
     use fluxmail_engine::{CopyState, NewCopy};
     use fluxmail_proto::{BlindCopy, BlindCopyState};
@@ -5893,6 +5922,7 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
             OutboxPhase::UndoWindow { until: 20 },
             SendUndo {
                 until: 20,
+                on_server: false,
                 cancellation_requested: false,
             },
         ),
@@ -5903,6 +5933,7 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
             },
             SendUndo {
                 until: 21,
+                on_server: false,
                 cancellation_requested: false,
             },
         ),
@@ -5914,6 +5945,7 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
             },
             SendUndo {
                 until: 22,
+                on_server: true,
                 cancellation_requested: true,
             },
         ),
@@ -6036,6 +6068,7 @@ fn a_scheduled_send_keeps_its_time_through_its_phases_and_a_reopening() {
         plain.item.undo,
         Some(SendUndo {
             until: 30,
+            on_server: false,
             cancellation_requested: false,
         })
     );
@@ -7479,6 +7512,53 @@ fn the_junk_filter_counts_each_message_once_and_moves_the_counts_when_it_is_lear
 }
 
 #[test]
+fn a_restored_junk_training_counts_as_it_did_before_the_last_one() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let (ada, messages) = account_with_inbox(&mut storage, "ada@example.com", 1);
+    let asked = words(&["prize", "agenda"]);
+    let counts = |storage: &SqliteStorage| {
+        let model = storage.junk_filter(ada, &asked).unwrap();
+        (
+            (model.junk_messages, model.ham_messages),
+            model.tokens.get("prize").copied(),
+            model.tokens.get("agenda").copied(),
+        )
+    };
+    // Nothing was learned, so there is nothing to put back.
+    assert!(
+        !storage
+            .restore_junk_training(ada, messages[0], None)
+            .unwrap()
+    );
+
+    let earlier = engine::JunkTraining {
+        junk: false,
+        tokens: words(&["agenda"]),
+    };
+    storage
+        .train_junk(ada, messages[0], true, &words(&["prize"]))
+        .unwrap();
+    assert!(
+        storage
+            .restore_junk_training(ada, messages[0], Some(&earlier))
+            .unwrap()
+    );
+    assert_eq!(
+        counts(&storage),
+        ((0, 1), None, Some(engine::TokenCounts { junk: 0, ham: 1 }))
+    );
+    assert_eq!(storage.junk_training(messages[0]).unwrap(), Some(earlier));
+
+    assert!(
+        storage
+            .restore_junk_training(ada, messages[0], None)
+            .unwrap()
+    );
+    assert_eq!(counts(&storage), ((0, 0), None, None));
+    assert_eq!(storage.junk_training(messages[0]).unwrap(), None);
+}
+
+#[test]
 fn a_message_with_more_tokens_than_one_statement_holds_is_learned_and_taken_back_whole() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let (ada, messages) = account_with_inbox(&mut storage, "ada@example.com", 1);
@@ -7702,6 +7782,9 @@ fn invitation_record(account: AccountId, instance: &str) -> InvitationRecord {
         sequence: 2,
         cancelled: false,
         organizer: Some("grace@example.org".to_owned()),
+        sent_by: Some("assistant@example.org".to_owned()),
+        sender: Some("calendar@example.net".to_owned()),
+        stamp: Some(1_764_547_000),
         response: Some(InvitationResponse::Tentative),
         attendees: vec![InvitationAttendee {
             participant: Participant {
@@ -7746,6 +7829,9 @@ fn what_an_account_remembers_of_an_event_is_kept_per_instance_and_goes_with_the_
     changed.cancelled = true;
     changed.response = None;
     changed.organizer = None;
+    changed.sent_by = None;
+    changed.sender = None;
+    changed.stamp = None;
     assert!(storage.put_invitation(&changed).unwrap());
     let instance = invitation_record(ada, "20261215T090000Z");
     assert!(storage.put_invitation(&instance).unwrap());
@@ -8598,6 +8684,155 @@ fn search_by_save_date_goes_by_the_date_for_a_message_that_has_none() {
     assert_eq!(dated, [moved]);
 }
 
+#[test]
+fn a_moved_message_keeps_the_time_it_got_there_when_sync_found_its_copy_first() {
+    let (mut storage, _account, inbox, archive, added) = with_three_messages();
+    let saved_before = |storage: &SqliteStorage, mailbox, before| {
+        find(
+            storage,
+            SearchScope::Mailbox(mailbox),
+            SearchCriteria {
+                saved_before: Some(before),
+                ..SearchCriteria::default()
+            },
+        )
+    };
+    let id = added[0].id;
+    storage.move_messages(&[id], archive, true).unwrap();
+    storage.set_saved(&[id], Some(500)).unwrap();
+    assert_eq!(saved_before(&storage, archive, 500), []);
+    assert_eq!(saved_before(&storage, archive, 501), [id]);
+    assert_eq!(saved_before(&storage, inbox, 100).len(), 2);
+
+    // The server gives the copy the date of the original.
+    let copy = storage
+        .insert_messages(archive, vec![message(7, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    let relocated = storage
+        .relocate_messages(&[Relocation {
+            id,
+            mailbox: archive,
+            uid: Some(7),
+            remote_id: None,
+        }])
+        .unwrap();
+    assert_eq!(relocated.dropped, [id]);
+    assert_eq!(saved_before(&storage, archive, 500), []);
+    assert_eq!(saved_before(&storage, archive, 501), [copy]);
+}
+
+#[test]
+fn a_message_keeps_its_arrival_when_it_moves_and_gives_it_to_its_copy() {
+    let (mut storage, _account, inbox, archive, _added) = with_three_messages();
+    let told = NewMessage {
+        saved: Some(500),
+        arrived: Some(400),
+        ..message(9, 100)
+    };
+    let id = storage.insert_messages(inbox, vec![told]).unwrap().added[0].id;
+    storage.move_messages(&[id], archive, true).unwrap();
+    storage.set_saved(&[id], Some(900)).unwrap();
+    let copy = storage.copy_messages(&[id], inbox, true).unwrap()[0].1.id;
+    for id in [id, copy] {
+        let location = storage.message_location(id).unwrap().unwrap();
+        assert_eq!((location.saved, location.arrived), (Some(900), Some(400)));
+    }
+}
+
+#[test]
+fn a_message_keeps_the_time_it_came_back_from_a_snooze_when_it_moves() {
+    let (mut storage, _account, _inbox, archive, added) = with_three_messages();
+    let (id, other) = (added[0].id, added[1].id);
+    storage.set_snoozed(&[id], Some(600)).unwrap();
+    let back = storage.end_snoozes(&[id, other], 700).unwrap();
+    assert_eq!(
+        back.iter()
+            .map(|message| (message.id, message.snoozed_until, message.returned_at))
+            .collect::<Vec<_>>(),
+        [(id, None, Some(700)), (other, None, None)]
+    );
+
+    // Sync found the moved message before the server said where it went.
+    storage.move_messages(&[id], archive, true).unwrap();
+    let copy = storage
+        .insert_messages(archive, vec![message(7, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    let relocated = storage
+        .relocate_messages(&[Relocation {
+            id,
+            mailbox: archive,
+            uid: Some(7),
+            remote_id: None,
+        }])
+        .unwrap();
+    assert_eq!(relocated.dropped, [id]);
+    assert_eq!(
+        storage.summaries(&[copy]).unwrap()[0].returned_at,
+        Some(700)
+    );
+}
+
+#[test]
+fn an_import_is_stored_with_its_operation_or_not_at_all() {
+    let (mut storage, account, inbox) = with_inbox();
+    let import = |storage: &mut SqliteStorage, queue: QueueImport| {
+        storage.import_messages(
+            inbox,
+            vec![NewMessage {
+                pending: true,
+                raw: Some(b"Subject: Hi\r\n\r\nHi\r\n".to_vec()),
+                ..message(0, 10)
+            }],
+            vec![MessageText {
+                text: "Hi".to_owned(),
+                preview: "Hi".to_owned(),
+                ..MessageText::default()
+            }],
+            Some(queue),
+        )
+    };
+
+    let refused = import(
+        &mut storage,
+        Box::new(|_| Err(StorageError::Backend("no".into()))),
+    );
+    assert!(refused.is_err());
+    let everything = SearchCriteria::default();
+    assert_eq!(
+        find(&storage, SearchScope::Mailbox(inbox), everything.clone()),
+        []
+    );
+    assert_eq!(storage.queued_ops(account.id).unwrap(), []);
+
+    let id = account.id;
+    let added = import(
+        &mut storage,
+        Box::new(move |ids| {
+            assert_eq!(ids.len(), 1);
+            Ok(NewOp {
+                account: id,
+                kind: OpKind::Append,
+                payload: b"append".to_vec(),
+                queued_at: 5,
+            })
+        }),
+    )
+    .unwrap()
+    .added;
+    assert_eq!(added[0].preview.as_deref(), Some("Hi"));
+    assert_eq!(
+        find(&storage, SearchScope::Mailbox(inbox), everything),
+        [added[0].id]
+    );
+    let queued = storage.queued_ops(account.id).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].payload, b"append");
+}
+
 /// A message with a subject and the links its headers give; `message_id`
 /// empty for one that has no `Message-ID`.
 fn subjected(message_id: &str, subject: &str, date: i64, references: &[&str]) -> NewMessage {
@@ -9004,6 +9239,33 @@ fn correspondence_lists_and_counts_each_server_message_once() {
             [reply.id]
         );
     }
+}
+
+#[test]
+fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, ada.id, "All Mail", MailboxRole::All);
+    let rows = || {
+        [("g1", 900), ("g2", 800), ("g3", 700)]
+            .map(|(id, date)| remote_message(id, date))
+            .to_vec()
+    };
+    // The copies in All Mail come first, so their ids are the lower ones.
+    let archived = ids(&storage.insert_messages(all, rows()).unwrap().added);
+    let received = ids(&storage.insert_messages(inbox, rows()).unwrap().added);
+    let wanted = text("remote");
+
+    for scope in [SearchScope::All, SearchScope::Account(ada.id)] {
+        assert_eq!(find(&storage, scope, wanted.clone()), received);
+        for size in 1..=4 {
+            assert_eq!(paged(&storage, scope, &wanted, size).concat(), received);
+        }
+    }
+    assert_eq!(
+        find(&storage, SearchScope::Mailbox(all), wanted),
+        archived,
+        "one folder lists its own copies"
+    );
 }
 
 #[test]
@@ -9551,6 +9813,7 @@ fn policy(mailbox: MailboxId, days: u32, action: RetentionAction) -> RetentionPo
         mailbox,
         older_than_days: days,
         action,
+        archive: None,
         only_read: true,
         skip_flagged: false,
     }
@@ -9614,6 +9877,25 @@ fn retention_policies_are_kept_one_per_folder_and_go_with_their_folder() {
     assert_eq!(
         storage.retention_policies().unwrap(),
         [policy(inbox, 30, RetentionAction::Delete)]
+    );
+}
+
+#[test]
+fn a_retention_policy_keeps_its_archive_folder_until_that_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, _observer, account, inbox) = with_inbox_on_disk(&dir);
+    let receipts = add_mailbox(&mut storage, account.id, "Receipts", MailboxRole::Other);
+    let filing = RetentionPolicy {
+        archive: Some(receipts),
+        ..policy(inbox, 30, RetentionAction::Archive)
+    };
+    storage.put_retention_policy(&filing).unwrap();
+    assert_eq!(storage.retention_policies().unwrap(), [filing]);
+
+    storage.delete_mailbox(receipts).unwrap();
+    assert_eq!(
+        storage.retention_policies().unwrap(),
+        [policy(inbox, 30, RetentionAction::Archive)]
     );
 }
 
@@ -11004,7 +11286,8 @@ fn tag_view_finds_local_tags_keywords_and_label_folders_and_search_filters_by_ta
     assert_eq!(by_tag(work.id), [keyword_id, local_id]);
     assert_eq!(
         by_tag(projects.id),
-        [copy_inbox_id, copy_base_id, folder_id]
+        [copy_inbox_id, folder_id],
+        "the copies of one message are one hit, as in the view"
     );
     assert!(by_tag(TagId::new(99)).is_empty());
 
@@ -11874,6 +12157,14 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
             description: None,
             reminders: None,
             cancelled: false,
+            attendees: vec![Participant {
+                address: "ada@example.org".to_owned(),
+                name: None,
+                role: ParticipantRole::Required,
+                status: ParticipationStatus::Declined,
+                rsvp: false,
+            }],
+            message: Some(MessageId::new(6)),
         }],
         status: EventStatus::Confirmed,
         organizer: None,

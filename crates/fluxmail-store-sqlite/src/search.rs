@@ -82,6 +82,8 @@ impl Text {
 
 /// Up to `limit` messages of `scope` that satisfy every criterion, newest
 /// first, those after the message `after` (date and id) when it is given.
+/// Across folders, one of the copies of a server message that satisfy them
+/// stands for all, the same one on every page.
 pub(crate) fn search(
     db: &impl ConnectionTrait,
     scope: SearchScope,
@@ -132,46 +134,45 @@ pub(crate) fn search(
         values.push(date.into());
         values.push(id.get().into());
     }
-    if let Some(since) = criteria.since {
-        conditions.push("m.date >= ?".to_owned());
-        values.push(since.into());
-    }
-    if let Some(before) = criteria.before {
-        conditions.push("m.date < ?".to_owned());
-        values.push(before.into());
-    }
-    // A message whose server tells no save date counts by its date.
-    if let Some(since) = criteria.saved_since {
-        conditions.push("COALESCE(m.saved_at, m.date) >= ?".to_owned());
-        values.push(since.into());
-    }
-    if let Some(before) = criteria.saved_before {
-        conditions.push("COALESCE(m.saved_at, m.date) < ?".to_owned());
-        values.push(before.into());
-    }
-    if let Some(unread) = criteria.unread {
-        conditions.push("m.seen <> ?".to_owned());
-        values.push(unread.into());
-    }
-    if let Some(flagged) = criteria.flagged {
-        conditions.push("m.flagged = ?".to_owned());
-        values.push(flagged.into());
-    }
-    if let Some(wanted) = criteria.has_attachments {
-        conditions.push("m.has_attachments = ?".to_owned());
-        values.push(wanted.into());
-    }
-    if let Some(keyword) = &criteria.keyword {
-        conditions.push(
-            "EXISTS (SELECT 1 FROM json_each(m.keywords) AS k WHERE lower(k.value) = ?)".to_owned(),
-        );
-        values.push(keyword.to_ascii_lowercase().into());
-    }
-    if let Some(tag_id) = criteria.tag {
-        conditions.push(match views::tag(db, tag_id)? {
-            Some(tag) => views::tag_match_sql("m", &tag),
-            None => String::from("0"),
-        });
+    let tag = criteria
+        .tag
+        .map(|id| {
+            views::tag(db, id).map(|tag| {
+                move |alias: &str| match &tag {
+                    Some(tag) => views::tag_match_sql(alias, tag),
+                    None => String::from("0"),
+                }
+            })
+        })
+        .transpose()?;
+    let tag_sql = |alias: &str| tag.as_ref().map(|sql| sql(alias));
+    column_conditions(criteria, "m", tag_sql("m"), &mut conditions, &mut values);
+    if matches!(scope, SearchScope::All | SearchScope::Account(_)) {
+        // The page's own bounds stay out of this: they would let another
+        // copy stand in on the next page.
+        let mut twin = Vec::new();
+        let text = text_of(criteria, true);
+        if !text.is_empty() {
+            let mut tests = Vec::new();
+            if !text.matches.is_empty() {
+                tests.push("message_search MATCH ?".to_owned());
+                values.push(text.matches.join(" AND ").into());
+            }
+            for (condition, scan_values) in text.scans {
+                tests.push(condition);
+                values.extend(scan_values);
+            }
+            // The unary plus leaves the twins to be found by their ids.
+            twin.push(format!(
+                "+twin.id IN (SELECT rowid FROM message_search WHERE {})",
+                tests.join(" AND ")
+            ));
+        }
+        column_conditions(criteria, "twin", tag_sql("twin"), &mut twin, &mut values);
+        if twin.is_empty() {
+            twin.push(String::from("1"));
+        }
+        conditions.push(views::listed_matching_copy_sql("m", &twin.join(" AND ")));
     }
     let filter = if conditions.is_empty() {
         String::new()
@@ -193,6 +194,54 @@ pub(crate) fn search(
         ids.push(column::<i64>(row, "id")?);
     }
     summaries_in_order(db, &ids)
+}
+
+/// Adds the criteria on the columns of the message aliased `alias`, with
+/// their values in the order of the conditions. `tag` is the condition of
+/// the tag criterion, when there is one.
+fn column_conditions(
+    criteria: &SearchCriteria,
+    alias: &str,
+    tag: Option<String>,
+    conditions: &mut Vec<String>,
+    values: &mut Vec<Value>,
+) {
+    if let Some(since) = criteria.since {
+        conditions.push(format!("{alias}.date >= ?"));
+        values.push(since.into());
+    }
+    if let Some(before) = criteria.before {
+        conditions.push(format!("{alias}.date < ?"));
+        values.push(before.into());
+    }
+    // A message whose server tells no save date counts by its date.
+    if let Some(since) = criteria.saved_since {
+        conditions.push(format!("COALESCE({alias}.saved_at, {alias}.date) >= ?"));
+        values.push(since.into());
+    }
+    if let Some(before) = criteria.saved_before {
+        conditions.push(format!("COALESCE({alias}.saved_at, {alias}.date) < ?"));
+        values.push(before.into());
+    }
+    if let Some(unread) = criteria.unread {
+        conditions.push(format!("{alias}.seen <> ?"));
+        values.push(unread.into());
+    }
+    if let Some(flagged) = criteria.flagged {
+        conditions.push(format!("{alias}.flagged = ?"));
+        values.push(flagged.into());
+    }
+    if let Some(wanted) = criteria.has_attachments {
+        conditions.push(format!("{alias}.has_attachments = ?"));
+        values.push(wanted.into());
+    }
+    if let Some(keyword) = &criteria.keyword {
+        conditions.push(format!(
+            "EXISTS (SELECT 1 FROM json_each({alias}.keywords) AS k WHERE lower(k.value) = ?)"
+        ));
+        values.push(keyword.to_ascii_lowercase().into());
+    }
+    conditions.extend(tag);
 }
 
 /// Compare the address property of each stored person before applying the

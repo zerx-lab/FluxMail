@@ -487,12 +487,12 @@ fn an_authority_from_a_file_is_shown_before_it_is_trusted() {
     let add = "role:button[Add authority from file…]";
     let trust = "role:button[Trust this authority]";
 
-    app.on_pick_paths(vec![bad]).unwrap();
+    app.on_open_dialog(vec![bad]).unwrap();
     app.press(add).unwrap();
     app.wait_for("This file has no certificate authority FluxMail can use.")
         .unwrap();
 
-    app.on_pick_paths(vec![good]).unwrap();
+    app.on_open_dialog(vec![good]).unwrap();
     app.press(add).unwrap();
     app.wait_for(&shown(&digest)).unwrap();
     assert!(!app.screen().enabled(trust).unwrap());

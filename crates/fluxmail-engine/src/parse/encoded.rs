@@ -56,11 +56,12 @@ pub(super) fn extract(body: &[u8]) -> Option<Extracted> {
         .unwrap_or(0);
     let mut rest = Vec::with_capacity(body.len());
     let mut files = Vec::new();
+    let mut binhex_left = MAX_BINHEX;
     let mut at = 0;
     while let Some(line) = lines.get(at) {
         let block = uu(&lines, at)
             .or_else(|| (at < yenc_end).then(|| yenc(&lines, at)).flatten())
-            .or_else(|| binhex(&lines, at));
+            .or_else(|| binhex(&lines, at, &mut binhex_left));
         match block {
             Some((file, used)) => {
                 files.push(file);
@@ -256,12 +257,17 @@ fn number(text: &[u8]) -> Option<u64> {
 
 // BinHex 4.0
 
+/// How many bytes the BinHex blocks of one text may hold together. Their
+/// run-length coding can make 95 bytes of each character; without it, a
+/// message of 25 MB carries less than a third of this.
+const MAX_BINHEX: usize = 64 << 20;
+
 const BINHEX_ALPHABET: &[u8; 64] =
     b"!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr";
 
 /// A BinHex 4.0 block starting at line `at`: the banner, then the coded
-/// text between two colons.
-fn binhex(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
+/// text between two colons. Its file may have `left` bytes, which it uses up.
+fn binhex(lines: &[&[u8]], at: usize, left: &mut usize) -> Option<(Found, usize)> {
     let banner = trimmed(lines.get(at)?);
     if !banner
         .windows(11)
@@ -282,7 +288,7 @@ fn binhex(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
         for &byte in line {
             if byte == b':' {
                 if open {
-                    return binhex_file(&coded).map(|file| (file, used));
+                    return binhex_file(&coded, left).map(|file| (file, used));
                 }
                 open = true;
             } else if !open {
@@ -297,8 +303,31 @@ fn binhex(lines: &[&[u8]], at: usize) -> Option<(Found, usize)> {
     }
 }
 
-/// The data fork of the file a BinHex text codes.
-fn binhex_file(coded: &[u8]) -> Option<Found> {
+/// Undoes BinHex's run-length coding (`X 0x90 n` is `n` of X, `0x90 0x00` a
+/// 0x90) until `bytes` has `length` bytes, or the rest of a run more; `None`
+/// when `packed` has fewer.
+fn expand(packed: &mut impl Iterator<Item = u8>, bytes: &mut Vec<u8>, length: usize) -> Option<()> {
+    while bytes.len() < length {
+        let byte = packed.next()?;
+        if byte != 0x90 {
+            bytes.push(byte);
+            continue;
+        }
+        let count = packed.next()?;
+        if count == 0 {
+            bytes.push(0x90);
+        } else {
+            let last = *bytes.last()?;
+            bytes.extend(std::iter::repeat_n(last, usize::from(count) - 1));
+        }
+    }
+    Some(())
+}
+
+/// The data fork of the file a BinHex text codes, when it has at most `left`
+/// bytes, which it uses up. Nothing is expanded beyond the length the header
+/// gives, and that counts only once the header's CRC holds.
+fn binhex_file(coded: &[u8], left: &mut usize) -> Option<Found> {
     let mut sixes = Vec::with_capacity(coded.len());
     for byte in coded {
         sixes.push(u8::try_from(BINHEX_ALPHABET.iter().position(|mark| mark == byte)?).ok()?);
@@ -315,48 +344,34 @@ fn binhex_file(coded: &[u8]) -> Option<Found> {
             packed.push((c << 6) | d);
         }
     }
-    // Run-length coding: `X 0x90 n` is `n` of X; `0x90 0x00` is a 0x90.
     let mut bytes = Vec::with_capacity(packed.len());
-    let mut at = 0;
-    while let Some(&byte) = packed.get(at) {
-        at += 1;
-        if byte != 0x90 {
-            bytes.push(byte);
-            continue;
-        }
-        let count = *packed.get(at)?;
-        at += 1;
-        if count == 0 {
-            bytes.push(0x90);
-        } else {
-            let last = *bytes.last()?;
-            bytes.extend(std::iter::repeat_n(last, usize::from(count) - 1));
-        }
-    }
+    let mut packed = packed.into_iter();
+    expand(&mut packed, &mut bytes, 1)?;
     let name_length = usize::from(*bytes.first()?);
-    let name = file_name(bytes.get(1..1 + name_length)?)?;
     // version(1) type(4) creator(4) flags(2) data length(4) resource length(4)
     let fixed = 1 + name_length + 1 + 4 + 4 + 2;
     let header_end = fixed + 8;
+    let data_start = header_end + 2;
+    expand(&mut packed, &mut bytes, data_start)?;
+    let name = file_name(bytes.get(1..1 + name_length)?)?;
     let data_length = usize::try_from(u32::from_be_bytes(
         bytes.get(fixed..fixed + 4)?.try_into().ok()?,
     ))
     .ok()?;
-    let header_crc = u16::from_be_bytes(bytes.get(header_end..header_end + 2)?.try_into().ok()?);
+    let header_crc = u16::from_be_bytes(bytes.get(header_end..data_start)?.try_into().ok()?);
     if crc(bytes.get(..header_end)?) != header_crc {
         return None;
     }
-    let data_start = header_end + 2;
-    let data = bytes.get(data_start..data_start.checked_add(data_length)?)?;
-    let data_crc_at = data_start + data_length;
-    let data_crc = u16::from_be_bytes(bytes.get(data_crc_at..data_crc_at + 2)?.try_into().ok()?);
-    if crc(data) != data_crc {
+    *left = left.checked_sub(data_length)?;
+    let data_end = data_start + data_length;
+    expand(&mut packed, &mut bytes, data_end + 2)?;
+    let data_crc = u16::from_be_bytes(bytes.get(data_end..data_end + 2)?.try_into().ok()?);
+    if crc(bytes.get(data_start..data_end)?) != data_crc {
         return None;
     }
-    Some(Found {
-        name,
-        data: data.to_vec(),
-    })
+    bytes.truncate(data_end);
+    bytes.drain(..data_start);
+    Some(Found { name, data: bytes })
 }
 
 /// The CRC-16 (polynomial 0x1021) BinHex uses: the bytes, then two zeros.
@@ -423,26 +438,41 @@ mod tests {
     }
 
     fn binhex(name: &str, data: &[u8]) -> String {
+        let mut packed = binhex_header(name, u32::try_from(data.len()).unwrap());
+        packed.extend(escaped(data));
+        packed.extend(escaped(&crc(data).to_be_bytes()));
+        packed.extend(escaped(&crc(&[]).to_be_bytes()));
+        binhex_text(&packed)
+    }
+
+    /// The header of a file with `data_length` bytes, and its CRC.
+    fn binhex_header(name: &str, data_length: u32) -> Vec<u8> {
         let mut bytes = vec![u8::try_from(name.len()).unwrap()];
         bytes.extend_from_slice(name.as_bytes());
         bytes.push(0);
         bytes.extend_from_slice(b"TEXTttxt");
         bytes.extend_from_slice(&[0, 0]);
-        bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&data_length.to_be_bytes());
         bytes.extend_from_slice(&0_u32.to_be_bytes());
         let header_crc = crc(&bytes);
         bytes.extend_from_slice(&header_crc.to_be_bytes());
-        bytes.extend_from_slice(data);
-        bytes.extend_from_slice(&crc(data).to_be_bytes());
-        bytes.extend_from_slice(&crc(&[]).to_be_bytes());
-        // Escape the marker byte, then code six bits at a time.
+        escaped(&bytes)
+    }
+
+    /// `bytes` with the mark of a run escaped.
+    fn escaped(bytes: &[u8]) -> Vec<u8> {
         let mut packed = Vec::new();
-        for byte in bytes {
+        for &byte in bytes {
             packed.push(byte);
             if byte == 0x90 {
                 packed.push(0);
             }
         }
+        packed
+    }
+
+    /// The block that codes `packed`, six bits at a time.
+    fn binhex_text(packed: &[u8]) -> String {
         let mut text = String::new();
         for group in packed.chunks(3) {
             let byte = |index: usize| group.get(index).copied().unwrap_or(0);
@@ -593,6 +623,45 @@ mod tests {
         assert_eq!(found.rest, b"Mac file:\n\n\nend\n");
         assert_eq!(found.files[0].name, "Report");
         assert_eq!(found.files[0].data, data);
+    }
+
+    #[test]
+    fn a_binhex_block_coded_in_runs_gives_all_its_bytes() {
+        let data = vec![0; 255_000];
+        let mut packed = binhex_header("Disk", 255_000);
+        packed.extend([0, 0x90, 0xFF].repeat(1000));
+        packed.extend(escaped(&crc(&data).to_be_bytes()));
+        packed.extend(escaped(&crc(&[]).to_be_bytes()));
+        let found = extract(binhex_text(&packed).as_bytes()).unwrap();
+        assert_eq!(found.files.len(), 1);
+        assert_eq!(found.files[0].name, "Disk");
+        assert!(found.files[0].data == data);
+    }
+
+    #[test]
+    fn binhex_runs_expand_no_further_than_a_sound_header_allows() {
+        let runs = [0x90, 0xFF].repeat(100_000);
+        let mut bytes = vec![b'a'];
+        expand(&mut runs.iter().copied(), &mut bytes, 100).unwrap();
+        assert!(bytes.len() < 100 + 255, "{}", bytes.len());
+
+        // No sound header, and one that claims four gigabytes.
+        let unsound = [b"\x01a".as_slice(), runs.as_slice()].concat();
+        let greedy = [binhex_header("a", u32::MAX), vec![0], runs].concat();
+        for packed in [unsound, greedy] {
+            assert_eq!(extract(binhex_text(&packed).as_bytes()), None);
+        }
+
+        // The blocks of a text share what they may hold.
+        let text = binhex("Report", b"some data");
+        let lines: Vec<&[u8]> = text
+            .as_bytes()
+            .split_inclusive(|byte| *byte == b'\n')
+            .collect();
+        let mut left = 10;
+        assert!(super::binhex(&lines, 0, &mut left).is_some());
+        assert_eq!(left, 1);
+        assert_eq!(super::binhex(&lines, 0, &mut left), None);
     }
 
     #[test]

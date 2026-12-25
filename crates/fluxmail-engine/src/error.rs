@@ -76,6 +76,13 @@ pub enum Error {
     OperationNotFailed(OperationId),
     #[error("{0}")]
     OutgoingInvalid(String),
+    /// A draft cannot hold what the message is.
+    #[error("{0}")]
+    NotEditable(&'static str),
+    #[error("the outbox entry {0} is being sent, so it cannot be edited")]
+    OutboxBusy(OutboxId),
+    #[error("the outbox entry {0} may already have been sent, so it cannot be taken back")]
+    OutboxUnconfirmed(OutboxId),
     #[error("{0}")]
     InvalidTransfer(String),
     #[error("the file system refused: {0}")]
@@ -315,9 +322,12 @@ impl From<Error> for Failure {
             | Error::OperationNotFound(_)
             | Error::ThreadNotFound(_)
             | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
-            Error::MessageBusy(_) | Error::MessageMoved(_) | Error::MailboxBusy(_) => {
-                FailureKind::Conflict
-            }
+            Error::MessageBusy(_)
+            | Error::MessageMoved(_)
+            | Error::MailboxBusy(_)
+            | Error::OutboxBusy(_) => FailureKind::Conflict,
+            Error::NotEditable(_) => FailureKind::InvalidInput,
+            Error::OutboxUnconfirmed(_) => FailureKind::Unconfirmed,
             Error::DisplayNameTooLong
             | Error::DisplayNameControlCharacters
             | Error::InvalidSyncInterval

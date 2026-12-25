@@ -1368,6 +1368,181 @@ fn a_file_encrypted_one_by_one_is_decrypted_under_its_original_name() {
 }
 
 #[test]
+fn what_lies_beside_a_file_no_key_opens_stays_readable() {
+    let (alice, bob) = (alice(), bob());
+    let sealed = protect_file(None, &[&bob], b"contents").unwrap();
+    let message = String::from_utf8(with_attachment("report.pdf.pgp", &sealed))
+        .unwrap()
+        .replace(
+            "--m--\r\n",
+            "--m\r\nContent-Type: application/pdf\r\n\
+             Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\r\n%PDF\r\n--m--\r\n",
+        );
+    for ring in [Ring::new(), Ring::new().own(&alice)] {
+        let found = opened(message.as_bytes(), None, &ring);
+        assert!(found.security.encrypted && !found.security.decrypted);
+        let shown = fluxmail_engine::parse::body(
+            fluxmail_proto::MessageId::new(1),
+            &found.entity.expect("the readable parts"),
+        );
+        assert_eq!(shown.text.as_deref().map(str::trim), Some("see attached"));
+        let names: Vec<_> = shown
+            .attachments
+            .iter()
+            .filter_map(|file| file.name.as_deref())
+            .collect();
+        assert_eq!(names, ["report.pdf.pgp", "invoice.pdf"]);
+    }
+}
+
+#[test]
+fn text_with_a_quoted_or_damaged_block_stays_readable() {
+    let bob = bob();
+    let sealed = protect_inline(None, &[&bob], TEXT).unwrap();
+    let (_, block) = split(&sealed);
+    let quoted: String = block.lines().map(|line| format!("> {line}\r\n")).collect();
+    let cut: String = block
+        .lines()
+        .enumerate()
+        .filter(|(index, _)| *index != 3)
+        .map(|(_, line)| format!("{line}\r\n"))
+        .collect();
+    let made_up = "-----BEGIN PGP MESSAGE-----\r\n\r\nAAAA\r\n-----END PGP MESSAGE-----\r\n";
+    for block in [quoted.as_str(), cut.as_str(), made_up] {
+        let message = text_entity(format!("My answer.\r\n\r\n{block}").as_bytes());
+        // Nothing found leaves the message as it came.
+        if let Some(found) = open(&message, None, &Ring::new().own(&bob)).unwrap() {
+            assert!(!found.security.decrypted, "{block}");
+            let (_, shown) = split(&found.entity.expect("the readable text"));
+            assert!(shown.contains("My answer."), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_cleartext_signature_covers_text_in_its_own_charset() {
+    use pgp::composed::{ArmorOptions, Deserializable, DetachedSignature};
+    let alice = alice();
+    let text = b"Gr\xfc\xdfe aus K\xf6ln";
+    let signature = protect_file(Some(&alice), &[], text).unwrap();
+    let signature = DetachedSignature::from_reader_single(std::io::Cursor::new(signature))
+        .unwrap()
+        .0
+        .to_armored_string(ArmorOptions::default())
+        .unwrap();
+    let mut message = b"Content-Type: text/plain; charset=iso-8859-1\r\n\
+        Content-Transfer-Encoding: 8bit\r\n\r\n\
+        -----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA512\r\n\r\n"
+        .to_vec();
+    message.extend_from_slice(text);
+    message.extend_from_slice(b"\r\n");
+    message.extend_from_slice(signature.as_bytes());
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let shown =
+        fluxmail_engine::parse::body(fluxmail_proto::MessageId::new(1), &found.entity.unwrap());
+    assert_eq!(
+        shown.text.as_deref().map(str::trim),
+        Some("Gr\u{fc}\u{df}e aus K\u{f6}ln")
+    );
+}
+
+#[test]
+fn a_signature_by_a_revoked_or_expired_subkey_is_not_trusted() {
+    use pgp::composed::{ArmorOptions, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::types::{Duration, KeyDetails, Password, Timestamp};
+
+    let created = Timestamp::from_secs(u32::try_from(NOW).unwrap());
+    let subkey = SubkeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_sign(true)
+        .created_at(created)
+        .build()
+        .unwrap();
+    // The primary key only certifies: the subkey signs.
+    let secret = SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(false)
+        .created_at(created)
+        .primary_user_id("Alice Example <alice@example.com>".to_owned())
+        .subkey(subkey)
+        .build()
+        .unwrap()
+        .generate(rand::rngs::OsRng)
+        .unwrap();
+    let armored = secret.to_armored_string(ArmorOptions::default()).unwrap();
+    let alice = stored(&import_one(armored.as_bytes(), None));
+    let signed_after = |days: i64| {
+        crypto_at(NOW + days * 86_400)
+            .protect(&Protect {
+                scheme: CryptoScheme::OpenPgp,
+                entity: &inner(),
+                sign: Some(&alice),
+                encrypt_to: &[],
+                hidden_to: &[],
+                inline: false,
+            })
+            .unwrap()
+    };
+
+    let public = secret.to_public_key();
+    let subkey = public.public_subkeys.first().unwrap();
+    let signer = &secret.primary_key;
+    let bind = |config: SignatureConfig| {
+        config
+            .sign_subkey_binding(signer, signer.public_key(), &Password::empty(), &subkey.key)
+            .unwrap()
+    };
+    let mut revocation =
+        SignatureConfig::from_key(rand::rngs::OsRng, signer, SignatureType::SubkeyRevocation)
+            .unwrap();
+    revocation.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(created)).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint())).unwrap(),
+    ];
+    let mut dated = subkey
+        .signatures
+        .first()
+        .and_then(pgp::packet::Signature::config)
+        .unwrap()
+        .clone();
+    dated.hashed_subpackets.push(
+        Subpacket::regular(SubpacketData::KeyExpirationTime(Duration::from_secs(
+            86_400,
+        )))
+        .unwrap(),
+    );
+    let (revoked, dated) = (bind(revocation), bind(dated));
+
+    // The subkey ends a day after it was made. Mail signed before that stays
+    // valid; a revocation takes it back.
+    for (more, signed, read, expected) in [
+        (None, 0, 2, SignatureStatus::Valid),
+        (Some(&revoked), 0, 0, SignatureStatus::Untrusted),
+        (Some(&dated), 0, 0, SignatureStatus::Valid),
+        (Some(&dated), 0, 2, SignatureStatus::Valid),
+        (Some(&dated), 2, 3, SignatureStatus::Untrusted),
+    ] {
+        let mut copy = public.clone();
+        copy.public_subkeys[0].signatures.extend(more.cloned());
+        let copy = copy.to_armored_string(ArmorOptions::default()).unwrap();
+        let ring = Ring::new().held(&import_one(copy.as_bytes(), None));
+        let found = crypto_at(NOW + read * 86_400)
+            .unprotect(&signed_after(signed), Some("alice@example.com"), &ring)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            signature_of(&found).status,
+            expected,
+            "{more:?} {signed} {read}"
+        );
+    }
+}
+
+#[test]
 fn an_attachment_that_is_no_encrypted_message_is_left_alone() {
     let message = with_attachment("OpenPGP_key.asc", b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n");
     assert!(open(&message, None, &Ring::new()).unwrap().is_none());

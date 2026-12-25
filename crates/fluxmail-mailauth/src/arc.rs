@@ -11,6 +11,7 @@ use crate::canon::{self, Canonicalization, Header, Message};
 use crate::dkim::{
     Algorithm, Keys, Kind, Refusal, Signature, check_key, decode, dns_name, get, number, tags,
 };
+use crate::received::Times;
 
 /// RFC 8617 §4.2.1: instances run from 1 to 50.
 const MAX_INSTANCES: u32 = 50;
@@ -27,7 +28,7 @@ struct Set {
     seal: Option<usize>,
 }
 
-pub(crate) fn validate(message: &Message<'_>, now: u64, keys: &mut Keys<'_>) -> ArcResult {
+pub(crate) fn validate(message: &Message<'_>, times: Times, keys: &mut Keys<'_>) -> ArcResult {
     let mut sets: BTreeMap<u32, Set> = BTreeMap::new();
     let mut duplicate = false;
     for (index, field) in message.headers.iter().enumerate() {
@@ -130,7 +131,7 @@ pub(crate) fn validate(message: &Message<'_>, now: u64, keys: &mut Keys<'_>) -> 
             "the newest ARC set has no message signature",
         );
     };
-    if let Err(refusal) = check_message_signature(message, index, field, now, keys) {
+    if let Err(refusal) = check_message_signature(message, index, field, times, keys) {
         return refused(count, instance, refusal, sealers);
     }
     ArcResult {
@@ -269,11 +270,11 @@ fn check_message_signature(
     message: &Message<'_>,
     index: usize,
     field: &Header<'_>,
-    now: u64,
+    times: Times,
     keys: &mut Keys<'_>,
 ) -> Result<(), Refusal> {
     let signature = Signature::parse(field, Kind::ArcMessage)?;
-    if let Some(refusal) = signature.out_of_time(now) {
+    if let Some(refusal) = signature.out_of_time(times) {
         return Err(refusal);
     }
     match canon::body_hash(message.body, signature.body_canon, signature.length) {

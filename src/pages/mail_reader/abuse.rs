@@ -5,17 +5,23 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
+    mail_security::clean_invisible_text,
     store::{Message, Store},
-    ui::{self, Variant},
+    ui::{self, ButtonSize, Variant},
 };
 
 /// The report's form. It stays open until the report is queued, so a refusal
 /// can be answered here, and asks before it drops something typed. `close`
 /// may run once the message is left: the report is sent all the same.
+///
+/// The address the message names for complaints is filled in once the message
+/// is not `doubtful`. Until then the person must take it over or type
+/// another: whoever sent the message chose that address.
 pub(super) fn abuse_dialog(
     store: Store,
     id: MessageId,
     initial: AbuseKind,
+    doubtful: Memo<bool>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let kind = signal(initial);
@@ -26,12 +32,34 @@ pub(super) fn abuse_dialog(
     let busy = move || sending.get();
     let owner = Owner::current();
     let asking = stored(false);
+    let contact = resource(
+        move || Some(id),
+        move |id, _| async move { store.abuse_contact(id).await },
+    );
+    let named = computed(move || contact.with(|contact| contact.cloned().flatten()));
+    effect(move || {
+        if !doubtful.get()
+            && let Some(named) = named.get()
+            && address.with_untracked(String::is_empty)
+        {
+            address.set(named);
+        }
+    });
+    // The field holds the address named, and nothing speaks against it.
+    let vouched = computed(move || {
+        !doubtful.get()
+            && named.with(|named| address.with(|address| named.as_deref() == Some(address.trim())))
+    });
     let dismiss = move || {
         if sending.get_untracked() {
             return;
         }
-        let typed = |field: Signal<String>| field.with_untracked(|text| !text.trim().is_empty());
-        if !typed(address) && !typed(comment) {
+        let addressed = address.with_untracked(|text| {
+            let text = text.trim();
+            !text.is_empty()
+                && named.with_untracked(|named| named.as_deref().is_none_or(|named| named != text))
+        });
+        if !addressed && comment.with_untracked(|text| text.trim().is_empty()) {
             close();
             return;
         }
@@ -60,16 +88,18 @@ pub(super) fn abuse_dialog(
             return;
         }
         let typed = address.with_untracked(|address| address.trim().to_owned());
-        let to = match (!typed.is_empty()).then(|| EmailAddress::parse(&typed)) {
-            Some(Err(error)) => {
+        if typed.is_empty() {
+            failure.set(Some(Message::Label("mail.reader.abuse.no_address")));
+            return;
+        }
+        let to = match EmailAddress::parse(&typed) {
+            Ok(address) => address,
+            Err(error) => {
                 failure.set(Some(Message::Address(error)));
                 return;
             }
-            Some(Ok(address)) => Some(address),
-            None => None,
         };
         let note = comment.with_untracked(|comment| comment.trim().to_owned());
-        let named = to.is_some();
         batch(|| {
             sending.set(true);
             failure.set(None);
@@ -79,7 +109,7 @@ pub(super) fn abuse_dialog(
                 .report_abuse(
                     id,
                     kind.get_untracked(),
-                    to,
+                    Some(to),
                     (!note.is_empty()).then_some(note),
                 )
                 .await;
@@ -90,10 +120,6 @@ pub(super) fn abuse_dialog(
                         .notifications()
                         .done(nsh_core::t!("mail.reader.abuse.sent"));
                     close();
-                }
-                // Without an address, the message had to name one.
-                Err(Message::Invalid(_)) if !named => {
-                    failure.try_set(Some(Message::Label("mail.reader.abuse.no_address")));
                 }
                 Err(error) => {
                     failure.try_set(Some(error));
@@ -164,13 +190,52 @@ pub(super) fn abuse_dialog(
                                     .child(
                                         ui::text_field("mail.reader.abuse.to", address)
                                             .email()
-                                            .optional()
                                             .placeholder("mail.reader.abuse.to_example")
                                             .disabled(busy)
                                             .on_edit(move || failure.set(None))
                                             .on_submit(submit),
                                     )
-                                    .child(ui::note(tr("mail.reader.abuse.to_hint"))),
+                                    .child(dynamic(move || {
+                                        let Some(named) = named.get() else {
+                                            return Some(
+                                                ui::note(tr("mail.reader.abuse.to_hint"))
+                                                    .into_element(),
+                                            );
+                                        };
+                                        if vouched.get() {
+                                            return Some(
+                                                ui::note(tr("mail.reader.abuse.to_named"))
+                                                    .into_element(),
+                                            );
+                                        }
+                                        let shown = clean_invisible_text(&named);
+                                        Some(
+                                            view()
+                                                .gap_1()
+                                                .child(ui::note(move || {
+                                                    nsh_core::t!(
+                                                        "mail.reader.abuse.to_doubtful",
+                                                        address = shown.clone()
+                                                    )
+                                                }))
+                                                .child(
+                                                    ui::sized_button(
+                                                        Variant::Outline,
+                                                        ButtonSize::Sm,
+                                                        tr("mail.reader.abuse.use_named"),
+                                                    )
+                                                    .self_start()
+                                                    .disabled(busy)
+                                                    .on_press(move || {
+                                                        batch(|| {
+                                                            address.set(named.clone());
+                                                            failure.set(None);
+                                                        });
+                                                    }),
+                                                )
+                                                .into_element(),
+                                        )
+                                    })),
                             )
                             .child(
                                 ui::text_field("mail.reader.abuse.comment", comment)

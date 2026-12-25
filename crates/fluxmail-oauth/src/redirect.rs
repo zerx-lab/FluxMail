@@ -18,12 +18,14 @@ pub(crate) fn encode(text: &str) -> String {
     utf8_percent_encode(text, COMPONENT).to_string()
 }
 
-/// `base` followed by `?` and the encoded `params`.
+/// `base` with the encoded `params` as its query, after the one it has
+/// already (RFC 6749 §3.1 has it retained).
 pub(crate) fn with_query(base: &str, params: &[(&str, &str)]) -> String {
+    let queried = base.contains('?');
     let mut url = String::with_capacity(base.len() + 256);
     url.push_str(base);
     for (index, (key, value)) in params.iter().enumerate() {
-        url.push(if index == 0 { '?' } else { '&' });
+        url.push(if index == 0 && !queried { '?' } else { '&' });
         url.push_str(&encode(key));
         url.push('=');
         url.push_str(&encode(value));

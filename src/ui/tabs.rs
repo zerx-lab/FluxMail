@@ -17,6 +17,7 @@ use super::{
     menu::context_menu,
     motion::settle,
     pane::{count_badge, sidebar_layout, unread_value},
+    theme::primary_hover,
     tokens::{
         GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop,
         touch_slop_across,
@@ -332,7 +333,7 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || match (active(), desktop) {
                             (true, true) => theme().foreground,
-                            (true, false) => theme().primary,
+                            (true, false) => primary_hover(),
                             (false, _) => theme().muted_foreground,
                         }),
                 )
@@ -347,7 +348,7 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                                 .tabular_nums()
                                 .text_color(move || {
                                     if active() && !desktop {
-                                        theme().primary
+                                        primary_hover()
                                     } else {
                                         theme().muted_foreground
                                     }

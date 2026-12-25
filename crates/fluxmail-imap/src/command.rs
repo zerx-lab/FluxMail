@@ -12,7 +12,12 @@ use crate::error::protocol;
 /// The longest uid set one command carries. Servers must take command
 /// lines of 8000 bytes (RFC 7162 section 4); the rest of the line is the
 /// tag and the command, under 100.
-const MAX_SET_BYTES: usize = 7_000;
+pub(crate) const MAX_SET_BYTES: usize = 7_000;
+
+/// The most uids taken out of one answer: as many as the longest line can
+/// list one by one. A range names billions in a few bytes, so without a
+/// limit a short answer could take all memory.
+const MAX_UIDS: u64 = 8 * 1024 * 1024;
 
 /// One command, in the pieces the client sends: the text up to a literal,
 /// the literal, the text after it. It holds secrets (`LOGIN`), so it has
@@ -206,11 +211,23 @@ pub(crate) fn uid_sets(uids: &[Uid]) -> Vec<String> {
 }
 
 /// The uids of `ranges`, ascending ranges in any order, as a sorted list.
-pub(crate) fn expand(ranges: &[RangeInclusive<Uid>]) -> Vec<Uid> {
+/// Ranges that name more than a server could hold in a mailbox and list are
+/// refused.
+pub(crate) fn expand(ranges: &[RangeInclusive<Uid>]) -> Result<Vec<Uid>, RemoteError> {
+    let named = ranges
+        .iter()
+        .filter(|range| !range.is_empty())
+        .map(|range| u64::from(range.end().saturating_sub(*range.start())).saturating_add(1))
+        .fold(0, u64::saturating_add);
+    if named > MAX_UIDS {
+        return Err(protocol(format!(
+            "the server's answer names {named} messages, more than a mailbox can hold"
+        )));
+    }
     let mut uids: Vec<Uid> = ranges.iter().flat_map(Clone::clone).collect();
     uids.sort_unstable();
     uids.dedup();
-    uids
+    Ok(uids)
 }
 
 /// The `count` highest uids of `ranges` (ascending, disjoint), ascending,
@@ -229,11 +246,17 @@ pub(crate) fn top_uids(ranges: &[RangeInclusive<Uid>], count: usize) -> Vec<Uid>
 }
 
 /// The `(from, to)` pairs of a `COPYUID` code: the nth uid of `from` went
-/// to the nth uid of `to`.
-pub(crate) fn pairs(from: &[RangeInclusive<Uid>], to: &[RangeInclusive<Uid>]) -> Vec<(Uid, Uid)> {
+/// to the nth uid of `to`. At most `most`, the messages that were sent: the
+/// ranges can name far more.
+pub(crate) fn pairs(
+    from: &[RangeInclusive<Uid>],
+    to: &[RangeInclusive<Uid>],
+    most: usize,
+) -> Vec<(Uid, Uid)> {
     from.iter()
         .flat_map(Clone::clone)
         .zip(to.iter().flat_map(Clone::clone))
+        .take(most)
         .collect()
 }
 
@@ -280,10 +303,10 @@ mod tests {
     #[test]
     fn copy_uid_pairs_follow_the_order_of_both_sets() {
         assert_eq!(
-            pairs(&[304..=304, 319..=320], &[3956..=3956, 3957..=3958]),
+            pairs(&[304..=304, 319..=320], &[3956..=3956, 3957..=3958], 3),
             [(304, 3956), (319, 3957), (320, 3958)]
         );
-        assert_eq!(expand(&[5..=6, 1..=2, 2..=3]), [1, 2, 3, 5, 6]);
+        assert_eq!(expand(&[5..=6, 1..=2, 2..=3]).unwrap(), [1, 2, 3, 5, 6]);
     }
 
     #[test]

@@ -25,6 +25,12 @@ pub(crate) trait Person {
     /// Has them enter `code` at the provider's page, on any device.
     fn enter_code(&mut self, code: &str, url: &str) -> Result<(), Failure>;
     fn secret(&mut self, wanted: &Wanted<'_>) -> Result<String, Failure>;
+    /// The engine's next event while they are at the provider's page; `None`
+    /// once the engine is gone. Fails when the setup is called off: the
+    /// engine announces nothing about a sign-in that was canceled.
+    fn event(&mut self, events: &mut Events) -> Result<Option<Event>, Failure> {
+        Ok(events.next_blocking())
+    }
 }
 
 /// What a secret is needed for.
@@ -397,7 +403,8 @@ pub(crate) fn guidance(settings: &ServerSettings) -> Option<Guidance> {
     }
 }
 
-/// Sets the account up and says so; undoes everything when that fails.
+/// Sets the account up and says so; undoes everything when that fails, unless
+/// another session has set the account up by then.
 pub(crate) fn add(
     client: &Client,
     add: &Add,
@@ -445,13 +452,26 @@ pub(crate) fn add(
             break;
         }
     }
-    for undo in [
-        Change::CancelAuthorization { account: id },
-        Change::RemoveAccount { id },
-    ] {
-        if let Err(failure) = client.execute(undo) {
-            log::warn!("cannot undo the setup of {address}: {failure}");
+    // The engine is shared: an account without servers is everybody's to
+    // finish, and one that was finished is no longer this setup's to undo.
+    match accounts(client).map(|known| named(known, address.as_str())) {
+        Ok(Some(account)) if account.settings.is_some() => {
+            return Ok(format!(
+                "{address} is set up: another session finished it meanwhile."
+            ));
         }
+        Ok(Some(account)) if account.id == id => {
+            for undo in [
+                Change::CancelAuthorization { account: id },
+                Change::RemoveAccount { id },
+            ] {
+                if let Err(failure) = client.execute(undo) {
+                    log::warn!("cannot undo the setup of {address}: {failure}");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(failure) => log::warn!("cannot undo the setup of {address}: {failure}"),
     }
     let hint = if candidates
         .iter()
@@ -586,7 +606,18 @@ fn authorize(
             settings,
         }
     })?;
-    while let Some(event) = events.next_blocking() {
+    loop {
+        let event = match person.event(events) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Err(unavailable("the mail engine stopped during the sign-in")),
+            Err(called_off) => {
+                // It may have begun after whoever called it off canceled it.
+                if let Err(failure) = client.execute(Change::CancelAuthorization { account }) {
+                    log::warn!("cannot cancel the sign-in of {}: {failure}", login.address);
+                }
+                return Err(called_off);
+            }
+        };
         match event {
             Event::AuthorizationRequested {
                 account: id, url, ..
@@ -605,5 +636,4 @@ fn authorize(
             _ => {}
         }
     }
-    Err(unavailable("the mail engine stopped during the sign-in"))
 }

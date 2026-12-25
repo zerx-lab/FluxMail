@@ -30,9 +30,10 @@ use crate::{
     InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
     MailboxStatus, MailboxUpdate, MailboxesReplaced, MaildropRename, MessageLocation, MessageRef,
     MessageText, NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind,
-    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord,
-    Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork,
-    StoredSmimeTrust, ThreadLinks, TokenCounts, Uid, accepted, contact_search_text, undelivered,
+    OutboxEntry, OutboxPhase, QueueImport, QueuedOp, Relocated, Relocation, SenderLogoRecord,
+    SiteIconRecord, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox,
+    StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, Uid, accepted, contact_search_text,
+    partial, undelivered,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
@@ -186,6 +187,7 @@ struct Parked {
     sender: String,
     date: i64,
     snoozed_until: Option<i64>,
+    returned_at: Option<i64>,
     tags: Vec<TagId>,
     reminder: Option<ReplyReminder>,
 }
@@ -228,6 +230,8 @@ struct StoredMessage {
     pending: bool,
     /// When the message reached its mailbox (`NewMessage::saved`).
     saved: Option<i64>,
+    /// When the server received it (`NewMessage::arrived`).
+    arrived: Option<i64>,
     raw: Option<Vec<u8>>,
     text: Option<String>,
     /// The names and the media types of its files, once its body was read.
@@ -522,6 +526,7 @@ impl StorageData {
                 total: 0,
                 unread: 0,
                 size: None,
+                has_older: false,
                 subscribed: record.subscribed,
                 selectable: record.selectable,
                 color: None,
@@ -534,7 +539,6 @@ impl StorageData {
             uid_validity,
             status: None,
             sync_state: None,
-            has_older: false,
             history_from: None,
         };
         self.mailboxes.push(stored.clone());
@@ -684,6 +688,26 @@ impl StorageData {
                     changed.insert(message.summary.id);
                 }
             }
+        }
+    }
+
+    /// Gives `holder` the times the message `id` reached the mailbox and came
+    /// back from a snooze, where they are the later ones.
+    fn arrived(&mut self, holder: MessageId, id: MessageId) {
+        let Some((saved, returned)) = self
+            .location(id)
+            .map(|(message, _)| (message.saved, message.summary.returned_at))
+        else {
+            return;
+        };
+        for message in &mut self.messages {
+            if message.summary.id != holder {
+                continue;
+            }
+            if saved > Some(message.saved.unwrap_or(message.summary.date)) {
+                message.saved = saved;
+            }
+            message.summary.returned_at = message.summary.returned_at.max(returned);
         }
     }
 
@@ -1820,10 +1844,10 @@ impl Storage for MemoryStorage {
         let Some(mailbox) = data.mailbox_mut(id) else {
             return Ok(false);
         };
-        if mailbox.has_older == has_older {
+        if mailbox.mailbox.has_older == has_older {
             return Ok(false);
         }
-        mailbox.has_older = has_older;
+        mailbox.mailbox.has_older = has_older;
         data.writes += 1;
         Ok(true)
     }
@@ -2054,6 +2078,31 @@ impl Storage for MemoryStorage {
             .and_then(|message| message.remote_id.clone()))
     }
 
+    fn import_messages(
+        &mut self,
+        mailbox: MailboxId,
+        messages: Vec<NewMessage>,
+        texts: Vec<MessageText>,
+        queue: Option<QueueImport>,
+    ) -> Result<Inserted, StorageError> {
+        let mut inserted = self.insert_messages(mailbox, messages)?;
+        for (summary, text) in inserted.added.iter_mut().zip(&texts) {
+            if let Some(updated) = self.set_message_text(summary.id, text)? {
+                *summary = updated;
+            }
+        }
+        if let Some(queue) = queue {
+            let ids: Vec<MessageId> = inserted.added.iter().map(|summary| summary.id).collect();
+            let queued = queue(&ids)
+                .and_then(|op| self.enqueue_op(op.account, op.kind, op.payload, op.queued_at));
+            if let Err(error) = queued {
+                locked(&self.0).drop_messages(&ids);
+                return Err(error);
+            }
+        }
+        Ok(inserted)
+    }
+
     fn insert_arrivals(
         &mut self,
         mailbox: MailboxId,
@@ -2111,6 +2160,7 @@ impl Storage for MemoryStorage {
                 focused: new.focused,
                 preview: new.preview,
                 snoozed_until: None,
+                returned_at: None,
                 priority: new.priority,
                 sensitivity: new.sensitivity,
                 list_id: new.list_id,
@@ -2138,6 +2188,7 @@ impl Storage for MemoryStorage {
                 edits: FlagEdits::default(),
                 pending: new.pending,
                 saved: new.saved,
+                arrived: new.arrived,
                 raw: new.raw,
                 text: None,
                 files: None,
@@ -2426,6 +2477,42 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(found)
+    }
+
+    fn end_snoozes(
+        &mut self,
+        ids: &[MessageId],
+        at: i64,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut found = Vec::with_capacity(ids.len());
+        let mut written = false;
+        for &id in ids {
+            let Some((message, clock)) = data.message_and_clock(id) else {
+                continue;
+            };
+            if message.summary.snoozed_until.is_some() {
+                clock.changed();
+                message.summary.snoozed_until = None;
+                message.summary.returned_at = Some(at);
+                written = true;
+            }
+            found.push(message.summary.clone());
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(found)
+    }
+
+    fn set_saved(&mut self, ids: &[MessageId], at: Option<i64>) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        for message in &mut data.messages {
+            if ids.contains(&message.summary.id) {
+                message.saved = at;
+            }
+        }
+        Ok(())
     }
 
     fn snoozed_until(&self, now: i64) -> Result<Vec<MessageId>, StorageError> {
@@ -2980,6 +3067,8 @@ impl Storage for MemoryStorage {
                 keywords: message.summary.keywords.clone(),
                 edits: message.edits.clone(),
                 has_attachments: message.summary.has_attachments,
+                saved: message.saved,
+                arrived: message.arrived,
             }))
     }
 
@@ -3101,6 +3190,7 @@ impl Storage for MemoryStorage {
                 edits: FlagEdits::default(),
                 pending,
                 saved: source.saved,
+                arrived: source.arrived,
                 raw: source.raw.clone(),
                 text: source.text.clone(),
                 files: source.files.clone(),
@@ -3117,6 +3207,7 @@ impl Storage for MemoryStorage {
             copy.token = copy.generation;
             data.last_message += 1;
             copy.summary.snoozed_until = None;
+            copy.summary.returned_at = None;
             copy.summary.pinned = false;
             copy.summary.set_aside = false;
             copy.summary.screening = Screening::Clear;
@@ -3169,7 +3260,10 @@ impl Storage for MemoryStorage {
                 });
             if gone || holder.is_some() {
                 match holder {
-                    Some(holder) => data.yield_to(id, holder, &mut marked),
+                    Some(holder) => {
+                        data.arrived(holder, id);
+                        data.yield_to(id, holder, &mut marked);
+                    }
                     None => data.drop_messages(&[id]),
                 }
                 done.dropped.push(id);
@@ -3607,81 +3701,87 @@ impl Storage for MemoryStorage {
             needle(criteria.attachment_type.as_ref()),
         );
         let keyword = criteria.keyword.as_deref();
+        let matches = |message: &StoredMessage| {
+            let summary = &message.summary;
+            let in_scope = match scope {
+                SearchScope::All => true,
+                SearchScope::Account(account) => summary.account == account,
+                SearchScope::Mailbox(mailbox) => summary.mailbox == mailbox,
+                SearchScope::Role(role) => data
+                    .mailbox(summary.mailbox)
+                    .is_some_and(|held| held.mailbox.role == role),
+            };
+            let sender = sender_text(summary.from.as_ref());
+            let recipients = people_text(
+                &summary
+                    .to
+                    .iter()
+                    .chain(&summary.cc)
+                    .chain(&message.bcc)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            let body_text = message.text.as_deref().unwrap_or_default();
+            let (names, types) = message
+                .files
+                .as_ref()
+                .map_or((&[][..], &[][..]), |(names, types)| (names, types));
+            in_scope
+                && file_name
+                    .as_ref()
+                    .is_none_or(|needle| names.iter().any(|name| holds(name, needle)))
+                && file_type
+                    .as_ref()
+                    .is_none_or(|needle| types.iter().any(|kind| holds(kind, needle)))
+                && text.as_ref().is_none_or(|needle| {
+                    holds(&summary.subject, needle)
+                        || holds(&sender, needle)
+                        || holds(&recipients, needle)
+                        || holds(body_text, needle)
+                })
+                && from.as_ref().is_none_or(|needle| holds(&sender, needle))
+                && to.as_ref().is_none_or(|needle| holds(&recipients, needle))
+                && subject
+                    .as_ref()
+                    .is_none_or(|needle| holds(&summary.subject, needle))
+                && body.as_ref().is_none_or(|needle| holds(body_text, needle))
+                && criteria.since.is_none_or(|since| summary.date >= since)
+                && criteria.before.is_none_or(|before| summary.date < before)
+                && criteria
+                    .saved_since
+                    .is_none_or(|since| message.saved.unwrap_or(summary.date) >= since)
+                && criteria
+                    .saved_before
+                    .is_none_or(|before| message.saved.unwrap_or(summary.date) < before)
+                && criteria
+                    .unread
+                    .is_none_or(|unread| summary.flags.seen != unread)
+                && criteria
+                    .flagged
+                    .is_none_or(|flagged| summary.flags.flagged == flagged)
+                && criteria
+                    .has_attachments
+                    .is_none_or(|wanted| summary.has_attachments == Some(wanted))
+                && keyword.is_none_or(|keyword| {
+                    summary
+                        .keywords
+                        .iter()
+                        .any(|held| held.eq_ignore_ascii_case(keyword))
+                })
+                && criteria.tag.is_none_or(|id| {
+                    data.tag_by_id(id)
+                        .is_some_and(|tag| data.carries_tag(message, tag))
+                })
+        };
+        let across = matches!(scope, SearchScope::All | SearchScope::Account(_));
         let mut found: Vec<&StoredMessage> = data
             .messages
             .iter()
             .filter(|message| {
                 let summary = &message.summary;
-                let in_scope = match scope {
-                    SearchScope::All => true,
-                    SearchScope::Account(account) => summary.account == account,
-                    SearchScope::Mailbox(mailbox) => summary.mailbox == mailbox,
-                    SearchScope::Role(role) => data
-                        .mailbox(summary.mailbox)
-                        .is_some_and(|held| held.mailbox.role == role),
-                };
-                let sender = sender_text(summary.from.as_ref());
-                let recipients = people_text(
-                    &summary
-                        .to
-                        .iter()
-                        .chain(&summary.cc)
-                        .chain(&message.bcc)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                );
-                let body_text = message.text.as_deref().unwrap_or_default();
-                let (names, types) = message
-                    .files
-                    .as_ref()
-                    .map_or((&[][..], &[][..]), |(names, types)| (names, types));
-                in_scope
-                    && after.is_none_or(|(date, id)| (summary.date, summary.id) < (date, id))
-                    && file_name
-                        .as_ref()
-                        .is_none_or(|needle| names.iter().any(|name| holds(name, needle)))
-                    && file_type
-                        .as_ref()
-                        .is_none_or(|needle| types.iter().any(|kind| holds(kind, needle)))
-                    && text.as_ref().is_none_or(|needle| {
-                        holds(&summary.subject, needle)
-                            || holds(&sender, needle)
-                            || holds(&recipients, needle)
-                            || holds(body_text, needle)
-                    })
-                    && from.as_ref().is_none_or(|needle| holds(&sender, needle))
-                    && to.as_ref().is_none_or(|needle| holds(&recipients, needle))
-                    && subject
-                        .as_ref()
-                        .is_none_or(|needle| holds(&summary.subject, needle))
-                    && body.as_ref().is_none_or(|needle| holds(body_text, needle))
-                    && criteria.since.is_none_or(|since| summary.date >= since)
-                    && criteria.before.is_none_or(|before| summary.date < before)
-                    && criteria
-                        .saved_since
-                        .is_none_or(|since| message.saved.unwrap_or(summary.date) >= since)
-                    && criteria
-                        .saved_before
-                        .is_none_or(|before| message.saved.unwrap_or(summary.date) < before)
-                    && criteria
-                        .unread
-                        .is_none_or(|unread| summary.flags.seen != unread)
-                    && criteria
-                        .flagged
-                        .is_none_or(|flagged| summary.flags.flagged == flagged)
-                    && criteria
-                        .has_attachments
-                        .is_none_or(|wanted| summary.has_attachments == Some(wanted))
-                    && keyword.is_none_or(|keyword| {
-                        summary
-                            .keywords
-                            .iter()
-                            .any(|held| held.eq_ignore_ascii_case(keyword))
-                    })
-                    && criteria.tag.is_none_or(|id| {
-                        data.tag_by_id(id)
-                            .is_some_and(|tag| data.carries_tag(message, tag))
-                    })
+                after.is_none_or(|(date, id)| (summary.date, summary.id) < (date, id))
+                    && matches(message)
+                    && (!across || data.listed_matching_copy(message, matches))
             })
             .collect();
         found.sort_by_key(|message| std::cmp::Reverse((message.summary.date, message.summary.id)));
@@ -4075,6 +4175,37 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn restore_junk_training(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        earlier: Option<&JunkTraining>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let StorageData {
+            messages,
+            junk: rows,
+            ..
+        } = &mut *data;
+        let Some(stored) = messages
+            .iter_mut()
+            .find(|stored| stored.summary.id == message)
+        else {
+            return Ok(false);
+        };
+        let Some(current) = stored.trained.take() else {
+            return Ok(false);
+        };
+        let row = rows.entry(account).or_default();
+        row.forget(&current);
+        if let Some(earlier) = earlier {
+            row.learn(earlier.junk, &earlier.tokens);
+        }
+        stored.trained = earlier.cloned();
+        data.writes += 1;
+        Ok(true)
+    }
+
     fn downloaded_uidls(&self, account: AccountId) -> Result<HashMap<String, i64>, StorageError> {
         Ok(locked(&self.0)
             .uidls
@@ -4168,6 +4299,7 @@ impl Storage for MemoryStorage {
                             .find(|reminder| reminder.message == summary.id)
                             .copied();
                         if summary.snoozed_until.is_none()
+                            && summary.returned_at.is_none()
                             && summary.tags.is_empty()
                             && reminder.is_none()
                         {
@@ -4182,6 +4314,7 @@ impl Storage for MemoryStorage {
                             sender: sender_of(summary),
                             date: summary.date,
                             snoozed_until: summary.snoozed_until,
+                            returned_at: summary.returned_at,
                             tags: summary.tags.clone(),
                             reminder,
                         });
@@ -4240,6 +4373,7 @@ impl Storage for MemoryStorage {
             let summary = &mut message.summary;
             changed.insert(summary.id);
             summary.snoozed_until = summary.snoozed_until.or(parked.snoozed_until);
+            summary.returned_at = summary.returned_at.or(parked.returned_at);
             summary.tags.extend(
                 parked
                     .tags
@@ -4644,7 +4778,8 @@ impl Storage for MemoryStorage {
                 state: OutboxState::Queued,
                 undo,
                 scheduled,
-                accepted: accepted(new.kind, &new.phase, &copies),
+                accepted: accepted(new.kind, &new.phase, &copies, false),
+                partial: false,
                 undelivered: undelivered(&copies, &OutboxState::Queued),
             },
             envelope: new.envelope,
@@ -4658,6 +4793,7 @@ impl Storage for MemoryStorage {
             copies,
             filing: None,
             uncertain: false,
+            reached: false,
         };
         data.outbox.push(OutboxRow {
             entry: entry.clone(),
@@ -4734,7 +4870,7 @@ impl Storage for MemoryStorage {
             }
         }
         entry.item.undelivered = undelivered(&entry.copies, &entry.item.state);
-        entry.item.accepted = accepted(entry.item.kind, &entry.phase, &entry.copies);
+        entry.item.accepted = accepted(entry.item.kind, &entry.phase, &entry.copies, entry.reached);
         let entry = entry.clone();
         data.writes += usize::from(changed);
         Ok(Some(entry))
@@ -4762,7 +4898,13 @@ impl Storage for MemoryStorage {
         if let Some(phase) = phase.filter(|phase| **phase != row.entry.phase) {
             row.entry.phase = phase.clone();
             (row.entry.item.undo, row.entry.item.scheduled) = phase.show(row.entry.schedule);
-            row.entry.item.accepted = accepted(row.entry.item.kind, phase, &row.entry.copies);
+            row.entry.item.accepted = accepted(
+                row.entry.item.kind,
+                phase,
+                &row.entry.copies,
+                row.entry.reached,
+            );
+            row.entry.item.partial = partial(phase, row.entry.reached);
             changed = true;
         }
         let entry = row.entry.clone();
@@ -4782,6 +4924,14 @@ impl Storage for MemoryStorage {
         let changed = row.entry.envelope.recipients != recipients;
         if changed {
             row.entry.envelope.recipients = recipients.to_vec();
+            row.entry.reached = true;
+            row.entry.item.accepted = accepted(
+                row.entry.item.kind,
+                &row.entry.phase,
+                &row.entry.copies,
+                true,
+            );
+            row.entry.item.partial = partial(&row.entry.phase, true);
         }
         let entry = row.entry.clone();
         data.writes += usize::from(changed);
@@ -6043,7 +6193,10 @@ impl Storage for MemoryStorage {
             .retention
             .iter()
             .filter(|policy| data.mailbox(policy.mailbox).is_some())
-            .copied()
+            .map(|policy| RetentionPolicy {
+                archive: policy.archive.filter(|id| data.mailbox(*id).is_some()),
+                ..*policy
+            })
             .collect();
         found.sort_by_key(|policy| policy.mailbox);
         Ok(found)

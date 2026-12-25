@@ -8,6 +8,7 @@ use nsh_core::{element::NavPage, prelude::*};
 
 use super::{
     button::{Variant, button},
+    layout::clear_sides,
     pane::system_header,
     phone::under_bars,
     rows::group_heading,
@@ -42,7 +43,7 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
     /// stack under it to pop.
     pub(crate) fn overlay(self, content: impl IntoElement) -> AnyElement {
         let Self { title, back } = self;
-        view()
+        clear_sides(view())
             .size_full()
             .bg(move || theme().background)
             .pt(move || safe_area().top)
@@ -58,7 +59,7 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
         // The system's own page color differs from the theme's (black under
         // iOS's dark appearance): the page paints the header's.
         system_header(page, || theme().background).child(
-            view()
+            clear_sides(view())
                 .flex_1()
                 .min_h(px(0.0))
                 .bg(move || theme().background)

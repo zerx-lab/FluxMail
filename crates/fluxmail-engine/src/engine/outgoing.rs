@@ -7,17 +7,17 @@ mod receipt;
 mod relay;
 
 use fluxmail_proto::{
-    Account, AccountId, AttachmentContent, ComposeId, Correspondent, DeliverBy, DeliverByMode,
-    Draft, DraftHeader, EmailAddress, Event, FailureKind, Identity, IdentityFields, IdentityId,
-    MailboxRole, MessageId, MessageSummary, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    Participant, ParticipantRole, ParticipationStatus, ServerSettings, SignaturePosition,
-    UnsubscribeError, UnsubscribeMethod,
+    Account, AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, DeliverBy,
+    DeliverByMode, Draft, DraftHeader, EmailAddress, Event, FailureKind, Identity, IdentityFields,
+    IdentityId, MailboxRole, MessageId, MessageSummary, OutboxId, OutboxItem, OutboxKind,
+    OutboxState, Participant, ParticipantRole, ParticipationStatus, ServerSettings,
+    SignaturePosition, UnsubscribeError, UnsubscribeMethod,
 };
 use mail_parser::html_to_text;
 
 use std::sync::Arc;
 
-use super::authentication::receiving_hosts;
+use super::authentication::{arrival, receiving_hosts};
 use super::dkim::dkim_sign;
 use super::{Engine, keys};
 use crate::compose::{self, Calendar, File, Outgoing, Reply};
@@ -26,11 +26,13 @@ use crate::invites;
 use crate::ops;
 use crate::shared::{Locked, Shared};
 use crate::{
-    CopyState, CryptoError, Error, NewCopy, NewOutbox, OutboxEntry, OutboxPhase, RemoteError,
-    RemoteErrorKind, Schedule, SecretSlot, Storage, SubmissionFeatures, parse,
+    Abandon, CopyState, CryptoError, Error, NewCopy, NewOutbox, OutboxCopy, OutboxEntry,
+    OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage, SubmissionFeatures,
+    parse,
 };
 
-pub(crate) use deliver::drain;
+use deliver::wake_at;
+pub(crate) use deliver::{drain, drain_ahead};
 
 const MDN_SENT: &str = "$MDNSent";
 
@@ -52,6 +54,67 @@ fn cancellation(phase: &OutboxPhase, working: bool) -> Cancellation {
         OutboxPhase::Ready | OutboxPhase::LocalHold { .. } => Cancellation::Undo,
         _ => Cancellation::Discard,
     }
+}
+
+/// Whether a submission of the entry was started and its outcome not
+/// recorded.
+fn unanswered(entry: &OutboxEntry) -> bool {
+    matches!(
+        entry.phase,
+        OutboxPhase::Submitting
+            | OutboxPhase::Staged {
+                submitting: true,
+                ..
+            }
+    ) || entry
+        .copies
+        .iter()
+        .any(|copy| copy.state == CopyState::Submitting)
+}
+
+/// Whether a server may have taken the message, or been asked to hold it,
+/// without the answer having arrived. Once no worker has the entry any more,
+/// it must not be called unsent: the person would write it again.
+fn answer_lost(entry: &OutboxEntry) -> bool {
+    !entry.item.accepted
+        && (unanswered(entry) || matches!(entry.phase, OutboxPhase::HoldSubmitting { .. }))
+}
+
+/// Whether someone may have the message although no server said so. While a
+/// worker has the entry, the answer is still awaited.
+fn unconfirmed(entry: &OutboxEntry) -> bool {
+    entry.uncertain || entry.item.state != OutboxState::Working && answer_lost(entry)
+}
+
+/// Whether the engine made the entry itself: it confirms a receipt, answers
+/// an invitation, leaves a list, follows a rule or the like. A person's own
+/// mail has the id of the composer it was written in.
+pub(super) fn made_by_engine(entry: &OutboxEntry) -> bool {
+    entry.item.compose == ComposeId(0) || entry.receipt_for.is_some() || entry.filing.is_some()
+}
+
+/// Refuses an entry that is not the person's to write again: one the engine
+/// made itself, one a server has or may have taken for someone, and one that
+/// can no longer be taken back.
+pub(super) fn check_editable(entry: &OutboxEntry) -> Result<(), Error> {
+    if made_by_engine(entry) {
+        return Err(Error::NotEditable(
+            "the message was made by the mail program, not written by a person",
+        ));
+    }
+    let working = entry.item.state == OutboxState::Working;
+    if entry.item.accepted
+        || matches!(
+            cancellation(&entry.phase, working),
+            Cancellation::Busy | Cancellation::Irreversible | Cancellation::RequestRemote
+        )
+    {
+        return Err(Error::OutboxBusy(entry.item.id));
+    }
+    if unconfirmed(entry) {
+        return Err(Error::OutboxUnconfirmed(entry.item.id));
+    }
+    Ok(())
 }
 
 /// What a message's list header lets the engine do to leave the list.
@@ -118,6 +181,20 @@ fn cannot_hide_recipients() -> Error {
             .to_owned(),
     )
     .into()
+}
+
+/// Where a message goes on that some recipients have and the others are not
+/// to get any more: as if the last group had been sent, to its Sent copy.
+fn settled(phase: &OutboxPhase) -> OutboxPhase {
+    match phase {
+        // Whether this copy was stored is not known: it is looked for first.
+        OutboxPhase::Staged {
+            copy: copy @ OutboxCopy::Imap { uid: None, .. },
+            ..
+        } => OutboxPhase::Appending(Some(copy.clone())),
+        OutboxPhase::Staged { copy, .. } => OutboxPhase::Filed(Some(copy.clone())),
+        _ => OutboxPhase::Submitted,
+    }
 }
 
 enum RetryPlan {
@@ -346,6 +423,26 @@ impl Engine {
         self.queue_draft(draft, replaces, OutboxKind::Send, None)
     }
 
+    /// Queues each of `drafts`, all of `account`, for sending, up to the
+    /// first that is refused. The outbox is announced and the worker woken
+    /// once for all that were queued.
+    pub(super) fn send_all(
+        &self,
+        account: AccountId,
+        drafts: impl IntoIterator<Item = Draft>,
+    ) -> Result<(), Error> {
+        let mut queued = false;
+        let result = drafts.into_iter().try_for_each(|draft| {
+            self.store_draft(draft, None, OutboxKind::Send, None, None)?;
+            queued = true;
+            Ok(())
+        });
+        if queued {
+            announce_queued(&self.shared, account)?;
+        }
+        result
+    }
+
     pub(super) fn send_with_undo(
         &self,
         draft: Draft,
@@ -378,7 +475,15 @@ impl Engine {
         draft: Draft,
         replaces: Option<MessageId>,
     ) -> Result<(), Error> {
-        self.queue_draft(draft, replaces, OutboxKind::SaveDraft, None)
+        // The message itself does not say how it is to be delivered.
+        let delivery = compose::Delivery {
+            dsn: draft.dsn.clone(),
+            require_tls: draft.require_tls,
+            deliver_by: draft.deliver_by,
+        }
+        .header()
+        .map_err(crate::StorageError::backend)?;
+        self.queue_with_header(draft, replaces, OutboxKind::SaveDraft, None, delivery)
     }
 
     /// Queues `draft` for sending with `header` added to its header fields:
@@ -410,6 +515,20 @@ impl Engine {
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
     ) -> Result<(), Error> {
+        let account = draft.account;
+        self.store_draft(draft, replaces, kind, hold, engine_header)?;
+        announce_queued(&self.shared, account)
+    }
+
+    /// Puts `draft` in the outbox; [`announce_queued`] has to follow.
+    fn store_draft(
+        &self,
+        draft: Draft,
+        replaces: Option<MessageId>,
+        kind: OutboxKind,
+        hold: Option<Hold>,
+        engine_header: Option<DraftHeader>,
+    ) -> Result<(), Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
             .shared
@@ -433,7 +552,19 @@ impl Engine {
                     references: links.references,
                 })
             } else {
-                None
+                // A saved answer stays one when the message it answers is
+                // not held here.
+                let links = match replaces {
+                    Some(id) => storage.message_links(id)?,
+                    None => None,
+                };
+                links.and_then(|links| {
+                    Some(Reply {
+                        message_id: links.in_reply_to.into_iter().next()?,
+                        in_reply_to: Vec::new(),
+                        references: links.references,
+                    })
+                })
             };
             if let Some(id) = draft.forward_of
                 && storage.message_location(id)?.is_none()
@@ -457,9 +588,18 @@ impl Engine {
             let bytes = match file.content {
                 AttachmentContent::Bytes(bytes) => bytes,
                 AttachmentContent::Part { message, part } => {
-                    self.attachment(message, part, None)?
+                    self.attachment(message, part, None, &Abandon::default())?
                 }
-                AttachmentContent::Message(message) => self.message_source(message)?.raw,
+                // Whom the original was copied to blindly is not for the
+                // recipients of this one.
+                AttachmentContent::Message(message) => {
+                    let source = self.message_source(message)?.raw;
+                    let stripped = match compose::without_blind(&source.0) {
+                        std::borrow::Cow::Owned(raw) => Some(raw),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    };
+                    stripped.map_or(source, Bytes)
+                }
             };
             attachments.push((file.name, file.mime_type, file.content_id, bytes));
         }
@@ -615,7 +755,7 @@ impl Engine {
                 .collect();
             envelope.stored_parts = compose::stored_parts(&raw, &files);
         }
-        enqueue_copies(
+        store_copies(
             &self.shared,
             NewOutbox {
                 compose: draft.compose,
@@ -623,8 +763,12 @@ impl Engine {
                 kind,
                 phase: match hold {
                     None => OutboxPhase::Ready,
+                    // From now: preparing the message took its time too.
                     Some(Hold::Undo(seconds)) => OutboxPhase::UndoWindow {
-                        until: date.saturating_add(i64::from(seconds)),
+                        until: wake_at(
+                            self.shared.clock.now(),
+                            std::time::Duration::from_secs(u64::from(seconds)),
+                        ),
                     },
                     Some(Hold::Until(schedule)) => OutboxPhase::UndoWindow { until: schedule.at },
                 },
@@ -667,19 +811,46 @@ impl Engine {
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        self.cancel_entry(&mut storage, entry)
+    }
+
+    /// Cancels a send whose message is to be written again: nobody may have
+    /// it, or they would get two.
+    pub(super) fn take_back_outgoing(&self, id: OutboxId) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        if entry.item.accepted {
+            return Err(Error::OutboxBusy(id));
+        }
+        if unconfirmed(&entry) {
+            return Err(Error::OutboxUnconfirmed(id));
+        }
+        self.cancel_entry(&mut storage, entry)
+    }
+
+    fn cancel_entry(&self, storage: &mut Locked<'_>, entry: OutboxEntry) -> Result<(), Error> {
+        let id = entry.item.id;
         let copies =
             |wanted: fn(&CopyState) -> bool| entry.copies.iter().any(|copy| wanted(&copy.state));
         let undecided =
             copies(|state| !matches!(state, CopyState::Delivered | CopyState::Discarded));
-        // Someone has the message: only the copies still to go can be given
-        // up, and the worker finishes the rest.
-        let finishes = entry.item.accepted
-            && match entry.phase {
-                OutboxPhase::Filed(_) | OutboxPhase::FiledReplacing(_) => undecided,
-                OutboxPhase::Ready | OutboxPhase::LocalHold { .. } => true,
-                _ => false,
-            };
-        match cancellation(&entry.phase, entry.item.state == OutboxState::Working) {
+        // Some recipients have the message, and the others are given up.
+        let partial = entry.item.partial;
+        let working = entry.item.state == OutboxState::Working;
+        // Someone has the message: only the recipients and copies still to go
+        // can be given up, and the worker finishes the rest.
+        let finishes = partial
+            || entry.item.accepted
+                && match entry.phase {
+                    OutboxPhase::Filed(_) | OutboxPhase::FiledReplacing(_) => undecided,
+                    OutboxPhase::Ready | OutboxPhase::LocalHold { .. } => true,
+                    _ => false,
+                };
+        match cancellation(&entry.phase, working) {
+            // The worker would send to the others from the state it read.
+            Cancellation::Undo if partial && working => {
+                Err(invalid("the outbox entry is being worked on"))
+            }
             Cancellation::Irreversible => Err(invalid(
                 "the server holds this message and cannot give it back",
             )),
@@ -690,7 +861,7 @@ impl Engine {
                     *cancel = true;
                 }
                 storage.set_outbox_progress(id, None, Some(&phase))?;
-                self.shared.wake(entry.item.account);
+                self.shared.wake_outbox(entry.item.account);
                 Ok(())
             }
             Cancellation::Undo | Cancellation::Discard if finishes => {
@@ -699,40 +870,65 @@ impl Engine {
                         storage.set_outbox_copy(id, &copy.recipient, &CopyState::Discarded)?;
                     }
                 }
-                storage.set_outbox_state(id, &OutboxState::Queued)?;
-                announce_outbox(&storage)?;
-                self.shared.wake(entry.item.account);
+                let phase = partial.then(|| settled(&entry.phase));
+                storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
+                announce_outbox(storage)?;
+                self.shared.wake_outbox(entry.item.account);
                 Ok(())
             }
             // A copy whose answer was lost may have arrived: the send cannot
             // be called undone.
             Cancellation::Undo if !copies(|state| *state == CopyState::Submitting) => {
-                finish_cancel(&mut storage, &entry)
+                finish_cancel(storage, &entry)
             }
             Cancellation::Undo | Cancellation::Discard => {
-                give_up_filing(&mut storage, &entry)?;
-                reopen_receipt(&mut storage, &entry)?;
+                give_up_filing(storage, &entry)?;
+                reopen_receipt(storage, &entry)?;
                 storage.delete_outbox(id)?;
-                announce_outbox(&storage)
+                announce_outbox(storage)
             }
         }
+    }
+
+    /// Lets every send in an undo window on this device go out now.
+    pub(super) fn end_undo_windows(&self) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let now = self.shared.clock.now();
+        let mut accounts = Vec::new();
+        for entry in storage.outbox(None)? {
+            if entry.schedule.is_some() {
+                continue;
+            }
+            let phase = match entry.phase {
+                OutboxPhase::UndoWindow { until } if until > now => {
+                    OutboxPhase::UndoWindow { until: now }
+                }
+                OutboxPhase::LocalHold { until, limited: 0 } if until > now => {
+                    OutboxPhase::LocalHold {
+                        until: now,
+                        limited: 0,
+                    }
+                }
+                _ => continue,
+            };
+            storage.set_outbox_progress(entry.item.id, None, Some(&phase))?;
+            accounts.push(entry.item.account);
+        }
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        announce_outbox(&storage)?;
+        for account in accounts {
+            self.shared.wake_outbox(account);
+        }
+        Ok(())
     }
 
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
         // The retry gives up the checkpoint that tells so.
-        let unanswered = matches!(
-            entry.phase,
-            OutboxPhase::Submitting
-                | OutboxPhase::Staged {
-                    submitting: true,
-                    ..
-                }
-        ) || entry
-            .copies
-            .iter()
-            .any(|copy| copy.state == CopyState::Submitting);
+        let unanswered = unanswered(&entry);
         let phase = match retry_plan(
             entry.phase,
             entry.schedule.map(|schedule| schedule.at),
@@ -759,7 +955,7 @@ impl Engine {
         }
         storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
         announce_outbox(&storage)?;
-        self.shared.wake(entry.item.account);
+        self.shared.wake_outbox(entry.item.account);
         Ok(())
     }
 
@@ -871,9 +1067,10 @@ impl Engine {
         let click = unsub.advertised_one_click && url.is_some();
         let verification = if click {
             let receiving = receiving_hosts(&self.message_account(message)?);
+            let arrived_at = arrival(&self.shared, message)?;
             self.shared
                 .list_verifier
-                .permits_one_click(raw, &receiving)
+                .permits_one_click(raw, &receiving, arrived_at)
                 .map_err(|_| UnsubscribeError::Verification)
         } else {
             Ok(false)
@@ -1012,12 +1209,23 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
-    enqueue_copies(shared, new, Vec::new())
+    let account = new.account;
+    let id = store_copies(shared, new, Vec::new())?;
+    announce_queued(shared, account)?;
+    Ok(id)
 }
 
-/// As [`enqueue_entry`], with the copies of the recipients the others must
-/// not learn of. They are signed and limited in size as the message is.
-fn enqueue_copies(
+/// Tells what the outbox holds now, and has the account's worker see to it.
+fn announce_queued(shared: &Arc<Shared>, account: AccountId) -> Result<(), Error> {
+    announce_outbox(&shared.lock()?)?;
+    shared.wake_outbox(account);
+    Ok(())
+}
+
+/// The part of [`enqueue_entry`] before [`announce_queued`], with the copies
+/// of the recipients the others must not learn of. They are signed and
+/// limited in size as the message is.
+fn store_copies(
     shared: &Arc<Shared>,
     mut new: NewOutbox,
     mut copies: Vec<NewCopy>,
@@ -1052,6 +1260,14 @@ fn enqueue_copies(
             }
         }
     }
+    // As the headers have them. Keys were looked up by the stored spelling.
+    let recipients = copies.iter_mut().map(|copy| &mut copy.recipient);
+    for address in std::iter::once(&mut new.envelope.from)
+        .chain(&mut new.envelope.recipients)
+        .chain(recipients)
+    {
+        *address = compose::wire_address(address).into_owned();
+    }
     let mut storage = shared.lock()?;
     configured(&*storage, account)?;
     check_replacement(&*storage, account, new.replaces)?;
@@ -1067,8 +1283,6 @@ fn enqueue_copies(
     if let Some(id) = receipt_for {
         storage.set_receipt_answered(id, true)?;
     }
-    announce_outbox(&storage)?;
-    shared.wake(account);
     Ok(entry.item.id)
 }
 
@@ -1093,8 +1307,8 @@ fn give_up_filing(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), E
 
 /// Queues again what a refused login stopped after the server had taken the
 /// message, once the account has new credentials. Nobody is sent it twice:
-/// only copies still to go, and the sent copy, are left. A message nobody has
-/// got waits for the person, who may have sent it some other way.
+/// only recipients still to go, and the sent copy, are left. A message nobody
+/// has got waits for the person, who may have sent it some other way.
 pub(super) fn resume_accepted(storage: &mut Locked<'_>, account: AccountId) -> Result<(), Error> {
     let mut resumed = false;
     for entry in storage.outbox(Some(account))? {
@@ -1108,6 +1322,23 @@ pub(super) fn resume_accepted(storage: &mut Locked<'_>, account: AccountId) -> R
     }
     if resumed {
         announce_outbox(storage)?;
+    }
+    Ok(())
+}
+
+/// Names the lost answers that earlier versions stored as a
+/// [`Conflict`](FailureKind::Conflict): the message may have been sent. Such
+/// an entry is not tried again by itself, so nothing else corrects it.
+pub(super) fn name_lost_answers(storage: &mut Locked<'_>) -> Result<(), Error> {
+    for entry in storage.outbox(None)? {
+        if let OutboxState::Failed(failure) = &entry.item.state
+            && failure.kind == FailureKind::Conflict
+            && answer_lost(&entry)
+        {
+            let mut failure = failure.clone();
+            failure.kind = FailureKind::Unconfirmed;
+            storage.set_outbox_state(entry.item.id, &OutboxState::Failed(failure))?;
+        }
     }
     Ok(())
 }
@@ -1201,10 +1432,7 @@ pub(super) fn addressed_identity(
         .chain(&summary.cc)
         .find_map(|recipient| {
             identities.iter().find(|identity| {
-                identity
-                    .address
-                    .as_str()
-                    .eq_ignore_ascii_case(recipient.address.trim())
+                compose::same_address(identity.address.as_str(), &recipient.address)
             })
         })
         .cloned())
@@ -1233,7 +1461,7 @@ fn identity_fields(mut fields: IdentityFields) -> Result<IdentityFields, Error> 
     Ok(fields)
 }
 
-fn check_replacement(
+pub(super) fn check_replacement(
     storage: &dyn Storage,
     account: AccountId,
     replaces: Option<MessageId>,

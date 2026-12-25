@@ -36,6 +36,10 @@ pub struct ExportReport {
     /// Messages left out because they were deleted, here or on their server,
     /// while the export ran.
     pub skipped: u32,
+    /// Messages left out because their text could not be had: the server
+    /// refused it, or a move of the message has yet to reach the server.
+    #[serde(default)]
+    pub unreadable: u32,
     /// Bytes of message text written (without the framing the format adds).
     pub bytes: u64,
 }
@@ -98,6 +102,7 @@ pub enum BackupItem {
     Tag,
     SavedSearch,
     Contact,
+    ContactGroup,
     /// The proxy of every account without one of its own.
     Proxy,
     ProxyMode,
@@ -255,6 +260,7 @@ mod tests {
             folders: 3,
             messages: 120,
             skipped: 1,
+            unreadable: 2,
             bytes: 9_000_000_000,
         });
         round_trip(&NewMailSettings {

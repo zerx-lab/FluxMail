@@ -85,6 +85,32 @@ fn a_40_card_with_uri_phones_and_a_name_only_in_n_reads() {
 }
 
 #[test]
+fn a_quoted_list_of_types_gives_the_label_a_plain_one_gives() {
+    for (types, label) in [
+        ("\"voice,home\"", Some("home")),
+        ("\"work,voice\"", Some("work")),
+        ("voice,\"pref, cell\"", Some("cell")),
+        ("\"voice\"", None),
+    ] {
+        let text = format!(
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Ada\nTEL;VALUE=uri;TYPE={types}:tel:+1-555-555-5555\nEND:VCARD\n"
+        );
+        let card = VCard::parse_all(&text).unwrap().remove(0);
+        assert_eq!(
+            card.fields().phones,
+            vec![phone("+1-555-555-5555", label)],
+            "{types}"
+        );
+        // Written back as it came.
+        assert_eq!(
+            VCard::parse_all(&card.serialize()).unwrap(),
+            [card],
+            "{types}"
+        );
+    }
+}
+
+#[test]
 fn folded_lines_unfold_with_spaces_and_tabs_and_a_byte_order_mark_is_ignored() {
     let text = "\u{feff}BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada \r\n Love\r\n\tlace\r\nNOTE:one\r\n two\r\nEND:VCARD\r\n";
     let fields = VCard::parse_all(text).unwrap().remove(0).fields();

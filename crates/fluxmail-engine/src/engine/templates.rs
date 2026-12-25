@@ -103,19 +103,17 @@ impl Engine {
         if overflow {
             return Err(invalid("the compose ids of the rows overflow"));
         }
-        for (offset, row) in (0u64..).zip(rows) {
-            let compose = ComposeId(compose.0.saturating_add(offset));
-            let draft = fill_draft(
+        let drafts = (0u64..).zip(rows).map(|(offset, row)| {
+            fill_draft(
                 &template,
                 account,
-                compose,
+                ComposeId(compose.0.saturating_add(offset)),
                 identity,
                 Recipients::Only(row.to),
                 &row.values,
-            );
-            self.send_message(draft, None)?;
-        }
-        Ok(())
+            )
+        });
+        self.send_all(account, drafts)
     }
 
     /// The template, and the identity a draft of it for `account` is sent

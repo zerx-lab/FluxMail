@@ -54,7 +54,76 @@ pub(crate) fn locale_of(language: Language) -> Option<Locale> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
     use super::*;
+
+    fn rust_files(folder: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    /// The string literals in the first argument of every call of `name`,
+    /// those in the branches of an `if` or a `match` as well.
+    fn keys_read(source: &str, name: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut rest = source;
+        while let Some((before, after)) = rest.split_once(&format!("{name}(")) {
+            rest = after;
+            // The end of another name, such as `format!`.
+            if before.ends_with(|last: char| last.is_alphanumeric() || last == '_') {
+                continue;
+            }
+            let mut depth = 0_u32;
+            let mut argument = after.chars();
+            while let Some(next) = argument.next() {
+                match next {
+                    '"' => keys.push(argument.by_ref().take_while(|c| *c != '"').collect()),
+                    '(' | '[' | '{' => depth += 1,
+                    ',' | ')' | ']' | '}' if depth == 0 => break,
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        keys
+    }
+
+    /// A key in no file shows as itself (`en.mail.example`).
+    #[test]
+    fn every_key_the_code_reads_has_a_text() {
+        let texts: HashMap<String, String> = serde_json::from_str(LOCALES[0].1).unwrap();
+        let mut files = Vec::new();
+        rust_files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut read = 0;
+        let mut missing = Vec::new();
+        for file in files {
+            let source = fs::read_to_string(&file).unwrap();
+            for key in ["tr", "t!"]
+                .into_iter()
+                .flat_map(|name| keys_read(&source, name))
+            {
+                read += 1;
+                if !texts.contains_key(&key) {
+                    missing.push(format!("{}: {key}", file.display()));
+                }
+            }
+        }
+        assert!(read > 0, "no call was found");
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
 
     /// A key missing in one language shows its English text, which the
     /// fallback hides at run time: every file has exactly the same keys.

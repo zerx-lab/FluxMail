@@ -1527,6 +1527,7 @@ pub(crate) fn footer(
                 Note::Quiet => String::new(),
                 Note::Scope => nsh_core::t!("attachments.scope"),
                 Note::Scanning => nsh_core::t!("attachments.scanning"),
+                Note::Incomplete(1) => nsh_core::t!("attachments.incomplete_one"),
                 Note::Incomplete(count) => nsh_core::t!("attachments.incomplete", count = count),
                 Note::Failed(key) => tr(key)(),
             })

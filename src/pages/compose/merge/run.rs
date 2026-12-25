@@ -7,7 +7,7 @@ use std::{
 
 use fluxmail_proto::{ComposeId, Failure, MergeRequest, OutboxId, OutboxItem, OutboxState};
 
-use crate::store::{describe, outbox_failure};
+use crate::store::{outbox_failure, outbox_reason};
 
 /// Where one message of a merge that ran stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub(super) enum Outcome {
 impl Outcome {
     fn of(item: &OutboxItem) -> Self {
         // The server has taken it: only its copy is still to be filed.
-        if item.accepted {
+        if item.accepted && !item.partial {
             return match &item.state {
                 OutboxState::Failed(error) => Self::SentUnfiled(error.clone()),
                 OutboxState::Queued | OutboxState::Working => Self::Sent,
@@ -51,13 +51,13 @@ impl Outcome {
             Self::Queued(_) => nsh_core::t!("compose.merge.state.queued"),
             Self::Sending(_) => nsh_core::t!("compose.merge.state.sending"),
             Self::Failed(_, what, error) => {
-                format!("{} {}", nsh_core::t!(*what), describe(error).text())
+                format!("{} {}", nsh_core::t!(*what), outbox_reason(error).text())
             }
             Self::Sent => nsh_core::t!("compose.merge.state.sent"),
             Self::SentUnfiled(error) => format!(
                 "{} {}",
                 nsh_core::t!("compose.merge.state.sent_unfiled"),
-                describe(error).text()
+                outbox_reason(error).text()
             ),
             Self::Unsure => nsh_core::t!("compose.merge.state.unsure"),
             Self::Canceled => nsh_core::t!("compose.merge.state.canceled"),
@@ -106,6 +106,18 @@ impl Run {
             .filter(|(_, outcome)| **outcome == Outcome::NotQueued)
             .map(|(at, _)| at)
             .collect()
+    }
+
+    /// Whether nothing is left to happen to any row, or to do about one.
+    pub(super) fn settled(&self) -> bool {
+        self.outcomes.iter().all(|outcome| match outcome {
+            Outcome::Sent | Outcome::SentUnfiled(_) | Outcome::Unsure | Outcome::Canceled => true,
+            Outcome::Pending
+            | Outcome::Queued(_)
+            | Outcome::Sending(_)
+            | Outcome::Failed(..)
+            | Outcome::NotQueued => false,
+        })
     }
 
     /// The request that hands over `rows` alone, numbered from `first`.
@@ -183,9 +195,13 @@ impl Run {
         self.canceling.insert(at);
     }
 
-    /// The engine would not take the row back. If it is gone nonetheless, it
-    /// went out first.
-    pub(super) fn cancel_refused(&mut self, at: usize) {
+    /// The engine would not take the entry back. If it is gone nonetheless,
+    /// it went out first. An entry of a merge before this one is none of its
+    /// rows.
+    pub(super) fn cancel_refused(&mut self, id: OutboxId) {
+        let Some(at) = self.entries.get(&id).copied() else {
+            return;
+        };
         self.canceling.remove(&at);
         if let Some(outcome) = self.outcomes.get_mut(at)
             && *outcome == Outcome::Unsure
@@ -273,6 +289,7 @@ mod tests {
             undo: None,
             scheduled: None,
             accepted: false,
+            partial: false,
             undelivered: Vec::new(),
         }
     }
@@ -373,7 +390,7 @@ mod tests {
             [Outcome::Sent, Outcome::Unsure, Outcome::Unsure]
         );
         // The engine refused after all: it had gone out.
-        run.cancel_refused(1);
+        run.cancel_refused(OutboxId::new(11));
         assert_eq!(run.outcomes[1], Outcome::Sent);
         // The failed one was sent again from the outbox.
         run.sent(OutboxId::new(12));

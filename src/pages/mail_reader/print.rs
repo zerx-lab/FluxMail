@@ -3,47 +3,28 @@
 //! NSH has no print API. The message becomes one self-contained page that the
 //! system's browser opens and prints. The page holds the sanitized message
 //! only: no script of the sender's runs, its own images are inlined, and
-//! remote images load only where the reader loads them too. It lives in a
-//! directory only this user can enter, and is removed once the browser has
-//! read it, as the app quits, or at the next start after a crash. What was
-//! decrypted goes there only once the person agreed.
+//! remote images load only where the reader loads them too. It lives among
+//! the [`private_files`] and is removed once the browser has read it. What
+//! was decrypted goes there only once the person agreed.
 
-use std::{
-    collections::HashMap,
-    fs::DirEntry,
-    io::Write,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::{
-        Arc, Once,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fluxmail_proto::{MessageId, PartId};
 use nsh_base::alert_dialog;
-use nsh_core::{
-    element::{blocking, desktop::on_app_quit, open_path},
-    prelude::*,
-};
+use nsh_core::{element::open_path, prelude::*};
 use sha2::{Digest, Sha256};
 
 use super::{BodyHandle, Envelope, TranslatedMessage, addresses};
 use crate::{
     attachment_actions::AttachmentActions,
     mail_security::{CID_SCHEME, PreparedHtml, decode_cid_request_part},
+    private_files::{self, Purpose},
     store::{Message, Store},
 };
 
 /// The only script of the page; its policy names it by hash.
 const SCRIPT: &str = "addEventListener(\"load\",()=>print())";
-
-const DIR_PREFIX: &str = "fluxmail-print-";
-
-/// How long the browser has to read the page.
-const LIFETIME: Duration = Duration::from_secs(120);
 
 /// Whether this device can print: a phone has no browser that prints a file
 /// handed to it, and the web build has no files.
@@ -60,7 +41,8 @@ pub(super) struct Printing {
     pub(super) envelope: Memo<Option<Envelope>>,
     pub(super) prepared_html: Memo<Option<Rc<PreparedHtml>>>,
     pub(super) shows_html: Memo<bool>,
-    pub(super) once_remote_html: Signal<Option<String>>,
+    /// The page shown may load remote content.
+    pub(super) shows_remote: Memo<bool>,
     pub(super) translated: Signal<Option<Rc<TranslatedMessage>>>,
     pub(super) show_translated: Signal<bool>,
     pub(super) actions: AttachmentActions,
@@ -113,8 +95,9 @@ impl Printing {
             working.try_set(false);
             match opened {
                 Ok(path) => {
-                    timer(LIFETIME).await;
-                    discard(path).await;
+                    // The browser has read the page by then.
+                    timer(private_files::PRINT_LIFETIME).await;
+                    private_files::discard(path).await;
                 }
                 Err(error) => store.report("mail.reader.print.failed", error),
             }
@@ -145,10 +128,7 @@ impl Printing {
             Content::Html {
                 images: self.images(&prepared),
                 prepared,
-                remote: self.once_remote_html.with(Option::is_some)
-                    || self
-                        .body
-                        .with(|body| body.is_some_and(|body| body.remote_allowed)),
+                remote: self.shows_remote.get(),
             }
         } else {
             let translated = self
@@ -271,14 +251,16 @@ impl Page {
             ),
         };
         let document = document(&self.title, &self.fields, &content, remote);
-        let path = blocking(move || write_private(&document))
-            .await
-            .map_err(|error| Message::Internal(error.to_string()))?
-            .map_err(|error| Message::Unavailable(error.to_string()))?;
+        let path = private_files::write(
+            Purpose::Print,
+            "message.html".to_owned(),
+            Arc::new(document.into_bytes()),
+        )
+        .await?;
         match open_path(path.clone()).await {
             Ok(()) => Ok(path),
             Err(error) => {
-                discard(path).await;
+                private_files::discard(path).await;
                 Err(Message::Unavailable(error))
             }
         }
@@ -372,122 +354,6 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// Writes the page where no other user can read it. A directory whose name
-/// is taken is never used, so nobody can prepare it.
-fn write_private(document: &str) -> std::io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
-    let mut builder = std::fs::DirBuilder::new();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        builder.mode(0o700);
-        options.mode(0o600);
-    }
-    let dir = loop {
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{}{number}", own_prefix()));
-        match builder.create(&dir) {
-            Ok(()) => break dir,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    };
-    let path = dir.join("message.html");
-    let written = options
-        .open(&path)
-        .and_then(|mut file| file.write_all(document.as_bytes()));
-    if let Err(error) = written {
-        remove(&dir);
-        return Err(error);
-    }
-    Ok(path)
-}
-
-/// Removes a page and its directory, off the UI thread.
-async fn discard(path: PathBuf) {
-    let removed = blocking(move || {
-        if let Some(dir) = path.parent() {
-            remove(dir);
-        }
-    })
-    .await;
-    if let Err(error) = removed {
-        log::warn!("a printed page could not be removed: {error}");
-    }
-}
-
-fn remove(dir: &Path) {
-    if let Err(error) = std::fs::remove_dir_all(dir)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        log::warn!("a printed page could not be removed: {error}");
-    }
-}
-
-/// The names of the directories this run makes.
-fn own_prefix() -> String {
-    format!("{DIR_PREFIX}{}-", std::process::id())
-}
-
-/// Removes this run's pages as the app quits and, once per start, what an
-/// earlier run left behind. Pages younger than their lifetime may be another
-/// running copy's, so they go a little later. For the app's root, whose life
-/// is the app's.
-pub(crate) fn clean_up_printed_pages(store: Store) {
-    static SWEPT: Once = Once::new();
-    if !can_print() {
-        return;
-    }
-    on_app_quit(|| async {
-        let own = own_prefix();
-        let removed =
-            blocking(move || remove_pages(&std::env::temp_dir(), |name, _| name.starts_with(&own)))
-                .await;
-        if let Err(error) = removed {
-            log::warn!("printed pages could not be removed: {error}");
-        }
-    });
-    SWEPT.call_once(|| {
-        store.run_operation(async {
-            for wait in [Duration::ZERO, LIFETIME] {
-                timer(wait).await;
-                if let Err(error) =
-                    blocking(|| remove_pages(&std::env::temp_dir(), |_, entry| expired(entry)))
-                        .await
-                {
-                    log::warn!("printed pages could not be swept: {error}");
-                }
-            }
-        });
-    });
-}
-
-fn expired(entry: &DirEntry) -> bool {
-    entry
-        .metadata()
-        .and_then(|meta| meta.modified())
-        .is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= LIFETIME))
-}
-
-/// Removes the pages in `dir` that `doomed` picks by name and entry.
-fn remove_pages(dir: &Path, doomed: impl Fn(&str, &DirEntry) -> bool) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(DIR_PREFIX) && doomed(name, &entry))
-        {
-            remove(&entry.path());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,34 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn quitting_removes_this_run_s_pages_and_a_start_only_expired_ones() {
-        let root = std::env::temp_dir().join(format!("fluxmail-sweep-{}", std::process::id()));
-        let own = root.join(format!("{}7", own_prefix()));
-        let other = root.join(format!("{DIR_PREFIX}other-0"));
-        let foreign = root.join("someone-else");
-        for dir in [&own, &other, &foreign] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("message.html"), "secret").unwrap();
-        }
-
-        remove_pages(&root, |_, entry| expired(entry));
-        assert!(own.exists() && other.exists());
-
-        let prefix = own_prefix();
-        remove_pages(&root, |name, _| name.starts_with(&prefix));
-        assert!(!own.exists());
-        assert!(other.exists() && foreign.exists());
-
-        let other_dir = std::fs::File::open(&other).unwrap();
-        let made = other_dir.metadata().unwrap().modified().unwrap();
-        other_dir.set_modified(made - LIFETIME * 2).unwrap();
-        remove_pages(&root, |_, entry| expired(entry));
-        assert!(!other.exists());
-        assert!(foreign.exists());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
     fn only_the_parts_at_hand_replace_their_addresses() {
         let images = HashMap::from([("1".to_owned(), "data:image/png;base64,AA==".to_owned())]);
         assert_eq!(
@@ -543,17 +381,5 @@ mod tests {
             ),
             "<img src=\"data:image/png;base64,AA==\"><img src=\"fluxmail-cid://part/1.2\">"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nobody_else_can_read_the_page() {
-        use std::os::unix::fs::PermissionsExt;
-        let path = write_private("secret").unwrap();
-        let dir = path.parent().unwrap();
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(dir), mode(&path)), (0o700, 0o600));
-        remove(dir);
-        assert!(!path.exists());
     }
 }

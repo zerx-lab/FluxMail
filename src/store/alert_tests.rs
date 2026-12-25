@@ -71,6 +71,7 @@ fn summary(id: MessageId) -> MessageSummary {
         has_attachments: None,
         preview: Some(format!("Private text {id}")),
         snoozed_until: None,
+        returned_at: None,
         pinned: false,
         set_aside: false,
         muted: false,

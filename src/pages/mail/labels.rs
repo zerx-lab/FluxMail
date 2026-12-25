@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, KeywordHue, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope, Tag,
-    TagId,
+    AccountId, KeywordHue, MessageId, SavedSearch, SavedSearchId, Search, SearchCriteria,
+    SearchScope, Tag, TagId,
 };
 use nsh_base::ButtonElement;
 use nsh_core::prelude::*;
@@ -12,14 +12,15 @@ use nsh_core::prelude::*;
 use crate::{
     i18n::tr,
     nav::{Mailbox, Nav},
-    store::{Message, Store},
+    store::{Message, Store, use_store},
     ui::{self, Icon, Variant, menu_item},
 };
 
 /// The tag editor's open request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TagRequest {
-    Create,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TagRequest {
+    /// A new tag, put on these messages once it exists.
+    Create(Vec<MessageId>),
     Rename(TagId),
     Recolor(TagId),
 }
@@ -40,8 +41,8 @@ enum AccountScope {
     Account(AccountId),
 }
 
-/// The shared dialog state, provided by the mail workspace so menus anywhere
-/// in it can open an editor.
+/// The shared dialog state, provided by the app's root so menus anywhere in
+/// the window (a reader's own tab too) can open an editor.
 #[derive(Clone, Copy)]
 pub(crate) struct LabelDialogs {
     tag: Signal<Option<TagRequest>>,
@@ -60,12 +61,13 @@ impl LabelDialogs {
         })
     }
 
-    pub(crate) fn open_tag(self, request: TagRequest) {
+    fn open_tag(self, request: TagRequest) {
         self.tag.set(Some(request));
     }
 
-    pub(crate) fn open_new_tag(self) {
-        self.open_tag(TagRequest::Create);
+    /// Opens the editor of a new tag, which `messages` get once it exists.
+    pub(crate) fn open_new_tag(self, messages: Vec<MessageId>) {
+        self.open_tag(TagRequest::Create(messages));
     }
 
     pub(crate) fn open_smart(self, request: SmartRequest) {
@@ -73,8 +75,15 @@ impl LabelDialogs {
     }
 }
 
-/// The editors this workspace hosts, one at a time.
-pub(super) fn dialogs(store: Store) -> impl IntoElement {
+/// Shares the editors' state with the whole window; [`label_dialogs`] shows
+/// them.
+pub(crate) fn provide_label_dialogs() {
+    LabelDialogs::ensure();
+}
+
+/// The tag and smart folder editors, over whatever the window shows.
+pub(crate) fn label_dialogs() -> impl IntoElement {
+    let store = use_store();
     let state = LabelDialogs::ensure();
     view()
         .child(dynamic(move || {
@@ -151,7 +160,7 @@ pub(super) fn tags_section(store: Store, nav: Nav) -> impl IntoElement {
         ))
         .child(
             ui::sidebar_row(Icon::Plus, tr("sidebar.new_tag"), || false)
-                .on_press(move || dialogs.open_new_tag()),
+                .on_press(move || dialogs.open_new_tag(Vec::new())),
         )
 }
 
@@ -243,15 +252,23 @@ fn editor_scroll(max_height: Points) -> Scroll {
 }
 
 fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl IntoElement {
-    let current = match request {
-        TagRequest::Create => None,
-        TagRequest::Rename(id) | TagRequest::Recolor(id) => store.tag(id),
+    let (title, action, editing, messages) = match request {
+        TagRequest::Create(messages) => ("mail.tag.new_title", "mail.tag.create", None, messages),
+        TagRequest::Rename(id) => (
+            "mail.tag.rename_title",
+            "mail.tag.save",
+            Some(id),
+            Vec::new(),
+        ),
+        TagRequest::Recolor(id) => (
+            "mail.tag.color_title",
+            "mail.tag.save",
+            Some(id),
+            Vec::new(),
+        ),
     };
-    let editing = match request {
-        TagRequest::Create => None,
-        TagRequest::Rename(id) | TagRequest::Recolor(id) => Some(id),
-    };
-    let initial = current.unwrap_or(Tag {
+    let messages = stored(messages);
+    let initial = editing.and_then(|id| store.tag(id)).unwrap_or(Tag {
         id: TagId::new(0),
         name: String::new(),
         color: KeywordHue::Blue,
@@ -261,15 +278,6 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
     let busy = signal(false);
     let issue = signal(None::<Message>);
     let owner = Owner::current();
-    let title = match request {
-        TagRequest::Create => "mail.tag.new_title",
-        TagRequest::Rename(_) => "mail.tag.rename_title",
-        TagRequest::Recolor(_) => "mail.tag.color_title",
-    };
-    let action = match request {
-        TagRequest::Create => "mail.tag.create",
-        TagRequest::Rename(_) | TagRequest::Recolor(_) => "mail.tag.save",
-    };
     if let Some(id) = editing {
         effect(move || {
             if store.tag(id).is_none() {
@@ -279,7 +287,6 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
     }
     let close = move || {
         if !busy.get_untracked() {
-            store.clear_pending_tag_messages();
             state.tag.set(None);
         }
     };
@@ -292,11 +299,7 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
             return;
         }
         let pick = color.get_untracked();
-        let pending = if editing.is_none() {
-            store.take_pending_tag_messages()
-        } else {
-            Vec::new()
-        };
+        let messages = messages.get();
         let tag_name = trimmed.clone();
         batch(|| {
             busy.set(true);
@@ -313,8 +316,7 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
                     match result {
                         Ok(()) => {
                             if editing.is_none() {
-                                store.clear_pending_tag_messages();
-                                store.remember_new_tag(tag_name, pending);
+                                store.remember_new_tag(tag_name, messages);
                             }
                             state.tag.try_set(None);
                         }
@@ -552,8 +554,7 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
         SharedString::from(picked)
     };
     let tag_menu = ui::menu(
-        ui::dropdown_field_trigger(tag_label, tr("mail.smart.tag"), move || !busy.get())
-            .disabled(busy),
+        ui::dropdown_field_trigger(tag_label, tr("mail.smart.tag"), move || !busy.get()),
         false,
     )
     .child(
@@ -590,8 +591,7 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
         SharedString::from(picked)
     };
     let account_menu = ui::menu(
-        ui::dropdown_field_trigger(account_label, tr("mail.smart.account"), move || !busy.get())
-            .disabled(busy),
+        ui::dropdown_field_trigger(account_label, tr("mail.smart.account"), move || !busy.get()),
         false,
     )
     .child(
@@ -645,6 +645,7 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
                             .child(
                                 view().flex_1().min_w(px(0.0)).child(
                                     ui::text_field("mail.smart.from", from)
+                                        .code()
                                         .optional()
                                         .disabled(disabled_busy)
                                         .on_edit(move || issue.set(None)),
@@ -653,6 +654,7 @@ fn smart_dialog(store: Store, state: LabelDialogs, request: SmartRequest) -> imp
                             .child(
                                 view().flex_1().min_w(px(0.0)).child(
                                     ui::text_field("mail.smart.to", to)
+                                        .code()
                                         .optional()
                                         .disabled(disabled_busy)
                                         .on_edit(move || issue.set(None)),
