@@ -7,7 +7,7 @@
 **全平台原生邮件客户端：一个 Rust 引擎，一套协议，外壳中没有 Web 视图。**
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-![NSH 0.10](https://img.shields.io/badge/NSH-0.10-3b5bdb?style=flat-square)
+![NSH 0.11](https://img.shields.io/badge/NSH-0.11-3b5bdb?style=flat-square)
 [![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-native-1f2937?style=flat-square)](#平台)
 ![Status](https://img.shields.io/badge/status-early%20development-f59f00?style=flat-square)
 
@@ -113,7 +113,7 @@ CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
 
 ## 快速开始
 
-**环境要求:** Rust(edition 2024)、与 `nsh-*` crate 同版本(0.10.1)的 `nsh` CLI,以及 [`cargo-nextest`](https://nexte.st)。Linux 上需安装 GTK 4 开发库。
+**环境要求:** Rust(edition 2024)、与 `nsh-*` crate 同版本(0.11.0)的 `nsh` CLI,以及 [`cargo-nextest`](https://nexte.st)。Linux 上需安装 GTK 4 与 WebKitGTK 6.0 的开发库(Debian 和 Ubuntu 上为 `libgtk-4-dev` 与 `libwebkitgtk-6.0-dev`);应用运行时同样需要 WebKitGTK 6.0。
 
 ```sh
 git clone https://github.com/zerx-lab/FluxMail.git
