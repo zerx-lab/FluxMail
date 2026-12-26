@@ -196,10 +196,13 @@ fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
             }])
             .unwrap();
         assert_eq!(done.dropped, [moved.id]);
+        let case = format!("{name}, listed before: {listed}");
         if !listed {
+            // Its account may never list it: it shows what was known.
+            assert_eq!(retained(&db).len(), 1, "{case}");
+            assert_eq!(recent(&db).total, 1, "{case}");
             list(&mut db);
         }
-        let case = format!("{name}, listed before: {listed}");
         assert_eq!(retained(&db).len(), kept, "{case}");
         assert_eq!(recent(&db).total, u32::try_from(kept).unwrap(), "{case}");
         db.prune_parts(0).unwrap();
@@ -210,6 +213,39 @@ fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
         );
         assert_eq!(db.finish_attachment_send(id).unwrap(), kept == 1, "{case}");
     }
+}
+
+#[test]
+fn a_copy_that_stays_without_a_body_does_not_claim_the_files_of_the_other_ones() {
+    let (mut db, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut db, account.id, "Archive", MailboxRole::Archive);
+    let mut add = |folder| {
+        db.insert_messages(folder, vec![message(1, 10)])
+            .unwrap()
+            .added
+            .remove(0)
+    };
+    let (moved, holder) = (add(inbox), add(archive));
+    let file = fluxmail_proto::Attachment {
+        location: fluxmail_proto::AttachmentLocation::LocalMessage,
+        ..catalog_file()
+    };
+    db.index_attachments(moved.id, None, listing(&[file], false))
+        .unwrap();
+    db.relocate_messages(&[Relocation {
+        id: moved.id,
+        mailbox: archive,
+        uid: Some(1),
+        remote_id: None,
+    }])
+    .unwrap();
+    let page = db.attachment_results(&Default::default(), 0, 50).unwrap();
+    let group = &page.groups.first().unwrap().group;
+    assert_eq!(group.message.id, holder.id);
+    assert_eq!(
+        group.attachments.first().unwrap().location,
+        fluxmail_proto::AttachmentLocation::Remote
+    );
 }
 
 #[test]

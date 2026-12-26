@@ -117,7 +117,9 @@ impl StorageData {
     /// Gives the files kept, used or on their way out of `from` to `to`,
     /// another row of the same message. A listing of `to` that names a part
     /// differently does not get it. One not listed yet gets the listing too,
-    /// for its own to be compared with.
+    /// for its own to be compared with. It counts as read when nothing of
+    /// `to` is stored to read: its account may not tell more. The body of
+    /// `from` is not handed over, so none of the files is local.
     pub(super) fn hand_over_files(&mut self, from: MessageId, to: MessageId) {
         let named = |files: &[Attachment]| -> Vec<_> {
             files
@@ -128,15 +130,19 @@ impl StorageData {
         let Some((source, _)) = self.location(from) else {
             return;
         };
-        let Some(listing) = &source.indexed else {
+        let Some(listing) = source.indexed.as_ref().filter(|l| !l.files.is_empty()) else {
             return;
         };
+        let read = !source.waiting;
         let old = named(&listing.files);
-        let listing = AttachmentListing {
+        let mut listing = AttachmentListing {
             files: listing.files.clone(),
-            incomplete: false,
-            refused: false,
+            incomplete: listing.incomplete,
+            refused: listing.refused,
         };
+        for file in &mut listing.files {
+            file.location = AttachmentLocation::Remote;
+        }
         let pinned: Vec<_> = source
             .parts
             .iter()
@@ -147,6 +153,14 @@ impl StorageData {
         let Some(holder) = self.message_mut(to) else {
             return;
         };
+        if holder.indexed.is_none() {
+            if read && holder.raw.is_none() && holder.structure.is_none() {
+                holder.waiting = false;
+            } else {
+                listing.incomplete = false;
+                listing.refused = false;
+            }
+        }
         let new = named(&holder.indexed.get_or_insert(listing).files);
         let same = |part: &PartId| old.iter().any(|file| file.0 == *part && new.contains(file));
         for (part, data) in pinned.into_iter().filter(|(part, _)| same(part)) {

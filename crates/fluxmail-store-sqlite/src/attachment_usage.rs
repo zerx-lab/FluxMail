@@ -252,7 +252,9 @@ pub(crate) fn tie(db: &impl ConnectionTrait, message: i64, ties: Ties) -> Result
 /// Gives the files kept, used or on their way out of the message `from` to
 /// `to`, another row of the same message, which stays in its place. A listing
 /// of `to` that names a part differently does not get it. One not listed yet
-/// gets the listing too, for its own to be compared with.
+/// gets the listing too, for its own to be compared with. It counts as read
+/// when nothing of `to` is stored to read: its account may not tell more.
+/// The body of `from` is not handed over, so none of the files is local.
 pub(crate) fn hand_over(db: &impl ConnectionTrait, from: i64, to: i64) -> Result<(), StorageError> {
     const SAME: &str = "EXISTS (
              SELECT 1 FROM attachment_files old JOIN attachment_files new
@@ -262,10 +264,23 @@ pub(crate) fn hand_over(db: &impl ConnectionTrait, from: i64, to: i64) -> Result
     for sql in [
         "INSERT INTO attachment_files
          (message_id, ordinal, part, name, mime_type, size, content_id, inline, local, category, search)
-         SELECT ?2, f.ordinal, f.part, f.name, f.mime_type, f.size, f.content_id, f.inline, f.local,
+         SELECT ?2, f.ordinal, f.part, f.name, f.mime_type, f.size, f.content_id, f.inline, 0,
                 f.category, f.search
          FROM attachment_files f JOIN attachment_index i ON i.message_id = ?2 AND i.listed = 0
          WHERE f.message_id = ?1",
+        "INSERT INTO attachment_contacts (message_id, sender, recipients)
+         SELECT ?2, sender, recipients FROM attachment_contacts
+         WHERE message_id = ?1 ON CONFLICT DO NOTHING",
+        "UPDATE attachment_index SET listed = 1, pending = 0,
+             (context, incomplete, refused, file_count) = (
+                 SELECT context, incomplete, refused, file_count
+                 FROM attachment_index WHERE message_id = ?1
+             )
+         WHERE message_id = ?2 AND listed = 0
+           AND EXISTS (SELECT 1 FROM attachment_index
+                       WHERE message_id = ?1 AND pending = 0 AND file_count > 0)
+           AND NOT EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?2)
+           AND NOT EXISTS (SELECT 1 FROM message_structures WHERE message_id = ?2)",
         "UPDATE attachment_index SET listed = 1
          WHERE message_id = ?2 AND listed = 0
            AND EXISTS (SELECT 1 FROM attachment_files WHERE message_id = ?1)",
