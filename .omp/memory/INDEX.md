@@ -34,7 +34,7 @@
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios 或 android:跑真实系统界面并 app.screenshot 出 PNG;iOS 需 rustup target aarch64-apple-ios-sim;open 不可传 width/height;iOS 系统标签栏按不到,改用 Meta+k 命令面板或 Meta+逗号;iOS 的 app.back() 先走根的 escape,有 on_back_press 监听时即使返回 false 也不再退栈
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.11.0 WebView 在 macOS 下 scrollable(false) 会拦截双轴滚轮;正文缩放:触屏 WebView 不可宽于栏宽,用 transform 不用 CSS zoom,Windows 捏合要听 on_wheel+on_pinch_start;主帧拒绝 blob:null 和非 HTTP(S) base_url;Tree 自带滚动,需 render_item 画缩进与箭头;点 WebView 正文时外层祖先的按下/聚焦监听能收到
 - [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0–0.11.0 中 dynamic 重建会取消旧 Owner 下的 spawn;重建只复用静态子树里未加 key 的同类原生节点(嵌套区域总新建),阅读栏借此跨邮件复用 WebView;跨重建任务用稳定父 Owner;Owner 先销毁子节点再跑自身 cleanup，那里读自己的 stored/signal 会 panic 且被引擎吞掉、测试照过;按键给最新绑定(空处理也吞键);Renderer 相同 key 和值跨挂载共享上下文
-- [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿;桌面控件高度须与内容相称，不留偏高的条带
+- [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿;桌面控件高度须与内容相称，不留偏高的条带;悬停底的形状跟随控件，方形复选框配方形底
 - [reader-direct-actions](entries/reader-direct-actions.md) · preference · 首屏显示原生安全 HTML；退订不常驻信头；操作靠左，删除红色，归档可配置或隐藏；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右；附件中心专注找文件，保留同信关联
 - [verification-logging](entries/verification-logging.md) · preference · 邮件验证码识别要记录清楚判定过程，允许日志包含命中的验证码
 - [fix-not-bypass](entries/fix-not-bypass.md) · preference · 行为正常与协议正确优先；发现错误(含 lint 与测试本身的错)就改对，不加豁免、不降级门禁、不绕过
