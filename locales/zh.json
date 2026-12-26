@@ -2386,6 +2386,7 @@
   "mail.reader.attachment_save_all": "全部保存",
   "mail.reader.attachment_open": "用默认应用打开",
   "mail.reader.attachment_downloading": "正在下载…",
+  "mail.reader.attachment_opening": "正在打开预览…",
   "mail.reader.attachment_saved": "已保存 %{name}",
   "mail.reader.attachment_saved_all": "已保存 %{count} 个附件",
   "mail.reader.attachment_saved_one": "已保存 1 个附件",

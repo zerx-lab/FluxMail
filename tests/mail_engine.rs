@@ -1995,6 +1995,48 @@ fn an_svg_file_has_no_preview_where_there_is_no_web_view() -> Result<(), String>
 }
 
 #[test]
+fn a_document_preview_says_it_is_loading_until_its_page_is_there() -> Result<(), String> {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    const PAGE: &str = "id:attachment-page";
+    const LOADING: &str = "Opening preview…";
+    let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+    for fails in [false, true] {
+        let dir = tempdir().unwrap();
+        message_with_files(dir.path(), "Field trip", &[("plan.pdf", pdf)]);
+        let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs);
+        config.environment.web_views = true;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Field trip")?;
+        app.press("Field trip")?;
+        app.wait_for("role:button[Preview plan.pdf]")?;
+        app.press("role:button[Preview plan.pdf]")?;
+        app.wait_for(PAGE)?;
+        app.wait_for(LOADING)?;
+
+        let page = app.screen().id(PAGE)?;
+        let (kind, payload) = if fails {
+            (
+                EventKind::Error,
+                EventPayload::Map(vec![("message", PayloadValue::Str("gone".into()))]),
+            )
+        } else {
+            (EventKind::Load, EventPayload::None)
+        };
+        app.engine().control().dispatch_event(page, kind, payload);
+        app.run_for(Duration::from_millis(400))?;
+        if app.shows(LOADING) {
+            return Err(format!("still loading, fails {fails}"));
+        }
+        // A page that failed gives way to the document's text.
+        if app.screen().matches(PAGE)? == fails {
+            return Err(format!("the wrong view shows, fails {fails}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn zooming_an_image_to_twice_its_size_doubles_its_frame() -> Result<(), String> {
     const FRAME: &str = "id:attachment-image";
     let width = |screen: &nsh_testing::Screen| {

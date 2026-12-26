@@ -2386,6 +2386,7 @@
   "mail.reader.attachment_save_all": "Save all",
   "mail.reader.attachment_open": "Open",
   "mail.reader.attachment_downloading": "Downloading…",
+  "mail.reader.attachment_opening": "Opening preview…",
   "mail.reader.attachment_saved": "Saved %{name}",
   "mail.reader.attachment_saved_all": "Saved %{count} attachments",
   "mail.reader.attachment_saved_one": "Saved 1 attachment",
