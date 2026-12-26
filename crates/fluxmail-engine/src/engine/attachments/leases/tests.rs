@@ -1,0 +1,313 @@
+use fluxmail_proto::{
+    AttachmentFilter, AttachmentRef, AttachmentResults, Bytes, Command, Event, MailboxRole, PartId,
+    Query, Response,
+};
+
+use super::Engine;
+use crate::engine::rig::Rig;
+use crate::testing::{Fixture, manual_sync};
+use crate::{Error, MessageText, Storage};
+
+const RECENT: Event = Event::AttachmentChanged {
+    change: fluxmail_proto::AttachmentChange::RecentUsage,
+};
+const RETENTION: Event = Event::AttachmentChanged {
+    change: fluxmail_proto::AttachmentChange::Retention,
+};
+
+fn stage(engine: &Engine, bytes: &[u8]) -> String {
+    let Response::StageAttachment(token) = engine
+        .query(Query::StageAttachment {
+            bytes: Bytes(bytes.to_vec()),
+        })
+        .unwrap()
+    else {
+        panic!("not a stage token");
+    };
+    token
+}
+
+#[test]
+fn identical_editor_files_have_independent_engine_local_lifetimes() {
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let bytes = b"private\x00copy";
+    let first = stage(&engine, bytes);
+    let second = stage(&engine, bytes);
+    let read = |token: &str| Query::StagedAttachment {
+        token: token.into(),
+    };
+    let expected = Response::StagedAttachment(Bytes(bytes.to_vec()));
+    assert_eq!(engine.query(read(&first)).unwrap(), expected);
+    assert_eq!(engine.query(read(&first)).unwrap(), expected);
+    engine
+        .execute(Command::ReleaseStagedAttachment {
+            token: first.clone(),
+        })
+        .unwrap();
+    assert!(matches!(engine.query(read(&first)), Err(Error::File(_))));
+    assert_eq!(engine.query(read(&second)).unwrap(), expected);
+    drop(engine);
+    let reopened = Engine::new(fx.services(), manual_sync(50));
+    assert!(matches!(reopened.query(read(&second)), Err(Error::File(_))));
+}
+
+fn reader(part_cache_bytes: u64) -> (Rig, AttachmentRef) {
+    let raw = b"Subject: File\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
+        --x\r\nContent-Type: text/plain\r\n\r\nText\r\n\
+        --x\r\nContent-Type: application/octet-stream\r\n\
+        Content-Disposition: attachment; filename=report.bin\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nb2xk\r\n--x--\r\n";
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let inbox = fx
+        .storage
+        .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let message = fx.storage.seed_message(inbox, 1, "File", 1).id;
+    let mut options = manual_sync(50);
+    options.part_cache_bytes = part_cache_bytes;
+    let engine = Engine::new(fx.services(), options);
+    let rig = Rig {
+        events: engine.subscribe(),
+        engine,
+        account,
+        fx,
+    };
+    {
+        let mut storage = rig.engine.shared.lock().unwrap();
+        storage
+            .set_message_body(message, raw.to_vec(), String::new())
+            .unwrap();
+        storage
+            .set_message_text(
+                message,
+                &MessageText {
+                    has_attachments: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let Response::AttachmentGeneration(Some(generation)) = rig
+        .engine
+        .query(Query::AttachmentGeneration { message })
+        .unwrap()
+    else {
+        panic!("missing reader generation");
+    };
+    (
+        rig,
+        AttachmentRef {
+            message,
+            generation,
+            part: PartId("2".into()),
+        },
+    )
+}
+
+fn record(rig: &Rig, source: &AttachmentRef) {
+    rig.engine
+        .execute(Command::RecordAttachmentUse {
+            source: source.clone(),
+        })
+        .unwrap();
+}
+
+fn recent(rig: &Rig) -> AttachmentResults {
+    rig.fx
+        .storage
+        .attachment_results(
+            &AttachmentFilter {
+                recent: true,
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap()
+}
+
+fn begin(engine: &Engine) -> u64 {
+    let Response::BeginAttachmentRetention(operation) =
+        engine.query(Query::BeginAttachmentRetention).unwrap()
+    else {
+        panic!("no operation");
+    };
+    operation
+}
+
+fn set(source: &AttachmentRef, operation: u64, retained: bool) -> Query {
+    Query::SetAttachmentRetained {
+        source: source.clone(),
+        retained,
+        operation,
+    }
+}
+
+#[test]
+fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() {
+    let (rig, source) = reader(0);
+    let secure = AttachmentRef {
+        part: PartId("secure:2".into()),
+        ..source.clone()
+    };
+    let text = AttachmentRef {
+        part: PartId("1".into()),
+        ..source.clone()
+    };
+    record(&rig, &secure);
+    record(&rig, &text);
+    assert!(recent(&rig).groups.is_empty());
+    assert!(!rig.fx.storage.attachment_member(&source).unwrap());
+    assert!(!rig.drain().contains(&RECENT));
+    record(&rig, &source);
+    assert!(rig.drain().contains(&RECENT));
+    assert_eq!(
+        recent(&rig).groups.first().unwrap().matched,
+        std::slice::from_ref(&source.part)
+    );
+    let validate = Query::ValidateAttachments {
+        files: vec![text, source.clone(), secure],
+    };
+    assert_eq!(
+        rig.engine.query(validate.clone()).unwrap(),
+        Response::ValidateAttachments(vec![false, true, false])
+    );
+    rig.engine
+        .execute(Command::ClearAttachmentHistory {
+            account: Some(rig.account),
+        })
+        .unwrap();
+    assert!(rig.drain().contains(&RECENT));
+    assert!(recent(&rig).groups.is_empty());
+    assert!(rig.fx.storage.attachment_member(&source).unwrap());
+
+    let operation = begin(&rig.engine);
+    let abandon = rig.engine.attachments.claim(operation).unwrap().unwrap();
+    let data = rig.engine.retention_data(&source, true, &abandon);
+    let mut raw = rig
+        .fx
+        .storage
+        .message_body(source.message)
+        .unwrap()
+        .unwrap();
+    raw.extend_from_slice(b"different source");
+    rig.engine
+        .shared
+        .lock()
+        .unwrap()
+        .set_message_body(source.message, raw, String::new())
+        .unwrap();
+    assert!(matches!(
+        rig.engine.finish_retention(&source, operation, data),
+        Err(Error::MessageGone(_))
+    ));
+    record(&rig, &source);
+    assert!(recent(&rig).groups.is_empty());
+    assert_eq!(
+        rig.engine.query(validate).unwrap(),
+        Response::ValidateAttachments(vec![false; 3])
+    );
+    assert!(
+        !rig.fx
+            .storage
+            .part_cached(source.message, &source.part)
+            .unwrap()
+    );
+    assert!(!rig.drain().contains(&RECENT));
+}
+
+#[test]
+fn release_keeps_decoded_bytes_only_when_they_fit_the_cache_budget() {
+    for (budget, cached) in [(0, false), (2, false), (3, true)] {
+        let (rig, source) = reader(budget);
+        record(&rig, &source);
+        let engine = &rig.engine;
+        for retained in [true, false] {
+            assert_eq!(
+                engine.query(set(&source, begin(engine), retained)).unwrap(),
+                Response::SetAttachmentRetained
+            );
+            assert_eq!(
+                rig.fx
+                    .storage
+                    .part_cached(source.message, &source.part)
+                    .unwrap(),
+                retained || cached,
+                "budget={budget}, retained={retained}"
+            );
+        }
+        assert!(recent(&rig).groups.first().unwrap().retained.is_empty());
+    }
+}
+
+#[test]
+fn cancellation_wins_before_commit_and_replays_never_change_pins() {
+    let (rig, source) = reader(0);
+    let engine = &rig.engine;
+    let failed = begin(engine);
+    assert!(matches!(
+        engine.query(set(&source, failed, true)),
+        Err(Error::MessageGone(_))
+    ));
+    record(&rig, &source);
+    rig.drain();
+    let cancel = |operation| {
+        engine
+            .execute(Command::CancelAttachmentRetention { operation })
+            .unwrap()
+    };
+    let canceled = Response::AttachmentRetentionCanceled;
+    assert_eq!(engine.query(set(&source, failed, true)).unwrap(), canceled);
+    let early = begin(engine);
+    cancel(early);
+    assert_eq!(engine.query(set(&source, early, true)).unwrap(), canceled);
+    // Stop at the fetch/commit boundary, without relying on thread timing.
+    let fetching = begin(engine);
+    let abandon = engine.attachments.claim(fetching).unwrap().unwrap();
+    let data = engine.retention_data(&source, true, &abandon);
+    assert!(!abandon.is_abandoned());
+    cancel(fetching);
+    // Whoever still waits for a download stops waiting.
+    assert!(abandon.is_abandoned());
+    assert_eq!(
+        engine.finish_retention(&source, fetching, data).unwrap(),
+        canceled
+    );
+    assert!(recent(&rig).groups.first().unwrap().retained.is_empty());
+    assert!(!rig.drain().contains(&RETENTION));
+
+    let pin = begin(engine);
+    assert_eq!(
+        engine.query(set(&source, pin, true)).unwrap(),
+        Response::SetAttachmentRetained
+    );
+    cancel(pin);
+    assert_eq!(engine.query(set(&source, pin, false)).unwrap(), canceled);
+    assert!(rig.drain().contains(&RETENTION));
+    assert_eq!(
+        recent(&rig).groups.first().unwrap().retained,
+        std::slice::from_ref(&source.part)
+    );
+    engine.shared.lock().unwrap().prune_parts(0).unwrap();
+    assert_eq!(
+        rig.fx
+            .storage
+            .message_part(source.message, &source.part)
+            .unwrap()
+            .as_deref(),
+        Some(b"old".as_slice())
+    );
+    assert_eq!(
+        engine.query(set(&source, begin(engine), false)).unwrap(),
+        Response::SetAttachmentRetained
+    );
+    assert!(rig.drain().contains(&RETENTION));
+    assert!(
+        !rig.fx
+            .storage
+            .part_cached(source.message, &source.part)
+            .unwrap()
+    );
+    assert!(recent(&rig).groups.first().unwrap().retained.is_empty());
+}

@@ -71,7 +71,11 @@ pub fn open(database: Option<&Path>, secrets: Keychain, discover: bool) -> Resul
     }
     .map_err(Failure::from)?;
     Ok(Engine::new(
-        services(Box::new(storage), Box::new(secrets), discover),
+        Services {
+            // The folder of the database is the program's own.
+            scratch: database.and_then(Path::parent).map(Path::to_owned),
+            ..services(Box::new(storage), Box::new(secrets), discover)
+        },
         EngineOptions::default(),
     ))
 }
@@ -117,6 +121,7 @@ pub fn services(storage: Box<dyn Storage>, secrets: Box<dyn Secrets>, discover: 
         addressbook: Box::new(CardDavConnector::new(network.clone())),
         files: Box::new(NativeFiles),
         translator: Box::new(TranslatorService::new(network.clone())),
+        scratch: None,
         network: Box::new(SharedNetwork(network)),
         clock: Box::new(SystemClock),
     }

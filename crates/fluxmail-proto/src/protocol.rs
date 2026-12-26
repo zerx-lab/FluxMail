@@ -38,7 +38,9 @@ pub enum Query {
     /// entries mean the address can be set up in more than one way (Microsoft
     /// 365: Graph, then IMAP); the client tries them in order. Empty when
     /// nothing is known; the person enters the servers instead.
-    ServerSettings { address: EmailAddress },
+    ServerSettings {
+        address: EmailAddress,
+    },
     /// The proxy, the certificate authorities and the certificate pins every
     /// connection uses.
     NetworkSettings,
@@ -115,7 +117,9 @@ pub enum Query {
     /// first. The tree follows the `References` and `In-Reply-To` headers
     /// (JWZ threading); a message that names a parent never stored hangs
     /// from its nearest stored ancestor, or starts a branch.
-    Thread { id: ThreadId },
+    Thread {
+        id: ThreadId,
+    },
     /// Other stored messages in the reader's conversation, newest first.
     /// Pass the returned date/id cursor unchanged to continue across folders.
     ThreadPage {
@@ -127,10 +131,14 @@ pub enum Query {
     /// How the message's list can be left, as [`Command::Unsubscribe`] would
     /// act on it now. Reads the source and, for a one-click offer, checks the
     /// message's DKIM signature (which asks DNS).
-    UnsubscribeMethod { message: MessageId },
+    UnsubscribeMethod {
+        message: MessageId,
+    },
     /// Review only the original mailto alternative, even if POST is available.
     /// Returns `None` as the method when there is no valid mailto.
-    UnsubscribeMail { message: MessageId },
+    UnsubscribeMail {
+        message: MessageId,
+    },
     /// The raw sources of `messages`, in the order given, as one file:
     /// [`MessageFormat::Mbox`] holds them all, [`MessageFormat::Eml`]
     /// exactly one message (more are refused with
@@ -141,23 +149,41 @@ pub enum Query {
         format: MessageFormat,
     },
     /// A message's content, fetched from the server the first time.
-    MessageBody { id: MessageId },
+    MessageBody {
+        id: MessageId,
+    },
     /// Content for display. Leaves one-click verification to
     /// `UnsubscribeMethod` so opening a list message needs no DNS lookup
     /// for its unsubscribe headers. `local_only` returns `None` rather
     /// than requesting a missing body from the mail server.
-    ReaderBody { id: MessageId, local_only: bool },
+    ReaderBody {
+        id: MessageId,
+        local_only: bool,
+    },
     /// A message's sanitized HTML with remote HTTPS resources allowed for this
     /// single view, without adding the sender to the allow list.
-    RemoteHtml { id: MessageId },
+    RemoteHtml {
+        id: MessageId,
+    },
     /// A message's raw source, fetched from the server the first time.
-    MessageSource { id: MessageId },
+    MessageSource {
+        id: MessageId,
+    },
+    /// RFC 5322 bytes for forwarding as an attachment, without the original
+    /// message's Bcc and Resent-Bcc fields.
+    ForwardedMessage {
+        id: MessageId,
+    },
     /// How a message authenticates: its DKIM signatures, ARC chain, what
     /// the account's own server reports and the DMARC verdict. Computed on
     /// demand from the source and DNS.
-    MessageAuthentication { id: MessageId },
+    MessageAuthentication {
+        id: MessageId,
+    },
     /// The brand logo (BIMI) the message's author domain earned, if any.
-    SenderLogo { message: MessageId },
+    SenderLogo {
+        message: MessageId,
+    },
     /// Every sender domain's brand logo the engine learned from a message
     /// that earned it ([`Query::SenderLogo`], [`Command::CheckSenderLogo`]
     /// and the mail that arrives), by domain. Changes come as
@@ -169,7 +195,9 @@ pub enum Query {
     SiteIcons,
     /// The identity's DKIM signing setup, with the DNS record that
     /// publishes its key; `None` when the identity does not sign.
-    DkimKey { identity: IdentityId },
+    DkimKey {
+        identity: IdentityId,
+    },
     /// One part of a message, decoded (an attachment, an inline image),
     /// fetched from the server the first time. With `range`, only the
     /// decoded bytes at `(offset, length)` of the part: an IMAP server is
@@ -182,6 +210,46 @@ pub enum Query {
         part: PartId,
         #[serde(default)]
         range: Option<(u64, u64)>,
+    },
+    /// The local generation before starting a reader operation.
+    AttachmentGeneration {
+        message: MessageId,
+    },
+    /// One answer per requested file, in request order.
+    ValidateAttachments {
+        files: Vec<crate::AttachmentRef>,
+    },
+    /// Register before fetching so even an immediate cancellation has an owner.
+    BeginAttachmentRetention,
+    SetAttachmentRetained {
+        source: crate::AttachmentRef,
+        retained: bool,
+        operation: u64,
+    },
+    /// Start a private copy. The owner must release its token even on abort.
+    BeginAttachmentStage {
+        size: u64,
+    },
+    /// Append only at the current offset; no empty or oversized writes.
+    AppendAttachmentStage {
+        token: String,
+        offset: u64,
+        bytes: Bytes,
+    },
+    /// Publish a copy only once, at the exact declared length.
+    FinishAttachmentStage {
+        token: String,
+    },
+    /// Whole-file staging from older clients may not have a probe.
+    StagedAttachmentProbe {
+        token: String,
+    },
+    /// Stage a private, immutable editor copy, returning its opaque token.
+    StageAttachment {
+        bytes: Bytes,
+    },
+    StagedAttachment {
+        token: String,
     },
     /// Like `Attachment`, but reject reused part numbers after a source change.
     IndexedAttachment {
@@ -198,12 +266,18 @@ pub enum Query {
     /// For each entry of `people`, one person's complete addresses, how
     /// much local mail [`Query::Correspondence`] lists for them in every
     /// direction; one answer per entry, in order.
-    CorrespondenceStats { people: Vec<Vec<String>> },
+    CorrespondenceStats {
+        people: Vec<Vec<String>>,
+    },
     /// The current local summary of a single message.
-    MessageSummary { id: MessageId },
+    MessageSummary {
+        id: MessageId,
+    },
     /// An account's local junk filter: whether it is on and how much it has
     /// learned.
-    JunkFilter { account: AccountId },
+    JunkFilter {
+        account: AccountId,
+    },
     /// Where every account's synchronization stands.
     SyncStates,
     /// Every change made here that its account's server has not accepted
@@ -216,52 +290,79 @@ pub enum Query {
     /// Every key and certificate held.
     Keys,
     /// A key's or certificate's public part: armored OpenPGP or PEM X.509.
-    ExportKey { id: KeyId },
+    ExportKey {
+        id: KeyId,
+    },
     /// A secret key for backup: an armored OpenPGP secret key or a PKCS #12
     /// file, protected by `passphrase`, which must not be empty. A key
     /// stored protected needs [`Command::UnlockKey`] first.
-    ExportSecretKey { id: KeyId, passphrase: String },
+    ExportSecretKey {
+        id: KeyId,
+        passphrase: String,
+    },
     /// The PKCS #10 request (PEM) a certificate authority issues the
     /// certificate for, from an S/MIME key pair [generated
     /// here](Command::GenerateKey). Needs the key unlocked when protected.
-    CertificateRequest { id: KeyId },
+    CertificateRequest {
+        id: KeyId,
+    },
     /// The account's Sieve scripts, read from its ManageSieve server.
-    SieveScripts { account: AccountId },
+    SieveScripts {
+        account: AccountId,
+    },
     /// The account's filter rules and who runs them: the server's own, a
     /// Sieve script FluxMail keeps for the account, or nobody yet. Reads
     /// the server (and, for folders, what is stored here).
-    Rules { account: AccountId },
+    Rules {
+        account: AccountId,
+    },
     /// The account's automatic reply, as its server (or its Sieve script)
     /// has it. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
     /// when nothing can send one for the account.
-    Vacation { account: AccountId },
+    Vacation {
+        account: AccountId,
+    },
     /// The account's quotas, read from its server.
-    Quota { account: AccountId },
+    Quota {
+        account: AccountId,
+    },
     /// What the read receipt (MDN, RFC 8098) a message carries says, as a
     /// [`Report`] of kind [`ReportKind::Receipt`](crate::ReportKind::Receipt);
     /// `None` when the message is not a receipt. The engine reads it from
     /// the stored message for every account; a JMAP server's own `MDN/parse`
     /// (RFC 9007) only adds what the text does not show.
-    ReceiptReport { message: MessageId },
+    ReceiptReport {
+        message: MessageId,
+    },
     /// Whether the message's request for a read receipt is still open: not
     /// answered, declined, ignored or queued. It needs no message text, and
     /// does not say whether the message asks for a receipt at all; that is
     /// [`MessageBody::receipt_to`](crate::MessageBody::receipt_to).
-    ReceiptPending { message: MessageId },
+    ReceiptPending {
+        message: MessageId,
+    },
     /// The address the message itself names for abuse reports, which
     /// [`Command::ReportAbuse`] without `to` sends to. Its sender chose it.
-    AbuseContact { message: MessageId },
+    AbuseContact {
+        message: MessageId,
+    },
     /// Whether a notification that quotes the message's subject and preview
     /// could show a one-time code. Reads the text, from the server when it
     /// is not stored.
-    CodeExposure { id: MessageId },
+    CodeExposure {
+        id: MessageId,
+    },
     /// What sending through the account accepts: DSN, REQUIRETLS, delayed
     /// release, priority, its size and recipient limits. SMTP accounts
     /// answer from what the server announced the last time the engine
     /// connected to it, and connect once to ask when there is none yet.
-    SubmissionCapabilities { account: AccountId },
+    SubmissionCapabilities {
+        account: AccountId,
+    },
     /// What the account does with read receipts it is asked for.
-    ReceiptPolicy { account: AccountId },
+    ReceiptPolicy {
+        account: AccountId,
+    },
     /// Who may do what in a mailbox of an IMAP account (ACL, RFC 4314), as
     /// its server lists it. Refused with
     /// [`FailureKind::Unsupported`](crate::FailureKind) for an account
@@ -288,18 +389,26 @@ pub enum Query {
     Directories,
     /// People whose name or address contains `query`, from every directory
     /// that answers. Empty when none is configured or none finds anyone.
-    DirectorySearch { query: String },
+    DirectorySearch {
+        query: String,
+    },
     /// S/MIME certificates the directories hold for `address` that mail to
     /// it can be encrypted with. Reads the network; nothing is imported.
     /// Empty when no directory that answers has one.
-    DiscoverCertificates { address: String },
+    DiscoverCertificates {
+        address: String,
+    },
     /// OpenPGP keys published for an address: Web Key Directory (the
     /// advanced, then the direct method), then each keyserver of
     /// [`Query::Keyservers`] in order. Reads the network; nothing is
     /// imported. Only keys with a user id for the address are found.
-    DiscoverKeys { address: EmailAddress },
+    DiscoverKeys {
+        address: EmailAddress,
+    },
     /// What an account tells correspondents about encrypting to it.
-    AutocryptPreference { account: AccountId },
+    AutocryptPreference {
+        account: AccountId,
+    },
     /// Whether a message from `account` to `recipients` should be
     /// encrypted, by Autocrypt's recommendation algorithm: from what the
     /// account learned of each recipient's key and how fresh it is, and
@@ -323,7 +432,9 @@ pub enum Query {
     /// endpoint is `https`, and the server supports PKCE `S256`. The answer
     /// has no client registration (`client_id` is empty): the person
     /// registers the app at the server and adds it. Reaches the network.
-    DiscoverOAuth { issuer: String },
+    DiscoverOAuth {
+        issuer: String,
+    },
     /// The contacts that match `search`, best match first, for address
     /// autocomplete and the address book list. A word of `search` matches
     /// the start of the contact's name, of a word in it, or of an address
@@ -333,12 +444,19 @@ pub enum Query {
     /// wrote to the contact. An empty `search` lists the whole address book
     /// in that order. At most `limit` contacts, and never more than
     /// `MAX_PAGE_SIZE` of the engine; 0 asks for that many.
-    Contacts { search: String, limit: u32 },
+    Contacts {
+        search: String,
+        limit: u32,
+    },
     /// A sorted page of photo-free contact summaries within the requested scope.
-    ContactPage { request: ContactPageRequest },
+    ContactPage {
+        request: ContactPageRequest,
+    },
     /// Every visible card holding this exact address, ignoring ASCII case.
     /// Saved cards precede collected cards, then by id.
-    ContactsByEmail { address: String },
+    ContactsByEmail {
+        address: String,
+    },
     /// Configured accounts that can hold a newly added contact now.
     ContactAccounts,
     /// Local mail contact collection policy, independent of address book sync.
@@ -348,14 +466,20 @@ pub enum Query {
     ForgottenAddresses,
     /// One contact. Refused with
     /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
-    Contact { id: ContactId },
+    Contact {
+        id: ContactId,
+    },
     /// The contacts and contact groups as one vCard file (RFC 6350), in the
     /// order of `ids`; an id that does not exist is refused. An empty `ids`
     /// exports every contact the person saved (not the collected ones) and
     /// every group.
-    ExportVcard { ids: Vec<ContactId> },
+    ExportVcard {
+        ids: Vec<ContactId>,
+    },
     /// The CardDAV server of an account; `None` when it has none.
-    CardDav { account: AccountId },
+    CardDav {
+        account: AccountId,
+    },
     /// Finds the CardDAV server of an account by trying its provider's
     /// preset, published autoconfig documents, DNS SRV records and the
     /// domain's well-known URL, in that order, signing in with `username`
@@ -384,13 +508,17 @@ pub enum Query {
     },
     /// One event (`None` when there is none), with its recurrence rules as
     /// stored.
-    CalendarEvent { id: CalendarEventId },
+    CalendarEvent {
+        id: CalendarEventId,
+    },
     /// A draft that quotes a stored message, to answer or forward it: the
     /// recipients, the subject, the quoted text and HTML, and for a forward
     /// the original's files. Nothing is saved: the client edits the draft
     /// and sends it back with [`Command::SendMessage`] or
     /// [`Command::SaveDraft`].
-    QuotedDraft { request: QuoteRequest },
+    QuotedDraft {
+        request: QuoteRequest,
+    },
     /// A message written here, taken apart so that it can be edited again:
     /// one saved among the drafts, or one in the outbox that no server has
     /// taken. Nothing changes: the client saves or sends the draft with
@@ -415,28 +543,38 @@ pub enum Query {
     /// key's primary key with its revocation signature, which a keyserver
     /// or a correspondent takes to learn the revocation. Refused when the
     /// key is not revoked ([`Command::RevokeKey`]).
-    RevocationCertificate { id: KeyId },
+    RevocationCertificate {
+        id: KeyId,
+    },
     /// The mail accounts of the JMAP server `account` is signed in to that
     /// the signed-in person may open: their own and those shared with them,
     /// with the ids that [`JmapSettings::account_id`](crate::JmapSettings)
     /// names. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
     /// for an account that is not a JMAP one.
-    JmapAccounts { account: AccountId },
+    JmapAccounts {
+        account: AccountId,
+    },
     /// The messages the server holds for later of an `account` whose mailbox
     /// is no longer available: nothing can cancel them or learn what becomes
     /// of them. Empty while the mailbox is available. Answered with
     /// [`Response::Outbox`]; see [`Command::OpenMailbox`].
-    StrandedOutgoing { account: AccountId },
+    StrandedOutgoing {
+        account: AccountId,
+    },
     /// The principals (RFC 9670) a mailbox of the JMAP account can be shared
     /// with, whose ids are the identifiers of
     /// [`Query::MailboxAcl`] entries. Refused with
     /// [`FailureKind::Unsupported`](crate::FailureKind) for an account whose
     /// server has no principals.
-    SharingPrincipals { account: AccountId },
+    SharingPrincipals {
+        account: AccountId,
+    },
     /// The colors the account's server gives its keywords (Outlook
     /// categories). A server without keyword colors is refused with
     /// [`FailureKind::Unsupported`](crate::FailureKind).
-    KeywordColors { account: AccountId },
+    KeywordColors {
+        account: AccountId,
+    },
     /// The saved searches (smart folders), by name regardless of case.
     SavedSearches,
     /// The tags, by name regardless of case.
@@ -457,7 +595,9 @@ pub enum Query {
     /// A draft made of a template: its subject and bodies with the
     /// request's values filled in. Nothing is saved; the draft is sent back
     /// as [`Command::SendMessage`] or kept as a draft.
-    TemplateDraft { request: TemplateRequest },
+    TemplateDraft {
+        request: TemplateRequest,
+    },
     /// The reply reminders, soonest first.
     ReplyReminders,
     /// The retention policies, by folder.
@@ -509,13 +649,17 @@ pub enum Query {
     /// Fails for an identity without a key, and with
     /// [`FailureKind::Unavailable`](crate::FailureKind) when the lookup gets
     /// no answer.
-    DkimPublication { identity: IdentityId },
+    DkimPublication {
+        identity: IdentityId,
+    },
     /// The quota roots of an IMAP account with every limit they hold, for
     /// changing them with [`Command::SetQuota`]: unlike [`Query::Quota`], it
     /// names the roots without a limit and the limits FluxMail has no name
     /// for. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
     /// for an account whose limits cannot be set.
-    QuotaRoots { account: AccountId },
+    QuotaRoots {
+        account: AccountId,
+    },
 }
 
 /// The answer to a [`Query`].
@@ -540,6 +684,7 @@ pub enum Response {
     ReaderBody(Option<MessageBody>),
     RemoteHtml(Option<String>),
     MessageSource(MessageSource),
+    ForwardedMessage(Bytes),
     MessageAuthentication(MessageAuthentication),
     SenderLogo(Option<SenderLogo>),
     SenderLogos(Vec<DomainLogo>),
@@ -547,6 +692,18 @@ pub enum Response {
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
     IndexedAttachment(Bytes),
+    AttachmentGeneration(Option<u64>),
+    ValidateAttachments(Vec<bool>),
+    BeginAttachmentRetention(u64),
+    SetAttachmentRetained,
+    AttachmentStorageFull,
+    AttachmentRetentionCanceled,
+    BeginAttachmentStage(String),
+    AppendAttachmentStage,
+    FinishAttachmentStage(crate::StagedProbe),
+    StagedAttachmentProbe(Option<crate::StagedProbe>),
+    StageAttachment(String),
+    StagedAttachment(Bytes),
     Search(SearchResult),
     Correspondence(crate::CorrespondencePage),
     CorrespondenceStats(Vec<crate::CorrespondenceStats>),
@@ -630,6 +787,18 @@ pub enum Response {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
+    RecordAttachmentUse {
+        source: crate::AttachmentRef,
+    },
+    ClearAttachmentHistory {
+        account: Option<AccountId>,
+    },
+    CancelAttachmentRetention {
+        operation: u64,
+    },
+    ReleaseStagedAttachment {
+        token: String,
+    },
     AddAccount(NewAccount),
     /// Sets an account's servers, after signing in with them succeeds; the
     /// account then syncs. `secret` is the password or token the settings'
@@ -1776,12 +1945,28 @@ pub enum Command {
     },
 }
 
+impl Event {
+    pub fn attachment_change(&self) -> Option<crate::AttachmentChange> {
+        match self {
+            Self::AttachmentIndexChanged => Some(crate::AttachmentChange::Catalog),
+            Self::AttachmentUsageChanged => Some(crate::AttachmentChange::Results),
+            Self::AttachmentChanged { change } => Some(*change),
+            _ => None,
+        }
+    }
+}
+
 /// A change to the engine's state, in the order the engine applied it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
-    /// The visible attachment sources or their cached sizes have changed.
+    /// The visible attachment sources have changed and may need scanning.
     AttachmentIndexChanged,
+    /// Legacy combined notification for retention and history.
+    AttachmentUsageChanged,
+    AttachmentChanged {
+        change: crate::AttachmentChange,
+    },
     AccountAdded(Account),
     /// The account's fields changed; replaces it.
     AccountUpdated(Account),
@@ -2658,6 +2843,7 @@ mod tests {
             translations: vec!["你好".to_owned(), "世界".to_owned()],
         }));
         round_trip(&Query::MessageSource { id });
+        round_trip(&Query::ForwardedMessage { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });
         round_trip(&Query::SenderLogos);
@@ -3042,6 +3228,9 @@ mod tests {
             id,
             raw: Bytes(b"Subject: x\r\n\r\nbody".to_vec()),
         }));
+        round_trip(&Response::ForwardedMessage(Bytes(
+            b"Subject: x\r\n\r\nbody".to_vec(),
+        )));
         round_trip(&Response::MessageAuthentication(authentication()));
         round_trip(&Response::SenderLogo(Some(crate::SenderLogo {
             domain: "example.org".to_owned(),
@@ -4109,7 +4298,74 @@ mod tests {
     }
 
     #[test]
+    fn attachment_change_classifies_old_and_new_wire_events() {
+        use crate::AttachmentChange;
+        for (wire, expected) in [
+            ("attachment_index_changed", AttachmentChange::Catalog),
+            ("attachment_usage_changed", AttachmentChange::Results),
+        ] {
+            let event: Event = serde_json::from_value(serde_json::json!({"type": wire})).unwrap();
+            assert_eq!(event.attachment_change(), Some(expected));
+        }
+        for change in [
+            AttachmentChange::Availability,
+            AttachmentChange::Retention,
+            AttachmentChange::RecentUsage,
+        ] {
+            let event = Event::AttachmentChanged { change };
+            assert_eq!(event.attachment_change(), Some(change));
+            round_trip(&event);
+        }
+    }
+
+    #[test]
+    fn attachment_stage_preserves_binary_prefix_and_large_offset() {
+        let token = "test-stage".to_owned();
+        let probe = crate::StagedProbe {
+            size: 1 << 34,
+            prefix: Bytes(vec![0, 128, 255]),
+            sha256: "a".repeat(64),
+        };
+        round_trip(&Query::BeginAttachmentStage { size: probe.size });
+        round_trip(&Query::AppendAttachmentStage {
+            token: token.clone(),
+            offset: probe.size - 3,
+            bytes: probe.prefix.clone(),
+        });
+        round_trip(&Query::FinishAttachmentStage {
+            token: token.clone(),
+        });
+        round_trip(&Query::StagedAttachmentProbe { token });
+        round_trip(&Response::FinishAttachmentStage(probe.clone()));
+        round_trip(&Response::StagedAttachmentProbe(Some(probe)));
+    }
+
+    #[test]
     fn attachment_catalog_round_trips() {
+        let source = crate::AttachmentRef {
+            message: MessageId::new(8),
+            generation: 23,
+            part: crate::PartId("2.1".into()),
+        };
+        round_trip(&Query::ValidateAttachments {
+            files: vec![source.clone()],
+        });
+        round_trip(&Query::SetAttachmentRetained {
+            source: source.clone(),
+            retained: true,
+            operation: 17,
+        });
+        round_trip(&Command::RecordAttachmentUse {
+            source: source.clone(),
+        });
+        round_trip(&AttachmentContent::Staged {
+            token: "session-copy".into(),
+            size: 37,
+            source: Some(source),
+            expected_sender: Some("ada@example.com".into()),
+            copied_from: Some((MessageId::new(7), Some(PartId("2".into())))),
+        });
+        round_trip(&Event::AttachmentUsageChanged);
         round_trip(&Query::AttachmentResults {
             filter: crate::AttachmentFilter {
                 query: "成本 budget".into(),
@@ -4850,6 +5106,7 @@ mod tests {
         round_trip(&Command::SendMerge {
             request: crate::MergeRequest {
                 template: template.id,
+                checked_attachments: template.draft.attachments.clone(),
                 account: AccountId::new(1),
                 identity: Some(IdentityId::new(2)),
                 compose: ComposeId(100),

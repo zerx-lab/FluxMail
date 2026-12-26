@@ -117,6 +117,8 @@ pub(super) fn resume(fields: &ComposeFields, edited: &EditedDraft) {
                     AttachmentOrigin::Added
                 },
                 attachment: file.clone(),
+                lease: None,
+                source_address: None,
             }
         })
         .collect();
@@ -140,7 +142,7 @@ pub(super) fn offer_undo(store: Store, nav: Nav, cache: ComposeTabCache, session
     else {
         return;
     };
-    let request = session.request.clone();
+    let request = session.request.borrow().clone();
     store
         .notifications()
         .offer_undo(nsh_core::t!("compose.undo.sent"), move || {

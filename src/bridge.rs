@@ -25,7 +25,7 @@ use std::{
 };
 
 use fluxmail_proto::{
-    Command as ProtoCommand, Event as ProtoEvent, MailboxId, Query as ProtoQuery,
+    AttachmentChange, Command as ProtoCommand, Event as ProtoEvent, MailboxId, Query as ProtoQuery,
 };
 use nsh_base::theme;
 use nsh_core::{JsonValue, prelude::*};
@@ -134,15 +134,14 @@ pub(crate) fn bind_active_app(store: Store, nav: Nav, prefs: Preferences, extens
         if listeners.is_empty() {
             return;
         }
-        let Ok(payload) = serde_json::to_value(event) else {
-            return;
-        };
         let callbacks: Vec<Callback<JsonValue>> =
             listeners.iter().map(|(_, cb)| cb.clone()).collect();
         drop(listeners);
-        for cb in callbacks {
-            cb.post(payload.clone());
-        }
+        forward_event(event, |payload| {
+            for cb in &callbacks {
+                cb.post(payload.clone());
+            }
+        });
     });
     let active = ActiveApp {
         store,
@@ -845,6 +844,98 @@ pub fn AttachmentSecurityInspectorExt(
 // 3. Typed Imperative Protocol & Host Modules (`#[module]`)
 // ============================================================================
 
+// Preserve the old combined event only at the external boundary. Internal
+// subscribers get one typed change, so a pin does not refresh the list twice.
+fn forward_event(event: &ProtoEvent, mut post: impl FnMut(JsonValue)) {
+    if let Ok(payload) = serde_json::to_value(event) {
+        post(payload);
+    }
+    if matches!(
+        event.attachment_change(),
+        Some(AttachmentChange::Retention | AttachmentChange::RecentUsage)
+    ) && let Ok(payload) = serde_json::to_value(ProtoEvent::AttachmentUsageChanged)
+    {
+        post(payload);
+    }
+}
+
+fn bridge_query(query: JsonValue) -> Result<ProtoQuery, String> {
+    let parsed =
+        serde_json::from_value(query).map_err(|err| format!("invalid Query JSON: {err}"))?;
+    match parsed {
+        // Reject before dispatch: if JS reloads before the reply, no owner
+        // can release the anonymous file or cancel the retention operation.
+        // Native editors acquire both through the store's lease broker.
+        ProtoQuery::StageAttachment { .. }
+        | ProtoQuery::BeginAttachmentRetention
+        | ProtoQuery::BeginAttachmentStage { .. }
+        | ProtoQuery::AppendAttachmentStage { .. }
+        | ProtoQuery::FinishAttachmentStage { .. }
+        | ProtoQuery::StagedAttachmentProbe { .. } => {
+            Err("attachment leases require a native session".to_owned())
+        }
+        other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod attachment_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn raw_queries_cannot_acquire_attachment_leases_before_js_disposal() {
+        use fluxmail_proto::Bytes;
+        let token = "stage".to_owned();
+        for query in [
+            ProtoQuery::StageAttachment {
+                bytes: Bytes(vec![3]),
+            },
+            ProtoQuery::BeginAttachmentRetention,
+            ProtoQuery::BeginAttachmentStage { size: 1 },
+            ProtoQuery::AppendAttachmentStage {
+                token: token.clone(),
+                offset: 0,
+                bytes: Bytes(vec![1]),
+            },
+            ProtoQuery::FinishAttachmentStage {
+                token: token.clone(),
+            },
+            ProtoQuery::StagedAttachmentProbe { token },
+        ] {
+            assert!(bridge_query(serde_json::to_value(query).unwrap()).is_err());
+        }
+        let read = ProtoQuery::Attachment {
+            message: fluxmail_proto::MessageId::new(1),
+            part: fluxmail_proto::PartId("2".into()),
+            range: Some((0, 128)),
+        };
+        assert_eq!(
+            bridge_query(serde_json::to_value(&read).unwrap()).unwrap(),
+            read
+        );
+    }
+
+    #[test]
+    fn attachment_listeners_receive_the_old_notification_only_for_usage_changes() {
+        for change in [
+            AttachmentChange::Retention,
+            AttachmentChange::RecentUsage,
+            AttachmentChange::Availability,
+        ] {
+            let event = ProtoEvent::AttachmentChanged { change };
+            let mut seen = Vec::new();
+            forward_event(&event, |json| {
+                seen.push(serde_json::from_value::<ProtoEvent>(json).unwrap())
+            });
+            let mut expected = vec![event];
+            if change != AttachmentChange::Availability {
+                expected.push(ProtoEvent::AttachmentUsageChanged);
+            }
+            assert_eq!(seen, expected);
+        }
+    }
+}
+
 /// Protocol-level mail store bridge for TSX extensions and hot-updated `.nshpkg`
 /// bundles. Speaks `fluxmail_proto` (`Query`, `Response`, `Command`, `Event`) as
 /// JSON values so new protocol capabilities work without recompiling native glue.
@@ -853,11 +944,9 @@ pub struct FluxMailStore;
 
 #[module]
 impl FluxMailStore {
-    /// Executes any `fluxmail_proto::Query` serialized as JSON and resolves with
-    /// the corresponding `fluxmail_proto::Response` JSON object.
+    /// Executes a public JSON query. Incremental staging is editor-owned.
     pub async fn query(query: JsonValue) -> Result<JsonValue, String> {
-        let parsed: ProtoQuery =
-            serde_json::from_value(query).map_err(|err| format!("invalid Query JSON: {err}"))?;
+        let parsed = bridge_query(query)?;
         let store = with_active_app(|app| app.store)?;
         let response = store
             .query_raw(parsed)

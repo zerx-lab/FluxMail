@@ -308,8 +308,12 @@ impl Notifications {
         });
     }
 
+    pub(crate) fn top_dialog(self) -> Option<u64> {
+        self.dialogs.with(|dialogs| dialogs.last().copied())
+    }
+
     pub(crate) fn visible(self, dialog: Option<u64>) -> Option<Rc<Notice>> {
-        if self.dialogs.with(|dialogs| dialogs.last().copied()) != dialog {
+        if self.top_dialog() != dialog {
             return None;
         }
         let defer = self.sync_deferrals.get() > 0;
@@ -327,7 +331,7 @@ impl Notifications {
 
     /// The finished task the top surface names (tracked).
     pub(crate) fn finished(self, dialog: Option<u64>) -> Option<(u64, SharedString)> {
-        (self.dialogs.with(|dialogs| dialogs.last().copied()) == dialog)
+        (self.top_dialog() == dialog)
             .then(|| self.done.get())
             .flatten()
     }
@@ -469,6 +473,7 @@ impl Notifications {
     /// height through the returned function as layout gives it one.
     pub(crate) fn pin_bottom_bar(self) -> impl Fn(f32) + Copy + 'static {
         let id = self.next_id();
+        let surface = use_context::<SurfaceShown>();
         self.bottom_bars.update(|bars| bars.push((id, 0.0)));
         cleanup(move || {
             if let Some(mut bars) = self.bottom_bars.try_get() {
@@ -477,6 +482,11 @@ impl Notifications {
             }
         });
         move |height| {
+            let height = if surface.is_none_or(|shown| shown.0.get()) {
+                height
+            } else {
+                0.0
+            };
             let moved = self.bottom_bars.with_untracked(|bars| {
                 bars.iter()
                     .any(|(bar, known)| *bar == id && (known - height).abs() > f32::EPSILON)

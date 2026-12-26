@@ -383,6 +383,42 @@ pub trait Storage: Send {
     /// from, changes the result revision but must not start another pass.
     fn attachment_revision(&self) -> Result<u64, StorageError>;
 
+    /// The exact part still belongs to a published, visible catalog entry.
+    fn attachment_member(
+        &self,
+        source: &fluxmail_proto::AttachmentRef,
+    ) -> Result<bool, StorageError>;
+
+    /// Pin a complete decoded part, or release it to ordinary eviction.
+    /// A stale or missing source returns false without changing the cache.
+    fn retain_attachment(
+        &mut self,
+        source: &fluxmail_proto::AttachmentRef,
+        data: Option<&[u8]>,
+    ) -> Result<bool, StorageError>;
+    fn record_attachment_use(
+        &mut self,
+        message: MessageId,
+        part: &PartId,
+        generation: u64,
+    ) -> Result<(), StorageError>;
+    /// Forget uses by source account, including server releases through `now`
+    /// (Unix seconds) that the local worker has not yet claimed.
+    fn clear_attachment_history(
+        &mut self,
+        account: Option<AccountId>,
+        now: i64,
+    ) -> Result<(), StorageError>;
+
+    /// Track originals until a send succeeds; canceled entries leave no history.
+    fn track_attachment_send(
+        &mut self,
+        id: OutboxId,
+        files: &[fluxmail_proto::AttachmentRef],
+    ) -> Result<(), StorageError>;
+    /// True only when this acceptance consumed tracked originals and updated history.
+    fn finish_attachment_send(&mut self, id: OutboxId) -> Result<bool, StorageError>;
+
     /// Metadata probes must not transfer attachment or message bytes.
     fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError>;
     fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
@@ -899,8 +935,8 @@ pub trait Storage: Send {
     /// A cached part of the message, decoded.
     fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError>;
 
-    /// Caches a part of the message, replacing an earlier copy; `Ok(false)`
-    /// when there is no such message.
+    /// Caches a part without overwriting explicitly retained bytes.
+    /// Returns `Ok(false)` when there is no such message.
     fn set_message_part(
         &mut self,
         id: MessageId,
@@ -908,8 +944,8 @@ pub trait Storage: Send {
         data: Vec<u8>,
     ) -> Result<bool, StorageError>;
 
-    /// Deletes cached parts, oldest cached first, until they hold at most
-    /// `max_bytes` together. Returns the bytes freed.
+    /// Evicts oldest unpinned parts until their total is at most `max_bytes`.
+    /// Retained parts are outside this budget. Returns the bytes freed.
     fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError>;
 
     // Threads
@@ -2448,6 +2484,9 @@ pub struct Filing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub item: OutboxItem,
+    /// A durable delivery checkpoint, including a split SMTP group whose
+    /// remaining recipients are still pending. Does not change retryability.
+    pub delivered: bool,
     pub envelope: Envelope,
     pub replaces: Option<MessageId>,
     pub reply_of: Option<MessageId>,
@@ -2755,6 +2794,9 @@ pub struct AutocryptPeer {
 /// Why a [`Storage`] call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    /// The local storage volume cannot accommodate the requested write.
+    #[error("local storage is full")]
+    Full,
     /// A uniqueness rule refused the write.
     #[error("the record already exists")]
     Duplicate,

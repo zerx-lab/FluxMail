@@ -23,6 +23,10 @@ use std::{
 
 use nsh_core::prelude::*;
 
+mod attachments;
+pub use attachments::{AttachmentContext, AttachmentSnapshot, use_attachment_context};
+pub(crate) use attachments::{attachment_toolbar, picker_toolbar};
+
 use crate::{
     attachment_security::UNINSPECTED,
     commands::Group,
@@ -117,7 +121,8 @@ pub enum SlotId {
     ComposeFooter,
     /// Header action slot in the Contacts directory pane.
     ContactsHeader,
-    /// Actions in the attachment center toolbar.
+    /// Actions in the attachment center and picker. Only center contributions
+    /// receive a live [`use_attachment_context`] capability.
     AttachmentToolbar,
     /// Additional sections below the Accounts settings list.
     SettingsAccountsAfter,
@@ -1321,7 +1326,7 @@ impl Extensions {
                 table.security_inspectors.push(reg);
                 table
                     .security_inspectors
-                    .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.reg_id.cmp(&b.reg_id)));
+                    .sort_by_key(|entry| (entry.order, entry.reg_id));
                 reg_id
             })
             .unwrap_or(0);
@@ -1370,6 +1375,15 @@ impl Extensions {
         slot: SlotId,
         context: impl Fn() -> C + 'static,
     ) -> AnyElement {
+        self.render_scoped_slot(slot, context, None)
+    }
+
+    fn render_scoped_slot<C: IntoSlotContext + 'static>(
+        self,
+        slot: SlotId,
+        context: impl Fn() -> C + 'static,
+        center: Option<attachments::Source>,
+    ) -> AnyElement {
         let target = slot.key();
         let ctx_memo = computed(move || context().into_slot_context(target));
         let entries = move || {
@@ -1388,7 +1402,17 @@ impl Extensions {
                     ..
                 } = entry.get_untracked();
                 let name = id.as_str();
-                let base_key = format!("slot:{reg_id}:{name}");
+                let base_key = if slot == SlotId::AttachmentToolbar {
+                    // Renderer shares content (including its ambient context)
+                    // across placements with equal keys and props. A toolbar
+                    // capability must belong to exactly one mounted entry.
+                    static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
+                    let mount = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
+                    attachments::provide(center.clone());
+                    format!("toolbar:{mount}:{reg_id}:{name}")
+                } else {
+                    format!("slot:{reg_id}:{name}")
+                };
                 isolated(&name, move || {
                     let ctx = ctx_memo.get();
                     let render_key = match &ctx.scope {
@@ -1558,11 +1582,14 @@ impl Extensions {
             .flatten()
     }
 
+    fn inspector_snapshot(self) -> Option<Vec<AttachmentSecurityInspectorRegistration>> {
+        self.with_table(|table| table.security_inspectors.clone())
+    }
+
     /// Tracked list of registered attachment security inspectors.
     pub fn security_inspectors(self) -> Vec<AttachmentSecurityInspectorRegistration> {
         let _ = self.revision.get();
-        self.with_table(|table| table.security_inspectors.clone())
-            .unwrap_or_default()
+        self.inspector_snapshot().unwrap_or_default()
     }
 
     /// Runs every registered external security inspector over `input` and merges
@@ -1571,17 +1598,37 @@ impl Extensions {
     pub async fn run_security_inspectors(
         self,
         input: AttachmentInspectionInput,
-        mut report: fluxmail_proto::AttachmentSecurityReport,
+        report: fluxmail_proto::AttachmentSecurityReport,
     ) -> fluxmail_proto::AttachmentSecurityReport {
-        let inspectors = self
-            .with_table(|table| table.security_inspectors.clone())
-            .unwrap_or_default();
+        self.inspect_and_judge(input, report).await.0
+    }
+
+    /// The report, and whether it warns of more than inspectors that failed.
+    pub(crate) async fn inspect_and_judge(
+        self,
+        input: AttachmentInspectionInput,
+        mut report: fluxmail_proto::AttachmentSecurityReport,
+    ) -> (fluxmail_proto::AttachmentSecurityReport, bool) {
+        let warns = |report: &fluxmail_proto::AttachmentSecurityReport| {
+            // One of an extension may give a level alone, or findings alone.
+            report.has_warnings()
+                || report.strip_recommended
+                || report
+                    .findings
+                    .iter()
+                    .any(|f| f.level >= fluxmail_proto::AttachmentRiskLevel::Suspicious)
+        };
+        let mut suspect = warns(&report);
+        let inspectors = self.inspector_snapshot().unwrap_or_default();
         for inspector in inspectors {
             let answer = answer_within(inspector.inspect(input.clone()), INSPECTION_PATIENCE)
                 .await
                 .unwrap_or_else(|| Err("no answer in time".to_owned()));
             match answer {
-                Ok(extra) => report.merge(extra),
+                Ok(extra) => {
+                    suspect |= warns(&extra);
+                    report.merge(extra);
+                }
                 Err(err) => {
                     log::warn!(
                         "attachment security inspector '{}' failed: {err}",
@@ -1599,7 +1646,16 @@ impl Extensions {
                 }
             }
         }
-        report
+        // The kind of a finding may ask for it at any level.
+        let suspect = suspect || report.strip_recommended;
+        (report, suspect)
+    }
+
+    /// Avoid copying complete files into extension inputs when no inspector
+    /// is installed. A disposed registry must not bypass outbound policy.
+    pub(crate) fn has_outgoing_inspectors(self) -> bool {
+        self.with_table(|table| !table.security_inspectors.is_empty())
+            .unwrap_or(true)
     }
 
     /// Tracked list of registered custom attachment viewers.

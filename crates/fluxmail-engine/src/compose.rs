@@ -31,7 +31,7 @@
 //! brings `Content-Type` (and `Content-Transfer-Encoding` when it has one).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,14 +40,14 @@ use fluxmail_proto::{
     ReceiptKind, Sensitivity,
 };
 use mail_builder::MessageBuilder;
-use mail_builder::headers::HeaderType;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::date::Date;
 use mail_builder::headers::message_id::MessageId;
 use mail_builder::headers::raw::Raw;
 use mail_builder::headers::text::Text;
-use mail_builder::mime::{BodyPart, MimePart};
+use mail_builder::headers::{Header, HeaderType};
+use mail_builder::mime::{BodyPart, MimePart, make_boundary};
 use mail_parser::html_to_text;
 use serde::{Deserialize, Serialize};
 
@@ -61,8 +61,12 @@ pub(crate) mod quote;
 
 pub(crate) use abuse::{AbuseReport, abuse_report};
 pub(crate) use protected::{
-    HIDDEN_SUBJECT, Protected, inline_message, protected_entity, without_blind,
+    HIDDEN_SUBJECT, InlineMessage, Protected, protected_entity, without_blind,
 };
+
+/// Per-index deferred payloads. `None` uses the bytes borrowed by `File`.
+pub(crate) type ResolveFiles<'a> =
+    dyn Fn(usize) -> Result<Option<fluxmail_proto::Bytes>, crate::Error> + 'a;
 
 /// How many ids a `References` header keeps: the first one, which names the
 /// thread, and the newest ones. Servers and clients limit the line, and a
@@ -236,9 +240,7 @@ pub fn headers(outgoing: &Outgoing<'_>) -> Vec<u8> {
 /// the plain-text body is written.
 pub fn inner_entity(outgoing: &Outgoing<'_>, text: TextFormat) -> Vec<u8> {
     let mut out = Vec::new();
-    MessageBuilder::new()
-        .body(content(outgoing, text))
-        .serialize_body(&mut out);
+    write_content(outgoing, text, &mut out);
     out
 }
 
@@ -287,50 +289,43 @@ pub fn envelope(outgoing: &Outgoing<'_>) -> Envelope {
     envelope
 }
 
-/// Where in `raw`, the finished message, the base64 content of each of
-/// `files` lies, so that a server that holds the message each was taken from
-/// can build the sent copy from its own bytes of it. A file is a message and
-/// part of it, and the bytes the part decodes to. It is found by its
-/// content, as a base64 part of `raw` that decodes to exactly these bytes; a
-/// file that is not found, because it is empty or a layer after composing
-/// changed it, is left out and goes as text. The range is the base64 text
-/// without the line breaks that end it, which the text after it keeps, so
-/// that a server's own bytes of the file, with or without them, fit in
-/// its place. Sorted by position.
-pub fn stored_parts(
-    raw: &[u8],
-    files: &[(fluxmail_proto::MessageId, &fluxmail_proto::PartId, &[u8])],
-) -> Vec<StoredPart> {
-    let Some(parsed) = mail_parser::MessageParser::default().parse(raw) else {
-        return Vec::new();
-    };
-    let mut found: Vec<StoredPart> = Vec::with_capacity(files.len());
-    for &(message, part, data) in files {
-        if data.is_empty() {
-            continue;
+/// Source hints keyed by draft index. Record only the ranges the writer
+/// actually emits, in wire order (inline files can move ahead of others).
+#[derive(Default)]
+pub(crate) struct Reuse {
+    pub(crate) pending: BTreeMap<usize, (fluxmail_proto::MessageId, fluxmail_proto::PartId)>,
+    pub(crate) recorded: Vec<StoredPart>,
+}
+
+impl Reuse {
+    fn record(&mut self, index: usize, offset: usize, raw: &[u8]) {
+        let Some((message, part)) = self.pending.remove(&index) else {
+            return;
+        };
+        let Some(leaf) = raw.get(offset..) else {
+            return;
+        };
+        let Some(separator) = leaf.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+            return;
+        };
+        let (headers, _) = leaf.split_at(separator);
+        if !headers.split(|&byte| byte == b'\n').any(|line| {
+            line.trim_ascii_end()
+                .eq_ignore_ascii_case(b"Content-Transfer-Encoding: base64")
+        }) {
+            return;
         }
-        let hit = parsed.parts().find_map(|candidate| {
-            let start = usize::try_from(candidate.offset_body()).ok()?;
-            let end = usize::try_from(candidate.offset_end()).ok()?;
-            let end = start.saturating_add(raw.get(start..end)?.trim_ascii_end().len());
-            let base64 = candidate
-                .content_transfer_encoding()
-                .is_some_and(|name| name.trim().eq_ignore_ascii_case("base64"));
-            let taken = found.iter().any(|stored| stored.start == start);
-            (base64 && !taken && !candidate.is_multipart() && *candidate.decoded() == *data)
-                .then_some((start, end))
-        });
-        if let Some((start, end)) = hit {
-            found.push(StoredPart {
+        let start = offset + separator + 4;
+        let end = raw.trim_ascii_end().len();
+        if start < end {
+            self.recorded.push(StoredPart {
                 message,
-                part: part.clone(),
+                part,
                 start,
                 end,
             });
         }
     }
-    found.sort_by_key(|stored| stored.start);
-    found
 }
 
 /// The `type/subtype` for a file name, by its extension; `application/octet-stream`
@@ -767,11 +762,23 @@ pub(crate) fn render_protected(
         message.extend_from_slice(&protected.entity);
         return message;
     }
-    let mut out = Vec::new();
-    top(outgoing, with_bcc, autocrypt, &outgoing.subject)
-        .body(content(outgoing, TextFormat::Flowed))
-        .serialize(&mut out);
+    let mut out = top_headers(outgoing, with_bcc, autocrypt, &outgoing.subject);
+    write_content(outgoing, TextFormat::Flowed, &mut out);
     out
+}
+
+/// Resolve each staged file only when its part is ready to be encoded.
+/// The wire message, not all the decoded files, grows with the draft.
+pub(crate) fn render_staged(
+    outgoing: &Outgoing<'_>,
+    with_bcc: bool,
+    autocrypt: Option<&str>,
+    resolve: &ResolveFiles<'_>,
+    reuse: &mut Reuse,
+) -> Result<Vec<u8>, crate::Error> {
+    let mut out = top_headers(outgoing, with_bcc, autocrypt, &outgoing.subject);
+    write_parts(outgoing, TextFormat::Flowed, &mut out, resolve, reuse)?;
+    Ok(out)
 }
 
 fn top_headers(
@@ -882,7 +889,18 @@ fn with_list<'b>(
 /// The body of `outgoing` as one MIME entity: `multipart/mixed` around
 /// `multipart/related` around `multipart/alternative`, each only when the
 /// message needs it.
-fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
+fn write_content(outgoing: &Outgoing<'_>, format: TextFormat, out: &mut Vec<u8>) {
+    write_parts(outgoing, format, out, |_| Ok(None), &mut Reuse::default())
+        .unwrap_or_else(|never: std::convert::Infallible| match never {});
+}
+
+fn write_parts<'b, E>(
+    outgoing: &'b Outgoing<'_>,
+    format: TextFormat,
+    out: &mut Vec<u8>,
+    mut resolve: impl FnMut(usize) -> Result<Option<fluxmail_proto::Bytes>, E>,
+    reuse: &mut Reuse,
+) -> Result<(), E> {
     // A draft with only HTML gets the same words as plain text, so that a
     // reader that shows no HTML (and a spam filter) has something to read.
     let text: Option<Cow<'b, str>> = match outgoing.text.as_deref() {
@@ -905,7 +923,9 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
         ),
     });
     if format == TextFormat::Verbatim {
-        return text.unwrap_or_else(|| MimePart::new("text/plain", ""));
+        text.unwrap_or_else(|| MimePart::new("text/plain", ""))
+            .write_part(out);
+        return Ok(());
     }
     let html = outgoing
         .html
@@ -927,8 +947,8 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
         }
         _ => Vec::new(),
     };
-    let (inline, attached): (Vec<&File<'_>>, Vec<&File<'_>>) =
-        outgoing.files.iter().partition(|file| {
+    let (inline, attached): (Vec<_>, Vec<_>) =
+        outgoing.files.iter().enumerate().partition(|(_, file)| {
             file.content_id.as_deref().map(clean_id).is_some_and(|id| {
                 !id.is_empty() && shown.iter().any(|name| name.eq_ignore_ascii_case(&id))
             })
@@ -946,26 +966,71 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
             main_type = kind;
         }
     }
-    let mut main = if alternatives.len() > 1 {
+    let main = if alternatives.len() > 1 {
         main_type = "multipart/alternative";
         Some(MimePart::new("multipart/alternative", alternatives))
     } else {
         alternatives.pop()
     };
-    if !inline.is_empty() {
-        let mut parts: Vec<MimePart<'b>> = main.into_iter().collect();
-        parts.extend(inline.into_iter().map(|file| file_part(file, true)));
-        main = Some(MimePart::new(
+    if inline.is_empty() && attached.is_empty() {
+        main.unwrap_or_else(|| MimePart::new("text/plain", ""))
+            .write_part(out);
+        return Ok(());
+    }
+
+    // mail-builder normally borrows every leaf until the entire tree has
+    // been serialized. Write just the two outer containers incrementally;
+    // it still encodes all headers, alternatives and file parts.
+    let mixed = (!attached.is_empty()).then(|| {
+        let boundary = multipart(out, ContentType::new("multipart/mixed"));
+        if main.is_some() || !inline.is_empty() {
+            delimiter(out, &boundary, false);
+        }
+        boundary
+    });
+    let related = (!inline.is_empty()).then(|| {
+        let boundary = multipart(
+            out,
             ContentType::new("multipart/related").attribute("type", main_type),
-            parts,
-        ));
+        );
+        delimiter(out, &boundary, false);
+        boundary
+    });
+    if let Some(main) = main {
+        main.write_part(out);
     }
-    if attached.is_empty() {
-        return main.unwrap_or_else(|| MimePart::new("text/plain", ""));
+    for (files, boundary, inline) in [(inline, related, true), (attached, mixed, false)] {
+        if let Some(boundary) = boundary {
+            for (index, file) in files {
+                let resolved = resolve(index)?;
+                delimiter(out, &boundary, false);
+                let offset = out.len();
+                file_part_data(file, inline, resolved.as_deref().unwrap_or(file.data))
+                    .write_part(out);
+                reuse.record(index, offset, out);
+            }
+            delimiter(out, &boundary, true);
+        }
     }
-    let mut parts: Vec<MimePart<'b>> = main.into_iter().collect();
-    parts.extend(attached.into_iter().map(|file| file_part(file, false)));
-    MimePart::new("multipart/mixed", parts)
+    Ok(())
+}
+
+fn multipart(out: &mut Vec<u8>, content_type: ContentType<'_>) -> String {
+    let boundary = make_boundary("_");
+    out.extend_from_slice(b"Content-Type: ");
+    content_type
+        .attribute("boundary", boundary.as_str())
+        .write_header(out, 14);
+    boundary
+}
+
+fn delimiter(out: &mut Vec<u8>, boundary: &str, last: bool) {
+    out.extend_from_slice(b"\r\n--");
+    out.extend_from_slice(boundary.as_bytes());
+    if last {
+        out.extend_from_slice(b"--");
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 /// A file as a part: base64, or text when it is text, with its name in
@@ -974,6 +1039,10 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
 /// body as it is goes as a plain file. Text with a NUL or a carriage return
 /// of its own, which `7bit` forbids and a relay may change, is base64 too.
 fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
+    file_part_data(file, inline, file.data)
+}
+
+fn file_part_data<'b>(file: &'b File<'_>, inline: bool, data: &'b [u8]) -> MimePart<'b> {
     let declared = file.mime_type.trim();
     let mime_type = if is_mime_type(declared) {
         declared
@@ -981,7 +1050,7 @@ fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
         mime_type_for(&file.name)
     };
     let is_message = mime_type.eq_ignore_ascii_case("message/rfc822");
-    let verbatim = is_message && is_seven_bit(file.data);
+    let verbatim = is_message && is_seven_bit(data);
     let mut content_type = ContentType::new(if is_message && !verbatim {
         OCTET_STREAM
     } else {
@@ -991,14 +1060,14 @@ fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
         .c_type
         .to_ascii_lowercase()
         .starts_with("text/");
-    if is_text && std::str::from_utf8(file.data).is_ok() {
+    if is_text && std::str::from_utf8(data).is_ok() {
         content_type = content_type.attribute("charset", "utf-8");
     }
-    let part = if is_text && has_stray_control(file.data) {
-        let encoded = BodyPart::Binary(Cow::Owned(base64_lines(file.data)));
+    let part = if is_text && has_stray_control(data) {
+        let encoded = BodyPart::Binary(Cow::Owned(base64_lines(data)));
         MimePart::new(content_type, encoded).transfer_encoding("base64")
     } else {
-        MimePart::new(content_type, BodyPart::Binary(Cow::Borrowed(file.data)))
+        MimePart::new(content_type, BodyPart::Binary(Cow::Borrowed(data)))
     };
     let disposition = ContentType::new(if inline { "inline" } else { "attachment" });
     let name = line(&file.name);
@@ -1184,26 +1253,37 @@ mod tests {
     use crate::parse;
 
     #[test]
-    fn the_base64_content_of_a_file_is_located_by_its_bytes() {
+    fn staged_files_are_resolved_once_and_recorded_in_wire_order() {
         let first: Vec<u8> = (0..=255).cycle().take(1000).collect();
         let second = b"second file".to_vec();
-        let unrelated = b"not in the message".to_vec();
         let mut outgoing = draft();
+        outgoing.html = Some("<img src=\"cid:picture\">".to_owned());
         outgoing.files = vec![
-            file("a.bin", "application/octet-stream", None, &first),
-            file("b.bin", "application/octet-stream", None, &second),
+            file("attachment.bin", "application/octet-stream", None, &[]),
+            file("picture.png", "image/png", Some("picture"), &[]),
+            file("empty.bin", "application/octet-stream", None, &[]),
         ];
-        let raw = build(&outgoing);
         let (a, b) = (PartId("2".to_owned()), PartId("3".to_owned()));
-        let found = stored_parts(
-            &raw,
-            &[
-                (MessageId::new(9), &b, &second),
-                (MessageId::new(9), &a, &first),
-                (MessageId::new(9), &a, &unrelated),
-                (MessageId::new(9), &a, &[]),
-            ],
-        );
+        let mut reuse = Reuse::default();
+        let message = MessageId::new(9);
+        reuse.pending.insert(0, (message, b.clone()));
+        reuse.pending.insert(1, (message, a.clone()));
+        reuse.pending.insert(2, (message, PartId("4".to_owned())));
+        let files = [second.clone(), first.clone(), Vec::new()]
+            .map(|bytes| std::cell::Cell::new(Some(bytes)));
+        let raw = render_staged(
+            &outgoing,
+            false,
+            None,
+            &|index| {
+                Ok(Some(fluxmail_proto::Bytes(
+                    files.get(index).unwrap().take().unwrap(),
+                )))
+            },
+            &mut reuse,
+        )
+        .unwrap();
+        let found = reuse.recorded;
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!((found[0].part.clone(), found[1].part.clone()), (a, b));
         for (stored, data) in found.iter().zip([&first, &second]) {

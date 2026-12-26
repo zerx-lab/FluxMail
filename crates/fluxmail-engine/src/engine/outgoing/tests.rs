@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod burl;
+mod staged;
 
 #[derive(Clone, Default)]
 struct Smtp(Arc<Mutex<SmtpState>>);
@@ -2872,6 +2873,38 @@ fn recipient_domains_are_counted_per_transaction() {
 }
 
 #[test]
+fn restart_recovers_attachment_use_between_smtp_narrow_and_history_write() {
+    let (fixture, account, smtp) = setup();
+    let mut storage = fixture.storage.clone();
+    let id = queued_send(
+        &mut storage,
+        account,
+        1,
+        &["first@example.org", "later@example.org"],
+    );
+    storage
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
+    storage
+        .set_outbox_progress(
+            id,
+            Some(&OutboxState::Working),
+            Some(&OutboxPhase::Submitting),
+        )
+        .unwrap();
+    storage
+        .set_outbox_recipients(id, &["later@example.org".into()])
+        .unwrap();
+    assert_eq!(staged::recent(&fixture), 0);
+
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::Unconfirmed);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert_eq!(staged::recent(&fixture), 1);
+}
+
+#[test]
 fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
     let (fixture, account, smtp) = setup();
     {
@@ -2881,9 +2914,17 @@ fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
     }
     let mut storage = fixture.storage.clone();
     let id = queued_send(&mut storage, account, 1, &FIVE[..4]);
+    storage
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
     let (engine, events) = start(&fixture, &smtp, Http::default());
     // The first group went through; the second was refused.
     assert_eq!(failure_of(&engine, id).kind, FailureKind::InvalidInput);
+    assert_eq!(staged::recent(&fixture), 1);
+    engine
+        .execute(Command::ClearAttachmentHistory { account: None })
+        .unwrap();
+    assert_eq!(staged::recent(&fixture), 0);
     assert_eq!(
         storage
             .outbox_entry(id)
@@ -2909,6 +2950,35 @@ fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
         ]
     );
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    assert_eq!(
+        staged::recent(&fixture),
+        0,
+        "retry must not restore cleared use"
+    );
+}
+
+#[test]
+fn discarding_the_rest_of_a_split_send_keeps_the_first_groups_attachment_use() {
+    let (fixture, account, smtp) = setup();
+    {
+        let mut state = smtp.0.lock().unwrap();
+        state.max_recipients = Some(2);
+        state.refuse_at = Some((1, RemoteErrorKind::InvalidInput));
+    }
+    let mut storage = fixture.storage.clone();
+    let id = queued_send(&mut storage, account, 1, &FIVE);
+    storage
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::InvalidInput);
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(staged::recent(&fixture), 1);
 }
 
 #[test]
@@ -2967,6 +3037,30 @@ fn an_international_domain_is_ascii_in_the_envelope_and_the_headers() {
 }
 
 #[test]
+fn forward_inspection_excludes_blind_recipients_without_changing_the_source() {
+    let (fixture, _, smtp) = setup();
+    let raw = b"From: bob@example.org\r\nBcc: hidden@example.org,\r\n secret@example.org\r\n\
+Subject: Original\r\nResent-Bcc: later@example.org\r\n\r\nBcc: this line is text\r\n";
+    fixture.server.deliver_raw("INBOX", raw, unseen());
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let id = latest(&engine, MailboxRole::Inbox);
+    assert_eq!(
+        engine.query(Query::ForwardedMessage { id }).unwrap(),
+        Response::ForwardedMessage(fluxmail_proto::Bytes(
+            b"From: bob@example.org\r\nSubject: Original\r\n\r\nBcc: this line is text\r\n"
+                .to_vec()
+        ))
+    );
+    assert_eq!(
+        engine.query(Query::MessageSource { id }).unwrap(),
+        Response::MessageSource(fluxmail_proto::MessageSource {
+            id,
+            raw: fluxmail_proto::Bytes(raw.to_vec()),
+        })
+    );
+}
+
+#[test]
 fn a_message_forwarded_as_a_file_does_not_name_its_blind_recipients() {
     let (fixture, account, smtp) = setup();
     fixture.server.deliver_raw(
@@ -2976,30 +3070,46 @@ Subject: Original\r\nResent-Bcc: later@example.org\r\n\r\nBcc: this line is text
         unseen(),
     );
     let (engine, events) = start(&fixture, &smtp, Http::default());
-    let mut forward = draft(account);
-    forward.attachments = vec![fluxmail_proto::NewAttachment {
-        name: "Original.eml".to_owned(),
-        mime_type: "message/rfc822".to_owned(),
-        content_id: None,
-        content: fluxmail_proto::AttachmentContent::Message(latest(&engine, MailboxRole::Inbox)),
-    }];
-    queue(&engine, forward);
-    until(&events, |event| matches!(event, Event::MessageSent { .. }));
-    let state = smtp.0.lock().unwrap();
-    let wire = String::from_utf8_lossy(&state.sends.first().unwrap().1);
-    for hidden in [
-        "hidden@example.org",
-        "secret@example.org",
-        "later@example.org",
-    ] {
-        assert!(!wire.contains(hidden), "{wire}");
+    let original = latest(&engine, MailboxRole::Inbox);
+    let Response::MessageSource(source) =
+        engine.query(Query::MessageSource { id: original }).unwrap()
+    else {
+        panic!("missing source");
+    };
+    // The composer sends the copy it inspected.
+    let mut copy = staged::file(&engine, &source.raw.0, None).content;
+    if let fluxmail_proto::AttachmentContent::Staged { copied_from, .. } = &mut copy {
+        *copied_from = Some((original, None));
     }
-    assert!(
-        wire.contains(
-            "From: bob@example.org\r\nSubject: Original\r\n\r\nBcc: this line is text\r\n"
-        ),
-        "{wire}"
-    );
+    for content in [fluxmail_proto::AttachmentContent::Message(original), copy] {
+        let mut forward = draft(account);
+        forward.attachments = vec![fluxmail_proto::NewAttachment {
+            name: "Original.eml".to_owned(),
+            mime_type: "message/rfc822".to_owned(),
+            content_id: None,
+            content,
+        }];
+        queue(&engine, forward);
+        until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    }
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 2);
+    for (_, raw) in &state.sends {
+        let wire = String::from_utf8_lossy(raw);
+        for hidden in [
+            "hidden@example.org",
+            "secret@example.org",
+            "later@example.org",
+        ] {
+            assert!(!wire.contains(hidden), "{wire}");
+        }
+        assert!(
+            wire.contains(
+                "From: bob@example.org\r\nSubject: Original\r\n\r\nBcc: this line is text\r\n"
+            ),
+            "{wire}"
+        );
+    }
 }
 
 #[test]

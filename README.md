@@ -80,6 +80,12 @@ Undo send, send later (held by the server when it can), templates, signatures an
 Conversations, full-text search, saved searches and a local spam filter that learns from you. Pin, set aside or mute mail, screen new senders, group by category, sender or domain, and choose who may notify you.
 Search Attachment Center by filename, contact or subject. Previously indexed attachments remain searchable offline. Refresh to retry missing details. Expand related files from the same message, preview them together, open the original email or save a selection on desktop. Large selections of files that require confirmation are reviewed in batches.
 
+Use the filters or combine terms such as `report type:pdf size:>10MB from:Ada to:Sam after:2026-01-01 is:local`. Recent shows the last 50 files used on this device. Clearing that history leaves the messages and files alone.
+
+In Compose, choose Attachment Center from the attachment menu to reuse files. Or select files in Attachment Center and start a blank email containing just those attachments. Check the sending identity when copying across accounts. Nothing is sent automatically. The sending server sets the message size limit, including encoding. If the limit is unknown, a warning for large messages lets you decide whether to continue.
+
+Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Cancel stops the remaining downloads. Offline files belong to their messages: removing the account, deleting or replacing the original message, or the mail server rebuilding its folder can remove them. Save a separate copy for an independent backup.
+
 </td>
 </tr>
 <tr>

@@ -30,6 +30,7 @@ const WINDOW_GONE: Duration = Duration::from_secs(2);
 // isolates a metadata read failure from a backend or account teardown.
 thread_local! {
     static CATALOG_OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LEASE_STATUS: std::cell::Cell<Option<Signal<&'static str>>> = const { std::cell::Cell::new(None) };
     static REFUSE_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -92,6 +93,7 @@ fn catalog_page() -> Response {
                 attachments: vec![attachment],
             },
             matched: vec![part],
+            retained: Vec::new(),
             sent: false,
         }],
         total: 1,
@@ -102,11 +104,60 @@ fn catalog_page() -> Response {
 struct ScriptedBackend {
     events: Receiver<Event>,
     sender: Sender<Event>,
+    operation: std::cell::Cell<u64>,
+    waiting: RefCell<Option<Sender<()>>>,
     inbox: Option<RefCell<Vec<MessageSummary>>>,
 }
 
 impl Backend for ScriptedBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Query::BeginAttachmentStage { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Beginning copy");
+                timer(Duration::from_secs(2)).await;
+                Ok(Response::BeginAttachmentStage("copy-1".into()))
+            });
+        }
+        if let Query::AppendAttachmentStage { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Appending copy");
+                timer(Duration::from_secs(2)).await;
+                Ok(Response::AppendAttachmentStage)
+            });
+        }
+        if let Query::FinishAttachmentStage { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Sealing copy");
+                std::future::pending().await
+            });
+        }
+        if let Query::StageAttachment { .. } = query {
+            return Box::pin(async {
+                LEASE_STATUS.get().unwrap().set("Copying attachment");
+                timer(Duration::from_secs(2)).await;
+                Ok(Response::StageAttachment("copy-1".into()))
+            });
+        }
+        if let Query::SetAttachmentRetained {
+            operation,
+            retained,
+            source,
+        } = &query
+        {
+            assert!(*retained);
+            assert_eq!(source.message, MessageId::new(42));
+            assert_eq!(source.generation, 1);
+            assert_eq!(source.part.0, "2");
+            if *operation == 1 {
+                return Box::pin(ready(Ok(Response::AttachmentStorageFull)));
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            self.waiting.replace(Some(tx));
+            return Box::pin(async move {
+                rx.recv().await.unwrap();
+                Ok(Response::AttachmentRetentionCanceled)
+            });
+        }
         if let Query::ReaderBody {
             id,
             local_only: false,
@@ -143,6 +194,11 @@ impl Backend for ScriptedBackend {
                 Response::RefreshAttachmentIndex(Default::default())
             }
             Query::AttachmentResults { .. } => catalog_page(),
+            Query::BeginAttachmentRetention => {
+                let next = self.operation.get() + 1;
+                self.operation.set(next);
+                Response::BeginAttachmentRetention(next)
+            }
             Query::Accounts => Response::Accounts(vec![Account {
                 id: ACCOUNT,
                 display_name: "Example".to_owned(),
@@ -206,6 +262,19 @@ impl Backend for ScriptedBackend {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if let Command::CancelAttachmentRetention { operation } = command {
+            if operation == 2
+                && let Some(tx) = self.waiting.take()
+            {
+                tx.try_send(()).unwrap();
+            }
+            return Box::pin(ready(Ok(())));
+        }
+        if let Command::ReleaseStagedAttachment { token } = command {
+            assert_eq!(token, "copy-1");
+            LEASE_STATUS.get().unwrap().set("Copy released");
+            return Box::pin(ready(Ok(())));
+        }
         if let Command::SetFlags { messages, change } = command {
             assert_eq!(messages, [MessageId::new(42)]);
             assert_eq!(
@@ -305,6 +374,8 @@ fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedB
         events,
         sender,
         inbox,
+        operation: std::cell::Cell::new(0),
+        waiting: RefCell::default(),
     });
     Box::pin(ready(Ok(backend)))
 }
@@ -312,6 +383,90 @@ fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedB
 #[component]
 fn Fixture() -> impl IntoElement {
     workbench(Store::start(|| open(None)))
+}
+
+#[component]
+fn LeaseFixture() -> impl IntoElement {
+    let store = Store::start(|| open(None));
+    let status = signal("Waiting for backend");
+    LEASE_STATUS.set(Some(status));
+    cleanup(|| LEASE_STATUS.set(None));
+    let editor = signal(true);
+    let copy = stored(None);
+    on_host_event("close-editor", move |_| editor.set(false));
+    on_host_event("release-handoff", move |_| {
+        copy.replace(None);
+    });
+    view().child(text(move || status.get())).child(when(
+        move || editor.get() && store.has_accounts(),
+        move || {
+            let local = stored(None);
+            spawn(async move {
+                let file = store.stage_attachment(vec![1], None).await.unwrap();
+                copy.replace(Some(file.clone()));
+                local.replace(Some(file));
+                status.set("Attachment ready");
+            });
+            text("Editor open")
+        },
+    ))
+}
+
+#[test]
+fn closing_an_editor_releases_even_a_late_copy_but_preserves_a_handoff() -> Result<(), String> {
+    for close_early in [true, false] {
+        let mut app = Headless::start(fixture_config(Root::of::<LeaseFixture>())).unwrap();
+        app.wait_for("Copying attachment")?;
+        if !close_early {
+            app.run_for(Duration::from_secs(3))?;
+            app.wait_for("Attachment ready")?;
+        }
+        app.send_host_event("close-editor", nsh_core::JsonValue::Null)?;
+        app.run_for(Duration::from_secs(3))?;
+        if app.shows("Editor open") {
+            return Err("Editor remained mounted".into());
+        }
+        if !close_early {
+            if !app.shows("Attachment ready") {
+                return Err("Closing the editor released a file still owned by the handoff".into());
+            }
+            app.send_host_event("release-handoff", nsh_core::JsonValue::Null)?;
+        }
+        app.wait_for("Copy released")?;
+    }
+    Ok(())
+}
+
+#[component]
+fn PendingLeaseFixture() -> impl IntoElement {
+    let store = Store::start(|| open(None));
+    let status = signal("Waiting for backend");
+    LEASE_STATUS.set(Some(status));
+    cleanup(|| LEASE_STATUS.set(None));
+    let editor = signal(true);
+    on_host_event("close-editor", move |_| editor.set(false));
+    view().child(text(move || status.get())).child(when(
+        move || editor.get() && store.has_accounts(),
+        move || {
+            spawn(async move {
+                let mut stage = store.begin_attachment_stage(1).await.unwrap();
+                stage.append(0, vec![1]).await.unwrap();
+                drop(stage.finish().await);
+            });
+            text("Editor open")
+        },
+    ))
+}
+
+#[test]
+fn cancellation_releases_a_pending_copy_at_each_protocol_boundary() {
+    for phase in ["Beginning copy", "Appending copy", "Sealing copy"] {
+        let mut app = Headless::start(fixture_config(Root::of::<PendingLeaseFixture>())).unwrap();
+        app.wait_for(phase).unwrap();
+        app.send_host_event("close-editor", nsh_core::JsonValue::Null)
+            .unwrap();
+        app.wait_for("Copy released").unwrap();
+    }
 }
 
 #[component]
@@ -579,6 +734,27 @@ fn pulling_to_refresh_shows_new_mail_only_after_a_full_pull_while_idle() {
     let latest = app.screen().layout("Delivery 2").unwrap().unwrap();
     assert!(latest.bounds.top() < first.bounds.top());
     assert!(!app.shows("Delivery 3"));
+}
+
+#[test]
+fn attachment_retention_retries_after_disk_full_and_cancels_in_flight() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("budget.csv")?;
+    app.press("id:attachment-select-file")?;
+    app.press("id:attachment-retain-selected")?;
+    app.wait_for("Not enough space on this device. Free up space and try again.")?;
+    app.press("id:attachment-retention-retry")?;
+    app.wait_for("Updating offline access…")?;
+    app.run_for(Duration::from_millis(200))?;
+    app.press("id:attachment-retention-cancel")?;
+    app.wait_for_gone("id:attachment-retention", WINDOW_GONE)?;
+    app.wait_for("Completed 0 of 1 attachments")?;
+    if !app.screen().matches("id:attachment-retain-selected")? {
+        return Err("Canceled retention showed a file as pinned or lost its selection".into());
+    }
+    Ok(())
 }
 
 #[test]

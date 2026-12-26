@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui;
 
 fn group(id: i64, names: &[&str]) -> Group {
     let files: Rc<[Attachment]> = names
@@ -18,6 +19,7 @@ fn group(id: i64, names: &[&str]) -> Group {
         id: MessageId::new(id),
         generation: 1,
         matched: files.iter().map(|f| f.part.clone()).collect(),
+        retained: HashSet::new(),
         files,
         subject: "Purchase".into(),
         person: "张三".into(),
@@ -84,7 +86,7 @@ fn filtered_siblings_never_silently_join_a_save() {
                 .selection
                 .parts(id, 1)
                 .unwrap()
-                .contains(&f.part))
+                .contains_key(&f.part))
             .map(|a| a.name.as_deref())
             .collect::<Vec<_>>(),
         [Some("报价.xlsx")]
@@ -92,6 +94,54 @@ fn filtered_siblings_never_silently_join_a_save() {
     display.select_all_loaded();
     assert!(display.all());
     assert_eq!(display.choices.selection.count, 4);
+}
+
+#[test]
+fn selection_totals_follow_offpage_retention_and_ignore_replaced_sources() {
+    let mut first = group(1, &["a.pdf"]);
+    let part = PartId("0".into());
+    first.retained.insert(part.clone());
+    let mut display = Display {
+        total: 2,
+        revision: Some(1),
+        ..Display::default()
+    };
+    display.append([first.clone(), group(2, &["b.pdf"])]);
+    display.select_all_loaded();
+    assert_eq!(display.selected_bytes(), 200);
+    assert!(!display.all_retained());
+
+    display.next = Some(1);
+    display.replace(vec![first]);
+    let mut source = AttachmentRef {
+        message: MessageId::new(2),
+        generation: 2,
+        part,
+    };
+    display.set_retained(&source, true);
+    assert!(!display.all_retained());
+    source.generation = 1;
+    display.set_retained(&source, true);
+    display.set_retained(&source, true);
+    assert!(display.all_retained());
+    assert_eq!(display.selected_bytes(), 200);
+    display.remove(&[source.message]);
+    assert_eq!(display.selected_bytes(), 100);
+    assert!(display.all_retained());
+
+    source.message = MessageId::new(1);
+    display.set_retained(&source, false);
+    assert!(!display.all_retained());
+    assert!(matches!(
+        display.get(0).unwrap().line,
+        Line::File {
+            retained: false,
+            ..
+        }
+    ));
+    display.select(source.message, None);
+    assert_eq!(display.selected_bytes(), 0);
+    assert!(!display.all_retained());
 }
 
 #[test]
@@ -156,7 +206,7 @@ fn deletion_drops_unloaded_selections_and_invalidates_the_page_offset() {
     display
         .choices
         .selection
-        .insert(MessageId::new(3), 1, [PartId("0".into())]);
+        .insert(MessageId::new(3), 1, PartId("0".into()), 100, false);
     display.remove(&[MessageId::new(1), MessageId::new(3)]);
     assert_eq!(display.choices.selection.count, 1);
     assert_eq!(display.len(), 1);
@@ -233,12 +283,13 @@ fn an_export_prunes_missing_offpage_parts_but_keeps_disclosed_siblings() {
     display.total = 52;
     display.replace((1..=50).map(|i| group(i, &["hit.pdf"])).collect());
     let mut gone = Selection::default();
-    gone.insert(MessageId::new(53), 1, [PartId("0".into())]);
+    gone.insert(MessageId::new(53), 1, PartId("0".into()), 100, false);
     // Another source of the same message is not what went missing.
-    gone.insert(MessageId::new(51), 9, [PartId("0".into())]);
+    gone.insert(MessageId::new(51), 9, PartId("0".into()), 100, false);
     display.forget(2, &gone);
     assert!(display.all());
     assert_eq!(display.choices.selection.count, 53);
+    assert_eq!(display.selected_bytes(), 5300);
     assert!(
         display
             .choices
@@ -253,7 +304,7 @@ fn an_export_prunes_missing_offpage_parts_but_keeps_disclosed_siblings() {
             .selection
             .parts(id, 1)
             .unwrap()
-            .contains(&PartId("1".into()))
+            .contains_key(&PartId("1".into()))
     );
 }
 
@@ -282,7 +333,7 @@ fn refreshed_groups_reconcile_changed_parts_and_removed_messages() {
             .selection
             .parts(MessageId::new(1), 1)
             .unwrap()
-            .contains(&PartId("1".into()))
+            .contains_key(&PartId("1".into()))
     );
 }
 
@@ -309,12 +360,9 @@ fn another_order_keeps_the_choices_and_another_search_does_not() {
         (
             Vec::new(),
             AttachmentFilter {
-                account: None,
                 query: query.into(),
-                kind: Default::default(),
-                sent: None,
-                dates: None,
                 sort,
+                ..Default::default()
             },
         )
     };

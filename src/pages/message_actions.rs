@@ -341,11 +341,8 @@ fn snooze_items(store: Store, targets: Targets) -> Vec<AnyElement> {
     let ids: Vec<MessageId> = list.iter().map(|message| message.id).collect();
     let snoozed = !list.is_empty() && list.iter().all(|message| message.snoozed_until.is_some());
     let mut rows: Vec<AnyElement> = Vec::new();
-    // Late in the evening "later today" would come back tomorrow.
-    let later_today = ui::snooze_later_today()
-        .filter(|until| ui::attachment_date_range(1).is_some_and(|today| today.contains(until)));
     let options = [
-        ("mail.action.later_today", later_today),
+        ("mail.action.later_today", ui::snooze_later_today()),
         (
             "mail.action.tomorrow_morning",
             ui::snooze_tomorrow_morning(),

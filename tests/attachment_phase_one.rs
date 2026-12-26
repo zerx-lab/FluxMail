@@ -1,0 +1,537 @@
+#![cfg(test)]
+
+//! Drive the attachment center, picker and editor through the real local backend.
+
+use std::{
+    fmt::Write as _,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_proto::{
+    Correspondent, EmailAddress, GmailSettings, IdentityFields, MailboxRole, NewAccount,
+    ServerSettings, SignaturePosition,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os, TimeZone},
+    prelude::px,
+};
+use nsh_engine::{Clock, EngineConfig};
+use nsh_testing::{DialogAnswer, Headless};
+use tempfile::tempdir;
+
+const GONE: Duration = Duration::from_secs(5);
+const CENTER: &str = "role:tab[Attachment Center]";
+const PICKER: &str = "id:attachment-picker";
+const IMPORT: &str = "id:attachment-import";
+const SEARCH: &str = "id:attachment-search";
+const FIRST: &str = "id:attachment-select-file >> nth=0";
+const ADD: &str = "id:attachment-add-selected";
+const CHART: &str = "role:button[Remove chart.txt]";
+const NOTES: &str = "role:button[Remove notes.txt]";
+const EMPTY_HISTORY: &str = "No recent attachments match";
+const ALIAS: &str = "lab@example.org";
+
+fn storage(dir: &Path) -> SqliteStorage {
+    SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
+}
+
+fn seed(dir: &Path, address: &str, sender: bool, files: &[(&str, &str)]) {
+    let mut db = storage(dir);
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: address.to_owned(),
+            address: EmailAddress::parse(address).unwrap(),
+        })
+        .unwrap();
+    if sender {
+        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        db.insert_identity(
+            account.id,
+            &IdentityFields {
+                name: "Lab".to_owned(),
+                address: EmailAddress::parse(ALIAS).unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: SignaturePosition::Below,
+            },
+        )
+        .unwrap();
+    }
+    let inbox = db
+        .insert_mailbox(
+            account.id,
+            &MailboxRecord {
+                remote: "INBOX".to_owned(),
+                path: vec!["INBOX".to_owned()],
+                role: MailboxRole::Inbox,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap();
+    let subject = format!("Measurements for {address}");
+    let mut raw = format!(
+        "From: Grace <grace@example.org>\r\nTo: {address}\r\nCc: ops@example.org\r\n\
+         Subject: {subject}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=files\r\n\r\n\
+         --files\r\nContent-Type: text/plain\r\n\r\nPrivate message body.\r\n"
+    );
+    for (name, contents) in files {
+        write!(
+            raw,
+            "--files\r\nContent-Type: text/plain; name=\"{name}\"\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            STANDARD.encode(contents)
+        )
+        .unwrap();
+    }
+    raw.push_str("--files--\r\n");
+    db.insert_messages(
+        inbox.mailbox.id,
+        vec![NewMessage {
+            uid: 1,
+            subject,
+            date: 1_700_000_000, // 2023-11-14 UTC
+            from: Some(Correspondent {
+                name: Some("Grace".to_owned()),
+                address: "grace@example.org".to_owned(),
+            }),
+            to: vec![Correspondent {
+                name: None,
+                address: address.to_owned(),
+            }],
+            cc: vec![Correspondent {
+                name: None,
+                address: "ops@example.org".to_owned(),
+            }],
+            raw: Some(raw.into_bytes()),
+            ..NewMessage::default()
+        }],
+    )
+    .unwrap();
+}
+
+fn start(dir: &Path, phone: bool) -> Headless {
+    let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
+    cfg.data_dir = Some(dir.to_owned());
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_893_456_000));
+    cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
+    if phone {
+        cfg.environment.os = Os::Android;
+        cfg.environment.idiom = Idiom::Phone;
+        cfg.viewport = Size::new(px(390.0), px(844.0));
+    } else {
+        cfg.environment.os = Os::Linux;
+        cfg.environment.idiom = Idiom::Desktop;
+        cfg.viewport = Size::new(px(1280.0), px(840.0));
+    }
+    let configured = storage(dir)
+        .accounts()
+        .unwrap()
+        .iter()
+        .any(|a| a.settings.is_some());
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    if configured {
+        // The fixture has a sender but no real OAuth grant. Its sign-in
+        // notice covers the bottom actions until the user dismisses it.
+        let notice = "role:button[Dismiss notification]";
+        click(&mut app, notice);
+        app.wait_for_gone(notice, GONE).unwrap();
+    }
+    app
+}
+
+fn click(app: &mut Headless, target: &str) {
+    app.wait_for(target).unwrap();
+    app.press(target).unwrap();
+}
+
+fn picker(app: &mut Headless) {
+    click(app, "id:compose-attachment-source");
+    click(app, "id:compose-attachment-center");
+    app.wait_for(PICKER).unwrap();
+}
+
+fn check_incomplete_filter_scope(in_picker: bool) {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        in_picker,
+        &[("chart.txt", "North")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    if in_picker {
+        app.press_key("Control+n").unwrap();
+        picker(&mut app);
+    } else {
+        click(&mut app, CENTER);
+        click(&mut app, "role:button[ada@example.org]");
+    }
+    app.wait_for("chart.txt").unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    click(&mut app, FIRST);
+    app.wait_for("1 selected").unwrap();
+    app.type_text(SEARCH, "is:").unwrap();
+    let error = "Use is:local for files available offline.";
+    app.wait_for(error).unwrap();
+    assert!(app.shows("chart.txt"));
+    assert!(app.shows("1 selected"));
+
+    if in_picker {
+        click(&mut app, "label:Attachment account: ada@example.org");
+        click(&mut app, "text:ben@example.org");
+    } else {
+        click(&mut app, "role:button[ben@example.org]");
+    }
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for_gone("1 selected", GONE).unwrap();
+    app.wait_for(error).unwrap();
+    app.clear(SEARCH).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    assert!(!app.shows("chart.txt"));
+    assert!(!app.shows("1 selected"));
+}
+
+#[test]
+fn center_keeps_selection_for_incomplete_filters_only_in_the_same_account() {
+    check_incomplete_filter_scope(false);
+}
+
+#[test]
+fn picker_keeps_selection_for_incomplete_filters_only_in_the_same_account() {
+    check_incomplete_filter_scope(true);
+}
+
+#[test]
+fn cross_account_picker_preserves_alias_and_draft_and_queues_only_the_confirmed_bytes() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "Ada chart")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("chart.txt", "Ben chart")],
+    );
+    let mut app = start(dir.path(), false);
+    app.press_key("Control+n").unwrap();
+    click(&mut app, "label:Choose sending account");
+    click(&mut app, ALIAS);
+    app.wait_for(ALIAS).unwrap();
+    app.type_text("label:To", "review@example.org").unwrap();
+    app.type_text("label:Subject", "Lab review").unwrap();
+    click(&mut app, "Markdown");
+    app.type_text("label:Message", "My original draft.")
+        .unwrap();
+    picker(&mut app);
+    app.wait_for("Sending as lab@example.org").unwrap();
+    app.wait_for("id:attachment-picker >> text:Measurements for ada@example.org")
+        .unwrap();
+    click(&mut app, "label:Attachment account: ada@example.org");
+    click(&mut app, "text:ben@example.org");
+    app.wait_for("id:attachment-picker >> text:Measurements for ben@example.org")
+        .unwrap();
+    click(&mut app, FIRST);
+    click(&mut app, ADD);
+    app.wait_for("From ben@example.org · 1 selected").unwrap();
+    app.wait_for("id:attachment-import >> text:lab@example.org")
+        .unwrap();
+    click(&mut app, "id:attachment-import-cancel");
+    app.wait_for_gone(IMPORT, GONE).unwrap();
+    assert!(!app.screen().matches(CHART).unwrap());
+    click(&mut app, ADD);
+    click(&mut app, "id:attachment-import-confirm");
+    app.wait_for_gone(PICKER, GONE).unwrap();
+    app.wait_for(CHART).unwrap();
+    click(&mut app, "role:button[Send later…]");
+    let date = "label:Local date and time";
+    app.wait_for(date).unwrap();
+    app.clear(date).unwrap();
+    app.type_text(date, "2090-01-19 22:17").unwrap();
+    click(&mut app, "role:button[Schedule]");
+    app.wait_for_gone("role:button[Send later…]", GONE).unwrap();
+
+    let db = storage(dir.path());
+    let entries = db.outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    let raw = db
+        .outbox_raw(entries.first().unwrap().item.id)
+        .unwrap()
+        .unwrap();
+    let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    assert_eq!(mail.from().unwrap().first().unwrap().address(), Some(ALIAS));
+    assert_eq!(
+        mail.to().unwrap().first().unwrap().address(),
+        Some("review@example.org")
+    );
+    assert_eq!(mail.subject(), Some("Lab review"));
+    let text = mail.body_text(0).unwrap();
+    assert!(text.contains("My original draft."));
+    assert!(!text.contains("Private message body."));
+    assert_eq!(mail.attachments().len(), 1);
+    let part = mail.attachments().next().unwrap();
+    assert_eq!(part.attachment_name(), Some("chart.txt"));
+    assert_eq!(part.decoded().as_ref(), b"Ben chart");
+    drop(db);
+    // Scheduling is not acceptance by a server.
+    click(&mut app, CENTER);
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, "id:attachment-recent");
+    app.wait_for(EMPTY_HISTORY).unwrap();
+}
+
+#[test]
+fn adding_a_batch_with_a_duplicate_requires_explicit_partial_acceptance() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    app.press_key("Control+n").unwrap();
+    picker(&mut app);
+    app.wait_for("notes.txt").unwrap();
+    app.type_text(SEARCH, "chart").unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    click(&mut app, "id:attachment-more");
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, ADD);
+    app.wait_for_gone(PICKER, GONE).unwrap();
+    app.wait_for(CHART).unwrap();
+    assert!(!app.screen().matches(NOTES).unwrap());
+
+    picker(&mut app);
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    click(&mut app, ADD);
+    app.wait_for("This attachment is already in the draft or selection.")
+        .unwrap();
+    click(&mut app, "id:attachment-import-cancel");
+    app.wait_for_gone(IMPORT, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(PICKER, GONE).unwrap();
+    assert!(app.screen().matches(CHART).unwrap());
+    assert!(!app.screen().matches(NOTES).unwrap());
+
+    picker(&mut app);
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    click(&mut app, ADD);
+    click(&mut app, "id:attachment-import-successes");
+    app.wait_for_gone(PICKER, GONE).unwrap();
+    app.wait_for(NOTES).unwrap();
+    click(&mut app, CHART);
+    app.wait_for_gone(CHART, GONE).unwrap();
+    assert!(app.screen().matches(NOTES).unwrap());
+}
+
+#[test]
+fn recent_preview_and_offline_retention_survive_restart_and_clear_independently() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North chart"), ("notes.txt", "South notes")],
+    );
+    {
+        let mut app = start(dir.path(), false);
+        click(&mut app, CENTER);
+        app.wait_for("notes.txt").unwrap();
+        click(&mut app, FIRST);
+        click(&mut app, "id:attachment-retain-selected");
+        app.wait_for("Kept offline").unwrap();
+        click(&mut app, "id:attachment-recent");
+        app.wait_for(EMPTY_HISTORY).unwrap();
+        click(&mut app, "id:attachment-all");
+        click(&mut app, "role:button[Preview chart.txt]");
+        app.wait_for("North chart").unwrap();
+        app.press_key("escape").unwrap();
+        click(&mut app, "id:attachment-recent");
+        app.wait_for_gone("notes.txt", GONE).unwrap();
+        app.wait_for("chart.txt").unwrap();
+    }
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, "id:attachment-recent");
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    app.wait_for("Kept offline").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Clear".to_owned()));
+    click(&mut app, "id:attachment-clear-history");
+    app.wait_for(EMPTY_HISTORY).unwrap();
+    click(&mut app, "id:attachment-local");
+    app.wait_for("Kept offline").unwrap();
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, FIRST);
+    click(&mut app, "id:attachment-release-selected");
+    app.wait_for_gone("Kept offline", GONE).unwrap();
+    // Unpinning does not remove the original message or its attachments.
+    click(&mut app, "role:button[Preview chart.txt]");
+    app.wait_for("North chart").unwrap();
+}
+
+#[test]
+fn saving_a_filtered_selection_records_only_the_exported_part() {
+    let dir = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("chart.txt").unwrap();
+    app.type_text(SEARCH, "notes").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    click(&mut app, "id:attachment-save-selected");
+    app.wait_for("Saved 1 attachment").unwrap();
+    assert_eq!(
+        std::fs::read(output.path().join("notes.txt")).unwrap(),
+        b"South"
+    );
+    app.clear(SEARCH).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, "id:attachment-recent");
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, "id:attachment-more");
+    app.wait_for("chart.txt").unwrap();
+}
+
+#[test]
+fn advanced_filters_validate_before_apply_and_search_cannot_join_sibling_properties() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[
+            ("chart.txt", "12345"),
+            ("notes.txt", "123456"),
+            ("notes.csv", "1234567"),
+        ],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("notes.csv").unwrap();
+    click(&mut app, "id:attachment-filters");
+    app.wait_for("label:Start date").unwrap();
+    app.type_text("label:Start date", "2023-11-14").unwrap();
+    app.type_text("label:End date", "2023-11-13").unwrap();
+    app.wait_for("End date is earlier than start date.")
+        .unwrap();
+    click(&mut app, "id:attachment-filter-cancel");
+    app.wait_for_gone("label:Start date", GONE).unwrap();
+    app.wait_for("notes.csv").unwrap();
+    click(&mut app, "id:attachment-filters");
+    app.wait_for("label:Extension").unwrap();
+    for (field, value) in [
+        ("label:Extension", "txt"),
+        ("label:File size", ">5B"),
+        ("label:From", "Grace"),
+        ("label:To or Cc", "ops@example.org"),
+        ("label:Start date", "2023-11-14"),
+        ("label:End date", "2023-11-14"),
+    ] {
+        app.type_text(field, value).unwrap();
+    }
+    click(&mut app, "id:attachment-filter-apply");
+    app.wait_for_gone("notes.csv", GONE).unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    app.clear(SEARCH).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    app.type_text(SEARCH, "chart type:txt size:>5B is:local")
+        .unwrap();
+    app.wait_for("No matching attachments").unwrap();
+    click(&mut app, "role:button[Clear search and filters]");
+    app.wait_for("notes.csv").unwrap();
+    app.wait_for("chart.txt").unwrap();
+}
+
+#[test]
+fn phone_back_exits_selection_and_compose_with_selection_starts_without_recipients() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "North chart")],
+    );
+    let mut app = start(dir.path(), true);
+    click(&mut app, "role:tab[Attachments]");
+    click(&mut app, "id:attachment-filters");
+    app.wait_for("id:attachment-filter-apply").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:attachment-filter-apply", GONE)
+        .unwrap();
+    click(&mut app, "role:button[Preview chart.txt]");
+    app.wait_for("North chart").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("North chart", GONE).unwrap();
+    app.wait_for("role:button[Preview chart.txt]").unwrap();
+    click(&mut app, "id:attachment-select-mode");
+    click(&mut app, FIRST);
+    app.wait_for("id:attachment-send-selected").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:attachment-send-selected", GONE)
+        .unwrap();
+    app.wait_for("role:button[Preview chart.txt]").unwrap();
+    // Another place ends the selection too.
+    click(&mut app, "id:attachment-select-mode");
+    click(&mut app, FIRST);
+    app.wait_for("id:attachment-send-selected").unwrap();
+    click(&mut app, "role:tab[Settings]");
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("role:button[Preview chart.txt]").unwrap();
+    assert!(!app.screen().matches("id:attachment-send-selected").unwrap());
+    click(&mut app, "id:attachment-select-mode");
+    click(&mut app, FIRST);
+    click(&mut app, "id:attachment-send-selected");
+    click(&mut app, "id:attachment-import-sender");
+    click(&mut app, ALIAS);
+    click(&mut app, "id:attachment-import-confirm");
+    app.wait_for(CHART).unwrap();
+    app.wait_for(ALIAS).unwrap();
+    assert!(!app.shows("Private message body."));
+    click(&mut app, "role:button[Send]");
+    app.wait_for("Add at least one recipient.").unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    picker(&mut app);
+    app.wait_for("Sending as lab@example.org").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone(PICKER, GONE).unwrap();
+    app.wait_for(CHART).unwrap();
+}

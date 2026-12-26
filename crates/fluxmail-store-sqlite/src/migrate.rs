@@ -48,6 +48,8 @@ const MESSAGE_CONTENT_STEP: &str = "ALTER TABLE messages ADD COLUMN priority INT
         PRIMARY KEY (kind, value)
     ) STRICT, WITHOUT ROWID;";
 
+const ATTACHMENT_USAGE_STEP: &str = include_str!("migrate/attachment_usage.sql");
+
 /// Schema steps; the database's `user_version` is the number applied.
 /// Append only: a released step never changes, and an entity edit comes with
 /// the step that makes the same change.
@@ -643,6 +645,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE invitations ADD COLUMN stamp INTEGER;",
     INVITATION_SENDER_STEP,
     COPIED_LOGOS_STEP,
+    ATTACHMENT_USAGE_STEP,
 ];
 
 /// [`copy_logos`] is all of this step.
@@ -1175,6 +1178,7 @@ fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Res
         GENERATED_CONTACTS_STEP => Some(drop_generated_contacts),
         INVITATION_SENDER_STEP => Some(add_invitation_sender),
         COPIED_LOGOS_STEP => Some(copy_logos),
+        ATTACHMENT_USAGE_STEP => Some(crate::attachment_index::backfill_contacts),
         _ => None,
     };
     let mut action = MigrationStep::Schema;

@@ -328,44 +328,28 @@ pub(crate) fn set_part(
         if !exists {
             return Ok(false);
         }
-        let current = message_part::Entity::find()
-            .filter(message_part::Column::MessageId.eq(id.get()))
-            .filter(message_part::Column::Part.eq(part.0.as_str()))
-            .one(txn)
-            .map_err(backend)?;
-        match current {
-            Some(row) if row.data == data => {}
-            Some(row) => {
-                message_part::Entity::update_many()
-                    .set(message_part::ActiveModel {
-                        data: Set(data),
-                        ..Default::default()
-                    })
-                    .filter(message_part::Column::Id.eq(row.id))
-                    .exec(txn)
-                    .map_err(backend)?;
-            }
-            None => {
-                message_part::Entity::insert(message_part::ActiveModel {
-                    message_id: Set(id.get()),
-                    part: Set(part.0.clone()),
-                    data: Set(data),
-                    ..Default::default()
-                })
-                .exec_without_returning(txn)
-                .map_err(backend)?;
-            }
-        }
+        exec(
+            txn,
+            "INSERT INTO message_parts (message_id, part, data) VALUES (?, ?, ?)
+             ON CONFLICT (message_id, part) DO UPDATE SET data = excluded.data
+             WHERE data IS NOT excluded.data AND NOT EXISTS (
+                 SELECT 1 FROM attachment_pins p
+                 WHERE p.message_id = excluded.message_id AND p.part = excluded.part
+             )",
+            vec![id.get().into(), part.0.as_str().into(), data.into()],
+        )?;
         Ok(true)
     })
 }
 
-/// Deletes the oldest cached parts until at most `max_bytes` are left.
+/// Deletes the oldest evictable parts until their total fits `max_bytes`.
 pub(crate) fn prune_parts(db: &DatabaseConnection, max_bytes: u64) -> Result<u64, StorageError> {
     write(db, |txn| {
         let rows = query(
             txn,
-            "SELECT COALESCE(SUM(length(data)), 0) AS total FROM message_parts",
+            "SELECT COALESCE(SUM(length(data)), 0) AS total FROM message_parts m
+             WHERE NOT EXISTS (SELECT 1 FROM attachment_pins p
+                               WHERE p.message_id = m.message_id AND p.part = m.part)",
             Vec::new(),
         )?;
         let Some(row) = rows.first() else {
@@ -380,7 +364,10 @@ pub(crate) fn prune_parts(db: &DatabaseConnection, max_bytes: u64) -> Result<u64
         let mut freed = 0;
         let held = query(
             txn,
-            "SELECT id, length(data) AS size FROM message_parts ORDER BY id",
+            "SELECT id, length(data) AS size FROM message_parts m
+             WHERE NOT EXISTS (SELECT 1 FROM attachment_pins p
+                               WHERE p.message_id = m.message_id AND p.part = m.part)
+             ORDER BY id",
             Vec::new(),
         )?;
         for row in &held {

@@ -2020,6 +2020,7 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
         id: hit,
         location,
         part,
+        cache: true,
     };
     let reply = crate::driver::stored_reply(&*rig.shared.lock().unwrap(), &request)
         .unwrap()
@@ -6558,11 +6559,18 @@ fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
     ]);
     script.features.part_ranges = true;
 
-    let (fx, engine, _events, account) = started(
+    let (fx, engine, events, account) = started(
         ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
         &script,
     );
     let message = remote_message(&fx, remote_mailbox(&fx, account, "INBOX"), "big-mail").unwrap();
+    let writes = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| {
+                event.attachment_change() == Some(fluxmail_proto::AttachmentChange::Availability)
+            })
+            .count()
+    };
 
     // 1. Opening the large message fetches structured body only (never fetch_raw).
     let Response::MessageBody(body1) = engine.query(Query::MessageBody { id: message }).unwrap()
@@ -6588,6 +6596,7 @@ fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
         panic!("expected Attachment range");
     };
     assert_eq!(head.0, b"%PDF");
+    assert_eq!(writes(), 0);
 
     // 3. Full part fetch pulls the attachment on demand and caches it in message_parts.
     let Response::Attachment(full) = engine
@@ -6601,6 +6610,7 @@ fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
         panic!("expected Attachment full");
     };
     assert_eq!(full.0, b"%PDF-1.7 full content");
+    assert_eq!(writes(), 1);
 
     // 4. Subsequent MessageBody reflects Cached location, and re-reading Attachment hits local cache.
     let Response::MessageBody(body2) = engine.query(Query::MessageBody { id: message }).unwrap()
@@ -6622,6 +6632,7 @@ fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
         panic!("expected cached Attachment");
     };
     assert_eq!(cached.0, b"%PDF-1.7 full content");
+    assert_eq!(writes(), 0);
     script.assert_done();
 }
 
@@ -6702,6 +6713,78 @@ fn a_heavy_message_is_listed_when_opened_even_while_it_is_snoozed() {
 }
 
 #[test]
+fn retention_download_returns_the_blob_without_populating_the_part_cache() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![item("a", 10)], "i", false, false)),
+        Action::Part("a", "blob-pdf", b"%PDF".to_vec()),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let id = rig.message(rig.mailbox("in").mailbox.id, "a");
+    let part = PartId("blob-pdf".into());
+    let request = Request::Part {
+        id,
+        location: rig.fixture.storage.message_location(id).unwrap().unwrap(),
+        part: part.clone(),
+        cache: false,
+    };
+    let bytes = rig
+        .driver(&script)
+        .serve(&rig.ctx(), &request)
+        .unwrap()
+        .part()
+        .unwrap();
+    assert_eq!(bytes, b"%PDF");
+    assert!(!rig.fixture.storage.part_cached(id, &part).unwrap());
+    script.assert_done();
+}
+
+#[test]
+fn range_fallback_announces_the_whole_part_it_cached() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![item("a", 10)], "i", false, false)),
+        Action::Part("a", "blob-pdf", b"%PDF".to_vec()),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let id = rig.message(rig.mailbox("in").mailbox.id, "a");
+    let location = rig.fixture.storage.message_location(id).unwrap().unwrap();
+    let part = PartId("blob-pdf".into());
+    let request = Request::PartRange {
+        id,
+        location,
+        part: part.clone(),
+        offset: 1,
+        length: 2,
+    };
+    let events = rig.shared.subscribe();
+    let bytes = rig
+        .driver(&script)
+        .serve(&rig.ctx(), &request)
+        .unwrap()
+        .range(1, 2)
+        .unwrap();
+    assert_eq!(bytes, b"PD");
+    assert_eq!(
+        rig.fixture
+            .storage
+            .message_part(id, &part)
+            .unwrap()
+            .as_deref(),
+        Some(b"%PDF".as_slice())
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::AttachmentChanged {
+            change: fluxmail_proto::AttachmentChange::Availability
+        })
+    ));
+    script.assert_done();
+}
+
+#[test]
 fn a_store_download_overtaken_by_another_source_is_returned_but_not_kept() {
     let rig = Rig::new(Placement::Direct);
     let listing = Script::new([
@@ -6733,6 +6816,7 @@ fn a_store_download_overtaken_by_another_source_is_returned_but_not_kept() {
         id,
         location,
         part: part.clone(),
+        cache: true,
     };
     let bytes = rig
         .driver(&script)

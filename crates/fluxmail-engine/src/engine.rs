@@ -67,6 +67,7 @@ mod trust;
 /// `sieve`, `junk`, `keys` and `network`.
 pub struct Engine {
     shared: Arc<Shared>,
+    attachments: attachments::Leases,
 }
 
 impl Engine {
@@ -81,7 +82,8 @@ impl Engine {
     /// settings starts syncing at once; events about it reach those who
     /// [`subscribe`](Self::subscribe) afterwards through the sync states
     /// they query.
-    pub fn new(services: Services, options: EngineOptions) -> Self {
+    pub fn new(mut services: Services, options: EngineOptions) -> Self {
+        let scratch = services.scratch.take();
         let shared = Arc::new(Shared::new(services, options));
         network::restore(&shared);
         if let Err(error) = shared
@@ -102,7 +104,10 @@ impl Engine {
             Err(error) => log::error!("cannot list the accounts to sync: {error}"),
         }
         shared.start_snooze_timer();
-        Self { shared }
+        Self {
+            shared,
+            attachments: attachments::Leases::new(scratch),
+        }
     }
 
     /// Answers `query`.
@@ -127,6 +132,54 @@ impl Engine {
             Query::Mailboxes => {
                 let storage = self.shared.lock()?;
                 Ok(Response::Mailboxes(storage.shown_mailboxes(None)?))
+            }
+            Query::BeginAttachmentStage { size } => self
+                .attachments
+                .begin_stage(size)
+                .map(Response::BeginAttachmentStage),
+            Query::AppendAttachmentStage {
+                token,
+                offset,
+                bytes,
+            } => {
+                self.attachments.append_stage(&token, offset, &bytes.0)?;
+                Ok(Response::AppendAttachmentStage)
+            }
+            Query::FinishAttachmentStage { token } => self
+                .attachments
+                .finish_stage(&token)
+                .map(Response::FinishAttachmentStage),
+            Query::StagedAttachmentProbe { token } => self
+                .attachments
+                .probe(&token)
+                .map(Response::StagedAttachmentProbe),
+            Query::StageAttachment { bytes } => self
+                .attachments
+                .stage(&bytes.0)
+                .map(Response::StageAttachment),
+            Query::StagedAttachment { token } => self
+                .staged_attachment(&token)
+                .map(Response::StagedAttachment),
+            Query::BeginAttachmentRetention => self
+                .attachments
+                .begin()
+                .map(Response::BeginAttachmentRetention),
+            Query::SetAttachmentRetained {
+                source,
+                retained,
+                operation,
+            } => self.set_attachment_retained(&source, retained, operation),
+            Query::AttachmentGeneration { message } => Ok(Response::AttachmentGeneration(
+                self.shared.lock()?.attachment_generation(message)?,
+            )),
+            Query::ValidateAttachments { files } => {
+                let storage = self.shared.lock()?;
+                Ok(Response::ValidateAttachments(
+                    files
+                        .iter()
+                        .map(|source| storage.attachment_member(source))
+                        .collect::<Result<_, _>>()?,
+                ))
             }
             Query::RefreshAttachmentIndex {
                 account,
@@ -172,6 +225,9 @@ impl Engine {
             }
             Query::RemoteHtml { id } => self.remote_html(id).map(Response::RemoteHtml),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
+            Query::ForwardedMessage { id } => {
+                self.forwarded_message(id).map(Response::ForwardedMessage)
+            }
             Query::UnsubscribeMethod { message } => self
                 .unsubscribe_method(message)
                 .map(Response::UnsubscribeMethod),
@@ -415,6 +471,17 @@ impl Engine {
     /// logs in to verify the settings) block on it.
     pub fn execute(&self, command: Command) -> Result<(), Error> {
         match command {
+            Command::ReleaseStagedAttachment { token } => self.attachments.release(&token),
+            Command::CancelAttachmentRetention { operation } => self.attachments.cancel(operation),
+            Command::RecordAttachmentUse { source } => self.record_attachment_use(&source),
+            Command::ClearAttachmentHistory { account } => {
+                let mut storage = self.shared.lock()?;
+                storage.clear_attachment_history(account, self.shared.clock.now())?;
+                storage.publish(Event::AttachmentChanged {
+                    change: fluxmail_proto::AttachmentChange::RecentUsage,
+                });
+                Ok(())
+            }
             Command::AddAccount(account) => self.add_account(account),
             Command::ConfigureAccount {
                 id,
@@ -639,8 +706,8 @@ impl Engine {
                 add,
                 remove,
             } => self.set_tags(messages, add, remove),
-            Command::AddTemplate { name, draft } => self.add_template(&name, &draft),
-            Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, &draft),
+            Command::AddTemplate { name, draft } => self.add_template(&name, draft),
+            Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
             Command::SendMerge { request } => self.send_merge(request),
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),

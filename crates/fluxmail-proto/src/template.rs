@@ -78,6 +78,10 @@ pub struct MergeRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRequest {
     pub template: TemplateId,
+    /// The exact files approved for this submission. An older client that
+    /// supplies none can only send a template without attachments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_attachments: Vec<NewAttachment>,
     pub account: AccountId,
     /// The identity to send as; `None` takes the template's, else the
     /// account's default.

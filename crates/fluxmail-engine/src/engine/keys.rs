@@ -941,14 +941,22 @@ pub(super) fn render_draft(
     account: AccountId,
     outgoing: &Outgoing<'_>,
     protection: Option<Protection>,
+    resolve: &compose::ResolveFiles<'_>,
 ) -> Result<Vec<u8>, Error> {
-    let prepared = prepare(shared, account, outgoing, protection)?;
+    let prepared = prepare(shared, account, outgoing, protection, resolve)?;
     let (mut encrypt_to, mut hidden_to) = prepared.recipients();
     // A draft reaches no recipient who could learn of another.
     if prepared.names_recipients() {
         encrypt_to.append(&mut hidden_to);
     }
-    prepared.render(shared, outgoing, &encrypt_to, &hidden_to, true)
+    prepared.render(
+        shared,
+        outgoing,
+        &encrypt_to,
+        &hidden_to,
+        true,
+        &mut compose::Reuse::default(),
+    )
 }
 
 /// Builds the wire message as the texts to deliver. It is one, unless it is
@@ -960,8 +968,10 @@ pub(super) fn render_copies(
     account: AccountId,
     outgoing: &Outgoing<'_>,
     protection: Option<Protection>,
+    resolve: &compose::ResolveFiles<'_>,
+    reuse: &mut compose::Reuse,
 ) -> Result<Copies, Error> {
-    let prepared = prepare(shared, account, outgoing, protection)?;
+    let prepared = prepare(shared, account, outgoing, protection, resolve)?;
     let mut recipients = compose::envelope(outgoing).recipients;
     let mut hidden = Vec::new();
     let (encrypt_to, mut hidden_to) = prepared.recipients();
@@ -971,21 +981,29 @@ pub(super) fn render_copies(
             recipients.retain(|known| known != address);
             hidden.push(OutgoingCopy {
                 recipients: vec![address.clone()],
-                raw: prepared.render(shared, outgoing, &[public], &[], false)?,
+                raw: prepared.render(
+                    shared,
+                    outgoing,
+                    &[public],
+                    &[],
+                    false,
+                    &mut compose::Reuse::default(),
+                )?,
             });
         }
     }
     Ok(Copies {
         main: OutgoingCopy {
             recipients,
-            raw: prepared.render(shared, outgoing, &encrypt_to, &hidden_to, false)?,
+            raw: prepared.render(shared, outgoing, &encrypt_to, &hidden_to, false, reuse)?,
         },
         hidden,
     })
 }
 
 /// What an outgoing message needs beside its own content.
-struct Prepared {
+struct Prepared<'a> {
+    resolve: &'a compose::ResolveFiles<'a>,
     autocrypt: Option<String>,
     /// `None` when the message is not protected.
     keys: Option<ChosenKeys>,
@@ -1002,10 +1020,8 @@ struct ChosenKeys {
     visible: Vec<(String, Vec<u8>)>,
     /// The keys of the `Bcc` recipients that no visible one shares.
     hidden: Vec<(String, Vec<u8>)>,
-    /// The key of each visible recipient, for Autocrypt-Gossip.
-    gossip: Vec<(String, Vec<u8>)>,
-    /// How many recipients there are beside the sender.
-    others: usize,
+    /// Serialize once, even when S/MIME needs a separate envelope per Bcc.
+    entity: Vec<u8>,
 }
 
 /// The sender's keys for a message to protect.
@@ -1017,7 +1033,7 @@ struct SenderKeys {
     reader: Option<HeldKey>,
 }
 
-impl Prepared {
+impl Prepared<'_> {
     /// Encryption that shows each recipient who the others are.
     fn names_recipients(&self) -> bool {
         self.keys
@@ -1050,17 +1066,18 @@ impl Prepared {
         encrypt_to: &[&[u8]],
         hidden_to: &[&[u8]],
         with_bcc: bool,
+        reuse: &mut compose::Reuse,
     ) -> Result<Vec<u8>, Error> {
-        let protected = self
-            .keys
-            .as_ref()
-            .map(|keys| protect(shared, outgoing, keys, encrypt_to, hidden_to))
-            .transpose()?;
+        let autocrypt = self.autocrypt.as_deref().or(outgoing.autocrypt.as_deref());
+        let Some(keys) = &self.keys else {
+            return compose::render_staged(outgoing, with_bcc, autocrypt, self.resolve, reuse);
+        };
+        let protected = protect(shared, outgoing, keys, encrypt_to, hidden_to, self.resolve)?;
         Ok(compose::render_protected(
             outgoing,
             with_bcc,
-            self.autocrypt.as_deref().or(outgoing.autocrypt.as_deref()),
-            protected,
+            autocrypt,
+            Some(protected),
         ))
     }
 }
@@ -1116,12 +1133,13 @@ fn peer_for(
     Ok(newest)
 }
 
-fn prepare(
+fn prepare<'a>(
     shared: &Shared,
     account: AccountId,
     outgoing: &Outgoing<'_>,
     protection: Option<Protection>,
-) -> Result<Prepared, Error> {
+    resolve: &'a compose::ResolveFiles<'a>,
+) -> Result<Prepared<'a>, Error> {
     let from = &outgoing.from.address;
     let now = shared.clock.now();
     // The rows and the secret store have to agree.
@@ -1150,9 +1168,13 @@ fn prepare(
     // opening other mail must not wait for that.
     drop(serial);
     let keys = sender
-        .map(|sender| choose_keys(shared, account, outgoing, sender, now))
+        .map(|sender| choose_keys(shared, account, outgoing, sender, now, resolve))
         .transpose()?;
-    Ok(Prepared { autocrypt, keys })
+    Ok(Prepared {
+        autocrypt,
+        keys,
+        resolve,
+    })
 }
 
 /// The keys of `from` that `option` needs. Call it with
@@ -1202,6 +1224,7 @@ fn choose_keys(
     outgoing: &Outgoing<'_>,
     sender: SenderKeys,
     now: i64,
+    resolve: &compose::ResolveFiles<'_>,
 ) -> Result<ChosenKeys, Error> {
     let SenderKeys {
         option,
@@ -1247,25 +1270,7 @@ fn choose_keys(
     if scheme == CryptoScheme::Smime {
         refuse_revoked(shared, account, visible.iter().chain(&hidden))?;
     }
-    Ok(ChosenKeys {
-        option,
-        sign: sign.transpose()?,
-        own: reader.map(|reader| reader.public),
-        visible,
-        hidden,
-        gossip,
-        others,
-    })
-}
-
-fn protect(
-    shared: &Shared,
-    outgoing: &Outgoing<'_>,
-    keys: &ChosenKeys,
-    encrypt_to: &[&[u8]],
-    hidden_to: &[&[u8]],
-) -> Result<compose::Protected, Error> {
-    let option = keys.option;
+    let sign = sign.transpose()?;
     // The text is all that inline OpenPGP protects; an invitation has no
     // place in it.
     if option.inline && outgoing.calendar.is_some() {
@@ -1285,25 +1290,45 @@ fn protect(
     let mut entity = if option.inline {
         compose::inner_entity(outgoing, text)
     } else {
-        compose::protected_entity(outgoing, text, option.encrypt)
+        compose::protected_entity(outgoing, text, option.encrypt, resolve)?
     };
     // Autocrypt-Gossip (section 2.3): the keys of the visible recipients,
     // for each of them to write to the others. Inline PGP has no header
     // block to put them in.
-    if option.encrypt && !option.inline && option.scheme == CryptoScheme::OpenPgp && keys.others > 1
-    {
-        entity = autocrypt::with_gossip(entity, &autocrypt::gossip_headers(shared, &keys.gossip)?);
+    if option.encrypt && !option.inline && option.scheme == CryptoScheme::OpenPgp && others > 1 {
+        entity = autocrypt::with_gossip(entity, &autocrypt::gossip_headers(shared, &gossip)?);
     }
+    Ok(ChosenKeys {
+        option,
+        sign,
+        own: reader.map(|reader| reader.public),
+        visible,
+        hidden,
+        entity,
+    })
+}
+
+fn protect(
+    shared: &Shared,
+    outgoing: &Outgoing<'_>,
+    keys: &ChosenKeys,
+    encrypt_to: &[&[u8]],
+    hidden_to: &[&[u8]],
+    resolve: &compose::ResolveFiles<'_>,
+) -> Result<compose::Protected, Error> {
+    let option = keys.option;
     let entity = shared.crypto.protect(&Protect {
         scheme: option.scheme,
-        entity: &entity,
+        entity: &keys.entity,
         sign: keys.sign.as_ref(),
         encrypt_to,
         hidden_to,
         inline: option.inline,
     })?;
     let entity = if option.inline && !outgoing.files.is_empty() {
-        inline_files(shared, outgoing, keys, encrypt_to, hidden_to, &entity)?
+        inline_files(
+            shared, outgoing, keys, encrypt_to, hidden_to, entity, resolve,
+        )?
     } else {
         entity
     };
@@ -1323,51 +1348,48 @@ fn inline_files(
     keys: &ChosenKeys,
     encrypt_to: &[&[u8]],
     hidden_to: &[&[u8]],
-    body: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    let protected = outgoing
-        .files
-        .iter()
-        .map(|file| {
-            shared.crypto.protect_file(&ProtectFile {
-                scheme: keys.option.scheme,
-                data: file.data,
-                sign: keys.sign.as_ref(),
-                encrypt_to,
-                hidden_to,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut parts = Vec::with_capacity(protected.len().saturating_mul(2));
-    for (file, bytes) in outgoing.files.iter().zip(&protected) {
+    body: Vec<u8>,
+    resolve: &compose::ResolveFiles<'_>,
+) -> Result<Vec<u8>, Error> {
+    let mut parts = compose::InlineMessage::new(body);
+    for (index, file) in outgoing.files.iter().enumerate() {
+        let resolved = resolve(index)?;
+        let data = resolved.as_deref().unwrap_or(file.data);
+        let bytes = shared.crypto.protect_file(&ProtectFile {
+            scheme: keys.option.scheme,
+            data,
+            sign: keys.sign.as_ref(),
+            encrypt_to,
+            hidden_to,
+        })?;
         let name = if file.name.trim().is_empty() {
             "attachment"
         } else {
             file.name.as_str()
         };
         if keys.option.encrypt {
-            parts.push(compose::File {
+            parts.push(&compose::File {
                 name: format!("{name}.pgp"),
                 mime_type: "application/octet-stream".to_owned(),
                 content_id: None,
-                data: bytes,
+                data: &bytes,
             });
         } else {
-            parts.push(compose::File {
+            parts.push(&compose::File {
                 name: file.name.clone(),
                 mime_type: file.mime_type.clone(),
                 content_id: None,
-                data: file.data,
+                data,
             });
-            parts.push(compose::File {
+            parts.push(&compose::File {
                 name: format!("{name}.sig"),
                 mime_type: "application/pgp-signature".to_owned(),
                 content_id: None,
-                data: bytes,
+                data: &bytes,
             });
         }
     }
-    Ok(compose::inline_message(body, &parts))
+    Ok(parts.finish())
 }
 
 /// Mail is not encrypted to a certificate its issuer revoked. A certificate

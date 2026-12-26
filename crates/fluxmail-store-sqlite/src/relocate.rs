@@ -12,6 +12,7 @@ use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
+use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::entity::message;
 use crate::marks;
@@ -91,7 +92,8 @@ fn holder_of_uid(
     rows.first().map(|row| column(row, "id")).transpose()
 }
 
-/// Deletes a message whose place `holder` has, and which gets its marks.
+/// Deletes a message whose place `holder` has, and which gets its marks and
+/// the files kept of it.
 fn yield_to(
     db: &impl ConnectionTrait,
     id: MessageId,
@@ -99,6 +101,7 @@ fn yield_to(
     marked: &mut BTreeSet<i64>,
 ) -> Result<(), StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
+    attachment_usage::hand_over(db, id.get(), holder)?;
     delete(db, id)
 }
 

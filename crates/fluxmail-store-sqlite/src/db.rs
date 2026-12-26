@@ -14,6 +14,13 @@ use fluxmail_engine::StorageError;
 pub(crate) const CHUNK: usize = 400;
 
 pub(crate) fn backend(error: DbErr) -> StorageError {
+    use sea_orm::RuntimeErr::Rusqlite;
+    if let DbErr::Exec(Rusqlite(err)) | DbErr::Query(Rusqlite(err)) | DbErr::Conn(Rusqlite(err)) =
+        &error
+        && err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+    {
+        return StorageError::Full;
+    }
     StorageError::backend(error)
 }
 

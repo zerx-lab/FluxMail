@@ -31,14 +31,27 @@ pub(super) fn answer(
             save(ctx, *id, generation, raw.clone(), &body, listing)?;
             Ok(Reply::Source(raw))
         }
-        Request::Part { id, location, part } => part_reply(session, ctx, *id, location, part, None),
+        Request::Part {
+            id,
+            location,
+            part,
+            cache,
+        } => part_reply(session, ctx, *id, location, part, None, *cache),
         Request::PartRange {
             id,
             location,
             part,
             offset,
             length,
-        } => part_reply(session, ctx, *id, location, part, Some((*offset, *length))),
+        } => part_reply(
+            session,
+            ctx,
+            *id,
+            location,
+            part,
+            Some((*offset, *length)),
+            true,
+        ),
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count)?;
             Ok(Reply::Done)
@@ -252,6 +265,7 @@ fn part_reply(
     location: &MessageLocation,
     part: &PartId,
     range: Option<(u64, u64)>,
+    cache: bool,
 ) -> Result<Reply, Error> {
     let missing = || protocol(format!("message {id} has no part {}", part.0));
     let (download_mime, generation) = {
@@ -298,18 +312,17 @@ fn part_reply(
     if storage.attachment_generation(id)? != Some(generation) {
         return Ok(Reply::Part(bytes));
     }
-    let cache = if let Some((raw, text, listing)) = body {
-        let cache = range.is_none() && raw.len() >= 1024 * 1024;
+    let worth_caching = if let Some((raw, text, listing)) = body {
+        let large_body = raw.len() >= 1024 * 1024;
         if let Some(summary) = keep_body(&mut storage, id, raw, &text, listing)? {
             announce_upserts(&storage, vec![summary]);
         }
-        cache
+        range.is_none() && large_body
     } else {
         true
     };
-    if cache {
-        storage.set_message_part(id, part, bytes.clone())?;
-        storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
+    if cache && worth_caching {
+        storage.cache_part(id, part, &bytes)?;
     }
     Ok(Reply::Part(bytes))
 }

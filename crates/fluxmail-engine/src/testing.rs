@@ -567,6 +567,8 @@ struct FakeMessage {
     structure: BodyPart,
     /// The decoded content of the parts by section number.
     sections: Vec<(String, Vec<u8>)>,
+    /// The text of a base64 section that is not the usual one of its content.
+    odd_text: Option<(String, Vec<u8>)>,
     gmail_thread: u64,
     gmail_labels: Vec<String>,
     /// The server's own preview of the body (PREVIEW), when it made one.
@@ -584,6 +586,14 @@ fn header_end(raw: &[u8]) -> usize {
 }
 
 impl FakeMessage {
+    /// The base64 text the server holds `section` as, `content` decoded.
+    fn base64_text(&self, section: &str, content: &[u8]) -> Vec<u8> {
+        match &self.odd_text {
+            Some((odd, text)) if odd == section => text.clone(),
+            _ => wrapped_base64(content).into_bytes(),
+        }
+    }
+
     /// A message whose only part is its body as plain text.
     fn new(
         uid: Uid,
@@ -614,6 +624,7 @@ impl FakeMessage {
             internal_date: internal_date.unwrap_or(1_700_000_000 + i64::from(uid)),
             structure,
             sections: vec![("1".to_owned(), body)],
+            odd_text: None,
             gmail_thread: u64::from(uid),
             gmail_labels: Vec::new(),
             preview: None,
@@ -1082,6 +1093,15 @@ impl FakeServer {
     /// Fails every login this way from now on; `None` takes them again.
     pub(crate) fn fail_logins(&self, kind: Option<RemoteErrorKind>) {
         self.update(|data| data.login_failure = kind);
+    }
+
+    /// Holds the base64 `section` as `text`, whatever its content is.
+    pub(crate) fn set_base64_text(&self, remote: &str, uid: Uid, section: &str, text: Vec<u8>) {
+        self.with_mailbox(remote, |mailbox, _| {
+            for message in mailbox.messages.iter_mut().filter(|m| m.uid == uid) {
+                message.odd_text = Some((section.to_owned(), text.clone()));
+            }
+        });
     }
 
     /// Replaces the MIME structure of a message, and the decoded content
@@ -2395,11 +2415,25 @@ impl MailSession for FakeSession {
                                 .get(..header_end(&message.raw))
                                 .map(<[u8]>::to_vec);
                         }
+                        // Asked for by another encoding than its own, it
+                        // comes as it is stored.
+                        let stored = part.encoding != PartEncoding::Base64
+                            && crate::driver::imap::structure::find(
+                                &message.structure,
+                                &part.section,
+                            )
+                            .is_some_and(|held| held.encoding == PartEncoding::Base64);
                         message
                             .sections
                             .iter()
                             .find(|(section, _)| *section == part.section)
-                            .map(|(_, content)| content.clone())
+                            .map(|(section, content)| {
+                                if stored {
+                                    message.base64_text(section, content)
+                                } else {
+                                    content.clone()
+                                }
+                            })
                     })
                 })
                 .collect())
@@ -2669,11 +2703,12 @@ impl MailSession for FakeSession {
                                     .sections
                                     .iter()
                                     .find(|(section, _)| Some(section.as_str()) == url.section)
+                                    .map(|(section, content)| message.base64_text(section, content))
                             })
                             .ok_or_else(|| {
                                 protocol("NO [BADURL] the URL names nothing".to_owned())
                             })?;
-                        raw.extend_from_slice(wrapped_base64(&content.1).as_bytes());
+                        raw.extend_from_slice(&content);
                     }
                 }
             }
@@ -3475,6 +3510,7 @@ impl Fixture {
             addressbook: Box::new(self.addressbook.clone()),
             files: Box::new(self.files.clone()),
             translator: Box::new(UnusedService),
+            scratch: None,
         }
     }
 

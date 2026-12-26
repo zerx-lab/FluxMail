@@ -40,6 +40,7 @@ sha2.workspace = true
 simplecss.workspace = true
 svgtypes.workspace = true
 stringprep.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
 unicode-properties.workspace = true

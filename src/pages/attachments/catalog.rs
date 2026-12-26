@@ -1,6 +1,6 @@
 //! Source scanning and result paging are independent. A new search cancels
 //! old result requests, not the work of resolving pending message metadata.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Center,
@@ -185,16 +185,11 @@ impl Center {
                 self.display.with_untracked(|d| {
                     for hit in hits.groups {
                         let id = hit.group.message.id;
-                        if d.choices.expanded(id) {
+                        let expanded = d.choices.expanded(id);
+                        if expanded {
                             disclosures.insert(id, hit.group.attachments.len() - hit.matched.len());
-                            selection.insert(
-                                id,
-                                hit.generation,
-                                hit.group.attachments.into_iter().map(|f| f.part),
-                            );
-                        } else {
-                            selection.insert(id, hit.generation, hit.matched);
                         }
+                        selection.insert_hit(hit, expanded);
                     }
                 });
                 let Some(next) = hits.next else { break };
@@ -226,9 +221,13 @@ impl Center {
     /// selection as it is now and needs nothing of the page after that, so
     /// the page may close. `None` if the files could not be looked up.
     pub(super) fn gather(self) -> impl Future<Output = Option<Gathered>> + 'static {
-        let (question, wanted) = self
-            .display
-            .with_untracked(|d| (d.question.clone(), d.choices.selection.clone()));
+        let (question, wanted, expanded) = self.display.with_untracked(|d| {
+            (
+                d.question.clone(),
+                d.choices.selection.clone(),
+                d.choices.expanded.keys().copied().collect::<HashSet<_>>(),
+            )
+        });
         let (store, gone) = (self.store, self.gone);
         async move {
             let (_, filter) = question?;
@@ -245,8 +244,18 @@ impl Center {
                     }
                     for hit in hits.groups {
                         let id = hit.group.message.id;
+                        if left.parts(id, hit.generation).is_none() {
+                            continue;
+                        }
+                        // A local-only or recent result can lose one sibling
+                        // without losing the message or changing its source.
+                        let matched = (!expanded.contains(&id)
+                            && hit.matched.len() != hit.group.attachments.len())
+                        .then(|| hit.matched.into_iter().collect::<HashSet<_>>());
                         for file in hit.group.attachments {
-                            if left.take(id, hit.generation, &file.part) {
+                            if matched.as_ref().is_none_or(|m| m.contains(&file.part))
+                                && left.take(id, hit.generation, &file.part)
+                            {
                                 files.push((id, hit.generation, file));
                             }
                         }
@@ -270,8 +279,7 @@ impl Center {
         if self.display.with_untracked(|d| d.next.is_none() || d.all()) {
             self.display.update(Display::select_all_loaded);
         } else {
-            self.select_failed.set(false);
-            self.selecting.set(true);
+            self.pending.set(Some(super::Pending::Select));
         }
     }
 }

@@ -19,9 +19,7 @@
 
 use std::borrow::Cow;
 
-use mail_builder::MessageBuilder;
-
-use super::{File, Outgoing, TextFormat, file_part, inner_entity, top_headers};
+use super::{File, Outgoing, ResolveFiles, TextFormat, file_part, top_headers, write_parts};
 
 /// What the outer `Subject` of an encrypted message says (RFC 9788 section
 /// 3.2.1): the real one is inside.
@@ -55,40 +53,47 @@ pub(crate) struct Protected {
 /// caller has protected one by one (see [`Crypto::protect_file`]).
 ///
 /// [`Crypto::protect_file`]: crate::Crypto::protect_file
-pub(crate) fn inline_message(body: &[u8], files: &[File<'_>]) -> Vec<u8> {
-    let mut entities: Vec<Vec<u8>> = Vec::with_capacity(files.len().saturating_add(1));
-    entities.push(body.to_vec());
-    for file in files {
+pub(crate) struct InlineMessage(Vec<Vec<u8>>);
+
+impl InlineMessage {
+    pub(crate) fn new(body: Vec<u8>) -> Self {
+        Self(vec![body])
+    }
+
+    pub(crate) fn push(&mut self, file: &File<'_>) {
         let mut entity = Vec::new();
-        MessageBuilder::new()
-            .body(file_part(file, false))
-            .serialize_body(&mut entity);
-        entities.push(entity);
+        file_part(file, false).write_part(&mut entity);
+        self.0.push(entity);
     }
-    // A boundary no entity holds, so that nothing in them ends a part.
-    let mut counter = 0_u64;
-    let boundary = loop {
-        let candidate = format!("=_fluxmail_{counter:x}");
-        if !entities.iter().any(|entity| {
-            entity
-                .windows(candidate.len())
-                .any(|w| w == candidate.as_bytes())
-        }) {
-            break candidate;
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        let entities = self.0;
+        // A boundary no entity holds, so that nothing in them ends a part.
+        let mut counter = 0_u64;
+        let boundary = loop {
+            let candidate = format!("=_fluxmail_{counter:x}");
+            if !entities.iter().any(|entity| {
+                entity
+                    .windows(candidate.len())
+                    .any(|w| w == candidate.as_bytes())
+            }) {
+                break candidate;
+            }
+            counter = counter.saturating_add(1);
+        };
+        let mut out =
+            format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n").into_bytes();
+        let delimiter = format!("--{boundary}\r\n");
+        for entity in entities {
+            out.extend_from_slice(delimiter.as_bytes());
+            out.extend_from_slice(&entity);
+            // The line break before a delimiter belongs to the delimiter: the
+            // entity keeps the one it ends with.
+            out.extend_from_slice(b"\r\n");
         }
-        counter = counter.saturating_add(1);
-    };
-    let mut out =
-        format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n").into_bytes();
-    for entity in &entities {
-        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        out.extend_from_slice(entity);
-        // The line break before a delimiter belongs to the delimiter: the
-        // entity keeps the one it ends with.
-        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        out
     }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    out
 }
 
 /// The content of `outgoing` as an entity to sign or encrypt, with its
@@ -98,20 +103,30 @@ pub(crate) fn protected_entity(
     outgoing: &Outgoing<'_>,
     text: TextFormat,
     encrypted: bool,
-) -> Vec<u8> {
-    let entity = inner_entity(outgoing, text);
-    let (head, rest) = split_head(&entity);
-    let mut out = Vec::with_capacity(entity.len().saturating_add(1024));
-    out.extend_from_slice(&protected_fields(outgoing, &outgoing.subject));
+    resolve: &ResolveFiles<'_>,
+) -> Result<Vec<u8>, crate::Error> {
+    let mut out = protected_fields(outgoing, &outgoing.subject);
     if encrypted {
         for field in fields(&protected_fields(outgoing, HIDDEN_SUBJECT)) {
             out.extend_from_slice(b"HP-Outer: ");
             out.extend_from_slice(field);
         }
     }
-    out.extend_from_slice(&with_hp(head, if encrypted { "cipher" } else { "clear" }));
-    out.extend_from_slice(rest);
-    out
+    let start = out.len();
+    write_parts(
+        outgoing,
+        text,
+        &mut out,
+        resolve,
+        &mut super::Reuse::default(),
+    )?;
+    // Rewrite just the entity headers, without a second full MIME buffer.
+    if let Some(entity) = out.get(start..) {
+        let (head, _) = split_head(entity);
+        let tagged = with_hp(head, if encrypted { "cipher" } else { "clear" });
+        out.splice(start..start + head.len(), tagged);
+    }
+    Ok(out)
 }
 
 /// The protected header fields of `outgoing` as the top-level header block
@@ -289,7 +304,8 @@ mod tests {
 
     #[test]
     fn a_signed_entity_repeats_the_headers_and_says_clear() {
-        let entity = text(protected_entity(&draft(), TextFormat::Flowed, false));
+        let entity =
+            text(protected_entity(&draft(), TextFormat::Flowed, false, &|_| Ok(None)).unwrap());
         for expected in [
             "From: \"Ada Lovelace\" <ada@example.com>\r\n",
             "Reply-To: <replies@example.com>\r\n",
@@ -313,7 +329,8 @@ mod tests {
     #[test]
     fn an_encrypted_entity_says_cipher_and_names_what_is_outside() {
         let draft = draft();
-        let entity = text(protected_entity(&draft, TextFormat::Flowed, true));
+        let entity =
+            text(protected_entity(&draft, TextFormat::Flowed, true, &|_| Ok(None)).unwrap());
         assert!(entity.contains("hp=\"cipher\""), "{entity}");
         assert!(
             entity.contains("\r\nSubject: Quarterly plans\r\n"),
@@ -357,7 +374,7 @@ mod tests {
     fn a_subject_with_non_ascii_text_stays_seven_bit() {
         let mut draft = draft();
         draft.subject = "Café — plans".to_owned();
-        let entity = protected_entity(&draft, TextFormat::Flowed, true);
+        let entity = protected_entity(&draft, TextFormat::Flowed, true, &|_| Ok(None)).unwrap();
         assert!(entity.is_ascii());
         let message = wrap(&headers(&draft), &entity);
         assert_eq!(
@@ -387,7 +404,8 @@ mod tests {
                 if !files {
                     draft.files.clear();
                 }
-                let entity = protected_entity(&draft, TextFormat::Flowed, encrypted);
+                let entity =
+                    protected_entity(&draft, TextFormat::Flowed, encrypted, &|_| Ok(None)).unwrap();
                 let parsed = mail_parser::MessageParser::default()
                     .parse(&entity)
                     .unwrap();

@@ -1,13 +1,15 @@
-//! The batch of attachments that is being saved, and what fetching changed.
+//! Batch saves and invalidation of attachment results.
 //!
 //! One batch runs at a time and belongs to the store, not to the page that
 //! started it: closing the attachment center or the message neither stops it
 //! nor loses its result.
 
-use fluxmail_proto::{AccountId, FailureKind, SyncState};
+use fluxmail_proto::{
+    AccountId, Failure, FailureKind, MessageId, PartId, Query, Response, SyncState,
+};
 use nsh_core::prelude::*;
 
-use super::Store;
+use super::{SharedBackend, Store};
 
 /// How far the running batch is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,14 +33,14 @@ enum Saving {
 #[derive(Clone, Copy)]
 pub(super) struct AttachmentSaves {
     saving: Signal<Saving>,
-    fetches: Signal<u64>,
+    results_revision: Signal<u64>,
 }
 
 impl AttachmentSaves {
     pub(super) fn new() -> Self {
         Self {
             saving: signal(Saving::Idle),
-            fetches: signal(0),
+            results_revision: signal(0),
         }
     }
 }
@@ -125,19 +127,69 @@ impl Store {
 
     pub(crate) fn end_attachment_batch(self) {
         self.attachment_saves.saving.set(Saving::Idle);
-        self.attachments_fetched();
     }
 
-    /// Notes that the app downloaded a part. The engine sends no event for
-    /// it, though cached states and exact sizes in a result page change.
-    pub(crate) fn attachments_fetched(self) {
+    /// Older backends don't report cache writes. Observe even a ranged
+    /// request until it finishes: the server may have sent the whole file,
+    /// evicting a cached part in another account after the caller left.
+    pub(super) async fn legacy_attachment(
+        self,
+        backend: SharedBackend,
+        query: Query,
+    ) -> Result<Response, Failure> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.run_operation(async move {
+            if tx.is_closed() {
+                return;
+            }
+            let result = backend.request(query).await;
+            if result.is_ok() {
+                self.invalidate_attachment_results();
+            }
+            drop(tx.try_send(result));
+        });
+        rx.recv().await.map_err(|_| {
+            Failure::new(
+                FailureKind::Unavailable,
+                "the attachment request was interrupted",
+            )
+        })?
+    }
+    pub(crate) async fn fetch_for_compose(
+        self,
+        message: MessageId,
+        part: PartId,
+        generation: Option<u64>,
+    ) -> Result<Vec<u8>, FailureKind> {
+        let query = match generation {
+            Some(generation) => Query::IndexedAttachment {
+                message,
+                part,
+                generation,
+                range: None,
+            },
+            None => Query::Attachment {
+                message,
+                part,
+                range: None,
+            },
+        };
+        match self.query_raw(query).await {
+            Ok(Response::IndexedAttachment(bytes)) if generation.is_some() => Ok(bytes.0),
+            Ok(Response::Attachment(bytes)) if generation.is_none() => Ok(bytes.0),
+            Err(error) => Err(error.kind),
+            _ => Err(FailureKind::Unavailable),
+        }
+    }
+
+    /// Changes to existing rows need a fresh result page, not a source scan.
+    pub(super) fn invalidate_attachment_results(self) {
         self.attachment_saves
-            .fetches
-            .update(|count| *count = count.wrapping_add(1));
+            .results_revision
+            .update(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// Changes after each download the app asked for (tracked).
-    pub(crate) fn attachment_fetches(self) -> u64 {
-        self.attachment_saves.fetches.get()
+    pub(crate) fn attachment_results_revision(self) -> u64 {
+        self.attachment_saves.results_revision.get()
     }
 }

@@ -15,7 +15,7 @@ use std::thread;
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Event, Failure, FailureKind, KeyId, MailCategory, Mailbox,
-    MailboxId, MessageId, MessageScope, Screening, SyncState,
+    MailboxId, MessageId, MessageScope, PartId, Screening, SyncState,
 };
 
 use crate::category::classify;
@@ -845,6 +845,24 @@ pub(crate) struct Locked<'a> {
 }
 
 impl Locked<'_> {
+    /// Announce the committed write even if pruning fails or the caller
+    /// abandons its reply. The same lock covers eviction across all accounts.
+    pub(crate) fn cache_part(
+        &mut self,
+        id: MessageId,
+        part: &PartId,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        if self.set_message_part(id, part, bytes.to_vec())? {
+            self.publish(Event::AttachmentChanged {
+                change: fluxmail_proto::AttachmentChange::Availability,
+            });
+            let budget = self.shared.options.part_cache_bytes;
+            self.prune_parts(budget)?;
+        }
+        Ok(())
+    }
+
     /// The host's mail authentication, for the checks that read what a
     /// message's own header fields say.
     pub(crate) fn mail_auth(&self) -> &dyn crate::MailAuth {

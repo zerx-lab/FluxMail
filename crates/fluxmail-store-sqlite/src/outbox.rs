@@ -46,6 +46,11 @@ struct EnvelopeRow {
     filing: Option<Filing>,
     #[serde(default)]
     uncertain: bool,
+    /// A send may reach a recipient before its phase says Submitted (split
+    /// SMTP), or after the server releases a timed hold. Keep that fact in
+    /// the same checkpoint, independent of the auxiliary recent-use write.
+    #[serde(default)]
+    delivered: bool,
     #[serde(default)]
     reached: bool,
 }
@@ -94,6 +99,7 @@ fn envelope_text(
         schedule,
         filing: None,
         uncertain: false,
+        delivered: false,
         reached: false,
         dsn: envelope.dsn.map(|dsn| DsnRow {
             notify: match dsn.notify {
@@ -191,6 +197,7 @@ impl Row {
         let state = decode(&self.state)?;
         let kind = decode(&self.kind)?;
         Ok(OutboxEntry {
+            delivered: envelope.delivered,
             item: {
                 let (undo, scheduled) = envelope.phase.show(envelope.schedule);
                 OutboxItem {
@@ -455,10 +462,17 @@ pub(crate) fn set_progress(
             .transpose()?
             .filter(|text| *text != row.state);
         let mut envelope_text = None;
-        if let Some(phase) = phase {
+        if phase.is_some() || state == Some(&OutboxState::Working) {
             let mut envelope: EnvelopeRow = decode(&row.envelope)?;
-            if *phase != envelope.phase {
+            let released = state == Some(&OutboxState::Working)
+                && matches!(envelope.phase, OutboxPhase::ServerHeld { .. });
+            let changed = phase.is_some_and(|phase| *phase != envelope.phase);
+            if let Some(phase) = phase.filter(|_| changed) {
                 envelope.phase = phase.clone();
+            }
+            if changed || (released && !envelope.delivered) {
+                envelope.delivered |= released
+                    || accepted(decode(&row.kind)?, &envelope.phase, &[], envelope.reached);
                 envelope_text = Some(encode(&envelope)?);
             }
         }
@@ -509,6 +523,7 @@ pub(crate) fn set_recipients(
             return row.load(txn).map(Some);
         }
         recipients.clone_into(&mut envelope.recipients);
+        envelope.delivered = true;
         envelope.reached = true;
         let text = encode(&envelope)?;
         outbox::Entity::update_many()

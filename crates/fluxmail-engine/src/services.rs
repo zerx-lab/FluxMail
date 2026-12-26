@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use fluxmail_proto::{TranslationRequest, TranslationResult};
@@ -106,6 +107,10 @@ pub struct Services {
     pub addressbook: Box<dyn AddressBookConnector>,
     pub files: Box<dyn Files>,
     pub translator: Box<dyn Translator>,
+    /// The folder for the unnamed files of attachments being written, which
+    /// has to be private to the program. `None` is the system's temporary
+    /// folder, which apps cannot write to on Android before 13.
+    pub scratch: Option<PathBuf>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.

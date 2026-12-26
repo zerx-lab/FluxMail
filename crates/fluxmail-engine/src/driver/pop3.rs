@@ -341,7 +341,9 @@ impl Transaction<'_> {
             Request::Source { id, location } => {
                 Ok(Reply::Source(self.content(ctx, *id, location)?))
             }
-            Request::Part { id, location, part }
+            Request::Part {
+                id, location, part, ..
+            }
             | Request::PartRange {
                 id, location, part, ..
             } => {

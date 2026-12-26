@@ -126,6 +126,8 @@ impl<E: Fn()> Context<E> {
                             id,
                             origin: AttachmentOrigin::Added,
                             attachment,
+                            lease: None,
+                            source_address: None,
                         }
                     }));
                 });

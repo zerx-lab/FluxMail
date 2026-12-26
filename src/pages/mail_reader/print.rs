@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::{BodyHandle, Envelope, TranslatedMessage, addresses};
 use crate::{
-    attachment_actions::AttachmentActions,
+    attachment_actions::{AttachmentActions, reader_generation},
     mail_security::{CID_SCHEME, PreparedHtml, decode_cid_request_part},
     private_files::{self, Purpose},
     store::{Message, Store},
@@ -77,6 +77,12 @@ impl Printing {
         });
         working.set(true);
         store.run_operation(async move {
+            // Bind uncached fetches before a potentially long confirmation.
+            let generation = if matches!(&page.content, Content::Html { images, .. } if !images.is_empty()) {
+                reader_generation(store, id).await
+            } else {
+                None
+            };
             if decrypted {
                 match confirm_plaintext().await {
                     Ok(true) => {}
@@ -91,7 +97,7 @@ impl Printing {
                     }
                 }
             }
-            let opened = page.open(store, id).await;
+            let opened = page.open(store, id, generation).await;
             working.try_set(false);
             match opened {
                 Ok(path) => {
@@ -191,7 +197,7 @@ async fn confirm_plaintext() -> Result<bool, Message> {
 struct Image {
     part: PartId,
     mime: String,
-    bytes: Option<Arc<Vec<u8>>>,
+    bytes: Option<(u64, Arc<Vec<u8>>)>,
 }
 
 enum Content {
@@ -212,7 +218,12 @@ struct Page {
 
 impl Page {
     /// Hands the page to the browser and says where it lies.
-    async fn open(self, store: Store, id: MessageId) -> Result<PathBuf, Message> {
+    async fn open(
+        self,
+        store: Store,
+        id: MessageId,
+        generation: Option<u64>,
+    ) -> Result<PathBuf, Message> {
         let (content, remote) = match self.content {
             Content::Html {
                 prepared,
@@ -222,9 +233,14 @@ impl Page {
                 let mut inlined = HashMap::with_capacity(images.len());
                 for image in images {
                     let bytes = match image.bytes {
-                        Some(bytes) => Ok(bytes),
+                        Some((stamp, bytes)) if Some(stamp) == generation => Ok(bytes),
+                        // Its part may name another file by now.
+                        Some(_) => {
+                            log::warn!("an image of an earlier copy is missing from the print");
+                            continue;
+                        }
                         None => store
-                            .attachment(id, image.part.clone(), None, None)
+                            .attachment(id, image.part.clone(), generation, None)
                             .await
                             .map(Arc::new),
                     };

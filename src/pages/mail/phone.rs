@@ -337,9 +337,9 @@ fn places_bar(
 }
 
 /// Android's Back among the places, once no page is over them (a page and
-/// the drawer take it themselves): out of picking messages, out of a search,
-/// then from another place to the mail. From the mail it leaves the app, so
-/// nothing listens there.
+/// the drawer take it themselves): out of picking messages or files, out of
+/// a search, then from another place to the mail. From the mail it leaves
+/// the app, so nothing listens there.
 fn back(
     nav: Nav,
     book: Book,
@@ -347,6 +347,20 @@ fn back(
     place: Memo<Place>,
     pages: Memo<Vec<Pushed>>,
 ) -> impl IntoElement {
+    let notifications = crate::store::use_store().notifications();
+    // The Escape that closes a dialog goes on to Back if one listens again
+    // by then: listen from the next turn on.
+    let under_dialog = signal(false);
+    effect(move || {
+        if notifications.open_dialogs() > 0 {
+            under_dialog.set(true);
+        } else if under_dialog.get_untracked() {
+            spawn(async move {
+                timer(std::time::Duration::ZERO).await;
+                under_dialog.set(false);
+            });
+        }
+    });
     when(
         move || {
             pages.with(Vec::is_empty)
@@ -354,12 +368,16 @@ fn back(
                 && nav.columns() != ColumnVisibility::All
                 && nav.standalone_page().is_none()
                 && !nav.modal_owns_keyboard()
+                && notifications.open_dialogs() == 0
+                && !under_dialog.get()
                 && !book.editing()
         },
         move || {
             on_back_press(move || {
                 untracked(|| {
-                    if place.get() != Place::Mail {
+                    if place.get() == Place::Attachments && nav.attachment_selecting.get() {
+                        nav.attachment_selecting.set(false);
+                    } else if place.get() != Place::Mail {
                         go(nav, book, Place::Mail);
                     } else {
                         ws.list.step_back();

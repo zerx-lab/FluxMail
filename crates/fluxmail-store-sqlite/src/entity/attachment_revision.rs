@@ -1,4 +1,4 @@
-//! Singleton clocks: source mutations and all visible changes respectively.
+//! Singleton clocks: source mutations, all visible changes, and uses.
 
 use sea_orm::entity::prelude::*;
 
@@ -9,6 +9,8 @@ pub struct Model {
     pub id: i64,
     pub source: i64,
     pub revision: i64,
+    #[sea_orm(default_value = 0)]
+    pub recent: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

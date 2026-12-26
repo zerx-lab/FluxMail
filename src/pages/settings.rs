@@ -235,12 +235,20 @@ pub(super) fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> V
     stack
 }
 
+fn attachment_back(nav: Nav) {
+    if nav.attachment_selecting.get_untracked() {
+        nav.attachment_selecting.set(false);
+    } else {
+        nav.close_attachment_page();
+    }
+}
+
 /// Closes the page on top of the others.
 pub(super) fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver) {
     match item {
         MobileOver::Contacts => book.close(),
         MobileOver::ContactDetail => book.selected.set(None),
-        MobileOver::Attachments => nav.close_attachment_page(),
+        MobileOver::Attachments => attachment_back(nav),
         MobileOver::Settings => nav.close_settings_page(),
         MobileOver::SettingsSection => nav.close_settings_section_page(),
         MobileOver::Extension(_) => nav.close_extension_page(),
@@ -362,8 +370,10 @@ pub(super) fn compact_page(
             .fill(super::contacts::mobile_detail(book))
             .on_dismiss(move || book.selected.set(None)),
         MobileOver::Attachments => ui::page(tr("attachments.title"))
-            .back(move || nav.close_attachment_page())
+            .back(move || attachment_back(nav))
             .fill(mobile_attachments(nav))
+            .pop_on_back(move || !nav.attachment_selecting.get())
+            .on_back_press(move || nav.attachment_selecting.set(false))
             .on_dismiss(move || nav.close_attachment_page()),
         MobileOver::Settings => ui::page(tr("settings.title"))
             .back(move || nav.close_settings_page())
@@ -402,7 +412,7 @@ fn wide_over_page(
             .back(move || book.selected.set(None))
             .overlay(super::contacts::mobile_detail(book)),
         MobileOver::Attachments => ui::page(tr("attachments.title"))
-            .back(move || nav.close_attachment_page())
+            .back(move || attachment_back(nav))
             .overlay(mobile_attachments(nav)),
         MobileOver::Settings => ui::page(tr("settings.title"))
             .back(move || nav.close_settings_page())
@@ -433,7 +443,11 @@ pub(crate) fn over_pages() -> impl IntoElement {
     });
     let showing =
         computed(move || nav.standalone_page().is_some() || items.with(|stack| !stack.is_empty()));
-    let modal_owns_input = move || nav.modal_owns_keyboard() || book.editing();
+    // Page-local dialogs (preview, filters, retention) are not Nav routes.
+    // Unbind the stack's Escape handler while they own cancellation.
+    let notifications = crate::store::use_store().notifications();
+    let modal_owns_input =
+        move || nav.modal_owns_keyboard() || book.editing() || notifications.open_dialogs() > 0;
     // Going back closes the overlay and a standalone page here. A compact
     // page goes with its own stack: a listener would keep VoiceOver's escape
     // from it, which iOS gives the stack only while nothing listens.

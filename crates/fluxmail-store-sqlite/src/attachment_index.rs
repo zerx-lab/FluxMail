@@ -3,10 +3,12 @@
 
 use fluxmail_engine::{AttachmentListing, StorageError};
 use fluxmail_proto::{
-    AccountId, AttachmentFilter, AttachmentLocation, MessageId, MessageSummary, PartId,
+    AccountId, AttachmentFilter, AttachmentLocation, Correspondent, MessageId, MessageSummary,
+    PartId,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
 
+use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::messages::summaries_of;
 
@@ -118,14 +120,17 @@ pub(crate) fn refresh_context(
     db: &impl ConnectionTrait,
     message: &MessageSummary,
 ) -> Result<(), StorageError> {
-    exec(
+    if exec(
         db,
         "UPDATE attachment_index SET context = ? WHERE message_id = ? AND file_count > 0",
         vec![
             AttachmentFilter::context(message).into(),
             message.id.get().into(),
         ],
-    )?;
+    )? != 0
+    {
+        write_contacts(db, message)?;
+    }
     Ok(())
 }
 
@@ -178,6 +183,64 @@ pub(crate) fn retry(
     })
 }
 
+fn folded<'a>(contacts: impl Iterator<Item = &'a Correspondent>) -> String {
+    let mut result = String::new();
+    for contact in contacts {
+        for value in contact.name.iter().chain(std::iter::once(&contact.address)) {
+            if !result.is_empty() {
+                result.push('\n');
+            }
+            result.push_str(&value.to_lowercase());
+        }
+    }
+    result
+}
+
+/// A reader may have published files without saving a body or structure
+/// from which a scanner could reconstruct them. Only read their headers.
+pub(super) fn backfill_contacts(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut select = db.prepare(
+        "SELECT m.id, m.sender, m.recipients, m.cc
+         FROM attachment_index i JOIN messages m ON m.id = i.message_id
+         WHERE i.file_count > 0",
+    )?;
+    let mut insert = db.prepare(
+        "INSERT INTO attachment_contacts (message_id, sender, recipients) VALUES (?, ?, ?)",
+    )?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        // A damaged header should not prevent opening the entire mailbox.
+        let sender: Option<Correspondent> = row
+            .get_ref(1)?
+            .as_str_or_null()?
+            .and_then(|json| serde_json::from_str(json).ok());
+        let to: Vec<Correspondent> =
+            serde_json::from_str(row.get_ref(2)?.as_str()?).unwrap_or_default();
+        let cc: Vec<Correspondent> =
+            serde_json::from_str(row.get_ref(3)?.as_str()?).unwrap_or_default();
+        insert.execute(rusqlite::params![
+            row.get::<_, i64>(0)?,
+            folded(sender.iter()),
+            folded(to.iter().chain(&cc)),
+        ])?;
+    }
+    Ok(())
+}
+
+fn write_contacts(db: &impl ConnectionTrait, message: &MessageSummary) -> Result<(), StorageError> {
+    exec(
+            db,
+            "INSERT INTO attachment_contacts (message_id, sender, recipients) VALUES (?, ?, ?)
+             ON CONFLICT (message_id) DO UPDATE SET sender = excluded.sender, recipients = excluded.recipients",
+            vec![
+                message.id.get().into(),
+                folded(message.from.iter()).into(),
+                folded(message.to.iter().chain(&message.cc)).into(),
+            ],
+        )?;
+    Ok(())
+}
+
 pub(crate) fn publish(
     db: &DatabaseConnection,
     message: MessageId,
@@ -185,11 +248,10 @@ pub(crate) fn publish(
     listing: AttachmentListing,
 ) -> Result<bool, StorageError> {
     let AttachmentListing {
-        files,
+        mut files,
         incomplete,
         refused,
     } = listing;
-    let count = i64::try_from(files.len()).map_err(StorageError::backend)?;
     write(db, |txn| {
         let rows = query(
             txn,
@@ -211,20 +273,48 @@ pub(crate) fn publish(
             }
         }
         let listed: bool = column(row, "listed")?;
+        let preserve = listed && incomplete && files.is_empty();
         let mut same = listed;
-        if listed {
+        // The files that are what they were, whatever became of the others.
+        let mut kept: Vec<&str> = Vec::new();
+        if listed && !preserve {
             let held = query(
                 txn,
-                "SELECT part, name, mime_type FROM attachment_files
-                 WHERE message_id = ? ORDER BY ordinal",
+                if incomplete {
+                    "SELECT *, 0 AS cached FROM attachment_files
+                     WHERE message_id = ? ORDER BY ordinal"
+                } else {
+                    "SELECT part, name, mime_type FROM attachment_files
+                     WHERE message_id = ? ORDER BY ordinal"
+                },
                 vec![message.get().into()],
             )?;
+            // An incomplete scan may omit even a known file (e.g. an
+            // ambiguous CID). A different file at its part still replaces it.
+            // MIME replacement already cleared `listed` in the source triggers.
+            if incomplete {
+                for (at, row) in held.iter().enumerate() {
+                    let part: String = column(row, "part")?;
+                    if !files.iter().any(|file| file.part.0 == part) {
+                        let file = crate::attachment_results::attachment(row)?;
+                        files.insert(at.min(files.len()), file);
+                    }
+                }
+            }
             same = held.len() == files.len();
-            for (row, file) in held.iter().zip(&files) {
-                same = same
-                    && column::<String>(row, "part")? == file.part.0
-                    && column::<Option<String>>(row, "name")? == file.name
-                    && column::<String>(row, "mime_type")? == file.mime_type;
+            for (at, row) in held.iter().enumerate() {
+                let part: String = column(row, "part")?;
+                let name: Option<String> = column(row, "name")?;
+                let mime_type: String = column(row, "mime_type")?;
+                let found = files.iter().position(|file| {
+                    file.part.0 == part && file.name == name && file.mime_type == mime_type
+                });
+                same = same && found == Some(at);
+                kept.extend(
+                    found
+                        .and_then(|at| files.get(at))
+                        .map(|file| file.part.0.as_str()),
+                );
             }
         }
         // A scan reads its own results; whoever else lists a message has to
@@ -240,6 +330,15 @@ pub(crate) fn publish(
             "UPDATE attachment_revision SET source = source + ?, revision = revision + 1",
             vec![i64::from(news).into()],
         )?;
+        if preserve {
+            exec(
+                txn,
+                "UPDATE attachment_index SET pending = 0, incomplete = 1, refused = ?
+                 WHERE message_id = ?",
+                vec![refused.into(), message.get().into()],
+            )?;
+            return Ok(true);
+        }
         if listed {
             if same {
                 exec(
@@ -248,12 +347,14 @@ pub(crate) fn publish(
                     vec![message.get().into()],
                 )?;
             } else {
-                // The part ids handed out name other files now, and so may
-                // the parts cached under them.
+                // The other part ids handed out name other files now, and so
+                // may the parts cached under them.
+                let ties = attachment_usage::ties(txn, message.get(), &kept)?;
                 exec(
                     txn,
-                    "DELETE FROM message_parts WHERE message_id = ?",
-                    vec![message.get().into()],
+                    "DELETE FROM message_parts WHERE message_id = ?
+                         AND part NOT IN (SELECT value FROM json_each(?))",
+                    vec![message.get().into(), crate::convert::encode(&kept)?.into()],
                 )?;
                 exec(
                     txn,
@@ -262,17 +363,21 @@ pub(crate) fn publish(
                      WHERE message_id = ?",
                     vec![message.get().into()],
                 )?;
+                attachment_usage::tie(txn, message.get(), ties)?;
             }
         }
         // The subject may have changed since the parse was begun.
         let context = if files.is_empty() {
             String::new()
         } else {
-            summaries_of(txn, &[message.get()])?
+            let summaries = summaries_of(txn, &[message.get()])?;
+            let summary = summaries
                 .get(&message)
-                .map(AttachmentFilter::context)
-                .unwrap_or_default()
+                .ok_or_else(|| StorageError::backend(rusqlite::Error::QueryReturnedNoRows))?;
+            write_contacts(txn, summary)?;
+            AttachmentFilter::context(summary)
         };
+        let count = i64::try_from(files.len()).map_err(StorageError::backend)?;
         exec(
             txn,
             "UPDATE attachment_index SET pending = 0, listed = 1, context = ?, incomplete = ?,

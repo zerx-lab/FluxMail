@@ -81,6 +81,10 @@ impl Drop for AbandonOnDrop {
 }
 
 impl Backend for LocalBackend {
+    fn attachment_updates(&self) -> bool {
+        true
+    }
+
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let engine = Arc::clone(&self.engine);
         let waiting = AbandonOnDrop(Abandon::default());

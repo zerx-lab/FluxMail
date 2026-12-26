@@ -1244,12 +1244,36 @@ fn a_held_message_the_server_would_only_take_in_parts_is_held_on_this_device() {
 }
 
 #[test]
-fn undo_refuses_a_message_over_the_upload_limit_before_submitting() {
+fn a_known_store_limit_refuses_the_encoded_message_before_queueing() {
     let (fixture, account) = jmap_fixture();
     let jmap = Jmap::new(WINDOW);
-    jmap.0.lock().unwrap().max_upload = Some(10);
+    jmap.0.lock().unwrap().max_upload = Some(5_000);
     let (engine, events) = start_jmap(&fixture, &jmap);
     idle(&events);
+    let mut draft = draft(account);
+    // The file fits. Its base64 representation alone exceeds the limit.
+    draft
+        .attachments
+        .push(staged::file(&engine, &[0; 4_000], None));
+    let error = engine
+        .execute(Command::SendWithUndo {
+            draft,
+            replaces: None,
+            seconds: WINDOW,
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::TooLarge { size, limit: 5_000 } if size > 5_000));
+    assert!(outbox(&engine).is_empty());
+    jmap.assert_calls(&[]);
+}
+
+#[test]
+fn undo_rechecks_a_changed_upload_limit_before_submitting() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    jmap.0.lock().unwrap().max_upload = Some(10);
     let id = queue_undo(&engine, account);
     assert_eq!(failed(&events, FailureKind::InvalidInput), id);
 
@@ -1475,10 +1499,24 @@ fn an_smtp_server_with_future_release_holds_the_message_and_it_cannot_be_cancele
     smtp_hold(&smtp, 86_400);
     fixture.clock.set(START);
     let (engine, events) = start(&fixture, &smtp, Http::default());
-    let id = queue_later(&engine, account, AT, true);
+    let source = staged::source(&fixture);
+    let mut draft = draft(account);
+    draft
+        .attachments
+        .push(staged::file(&engine, b"abc", Some(source)));
+    engine
+        .execute(Command::SendLater {
+            draft,
+            replaces: None,
+            at: AT,
+            server_hold: true,
+        })
+        .unwrap();
+    let id = outbox(&engine).first().unwrap().id;
     sync(&engine, &events, account);
 
     assert_eq!(phase(&fixture, id), OutboxPhase::ServerHeld { until: AT });
+    assert_eq!(staged::recent(&fixture), 0);
     {
         let state = smtp.0.lock().unwrap();
         assert_eq!(state.sends.len(), 1);
@@ -1506,6 +1544,7 @@ fn an_smtp_server_with_future_release_holds_the_message_and_it_cannot_be_cancele
     assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
     assert!(outbox(&engine).is_empty());
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    assert_eq!(staged::recent(&fixture), 1);
 }
 
 #[test]

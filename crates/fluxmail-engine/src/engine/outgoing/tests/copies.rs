@@ -210,9 +210,15 @@ fn a_message_to_bcc_alone_that_reached_nobody_is_not_sent() {
     smtp.0.lock().unwrap().send_errors =
         [RemoteErrorKind::Protocol, RemoteErrorKind::Protocol].into();
     let id = queue_apart(&fixture, account, OutboxPhase::Ready, &[]);
+    fixture
+        .storage
+        .clone()
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
     let (engine, events) = start(&fixture, &smtp, Http::default());
 
     assert_eq!(sends(&smtp), [to(CAROL, CAROL), to(DAVE, DAVE)]);
+    assert_eq!(staged::recent(&fixture), 0);
     assert_eq!(undelivered(&engine).len(), 2);
     assert!(!outbox(&engine).first().unwrap().accepted);
     assert!(fixture.server.uids_of("Sent").is_empty());
@@ -229,9 +235,18 @@ fn a_message_to_bcc_alone_is_sent_once_one_of_them_has_it() {
     let (fixture, account, smtp) = setup();
     smtp.0.lock().unwrap().refuse_at = Some((0, RemoteErrorKind::Protocol));
     let id = queue_apart(&fixture, account, OutboxPhase::Ready, &[]);
+    fixture
+        .storage
+        .clone()
+        .track_attachment_send(id, &[staged::source(&fixture)])
+        .unwrap();
     let (engine, events) = start(&fixture, &smtp, Http::default());
 
     assert_eq!(sends(&smtp), [to(CAROL, CAROL), to(DAVE, DAVE)]);
+    assert_eq!(staged::recent(&fixture), 1);
+    engine
+        .execute(Command::ClearAttachmentHistory { account: None })
+        .unwrap();
     assert!(outbox(&engine).first().unwrap().accepted);
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
 
@@ -242,6 +257,7 @@ fn a_message_to_bcc_alone_is_sent_once_one_of_them_has_it() {
     );
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
     assert!(outbox(&engine).is_empty());
+    assert_eq!(staged::recent(&fixture), 0);
 }
 
 #[test]

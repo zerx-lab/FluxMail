@@ -12,6 +12,7 @@ use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Templ
 use nsh_core::prelude::*;
 
 use crate::{
+    extensions::Extensions,
     picked_file::PickedFile,
     store::{ComposeSender, Store, reserve_compose_ids},
 };
@@ -22,6 +23,7 @@ use self::{
 };
 use super::{
     csv::{self, Table, TableError},
+    files,
     templates::placeholders,
 };
 
@@ -42,6 +44,7 @@ enum Step {
 #[derive(Clone, Copy)]
 pub(super) struct Merge {
     store: Store,
+    extensions: Extensions,
     /// Outlives every step and the editor: what is loaded or read goes on
     /// when the part of the dialog that asked for it is gone.
     owner: Owner,
@@ -67,9 +70,15 @@ impl Merge {
     /// The merge of one composer, owned by whatever runs this. Its state
     /// outlives the dialog, so closing it by accident loses no table and
     /// results keep following the outbox.
-    pub(super) fn new(store: Store, sender: ComposeSender, protection: Option<Protection>) -> Self {
+    pub(super) fn new(
+        store: Store,
+        extensions: Extensions,
+        sender: ComposeSender,
+        protection: Option<Protection>,
+    ) -> Self {
         let merge = Self {
             store,
+            extensions,
             owner: Owner::current(),
             sender: signal(sender),
             protection: signal(protection),
@@ -317,8 +326,9 @@ impl Merge {
             return;
         };
         let sender = self.sender.get_untracked();
-        self.hand_over(Run::new(MergeRequest {
+        self.check_files(Run::new(MergeRequest {
             template,
+            checked_attachments: Vec::new(),
             account: sender.account,
             identity: Some(sender.identity),
             // Numbered as its rows are handed over.
@@ -333,14 +343,70 @@ impl Merge {
             return;
         }
         if let Some(run) = self.run.get_untracked() {
-            self.hand_over(run);
+            self.check_files(run);
         }
     }
 
-    fn hand_over(self, mut run: Run) {
+    /// The chosen template as the store has it now.
+    fn stored_template(self) -> Option<Template> {
+        let id = self.template.with_untracked(|t| t.as_ref().map(|t| t.id))?;
+        self.templates
+            .with_untracked(|all| all.as_ref()?.iter().find(|t| t.id == id).cloned())
+    }
+
+    /// Hands the run over once the template's files may go out. Nothing
+    /// checked them when they were attached or saved.
+    fn check_files(self, run: Run) {
+        let checked = self.stored_template();
+        let mut files = checked
+            .as_ref()
+            .map(|template| template.draft.attachments.clone())
+            .unwrap_or_default();
+        if files.is_empty() {
+            self.hand_over(run, checked);
+            return;
+        }
+        self.busy.set(true);
+        self.issue.set(None);
+        self.spawn(async move {
+            let allowed = files::may_send(&mut files, self.store, self.extensions).await;
+            self.busy.set(false);
+            // Rows of a run shown already may have changed meanwhile.
+            let shown = self.step.get_untracked() == Step::Results;
+            let run = if shown {
+                self.run.get_untracked().unwrap_or(run)
+            } else {
+                run
+            };
+            if matches!(allowed, Ok(true)) {
+                // The engine reads the template again: it has to be this one.
+                if self.stored_template() == checked {
+                    self.hand_over(run, checked);
+                    return;
+                }
+                if shown {
+                    self.check_files(run);
+                    return;
+                }
+            }
+            if let Some(templates) = self.templates.get_untracked() {
+                self.accept(templates);
+            }
+            if let Err(problem) = allowed {
+                self.issue.set(Some(problem.text()));
+            }
+        });
+    }
+
+    fn hand_over(self, mut run: Run, checked: Option<Template>) {
         let rows = run.unqueued();
         let first = reserve_compose_ids(rows.len().try_into().unwrap_or(u64::MAX));
-        let request = run.hand_over(&rows, first);
+        let mut request = run.hand_over(&rows, first);
+        // Move the inspected snapshot into this attempt only. A retry checks
+        // the current files again, and the run need not keep their bytes.
+        if let Some(template) = checked {
+            request.checked_attachments = template.draft.attachments;
+        }
         batch(|| {
             self.busy.set(true);
             self.run.set(Some(run));

@@ -5,7 +5,7 @@ use super::{
     CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, ProtectFile, Unprotected,
     render_copies, render_draft,
 };
-use crate::compose::Outgoing;
+use crate::compose::{self, Outgoing};
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
     Authority, AutocryptHeader, AutocryptSetupKey, CertificateUsage, Crypto, DirectoryRecord,
@@ -2224,9 +2224,16 @@ pub(super) fn render_outgoing(
     with_bcc: bool,
 ) -> Result<Vec<u8>, Error> {
     if with_bcc {
-        return render_draft(shared, account, outgoing, protection);
+        return render_draft(shared, account, outgoing, protection, &|_| Ok(None));
     }
-    let copies = render_copies(shared, account, outgoing, protection)?;
+    let copies = render_copies(
+        shared,
+        account,
+        outgoing,
+        protection,
+        &|_| Ok(None),
+        &mut compose::Reuse::default(),
+    )?;
     assert!(copies.hidden.is_empty());
     Ok(copies.main.raw)
 }
@@ -2464,7 +2471,15 @@ fn an_smime_message_goes_to_each_bcc_recipient_on_its_own() {
         &["bob@example.com"],
         &["carol@example.com", "dave@example.com"],
     );
-    let copies = render_copies(&engine.shared, account, &outgoing, Some(SMIME)).unwrap();
+    let copies = render_copies(
+        &engine.shared,
+        account,
+        &outgoing,
+        Some(SMIME),
+        &|_| Ok(None),
+        &mut compose::Reuse::default(),
+    )
+    .unwrap();
     let main = String::from_utf8(copies.main.raw).unwrap();
     assert_eq!(copies.main.recipients, ["bob@example.com"]);
     assert!(
@@ -2485,14 +2500,25 @@ fn an_smime_message_goes_to_each_bcc_recipient_on_its_own() {
     }
 
     // A draft, which goes to nobody, is one text.
-    render_draft(&engine.shared, account, &outgoing, Some(SMIME)).unwrap();
+    render_draft(&engine.shared, account, &outgoing, Some(SMIME), &|_| {
+        Ok(None)
+    })
+    .unwrap();
 
     // Only signed, the message names nobody and is one text.
     let sign = Protection {
         encrypt: false,
         ..SMIME
     };
-    let copies = render_copies(&engine.shared, account, &outgoing, Some(sign)).unwrap();
+    let copies = render_copies(
+        &engine.shared,
+        account,
+        &outgoing,
+        Some(sign),
+        &|_| Ok(None),
+        &mut compose::Reuse::default(),
+    )
+    .unwrap();
     assert!(copies.hidden.is_empty());
     assert_eq!(copies.main.recipients.len(), 3);
 }
@@ -2554,9 +2580,30 @@ fn a_sent_smime_message_reaches_each_bcc_recipient_without_naming_them_to_others
     first_connect.send(()).unwrap();
     publish::until(&events, publish::idle);
 
+    let Response::StageAttachment(token) = engine
+        .query(Query::StageAttachment {
+            bytes: Bytes(b"abc".to_vec()),
+        })
+        .unwrap()
+    else {
+        panic!("missing attachment token");
+    };
+    let mut draft = smime_draft(account);
+    draft.attachments.push(fluxmail_proto::NewAttachment {
+        name: "report.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        content_id: None,
+        content: fluxmail_proto::AttachmentContent::Staged {
+            token: token.clone(),
+            source: None,
+            size: 3,
+            expected_sender: None,
+            copied_from: None,
+        },
+    });
     engine
         .execute(Command::SendMessage {
-            draft: smime_draft(account),
+            draft,
             replaces: None,
         })
         .unwrap();
@@ -2575,6 +2622,15 @@ fn a_sent_smime_message_reaches_each_bcc_recipient_without_naming_them_to_others
         .iter()
         .zip([&["carol", "dave"][..], &["dave"], &["carol"]])
     {
+        let entity = header_protection::open(raw.as_bytes())
+            .unwrap()
+            .entity
+            .unwrap();
+        assert_eq!(
+            crate::parse::part(&entity, &fluxmail_proto::PartId("2".into())).unwrap(),
+            b"abc"
+        );
+        assert!(!raw.contains(&token));
         for name in hidden {
             assert!(!raw.contains(name), "{raw}");
         }
@@ -2630,7 +2686,15 @@ fn an_openpgp_message_hides_its_bcc_recipients() {
         ),
     ] {
         let outgoing = message_to(to, bcc);
-        let copies = render_copies(&engine.shared, account, &outgoing, Some(protection)).unwrap();
+        let copies = render_copies(
+            &engine.shared,
+            account,
+            &outgoing,
+            Some(protection),
+            &|_| Ok(None),
+            &mut compose::Reuse::default(),
+        )
+        .unwrap();
         assert!(copies.hidden.is_empty());
         assert_eq!(copies.main.recipients, ["bob@example.com"]);
         let raw = String::from_utf8(copies.main.raw).unwrap();
