@@ -14,18 +14,21 @@ use fluxmail_engine::{
     AutocryptPeer, Crypto, Envelope, Generate, NewKey, NewOutbox, OutboxPhase, Storage,
 };
 use fluxmail_proto::{
-    AccountId, Auth, ComposeId, CryptoScheme, EmailAddress, Failure, FailureKind, GmailSettings,
-    IdentityFields, JmapSettings, KeyId, KeyOrigin, NewAccount, OpenPgpVersion, OutboxId,
-    OutboxKind, OutboxState, ServerSettings, SignaturePosition, TemplateDraft,
+    AccountId, AttachmentContent, AttachmentSecurityReport, Auth, Bytes, ComposeId, CryptoScheme,
+    EmailAddress, Failure, FailureKind, GmailSettings, IdentityFields, JmapSettings, KeyId,
+    KeyOrigin, NewAccount, NewAttachment, OpenPgpVersion, OutboxId, OutboxKind, OutboxState,
+    ServerSettings, SignaturePosition, TemplateDraft,
 };
 use fluxmail_store_sqlite::SqliteStorage;
-use nsh_app_fluxmail::test_root;
+use nsh_app_fluxmail::{
+    AttachmentSecurityInspectorRegistration, ExtensionId, test_root, test_root_with_extensions,
+};
 use nsh_core::{
     Size,
     platform::{Idiom, Os, TimeZone},
     prelude::px,
 };
-use nsh_engine::{Clock, EngineConfig};
+use nsh_engine::{Clock, EngineConfig, Root};
 use nsh_testing::{DialogAnswer, Headless};
 use tempfile::{TempDir, tempdir};
 
@@ -124,7 +127,7 @@ fn add_key(path: &Path, address: &str, own: Option<AccountId>, origin: KeyOrigin
         .id
 }
 
-fn add_template(path: &Path) {
+fn add_template(path: &Path, attachments: Vec<NewAttachment>) {
     storage(path)
         .insert_template(
             "Shift notice",
@@ -136,17 +139,21 @@ fn add_template(path: &Path) {
                 subject: "Shift for {{name}}".to_owned(),
                 text: Some("You are on the {{shift}} shift.".to_owned()),
                 html: None,
-                attachments: Vec::new(),
+                attachments,
             },
         )
         .unwrap();
 }
 
 fn config(path: &Path) -> EngineConfig {
+    config_with(path, test_root())
+}
+
+fn config_with(path: &Path, root: Root) -> EngineConfig {
     let mut cfg = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
         clock: Clock::manual(UNIX_EPOCH + Duration::from_secs(NOW)),
-        ..EngineConfig::new(test_root())
+        ..EngineConfig::new(root)
     };
     cfg.data_dir = Some(path.to_owned());
     cfg.environment.os = Os::MacOs;
@@ -156,7 +163,11 @@ fn config(path: &Path) -> EngineConfig {
 }
 
 fn start(path: &Path) -> Headless {
-    let mut app = Headless::start(config(path)).unwrap();
+    start_config(config(path))
+}
+
+fn start_config(cfg: EngineConfig) -> Headless {
+    let mut app = Headless::start(cfg).unwrap();
     app.wait_for("role:tab[Inbox]").unwrap();
     app.press_key("Meta+n").unwrap();
     app.wait_for(SEND_LATER).unwrap();
@@ -446,7 +457,7 @@ fn open_merge_table(app: &mut Headless) {
 #[test]
 fn a_mail_merge_goes_from_template_to_queue_and_one_can_be_canceled() {
     let (dir, _) = seeded();
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     let mut app = start(dir.path());
     open_merge_table(&mut app);
 
@@ -496,6 +507,44 @@ fn a_mail_merge_goes_from_template_to_queue_and_one_can_be_canceled() {
     let left = queued_text(dir.path());
     assert_eq!(left.len(), 1);
     assert!(left[0].contains("Shift for Ada"));
+}
+
+#[test]
+fn a_mail_merge_sends_no_file_that_an_inspector_blocks() {
+    let (dir, _) = seeded();
+    let notes = NewAttachment {
+        name: "notes.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        content_id: None,
+        content: AttachmentContent::Bytes(Bytes(b"notes".to_vec())),
+    };
+    add_template(dir.path(), vec![notes]);
+    let root = test_root_with_extensions(|extensions| {
+        extensions
+            .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+                ExtensionId::new("merge.policy"),
+                "Policy",
+                |file| async move {
+                    Ok(AttachmentSecurityReport {
+                        block_forward: &*file.bytes == b"notes",
+                        ..AttachmentSecurityReport::default()
+                    })
+                },
+            ))
+            .leak();
+    });
+    let mut app = start_config(config_with(dir.path(), root));
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "Email,Name,Shift\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Shift for Grace").unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("text:/^Sending blocked/").unwrap();
+    app.wait_for("role:button[Send 1]").unwrap();
+    assert_eq!(queued(dir.path()), 0);
 }
 
 /// Leaves a message in the outbox that an earlier launch wrote as `compose`.
@@ -559,7 +608,7 @@ fn removing_an_outbox_entry_that_finished_meanwhile_does_not_speak_of_accounts()
 #[test]
 fn canceling_a_mail_merge_leaves_the_messages_of_earlier_launches_alone() {
     let (dir, account) = seeded();
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     // The ids a launch that counts from one would give out again.
     let old: Vec<OutboxId> = (1..=20)
         .map(|compose| add_old_message(dir.path(), account, compose))
@@ -594,7 +643,7 @@ fn canceling_a_mail_merge_leaves_the_messages_of_earlier_launches_alone() {
 #[test]
 fn a_file_chosen_after_pasting_takes_the_place_of_the_pasted_table() {
     let (dir, _) = seeded();
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     let mut app = start(dir.path());
     open_merge_table(&mut app);
     app.type_text(PASTE, "email,name,shift\ngrace@example.org,Grace,day")
@@ -635,7 +684,7 @@ fn a_file_chosen_after_pasting_takes_the_place_of_the_pasted_table() {
 #[test]
 fn a_mail_merge_stops_at_a_broken_table_and_an_unmatched_placeholder() {
     let (dir, _) = seeded();
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     let mut app = start(dir.path());
     open_merge_table(&mut app);
     app.type_text(PASTE, "email,name\ngrace@example.org,\"Grace")
@@ -669,7 +718,7 @@ fn a_mail_merge_stops_at_a_broken_table_and_an_unmatched_placeholder() {
 fn a_mail_merge_asks_for_the_placeholders_of_the_template_chosen_last() {
     const ORDER: &str = "label:Order notice, Order {{order}} for {{name}}";
     let (dir, _) = seeded();
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     storage(dir.path())
         .insert_template(
             "Order notice",
@@ -727,7 +776,7 @@ fn leave_and_return(app: &mut Headless) {
 #[test]
 fn a_mail_merge_stays_through_a_tab_switch_until_every_message_is_settled() {
     let (dir, _) = seeded();
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     let mut app = start(dir.path());
     app.type_text(SUBJECT, "Crew note").unwrap();
     open_merge_table(&mut app);
@@ -771,7 +820,7 @@ fn a_mail_merge_stays_through_a_tab_switch_until_every_message_is_settled() {
 fn a_mail_merge_beside_an_encrypted_draft_says_it_is_not_encrypted() {
     let (dir, account) = seeded();
     add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     let mut app = start(dir.path());
     app.press(PROTECTION).unwrap();
     app.press("Encrypt with OpenPGP").unwrap();
@@ -797,7 +846,7 @@ fn a_phone_shows_the_status_and_runs_a_merge_within_its_width() {
     let (dir, account) = seeded();
     add_key(dir.path(), ADA, Some(account), KeyOrigin::Generated);
     add_key(dir.path(), GRACE, None, KeyOrigin::Imported);
-    add_template(dir.path());
+    add_template(dir.path(), Vec::new());
     let mut app = start_phone(dir.path());
     let within = |app: &Headless, selector: &str| {
         let layout = app.screen().layout(selector).unwrap().unwrap();

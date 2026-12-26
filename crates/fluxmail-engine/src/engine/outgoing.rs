@@ -174,6 +174,16 @@ fn delivers_copies(settings: &ServerSettings) -> bool {
     settings.smtp().is_some() || matches!(settings, ServerSettings::Jmap(_))
 }
 
+/// A whole message as others may get it: whom it was copied to blindly is
+/// not for them.
+fn without_blind(source: Bytes) -> Bytes {
+    let stripped = match compose::without_blind(&source.0) {
+        std::borrow::Cow::Owned(raw) => Some(raw),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    stripped.map_or(source, Bytes)
+}
+
 fn cannot_hide_recipients() -> Error {
     CryptoError::Unsupported(
         "S/MIME would show the Bcc recipients to everyone who gets the message, and this \
@@ -619,26 +629,24 @@ impl Engine {
                     if sending && let Some(source) = source {
                         sources.push(source);
                     }
-                    if let Some((message, part)) = copied_from {
-                        taken.push((attachments.len(), message, part));
-                    }
+                    let whole = match copied_from {
+                        Some((message, Some(part))) => {
+                            taken.push((attachments.len(), message, part));
+                            false
+                        }
+                        Some((_, None)) => true,
+                        None => false,
+                    };
                     // Only metadata is needed to order the MIME parts.
                     // Resolve the payload at the point of serialization.
-                    staged.insert(attachments.len(), (token, size));
+                    staged.insert(attachments.len(), (token, size, whole));
                     fluxmail_proto::Bytes::default()
                 }
                 AttachmentContent::Part { message, part } => {
                     self.attachment(message, part, None, &Abandon::default())?
                 }
-                // Whom the original was copied to blindly is not for the
-                // recipients of this one.
                 AttachmentContent::Message(message) => {
-                    let source = self.message_source(message)?.raw;
-                    let stripped = match compose::without_blind(&source.0) {
-                        std::borrow::Cow::Owned(raw) => Some(raw),
-                        std::borrow::Cow::Borrowed(_) => None,
-                    };
-                    stripped.map_or(source, Bytes)
+                    without_blind(self.message_source(message)?.raw)
                 }
             };
             attachments.push((file.name, file.mime_type, file.content_id, bytes));
@@ -763,7 +771,14 @@ impl Engine {
         let resolve = |index: usize| {
             staged
                 .get(&index)
-                .map(|(token, size)| self.staged_bytes(token, *size))
+                .map(|(token, size, whole)| {
+                    let bytes = self.staged_bytes(token, *size);
+                    if *whole {
+                        bytes.map(without_blind)
+                    } else {
+                        bytes
+                    }
+                })
                 .transpose()
         };
         let raw = if sending {

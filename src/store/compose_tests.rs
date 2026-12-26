@@ -73,6 +73,8 @@ enum Inspector {
     Blocks,
     /// It never answers about the file, and blocks any other.
     Silent,
+    /// As silent, while another one finds the file dangerous.
+    SilentBesideWarning,
 }
 
 /// An answer to Grace's message.
@@ -424,6 +426,22 @@ fn composer(case: Case) -> impl IntoElement {
     provide_context(Nav::new());
     let extensions = crate::extensions::Extensions::new();
     provide_context(extensions);
+    if case.forwards == Some(Inspector::SilentBesideWarning) {
+        extensions
+            .register_security_inspector(
+                crate::extensions::AttachmentSecurityInspectorRegistration::new(
+                    crate::extensions::ExtensionId::new("ext.warning"),
+                    "Warning",
+                    |_| async {
+                        Ok(fluxmail_proto::AttachmentSecurityReport {
+                            level: fluxmail_proto::AttachmentRiskLevel::HighRisk,
+                            ..Default::default()
+                        })
+                    },
+                ),
+            )
+            .leak();
+    }
     if let Some(inspector) = case.forwards {
         extensions
             .register_security_inspector(
@@ -432,7 +450,7 @@ fn composer(case: Case) -> impl IntoElement {
                     "Inspector",
                     move |input| async move {
                         let forwarded = &*input.bytes == FILE;
-                        if forwarded && inspector == Inspector::Silent {
+                        if forwarded && inspector != Inspector::Blocks {
                             std::future::pending::<()>().await;
                         }
                         Ok(fluxmail_proto::AttachmentSecurityReport {
@@ -877,6 +895,33 @@ fn a_file_whose_inspector_stays_silent_goes_out_only_once_the_writer_says_so() {
     send_past_the_silent_inspector(&mut app);
     app.wait_for("text:/^Not sent. These attachments couldn’t be checked/")
         .unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press(SEND_UNINSPECTED).unwrap();
+    app.wait_for("Told: send plain").unwrap();
+}
+
+#[component]
+fn ForwardWarnedAndUninspected() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        forwards: Some(Inspector::SilentBesideWarning),
+        ..CASE
+    })
+}
+
+#[test]
+fn what_one_inspector_found_is_told_although_another_stays_silent() {
+    use nsh_testing::DialogAnswer::Press;
+
+    let mut app = start(Root::of::<ForwardWarnedAndUninspected>());
+    app.on_dialog(|_| Press("Cancel".to_owned()));
+    send_past_the_silent_inspector(&mut app);
+    app.run_for(LONG).unwrap();
+    assert!(!app.screen().matches(SEND_UNINSPECTED).unwrap());
+
+    app.on_dialog(|_| Press("Continue".to_owned()));
+    send_past_the_silent_inspector(&mut app);
+    app.wait_for(SEND_UNINSPECTED).unwrap();
     assert!(app.shows(NOTHING_TOLD));
     app.press(SEND_UNINSPECTED).unwrap();
     app.wait_for("Told: send plain").unwrap();

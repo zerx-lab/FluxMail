@@ -1598,15 +1598,37 @@ impl Extensions {
     pub async fn run_security_inspectors(
         self,
         input: AttachmentInspectionInput,
-        mut report: fluxmail_proto::AttachmentSecurityReport,
+        report: fluxmail_proto::AttachmentSecurityReport,
     ) -> fluxmail_proto::AttachmentSecurityReport {
+        self.inspect_and_judge(input, report).await.0
+    }
+
+    /// The report, and whether it warns of more than inspectors that failed.
+    pub(crate) async fn inspect_and_judge(
+        self,
+        input: AttachmentInspectionInput,
+        mut report: fluxmail_proto::AttachmentSecurityReport,
+    ) -> (fluxmail_proto::AttachmentSecurityReport, bool) {
+        let warns = |report: &fluxmail_proto::AttachmentSecurityReport| {
+            // One of an extension may give a level alone, or findings alone.
+            report.has_warnings()
+                || report.strip_recommended
+                || report
+                    .findings
+                    .iter()
+                    .any(|f| f.level >= fluxmail_proto::AttachmentRiskLevel::Suspicious)
+        };
+        let mut suspect = warns(&report);
         let inspectors = self.inspector_snapshot().unwrap_or_default();
         for inspector in inspectors {
             let answer = answer_within(inspector.inspect(input.clone()), INSPECTION_PATIENCE)
                 .await
                 .unwrap_or_else(|| Err("no answer in time".to_owned()));
             match answer {
-                Ok(extra) => report.merge(extra),
+                Ok(extra) => {
+                    suspect |= warns(&extra);
+                    report.merge(extra);
+                }
                 Err(err) => {
                     log::warn!(
                         "attachment security inspector '{}' failed: {err}",
@@ -1624,7 +1646,9 @@ impl Extensions {
                 }
             }
         }
-        report
+        // The kind of a finding may ask for it at any level.
+        let suspect = suspect || report.strip_recommended;
+        (report, suspect)
     }
 
     /// Avoid copying complete files into extension inputs when no inspector

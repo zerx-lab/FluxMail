@@ -156,7 +156,7 @@ fn a_checked_copy_of_a_forwarded_file_is_stored_from_the_servers_own_bytes() {
     let message = latest(&engine, MailboxRole::Inbox);
     let mut file = staged::file(&engine, &pdf(), None);
     if let AttachmentContent::Staged { copied_from, .. } = &mut file.content {
-        *copied_from = Some((message, PartId("2".to_owned())));
+        *copied_from = Some((message, Some(PartId("2".to_owned()))));
     }
     let mut forward = forward_of(account, message);
     forward.attachments = vec![file];

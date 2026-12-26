@@ -9,8 +9,8 @@ use std::{
 };
 
 use fluxmail_proto::{
-    ATTACHMENT_CHUNK_BYTES, AttachmentContent, AttachmentRef, Bytes, Draft, MessageId,
-    NewAttachment, PartId, Query, Response,
+    ATTACHMENT_CHUNK_BYTES, AttachmentContent, AttachmentRef, Bytes, MessageId, NewAttachment,
+    PartId, Query, Response,
 };
 use nsh_core::{element::blocking, prelude::*};
 
@@ -95,6 +95,8 @@ pub(super) fn picker(
     open: Signal<bool>,
     session: &ComposeSession,
     fields: &ComposeFields,
+    // The leave to send unchecked files, which was not about these.
+    send_uninspected: Signal<bool>,
 ) -> impl IntoElement + use<> {
     let (cache, id) = (session.cache, session.compose.0);
     let (importing, busy) = (session.importing, session.busy);
@@ -148,6 +150,7 @@ pub(super) fn picker(
                 dirty.set(true);
                 saved.set(false);
                 issue.set(None);
+                send_uninspected.set(false);
             });
             true
         });
@@ -406,15 +409,49 @@ pub(super) enum Outgoing {
     Clear,
     /// The writer decides once about all the files named here.
     Risky(String),
-    /// An inspector of an extension failed on these, or gave no answer.
-    Uninspected(SharedString),
+    /// An inspector of an extension failed on the files of `names`, or gave
+    /// no answer. The others found fault with those of `risky`.
+    Uninspected {
+        names: SharedString,
+        risky: Option<String>,
+    },
+}
+
+/// Runs the checks of a send on files that go out without an editor, and has
+/// the writer decide about what they found.
+pub(super) async fn may_send(
+    files: &mut [NewAttachment],
+    store: Store,
+    extensions: Extensions,
+) -> Result<bool, Issue> {
+    let mut leases = Vec::new();
+    let (risky, uninspected) =
+        match check_outgoing(files, store, Some(extensions), &mut leases).await? {
+            Outgoing::Clear => (None, None),
+            Outgoing::Risky(names) => (Some(names), None),
+            Outgoing::Uninspected { names, risky } => (risky, Some(names)),
+        };
+    if let Some(names) = risky
+        && !confirm_risk(&names).await
+    {
+        return Ok(false);
+    }
+    let Some(names) = uninspected else {
+        return Ok(true);
+    };
+    let accepted = ui::confirm_text(
+        nsh_core::t!("compose.files.risk_title"),
+        nsh_core::t!("compose.attachment_uninspected", names = names),
+        "compose.attachment_send_uninspected",
+    );
+    Ok(accepted.await.unwrap_or(false))
 }
 
 /// Inspect immutable staged copies sequentially, never their original messages.
 /// Both ordinary and scheduled sends must run the current security policy.
 /// Without `inspectors` only the checks built in run.
 pub(super) async fn check_outgoing(
-    draft: &mut Draft,
+    files: &mut [NewAttachment],
     store: Store,
     inspectors: Option<Extensions>,
     leases: &mut Vec<StagedFile>,
@@ -424,7 +461,7 @@ pub(super) async fn check_outgoing(
     };
     let mut risky = Vec::new();
     let mut uninspected = Vec::new();
-    for file in &mut draft.attachments {
+    for file in files {
         let (verdict, snapshot) = match &mut file.content {
             AttachmentContent::Bytes(bytes) => {
                 // The worker borrows no editor state. Move the submission's
@@ -441,7 +478,7 @@ pub(super) async fn check_outgoing(
                 (verdict, None)
             }
             AttachmentContent::Part { message, part } => {
-                let origin = (*message, part.clone());
+                let origin = (*message, Some(part.clone()));
                 let bytes = store
                     .fetch_for_compose(*message, part.clone(), None)
                     .await
@@ -450,19 +487,26 @@ pub(super) async fn check_outgoing(
                 (verdict, Some((bytes, Some(origin))))
             }
             AttachmentContent::Message(id) => {
+                let origin = (*id, None);
                 let result = store.query_raw(Query::MessageSource { id: *id }).await;
                 let Ok(Response::MessageSource(message)) = result else {
                     return Err(unread(file));
                 };
                 let (verdict, bytes) = inspect(file, message.raw.0, inspectors).await;
-                (verdict, Some((bytes, None)))
+                (verdict, Some((bytes, Some(origin))))
             }
         };
         match verdict.decision {
             PolicyDecision::Deny => return Err(Issue::AttachmentBlocked),
-            _ if verdict.uninspected => uninspected.push(file.name.clone()),
-            PolicyDecision::Warn | PolicyDecision::Confirm => risky.push(file.name.clone()),
-            PolicyDecision::Allow => {}
+            PolicyDecision::Warn | PolicyDecision::Confirm
+                if verdict.suspect || !verdict.uninspected =>
+            {
+                risky.push(file.name.clone());
+            }
+            _ => {}
+        }
+        if verdict.uninspected {
+            uninspected.push(file.name.clone());
         }
         if let Some((bytes, origin)) = snapshot {
             // A forward's source can change during inspection or confirmation.
@@ -474,12 +518,14 @@ pub(super) async fn check_outgoing(
             leases.push(lease);
         }
     }
+    let risky = (!risky.is_empty()).then(|| risky.join("\n"));
     Ok(if !uninspected.is_empty() {
-        Outgoing::Uninspected(uninspected.join("\n").into())
-    } else if !risky.is_empty() {
-        Outgoing::Risky(risky.join("\n"))
+        Outgoing::Uninspected {
+            names: uninspected.join("\n").into(),
+            risky,
+        }
     } else {
-        Outgoing::Clear
+        risky.map_or(Outgoing::Clear, Outgoing::Risky)
     })
 }
 
@@ -612,8 +658,9 @@ mod tests {
                     fluxmail_proto::AccountId::new(1),
                 );
                 draft.attachments.push(file.clone());
+                let files = &mut draft.attachments;
                 assert_eq!(
-                    check_outgoing(&mut draft, store, Some(extensions), &mut leases).await,
+                    check_outgoing(files, store, Some(extensions), &mut leases).await,
                     Ok(Outgoing::Clear)
                 );
                 if let AttachmentContent::Staged { size, .. } = &mut file.content {
@@ -640,7 +687,7 @@ mod tests {
                     ),
                 );
                 assert_eq!(
-                    check_outgoing(&mut draft, store, Some(extensions), &mut leases).await,
+                    check_outgoing(files, store, Some(extensions), &mut leases).await,
                     Err(Issue::AttachmentBlocked)
                 );
                 token.unregister();

@@ -21,21 +21,25 @@ pub(crate) struct Verdict {
     pub decision: PolicyDecision,
     /// An inspector of an extension failed on it, or gave no answer.
     pub uninspected: bool,
+    /// Something was found, besides that an inspector failed.
+    pub suspect: bool,
 }
 
 impl Verdict {
     const DENIED: Self = Self {
         decision: PolicyDecision::Deny,
         uninspected: false,
+        suspect: true,
     };
 
-    fn of(report: &AttachmentSecurityReport) -> Self {
+    fn of(report: &AttachmentSecurityReport, suspect: bool) -> Self {
         Self {
             decision: evaluate_action(report, AttachmentAction::Forward),
             uninspected: report
                 .findings
                 .iter()
                 .any(|finding| finding.detector == UNINSPECTED),
+            suspect,
         }
     }
 }
@@ -97,7 +101,7 @@ pub(crate) async fn inspect_staged(
             if !inspected()
                 && let Some(report) = inspect_staged_probe(&metadata(file, *size).1, probe)
             {
-                return Some(Verdict::of(&report));
+                return Some(Verdict::of(&report, report.has_warnings()));
             }
         }
     }
@@ -136,7 +140,7 @@ pub(crate) async fn inspect(
     else {
         return (Verdict::DENIED, Vec::new());
     };
-    let report = if let Some(extensions) = inspectors.filter(|e| e.has_outgoing_inspectors()) {
+    let verdict = if let Some(extensions) = inspectors.filter(|e| e.has_outgoing_inspectors()) {
         let input = AttachmentInspectionInput {
             message_id,
             part: part.0.into(),
@@ -149,11 +153,12 @@ pub(crate) async fn inspect(
             bytes: Rc::from(bytes.as_slice()),
             action: AttachmentAction::Forward,
         };
-        extensions.run_security_inspectors(input, report).await
+        let (report, suspect) = extensions.inspect_and_judge(input, report).await;
+        Verdict::of(&report, suspect)
     } else {
-        report
+        Verdict::of(&report, report.has_warnings())
     };
-    (Verdict::of(&report), bytes)
+    (verdict, bytes)
 }
 
 #[cfg(test)]
@@ -201,11 +206,8 @@ mod tests {
                 let (verdict, bytes) =
                     inspect(&file, payload.as_bytes().to_vec(), Some(extensions)).await;
                 assert_eq!(
-                    verdict,
-                    Verdict {
-                        decision,
-                        uninspected
-                    }
+                    (verdict.decision, verdict.uninspected),
+                    (decision, uninspected)
                 );
                 assert_eq!(bytes, payload.as_bytes());
             }

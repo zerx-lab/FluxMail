@@ -1423,7 +1423,11 @@ fn compose_surface(
                         untracked(move || {
                             let restored = s.restored.with(Option::take);
                             let created = if let Some(snap) = restored {
-                                if let Some(cache) = s.cache {
+                                // A send on its way began in an editor that
+                                // is gone: Undo brings back this snapshot.
+                                if let Some(cache) = s.cache
+                                    && !s.busy.get_untracked()
+                                {
                                     cache.snapshots.with(|map| map.remove(&compose_id));
                                 }
                                 Some(ComposeFields::from_snapshot(&snap))
@@ -1667,12 +1671,15 @@ fn compose_editor_body(
                 // Accepting followed a check in which no inspector blocked.
                 let inspectors = (!accepted).then_some(extensions);
                 let verdict =
-                    files::check_outgoing(&mut draft, store, inspectors, &mut leases).await;
+                    files::check_outgoing(&mut draft.attachments, store, inspectors, &mut leases)
+                        .await;
                 if called_off.get() {
                     return;
                 }
                 match verdict {
                     Ok(Outgoing::Clear) => {}
+                    // The check before the leave asked about these already.
+                    Ok(Outgoing::Risky(_)) if accepted => {}
                     Ok(Outgoing::Risky(names)) => {
                         waiting.try_set(None);
                         if !files::confirm_risk(&names).await {
@@ -1680,7 +1687,15 @@ fn compose_editor_body(
                             return;
                         }
                     }
-                    Ok(Outgoing::Uninspected(names)) => {
+                    Ok(Outgoing::Uninspected { names, risky }) => {
+                        // Sent without the check, nothing tells of these.
+                        waiting.try_set(None);
+                        if let Some(risky) = risky
+                            && !files::confirm_risk(&risky).await
+                        {
+                            end_submission();
+                            return;
+                        }
                         stop(Issue::Uninspected { action, names });
                         return;
                     }
@@ -1819,7 +1834,7 @@ fn compose_editor_body(
             });
         }
     };
-    let catalog = files::picker(catalog_open, &session, &fields);
+    let catalog = files::picker(catalog_open, &session, &fields, send_uninspected);
     let attach_files = move || {
         if busy.get_untracked() || requoting.get_untracked() || importing.get_untracked() {
             return;
@@ -1884,6 +1899,7 @@ fn compose_editor_body(
     let new_merge = || {
         Merge::new(
             store,
+            extensions,
             fields.sender.get_untracked(),
             fields.protection.get_untracked(),
         )
@@ -3287,8 +3303,13 @@ mod tests {
                 let mut submitted = editor.clone();
                 let mut leases = Vec::new();
                 assert_eq!(
-                    files::check_outgoing(&mut submitted, store, Some(extensions), &mut leases)
-                        .await,
+                    files::check_outgoing(
+                        &mut submitted.attachments,
+                        store,
+                        Some(extensions),
+                        &mut leases
+                    )
+                    .await,
                     Ok(Outgoing::Clear)
                 );
                 // Both sources now resolve to different bytes. The draft sent
@@ -3311,17 +3332,19 @@ mod tests {
                 assert!(
                     matches!(replacement, Response::MessageSource(value) if value.raw.0 == b"replacement message")
                 );
-                for (attachment, original) in submitted
-                    .attachments
-                    .iter()
-                    .zip([b"original part".as_slice(), b"original message".as_slice()])
-                {
+                for (attachment, (original, a_part)) in submitted.attachments.iter().zip([
+                    (b"original part".as_slice(), true),
+                    (b"original message".as_slice(), false),
+                ]) {
+                    // The engine takes a whole message's blind recipients
+                    // out, and has to know one for that.
                     let token = match &attachment.content {
                         AttachmentContent::Staged {
                             token,
                             source: None,
+                            copied_from: Some((from, copied)),
                             ..
-                        } => Some(token.clone()),
+                        } if *from == message && copied.is_some() == a_part => Some(token.clone()),
                         _ => None,
                     }
                     .unwrap();

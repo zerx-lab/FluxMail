@@ -461,9 +461,17 @@ fn center(
     let prior = stored(None::<Question>);
     let typed = stored(String::new());
     let results = resource(
-        move || Some((question.get().ok(), center.request.get())),
-        move |(question, (_, more)), _| {
-            let changed = prior.with(|old| *old != question);
+        // The scope too: with a search term unfinished there is no question
+        // that would change with it.
+        move || Some((question.get().ok(), scope.get(), center.request.get())),
+        move |(question, (account, ids), (_, more)), _| {
+            // Another account's mail must not linger, even dimmed.
+            let foreign = display.with_untracked(|d| {
+                d.question
+                    .as_ref()
+                    .is_some_and(|(accounts, filter)| *accounts != ids || filter.account != account)
+            });
+            let changed = foreign || prior.with(|old| *old != question);
             // The text as written, terms like `from:` included. Everything
             // else a person changes is answered at once.
             let text = filters.with_untracked(|f| f.query.clone());
@@ -477,18 +485,9 @@ fn center(
                 center.opened.replace(None);
                 cursor.release(|_| false);
                 actions.close();
-                // Another account's mail must not linger, even dimmed.
                 // A search still being typed leaves the rows alone; filters
                 // that contradict each other have none.
-                let foreign = question.is_none() && !typing
-                    || scope.with_untracked(|(account, ids)| {
-                        display.with_untracked(|d| {
-                            d.question.as_ref().is_some_and(|(accounts, filter)| {
-                                accounts != ids || filter.account != *account
-                            })
-                        })
-                    });
-                if foreign {
+                if foreign || question.is_none() && !typing {
                     display.set(Display::default());
                 }
             }

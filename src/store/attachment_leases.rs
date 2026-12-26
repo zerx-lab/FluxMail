@@ -83,10 +83,10 @@ impl StagedFile {
         self.content_from(None)
     }
 
-    /// The content, named as a copy of that part of a stored message.
+    /// The content, named as a copy of that stored message or part of it.
     pub(crate) fn content_from(
         &self,
-        copied_from: Option<(MessageId, PartId)>,
+        copied_from: Option<(MessageId, Option<PartId>)>,
     ) -> AttachmentContent {
         AttachmentContent::Staged {
             token: self.0.token.clone(),

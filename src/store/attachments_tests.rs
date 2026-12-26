@@ -449,6 +449,9 @@ fn Fixture() -> impl IntoElement {
     on_host_event("legacy-usage", move |_| {
         store.apply(Event::AttachmentUsageChanged)
     });
+    on_host_event("other-account", move |_| {
+        nav.select_attachment_account(Some(AccountId::new(2)));
+    });
     on_host_event("shared-cache", move |_| {
         store.apply(Event::AccountAdded(Account {
             id: AccountId::new(2),
@@ -833,6 +836,19 @@ fn passes_over_all_pages_start_again_when_mail_arrives_between_them() {
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for("Saved 62 attachments").unwrap();
     assert_eq!(names(output.path()).len(), 62);
+}
+
+#[test]
+fn another_account_takes_the_rows_away_while_a_search_term_is_unfinished() {
+    let mut app = center(&[(1, &["quote.txt"]), (2, &["other.txt"])]).unwrap();
+    send(&mut app, "shared-cache").unwrap();
+    app.wait_for_gone(&preview("other.txt"), DOWNLOAD).unwrap();
+    app.type_text("id:attachment-search", "from:").unwrap();
+    app.run_for(SEARCH).unwrap();
+    assert!(app.screen().matches(&preview("quote.txt")).unwrap());
+    send(&mut app, "other-account").unwrap();
+    app.run_for(SEARCH).unwrap();
+    assert!(!app.screen().matches(&preview("quote.txt")).unwrap());
 }
 
 #[test]

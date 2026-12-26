@@ -411,10 +411,12 @@ pub enum AttachmentContent {
         /// confirmed. The identity's address can change without its ID changing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_sender: Option<String>,
-        /// The part of a stored message these bytes were copied from, for a
-        /// server that can file the sent copy from its own bytes of them.
+        /// The stored message these bytes were copied from, and the part of
+        /// it, for a server that can file the sent copy from its own bytes.
+        /// Without a part they are the whole message, which goes out like
+        /// [`AttachmentContent::Message`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        copied_from: Option<(MessageId, PartId)>,
+        copied_from: Option<(MessageId, Option<PartId>)>,
     },
     /// A part of a stored message (forwarding, editing a draft): the engine
     /// fetches it, so the client need not hold it.

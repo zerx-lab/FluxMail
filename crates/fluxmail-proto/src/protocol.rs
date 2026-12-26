@@ -4353,7 +4353,7 @@ mod tests {
             size: 37,
             source: Some(source),
             expected_sender: Some("ada@example.com".into()),
-            copied_from: Some((MessageId::new(7), PartId("2".into()))),
+            copied_from: Some((MessageId::new(7), Some(PartId("2".into())))),
         });
         round_trip(&Event::AttachmentUsageChanged);
         round_trip(&Query::AttachmentResults {

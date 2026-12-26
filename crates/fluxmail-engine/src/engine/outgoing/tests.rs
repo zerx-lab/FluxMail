@@ -3046,30 +3046,46 @@ Subject: Original\r\nResent-Bcc: later@example.org\r\n\r\nBcc: this line is text
         unseen(),
     );
     let (engine, events) = start(&fixture, &smtp, Http::default());
-    let mut forward = draft(account);
-    forward.attachments = vec![fluxmail_proto::NewAttachment {
-        name: "Original.eml".to_owned(),
-        mime_type: "message/rfc822".to_owned(),
-        content_id: None,
-        content: fluxmail_proto::AttachmentContent::Message(latest(&engine, MailboxRole::Inbox)),
-    }];
-    queue(&engine, forward);
-    until(&events, |event| matches!(event, Event::MessageSent { .. }));
-    let state = smtp.0.lock().unwrap();
-    let wire = String::from_utf8_lossy(&state.sends.first().unwrap().1);
-    for hidden in [
-        "hidden@example.org",
-        "secret@example.org",
-        "later@example.org",
-    ] {
-        assert!(!wire.contains(hidden), "{wire}");
+    let original = latest(&engine, MailboxRole::Inbox);
+    let Response::MessageSource(source) =
+        engine.query(Query::MessageSource { id: original }).unwrap()
+    else {
+        panic!("missing source");
+    };
+    // The composer sends the copy it inspected.
+    let mut copy = staged::file(&engine, &source.raw.0, None).content;
+    if let fluxmail_proto::AttachmentContent::Staged { copied_from, .. } = &mut copy {
+        *copied_from = Some((original, None));
     }
-    assert!(
-        wire.contains(
-            "From: bob@example.org\r\nSubject: Original\r\n\r\nBcc: this line is text\r\n"
-        ),
-        "{wire}"
-    );
+    for content in [fluxmail_proto::AttachmentContent::Message(original), copy] {
+        let mut forward = draft(account);
+        forward.attachments = vec![fluxmail_proto::NewAttachment {
+            name: "Original.eml".to_owned(),
+            mime_type: "message/rfc822".to_owned(),
+            content_id: None,
+            content,
+        }];
+        queue(&engine, forward);
+        until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    }
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 2);
+    for (_, raw) in &state.sends {
+        let wire = String::from_utf8_lossy(raw);
+        for hidden in [
+            "hidden@example.org",
+            "secret@example.org",
+            "later@example.org",
+        ] {
+            assert!(!wire.contains(hidden), "{wire}");
+        }
+        assert!(
+            wire.contains(
+                "From: bob@example.org\r\nSubject: Original\r\n\r\nBcc: this line is text\r\n"
+            ),
+            "{wire}"
+        );
+    }
 }
 
 #[test]

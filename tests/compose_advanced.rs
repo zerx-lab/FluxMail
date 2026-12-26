@@ -634,9 +634,9 @@ fn stepping_back_from_a_template_form_keeps_what_was_typed() {
     app.wait_for_gone("Message templates", GONE).unwrap();
 }
 
-#[test]
-fn a_send_in_flight_across_a_tab_switch_stays_busy_and_is_queued_once() {
-    let dir = tempdir().unwrap();
+/// Presses Send on a message whose file waits for an inspector, until the
+/// sender given back lets it go.
+fn gated_send(path: &Path) -> (Headless, async_channel::Sender<()>) {
     let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
     let root = test_root_with_extensions(move |extensions| {
         extensions
@@ -653,8 +653,8 @@ fn a_send_in_flight_across_a_tab_switch_stays_busy_and_is_queued_once() {
             ))
             .leak();
     });
-    let mut app = start_with_root(dir.path(), "UTC", root);
-    storage(dir.path())
+    let mut app = start_with_root(path, "UTC", root);
+    storage(path)
         .insert_template(
             "Gated template",
             &TemplateDraft {
@@ -689,6 +689,31 @@ fn a_send_in_flight_across_a_tab_switch_stays_busy_and_is_queued_once() {
     app.press(send).unwrap();
     assert!(!app.screen().enabled(send).unwrap());
     app.run_for(Duration::from_millis(10)).unwrap();
+    (app, gate_tx)
+}
+
+#[test]
+fn undo_is_offered_for_a_send_that_ends_after_its_tab_was_left_and_shown_again() {
+    let dir = tempdir().unwrap();
+    let (mut app, gate) = gated_send(dir.path());
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for("Observation request").unwrap();
+    app.press("role:tab[Gated send]").unwrap();
+    app.wait_for("role:button[Send]").unwrap();
+    gate.try_send(()).unwrap();
+    app.wait_for_gone("role:tab[Gated send]", GONE).unwrap();
+
+    app.press("role:button[Undo]").unwrap();
+    app.wait_for("role:tab[Gated send]").unwrap();
+    app.wait_for("notes.txt").unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_send_in_flight_across_a_tab_switch_stays_busy_and_is_queued_once() {
+    let dir = tempdir().unwrap();
+    let (mut app, gate_tx) = gated_send(dir.path());
+    let send = "role:button[Send]";
 
     // Leaving the compose tab tears its editor down and saves its snapshot.
     app.press("role:tab[Mail] >> nth=0").unwrap();
