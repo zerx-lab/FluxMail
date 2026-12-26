@@ -220,18 +220,21 @@ fn selection(
     partial: impl Fn() -> bool + Copy + 'static,
     toggle: impl Fn() + 'static,
 ) -> CheckboxElement {
-    checkbox()
+    let control = checkbox();
+    // A square like the box in it, no higher than the header's buttons, in a
+    // column as wide as theirs; a finger gets the whole height of the row.
+    let control = if is_desktop() {
+        let side = ButtonSize::Sm.height();
+        control.size(side).mx((COMMAND - side) / 2.0).self_center()
+    } else {
+        control.w(control_height()).min_h(ButtonSize::Sm.height())
+    };
+    control
         .test_id(id)
         .checked(selected)
         .indeterminate(partial)
         .accessibility_label(move || Some(SharedString::from(name())))
         .on_change(move |_: &bool| toggle())
-        .w(if is_desktop() {
-            COMMAND
-        } else {
-            control_height()
-        })
-        .min_h(ButtonSize::Sm.height())
         .flex_shrink_0()
         .items_center()
         .justify_center()
