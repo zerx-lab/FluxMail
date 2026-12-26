@@ -261,7 +261,7 @@ pub(crate) fn hand_over(db: &impl ConnectionTrait, from: i64, to: i64) -> Result
                ON new.part = old.part AND new.name IS old.name AND new.mime_type = old.mime_type
              WHERE old.message_id = ?1 AND new.message_id = ?2 AND old.part = t.part
          )";
-    // A refused or partial scan does not rule out the files it omitted.
+    // A refused, retrying or partial scan does not rule out the files it omitted.
     // Keep its retry state, and never overwrite a part it did identify.
     if exec(
         db,
@@ -270,7 +270,7 @@ pub(crate) fn hand_over(db: &impl ConnectionTrait, from: i64, to: i64) -> Result
          SELECT ?2, i.file_count + row_number() OVER (ORDER BY f.ordinal) - 1,
                 f.part, f.name, f.mime_type, f.size, f.content_id, f.inline, 0, f.category, f.search
          FROM attachment_files f JOIN attachment_index i ON i.message_id = ?2
-         WHERE f.message_id = ?1 AND (i.listed = 0 OR i.incomplete = 1)
+         WHERE f.message_id = ?1 AND (i.listed = 0 OR i.incomplete = 1 OR i.pending = 1)
            AND NOT EXISTS (SELECT 1 FROM attachment_files d WHERE d.message_id = ?2 AND d.part = f.part)",
         vec![from.into(), to.into()],
     )? != 0

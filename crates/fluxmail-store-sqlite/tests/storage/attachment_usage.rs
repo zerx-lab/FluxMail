@@ -224,14 +224,16 @@ fn refused_refresh_preserves_kept_files_and_usage_through_retry() {
 
 #[test]
 fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
-    for (name, listed, refused, kept) in [
-        ("note.txt", false, false, 1),
-        ("note.txt", true, false, 1),
-        ("note.txt", false, true, 1),
+    for (name, listed, refused, retrying, kept) in [
+        ("note.txt", false, false, false, 1),
+        ("note.txt", true, false, false, 1),
+        ("note.txt", false, true, false, 1),
+        ("note.txt", false, true, true, 1),
         // The same number of another file is not the file that was kept.
-        ("other.txt", false, false, 0),
-        ("other.txt", true, false, 0),
-        ("other.txt", false, true, 0),
+        ("other.txt", false, false, false, 0),
+        ("other.txt", true, false, false, 0),
+        ("other.txt", false, true, false, 0),
+        ("other.txt", false, true, true, 0),
     ] {
         let (mut db, account, inbox) = with_inbox();
         let archive = add_mailbox(&mut db, account.id, "Archive", MailboxRole::Archive);
@@ -287,6 +289,9 @@ fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
         } else if listed {
             list(&mut db);
         }
+        if retrying {
+            db.retry_attachments(Some(account.id)).unwrap();
+        }
         let done = db
             .relocate_messages(&[Relocation {
                 id: moved.id,
@@ -296,8 +301,18 @@ fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
             }])
             .unwrap();
         assert_eq!(done.dropped, [moved.id]);
-        let case = format!("{name}, listed before: {listed}, refused: {refused}");
-        if !listed {
+        let case = format!("{name}, listed: {listed}, refused: {refused}, retrying: {retrying}");
+        if retrying {
+            let token = db.attachment_token(holder.id).unwrap();
+            assert!(
+                db.index_attachments(
+                    holder.id,
+                    token,
+                    listing(std::slice::from_ref(&file), false)
+                )
+                .unwrap()
+            );
+        } else if !listed {
             // Its account may never list it: it shows what was known.
             let transferred = AttachmentRef {
                 message: holder.id,

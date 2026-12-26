@@ -328,6 +328,7 @@ impl Merge {
         let sender = self.sender.get_untracked();
         self.check_files(Run::new(MergeRequest {
             template,
+            checked_attachments: Vec::new(),
             account: sender.account,
             identity: Some(sender.identity),
             // Numbered as its rows are handed over.
@@ -362,7 +363,7 @@ impl Merge {
             .map(|template| template.draft.attachments.clone())
             .unwrap_or_default();
         if files.is_empty() {
-            self.hand_over(run);
+            self.hand_over(run, checked);
             return;
         }
         self.busy.set(true);
@@ -380,7 +381,7 @@ impl Merge {
             if matches!(allowed, Ok(true)) {
                 // The engine reads the template again: it has to be this one.
                 if self.stored_template() == checked {
-                    self.hand_over(run);
+                    self.hand_over(run, checked);
                     return;
                 }
                 if shown {
@@ -397,10 +398,15 @@ impl Merge {
         });
     }
 
-    fn hand_over(self, mut run: Run) {
+    fn hand_over(self, mut run: Run, checked: Option<Template>) {
         let rows = run.unqueued();
         let first = reserve_compose_ids(rows.len().try_into().unwrap_or(u64::MAX));
-        let request = run.hand_over(&rows, first);
+        let mut request = run.hand_over(&rows, first);
+        // Move the inspected snapshot into this attempt only. A retry checks
+        // the current files again, and the run need not keep their bytes.
+        if let Some(template) = checked {
+            request.checked_attachments = template.draft.attachments;
+        }
         batch(|| {
             self.busy.set(true);
             self.run.set(Some(run));

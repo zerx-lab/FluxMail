@@ -78,6 +78,7 @@ impl Engine {
     pub(super) fn send_merge(&self, request: MergeRequest) -> Result<(), Error> {
         let MergeRequest {
             template,
+            checked_attachments,
             account,
             identity,
             compose,
@@ -95,6 +96,14 @@ impl Engine {
             validate_address(&row.to.address)?;
         }
         let (template, identity) = self.load(template, account, identity)?;
+        // The template can change between approval and dispatch. Compare
+        // against the same owned draft used for every row, before queuing any.
+        if template.attachments != checked_attachments {
+            return Err(invalid(
+                "the template attachments changed; check them again",
+            ));
+        }
+        drop(checked_attachments);
         // Every row's compose id is known before the first is queued.
         let overflow = u64::try_from(rows.len())
             .ok()
@@ -294,8 +303,19 @@ impl Engine {
         for file in &mut draft.attachments {
             match &file.content {
                 AttachmentContent::Bytes(_) => {}
-                AttachmentContent::Staged { token, size, .. } => {
-                    file.content = AttachmentContent::Bytes(self.staged_bytes(token, *size)?);
+                AttachmentContent::Staged {
+                    token,
+                    size,
+                    copied_from,
+                    ..
+                } => {
+                    let bytes = self.staged_bytes(token, *size)?;
+                    file.content =
+                        AttachmentContent::Bytes(if matches!(copied_from, Some((_, None))) {
+                            super::outgoing::without_blind(bytes)
+                        } else {
+                            bytes
+                        });
                 }
                 AttachmentContent::Message(_) | AttachmentContent::Part { .. } => {
                     return Err(invalid(

@@ -5106,6 +5106,7 @@ mod tests {
         round_trip(&Command::SendMerge {
             request: crate::MergeRequest {
                 template: template.id,
+                checked_attachments: template.draft.attachments.clone(),
                 account: AccountId::new(1),
                 identity: Some(IdentityId::new(2)),
                 compose: ComposeId(100),

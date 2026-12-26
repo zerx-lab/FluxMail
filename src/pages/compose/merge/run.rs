@@ -304,6 +304,7 @@ mod tests {
         };
         let mut run = Run::new(MergeRequest {
             template: TemplateId::new(1),
+            checked_attachments: Vec::new(),
             account: AccountId::new(1),
             identity: None,
             compose: ComposeId(0),

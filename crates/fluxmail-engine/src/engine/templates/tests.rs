@@ -371,6 +371,65 @@ fn row(address: &str, pairs: &[(&str, &str)]) -> MergeRow {
 }
 
 #[test]
+fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
+    let rig = Rig::new(rig::server());
+    let mut draft = greeting();
+    let raw =
+        b"Bcc: secret@example.org\r\nResent-Bcc: hidden@example.org\r\nSubject: hi\r\n\r\nbody";
+    let Response::StageAttachment(token) = rig
+        .engine
+        .query(Query::StageAttachment {
+            bytes: fluxmail_proto::Bytes(raw.to_vec()),
+        })
+        .unwrap()
+    else {
+        panic!("missing stage token");
+    };
+    draft.attachments.push(NewAttachment {
+        name: "mail.eml".into(),
+        mime_type: "message/rfc822".into(),
+        content_id: None,
+        content: AttachmentContent::Staged {
+            token,
+            size: u64::try_from(raw.len()).unwrap(),
+            expected_sender: None,
+            copied_from: Some((fluxmail_proto::MessageId::new(31), None)),
+            source: None,
+        },
+    });
+    add(&rig, "original", &draft).unwrap();
+    let approved = templates(&rig).remove(0);
+    assert_eq!(
+        approved.draft.attachments.first().unwrap().content,
+        AttachmentContent::Bytes(fluxmail_proto::Bytes(b"Subject: hi\r\n\r\nbody".to_vec()))
+    );
+    draft.attachments.first_mut().unwrap().content =
+        AttachmentContent::Bytes(fluxmail_proto::Bytes(b"replacement".to_vec()));
+    rig.engine
+        .execute(Command::UpdateTemplate {
+            id: approved.id,
+            name: approved.name,
+            draft,
+        })
+        .unwrap();
+    let result = rig.engine.execute(Command::SendMerge {
+        request: MergeRequest {
+            template: approved.id,
+            checked_attachments: approved.draft.attachments,
+            account: rig.account,
+            identity: None,
+            compose: ComposeId(100),
+            rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
+        },
+    });
+    assert!(
+        matches!(result, Err(Error::InvalidTemplate(_))),
+        "{result:?}"
+    );
+    assert!(outbox(&rig).is_empty());
+}
+
+#[test]
 fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
     let (rig, sent) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();
@@ -380,6 +439,7 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
         .execute(Command::SendMerge {
             request: MergeRequest {
                 template,
+                checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
                 compose: ComposeId(100),
@@ -447,6 +507,7 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
         .execute(Command::SendMerge {
             request: MergeRequest {
                 template,
+                checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
                 compose: ComposeId(100),
@@ -474,6 +535,7 @@ fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
         rig.engine.execute(Command::SendMerge {
             request: MergeRequest {
                 template,
+                checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
                 compose: ComposeId(compose),

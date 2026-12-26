@@ -176,7 +176,7 @@ fn delivers_copies(settings: &ServerSettings) -> bool {
 
 /// A whole message as others may get it: whom it was copied to blindly is
 /// not for them.
-fn without_blind(source: Bytes) -> Bytes {
+pub(super) fn without_blind(source: Bytes) -> Bytes {
     let stripped = match compose::without_blind(&source.0) {
         std::borrow::Cow::Owned(raw) => Some(raw),
         std::borrow::Cow::Borrowed(_) => None,
