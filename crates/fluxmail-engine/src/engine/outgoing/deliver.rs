@@ -21,10 +21,10 @@ use crate::engine::{contacts, moves, notify};
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked};
 use crate::{
-    AuthErrorKind, CatenatePart, CopyState, Envelope, Error, HiddenCopy, Login, MailSession,
-    MailboxRecord, MessageUrl, NewMessage, OutboxCopy, OutboxEntry, OutboxPhase, PartEncoding,
-    RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession, StoredMailbox, SubmissionStatus,
-    ThreadLinks, TokenPurpose, Uid, UrlAccess, parse, retry,
+    AuthErrorKind, BodyPart, CatenatePart, CopyState, Envelope, Error, HiddenCopy, Login,
+    MailSession, MailboxRecord, MessageUrl, NewMessage, OutboxCopy, OutboxEntry, OutboxPhase,
+    PartEncoding, RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession, StoredMailbox,
+    SubmissionStatus, ThreadLinks, TokenPurpose, Uid, UrlAccess, parse, retry,
 };
 
 struct Delivery {
@@ -1681,30 +1681,25 @@ fn verify_section(
     if part.encoding != PartEncoding::Base64 || !part.parts.is_empty() {
         return Ok(false);
     }
-    let contents = session.fetch_sections(uid, &[part])?;
-    let [Some(data)] = contents.as_slice() else {
+    fn text(encoded: &[u8]) -> impl Iterator<Item = &u8> {
+        encoded.iter().filter(|byte| !matches!(byte, b'\r' | b'\n'))
+    }
+    // Too short to hold the file: not worth the download.
+    if usize::try_from(part.size).is_ok_and(|size| size < text(encoded).count()) {
+        return Ok(false);
+    }
+    // The server puts its text in as it is stored, and readers differ on
+    // what malformed base64 decodes to. Ask for the text itself, by an
+    // encoding that nobody undoes, and take no other than the checked one.
+    let stored = BodyPart {
+        encoding: PartEncoding::Binary,
+        ..part.clone()
+    };
+    let contents = session.fetch_sections(uid, &[&stored])?;
+    let [Some(held)] = contents.as_slice() else {
         return Ok(false);
     };
-
-    // Compare one MIME line at a time, without another decoded file buffer.
-    use base64::Engine as _;
-    let mut remaining = data.as_slice();
-    let mut buffer = [0_u8; 57]; // 76 base64 characters per line (RFC 2045).
-    for line in encoded.split(|&byte| byte == b'\n') {
-        let Ok(count) = base64::engine::general_purpose::STANDARD
-            .decode_slice(line.trim_ascii_end(), &mut buffer)
-        else {
-            return Ok(false);
-        };
-        let Some(rest) = buffer
-            .get(..count)
-            .and_then(|bytes| remaining.strip_prefix(bytes))
-        else {
-            return Ok(false);
-        };
-        remaining = rest;
-    }
-    Ok(remaining.is_empty())
+    Ok(text(held).eq(text(encoded)))
 }
 
 /// The message as texts to send and sections to take from the server;

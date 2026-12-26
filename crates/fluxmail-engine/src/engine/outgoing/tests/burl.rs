@@ -213,6 +213,44 @@ fn a_same_size_source_with_different_bytes_cannot_replace_a_checked_file() {
 }
 
 #[test]
+fn malformed_text_that_decodes_to_the_checked_file_is_not_put_in_its_place() {
+    use base64::Engine as _;
+
+    let (fixture, account, smtp) = setup_burl();
+    let original = report(&fixture, PartEncoding::Base64);
+    // Padding in the middle: some readers go on after it, others stop.
+    let text = base64::engine::general_purpose::STANDARD.encode(pdf());
+    let (head, rest) = text.split_at(76);
+    fixture.server.set_base64_text(
+        "INBOX",
+        original,
+        "2",
+        format!("{head}==\r\n{rest}").into_bytes(),
+    );
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let message = latest(&engine, MailboxRole::Inbox);
+    queue(&engine, forward_of(account, message));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    let calls = fixture.server.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::AppendCatenated { .. })),
+        "{calls:?}"
+    );
+    let sent = fixture.server.raw_of("Sent", 1).unwrap();
+    assert!(!String::from_utf8_lossy(&sent).contains("==\r\n"));
+    let parsed = mail_parser::MessageParser::default().parse(&sent).unwrap();
+    let file = pdf();
+    assert!(
+        parsed
+            .parts()
+            .any(|part| *part.decoded() == *file.as_slice())
+    );
+}
+
+#[test]
 fn a_forwarded_file_is_stored_from_the_servers_own_bytes() {
     let (fixture, account, smtp) = setup_burl();
     let original = report(&fixture, PartEncoding::Base64);
