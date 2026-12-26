@@ -169,6 +169,11 @@ pub enum Query {
     MessageSource {
         id: MessageId,
     },
+    /// RFC 5322 bytes for forwarding as an attachment, without the original
+    /// message's Bcc and Resent-Bcc fields.
+    ForwardedMessage {
+        id: MessageId,
+    },
     /// How a message authenticates: its DKIM signatures, ARC chain, what
     /// the account's own server reports and the DMARC verdict. Computed on
     /// demand from the source and DNS.
@@ -679,6 +684,7 @@ pub enum Response {
     ReaderBody(Option<MessageBody>),
     RemoteHtml(Option<String>),
     MessageSource(MessageSource),
+    ForwardedMessage(Bytes),
     MessageAuthentication(MessageAuthentication),
     SenderLogo(Option<SenderLogo>),
     SenderLogos(Vec<DomainLogo>),
@@ -2837,6 +2843,7 @@ mod tests {
             translations: vec!["你好".to_owned(), "世界".to_owned()],
         }));
         round_trip(&Query::MessageSource { id });
+        round_trip(&Query::ForwardedMessage { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });
         round_trip(&Query::SenderLogos);
@@ -3221,6 +3228,9 @@ mod tests {
             id,
             raw: Bytes(b"Subject: x\r\n\r\nbody".to_vec()),
         }));
+        round_trip(&Response::ForwardedMessage(Bytes(
+            b"Subject: x\r\n\r\nbody".to_vec(),
+        )));
         round_trip(&Response::MessageAuthentication(authentication()));
         round_trip(&Response::SenderLogo(Some(crate::SenderLogo {
             domain: "example.org".to_owned(),

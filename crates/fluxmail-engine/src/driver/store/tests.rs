@@ -2020,6 +2020,7 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
         id: hit,
         location,
         part,
+        cache: true,
     };
     let reply = crate::driver::stored_reply(&*rig.shared.lock().unwrap(), &request)
         .unwrap()
@@ -6712,6 +6713,34 @@ fn a_heavy_message_is_listed_when_opened_even_while_it_is_snoozed() {
 }
 
 #[test]
+fn retention_download_returns_the_blob_without_populating_the_part_cache() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![item("a", 10)], "i", false, false)),
+        Action::Part("a", "blob-pdf", b"%PDF".to_vec()),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let id = rig.message(rig.mailbox("in").mailbox.id, "a");
+    let part = PartId("blob-pdf".into());
+    let request = Request::Part {
+        id,
+        location: rig.fixture.storage.message_location(id).unwrap().unwrap(),
+        part: part.clone(),
+        cache: false,
+    };
+    let bytes = rig
+        .driver(&script)
+        .serve(&rig.ctx(), &request)
+        .unwrap()
+        .part()
+        .unwrap();
+    assert_eq!(bytes, b"%PDF");
+    assert!(!rig.fixture.storage.part_cached(id, &part).unwrap());
+    script.assert_done();
+}
+
+#[test]
 fn range_fallback_announces_the_whole_part_it_cached() {
     let rig = Rig::new(Placement::Direct);
     let script = Script::new([
@@ -6787,6 +6816,7 @@ fn a_store_download_overtaken_by_another_source_is_returned_but_not_kept() {
         id,
         location,
         part: part.clone(),
+        cache: true,
     };
     let bytes = rig
         .driver(&script)

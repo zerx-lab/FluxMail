@@ -5,7 +5,7 @@ use super::{
     CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, ProtectFile, Unprotected,
     render_copies, render_draft,
 };
-use crate::compose::Outgoing;
+use crate::compose::{self, Outgoing};
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
     Authority, AutocryptHeader, AutocryptSetupKey, CertificateUsage, Crypto, DirectoryRecord,
@@ -2226,7 +2226,14 @@ pub(super) fn render_outgoing(
     if with_bcc {
         return render_draft(shared, account, outgoing, protection, &|_| Ok(None));
     }
-    let copies = render_copies(shared, account, outgoing, protection, &|_| Ok(None))?;
+    let copies = render_copies(
+        shared,
+        account,
+        outgoing,
+        protection,
+        &|_| Ok(None),
+        &mut compose::Reuse::default(),
+    )?;
     assert!(copies.hidden.is_empty());
     Ok(copies.main.raw)
 }
@@ -2464,9 +2471,14 @@ fn an_smime_message_goes_to_each_bcc_recipient_on_its_own() {
         &["bob@example.com"],
         &["carol@example.com", "dave@example.com"],
     );
-    let copies = render_copies(&engine.shared, account, &outgoing, Some(SMIME), &|_| {
-        Ok(None)
-    })
+    let copies = render_copies(
+        &engine.shared,
+        account,
+        &outgoing,
+        Some(SMIME),
+        &|_| Ok(None),
+        &mut compose::Reuse::default(),
+    )
     .unwrap();
     let main = String::from_utf8(copies.main.raw).unwrap();
     assert_eq!(copies.main.recipients, ["bob@example.com"]);
@@ -2498,9 +2510,14 @@ fn an_smime_message_goes_to_each_bcc_recipient_on_its_own() {
         encrypt: false,
         ..SMIME
     };
-    let copies = render_copies(&engine.shared, account, &outgoing, Some(sign), &|_| {
-        Ok(None)
-    })
+    let copies = render_copies(
+        &engine.shared,
+        account,
+        &outgoing,
+        Some(sign),
+        &|_| Ok(None),
+        &mut compose::Reuse::default(),
+    )
     .unwrap();
     assert!(copies.hidden.is_empty());
     assert_eq!(copies.main.recipients.len(), 3);
@@ -2675,6 +2692,7 @@ fn an_openpgp_message_hides_its_bcc_recipients() {
             &outgoing,
             Some(protection),
             &|_| Ok(None),
+            &mut compose::Reuse::default(),
         )
         .unwrap();
         assert!(copies.hidden.is_empty());

@@ -1,6 +1,7 @@
 //! Attachments belong to one editor session. A catalog transfer commits as
 //! one edit; local file reads can finish while their desktop tab is hidden.
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
@@ -406,6 +407,7 @@ pub(super) async fn confirm_risk(name: &str) -> bool {
 /// What the checks say about sending the attachments of a message.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outgoing {
+    Stopped,
     Clear,
     /// The writer decides once about all the files named here.
     Risky(String),
@@ -425,8 +427,10 @@ pub(super) async fn may_send(
     extensions: Extensions,
 ) -> Result<bool, Issue> {
     let mut leases = Vec::new();
+    let called_off = Cell::new(false);
     let (risky, uninspected) =
-        match check_outgoing(files, store, Some(extensions), &mut leases).await? {
+        match check_outgoing(files, store, Some(extensions), &mut leases, &called_off).await? {
+            Outgoing::Stopped => return Ok(false),
             Outgoing::Clear => (None, None),
             Outgoing::Risky(names) => (Some(names), None),
             Outgoing::Uninspected { names, risky } => (risky, Some(names)),
@@ -455,6 +459,7 @@ pub(super) async fn check_outgoing(
     store: Store,
     inspectors: Option<Extensions>,
     leases: &mut Vec<StagedFile>,
+    called_off: &Cell<bool>,
 ) -> Result<Outgoing, Issue> {
     let unread = |file: &NewAttachment| {
         Issue::Files(vec![FileProblem::ReadFailed(file.name.clone().into())])
@@ -462,6 +467,9 @@ pub(super) async fn check_outgoing(
     let mut risky = Vec::new();
     let mut uninspected = Vec::new();
     for file in files {
+        if called_off.get() {
+            return Ok(Outgoing::Stopped);
+        }
         let (verdict, snapshot) = match &mut file.content {
             AttachmentContent::Bytes(bytes) => {
                 // The worker borrows no editor state. Move the submission's
@@ -483,19 +491,29 @@ pub(super) async fn check_outgoing(
                     .fetch_for_compose(*message, part.clone(), None)
                     .await
                     .map_err(|_| unread(file))?;
+                if called_off.get() {
+                    return Ok(Outgoing::Stopped);
+                }
                 let (verdict, bytes) = inspect(file, bytes, inspectors).await;
                 (verdict, Some((bytes, Some(origin))))
             }
             AttachmentContent::Message(id) => {
                 let origin = (*id, None);
-                let result = store.query_raw(Query::MessageSource { id: *id }).await;
-                let Ok(Response::MessageSource(message)) = result else {
+                let result = store.query_raw(Query::ForwardedMessage { id: *id }).await;
+                let Ok(Response::ForwardedMessage(message)) = result else {
                     return Err(unread(file));
                 };
-                let (verdict, bytes) = inspect(file, message.raw.0, inspectors).await;
+                if called_off.get() {
+                    return Ok(Outgoing::Stopped);
+                }
+                let (verdict, bytes) = inspect(file, message.0, inspectors).await;
                 (verdict, Some((bytes, Some(origin))))
             }
         };
+        // Stop releases the editor while the inspector may still be running.
+        if called_off.get() {
+            return Ok(Outgoing::Stopped);
+        }
         match verdict.decision {
             PolicyDecision::Deny => return Err(Issue::AttachmentBlocked),
             PolicyDecision::Warn | PolicyDecision::Confirm
@@ -623,6 +641,77 @@ mod tests {
         }
     }
 
+    #[component]
+    fn StoppedInspection() -> impl IntoElement {
+        use crate::extensions::{AttachmentSecurityInspectorRegistration, ExtensionId};
+
+        let store = Store::start(crate::backend::open_ephemeral);
+        let extensions = Extensions::new();
+        let finished = signal(false);
+        spawn(async move {
+            let mut draft = super::super::new_draft(
+                fluxmail_proto::ComposeId(1),
+                fluxmail_proto::AccountId::new(1),
+            );
+            draft.attachments = vec![
+                NewAttachment {
+                    name: "note.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    content_id: None,
+                    content: AttachmentContent::Bytes(Bytes(b"note".to_vec())),
+                };
+                2
+            ];
+            for strip_recommended in [false, true] {
+                let called_off = Rc::new(Cell::new(false));
+                let stop = Rc::clone(&called_off);
+                let token = extensions.register_security_inspector(
+                    AttachmentSecurityInspectorRegistration::new(
+                        ExtensionId::new("test.stop"),
+                        "Policy",
+                        move |_| {
+                            assert!(!stop.replace(true), "inspected the next file after Stop");
+                            async move {
+                                Ok(fluxmail_proto::AttachmentSecurityReport {
+                                    strip_recommended,
+                                    ..Default::default()
+                                })
+                            }
+                        },
+                    ),
+                );
+                let mut leases = Vec::new();
+                assert_eq!(
+                    check_outgoing(
+                        &mut draft.attachments,
+                        store,
+                        Some(extensions),
+                        &mut leases,
+                        &called_off,
+                    )
+                    .await,
+                    Ok(Outgoing::Stopped)
+                );
+                assert!(called_off.get());
+                token.unregister();
+            }
+            finished.set(true);
+        });
+        when(finished, || text("Inspection stopped"))
+    }
+
+    #[test]
+    fn stop_during_inspection_skips_risk_confirmation_and_remaining_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(nsh_core::element::Root::of::<
+                StoppedInspection,
+            >()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("Inspection stopped").unwrap();
+    }
+
     fn large_payload() -> Vec<u8> {
         let mut payload = vec![b'x'; 2 * ATTACHMENT_CHUNK_BYTES];
         payload.extend_from_slice(b"private");
@@ -659,8 +748,9 @@ mod tests {
                 );
                 draft.attachments.push(file.clone());
                 let files = &mut draft.attachments;
+                let called_off = Cell::new(false);
                 assert_eq!(
-                    check_outgoing(files, store, Some(extensions), &mut leases).await,
+                    check_outgoing(files, store, Some(extensions), &mut leases, &called_off).await,
                     Ok(Outgoing::Clear)
                 );
                 if let AttachmentContent::Staged { size, .. } = &mut file.content {
@@ -687,7 +777,7 @@ mod tests {
                     ),
                 );
                 assert_eq!(
-                    check_outgoing(files, store, Some(extensions), &mut leases).await,
+                    check_outgoing(files, store, Some(extensions), &mut leases, &called_off).await,
                     Err(Issue::AttachmentBlocked)
                 );
                 token.unregister();

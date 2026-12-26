@@ -101,7 +101,7 @@ impl Engine {
         if !self.shared.lock()?.attachment_member(source)? {
             return Err(Error::MessageGone(source.message));
         }
-        self.attachment(source.message, source.part.clone(), None, abandon)
+        self.read_attachment(source.message, source.part.clone(), None, abandon, false)
             .map(Some)
     }
 

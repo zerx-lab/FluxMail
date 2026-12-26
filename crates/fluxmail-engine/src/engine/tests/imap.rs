@@ -2399,6 +2399,47 @@ const AVAILABILITY: Event = Event::AttachmentChanged {
 };
 
 #[test]
+fn retaining_a_remote_file_larger_than_the_cache_preserves_cached_files() {
+    let (fx, engine, account, id, _) = synced_with_a_listed_pdf(EngineOptions {
+        part_cache_bytes: 3,
+        ..manual_sync(50)
+    });
+    refresh_index(&engine, account, None, Vec::new());
+    let generation = indexed_files(&engine, account).groups[0].generation;
+    let other = fx.account("other@example.org").id;
+    let inbox = fx
+        .storage
+        .seed_mailbox(other, "INBOX", MailboxRole::Inbox, 1);
+    let old = fx.storage.seed_message(inbox, 1, "Old", 1).id;
+    let part = PartId("2".into());
+    let mut storage = fx.storage.clone();
+    storage
+        .set_message_part(old, &part, b"old".to_vec())
+        .unwrap();
+    let Response::BeginAttachmentRetention(operation) =
+        engine.query(Query::BeginAttachmentRetention).unwrap()
+    else {
+        panic!("missing retention operation");
+    };
+    let events = engine.subscribe();
+    let result = engine
+        .query(Query::SetAttachmentRetained {
+            source: fluxmail_proto::AttachmentRef {
+                message: id,
+                generation,
+                part: part.clone(),
+            },
+            retained: true,
+            operation,
+        })
+        .unwrap();
+    assert_eq!(result, Response::SetAttachmentRetained);
+    assert_eq!(storage.message_part(id, &part).unwrap().unwrap(), b"%PDF");
+    assert_eq!(storage.message_part(old, &part).unwrap().unwrap(), b"old");
+    assert!(!pending(&events).contains(&AVAILABILITY));
+}
+
+#[test]
 fn a_committed_download_announces_availability_even_if_eviction_fails() {
     for fail in [false, true] {
         let (fx, engine, account, id, _) = synced_with_a_listed_pdf(EngineOptions {
@@ -2513,6 +2554,7 @@ fn a_slow_download_goes_on_and_a_file_given_up_behind_it_is_never_fetched() {
                 id,
                 location,
                 part: PartId("1".into()),
+                cache: true,
             },
             reply,
             abandon: abandon.clone(),

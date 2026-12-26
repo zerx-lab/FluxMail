@@ -1573,7 +1573,7 @@ fn append_staged(
 ) -> Result<Option<(u32, Uid)>, Error> {
     let queued_at = Some(entry.item.queued_at);
     if catenate {
-        let sources = catenate_sources(ctx, account, entry, session)?;
+        let sources = catenate_sources(ctx, account, entry, raw, session)?;
         if let Some(parts) = catenate_parts(raw, &sources) {
             match session.append_catenated(remote, &parts, flags, &[], queued_at) {
                 Ok(appended) => return Ok(appended),
@@ -1600,18 +1600,22 @@ struct Source {
     section: String,
 }
 
-/// The files of the message that the server has as bytes it can reuse:
-/// they belong to a message of this account that it holds, and it stores
-/// them as base64, the encoding the composer gave them.
+/// Source hints are not proof of origin. Verify the current IMAP section
+/// against the queued bytes, then pin the URL to that same UIDVALIDITY and
+/// UID. A moved, missing or different file stays in the literal text.
 fn catenate_sources(
     ctx: &Ctx<'_>,
     account: &Account,
     entry: &OutboxEntry,
+    raw: &[u8],
     session: &mut dyn MailSession,
 ) -> Result<Vec<Source>, Error> {
     let mut sources = Vec::with_capacity(entry.envelope.stored_parts.len());
     for stored in &entry.envelope.stored_parts {
-        let (location, validity, cached) = {
+        let Some(encoded) = raw.get(stored.start..stored.end) else {
+            continue;
+        };
+        let (location, validity) = {
             let storage = ctx.lock()?;
             let Some(location) = storage.message_location(stored.message)? else {
                 continue;
@@ -1628,24 +1632,22 @@ fn catenate_sources(
             else {
                 continue;
             };
-            let cached = storage.message_structure(stored.message)?;
-            (location, validity, cached)
+            (location, validity)
         };
-        let root = match cached.as_deref().and_then(structure::decode) {
-            Some(root) => root,
-            None => {
-                if session.enter(&location.remote)? != validity {
-                    continue;
-                }
-                match session.fetch_structure(location.uid)? {
-                    Some(root) => root,
-                    None => continue,
-                }
-            }
+        let verified = verify_section(
+            session,
+            &location.remote,
+            validity,
+            location.uid,
+            &stored.part.0,
+            encoded,
+        );
+        let matches = match verified {
+            Ok(matches) => matches,
+            Err(error) if not_done(&error) => false,
+            Err(error) => return Err(error.into()),
         };
-        let base64 = structure::find(&root, &stored.part.0)
-            .is_some_and(|part| part.encoding == PartEncoding::Base64);
-        if base64 {
+        if matches {
             sources.push(Source {
                 start: stored.start,
                 end: stored.end,
@@ -1657,6 +1659,52 @@ fn catenate_sources(
         }
     }
     Ok(sources)
+}
+
+fn verify_section(
+    session: &mut dyn MailSession,
+    mailbox: &str,
+    validity: u32,
+    uid: Uid,
+    section: &str,
+    encoded: &[u8],
+) -> Result<bool, RemoteError> {
+    if encoded.is_empty() || session.enter(mailbox)? != validity {
+        return Ok(false);
+    }
+    let Some(root) = session.fetch_structure(uid)? else {
+        return Ok(false);
+    };
+    let Some(part) = structure::find(&root, section) else {
+        return Ok(false);
+    };
+    if part.encoding != PartEncoding::Base64 || !part.parts.is_empty() {
+        return Ok(false);
+    }
+    let contents = session.fetch_sections(uid, &[part])?;
+    let [Some(data)] = contents.as_slice() else {
+        return Ok(false);
+    };
+
+    // Compare one MIME line at a time, without another decoded file buffer.
+    use base64::Engine as _;
+    let mut remaining = data.as_slice();
+    let mut buffer = [0_u8; 57]; // 76 base64 characters per line (RFC 2045).
+    for line in encoded.split(|&byte| byte == b'\n') {
+        let Ok(count) = base64::engine::general_purpose::STANDARD
+            .decode_slice(line.trim_ascii_end(), &mut buffer)
+        else {
+            return Ok(false);
+        };
+        let Some(rest) = buffer
+            .get(..count)
+            .and_then(|bytes| remaining.strip_prefix(bytes))
+        else {
+            return Ok(false);
+        };
+        remaining = rest;
+    }
+    Ok(remaining.is_empty())
 }
 
 /// The message as texts to send and sections to take from the server;

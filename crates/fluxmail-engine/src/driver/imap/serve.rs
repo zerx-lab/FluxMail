@@ -31,9 +31,12 @@ pub(super) fn answer(
             body(session, ctx, *id, location).map(|found| Reply::Body(Box::new(found)))
         }
         Request::Source { id, location } => source(session, ctx, *id, location).map(Reply::Source),
-        Request::Part { id, location, part } => {
-            fetch_part(session, ctx, *id, location, part).map(Reply::Part)
-        }
+        Request::Part {
+            id,
+            location,
+            part,
+            cache,
+        } => fetch_part(session, ctx, *id, location, part, *cache).map(Reply::Part),
         Request::PartRange {
             id,
             location,
@@ -469,14 +472,14 @@ fn fetch_structure(
     Ok((root, generation))
 }
 
-/// One part of the message, decoded, kept in the part cache unless the
-/// message has another source by now.
+/// Cache a decoded part only if requested and its source is still current.
 fn fetch_part(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
     part: &PartId,
+    cache: bool,
 ) -> Result<Vec<u8>, Error> {
     let (root, generation) = structure_of(session, ctx, id, location)?;
     let found = structure::find(&root, &part.0)
@@ -487,9 +490,11 @@ fn fetch_part(
         .next()
         .flatten()
         .ok_or(Error::MessageGone(id))?;
-    let mut storage = ctx.lock()?;
-    if storage.attachment_generation(id)? == Some(generation) {
-        storage.cache_part(id, part, &data)?;
+    if cache {
+        let mut storage = ctx.lock()?;
+        if storage.attachment_generation(id)? == Some(generation) {
+            storage.cache_part(id, part, &data)?;
+        }
     }
     Ok(data)
 }

@@ -163,6 +163,63 @@ fn picker(app: &mut Headless) {
     app.wait_for(PICKER).unwrap();
 }
 
+fn check_incomplete_filter_scope(in_picker: bool) {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        in_picker,
+        &[("chart.txt", "North")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    if in_picker {
+        app.press_key("Control+n").unwrap();
+        picker(&mut app);
+    } else {
+        click(&mut app, CENTER);
+        click(&mut app, "role:button[ada@example.org]");
+    }
+    app.wait_for("chart.txt").unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    click(&mut app, FIRST);
+    app.wait_for("1 selected").unwrap();
+    app.type_text(SEARCH, "is:").unwrap();
+    let error = "Use is:local for files available offline.";
+    app.wait_for(error).unwrap();
+    assert!(app.shows("chart.txt"));
+    assert!(app.shows("1 selected"));
+
+    if in_picker {
+        click(&mut app, "label:Attachment account: ada@example.org");
+        click(&mut app, "text:ben@example.org");
+    } else {
+        click(&mut app, "role:button[ben@example.org]");
+    }
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for_gone("1 selected", GONE).unwrap();
+    app.wait_for(error).unwrap();
+    app.clear(SEARCH).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    assert!(!app.shows("chart.txt"));
+    assert!(!app.shows("1 selected"));
+}
+
+#[test]
+fn center_keeps_selection_for_incomplete_filters_only_in_the_same_account() {
+    check_incomplete_filter_scope(false);
+}
+
+#[test]
+fn picker_keeps_selection_for_incomplete_filters_only_in_the_same_account() {
+    check_incomplete_filter_scope(true);
+}
+
 #[test]
 fn cross_account_picker_preserves_alias_and_draft_and_queues_only_the_confirmed_bytes() {
     let dir = tempdir().unwrap();

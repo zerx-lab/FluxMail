@@ -949,7 +949,14 @@ pub(super) fn render_draft(
     if prepared.names_recipients() {
         encrypt_to.append(&mut hidden_to);
     }
-    prepared.render(shared, outgoing, &encrypt_to, &hidden_to, true)
+    prepared.render(
+        shared,
+        outgoing,
+        &encrypt_to,
+        &hidden_to,
+        true,
+        &mut compose::Reuse::default(),
+    )
 }
 
 /// Builds the wire message as the texts to deliver. It is one, unless it is
@@ -962,6 +969,7 @@ pub(super) fn render_copies(
     outgoing: &Outgoing<'_>,
     protection: Option<Protection>,
     resolve: &compose::ResolveFiles<'_>,
+    reuse: &mut compose::Reuse,
 ) -> Result<Copies, Error> {
     let prepared = prepare(shared, account, outgoing, protection, resolve)?;
     let mut recipients = compose::envelope(outgoing).recipients;
@@ -973,14 +981,21 @@ pub(super) fn render_copies(
             recipients.retain(|known| known != address);
             hidden.push(OutgoingCopy {
                 recipients: vec![address.clone()],
-                raw: prepared.render(shared, outgoing, &[public], &[], false)?,
+                raw: prepared.render(
+                    shared,
+                    outgoing,
+                    &[public],
+                    &[],
+                    false,
+                    &mut compose::Reuse::default(),
+                )?,
             });
         }
     }
     Ok(Copies {
         main: OutgoingCopy {
             recipients,
-            raw: prepared.render(shared, outgoing, &encrypt_to, &hidden_to, false)?,
+            raw: prepared.render(shared, outgoing, &encrypt_to, &hidden_to, false, reuse)?,
         },
         hidden,
     })
@@ -1051,10 +1066,11 @@ impl Prepared<'_> {
         encrypt_to: &[&[u8]],
         hidden_to: &[&[u8]],
         with_bcc: bool,
+        reuse: &mut compose::Reuse,
     ) -> Result<Vec<u8>, Error> {
         let autocrypt = self.autocrypt.as_deref().or(outgoing.autocrypt.as_deref());
         let Some(keys) = &self.keys else {
-            return compose::render_staged(outgoing, with_bcc, autocrypt, self.resolve);
+            return compose::render_staged(outgoing, with_bcc, autocrypt, self.resolve, reuse);
         };
         let protected = protect(shared, outgoing, keys, encrypt_to, hidden_to, self.resolve)?;
         Ok(compose::render_protected(

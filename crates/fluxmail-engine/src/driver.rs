@@ -87,11 +87,13 @@ pub(crate) enum Request {
         id: MessageId,
         location: MessageLocation,
     },
-    /// One part of a message, decoded; kept in the part cache.
+    /// One part of a message, decoded.
     Part {
         id: MessageId,
         location: MessageLocation,
         part: PartId,
+        /// Retention commits its own copy outside the ordinary cache budget.
+        cache: bool,
     },
     /// The decoded bytes of one part from `offset`, at most `length` of
     /// them. A driver that can cut the range itself answers with

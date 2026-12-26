@@ -1670,13 +1670,19 @@ fn compose_editor_body(
                 wait_for(Wait::Files);
                 // Accepting followed a check in which no inspector blocked.
                 let inspectors = (!accepted).then_some(extensions);
-                let verdict =
-                    files::check_outgoing(&mut draft.attachments, store, inspectors, &mut leases)
-                        .await;
+                let verdict = files::check_outgoing(
+                    &mut draft.attachments,
+                    store,
+                    inspectors,
+                    &mut leases,
+                    &called_off,
+                )
+                .await;
                 if called_off.get() {
                     return;
                 }
                 match verdict {
+                    Ok(Outgoing::Stopped) => return,
                     Ok(Outgoing::Clear) => {}
                     // The check before the leave asked about these already.
                     Ok(Outgoing::Risky(_)) if accepted => {}
@@ -3012,18 +3018,13 @@ mod tests {
                     };
                     Box::pin(async move { Ok(Response::Attachment(Bytes(payload))) })
                 }
-                Query::MessageSource { id } => {
+                Query::ForwardedMessage { .. } => {
                     let raw = if self.staged.borrow().len() <= 1 {
                         b"original message".to_vec()
                     } else {
                         b"replacement message".to_vec()
                     };
-                    Box::pin(async move {
-                        Ok(Response::MessageSource(fluxmail_proto::MessageSource {
-                            id,
-                            raw: Bytes(raw),
-                        }))
-                    })
+                    Box::pin(async move { Ok(Response::ForwardedMessage(Bytes(raw))) })
                 }
                 Query::StageAttachment { bytes } => {
                     let mut staged = self.staged.borrow_mut();
@@ -3307,7 +3308,8 @@ mod tests {
                         &mut submitted.attachments,
                         store,
                         Some(extensions),
-                        &mut leases
+                        &mut leases,
+                        &Cell::new(false),
                     )
                     .await,
                     Ok(Outgoing::Clear)
@@ -3326,11 +3328,11 @@ mod tests {
                     matches!(replacement, Response::Attachment(bytes) if bytes.0 == b"replacement part")
                 );
                 let replacement = store
-                    .query_raw(Query::MessageSource { id: message })
+                    .query_raw(Query::ForwardedMessage { id: message })
                     .await
                     .unwrap();
                 assert!(
-                    matches!(replacement, Response::MessageSource(value) if value.raw.0 == b"replacement message")
+                    matches!(replacement, Response::ForwardedMessage(value) if value.0 == b"replacement message")
                 );
                 for (attachment, (original, a_part)) in submitted.attachments.iter().zip([
                     (b"original part".as_slice(), true),

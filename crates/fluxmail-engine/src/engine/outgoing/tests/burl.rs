@@ -176,6 +176,43 @@ fn a_checked_copy_of_a_forwarded_file_is_stored_from_the_servers_own_bytes() {
 }
 
 #[test]
+fn a_same_size_source_with_different_bytes_cannot_replace_a_checked_file() {
+    let (fixture, account, smtp) = setup_burl();
+    report(&fixture, PartEncoding::Base64);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let message = latest(&engine, MailboxRole::Inbox);
+    let mut checked = pdf();
+    *checked.last_mut().unwrap() ^= 1;
+    let mut file = staged::file(&engine, &checked, None);
+    let AttachmentContent::Staged { copied_from, .. } = &mut file.content else {
+        panic!("expected a staged file");
+    };
+    *copied_from = Some((message, Some(PartId("2".to_owned()))));
+    let mut forward = forward_of(account, message);
+    forward.attachments = vec![file];
+    queue(&engine, forward);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    let calls = fixture.server.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::AppendCatenated { .. }))
+    );
+    assert!(calls.iter().any(|call| matches!(call, Call::Append { .. })));
+    let state = smtp.0.lock().unwrap();
+    let [(_, _, sent)] = state.url_sends.as_slice() else {
+        panic!("expected one BURL send");
+    };
+    let parsed = mail_parser::MessageParser::default().parse(sent).unwrap();
+    assert!(
+        parsed
+            .parts()
+            .any(|part| *part.decoded() == *checked.as_slice())
+    );
+}
+
+#[test]
 fn a_forwarded_file_is_stored_from_the_servers_own_bytes() {
     let (fixture, account, smtp) = setup_burl();
     let original = report(&fixture, PartEncoding::Base64);
@@ -218,6 +255,44 @@ fn a_forwarded_file_is_stored_from_the_servers_own_bytes() {
     );
     assert_eq!(url_sends(&smtp), 1);
     assert_eq!(wire_sends(&smtp), 0);
+}
+
+#[test]
+fn without_catenate_staged_files_are_sent_without_fetching_their_sources() {
+    let (fixture, account, smtp) = setup_burl();
+    fixture.server.offer(|features| features.catenate = false);
+    let original = report(&fixture, PartEncoding::Base64);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let message = latest(&engine, MailboxRole::Inbox);
+    let mut forward = forward_of(account, message);
+    let files = [pdf(), b"second staged file".to_vec()];
+    forward.attachments = files
+        .iter()
+        .map(|bytes| {
+            let mut file = staged::file(&engine, bytes, None);
+            if let AttachmentContent::Staged { copied_from, .. } = &mut file.content {
+                *copied_from = Some((message, Some(PartId("2".to_owned()))));
+            }
+            file
+        })
+        .collect();
+    queue(&engine, forward);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    assert!(!fixture.server.calls().iter().any(|call| matches!(
+        call,
+        Call::FetchSections { uid, sections }
+            if *uid == original && sections.iter().any(|section| section == "2")
+    )));
+    let sent = fixture.server.raw_of("Sent", 1).unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&sent).unwrap();
+    for bytes in files {
+        assert!(
+            parsed
+                .parts()
+                .any(|part| *part.decoded() == *bytes.as_slice())
+        );
+    }
 }
 
 #[test]

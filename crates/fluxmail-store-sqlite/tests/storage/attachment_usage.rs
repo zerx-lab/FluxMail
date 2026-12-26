@@ -98,6 +98,7 @@ fn a_new_listing_keeps_what_belongs_to_the_files_it_still_has() {
         part: PartId("1.3".into()),
         name: Some("logo.png".into()),
         mime_type: "image/png".into(),
+        content_id: Some("logo@example.com".into()),
         ..catalog_file()
     };
     db.index_attachments(
@@ -122,6 +123,28 @@ fn a_new_listing_keeps_what_belongs_to_the_files_it_still_has() {
         .item
         .id;
     db.track_attachment_send(id, &sources).unwrap();
+
+    // Structure alone does not say whether the text displays the image.
+    db.set_message_structure(summary.id, b"partial".to_vec())
+        .unwrap();
+    let token = db.attachment_token(summary.id).unwrap();
+    db.index_attachments(
+        summary.id,
+        token,
+        listing(std::slice::from_ref(&file), true),
+    )
+    .unwrap();
+    assert_eq!(
+        db.attachment_generation(summary.id).unwrap(),
+        Some(generation)
+    );
+    assert!(retained(&db).contains(&image.part));
+    assert_eq!(recent(&db).total, 2);
+    db.prune_parts(0).unwrap();
+    assert_eq!(
+        db.message_part(summary.id, &image.part).unwrap().unwrap(),
+        b"bytes"
+    );
 
     // Reading the text shows that it displays the image itself.
     db.set_message_body(summary.id, b"mime".to_vec(), String::new())
@@ -150,23 +173,84 @@ fn a_new_listing_keeps_what_belongs_to_the_files_it_still_has() {
 }
 
 #[test]
+fn refused_refresh_preserves_kept_files_and_usage_through_retry() {
+    let (mut db, account, inbox) = with_inbox();
+    let summary = db
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added
+        .remove(0);
+    let source = publish(&mut db, &summary);
+    assert!(db.retain_attachment(&source, Some(b"bytes")).unwrap());
+    used(&mut db, &source);
+    let id = db
+        .enqueue_outbox(queued(account.id, 1, "resend", 0))
+        .unwrap()
+        .item
+        .id;
+    db.track_attachment_send(id, std::slice::from_ref(&source))
+        .unwrap();
+    db.set_message_structure(summary.id, b"unreadable".to_vec())
+        .unwrap();
+    let token = db.attachment_token(summary.id).unwrap();
+    let refused = AttachmentListing {
+        refused: true,
+        ..listing(&[], true)
+    };
+    assert!(db.index_attachments(summary.id, token, refused).unwrap());
+    assert!(db.attachment_member(&source).unwrap());
+    assert_eq!(recent(&db).total, 1);
+    assert_eq!(retained(&db), std::slice::from_ref(&source.part));
+
+    db.retry_attachments(Some(account.id)).unwrap();
+    assert!(!db.attachment_member(&source).unwrap());
+    db.set_message_structure(summary.id, b"readable".to_vec())
+        .unwrap();
+    let token = db.attachment_token(summary.id).unwrap();
+    assert!(
+        db.index_attachments(summary.id, token, listing(&[catalog_file()], false))
+            .unwrap()
+    );
+    assert!(db.attachment_member(&source).unwrap());
+    db.prune_parts(0).unwrap();
+    assert_eq!(
+        db.message_part(summary.id, &source.part).unwrap().unwrap(),
+        b"bytes"
+    );
+    db.clear_attachment_history(None, 0).unwrap();
+    assert!(db.finish_attachment_send(id).unwrap());
+    assert_eq!(recent(&db).total, 1);
+}
+
+#[test]
 fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
-    for (name, listed, kept) in [
-        ("note.txt", false, 1),
-        ("note.txt", true, 1),
+    for (name, listed, refused, kept) in [
+        ("note.txt", false, false, 1),
+        ("note.txt", true, false, 1),
+        ("note.txt", false, true, 1),
         // The same number of another file is not the file that was kept.
-        ("other.txt", false, 0),
-        ("other.txt", true, 0),
+        ("other.txt", false, false, 0),
+        ("other.txt", true, false, 0),
+        ("other.txt", false, true, 0),
     ] {
         let (mut db, account, inbox) = with_inbox();
         let archive = add_mailbox(&mut db, account.id, "Archive", MailboxRole::Archive);
-        let mut add = |folder| {
-            db.insert_messages(folder, vec![message(1, 10)])
-                .unwrap()
-                .added
-                .remove(0)
-        };
-        let (moved, holder) = (add(inbox), add(archive));
+        let moved = db
+            .insert_messages(inbox, vec![message(1, 10)])
+            .unwrap()
+            .added
+            .remove(0);
+        let holder = db
+            .insert_messages(
+                archive,
+                vec![NewMessage {
+                    subject: "Archived copy".into(),
+                    ..message(1, 10)
+                }],
+            )
+            .unwrap()
+            .added
+            .remove(0);
         let source = publish(&mut db, &moved);
         assert!(db.retain_attachment(&source, Some(b"bytes")).unwrap());
         used(&mut db, &source);
@@ -181,10 +265,26 @@ fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
             ..catalog_file()
         };
         let list = |db: &mut SqliteStorage| {
-            db.index_attachments(holder.id, None, listing(std::slice::from_ref(&file), false))
-                .unwrap();
+            db.index_attachments(
+                holder.id,
+                None,
+                listing(std::slice::from_ref(&file), refused),
+            )
+            .unwrap();
         };
-        if listed {
+        if refused {
+            db.set_message_structure(holder.id, b"unreadable".to_vec())
+                .unwrap();
+            db.index_attachments(
+                holder.id,
+                None,
+                AttachmentListing {
+                    refused: true,
+                    ..listing(&[], true)
+                },
+            )
+            .unwrap();
+        } else if listed {
             list(&mut db);
         }
         let done = db
@@ -196,11 +296,27 @@ fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
             }])
             .unwrap();
         assert_eq!(done.dropped, [moved.id]);
-        let case = format!("{name}, listed before: {listed}");
+        let case = format!("{name}, listed before: {listed}, refused: {refused}");
         if !listed {
             // Its account may never list it: it shows what was known.
-            assert_eq!(retained(&db).len(), 1, "{case}");
-            assert_eq!(recent(&db).total, 1, "{case}");
+            let transferred = AttachmentRef {
+                message: holder.id,
+                generation: db.attachment_generation(holder.id).unwrap().unwrap(),
+                part: file.part.clone(),
+            };
+            assert!(db.attachment_member(&transferred).unwrap(), "{case}");
+            let filter = AttachmentFilter {
+                recent: true,
+                query: holder.subject.clone(),
+                from: Some("grace".into()),
+                ..Default::default()
+            };
+            let page = db.attachment_results(&filter, 0, 1).unwrap();
+            assert_eq!(page.total, 1, "{case}");
+            assert_eq!(
+                page.groups.first().unwrap().retained,
+                std::slice::from_ref(&file.part)
+            );
             list(&mut db);
         }
         assert_eq!(retained(&db).len(), kept, "{case}");
@@ -542,6 +658,31 @@ fn clear_after_failed_history_forgets_accepted_sources_but_not_future_deliveries
         .unwrap();
     assert!(db.finish_attachment_send(future).unwrap());
     assert_eq!(recent(&db).groups[0].group.message.id, original.message);
+}
+
+#[test]
+fn a_send_queued_during_the_first_body_refresh_keeps_its_source() {
+    let (mut db, account, inbox) = with_inbox();
+    let summary = db
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added
+        .remove(0);
+    let source = publish(&mut db, &summary);
+    db.set_message_body(summary.id, b"body".to_vec(), String::new())
+        .unwrap();
+    assert!(!db.attachment_member(&source).unwrap());
+    let id = db
+        .enqueue_outbox(queued(account.id, 1, "send", 0))
+        .unwrap()
+        .item
+        .id;
+    db.track_attachment_send(id, std::slice::from_ref(&source))
+        .unwrap();
+    assert_eq!(publish(&mut db, &summary), source);
+    assert_eq!(recent(&db).total, 0);
+    assert!(db.finish_attachment_send(id).unwrap());
+    assert_eq!(recent(&db).total, 1);
 }
 
 #[test]

@@ -248,11 +248,10 @@ pub(crate) fn publish(
     listing: AttachmentListing,
 ) -> Result<bool, StorageError> {
     let AttachmentListing {
-        files,
+        mut files,
         incomplete,
         refused,
     } = listing;
-    let count = i64::try_from(files.len()).map_err(StorageError::backend)?;
     write(db, |txn| {
         let rows = query(
             txn,
@@ -274,16 +273,34 @@ pub(crate) fn publish(
             }
         }
         let listed: bool = column(row, "listed")?;
+        let preserve = listed && incomplete && files.is_empty();
         let mut same = listed;
         // The files that are what they were, whatever became of the others.
         let mut kept: Vec<&str> = Vec::new();
-        if listed {
+        if listed && !preserve {
             let held = query(
                 txn,
-                "SELECT part, name, mime_type FROM attachment_files
-                 WHERE message_id = ? ORDER BY ordinal",
+                if incomplete {
+                    "SELECT *, 0 AS cached FROM attachment_files
+                     WHERE message_id = ? ORDER BY ordinal"
+                } else {
+                    "SELECT part, name, mime_type FROM attachment_files
+                     WHERE message_id = ? ORDER BY ordinal"
+                },
                 vec![message.get().into()],
             )?;
+            // An incomplete scan may omit even a known file (e.g. an
+            // ambiguous CID). A different file at its part still replaces it.
+            // MIME replacement already cleared `listed` in the source triggers.
+            if incomplete {
+                for (at, row) in held.iter().enumerate() {
+                    let part: String = column(row, "part")?;
+                    if !files.iter().any(|file| file.part.0 == part) {
+                        let file = crate::attachment_results::attachment(row)?;
+                        files.insert(at.min(files.len()), file);
+                    }
+                }
+            }
             same = held.len() == files.len();
             for (at, row) in held.iter().enumerate() {
                 let part: String = column(row, "part")?;
@@ -313,6 +330,15 @@ pub(crate) fn publish(
             "UPDATE attachment_revision SET source = source + ?, revision = revision + 1",
             vec![i64::from(news).into()],
         )?;
+        if preserve {
+            exec(
+                txn,
+                "UPDATE attachment_index SET pending = 0, incomplete = 1, refused = ?
+                 WHERE message_id = ?",
+                vec![refused.into(), message.get().into()],
+            )?;
+            return Ok(true);
+        }
         if listed {
             if same {
                 exec(
@@ -351,6 +377,7 @@ pub(crate) fn publish(
             write_contacts(txn, summary)?;
             AttachmentFilter::context(summary)
         };
+        let count = i64::try_from(files.len()).map_err(StorageError::backend)?;
         exec(
             txn,
             "UPDATE attachment_index SET pending = 0, listed = 1, context = ?, incomplete = ?,

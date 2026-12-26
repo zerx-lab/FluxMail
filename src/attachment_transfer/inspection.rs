@@ -47,6 +47,7 @@ impl Verdict {
 fn metadata(file: &NewAttachment, size: u64) -> (i64, Attachment) {
     let (message_id, part) = match &file.content {
         AttachmentContent::Part { message, part } => (message.get(), part.clone()),
+        AttachmentContent::Message(message) => (message.get(), PartId(String::new())),
         AttachmentContent::Staged {
             source: Some(source),
             ..
@@ -181,6 +182,10 @@ mod tests {
                     assert!(!input.is_partial);
                     assert_eq!(input.size, u64::try_from(input.bytes.len()).unwrap());
                     assert!(input.sha256.is_some());
+                    if &*input.bytes == b"forwarded" {
+                        assert_eq!(input.message_id, 31);
+                        assert!(input.part.is_empty());
+                    }
                     if &*input.bytes == b"unavailable" {
                         return Err("offline".to_owned());
                     }
@@ -211,6 +216,12 @@ mod tests {
                 );
                 assert_eq!(bytes, payload.as_bytes());
             }
+            let forwarded = NewAttachment {
+                content: AttachmentContent::Message(fluxmail_proto::MessageId::new(31)),
+                ..file
+            };
+            let (verdict, _) = inspect(&forwarded, b"forwarded".to_vec(), Some(extensions)).await;
+            assert_eq!(verdict.decision, PolicyDecision::Allow);
             token.unregister();
             result.set("inspection finished".to_owned());
         });

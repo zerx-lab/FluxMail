@@ -82,7 +82,7 @@ pub(crate) fn attachment_results(
     Ok(result)
 }
 
-fn attachment(row: &QueryResult) -> Result<Attachment, StorageError> {
+pub(crate) fn attachment(row: &QueryResult) -> Result<Attachment, StorageError> {
     let location = if column(row, "cached")? {
         AttachmentLocation::Cached
     } else if column(row, "local")? {

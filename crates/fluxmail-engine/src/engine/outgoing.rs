@@ -260,6 +260,10 @@ fn retry_plan(
 }
 
 impl Engine {
+    pub(super) fn forwarded_message(&self, id: MessageId) -> Result<Bytes, Error> {
+        Ok(without_blind(self.message_source(id)?.raw))
+    }
+
     pub(super) fn identities(&self) -> Result<Vec<Identity>, Error> {
         let mut storage = self.shared.lock()?;
         for account in storage.accounts()? {
@@ -558,7 +562,7 @@ impl Engine {
             .shared
             .submissions
             .smtp_features(draft.account, self.shared.clock.now());
-        let (identity, reply) = {
+        let (identity, reply, can_reuse) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
             check_replacement(&*storage, draft.account, replaces)?;
@@ -598,19 +602,18 @@ impl Engine {
             (
                 choose_identity(&mut storage, &account, draft.identity)?,
                 reply,
+                sending
+                    && draft.protection.is_none()
+                    && matches!(account.settings, Some(ServerSettings::Imap(_)))
+                    && known.is_none_or(|features| features.burl_imap),
             )
         };
 
         let mut attachments = Vec::with_capacity(draft.attachments.len());
         let mut staged = BTreeMap::new();
         let mut sources = Vec::new();
-        // The files taken from a message of a server, by their place among
-        // the attachments.
-        let mut taken = Vec::new();
+        let mut reuse = compose::Reuse::default();
         for file in draft.attachments {
-            if let AttachmentContent::Part { message, part } = &file.content {
-                taken.push((attachments.len(), *message, part.clone()));
-            }
             let bytes = match file.content {
                 AttachmentContent::Bytes(bytes) => bytes,
                 AttachmentContent::Staged {
@@ -629,25 +632,24 @@ impl Engine {
                     if sending && let Some(source) = source {
                         sources.push(source);
                     }
-                    let whole = match copied_from {
-                        Some((message, Some(part))) => {
-                            taken.push((attachments.len(), message, part));
-                            false
-                        }
-                        Some((_, None)) => true,
-                        None => false,
-                    };
+                    let whole = matches!(copied_from, Some((_, None)));
+                    if can_reuse && let Some((message, Some(part))) = copied_from {
+                        reuse.pending.insert(attachments.len(), (message, part));
+                    }
                     // Only metadata is needed to order the MIME parts.
                     // Resolve the payload at the point of serialization.
                     staged.insert(attachments.len(), (token, size, whole));
                     fluxmail_proto::Bytes::default()
                 }
                 AttachmentContent::Part { message, part } => {
+                    if can_reuse {
+                        reuse
+                            .pending
+                            .insert(attachments.len(), (message, part.clone()));
+                    }
                     self.attachment(message, part, None, &Abandon::default())?
                 }
-                AttachmentContent::Message(message) => {
-                    without_blind(self.message_source(message)?.raw)
-                }
+                AttachmentContent::Message(message) => self.forwarded_message(message)?,
             };
             attachments.push((file.name, file.mime_type, file.content_id, bytes));
         }
@@ -766,7 +768,6 @@ impl Engine {
                 validate_address(&recipient.address)?;
             }
         }
-        let protected = draft.protection.is_some();
         let mut copies = Vec::new();
         let resolve = |index: usize| {
             staged
@@ -788,7 +789,9 @@ impl Engine {
                 &outgoing,
                 draft.protection,
                 &resolve,
+                &mut reuse,
             )?;
+            envelope.stored_parts = reuse.recorded;
             if !rendered.hidden.is_empty() {
                 let account = configured(&*self.shared.lock()?, draft.account)?;
                 if !account.settings.as_ref().is_some_and(delivers_copies) {
@@ -819,27 +822,6 @@ impl Engine {
                 &resolve,
             )?
         };
-        // A message that goes out in the clear carries the files of the one
-        // it answers or forwards as they are on that message's server, which
-        // can then store the sent copy from its own bytes of them.
-        if sending && !protected && !taken.is_empty() {
-            let copies = taken
-                .iter()
-                .map(|(at, ..)| resolve(*at))
-                .collect::<Result<Vec<_>, _>>()?;
-            let files: Vec<_> = taken
-                .iter()
-                .zip(&copies)
-                .filter_map(|((at, message, part), copy)| {
-                    let data = match copy {
-                        Some(bytes) => bytes.0.as_slice(),
-                        None => outgoing.files.get(*at)?.data,
-                    };
-                    Some((*message, part, data))
-                })
-                .collect();
-            envelope.stored_parts = compose::stored_parts(&raw, &files);
-        }
         store_copies(
             &self.shared,
             NewOutbox {

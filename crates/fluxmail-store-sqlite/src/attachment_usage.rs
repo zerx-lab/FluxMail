@@ -261,29 +261,47 @@ pub(crate) fn hand_over(db: &impl ConnectionTrait, from: i64, to: i64) -> Result
                ON new.part = old.part AND new.name IS old.name AND new.mime_type = old.mime_type
              WHERE old.message_id = ?1 AND new.message_id = ?2 AND old.part = t.part
          )";
-    for sql in [
+    // A refused or partial scan does not rule out the files it omitted.
+    // Keep its retry state, and never overwrite a part it did identify.
+    if exec(
+        db,
         "INSERT INTO attachment_files
          (message_id, ordinal, part, name, mime_type, size, content_id, inline, local, category, search)
-         SELECT ?2, f.ordinal, f.part, f.name, f.mime_type, f.size, f.content_id, f.inline, 0,
-                f.category, f.search
-         FROM attachment_files f JOIN attachment_index i ON i.message_id = ?2 AND i.listed = 0
-         WHERE f.message_id = ?1",
-        "INSERT INTO attachment_contacts (message_id, sender, recipients)
-         SELECT ?2, sender, recipients FROM attachment_contacts
-         WHERE message_id = ?1 ON CONFLICT DO NOTHING",
-        "UPDATE attachment_index SET listed = 1, pending = 0,
-             (context, incomplete, refused, file_count) = (
-                 SELECT context, incomplete, refused, file_count
-                 FROM attachment_index WHERE message_id = ?1
-             )
-         WHERE message_id = ?2 AND listed = 0
-           AND EXISTS (SELECT 1 FROM attachment_index
-                       WHERE message_id = ?1 AND pending = 0 AND file_count > 0)
-           AND NOT EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?2)
-           AND NOT EXISTS (SELECT 1 FROM message_structures WHERE message_id = ?2)",
-        "UPDATE attachment_index SET listed = 1
-         WHERE message_id = ?2 AND listed = 0
-           AND EXISTS (SELECT 1 FROM attachment_files WHERE message_id = ?1)",
+         SELECT ?2, i.file_count + row_number() OVER (ORDER BY f.ordinal) - 1,
+                f.part, f.name, f.mime_type, f.size, f.content_id, f.inline, 0, f.category, f.search
+         FROM attachment_files f JOIN attachment_index i ON i.message_id = ?2
+         WHERE f.message_id = ?1 AND (i.listed = 0 OR i.incomplete = 1)
+           AND NOT EXISTS (SELECT 1 FROM attachment_files d WHERE d.message_id = ?2 AND d.part = f.part)",
+        vec![from.into(), to.into()],
+    )? != 0
+    {
+        exec(
+            db,
+            "UPDATE attachment_index SET pending = 0,
+                 (incomplete, refused) = (
+                     SELECT incomplete, refused FROM attachment_index WHERE message_id = ?1
+                 )
+             WHERE message_id = ?2 AND listed = 0
+               AND EXISTS (SELECT 1 FROM attachment_index
+                           WHERE message_id = ?1 AND pending = 0 AND file_count > 0)
+               AND NOT EXISTS (SELECT 1 FROM message_bodies WHERE message_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM message_structures WHERE message_id = ?2)",
+            vec![from.into(), to.into()],
+        )?;
+        exec(
+            db,
+            "UPDATE attachment_index SET listed = 1,
+                 file_count = (SELECT count(*) FROM attachment_files WHERE message_id = ?1)
+             WHERE message_id = ?1",
+            vec![to.into()],
+        )?;
+        let summaries = crate::messages::summaries_of(db, &[to])?;
+        let summary = summaries
+            .get(&fluxmail_proto::MessageId::new(to))
+            .ok_or_else(|| StorageError::backend(rusqlite::Error::QueryReturnedNoRows))?;
+        crate::attachment_index::refresh_context(db, summary)?;
+    }
+    for sql in [
         // The bytes first: a file is only kept with them.
         "INSERT INTO message_parts (message_id, part, data)
          SELECT ?2, t.part, t.data FROM message_parts t
@@ -316,7 +334,8 @@ pub(crate) fn track_send(
 ) -> Result<(), StorageError> {
     write(db, |txn| {
         for source in files {
-            if member(txn, &source)? {
+            // Refresh can temporarily hide a staged file without changing its identity.
+            if listed(txn, &source)? {
                 exec(
                     txn,
                     "INSERT INTO attachment_sends (outbox_id, message_id, part) VALUES (?, ?, ?)

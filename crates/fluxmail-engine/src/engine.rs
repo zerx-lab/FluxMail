@@ -225,6 +225,9 @@ impl Engine {
             }
             Query::RemoteHtml { id } => self.remote_html(id).map(Response::RemoteHtml),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
+            Query::ForwardedMessage { id } => {
+                self.forwarded_message(id).map(Response::ForwardedMessage)
+            }
             Query::UnsubscribeMethod { message } => self
                 .unsubscribe_method(message)
                 .map(Response::UnsubscribeMethod),

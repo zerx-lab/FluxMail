@@ -113,7 +113,13 @@ pub(crate) fn protected_entity(
         }
     }
     let start = out.len();
-    write_parts(outgoing, text, &mut out, resolve)?;
+    write_parts(
+        outgoing,
+        text,
+        &mut out,
+        resolve,
+        &mut super::Reuse::default(),
+    )?;
     // Rewrite just the entity headers, without a second full MIME buffer.
     if let Some(entity) = out.get(start..) {
         let (head, _) = split_head(entity);

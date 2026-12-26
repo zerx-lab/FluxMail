@@ -339,6 +339,17 @@ impl Engine {
         range: Option<(u64, u64)>,
         abandon: &Abandon,
     ) -> Result<Bytes, Error> {
+        self.read_attachment(message, part, range, abandon, true)
+    }
+
+    pub(super) fn read_attachment(
+        &self,
+        message: MessageId,
+        part: PartId,
+        range: Option<(u64, u64)>,
+        abandon: &Abandon,
+        cache: bool,
+    ) -> Result<Bytes, Error> {
         if let Some(section) = part.0.strip_prefix(keys::PROTECTED_PART) {
             let account = self
                 .shared
@@ -370,6 +381,7 @@ impl Engine {
                 id,
                 location,
                 part,
+                cache,
             })?
             .part()?;
         Ok(Bytes(data))
@@ -421,7 +433,12 @@ impl Engine {
             if let Some(reply) = driver::stored_reply(&*storage, &request)? {
                 // Cache under the same lock as the raw read. A worker reply
                 // may already belong to a replaced body by the time it arrives.
-                if let (Request::Part { part, .. }, Reply::Part(data)) = (&request, &reply)
+                if let (
+                    Request::Part {
+                        part, cache: true, ..
+                    },
+                    Reply::Part(data),
+                ) = (&request, &reply)
                     && !storage.part_cached(id, part)?
                     && storage.body_len(id)?.is_some_and(|len| len >= 1024 * 1024)
                 {

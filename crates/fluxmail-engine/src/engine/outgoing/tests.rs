@@ -3037,6 +3037,30 @@ fn an_international_domain_is_ascii_in_the_envelope_and_the_headers() {
 }
 
 #[test]
+fn forward_inspection_excludes_blind_recipients_without_changing_the_source() {
+    let (fixture, _, smtp) = setup();
+    let raw = b"From: bob@example.org\r\nBcc: hidden@example.org,\r\n secret@example.org\r\n\
+Subject: Original\r\nResent-Bcc: later@example.org\r\n\r\nBcc: this line is text\r\n";
+    fixture.server.deliver_raw("INBOX", raw, unseen());
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let id = latest(&engine, MailboxRole::Inbox);
+    assert_eq!(
+        engine.query(Query::ForwardedMessage { id }).unwrap(),
+        Response::ForwardedMessage(fluxmail_proto::Bytes(
+            b"From: bob@example.org\r\nSubject: Original\r\n\r\nBcc: this line is text\r\n"
+                .to_vec()
+        ))
+    );
+    assert_eq!(
+        engine.query(Query::MessageSource { id }).unwrap(),
+        Response::MessageSource(fluxmail_proto::MessageSource {
+            id,
+            raw: fluxmail_proto::Bytes(raw.to_vec()),
+        })
+    );
+}
+
+#[test]
 fn a_message_forwarded_as_a_file_does_not_name_its_blind_recipients() {
     let (fixture, account, smtp) = setup();
     fixture.server.deliver_raw(
