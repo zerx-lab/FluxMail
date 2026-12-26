@@ -7,7 +7,9 @@ use std::rc::Rc;
 use nsh_base::{SliderValue, slider, theme};
 use nsh_core::prelude::*;
 
-use super::tokens::{DISABLED_OPACITY, SLIDER_RAIL, SLIDER_TRACK, THUMB_SIZE, control_height};
+use super::tokens::{
+    DISABLED_OPACITY, SLIDER_RAIL, SLIDER_TRACK, THUMB_SIZE, TRACK_OPACITY, control_height,
+};
 use crate::i18n::tr;
 
 /// A slider over `min..=max` in steps of `step`, labelled by the
@@ -92,7 +94,11 @@ impl IntoElement for SliderRow {
             .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
             .on_change(move |next: &SliderValue| on_change(next.end()))
             .track_style(move |s| s.h(track).justify_center())
-            .indicator_style(|s| s.h(SLIDER_RAIL).rounded_full().bg(move || theme().muted))
+            .indicator_style(|s| {
+                s.h(SLIDER_RAIL)
+                    .rounded_full()
+                    .bg(move || theme().muted_foreground.opacity(TRACK_OPACITY))
+            })
             .range_style(|s| s.rounded_full().bg(move || theme().primary))
             .thumb_style(|s| {
                 s.w(THUMB_SIZE)

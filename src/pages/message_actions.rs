@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use crate::{
     commands::TriageAction,
     i18n::tr,
-    pages::mail::labels::{LabelDialogs, TagRequest},
+    pages::mail::labels::LabelDialogs,
     store::{
         Message, Store,
         triage::{senders_of, threads_of},
@@ -19,8 +19,6 @@ use crate::{
 
 /// The messages an action acts on, read when the menu opens.
 pub(crate) type Targets = Rc<dyn Fn() -> Vec<MessageSummary>>;
-
-type SnoozeOption = (&'static str, fn() -> Option<i64>);
 
 /// The locale key naming `action` as it applies to `messages`; `None` while
 /// it does not (tracked). Junk and the review of strangers are the list's.
@@ -271,12 +269,12 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
         .child(ui::menu_item(
             Some(Icon::Plus),
             tr("mail.action.new_tag"),
-            move || {
-                let messages = targets();
-                dialogs.open_tag(TagRequest::Create);
-                store.set_pending_tag_messages(messages);
-            },
+            move || dialogs.open_new_tag(ids_of(&targets())),
         ))
+}
+
+fn ids_of(messages: &[MessageSummary]) -> Vec<MessageId> {
+    messages.iter().map(|message| message.id).collect()
 }
 
 fn tag_items(store: Store, targets: Targets) -> Vec<AnyElement> {
@@ -331,9 +329,7 @@ fn tag_items(store: Store, targets: Targets) -> Vec<AnyElement> {
     let dialogs = LabelDialogs::ensure();
     rows.push(
         ui::menu_item(Some(Icon::Plus), tr("mail.action.new_tag"), move || {
-            let messages = targets();
-            dialogs.open_tag(TagRequest::Create);
-            store.set_pending_tag_messages(messages);
+            dialogs.open_new_tag(ids_of(&targets()));
         })
         .into_element(),
     );
@@ -345,19 +341,21 @@ fn snooze_items(store: Store, targets: Targets) -> Vec<AnyElement> {
     let ids: Vec<MessageId> = list.iter().map(|message| message.id).collect();
     let snoozed = !list.is_empty() && list.iter().all(|message| message.snoozed_until.is_some());
     let mut rows: Vec<AnyElement> = Vec::new();
-    let options: [SnoozeOption; 3] = [
-        ("mail.action.later_today", ui::snooze_later_today),
-        ("mail.action.tomorrow_morning", ui::snooze_tomorrow_morning),
-        ("mail.action.next_week", ui::snooze_next_week),
+    let options = [
+        ("mail.action.later_today", ui::snooze_later_today()),
+        (
+            "mail.action.tomorrow_morning",
+            ui::snooze_tomorrow_morning(),
+        ),
+        ("mail.action.next_week", ui::snooze_next_week()),
     ];
-    for (label, when) in options {
+    for (label, until) in options {
+        let Some(until) = until else {
+            continue;
+        };
         let ids = ids.clone();
         rows.push(
             ui::menu_item(None, tr(label), move || {
-                let Some(until) = when() else {
-                    store.report("notifications.message_action", Message::MailOperation);
-                    return;
-                };
                 let ids = ids.clone();
                 store.run_operation(async move {
                     if let Err(error) = store.snooze(ids, Some(until)).await {

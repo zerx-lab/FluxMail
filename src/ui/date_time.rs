@@ -7,8 +7,8 @@ use std::rc::Rc;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use jiff::{Timestamp, civil};
 use nsh_base::{
-    CalendarEntry, CalendarItemKind, CalendarMonth, DateTime, HourCycle, Matcher, PickedDate,
-    TimeOfDay, TimePrecision, date_picker, theme,
+    CalendarEntry, CalendarItemKind, CalendarMonth, DateTime, HourCycle, Matcher, MenuPresentation,
+    PickedDate, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, TimeSegment, date_picker, theme,
 };
 use nsh_core::{
     element::{Style, StyleRefinement},
@@ -19,6 +19,7 @@ use super::{
     date::{local_zone, now, short_date, short_message_date},
     dialog::scrim,
     field::field_heading,
+    glass::{Host, material},
     icon::{Icon, IconSize, icon},
     menu::{docked, surface},
     motion::{INSTANT_MS, popup_away, popup_motion},
@@ -175,6 +176,7 @@ impl IntoElement for DateTimeField {
         let name = move || Some(SharedString::from(nsh_core::t!(label)));
         let picks_day = Rc::clone(&date_only);
         let precision = Rc::clone(&date_only);
+        let material = material(Host::Popup);
         let picker = date_picker()
             .value(move || DateTime::Single(value.get().and_then(local)))
             .on_change(move |picked: &PickedDate| {
@@ -226,9 +228,20 @@ impl IntoElement for DateTimeField {
                     .justify_center()
                     .text_color(move || theme().muted_foreground)
             })
+            // By itself a calendar docks on every touch screen; here it
+            // follows the menus, whose surface it has.
+            .presentation(|| {
+                if docked() {
+                    MenuPresentation::Sheet
+                } else {
+                    MenuPresentation::Popover
+                }
+            })
             .offset(px(4.0))
+            .popup_macos(move || material.popup_macos())
+            .popup_windows(move || material.popup_windows())
             .popup_style(move |s: StyleRefinement| {
-                let s = surface(s);
+                let s = surface(s, material);
                 popup_motion(if docked() { s.gap_2() } else { s.p_3().gap_2() }, reduced)
             })
             .backdrop_style(|s: StyleRefinement| s.bg(scrim))
@@ -255,6 +268,7 @@ impl IntoElement for DateTimeField {
                 "flex-row items-center h-8 px-2 rounded-md border border-input bg-card",
             )
             .segment_class("text-sm tabular-nums px-0.5 rounded-sm focus:bg-accent")
+            .render_segment(|entry: &TimeFieldSegmentEntry| time_segment(entry))
             .separator_class("text-sm text-muted-foreground")
             .trigger(trigger(value, placeholder, optional, date_only));
         view()
@@ -361,6 +375,19 @@ fn calendar_item(entry: &CalendarEntry) -> AnyElement {
     }
 }
 
+/// A segment of a time field: its number, or its half of the day in the
+/// app's language.
+pub(crate) fn time_segment(entry: &TimeFieldSegmentEntry) -> Text {
+    if entry.segment != TimeSegment::Period {
+        return text(entry.label.clone());
+    }
+    text(tr(if entry.value == 0 {
+        "time.am"
+    } else {
+        "time.pm"
+    }))
+}
+
 /// `seconds` as a wall-clock moment in the system's time zone, to the
 /// minute.
 fn local(seconds: i64) -> Option<NaiveDateTime> {
@@ -399,4 +426,69 @@ fn unix_seconds(at: NaiveDateTime) -> Option<i64> {
     .to_zoned_datetime(local_zone())
     .ok()
     .map(|at| at.timestamp().as_second())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nsh_core::{
+        Size,
+        platform::{Idiom, Os},
+    };
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    #[component]
+    fn FieldFixture() -> impl IntoElement {
+        let value = signal(None::<i64>);
+        view()
+            .p_4()
+            .child(view().w(px(240.0)).child(date_time_field(
+                "calendar.field.start",
+                value,
+                "calendar.pick_time",
+            )))
+    }
+
+    #[test]
+    fn a_wide_tablet_opens_the_calendar_at_its_field() {
+        const FIELD: &str = "text:Choose a date";
+        const PREVIOUS: &str = "label:Previous month";
+
+        let mut config = EngineConfig {
+            viewport: Size::new(px(834.0), px(1194.0)),
+            ..EngineConfig::new(
+                Root::of::<FieldFixture>().translations(crate::i18n::translations()),
+            )
+        };
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Pad;
+        config.environment.horizontal_size_class = Some(SizeClass::Regular);
+        config.environment.vertical_size_class = Some(SizeClass::Regular);
+        config.environment.safe_area.bottom = px(20.0);
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for(FIELD).unwrap();
+        app.press(FIELD).unwrap();
+        app.wait_for(PREVIOUS).unwrap();
+        app.wait_until(
+            "the calendar just under its field",
+            Duration::from_secs(5),
+            |screen| {
+                let bounds = |selector| {
+                    let layout = screen.layout(selector).ok().flatten();
+                    layout.map(|layout| layout.bounds)
+                };
+                bounds(FIELD)
+                    .zip(bounds(PREVIOUS))
+                    .is_some_and(|(field, previous)| {
+                        let gap = previous.top() - field.bottom();
+                        gap > px(0.0) && gap < px(80.0)
+                    })
+            },
+        )
+        .unwrap();
+    }
 }

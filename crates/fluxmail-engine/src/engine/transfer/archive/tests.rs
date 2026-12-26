@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
     ArchiveFormat, Auth, Command, Event, ExportReport, ImportReport, MailboxRole, MessageFlags,
-    MessageFormat, MessageId, Pop3Retention, Pop3Settings, Query, Response, ServerSettings,
+    MessageFormat, MessageId, Pop3Retention, Pop3Settings, Query, Response, Screening,
+    ServerSettings,
 };
 
 use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread, import, pending_kinds};
@@ -439,6 +440,101 @@ fn a_folder_larger_than_a_chunk_is_written_in_pieces_and_unstored_text_is_fetche
         .filter(|call| matches!(call, Call::FetchRaw(_)))
         .count();
     assert_eq!(fetched, 3);
+}
+
+#[test]
+fn an_export_has_the_messages_the_folder_does_not_list() {
+    let fx = server();
+    let subjects = ["Listed", "Snoozed", "Aside", "Held"];
+    for subject in subjects {
+        fx.server.deliver_raw(
+            "INBOX",
+            with_id(&format!("{subject}@x"), subject).as_bytes(),
+            unseen(),
+        );
+    }
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let [_, snoozed, aside, held] = subjects.map(|subject| rig.id_of(inbox, subject));
+    let mut storage = rig.fx.storage.clone();
+    storage.set_snoozed(&[snoozed], Some(i64::MAX)).unwrap();
+    storage.set_aside(&[aside], true).unwrap();
+    storage.set_screening(&[held], Screening::Held).unwrap();
+    assert_eq!(rig.messages(inbox).len(), 1);
+    rig.fx.files.put("out/.keep", b"");
+
+    let done = report(
+        rig.engine
+            .query(Query::ExportMailbox {
+                mailbox: inbox,
+                format: ArchiveFormat::Mbox,
+                path: "out/inbox.mbox".to_owned(),
+            })
+            .unwrap(),
+    );
+
+    assert_eq!((done.messages, done.skipped, done.unreadable), (4, 0, 0));
+    let file = rig.fx.files.file("out/inbox.mbox").unwrap();
+    let text = String::from_utf8_lossy(&file);
+    for subject in subjects {
+        assert!(text.contains(&format!("Subject: {subject}")), "{text}");
+    }
+}
+
+#[test]
+fn an_export_goes_on_past_a_message_the_server_refuses_and_counts_it() {
+    let fx = server();
+    for subject in ["One", "Two", "Three"] {
+        fx.server
+            .deliver_raw("INBOX", with_id(subject, subject).as_bytes(), unseen());
+    }
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    rig.fx.files.put("out/.keep", b"");
+    rig.fx
+        .server
+        .refuse(|call| matches!(call, Call::FetchRaw(2)));
+
+    let done = report(
+        rig.engine
+            .query(Query::ExportMailbox {
+                mailbox: inbox,
+                format: ArchiveFormat::Mbox,
+                path: "out/inbox.mbox".to_owned(),
+            })
+            .unwrap(),
+    );
+
+    assert_eq!((done.messages, done.skipped, done.unreadable), (2, 0, 1));
+    let file = rig.fx.files.file("out/inbox.mbox").unwrap();
+    let text = String::from_utf8_lossy(&file);
+    assert!(text.contains("Subject: One") && text.contains("Subject: Three"));
+    assert!(!text.contains("Subject: Two"), "{text}");
+}
+
+#[test]
+fn a_maildir_with_unix_lines_comes_in_with_the_lines_of_a_message() {
+    let rig = Rig::new(server());
+    let inbox = rig.mailbox("INBOX").id;
+    rig.fx.files.put(
+        "box/cur/1.M:2,S",
+        b"From: ada@example.org\nSubject: Unix\n\nHi\r\nthere\n",
+    );
+
+    rig.engine
+        .execute(Command::ImportMaildir {
+            mailbox: inbox,
+            path: "box".to_owned(),
+        })
+        .unwrap();
+
+    let id = rig.id_of(inbox, "Unix");
+    assert!(rig.stored(id).flags.seen);
+    let body = rig.fx.storage.message_body(id).unwrap().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "From: ada@example.org\r\nSubject: Unix\r\n\r\nHi\r\nthere\r\n"
+    );
 }
 
 #[test]

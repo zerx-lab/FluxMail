@@ -136,6 +136,20 @@ impl Selection {
         })
     }
 
+    /// The messages a command on the row of `message` is about: every picked
+    /// one when it is among them, else its own (tracked).
+    pub(super) fn with_row(
+        self,
+        list: MailList,
+        message: &Rc<MessageSummary>,
+    ) -> Vec<Rc<MessageSummary>> {
+        if self.active.get() && self.contains(message.id) {
+            self.messages(list)
+        } else {
+            vec![Rc::clone(message)]
+        }
+    }
+
     pub(super) fn check_mode(self) -> bool {
         self.explicit.get()
     }
@@ -614,15 +628,15 @@ pub(super) fn junk_label(
     }
 }
 
-/// The locale key naming `action` on one message; `None` while it does not
+/// The locale key naming `action` on `messages`; `None` while it does not
 /// apply (tracked).
 pub(super) fn label(
     store: Store,
     prefs: Preferences,
-    message: &Rc<MessageSummary>,
+    messages: &[Rc<MessageSummary>],
     action: Action,
 ) -> Option<&'static str> {
-    let actions = actions_for(store, prefs, vec![Rc::clone(message)]);
+    let actions = actions_for(store, prefs, messages.to_vec());
     let plan = actions.plan(action);
     match action {
         Action::Archive if actions.archive_setup().is_some() => Some("mail.reader.archive"),
@@ -672,10 +686,10 @@ pub(super) fn act_then(
     done: impl FnOnce(bool) + 'static,
 ) -> bool {
     if let ([message], Action::Delete) = (messages.as_slice(), action)
-        && row_deletion(store, list, message.id).is_some_and(|(_, plan)| plan.permanent > 0)
+        && row_deletion(store, list, &[message.id]).is_some_and(|(_, plan)| plan.permanent > 0)
     {
         // From Trash it is for good, and asks first.
-        delete_row(store, list, pane, message.id);
+        delete_rows(store, list, pane, vec![message.id]);
         return false;
     }
     if matches!(action, Action::Archive) {
@@ -744,30 +758,44 @@ pub(super) fn act_then(
     true
 }
 
-/// The menu commands that change one row's message where it lies or put it
-/// away: read, starred, archived, junk.
+/// The menu commands that change `messages`, a row's own or all that are
+/// picked with it, where they lie or put them away: read, starred, archived,
+/// junk.
 pub(super) fn row_menu(
     store: Store,
     list: MailList,
     prefs: Preferences,
     pane: Owner,
-    message: Memo<Option<Rc<MessageSummary>>>,
+    messages: impl Fn() -> Vec<Rc<MessageSummary>> + Copy + 'static,
 ) -> impl IntoElement {
     // The menu places its items only while open: what applies is known then.
     dynamic(move || {
-        let message = untracked(|| message.get())?;
-        let junk = untracked(|| junk_label(store, prefs, vec![Rc::clone(&message)]))
+        let messages = untracked(messages);
+        if messages.is_empty() {
+            return None;
+        }
+        let picked = untracked(|| {
+            list.batch.active.get() && messages.iter().all(|row| list.batch.contains(row.id))
+        });
+        let junk = untracked(|| junk_label(store, prefs, messages.clone()))
             != Some("mail.reader.not_junk");
         let item = |glyph, action| {
-            let message = Rc::clone(&message);
-            untracked(|| label(store, prefs, &message, action)).map(|name| {
+            let messages = messages.clone();
+            untracked(|| label(store, prefs, &messages, action)).map(|name| {
                 ui::menu_item(Some(glyph), tr(name), move || {
-                    act(store, list, prefs, pane, vec![Rc::clone(&message)], action);
+                    // As after a command of the bar, picking ends once it
+                    // went through for all of them.
+                    let done = move |all| {
+                        if all && picked && pane.is_live() {
+                            list.batch.clear();
+                        }
+                    };
+                    act_then(store, list, prefs, pane, messages.clone(), action, done);
                 })
             })
         };
-        let seen = message.flags.seen;
-        let starred = message.flags.flagged;
+        let seen = messages.iter().all(|message| message.flags.seen);
+        let starred = messages.iter().all(|message| message.flags.flagged);
         Some(
             view()
                 .child(ui::menu_separator())
@@ -793,56 +821,89 @@ pub(super) fn row_menu(
     })
 }
 
-/// The plan to delete the listed message `id` as the delete button deletes a
-/// selection, made from its row as shown now so it follows the message's
-/// folder. Also gives the folder the message leaves.
-fn row_deletion(store: Store, list: MailList, id: MessageId) -> Option<(MailboxId, Plan)> {
-    let message = list
-        .visible
-        .with(|rows| rows.iter().find(|row| row.id == id).cloned())?;
-    let from = message.mailbox;
-    Actions {
-        messages: vec![message],
+/// The plan to delete the listed messages `ids` as the delete button deletes
+/// a selection, made from their rows as shown now so it follows their
+/// folders; `None` once one is not listed.
+fn row_deletion(store: Store, list: MailList, ids: &[MessageId]) -> Option<(Actions, Plan)> {
+    let messages: Vec<_> = list.visible.with(|rows| {
+        rows.iter()
+            .filter(|row| ids.contains(&row.id))
+            .cloned()
+            .collect()
+    });
+    if messages.len() != ids.len() {
+        return None;
+    }
+    let actions = Actions {
+        messages,
         mailboxes: store.mailboxes(),
         accounts: store.accounts(),
         archives: BTreeMap::new(),
-    }
-    .plan(Action::Delete)
-    .map(|plan| (from, plan))
+    };
+    let plan = actions.plan(Action::Delete)?;
+    Some((actions, plan))
 }
 
-/// The row context menu's delete for the message `id`: into its account's
-/// Trash, with Undo as in the reader, or, once confirmed, for good from
-/// Trash. `pane` is the list's owner, which a confirmed deletion needs alive.
+/// Asks before `plan` deletes messages for good.
+async fn confirm_deletion(plan: &Plan) -> Result<bool, Message> {
+    let trashed: usize = plan
+        .commands
+        .iter()
+        .map(|command| match command {
+            Command::MoveMessages { messages, .. } => messages.len(),
+            _ => 0,
+        })
+        .sum();
+    let (title, consequence) = if trashed > 0 {
+        (
+            nsh_core::t!(
+                "mail.batch.delete_mixed_title",
+                count = plan.permanent,
+                total = plan.permanent.saturating_add(trashed)
+            ),
+            "mail.batch.delete_mixed_consequence",
+        )
+    } else if plan.permanent == 1 {
+        (
+            nsh_core::t!("mail.reader.delete_prompt"),
+            "mail.reader.delete_consequence",
+        )
+    } else {
+        (
+            nsh_core::t!("mail.batch.delete_title", count = plan.permanent),
+            "mail.batch.delete_consequence",
+        )
+    };
+    ui::confirm_destructive(title, consequence, "mail.reader.delete").await
+}
+
+/// The row context menu's delete for `messages`: into their accounts' Trash,
+/// with one Undo, or, once confirmed, for good from Trash. `pane` is the
+/// list's owner, which a confirmed deletion needs alive.
 pub(super) fn delete_menu_item(
     store: Store,
     list: MailList,
     pane: Owner,
-    id: impl Fn() -> Option<MessageId> + Copy + 'static,
+    messages: impl Fn() -> Vec<Rc<MessageSummary>> + Copy + 'static,
 ) -> impl IntoElement {
+    let ids = move || -> Vec<MessageId> { messages().iter().map(|message| message.id).collect() };
     // The menu places its items only while open: the plan is made then.
     dynamic(move || {
         untracked(|| {
-            let permanent = computed(move || {
-                id().and_then(|id| row_deletion(store, list, id))
-                    .map(|(_, plan)| plan.permanent > 0)
+            let name = computed(move || {
+                let (actions, plan) = row_deletion(store, list, &ids())?;
+                Some(match (plan.permanent, actions.messages.len()) {
+                    (0, _) => "mail.reader.trash",
+                    (_, 1) => "mail.reader.delete",
+                    _ => "mail.batch.delete",
+                })
             });
             let item = ui::danger_menu_item(
                 Some(Icon::Trash),
-                move || {
-                    nsh_core::t!(if permanent.get() == Some(true) {
-                        "mail.reader.delete"
-                    } else {
-                        "mail.reader.trash"
-                    })
-                },
-                move || {
-                    if let Some(id) = id() {
-                        delete_row(store, list, pane, id);
-                    }
-                },
+                move || nsh_core::t!(name.get().unwrap_or("mail.reader.trash")),
+                move || delete_rows(store, list, pane, untracked(ids)),
             )
-            .disabled(move || permanent.get().is_none());
+            .disabled(move || name.get().is_none() || list.batch.busy.get());
             Some(
                 view()
                     .child(ui::menu_separator())
@@ -853,50 +914,42 @@ pub(super) fn delete_menu_item(
     })
 }
 
-fn delete_row(store: Store, list: MailList, pane: Owner, id: MessageId) {
-    let Some((from, plan)) = row_deletion(store, list, id) else {
-        store.report("notifications.message_action", Message::MailOperation);
+fn delete_rows(store: Store, list: MailList, pane: Owner, ids: Vec<MessageId>) {
+    const FAILED: &str = "notifications.message_action";
+    let Some((actions, plan)) = untracked(|| row_deletion(store, list, &ids)) else {
+        store.report(FAILED, Message::MailOperation);
         return;
     };
-    let receipt = match plan.commands.as_slice() {
-        [Command::MoveMessages { to, .. }] => Some(MoveReceipt {
-            moves: vec![Moved {
-                message: id,
-                from,
-                to: *to,
-                junk_keywords: None,
-            }],
-            kind: MoveKind::Trash,
-        }),
-        _ => None,
-    };
+    let receipt = actions.receipt(Action::Delete, &plan);
     store.run_operation(async move {
-        let result = async {
-            if plan.permanent > 0 {
-                let confirmed = ui::confirm_destructive(
-                    nsh_core::t!("mail.reader.delete_prompt"),
-                    "mail.reader.delete_consequence",
-                    "mail.reader.delete",
-                )
-                .await?;
-                if !confirmed || !pane.is_live() {
-                    return Ok(());
-                }
-                // The message can leave Trash while the alert is open.
-                if row_deletion(store, list, id).is_none_or(|(_, current)| current != plan) {
-                    return Err(Message::MailOperation);
+        if plan.permanent > 0 {
+            match confirm_deletion(&plan).await {
+                Ok(true) if pane.is_live() => {}
+                Ok(_) => return,
+                Err(error) => {
+                    store.report(FAILED, error);
+                    return;
                 }
             }
-            store.run_mail_batch(&plan.commands).await.1?;
-            match receipt {
-                Some(receipt) => store.notifications().moved(receipt),
-                None => store.notifications().forget_move(id),
+            // The messages can leave Trash while the alert is open.
+            if untracked(|| row_deletion(store, list, &ids))
+                .is_none_or(|(_, current)| current != plan)
+            {
+                store.report(FAILED, Message::MailOperation);
+                return;
             }
-            Ok(())
         }
-        .await;
-        if let Err(error) = result {
-            store.report("notifications.message_action", error);
+        let ran = store.run_each(plan.commands).await;
+        for id in ran.deleted {
+            store.notifications().forget_move(id);
+        }
+        if let Some(receipt) =
+            receipt.and_then(|receipt| receipt.keeping(|id| ran.moved.contains(&id)))
+        {
+            store.notifications().moved(receipt);
+        }
+        if let Some(failure) = ran.failure {
+            store.report_unhandled(ids.len(), failure);
         }
     });
 }
@@ -1000,6 +1053,18 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
     });
     let count = computed(move || actions.with(|actions| actions.messages.len()));
     let visible_count = computed(move || list.visible.with(Vec::len));
+    // Picking ends when every picked row has left the list, whatever took
+    // them: the commands are the open message's again.
+    effect(move || {
+        if selection.active.get()
+            && !selection.busy.get()
+            && count.get() == 0
+            && !selection.ids.with(HashSet::is_empty)
+            && list.with_page(|page| page.is_some())
+        {
+            selection.clear();
+        }
+    });
     let picker = selection.picker;
     let set_all = move || {
         if selection.busy.get_untracked() || visible_count.get_untracked() == 0 {
@@ -1030,33 +1095,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
         store.run_operation(async move {
             let result = async {
                 if plan.permanent > 0 {
-                    let trashed: usize = plan
-                        .commands
-                        .iter()
-                        .map(|command| match command {
-                            Command::MoveMessages { messages, .. } => messages.len(),
-                            _ => 0,
-                        })
-                        .sum();
-                    let (title, consequence) = if trashed > 0 {
-                        (
-                            nsh_core::t!(
-                                "mail.batch.delete_mixed_title",
-                                count = plan.permanent,
-                                total = plan.permanent.saturating_add(trashed)
-                            ),
-                            "mail.batch.delete_mixed_consequence",
-                        )
-                    } else {
-                        let title = if plan.permanent == 1 {
-                            nsh_core::t!("mail.reader.delete_prompt")
-                        } else {
-                            nsh_core::t!("mail.batch.delete_title", count = plan.permanent)
-                        };
-                        (title, "mail.batch.delete_consequence")
-                    };
-                    let confirmed =
-                        ui::confirm_destructive(title, consequence, "mail.reader.delete").await?;
+                    let confirmed = confirm_deletion(&plan).await?;
                     if !confirmed || !outcome.is_live() || !selection.active.get_untracked() {
                         return Ok(false);
                     }

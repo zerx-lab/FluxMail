@@ -273,6 +273,7 @@ fn a_message_to_bcc_alone_whose_answers_were_lost_is_never_called_taken_back() {
             .iter()
             .all(|copy| copy.state == BlindCopyState::Unconfirmed)
     );
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::Unconfirmed);
     engine.execute(Command::CancelOutgoing { id }).unwrap();
     assert!(outbox(&engine).is_empty());
     assert!(!canceled(&events));

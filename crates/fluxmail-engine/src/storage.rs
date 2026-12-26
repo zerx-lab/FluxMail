@@ -506,6 +506,24 @@ pub trait Storage: Send {
         copied: &HashSet<Uid>,
     ) -> Result<Inserted, StorageError>;
 
+    /// [`insert_messages`](Self::insert_messages) for messages from a file
+    /// or another account: with each its text
+    /// ([`set_message_text`](Self::set_message_text)) and, with `queue`, the
+    /// operation that sends them to the server. All of it is stored or, on
+    /// an error or a crash, nothing: a message that waits for its server
+    /// always has its operation.
+    ///
+    /// The messages are [pending](NewMessage::pending) or go to a local
+    /// mailbox without a `remote_id`, so none is skipped; `texts` has one
+    /// for each.
+    fn import_messages(
+        &mut self,
+        mailbox: MailboxId,
+        messages: Vec<NewMessage>,
+        texts: Vec<MessageText>,
+        queue: Option<QueueImport>,
+    ) -> Result<Inserted, StorageError>;
+
     /// Sets each message's flags and returns the messages that exist as
     /// stored, in the order given. Ids that do not exist are skipped.
     ///
@@ -571,6 +589,21 @@ pub trait Storage: Send {
         ids: &[MessageId],
         until: Option<i64>,
     ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Ends the snooze of those messages that are snoozed and records `at`
+    /// (seconds since the Unix epoch) as their
+    /// [`returned_at`](MessageSummary::returned_at); the others stay as they
+    /// are. Returns the messages that exist as stored, in the order given.
+    fn end_snoozes(
+        &mut self,
+        ids: &[MessageId],
+        at: i64,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Records that the messages reached their mailbox at `at` (seconds since
+    /// the Unix epoch; `None`: not known), as [`NewMessage::saved`] does for a
+    /// new one. Ids that do not exist are skipped.
+    fn set_saved(&mut self, ids: &[MessageId], at: Option<i64>) -> Result<(), StorageError>;
 
     /// The messages whose snooze ends at `now` or before, by the time it
     /// ends, then by id.
@@ -825,7 +858,7 @@ pub trait Storage: Send {
     /// (see [`Relocation`]), and settles them: they are no longer pending.
     /// A message whose new place another message holds (sync found the
     /// moved copy first) is deleted and listed in [`Relocated::dropped`];
-    /// the other one gets its marks.
+    /// the other one gets its marks and the later of their save dates.
     /// Ids that do not exist are skipped.
     fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError>;
 
@@ -1113,6 +1146,17 @@ pub trait Storage: Send {
         tokens: &[String],
     ) -> Result<bool, StorageError>;
 
+    /// Puts back how the message of `account` was learned before its last
+    /// training: the counts that one added leave, those of `earlier` join.
+    /// With `None` the message was never learned. `Ok(false)` when it is not
+    /// learned now, and nothing changes.
+    fn restore_junk_training(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        earlier: Option<&JunkTraining>,
+    ) -> Result<bool, StorageError>;
+
     // POP3
 
     /// The UIDLs the account has downloaded so far, whether the messages
@@ -1309,9 +1353,10 @@ pub trait Storage: Send {
 
     /// Narrows the envelope of the entry to `recipients`, the ones a message
     /// sent in several transactions has not reached yet, so that a retry
-    /// does not send it to the others twice. Returns the entry; `Ok(None)`
-    /// when there is none with `id`. The recipients listed in the outbox
-    /// item are kept as they were.
+    /// does not send it to the others twice. An entry it narrows has
+    /// [`reached`](OutboxEntry::reached) someone from then on. Returns the
+    /// entry; `Ok(None)` when there is none with `id`. The recipients listed
+    /// in the outbox item are kept as they were.
     fn set_outbox_recipients(
         &mut self,
         id: OutboxId,
@@ -1888,8 +1933,23 @@ pub struct InvitationRecord {
     pub sequence: u32,
     /// The organizer withdrew the event at `sequence`.
     pub cancelled: bool,
-    /// The organizer's address.
+    /// The organizer's address; the sender's where the event names no
+    /// organizer. `None` when only answers to the event were seen, and in
+    /// records from before it was kept for every event.
     pub organizer: Option<String>,
+    /// The address that may change the event for the organizer, as the first
+    /// message of the event named it (`SENT-BY`).
+    pub sent_by: Option<String>,
+    /// The address the event first came from, when that is not the
+    /// organizer's but its message showed that it acts for the organizer, as
+    /// a calendar service does: it may change the event too. Empty when the
+    /// message showed no such thing; `None` when only answers to the event
+    /// were seen, and in records from before it was kept, whose event only
+    /// the organizer and `sent_by` change.
+    pub sender: Option<String>,
+    /// The `DTSTAMP` of the version of the event at `sequence`; `None` when
+    /// it had none or no version was seen.
+    pub stamp: Option<i64>,
     /// How the person answered the version at `sequence`.
     pub response: Option<InvitationResponse>,
     /// Who is invited and what they answered, from the invitations and
@@ -2068,9 +2128,6 @@ pub struct StoredMailbox {
     /// Where the mailbox's delta sync stands (JMAP, Graph): the server's
     /// state string; `None` before the first sync.
     pub sync_state: Option<String>,
-    /// The server holds messages older than the oldest stored one, as the
-    /// engine last recorded.
-    pub has_older: bool,
     /// Every message the server had from this uid up to the status's next
     /// uid was read (IMAP). Messages stored below it were found one by one,
     /// by a search or for a conversation, and say nothing of those between
@@ -2115,6 +2172,10 @@ pub struct NewMessage {
     /// by [`saved_since`](fluxmail_proto::SearchCriteria::saved_since) then
     /// goes by `date`.
     pub saved: Option<i64>,
+    /// When the account's server received the message (IMAP `INTERNALDATE`),
+    /// seconds since the Unix epoch; `None` when it does not say. Unlike
+    /// `saved` it stays the same wherever the message is moved.
+    pub arrived: Option<i64>,
     pub flags: MessageFlags,
     /// Keywords other than the system flags; stored sorted, without
     /// duplicates.
@@ -2225,6 +2286,10 @@ pub struct MessageLocation {
     pub edits: FlagEdits,
     /// Whether attachments are already known.
     pub has_attachments: Option<bool>,
+    /// When the message reached its mailbox, as [`NewMessage::saved`].
+    pub saved: Option<i64>,
+    /// When the server received it, as [`NewMessage::arrived`].
+    pub arrived: Option<i64>,
 }
 
 /// Where [`Storage::relocate_messages`] puts a message.
@@ -2331,6 +2396,19 @@ pub enum OpKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpId(pub i64);
 
+/// An operation to queue, see [`QueuedOp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOp {
+    pub account: AccountId,
+    pub kind: OpKind,
+    pub payload: Vec<u8>,
+    pub queued_at: i64,
+}
+
+/// Makes the operation that sends imported messages to their server, given
+/// the ids they were stored under; see [`Storage::import_messages`].
+pub type QueueImport = Box<dyn FnOnce(&[MessageId]) -> Result<NewOp, StorageError> + Send>;
+
 /// An operation waiting to reach an account's server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedOp {
@@ -2429,6 +2507,10 @@ pub struct OutboxEntry {
     /// was never learned. Someone may have it, whatever becomes of the later
     /// attempts, so it can no longer be called taken back.
     pub uncertain: bool,
+    /// The server has taken the message for some of its recipients, and the
+    /// envelope names only the others
+    /// ([`set_outbox_recipients`](Storage::set_outbox_recipients)).
+    pub reached: bool,
 }
 
 /// The text one recipient gets instead of the entry's message, to queue with
@@ -2470,10 +2552,25 @@ pub enum CopyState {
 }
 
 /// Whether the server has taken an entry's message for anyone. A copy that
-/// arrived counts before the phase says so: the two are separate writes.
-pub fn accepted(kind: OutboxKind, phase: &OutboxPhase, copies: &[HiddenCopy]) -> bool {
+/// arrived counts before the phase says so: the two are separate writes. So
+/// does an entry that [`reached`](OutboxEntry::reached) some recipients.
+pub fn accepted(
+    kind: OutboxKind,
+    phase: &OutboxPhase,
+    copies: &[HiddenCopy],
+    reached: bool,
+) -> bool {
     kind == OutboxKind::Send
-        && (phase.accepted() || copies.iter().any(|copy| copy.state == CopyState::Delivered))
+        && (reached
+            || phase.accepted()
+            || copies.iter().any(|copy| copy.state == CopyState::Delivered))
+}
+
+/// Whether an entry that [`reached`](OutboxEntry::reached) some recipients
+/// still has others to go: once the phase says the server took the message,
+/// none are left.
+pub fn partial(phase: &OutboxPhase, reached: bool) -> bool {
+    reached && !phase.accepted()
 }
 
 /// What clients see of an entry's copies: those still to arrive.
@@ -2490,7 +2587,7 @@ pub fn undelivered(copies: &[HiddenCopy], state: &OutboxState) -> Vec<BlindCopy>
                 CopyState::Refused(failure) => BlindCopyState::Refused(failure.clone()),
             };
             Some(BlindCopy {
-                address: copy.recipient.clone(),
+                address: crate::compose::shown_address(&copy.recipient).into_owned(),
                 state,
             })
         })
@@ -2542,8 +2639,10 @@ pub enum OutboxPhase {
     /// The message stays on the device until `until`.
     LocalHold {
         until: i64,
-        /// How many times in a row the server limited the rate when the
-        /// message was to leave; 0 for a hold that has another reason.
+        /// How many times in a row the server put the message off (a rate
+        /// limit or a refusal for now); 0 for a hold that has another
+        /// reason. Before the time of a scheduled send, the server is then
+        /// asked again at `until` to hold the message.
         #[serde(default)]
         limited: u32,
     },
@@ -2597,6 +2696,7 @@ impl OutboxPhase {
             None => (
                 Some(SendUndo {
                     until,
+                    on_server,
                     cancellation_requested,
                 }),
                 None,

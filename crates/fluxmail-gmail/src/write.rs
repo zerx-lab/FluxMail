@@ -586,7 +586,7 @@ pub(crate) fn append_replacing(
 /// the API takes no other instant. Other folders get `messages.import`, with
 /// Gmail's spam filter told to leave the message where it was put. Sent gets
 /// `messages.insert`, which is what applies the SENT label to a message from
-/// this account.
+/// this account; one from somebody else is refused before it is uploaded.
 pub(crate) fn append(
     http: &Http,
     folder: &str,
@@ -621,6 +621,10 @@ pub(crate) fn append(
     } else {
         format!("/messages/import?internalDateSource={source}&neverMarkSpam=true")
     };
+    if folder == SENT && is_foreign(http, raw)? {
+        return Err(protocol("Gmail keeps only this account's mail in Sent"));
+    }
+    let new = folder == SENT && is_new(http, raw);
     let message: MessageId = upload(
         http,
         Method::POST,
@@ -631,11 +635,66 @@ pub(crate) fn append(
     .ok_or_else(|| protocol("Gmail message upload endpoint was not found"))?;
     // Gmail applies SENT itself when an inserted message is from this account.
     if folder == SENT && !message.label_ids.iter().any(|id| id == SENT) {
-        return Err(protocol(
-            "Gmail stored the message but did not place it in Sent",
-        ));
+        if new
+            && let Err(error) = http.delete_optional(&format!("/messages/{}", segment(&message.id)))
+        {
+            log::warn!("Gmail: a message refused by Sent stays in All Mail: {error}");
+        }
+        return Err(protocol("Gmail did not place the message in Sent"));
     }
     Ok(message.id)
+}
+
+/// Whether `raw` is known to be from none of the account's send-as addresses.
+/// Without a `From`, or when Gmail does not tell the addresses, that stays
+/// open, and what Gmail makes of the message decides.
+fn is_foreign(http: &Http, raw: &[u8]) -> Result<bool, RemoteError> {
+    let Some(message) = MessageParser::new().parse_headers(raw) else {
+        return Ok(false);
+    };
+    let senders: Vec<&str> = message
+        .from()
+        .into_iter()
+        .flat_map(|from| from.mailboxes())
+        .filter_map(|sender| sender.address())
+        .collect();
+    if senders.is_empty() {
+        return Ok(false);
+    }
+    let own = match crate::server_identities(http) {
+        Ok(own) => own,
+        Err(error) if error.is_refusal() => return Ok(false),
+        Err(error) => return Err(nothing_sent(error)),
+    };
+    Ok(!senders.iter().any(|sender| {
+        own.iter()
+            .any(|own| may_be_same_sender(sender, own.address.as_str()))
+    }))
+}
+
+/// Whether Gmail may take both addresses for one sender. Dots and a `+tag`
+/// do not count, whatever the domain: a message let through by mistake is
+/// still cleaned up, one refused by mistake is not stored at all.
+fn may_be_same_sender(left: &str, right: &str) -> bool {
+    fn plain(address: &str) -> Option<String> {
+        let (local, domain) = address.rsplit_once('@')?;
+        let name = local.split_once('+').map_or(local, |(name, _)| name);
+        Some(format!("{}@{domain}", name.replace('.', "")))
+    }
+    match (plain(left), plain(right)) {
+        (Some(left), Some(right)) => crate::same_mailbox(&left, &right),
+        _ => false,
+    }
+}
+
+/// Whether the account is known not to have `raw` yet. Gmail does not store a
+/// message twice: it answers with the one it has, which is not ours to delete.
+fn is_new(http: &Http, raw: &[u8]) -> bool {
+    MessageParser::new()
+        .parse_headers(raw)
+        .and_then(|message| message.message_id().map(str::to_owned))
+        .filter(|id| !id.contains(char::is_whitespace))
+        .is_some_and(|id| matches!(sync::has_message(http, &id), Ok(false)))
 }
 
 // Only bare addresses that can be written verbatim into a new header are accepted.
@@ -1437,20 +1496,101 @@ mod tests {
 
     #[test]
     fn a_copy_for_sent_is_inserted_so_that_gmail_labels_it_sent() {
-        let (http, server) = serve_wire(vec![media(
-            "POST",
-            "/messages?internalDateSource=receivedTime",
-            json!({"labelIds":[]}),
-            RAW,
-            200,
-            json!({"id":"s1","labelIds":["SENT"]}),
-        )]);
+        let (http, server) = serve_wire(vec![
+            send_as("me@example.org"),
+            media(
+                "POST",
+                "/messages?internalDateSource=receivedTime",
+                json!({"labelIds":[]}),
+                RAW,
+                200,
+                json!({"id":"s1","labelIds":["SENT"]}),
+            ),
+        ]);
         let seen = MessageFlags {
             seen: true,
             ..MessageFlags::default()
         };
         assert_eq!(append(&http, SENT, RAW, seen, None).unwrap(), "s1");
         server.join().unwrap();
+    }
+
+    /// The request for the account's send-as addresses, of which it has one.
+    fn send_as(address: &str) -> Wire {
+        json_wire(
+            "GET",
+            "/settings/sendAs",
+            200,
+            json!({"sendAs":[{"sendAsEmail":address}]}),
+        )
+    }
+
+    #[test]
+    fn a_message_from_somebody_else_is_refused_for_sent_before_it_is_uploaded() {
+        const FOREIGN: &[u8] = b"From: ann@example.org\r\nSubject: hi\r\n\r\nbody\r\n";
+        // Nothing but the addresses is asked for.
+        let (http, server) = serve_wire(vec![send_as("me@example.org")]);
+        let error = append(
+            &http,
+            SENT,
+            FOREIGN,
+            MessageFlags::default(),
+            Some(1_700_000_000),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn spellings_gmail_delivers_to_one_mailbox_are_one_sender() {
+        assert!(may_be_same_sender(
+            "A.da+list@googlemail.com",
+            "ada@gmail.com"
+        ));
+        assert!(!may_be_same_sender("ann@gmail.com", "ada@gmail.com"));
+        assert!(!may_be_same_sender("ada@example.org", "ada@gmail.com"));
+    }
+
+    #[test]
+    fn a_message_sent_does_not_take_is_deleted_unless_gmail_had_it_before() {
+        const FOREIGN: &[u8] =
+            b"From: ann@example.org\r\nMessage-ID: <f1@example.org>\r\nSubject: hi\r\n\r\nbody\r\n";
+        for (known, deletion) in [
+            (json!({}), Some(204)),
+            (json!({}), Some(503)),
+            (json!({"messages":[{"id":"f1","threadId":"t1"}]}), None),
+        ] {
+            let mut steps = vec![
+                // Gmail may still not take an address it lists for its own.
+                send_as("ann@example.org"),
+                json_wire(
+                    "GET",
+                    "/messages?includeSpamTrash=true&q=rfc822msgid%3Af1%40example.org&maxResults=1",
+                    200,
+                    known,
+                ),
+                media(
+                    "POST",
+                    "/messages?internalDateSource=dateHeader",
+                    json!({"labelIds":[]}),
+                    FOREIGN,
+                    200,
+                    json!({"id":"f1","labelIds":[]}),
+                ),
+            ];
+            steps.extend(
+                deletion.map(|status| json_wire("DELETE", "/messages/f1", status, json!({}))),
+            );
+            let (http, server) = serve_wire(steps);
+            let seen = MessageFlags {
+                seen: true,
+                ..MessageFlags::default()
+            };
+            let error = append(&http, SENT, FOREIGN, seen, Some(1_700_000_000)).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+            server.join().unwrap();
+        }
     }
 
     #[test]

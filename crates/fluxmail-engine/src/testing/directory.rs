@@ -3,13 +3,14 @@
 //! asked is shown back.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fluxmail_proto::Directory;
 
 use super::engine::{
     CertificateFetcher, DirectoryAuth, DirectoryConnector, DirectoryQuery, DirectoryRecord,
-    RemoteError, RemoteErrorKind,
+    HttpAnswer, RemoteError, RemoteErrorKind,
 };
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -126,7 +127,8 @@ pub(crate) struct FakeCertificates(Arc<Mutex<CertificateData>>);
 
 #[derive(Default)]
 struct CertificateData {
-    answers: HashMap<String, Vec<u8>>,
+    answers: HashMap<String, HttpAnswer>,
+    held: Option<(Sender<()>, Receiver<()>)>,
     requests: Vec<String>,
     posted: Vec<(String, Vec<u8>)>,
 }
@@ -134,9 +136,43 @@ struct CertificateData {
 impl FakeCertificates {
     /// Makes `url` answer `body`.
     pub(crate) fn serve(&self, url: &str, body: &[u8]) {
-        locked(&self.0)
-            .answers
-            .insert(url.to_owned(), body.to_vec());
+        self.redirect(url, url, body);
+    }
+
+    /// Makes `url` lead to `landed`, which answers `body`.
+    pub(crate) fn redirect(&self, url: &str, landed: &str, body: &[u8]) {
+        self.answer(url, landed, 200, body);
+    }
+
+    /// Makes `url` answer the HTTP error `status`.
+    pub(crate) fn refuse(&self, url: &str, status: u16) {
+        self.answer(url, url, status, b"");
+    }
+
+    /// Cuts `url` off again.
+    pub(crate) fn cut(&self, url: &str) {
+        locked(&self.0).answers.remove(url);
+    }
+
+    /// Makes the next GET say that it began, then wait for a word (or for
+    /// the sender to go away) before it is answered.
+    pub(crate) fn hold_next_get(&self) -> (Receiver<()>, Sender<()>) {
+        let (begins, began) = channel();
+        let (release, released) = channel();
+        locked(&self.0).held = Some((begins, released));
+        (began, release)
+    }
+
+    /// Makes `url` lead to `landed`, which answers `status` with `body`.
+    pub(crate) fn answer(&self, url: &str, landed: &str, status: u16, body: &[u8]) {
+        locked(&self.0).answers.insert(
+            url.to_owned(),
+            HttpAnswer {
+                url: landed.to_owned(),
+                status,
+                body: body.to_vec(),
+            },
+        );
     }
 
     /// The requests the engine made, as `GET url` and `POST url type`.
@@ -151,10 +187,17 @@ impl FakeCertificates {
 }
 
 impl CertificateFetcher for FakeCertificates {
-    fn get(&self, url: &str) -> Result<Vec<u8>, RemoteError> {
-        let mut data = locked(&self.0);
-        data.requests.push(format!("GET {url}"));
-        data.answers.get(url).cloned().ok_or_else(|| {
+    fn fetch(&self, url: &str) -> Result<HttpAnswer, RemoteError> {
+        let held = {
+            let mut data = locked(&self.0);
+            data.requests.push(format!("GET {url}"));
+            data.held.take()
+        };
+        if let Some((begins, released)) = held {
+            begins.send(()).ok();
+            released.recv().ok();
+        }
+        locked(&self.0).answers.get(url).cloned().ok_or_else(|| {
             RemoteError::new(RemoteErrorKind::Unreachable, format!("nothing at {url}"))
         })
     }
@@ -163,8 +206,9 @@ impl CertificateFetcher for FakeCertificates {
         let mut data = locked(&self.0);
         data.requests.push(format!("POST {url} {content_type}"));
         data.posted.push((url.to_owned(), body.to_vec()));
-        data.answers.get(url).cloned().ok_or_else(|| {
+        let answer = data.answers.get(url).cloned().ok_or_else(|| {
             RemoteError::new(RemoteErrorKind::Unreachable, format!("nothing at {url}"))
-        })
+        })?;
+        answer.into_body()
     }
 }

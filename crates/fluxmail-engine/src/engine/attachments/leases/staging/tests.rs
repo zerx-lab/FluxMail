@@ -169,6 +169,17 @@ fn invalid_chunks_and_early_finish_permanently_abort_the_upload() {
 }
 
 #[test]
+fn staged_files_lie_in_the_folder_the_host_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let leases = Leases::new(Some(folder.path().to_owned()));
+    let token = leases.stage(b"kept").unwrap();
+    assert!(leases.probe(&token).is_ok());
+    let gone = Leases::new(Some(folder.path().join("missing")));
+    assert!(matches!(gone.stage(b"kept"), Err(Error::Storage(_))));
+    assert!(matches!(gone.begin_stage(1), Err(Error::Storage(_))));
+}
+
+#[test]
 fn failed_file_write_revokes_the_token() {
     let leases = Leases::default();
     let token = leases.begin_stage(1).unwrap();

@@ -50,6 +50,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # re-encoded as PNG. Pure Rust decoders only; SVG text needs fonts and is not drawn.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 resvg = { version = "0.48", default-features = false }
+# fluxmail-engine: read an SVG's style sheets and paints as resvg does, to copy it for resvg.
+simplecss = "0.2"
+svgtypes = "0.16"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
 webpki-roots = "1"
@@ -61,6 +64,7 @@ mail-builder = { version = "2", default-features = false }
 chardetng = "1"
 # fluxmail-engine: HTML sanitizing of message bodies (pure Rust, html5ever based, builds for every target).
 ammonia = "4"
+cssparser = "0.38"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
@@ -74,6 +78,7 @@ md4 = "0.10"
 getrandom = "0.3"
 sha2 = "0.10"
 percent-encoding = "2.3"
+url = "2.5"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 psl = "2"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "alloc", "std"] }
@@ -168,7 +173,7 @@ serde_json.workspace = true
 jiff.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 whatlang = "0.18"
-url = "2.5"
+url.workspace = true
 sha2.workspace = true
 roxmltree.workspace = true
 ammonia.workspace = true
@@ -179,8 +184,8 @@ tar.workspace = true
 zip.workspace = true
 mail-parser.workspace = true
 log = "0.4"
-nsh-core = "0.10"
-nsh-base = "0.10"
+nsh-core = "0.11"
+nsh-base = "0.11"
 env_logger = "0.11"
 
 # The local engine runs in-process on every native target. The web build
@@ -198,19 +203,19 @@ rusqlite.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]
-nsh-engine = { version = "0.10", default-features = false }
-nsh-testing = { version = "0.10", default-features = false }
+nsh-engine = { version = "0.11", default-features = false }
+nsh-testing = { version = "0.11", default-features = false }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.10", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "sound"] }
+nsh-platform-linux = { version = "0.11", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "sound", "webview", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSApplication", "NSRunningApplication"] }
-nsh-platform-macos = { version = "0.10", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow"] }
+nsh-platform-macos = { version = "0.11", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.10", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net"] }
+nsh-platform-windows = { version = "0.11", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "webview", "media", "webp"] }
 
 # Debug builds keep the workspace's own crates unoptimized and debuggable, but
 # optimize dependencies: unoptimized NSH layout, hit testing and SQLite made

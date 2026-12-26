@@ -48,6 +48,9 @@ pub(crate) struct Conn {
     link: Arc<Link>,
     /// The line being read, kept to reuse its allocation.
     line: Vec<u8>,
+    /// Whether the last status line ended in CRLF, as RFC 1939 asks: only
+    /// then does a bare LF belong to the content of the lines that follow.
+    crlf: bool,
     /// Set when the server broke the framing: replies can no longer be
     /// matched with commands, so the session is over.
     desynced: bool,
@@ -61,6 +64,7 @@ impl Conn {
             reader: BufReader::with_capacity(BUFFER, stream),
             link,
             line: Vec::new(),
+            crlf: true,
             desynced: false,
             announced: Announced::default(),
         }
@@ -153,6 +157,7 @@ impl Conn {
                 self.closed()
             });
         };
+        self.crlf = line.ends_with(b"\r");
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         match parse_reply(line) {
             Some(reply) => Ok(reply),
@@ -179,21 +184,56 @@ impl Conn {
     /// as sent, CRLFs included, dot-stuffing removed, the terminator
     /// dropped. `hint` is the expected size, `limit` the most accepted.
     pub(crate) fn body(&mut self, hint: usize, limit: usize) -> Result<Vec<u8>, RemoteError> {
+        self.lines(None, hint, limit)
+    }
+
+    /// [`body`](Self::body) for a whole message, of the `size` the server
+    /// announced for it.
+    pub(crate) fn message(
+        &mut self,
+        size: Option<usize>,
+        limit: usize,
+    ) -> Result<Vec<u8>, RemoteError> {
+        self.lines(size, size.unwrap_or(0), limit)
+    }
+
+    /// A server that ends its status line in CRLF should end these lines so
+    /// too: a bare LF is part of a message then, and a dot after it means
+    /// nothing. Taking it for the end would cut the message short, and let
+    /// its sender write the answers to the commands that follow.
+    ///
+    /// Some servers send stored messages with bare LFs all the same, and
+    /// `.` CRLF after them. That is the end once the message has its `size`.
+    /// The size can count each bare LF as CRLF, but that is believed only
+    /// where the first line, which the receiving server wrote, ends in a
+    /// bare LF: elsewhere a sender could reach the size early with bare LFs.
+    /// Without a size, that first line alone decides.
+    fn lines(
+        &mut self,
+        size: Option<usize>,
+        hint: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, RemoteError> {
         let mut out = Vec::with_capacity(hint.min(limit).min(RESERVE_MAX));
+        // Whether the first line ended in a bare LF, and how many did.
+        let mut bare_lines = false;
+        let mut bare = 0_usize;
         loop {
             // A line that starts with a dot is either stuffed (the dot is
             // dropped) or the terminator (a dot and nothing else).
             let first = self.reader.fill_buf().map(|buffer| buffer.first().copied());
-            let dotted = first.map_err(|error| self.lost(&error))? == Some(b'.');
+            let dot = first.map_err(|error| self.lost(&error))? == Some(b'.');
+            let start = out.len();
+            let at_line = !self.crlf || out.is_empty() || out.ends_with(b"\r\n");
+            let dotted = dot && (at_line || bare_lines);
             if dotted {
                 self.reader.consume(1);
             }
-            let start = out.len();
             // Room for the lines still allowed and for a terminator that
             // follows; a line that needs more is too long.
             let budget = u64::try_from(limit.saturating_sub(start))
                 .unwrap_or(u64::MAX)
-                .saturating_add(2);
+                .saturating_add(3);
             let read = Read::take(&mut self.reader, budget).read_until(b'\n', &mut out);
             if read.map_err(|error| self.lost(&error))? == 0 {
                 return Err(self.closed());
@@ -205,9 +245,32 @@ impl Conn {
                     self.closed()
                 });
             }
-            if dotted && matches!(out.get(start..), Some(b"\r\n" | b"\n")) {
+            let line = out.get(start..).unwrap_or_default();
+            let lone = if dotted {
+                line == b"\r\n" || (line == b"\n" && !self.crlf)
+            } else {
+                dot && line == b".\r\n"
+            };
+            let complete = at_line
+                || match size {
+                    Some(size) => {
+                        start >= size || (bare_lines && start.saturating_add(bare) >= size)
+                    }
+                    None => bare_lines,
+                };
+            if lone && complete {
                 out.truncate(start);
                 return Ok(out);
+            }
+            let ends_bare = !line.ends_with(b"\r\n");
+            // A stuffed line has more than the one dot: this is content.
+            let unstuffed = dotted && (line == b"\r\n" || line == b"\n");
+            if start == 0 {
+                bare_lines = ends_bare;
+            }
+            bare = bare.saturating_add(usize::from(ends_bare));
+            if unstuffed {
+                out.insert(start, b'.');
             }
             if out.len() > limit {
                 return Err(self.too_long(limit));

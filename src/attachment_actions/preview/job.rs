@@ -15,18 +15,20 @@ use nsh_core::prelude::{IntoElement, SharedString, spawn, view};
 use super::super::{AttachmentActions, AttachmentData, history_source, record_use};
 use super::{AttachmentPreviewState, PreviewRequest};
 use crate::attachment_preview::{
-    ArchiveFormat, AttachmentFormat, FetchStrategy, ParsedPreview, classify_format,
+    ArchiveFormat, AttachmentFormat, FetchStrategy, ParsedPreview, PreviewLabels, classify_format,
     extract_archive_entry, parse_attachment_preview, parse_zip_central_directory_from_tail,
     plan_fetch_strategy,
 };
-use crate::attachment_security::{PolicyDecision, evaluate_action, inspect_attachment_metadata};
+use crate::attachment_security::{
+    PolicyDecision, evaluate_action, finding_text, inspect_attachment_metadata,
+};
 use crate::extensions::AttachmentViewerContext;
 use crate::mail_security::sanitize_filename;
 use crate::store::Message;
 use crate::ui::reader::PreviewStage;
 
-// Closing the modal clears its state but not the message owner's in-flight
-// tasks. Reopening must never let an older result supply the active bytes.
+// A stage of an earlier request may still act as the next one opens. It must
+// never supply the active bytes.
 fn next_preview_request() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,6 +46,7 @@ pub(super) fn open_preview(
     let Some(attachment) = attachments.get(index).cloned() else {
         return;
     };
+    actions.cancel_preview_task();
     let seq = next_preview_request();
     let strategy = plan_fetch_strategy(&attachment, request == PreviewRequest::Full);
     let metadata_only =
@@ -78,7 +81,7 @@ pub(super) fn open_preview(
         message,
         seq,
     };
-    actions.owner.run(|| {
+    let task = actions.owner.run(|| {
         spawn(async move {
             if let Err(error) = job.load(attachment, strategy, request).await
                 && job.current()
@@ -86,8 +89,9 @@ pub(super) fn open_preview(
                 actions.store.report("notifications.attachment", error);
                 job.update(|state| state.stage = Rc::new(PreviewStage::Failed));
             }
-        });
+        })
     });
+    actions.preview_task.replace(Some(task));
 }
 
 #[derive(Clone, Copy)]
@@ -240,7 +244,7 @@ impl PreviewJob {
         let reason = report
             .findings
             .first()
-            .map(|f| SharedString::from(f.summary.clone()))
+            .map(|finding| SharedString::from(finding_text(finding)))
             .unwrap_or_else(|| {
                 SharedString::from(nsh_core::t!(
                     "mail.reader.attachment_security_blocked_preview"
@@ -317,8 +321,15 @@ impl PreviewJob {
 
         let att_for_parse = attachment.clone();
         let bytes = data.bytes;
+        let labels = PreviewLabels::current();
         let parsed = blocking(move || {
-            parse_attachment_preview(&att_for_parse, &bytes, is_partial, cache_root.as_deref())
+            parse_attachment_preview(
+                &att_for_parse,
+                &bytes,
+                is_partial,
+                cache_root.as_deref(),
+                &labels,
+            )
         })
         .await
         .map_err(|e| e.to_string())

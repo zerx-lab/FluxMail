@@ -54,9 +54,12 @@ impl Engine {
                 .into_iter()
                 .map(|message| message.id)
                 .collect();
-            let snoozed = storage.set_snoozed(&ids, until)?;
-            if !snoozed.is_empty() {
-                storage.publish(Event::MessagesUpserted(snoozed));
+            let changed = match until {
+                Some(_) => storage.set_snoozed(&ids, until)?,
+                None => storage.end_snoozes(&ids, self.shared.clock.now())?,
+            };
+            if !changed.is_empty() {
+                storage.publish(Event::MessagesUpserted(changed));
             }
             end_due(&self.shared, &mut storage)?;
         }
@@ -71,14 +74,15 @@ impl Engine {
 /// account. A message thrown away or marked as spam meanwhile only loses its
 /// snooze: the person is done with it.
 fn end_due(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<(), Error> {
-    let due = storage.snoozed_until(shared.clock.now())?;
+    let now = shared.clock.now();
+    let due = storage.snoozed_until(now)?;
     if due.is_empty() {
         return Ok(());
     }
     // Look every message up before changing any, so a failure leaves the
     // snoozes for the next round.
     let placed = place(&**storage, due)?;
-    let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();
+    let mut done_with = Vec::new();
     let mut returning = Vec::with_capacity(placed.len());
     let mut arrived: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
     for message in placed {
@@ -87,7 +91,9 @@ fn end_due(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<(), Error> 
             .is_some_and(|stored| {
                 matches!(stored.mailbox.role, MailboxRole::Trash | MailboxRole::Junk)
             });
-        if !discarded {
+        if discarded {
+            done_with.push(message.id);
+        } else {
             arrived
                 .entry(message.location.account)
                 .or_default()
@@ -95,7 +101,9 @@ fn end_due(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<(), Error> 
             returning.push(message);
         }
     }
-    let back = storage.set_snoozed(&ids, None)?;
+    let ids: Vec<MessageId> = returning.iter().map(|message| message.id).collect();
+    let mut back = storage.set_snoozed(&done_with, None)?;
+    back.extend(storage.end_snoozes(&ids, now)?);
     storage.publish(Event::MessagesUpserted(back));
     if returning.is_empty() {
         return Ok(());

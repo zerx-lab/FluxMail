@@ -285,18 +285,6 @@ impl Center {
     }
 }
 
-/// Whether `next` only types on in the search of `old`. Everything else a
-/// person changes is answered at once.
-fn typing(old: &Question, next: &Question) -> bool {
-    old.0 == next.0
-        && old.1.query != next.1.query
-        && !next.1.query.trim().is_empty()
-        && AttachmentFilter {
-            query: next.1.query.clone(),
-            ..old.1.clone()
-        } == next.1
-}
-
 /// Whether the search leaves anything out.
 fn narrowed(filter: &AttachmentFilter) -> bool {
     !filter.query.trim().is_empty()
@@ -471,17 +459,16 @@ fn center(
         }
     });
     let prior = stored(None::<Question>);
+    let typed = stored(String::new());
     let results = resource(
         move || Some((question.get().ok(), center.request.get())),
         move |(question, (_, more)), _| {
-            let (changed, typing) = prior.with(|old| {
-                (
-                    *old != question,
-                    old.as_ref()
-                        .zip(question.as_ref())
-                        .is_some_and(|(old, next)| typing(old, next)),
-                )
-            });
+            let changed = prior.with(|old| *old != question);
+            // The text as written, terms like `from:` included. Everything
+            // else a person changes is answered at once.
+            let text = filters.with_untracked(|f| f.query.clone());
+            let typing = changed && !text.trim().is_empty() && typed.with(|old| *old != text);
+            typed.replace(text);
             if changed {
                 prior.replace(question.clone());
                 center.pending.set(None);
@@ -491,13 +478,16 @@ fn center(
                 cursor.release(|_| false);
                 actions.close();
                 // Another account's mail must not linger, even dimmed.
-                let foreign = display.with_untracked(|d| {
-                    d.question.as_ref().is_some_and(|(accounts, filter)| {
-                        question.as_ref().is_none_or(|(ids, next)| {
-                            accounts != ids || filter.account != next.account
+                // A search still being typed leaves the rows alone; filters
+                // that contradict each other have none.
+                let foreign = question.is_none() && !typing
+                    || scope.with_untracked(|(account, ids)| {
+                        display.with_untracked(|d| {
+                            d.question.as_ref().is_some_and(|(accounts, filter)| {
+                                accounts != ids || filter.account != *account
+                            })
                         })
-                    })
-                });
+                    });
                 if foreign {
                     display.set(Display::default());
                 }
@@ -526,11 +516,12 @@ fn center(
     // The task may finish after the initiating page has gone. Every open
     // catalog observes the same revision, including cross-account evictions.
     let last = stored(untracked(move || store.attachment_results_revision()));
+    // The picker saves no files: a batch of the page behind it is not its own.
+    let saving = move || !picker && actions.saving_batch();
     effect(move || {
         // Observe the latest revision once at the end of a batch. This does
         // not stall explicit searches or an unrelated source scan.
-        if !visible() || actions.saving_batch() || center.transfer.busy() || center.retention.busy()
-        {
+        if !visible() || saving() || center.transfer.busy() || center.retention.busy() {
             return;
         }
         let now = store.attachment_results_revision();
@@ -637,9 +628,7 @@ fn center(
             center.handle(Action::ClearSelection);
         }
     });
-    let operating = computed(move || {
-        actions.saving_batch() || center.transfer.busy() || center.retention.busy()
-    });
+    let operating = computed(move || saving() || center.transfer.busy() || center.retention.busy());
     let status = Status {
         controls,
         selected: computed(move || display.with(|d| d.choices.selection.count)),
@@ -648,7 +637,7 @@ fn center(
         busy: computed(move || operating.get() || unready.get()),
         stale,
         present,
-        batch: computed(move || store.attachment_batch()),
+        batch: computed(move || (!picker).then(|| store.attachment_batch()).flatten()),
     };
     // Under an open dialog the page has no keys, and no row may take the
     // focus from it.

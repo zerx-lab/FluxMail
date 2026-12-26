@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 use super::{RuleSupport, match_picker};
 use crate::{
     i18n::tr,
+    mail_security::format_file_size,
     ui::{self, Variant},
 };
 
@@ -107,14 +108,32 @@ fn parts(condition: &RuleCondition) -> (Kind, Option<&TextMatch>) {
 
 pub(in crate::pages::settings::rules) fn condition_label(condition: &RuleCondition) -> String {
     let (kind, matcher) = parts(condition);
-    let label = nsh_core::t!(kind.key());
-    matcher.map_or(label.clone(), |matcher| {
-        nsh_core::t!(
-            "rules.condition_summary",
-            field = label,
-            value = &matcher.value
-        )
-    })
+    let field = match condition {
+        RuleCondition::Header { name, .. } => name.clone(),
+        _ => nsh_core::t!(kind.key()),
+    };
+    let value = match condition {
+        RuleCondition::LargerThan(bytes) | RuleCondition::SmallerThan(bytes) => {
+            Some(format_file_size(*bytes))
+        }
+        RuleCondition::SpamScore { at_least, .. } => Some(at_least.to_string()),
+        _ => matcher.map(|matcher| matcher.value.clone()),
+    };
+    let negated = match condition {
+        RuleCondition::SpamScore { negated, .. }
+        | RuleCondition::Virus { negated }
+        | RuleCondition::Duplicate { negated, .. } => *negated,
+        _ => matcher.is_some_and(|matcher| matcher.negated),
+    };
+    let label = match value {
+        Some(value) => nsh_core::t!("rules.condition_summary", field = field, value = value),
+        None => field,
+    };
+    if negated {
+        nsh_core::t!("rules.condition_negated", condition = label)
+    } else {
+        label
+    }
 }
 
 pub(super) fn blank() -> RuleCondition {
@@ -299,7 +318,11 @@ pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) ->
                     .child(negation(line)),
                 Kind::Virus => body.child(negation(line)),
                 Kind::Duplicate => body
-                    .child(ui::text_field("rules.header_name", line.header).optional())
+                    .child(
+                        ui::text_field("rules.header_name", line.header)
+                            .code()
+                            .optional(),
+                    )
                     .child(ui::text_field("rules.seconds", line.amount).optional())
                     .child(negation(line)),
                 _ => {
@@ -308,7 +331,7 @@ pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) ->
                         line.how.set(MatchKind::Contains);
                     }
                     body.when(kind == Kind::Header, |body| {
-                        body.child(ui::text_field("rules.header_name", line.header))
+                        body.child(ui::text_field("rules.header_name", line.header).code())
                             .child(
                                 (host == RuleSupport::Gmail)
                                     .then(|| ui::note(tr("rules.gmail_headers"))),
@@ -318,7 +341,7 @@ pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) ->
                         (available.len() > 1)
                             .then(|| match_picker(line.how, available.iter().copied())),
                     )
-                    .child(ui::text_field("rules.value", line.text))
+                    .child(ui::text_field("rules.value", line.text).code())
                     .child(negation(line))
                 }
             }

@@ -1396,7 +1396,7 @@ impl Round<'_> {
         }
         if let Some(from) = history_from {
             storage.set_mailbox_history_from(mailbox, from)?;
-            storage.set_mailbox_has_older(mailbox, from > 1)?;
+            self.touched |= storage.set_mailbox_has_older(mailbox, from > 1)?;
         }
         if let Some(recorded) = recorded {
             self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
@@ -1521,16 +1521,20 @@ impl Round<'_> {
     }
 
     fn announce_mailboxes(&self) -> Result<(), Error> {
-        let account = self.ctx.account;
         let storage = self.ctx.lock()?;
-        let mailboxes = storage
-            .mailboxes(Some(account))?
-            .into_iter()
-            .map(|stored| stored.mailbox)
-            .collect();
-        storage.publish(Event::MailboxesChanged { account, mailboxes });
-        Ok(())
+        announce_mailboxes(&storage, self.ctx.account)
     }
+}
+
+/// Tells subscribers the account's mailboxes as they are stored now.
+pub(super) fn announce_mailboxes(storage: &Locked<'_>, account: AccountId) -> Result<(), Error> {
+    let mailboxes = storage
+        .mailboxes(Some(account))?
+        .into_iter()
+        .map(|stored| stored.mailbox)
+        .collect();
+    storage.publish(Event::MailboxesChanged { account, mailboxes });
+    Ok(())
 }
 
 /// Brings `arrived` in step with what queued operations are still to change

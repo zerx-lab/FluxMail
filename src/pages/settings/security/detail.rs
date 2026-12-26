@@ -78,6 +78,7 @@ pub(super) fn sheet(scope: Scope, id: KeyId) -> impl IntoElement {
         description: signal(String::new()),
     };
     page.work.secrets.guard(move || page.wipe());
+    scope.hold(move || page.typed());
     // Removed, here or by another window: nothing is left to show.
     effect(move || {
         if scope
@@ -135,12 +136,11 @@ impl Page {
         self.task.set(Some(task));
     }
 
+    /// Whether anything was typed (tracked).
     fn typed(self) -> bool {
-        untracked(|| {
-            self.current.with(|text| !text.is_empty())
-                || self.new.typed()
-                || self.description.with(|text| !text.is_empty())
-        })
+        self.current.with(|text| !text.is_empty())
+            || self.new.typed()
+            || self.description.with(|text| !text.is_empty())
     }
 
     fn wipe(self) {
@@ -157,7 +157,7 @@ impl Page {
 
     /// Escape and the close button leave a step first, then the page.
     fn dismiss(self) {
-        self.scope.leave(self.typed(), move || {
+        self.scope.leave(untracked(|| self.typed()), move || {
             if self.task.get_untracked().is_some() {
                 self.forget();
                 self.work.turn();
@@ -460,7 +460,7 @@ fn request(page: Page) -> impl IntoElement {
             ui::button(Variant::Primary, tr("security.request.import"))
                 .self_start()
                 .on_press(move || {
-                    page.scope.leave(page.typed(), move || {
+                    page.scope.leave(untracked(|| page.typed()), move || {
                         page.scope.open(super::Sheet::New { import: true });
                     });
                 }),

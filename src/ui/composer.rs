@@ -11,7 +11,7 @@ use nsh_base::{
         extensions::{history, starter},
         formats::{DocFormat, HtmlFormat, MarkdownFormat, PlainTextFormat, doc_to_html},
         model::{Attrs, Node},
-        state::{EditorState, EditorStateConfig},
+        state::{EditorState, EditorStateConfig, Selection},
         view::{
             EditorSession, NodeViews, RichEditorChange, RichEditorClasses, RichEditorSelection,
             rich_editor,
@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
+    glass::{Edge, Host, Weight, material},
     icon::{Icon, IconSize, icon},
     layout::is_compact,
     motion::{BASE_MS, INSTANT_MS, popup_away, popup_motion, settle},
@@ -39,12 +40,12 @@ use super::{
 use crate::i18n::tr;
 
 /// The color a message is written on: on a phone the dialog around it, as
-/// one sheet of paper, the window's own elsewhere (tracked).
+/// one sheet of paper, the reader's paper elsewhere (tracked).
 pub(crate) fn writing_surface() -> AdaptiveColor {
     if is_compact() {
         theme().popover
     } else {
-        theme().background
+        theme().card
     }
 }
 
@@ -90,7 +91,8 @@ impl RichDocSession {
             .and_then(|text| PlainTextFormat::default().parse(&schema, text).ok());
         let mut cfg = EditorStateConfig::new(schema.clone()).plugins(starter::plugins(&schema));
         if let Some(doc) = doc {
-            cfg = cfg.doc(doc);
+            // The writer goes on where the text they brought along ends.
+            cfg = cfg.selection(Selection::at_end(&doc)).doc(doc);
         }
         let state = EditorState::create(cfg).unwrap_or_else(|_| {
             let empty_config =
@@ -104,6 +106,17 @@ impl RichDocSession {
         Self {
             session: EditorSession::new(state, NodeViews::default()),
         }
+    }
+
+    /// Whether the editor keeps all that `html` shows: its schema has no
+    /// tables, and an image it cannot read is dropped.
+    pub(crate) fn holds(html: &str) -> bool {
+        let html = html.to_ascii_lowercase();
+        let images = |html: &str| html.matches("<img").count();
+        !html.contains("<table")
+            && HtmlFormat::default()
+                .parse(&starter::schema(), &html)
+                .is_ok_and(|doc| images(&doc_to_html(&doc)) == images(&html))
     }
 
     /// Current document as HTML.
@@ -341,10 +354,11 @@ pub(crate) enum BodyHeight {
 
 /// Styled `RichEditor` surface using the app's semantic tokens. One that
 /// flows is as tall as its text: it reveals its caret in the scroll view
-/// around it.
+/// around it. With `auto_focus` it takes the keyboard as it appears.
 pub(crate) fn rich_text_editor(
     doc: RichDocSession,
     height: BodyHeight,
+    auto_focus: bool,
     placeholder: impl IntoReactive<SharedString>,
     editable: impl Fn() -> bool + Copy + 'static,
     on_change: impl Fn() + Copy + 'static,
@@ -409,6 +423,7 @@ pub(crate) fn rich_text_editor(
     };
     editor
         .editor(Some(doc.session))
+        .auto_focus(auto_focus)
         .editable(editable)
         .placeholder(move || Some(placeholder_signal.get()))
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!("compose.body"))))
@@ -804,6 +819,7 @@ pub(crate) fn recipient_suggestions_popover(
     content: impl IntoElement + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
+    let material = material(Host::Popup);
     base_popover()
         .anchor(anchor)
         .open(open)
@@ -814,17 +830,18 @@ pub(crate) fn recipient_suggestions_popover(
         .close_on_escape(true)
         .close_on_press_outside(true)
         .on_cancel(on_dismiss)
+        .popup_macos(move || material.popup_macos())
+        .popup_windows(move || material.popup_windows())
         .popup_style(move |s: StyleRefinement| {
+            let s = s
+                .min_w(SUGGESTION_MIN_WIDTH)
+                .max_w(SUGGESTION_MAX_WIDTH)
+                .p_1()
+                .gap(HAIRLINE)
+                .rounded(move || theme().radius)
+                .border_curve(BorderCurve::Continuous);
             popup_motion(
-                s.min_w(SUGGESTION_MIN_WIDTH)
-                    .max_w(SUGGESTION_MAX_WIDTH)
-                    .p_1()
-                    .gap(HAIRLINE)
-                    .rounded(move || theme().radius)
-                    .border(HAIRLINE)
-                    .border_color(move || theme().border)
-                    .bg(move || theme().popover)
-                    .shadow_lg(),
+                material.raise(s, Weight::Panel, Edge::All, || theme().popover),
                 reduced,
             )
         })
@@ -1025,6 +1042,25 @@ pub(crate) fn compose_header_row(
         )
         .child(view().flex_1().min_w(px(0.0)).child(content))
         .child(trailing)
+}
+
+/// A template's placeholder, named by `label` on one line, and what fills it.
+pub(crate) fn placeholder_row(label: SharedString, content: impl IntoElement) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .py_1()
+        .child(
+            text(label)
+                .w(px(132.0))
+                .flex_shrink(0.0)
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(view().flex_1().min_w(px(0.0)).px_2().child(content))
 }
 
 #[cfg(test)]

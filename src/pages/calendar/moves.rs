@@ -1,0 +1,255 @@
+//! Acting on events without their form: moving one where it was dropped,
+//! deleting one, answering an invitation. Moves and deletions happen at once
+//! and offer to take themselves back.
+
+use std::rc::Rc;
+
+use fluxmail_proto::{
+    CalendarEvent, CalendarOccurrence, InvitationResponse, MessageId, ParticipationStatus,
+};
+
+use super::{
+    Planner,
+    editor::{self, Scope},
+    model::{Entry, When},
+};
+use crate::{
+    nav::ensure_nav,
+    store::{Message, Store},
+    ui,
+};
+
+/// The answers an invitation takes, and what each is called.
+pub(super) const ANSWERS: [(InvitationResponse, &str); 3] = [
+    (
+        InvitationResponse::Accepted,
+        "mail.reader.invitation.accept",
+    ),
+    (
+        InvitationResponse::Tentative,
+        "mail.reader.invitation.tentative",
+    ),
+    (
+        InvitationResponse::Declined,
+        "mail.reader.invitation.decline",
+    ),
+];
+
+/// What an attendee's answer is called.
+pub(super) fn status_key(status: ParticipationStatus) -> &'static str {
+    match status {
+        ParticipationStatus::NeedsAction => "calendar.status.pending",
+        ParticipationStatus::Accepted => "mail.reader.invitation.accepted",
+        ParticipationStatus::Declined => "mail.reader.invitation.declined",
+        ParticipationStatus::Tentative => "mail.reader.invitation.tentatively_accepted",
+        ParticipationStatus::Delegated => "calendar.status.delegated",
+    }
+}
+
+/// Answers the invitation `message` holds; whether it went on its way.
+pub(super) async fn answer(store: Store, message: MessageId, response: InvitationResponse) -> bool {
+    let sent = store.respond_to_invitation(message, response).await;
+    if let Err(error) = sent {
+        store.report("mail.reader.invitation.reply_failed", error);
+        return false;
+    }
+    true
+}
+
+/// Opens the mail an event is from.
+pub(super) fn open_mail(planner: Planner, message: MessageId, occurrence: &CalendarOccurrence) {
+    planner.put_away();
+    ensure_nav().open_reader(message, titled(&occurrence.summary).into());
+}
+
+/// What was dragged was let go: an event goes there, free room becomes the
+/// new event that `create` makes of it.
+pub(super) fn land(planner: Planner, create: impl FnOnce(When)) {
+    let Some((hold, when)) = planner.drags.drop() else {
+        return;
+    };
+    match hold.entry() {
+        Some(entry) => reschedule(planner, Rc::clone(entry), when),
+        None => {
+            planner.drags.settle();
+            if !(planner.spent() && hold.slid(when)) {
+                create(when);
+            }
+        }
+    }
+}
+
+/// Moves `entry` to `when`. One of a series asks whether the others go with
+/// it.
+fn reschedule(planner: Planner, entry: Rc<Entry>, when: When) {
+    let store = planner.store;
+    if entry.when() == when {
+        planner.drags.settle();
+        return;
+    }
+    store.run_operation(async move {
+        match change(store, &entry, when).await {
+            // The calendar shows it at its new place as it loads again.
+            Ok(Some((event, scope))) => {
+                let key = if scope == Scope::Occurrence && event.recurrence.is_some() {
+                    "calendar.moved_one"
+                } else {
+                    "calendar.moved"
+                };
+                let mut place = when.date_text();
+                let hours = when.hours_text();
+                if !hours.is_empty() {
+                    place = format!("{place}, {hours}");
+                }
+                let text = nsh_core::t!(key, name = titled(&entry.event.summary), place = place);
+                offer_back(planner, text, event, false);
+            }
+            Ok(None) => planner.drags.settle(),
+            Err(error) => {
+                planner.drags.settle();
+                store.report("calendar.save_failed", error);
+            }
+        }
+    });
+}
+
+/// The event as it was before the move, and what moved; `None` when the
+/// person called it off.
+async fn change(
+    store: Store,
+    entry: &Entry,
+    when: When,
+) -> Result<Option<(CalendarEvent, Scope)>, Message> {
+    let event = store
+        .calendar_event(entry.event.event)
+        .await?
+        .ok_or(Message::Label("calendar.event_gone"))?;
+    let scope = if event.recurrence.is_none() {
+        Scope::Series
+    } else if editor::moves_alone(&event, &entry.event, when) {
+        Scope::Occurrence
+    } else {
+        let chosen = ui::choose_text(
+            nsh_core::t!("calendar.move_title", name = titled(&event.summary)),
+            nsh_core::t!("calendar.move_hint"),
+            [
+                ("one", "calendar.scope.occurrence"),
+                ("all", "calendar.scope.series"),
+            ],
+        )
+        .await?;
+        match chosen.as_deref() {
+            Some("one") => Scope::Occurrence,
+            Some("all") => Scope::Series,
+            _ => return Ok(None),
+        }
+    };
+    let draft = editor::moved(&event, &entry.event, when, scope).map_err(Message::Label)?;
+    store.save_calendar_event(draft).await?;
+    Ok(Some((event, scope)))
+}
+
+/// Deletes the event of `occurrence`, `scope` of it.
+pub(super) fn delete(planner: Planner, occurrence: Rc<CalendarOccurrence>, scope: Scope) {
+    let store = planner.store;
+    planner.put_away();
+    store.run_operation(async move {
+        match store.calendar_event(occurrence.event).await {
+            Ok(Some(event)) => remove(planner, event, &occurrence, scope),
+            Ok(None) => {}
+            Err(error) => store.report("calendar.delete_failed", error),
+        }
+    });
+}
+
+/// Deletes `occurrence` of `event` alone, or the event with every instance.
+pub(super) fn remove(
+    planner: Planner,
+    event: CalendarEvent,
+    occurrence: &CalendarOccurrence,
+    scope: Scope,
+) {
+    let store = planner.store;
+    let instance = (scope == Scope::Occurrence && event.recurrence.is_some())
+        .then(|| editor::occurrence_instance(&event, occurrence));
+    let text = nsh_core::t!(
+        if instance.is_some() {
+            "calendar.deleted_one"
+        } else {
+            "calendar.deleted"
+        },
+        name = titled(&occurrence.summary)
+    );
+    store.run_operation(async move {
+        let whole = instance.is_none();
+        match store.delete_calendar_event(event.id, instance).await {
+            Ok(()) => offer_back(planner, text, event, whole),
+            Err(error) => store.report("calendar.delete_failed", error),
+        }
+    });
+}
+
+/// Deletes the event of `occurrence`, which follows mail, once the person
+/// agreed: only the mail can bring it back.
+pub(super) fn discard(planner: Planner, occurrence: Rc<CalendarOccurrence>) {
+    let store = planner.store;
+    planner.put_away();
+    store.run_operation(async move {
+        if let Err(error) = discard_agreed(store, &occurrence).await {
+            store.report("calendar.delete_failed", error);
+        }
+    });
+}
+
+async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result<(), Message> {
+    let Some(event) = store.calendar_event(occurrence.event).await? else {
+        return Ok(());
+    };
+    let series = event.recurrence.is_some();
+    let agreed = ui::confirm_destructive(
+        nsh_core::t!(
+            "calendar.delete_invitation_title",
+            name = titled(&occurrence.summary)
+        ),
+        if series {
+            "calendar.delete_invitation_series_hint"
+        } else {
+            "calendar.delete_invitation_hint"
+        },
+        "calendar.delete",
+    )
+    .await?;
+    if !agreed {
+        return Ok(());
+    }
+    // Without its series, a single instance is an event of its own.
+    let instance = (!series).then(|| editor::occurrence_instance(&event, occurrence));
+    store.delete_calendar_event(event.id, instance).await
+}
+
+/// Says what was done (`text`) with an Undo that brings `event` back as it
+/// was; `gone` once the event itself is deleted.
+fn offer_back(planner: Planner, text: String, event: CalendarEvent, gone: bool) {
+    let store = planner.store;
+    let id = event.id;
+    let notifications = store.notifications();
+    notifications.offer_undo(text, move || {
+        let draft = editor::restored(&event, gone);
+        store.run_operation(async move {
+            if let Err(error) = store.save_calendar_event(draft).await {
+                store.report("calendar.save_failed", error);
+            }
+        });
+    });
+    let offer = notifications.latest_offer().map(|offer| (id, offer));
+    let _ = planner.undoes.try_with(|undoes| *undoes = offer);
+}
+
+/// What an event is called: `summary`, or that it has no title.
+pub(super) fn titled(summary: &str) -> String {
+    if summary.trim().is_empty() {
+        nsh_core::t!("calendar.untitled")
+    } else {
+        summary.to_owned()
+    }
+}

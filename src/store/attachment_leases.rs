@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AttachmentContent, AttachmentRef, Bytes, Command, Query, Response, StagedProbe,
+    AttachmentContent, AttachmentRef, Bytes, Command, MessageId, PartId, Query, Response,
+    StagedProbe,
 };
 
 use super::{Message, Store};
@@ -79,11 +80,20 @@ impl StagedFile {
     }
 
     pub(crate) fn content(&self) -> AttachmentContent {
+        self.content_from(None)
+    }
+
+    /// The content, named as a copy of that part of a stored message.
+    pub(crate) fn content_from(
+        &self,
+        copied_from: Option<(MessageId, PartId)>,
+    ) -> AttachmentContent {
         AttachmentContent::Staged {
             token: self.0.token.clone(),
             size: self.0.size,
             source: self.0.source.clone(),
             expected_sender: None,
+            copied_from,
         }
     }
 }

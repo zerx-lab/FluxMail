@@ -53,6 +53,7 @@ impl Engine {
             return Ok(ContactPage {
                 items: Vec::new(),
                 total: 0,
+                initials: Vec::new(),
             });
         }
         drop(storage);
@@ -91,6 +92,7 @@ impl Engine {
             return Ok(ContactPage {
                 items: Vec::new(),
                 total,
+                initials: Vec::new(),
             });
         }
         ranked.sort_unstable_by(|a, b| a.compare(b, sort));
@@ -98,13 +100,23 @@ impl Engine {
             0 => Self::MAX_PAGE_SIZE,
             n => n.min(Self::MAX_PAGE_SIZE),
         };
+        let mut initials = Vec::new();
         let items = ranked
             .into_iter()
             .skip(offset)
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .map(|row| row.contact)
+            .map(|row| {
+                if sort == ContactSort::Name {
+                    initials.push(initial(&row.sort_name));
+                }
+                row.contact
+            })
             .collect();
-        Ok(ContactPage { items, total })
+        Ok(ContactPage {
+            items,
+            total,
+            initials,
+        })
     }
 
     pub(in crate::engine) fn contacts_by_email(
@@ -182,6 +194,16 @@ impl Members {
             Self::Ids(ids) => ids.contains(&contact.id),
         }
     }
+}
+
+/// The letter a name files under, `#` when it starts with none.
+fn initial(sort_name: &str) -> char {
+    sort_name
+        .chars()
+        .next()
+        .filter(|first| first.is_alphabetic())
+        .and_then(|first| first.to_uppercase().next())
+        .unwrap_or('#')
 }
 
 fn display_name(contact: &ContactSummary) -> &str {

@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
 };
 
@@ -14,12 +14,13 @@ use fluxmail_proto::{
 };
 use nsh_core::{element::blocking, prelude::*};
 
-use super::{AttachedFile, AttachmentOrigin, ComposeFields, ComposeSession, Issue};
+use super::{AttachedFile, AttachmentOrigin, ComposeFields, ComposeSession, FileProblem, Issue};
 use crate::{
     attachment_security::PolicyDecision,
     attachment_transfer::{ImportTarget, Imported, inspect, inspect_staged},
     extensions::Extensions,
     nav::{ComposeRequest, Tab},
+    picked_file::PickedFile,
     store::{ComposeSender, StagedFile, Store},
     ui,
 };
@@ -27,7 +28,8 @@ use crate::{
 /// An in-memory optimization for small local files, not a sending limit.
 const INLINE_BYTES: usize = 256 * 1024;
 
-pub(super) type ImportOutcome = Result<(NewAttachment, Option<StagedFile>), Issue>;
+/// What an attachment import produced: a file to attach, or what went wrong.
+pub(super) type ImportOutcome = Result<(NewAttachment, Option<StagedFile>), FileProblem>;
 
 pub(super) fn source(file: &NewAttachment) -> Option<&AttachmentRef> {
     match &file.content {
@@ -72,16 +74,12 @@ fn add_catalog(
 /// Take the handoff only after sender validation and actual editor creation.
 /// Until then leaving and returning to a tab must still retry the handoff.
 pub(super) fn receive_handoff(session: &ComposeSession, fields: &ComposeFields) {
-    let files = session.request.with(|request| {
-        if let ComposeRequest::WithAttachments { files, .. } = request {
-            let files = Rc::clone(files);
-            *request = ComposeRequest::New;
-            Some(files)
-        } else {
-            None
-        }
-    });
+    let files = match &*session.request.borrow() {
+        ComposeRequest::WithAttachments { files, .. } => Some(Rc::clone(files)),
+        _ => None,
+    };
     if let Some(files) = files {
+        session.request.replace(ComposeRequest::New);
         add_catalog(
             fields.attachments,
             fields.next_attachment_id,
@@ -279,9 +277,9 @@ async fn stage_local(
     size: u64,
     store: Store,
     name: &str,
-) -> Result<StagedFile, Issue> {
-    let failed = |_| Issue::AttachmentStageFailed(name.to_owned().into());
-    let read_failed = || Issue::AttachmentReadFailed(name.to_owned().into());
+) -> Result<StagedFile, FileProblem> {
+    let failed = |_| FileProblem::StageFailed(name.to_owned().into());
+    let read_failed = || FileProblem::ReadFailed(name.to_owned().into());
     let mut stage = store.begin_attachment_stage(size).await.map_err(failed)?;
     let mut offset = 0;
     while offset < size {
@@ -298,47 +296,47 @@ async fn stage_local(
     stage.finish().await.map_err(failed)
 }
 
-pub(super) async fn read_import(
-    path: PathBuf,
-    store: Store,
-    extensions: Extensions,
-) -> ImportOutcome {
-    let name = path.file_name().and_then(|n| n.to_str()).map_or_else(
+/// Reads a picked file and asks about one that looks unsafe. The inspectors
+/// of extensions wait for the send, which runs them on every attachment.
+pub(super) async fn read_import(picked: PickedFile, store: Store) -> ImportOutcome {
+    let name = picked.path().file_name().and_then(|n| n.to_str());
+    let name = name.map_or_else(
         || nsh_core::t!("mail.reader.attachment_unnamed"),
         str::to_owned,
     );
     let streaming = store.attachment_streaming();
-    let input = blocking(move || read_local(&path, streaming))
+    let input = picked
+        .read(move |path| read_local(path, streaming))
         .await
         .ok()
         .and_then(Result::ok)
-        .ok_or_else(|| Issue::AttachmentReadFailed(name.clone().into()))?;
+        .ok_or_else(|| FileProblem::ReadFailed(name.clone().into()))?;
     let mut file = NewAttachment {
         name,
         mime_type: String::new(),
         content_id: None,
         content: AttachmentContent::Bytes(Bytes(Vec::new())),
     };
-    let (decision, lease) = match input {
+    let (verdict, lease) = match input {
         LocalRead::Snapshot(bytes) => {
-            let (decision, bytes) = inspect(&file, bytes, extensions).await;
+            let (verdict, bytes) = inspect(&file, bytes, None).await;
             file.content = AttachmentContent::Bytes(Bytes(bytes));
-            (decision, None)
+            (verdict, None)
         }
         LocalRead::Stream(handle, size) => {
             let lease = stage_local(handle, size, store, &file.name).await?;
             file.content = lease.content();
-            let decision = inspect_staged(&file, store, extensions, std::slice::from_ref(&lease))
+            let verdict = inspect_staged(&file, store, None, std::slice::from_ref(&lease))
                 .await
-                .ok_or_else(|| Issue::AttachmentReadFailed(file.name.clone().into()))?;
-            (decision, Some(lease))
+                .ok_or_else(|| FileProblem::ReadFailed(file.name.clone().into()))?;
+            (verdict, Some(lease))
         }
     };
-    match decision {
-        PolicyDecision::Deny => return Err(Issue::AttachmentImportBlocked(file.name.into())),
+    match verdict.decision {
+        PolicyDecision::Deny => return Err(FileProblem::Refused(file.name.into())),
         PolicyDecision::Confirm | PolicyDecision::Warn => {
             if !confirm_risk(&file.name).await {
-                return Err(Issue::AttachmentImportBlocked(file.name.into()));
+                return Err(FileProblem::Refused(file.name.into()));
             }
         }
         PolicyDecision::Allow => {}
@@ -350,20 +348,21 @@ pub(super) async fn read_import(
         let lease = store
             .stage_attachment(std::mem::take(&mut bytes.0), None)
             .await
-            .map_err(|_| Issue::AttachmentStageFailed(file.name.clone().into()))?;
+            .map_err(|_| FileProblem::StageFailed(file.name.clone().into()))?;
         file.content = lease.content();
         return Ok((file, Some(lease)));
     }
     Ok((file, lease))
 }
 
+/// Applies finished attachment imports to a mounted editor in their order,
+/// and calls `file_added` after each file that was attached.
 pub(super) fn apply_imports(
     outcomes: Vec<ImportOutcome>,
     attachments: Signal<Vec<AttachedFile>>,
     next: Stored<u64>,
     issue: Signal<Option<Issue>>,
-    dirty: Signal<bool>,
-    saved_notice: Signal<bool>,
+    file_added: impl Fn(),
 ) {
     batch(|| {
         for outcome in outcomes {
@@ -377,18 +376,21 @@ pub(super) fn apply_imports(
                         source_address: None,
                     };
                     attachments.update(|list| list.push(file));
-                    dirty.try_set(true);
-                    saved_notice.try_set(false);
+                    file_added();
                 }
-                Err(problem) => {
-                    issue.try_set(Some(problem));
-                }
+                Err(problem) => issue.update(|issue| {
+                    if let Some(Issue::Files(problems)) = issue {
+                        problems.push(problem);
+                    } else {
+                        *issue = Some(Issue::Files(vec![problem]));
+                    }
+                }),
             }
         }
     });
 }
 
-async fn confirm_risk(name: &str) -> bool {
+pub(super) async fn confirm_risk(name: &str) -> bool {
     ui::confirm_text(
         nsh_core::t!("compose.files.risk_title"),
         nsh_core::t!("compose.files.risk_detail", name = name),
@@ -398,68 +400,87 @@ async fn confirm_risk(name: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// What the checks say about sending the attachments of a message.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Outgoing {
+    Clear,
+    /// The writer decides once about all the files named here.
+    Risky(String),
+    /// An inspector of an extension failed on these, or gave no answer.
+    Uninspected(SharedString),
+}
+
 /// Inspect immutable staged copies sequentially, never their original messages.
 /// Both ordinary and scheduled sends must run the current security policy.
+/// Without `inspectors` only the checks built in run.
 pub(super) async fn check_outgoing(
     draft: &mut Draft,
     store: Store,
-    extensions: Extensions,
+    inspectors: Option<Extensions>,
     leases: &mut Vec<StagedFile>,
-) -> Result<bool, Issue> {
+) -> Result<Outgoing, Issue> {
+    let unread = |file: &NewAttachment| {
+        Issue::Files(vec![FileProblem::ReadFailed(file.name.clone().into())])
+    };
+    let mut risky = Vec::new();
+    let mut uninspected = Vec::new();
     for file in &mut draft.attachments {
-        let (decision, snapshot) = match &mut file.content {
+        let (verdict, snapshot) = match &mut file.content {
             AttachmentContent::Bytes(bytes) => {
                 // The worker borrows no editor state. Move the submission's
                 // buffer out and back instead of cloning a template payload.
                 let payload = std::mem::take(&mut bytes.0);
-                let (decision, payload) = inspect(file, payload, extensions).await;
+                let (verdict, payload) = inspect(file, payload, inspectors).await;
                 file.content = AttachmentContent::Bytes(Bytes(payload));
-                (decision, None)
+                (verdict, None)
             }
             AttachmentContent::Staged { .. } => {
-                let decision = inspect_staged(file, store, extensions, leases)
+                let verdict = inspect_staged(file, store, inspectors, leases)
                     .await
-                    .ok_or_else(|| Issue::AttachmentReadFailed(file.name.clone().into()))?;
-                (decision, None)
+                    .ok_or_else(|| unread(file))?;
+                (verdict, None)
             }
             AttachmentContent::Part { message, part } => {
+                let origin = (*message, part.clone());
                 let bytes = store
                     .fetch_for_compose(*message, part.clone(), None)
                     .await
-                    .map_err(|_| Issue::AttachmentReadFailed(file.name.clone().into()))?;
-                let (decision, bytes) = inspect(file, bytes, extensions).await;
-                (decision, Some(bytes))
+                    .map_err(|_| unread(file))?;
+                let (verdict, bytes) = inspect(file, bytes, inspectors).await;
+                (verdict, Some((bytes, Some(origin))))
             }
             AttachmentContent::Message(id) => {
                 let result = store.query_raw(Query::MessageSource { id: *id }).await;
                 let Ok(Response::MessageSource(message)) = result else {
-                    return Err(Issue::AttachmentReadFailed(file.name.clone().into()));
+                    return Err(unread(file));
                 };
-                let (decision, bytes) = inspect(file, message.raw.0, extensions).await;
-                (decision, Some(bytes))
+                let (verdict, bytes) = inspect(file, message.raw.0, inspectors).await;
+                (verdict, Some((bytes, None)))
             }
         };
-        match decision {
+        match verdict.decision {
             PolicyDecision::Deny => return Err(Issue::AttachmentBlocked),
-            PolicyDecision::Warn | PolicyDecision::Confirm => {
-                if !confirm_risk(&file.name).await {
-                    return Ok(false);
-                }
-            }
+            _ if verdict.uninspected => uninspected.push(file.name.clone()),
+            PolicyDecision::Warn | PolicyDecision::Confirm => risky.push(file.name.clone()),
             PolicyDecision::Allow => {}
         }
-        if let Some(bytes) = snapshot {
+        if let Some((bytes, origin)) = snapshot {
             // A forward's source can change during inspection or confirmation.
             // Replace the reference only in the submission, never the editor.
-            let lease = store
-                .stage_attachment(bytes, None)
-                .await
-                .map_err(|_| Issue::AttachmentStageFailed(file.name.clone().into()))?;
-            file.content = lease.content();
+            let lease = store.stage_attachment(bytes, None).await.map_err(|_| {
+                Issue::Files(vec![FileProblem::StageFailed(file.name.clone().into())])
+            })?;
+            file.content = lease.content_from(origin);
             leases.push(lease);
         }
     }
-    Ok(true)
+    Ok(if !uninspected.is_empty() {
+        Outgoing::Uninspected(uninspected.join("\n").into())
+    } else if !risky.is_empty() {
+        Outgoing::Risky(risky.join("\n"))
+    } else {
+        Outgoing::Clear
+    })
 }
 
 #[cfg(test)]
@@ -489,6 +510,7 @@ mod tests {
                     part,
                 }),
                 expected_sender: None,
+                copied_from: None,
             },
             ..forwarded.clone()
         };
@@ -574,7 +596,9 @@ mod tests {
             }
             let path = data_dir().unwrap().join("large.txt");
             spawn(async move {
-                let (mut file, lease) = read_import(path.clone(), store, extensions).await.unwrap();
+                let (mut file, lease) = read_import(PickedFile::new(path.clone()), store)
+                    .await
+                    .unwrap();
                 let mut leases = vec![lease.unwrap()];
                 let expected = large_payload();
                 let probe = leases.first().unwrap().probe().unwrap();
@@ -589,14 +613,14 @@ mod tests {
                 );
                 draft.attachments.push(file.clone());
                 assert_eq!(
-                    check_outgoing(&mut draft, store, extensions, &mut leases).await,
-                    Ok(true)
+                    check_outgoing(&mut draft, store, Some(extensions), &mut leases).await,
+                    Ok(Outgoing::Clear)
                 );
                 if let AttachmentContent::Staged { size, .. } = &mut file.content {
                     *size += 1;
                 }
                 assert_eq!(
-                    inspect_staged(&file, store, extensions, &leases).await,
+                    inspect_staged(&file, store, Some(extensions), &leases).await,
                     None
                 );
 
@@ -616,13 +640,9 @@ mod tests {
                     ),
                 );
                 assert_eq!(
-                    check_outgoing(&mut draft, store, extensions, &mut leases).await,
+                    check_outgoing(&mut draft, store, Some(extensions), &mut leases).await,
                     Err(Issue::AttachmentBlocked)
                 );
-                assert!(matches!(
-                    read_import(path, store, extensions).await,
-                    Err(Issue::AttachmentImportBlocked(_))
-                ));
                 token.unregister();
                 finished.set(true);
             });

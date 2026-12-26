@@ -468,6 +468,9 @@ pub(super) struct Config {
     pub(super) refuse_emails: HashMap<String, &'static str>,
     /// The answer to this method is spoiled after it has run.
     pub(super) garble: Option<(&'static str, Garble)>,
+    /// `Email/import` refuses a message the account has in any mailbox, not
+    /// only in the one it is for.
+    pub(super) one_copy: bool,
     /// The submission capability lists the DSN extension.
     pub(super) dsn: bool,
     /// The `Authorization` value every request must carry.
@@ -629,6 +632,7 @@ impl Model {
                 fail_method: None,
                 refuse_emails: HashMap::new(),
                 garble: None,
+                one_copy: false,
                 dsn: true,
                 auth: None,
                 mdn: true,
@@ -1141,6 +1145,16 @@ impl Model {
                     not_created.insert(
                         key.clone(),
                         json!({"type": "invalidProperties", "properties": ["parentId"]}),
+                    );
+                } else if self
+                    .mailboxes
+                    .values()
+                    .any(|m| m.name == name && m.parent.as_deref() == parent)
+                {
+                    // No two siblings share a name (RFC 8621 §2).
+                    not_created.insert(
+                        key.clone(),
+                        json!({"type": "invalidProperties", "properties": ["name"]}),
                     );
                 } else if spec["role"].as_str().is_some_and(|role| {
                     self.mailboxes
@@ -1714,7 +1728,8 @@ impl Model {
             }
             let parsed = parse_raw(&raw);
             let twin = self.emails.iter().find(|(_, e)| {
-                e.message_id == parsed.message_id && e.mailboxes.iter().any(|m| boxes.contains(m))
+                e.message_id == parsed.message_id
+                    && (self.config.one_copy || e.mailboxes.iter().any(|m| boxes.contains(m)))
             });
             if let Some((existing, _)) = twin {
                 refused.insert(

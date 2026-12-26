@@ -132,7 +132,7 @@ fn theme_and_accent_choices_are_kept_across_a_restart() {
         app.press("role:radio[Violet]").unwrap();
         assert!(app.screen().selected("role:radio[Dark]").unwrap());
         assert!(app.screen().selected("role:radio[Violet]").unwrap());
-        assert!(!app.screen().selected("role:radio[Neutral]").unwrap());
+        assert!(!app.screen().selected("role:radio[Default]").unwrap());
     }
 
     let app = open(dir.path());
@@ -156,10 +156,10 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
         "the mail's columns need a regular width"
     );
     assert!(app.screen().enabled(OPACITY).unwrap());
-    let titlebar = "id:workbench-titlebar";
+    let shell = "id:workbench-shell";
     let light = app
         .screen()
-        .view_style(titlebar)
+        .view_style(shell)
         .unwrap()
         .unwrap()
         .background_color;
@@ -169,12 +169,12 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
     .unwrap();
     let dark = app
         .screen()
-        .view_style(titlebar)
+        .view_style(shell)
         .unwrap()
         .unwrap()
         .background_color;
     assert_ne!(light, dark);
-    assert_eq!(background_alpha(app.screen(), titlebar), 204);
+    assert_eq!(background_alpha(app.screen(), shell), 204);
 
     app.press(GLASS).unwrap();
 
@@ -189,12 +189,8 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
     assert_eq!(app.screen().count("id:window-glass").unwrap(), 0);
     assert!(!app.screen().enabled(CUSTOM).unwrap());
     assert!(!app.screen().enabled(STRENGTH).unwrap());
-    for pane in [
-        "id:workbench-titlebar",
-        "id:pane-sidebar",
-        "id:pane-mailbox",
-    ] {
-        assert_eq!(background_alpha(app.screen(), pane), 255);
+    for surface in [shell, "id:content-sheet", "id:pane-mailbox"] {
+        assert_eq!(background_alpha(app.screen(), surface), 255);
     }
 }
 
@@ -233,13 +229,8 @@ fn custom_blur_is_independent_of_tint_and_survives_switching_modes_and_restartin
         app.press_key("home").unwrap();
         app.press_key("right").unwrap();
         app.wait_for("41%").unwrap();
-        for pane in [
-            "id:workbench-titlebar",
-            "id:pane-sidebar",
-            "id:pane-mailbox",
-        ] {
-            assert!((104..=105).contains(&background_alpha(app.screen(), pane)));
-        }
+        assert!((104..=105).contains(&background_alpha(app.screen(), "id:workbench-shell")));
+        assert_eq!(background_alpha(app.screen(), "id:pane-mailbox"), 255);
         app.press(SYSTEM).unwrap();
         assert!(!app.screen().enabled(STRENGTH).unwrap());
         assert_eq!(
@@ -285,23 +276,44 @@ fn a_stronger_blur_picks_the_stronger_material_on_windows() {
 }
 
 #[test]
-fn glass_is_not_offered_where_the_platform_has_none() {
-    // A desktop without a material: the window is opaque.
+fn an_opaque_desktop_window_shows_its_own_light_through_its_surfaces() {
     let dir = tempdir().unwrap();
-    let app = open_on(Os::Linux, dir.path());
-    assert!(
-        app.screen()
-            .shows("Window glass needs macOS or Windows 11.")
-    );
-    assert_eq!(app.screen().count(GLASS).unwrap(), 0);
+    let mut app = open_on(Os::Linux, dir.path());
     assert_eq!(window_attributes(app.screen()).transparent, Some(false));
-    // A phone has one surface and no window to make see-through.
-    let dir = tempdir().unwrap();
-    let app = open(dir.path());
-    assert!(
-        app.screen()
-            .shows("Window glass needs macOS or Windows 11.")
-    );
+    assert_eq!(app.screen().count("id:window-light").unwrap(), 1);
+    assert_eq!(background_alpha(app.screen(), "id:workbench-shell"), 204);
+    // Nothing is blurred, so there is no blur to choose.
+    assert_eq!(app.screen().count(STRENGTH).unwrap(), 0);
+    assert!(app.screen().enabled(OPACITY).unwrap());
+
+    app.press(GLASS).unwrap();
+
+    app.wait_until("solid surfaces", GONE, |screen| {
+        background_alpha(screen, "id:workbench-shell") == 255
+    })
+    .unwrap();
+    assert_eq!(app.screen().count("id:window-light").unwrap(), 0);
+    assert!(!app.screen().enabled(OPACITY).unwrap());
+}
+
+#[test]
+fn a_phone_offers_glass_for_what_floats_where_its_system_can_blur() {
+    let on = |os: Os, version: u16| {
+        let dir = tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.environment.os = os;
+        config.environment.os_version = (version, 0);
+        let app = open_settings(Headless::start(config).unwrap());
+        assert_eq!(app.screen().count(OPACITY).unwrap(), 0);
+        assert_eq!(app.screen().count(STRENGTH).unwrap(), 0);
+        (
+            app.screen().count(GLASS).unwrap(),
+            app.screen().shows("Glass needs Android 12 or later."),
+        )
+    };
+    assert_eq!(on(Os::Ios, 26), (1, false));
+    assert_eq!(on(Os::Android, 34), (1, false));
+    assert_eq!(on(Os::Android, 30), (0, true));
 }
 
 #[test]

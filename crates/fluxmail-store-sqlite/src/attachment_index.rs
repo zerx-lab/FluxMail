@@ -8,6 +8,7 @@ use fluxmail_proto::{
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
 
+use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::messages::summaries_of;
 
@@ -274,6 +275,8 @@ pub(crate) fn publish(
         }
         let listed: bool = column(row, "listed")?;
         let mut same = listed;
+        // The files that are what they were, whatever became of the others.
+        let mut kept: Vec<&str> = Vec::new();
         if listed {
             let held = query(
                 txn,
@@ -282,11 +285,19 @@ pub(crate) fn publish(
                 vec![message.get().into()],
             )?;
             same = held.len() == files.len();
-            for (row, file) in held.iter().zip(&files) {
-                same = same
-                    && column::<String>(row, "part")? == file.part.0
-                    && column::<Option<String>>(row, "name")? == file.name
-                    && column::<String>(row, "mime_type")? == file.mime_type;
+            for (at, row) in held.iter().enumerate() {
+                let part: String = column(row, "part")?;
+                let name: Option<String> = column(row, "name")?;
+                let mime_type: String = column(row, "mime_type")?;
+                let found = files.iter().position(|file| {
+                    file.part.0 == part && file.name == name && file.mime_type == mime_type
+                });
+                same = same && found == Some(at);
+                kept.extend(
+                    found
+                        .and_then(|at| files.get(at))
+                        .map(|file| file.part.0.as_str()),
+                );
             }
         }
         // A scan reads its own results; whoever else lists a message has to
@@ -310,12 +321,14 @@ pub(crate) fn publish(
                     vec![message.get().into()],
                 )?;
             } else {
-                // The part ids handed out name other files now, and so may
-                // the parts cached under them.
+                // The other part ids handed out name other files now, and so
+                // may the parts cached under them.
+                let ties = attachment_usage::ties(txn, message.get(), &kept)?;
                 exec(
                     txn,
-                    "DELETE FROM message_parts WHERE message_id = ?",
-                    vec![message.get().into()],
+                    "DELETE FROM message_parts WHERE message_id = ?
+                         AND part NOT IN (SELECT value FROM json_each(?))",
+                    vec![message.get().into(), crate::convert::encode(&kept)?.into()],
                 )?;
                 exec(
                     txn,
@@ -324,6 +337,7 @@ pub(crate) fn publish(
                      WHERE message_id = ?",
                     vec![message.get().into()],
                 )?;
+                attachment_usage::tie(txn, message.get(), ties)?;
             }
         }
         // The subject may have changed since the parse was begun.

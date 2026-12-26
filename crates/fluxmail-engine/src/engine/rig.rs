@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use async_channel::Receiver;
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Endpoint, Event, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageScope, MessageSummary, Query, Response, SyncState, ThreadSummary,
+    MessageMove, MessageScope, MessageSummary, Query, Response, SyncState, ThreadSummary,
+    UndoOutcome,
 };
 
 use super::Engine;
@@ -24,6 +25,20 @@ pub(super) fn server() -> Fixture {
     fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
     fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
     fx
+}
+
+/// Takes `moves` back and returns what became of each message, in order.
+pub(super) fn undo(engine: &Engine, moves: Vec<MessageMove>) -> Vec<UndoOutcome> {
+    let events = engine.subscribe();
+    engine.execute(Command::UndoMessageMoves { moves }).unwrap();
+    std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::MessageMovesUndone(undone) => {
+                Some(undone.into_iter().map(|undone| undone.outcome).collect())
+            }
+            _ => None,
+        })
+        .unwrap()
 }
 
 pub(super) struct Rig {

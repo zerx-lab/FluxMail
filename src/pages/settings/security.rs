@@ -20,6 +20,7 @@ use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
+    pages::accounts::guard::hold_settings,
     store::{Message, Store, security::Feed, use_store},
     ui::{self, ButtonSize, Icon, KeyTone, ModalPlacement, Variant},
 };
@@ -100,6 +101,13 @@ impl Scope {
         } else {
             then();
         }
+    }
+
+    /// Keeps the open dialog behind another tab while `dirty` (tracked)
+    /// holds, and asks as [`leave`](Self::leave) does before the settings
+    /// close around it.
+    fn hold(self, dirty: impl Fn() -> bool + 'static) {
+        hold_settings(dirty, move |then| self.leave(true, then));
     }
 
     /// A change made from a row, whose failure is a notification: the row

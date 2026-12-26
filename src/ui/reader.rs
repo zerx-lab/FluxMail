@@ -21,15 +21,17 @@ use super::{
         sized_icon_label_button,
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
+    glass::floating_mark,
     icon::{Icon, IconSize, icon},
     menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
-        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
+        BASE_MS, FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
     },
     phone::{Bars, foot_room},
-    state::loading_state,
+    state::{loading_banner, loading_state},
     tabs::{TabsVariant, tab_item, tab_list},
+    theme::{mark_hover, primary_hover, primary_pressed},
     tokens::{
         DIALOG_WIDTH, DISABLED_OPACITY, ENVELOPE_AVATAR_SIZE, GROUP_BUTTON, GROUP_INSET, GUTTER,
         HAIRLINE, PANE_HEADER_HEIGHT, READING_MAX_WIDTH, RING_WIDTH, control_height, small_radius,
@@ -40,8 +42,8 @@ use super::{
 use crate::{
     i18n::tr,
     mail_security::{
-        BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, READER_BRIDGE_JS,
-        RemoteResourcePolicy, format_file_size,
+        BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, RemoteResourcePolicy,
+        ZoomReport, ZoomStep, format_file_size, reader_bridge,
     },
 };
 use fluxmail_proto::AttachmentKind;
@@ -185,8 +187,10 @@ fn reading_column() -> View {
 /// the history below it use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents,
 /// also when it reuses the previous message's scroll view. `corner` floats
-/// over the end of the message, which scrolls clear of it.
+/// over the end of the message, which scrolls clear of it. `zoom` moves the
+/// message along as its body grows around a focal point.
 pub(crate) fn message(
+    zoom: BodyZoom,
     hovered: Signal<Option<SharedString>>,
     envelope: impl IntoElement,
     notices: impl IntoElement,
@@ -194,7 +198,7 @@ pub(crate) fn message(
     conversation: impl IntoElement,
     corner: impl IntoElement,
 ) -> View {
-    let scroller = element_ref();
+    let scroller = zoom.reader;
     nsh_core::element::after_render(move || {
         scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
     });
@@ -209,6 +213,9 @@ pub(crate) fn message(
         .test_id("reader-scroll")
         .element_ref(&scroller)
         .flex_1()
+        .on_scroll(move |event: &ScrollEvent| {
+            zoom.read_to.replace(event.offset.y.0);
+        })
         .child(
             view()
                 .w_full()
@@ -250,6 +257,24 @@ pub(crate) fn message(
                 .pointer_events(PointerEvents::BoxNone)
                 .child(corner),
         )
+}
+
+/// Says above the message that it is being moved or deleted. Under a phone's
+/// floating bars it floats just below them: in the flow it would start
+/// behind them.
+pub(crate) fn moving_strip() -> impl IntoElement {
+    view()
+        .when(Bars::current().is_some(), |strip| {
+            strip
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .z_index(1)
+                .pt_safe_area()
+                .bg(move || theme().background)
+        })
+        .child(loading_banner("mail.reader.moving"))
 }
 
 /// Keep the indicator in view even when a cached document spans many screens.
@@ -570,7 +595,8 @@ const ATTACHMENT_CARD_WIDTH: Points = px(248.0);
 
 /// Compact native reply input pinned to the bottom of the reading pane.
 pub(crate) fn quick_reply_bar(
-    draft: Signal<String>,
+    draft: Memo<String>,
+    on_change: impl Fn(&str) + 'static,
     on_submit: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
@@ -582,8 +608,8 @@ pub(crate) fn quick_reply_bar(
         .justify_center()
         .rounded(small_radius)
         .bg(move || theme().primary)
-        .hover(|s| s.bg(move || theme().primary.opacity(0.9)))
-        .active(|s| s.bg(move || theme().primary.opacity(0.8)))
+        .hover(|s| s.bg(primary_hover))
+        .active(|s| s.bg(primary_pressed))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .accessibility_label(move || {
             Some(SharedString::from(nsh_core::t!("mail.reader.send_reply")))
@@ -616,7 +642,7 @@ pub(crate) fn quick_reply_bar(
                     .self_stretch()
                     .value(move || draft.get())
                     .placeholder(tr("mail.reader.quick_reply"))
-                    .on_change(move |next: &str| draft.set(next.to_owned()))
+                    .on_change(on_change)
                     .on_submit(move |_: &str| on_submit())
                     .text_sm()
                     .when(!is_desktop(), |input| input.text_base())
@@ -686,8 +712,9 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
 /// content is blocked or tracking pixels were stripped: an icon in the color
 /// of the risk, and a menu that says what they are, loads them once or
 /// always for this sender, and shows the blocked source without loading
-/// anything. Red is a `suspicious` message, orange blocked tracking pixels,
-/// gray other blocked content, green nothing left to block.
+/// anything. Without `can_load`, none of the `blocked` items can ever load.
+/// Red is a `suspicious` message, orange blocked tracking pixels, gray other
+/// blocked content, green nothing left to block.
 #[expect(
     clippy::too_many_arguments,
     reason = "the mark combines the risk, blocked counts, loading state, sender capability, and three action callbacks"
@@ -695,6 +722,7 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
 pub(crate) fn remote_content_mark(
     suspicious: bool,
     blocked: u32,
+    can_load: bool,
     trackers: u32,
     hidden_images: u32,
     loading: impl Fn() -> bool + Copy + 'static,
@@ -717,31 +745,47 @@ pub(crate) fn remote_content_mark(
         };
         color.unwrap_or(theme().muted_foreground)
     };
+    let trackers_blocked = move || {
+        if trackers == 1 {
+            nsh_core::t!("mail.reader.trackers_blocked_one")
+        } else {
+            nsh_core::t!("mail.reader.trackers_blocked", count = trackers)
+        }
+    };
+    let hidden_blocked = move || {
+        if hidden_images == 1 {
+            nsh_core::t!("mail.reader.hidden_images_blocked_one")
+        } else {
+            nsh_core::t!("mail.reader.hidden_images_blocked", count = hidden_images)
+        }
+    };
     let summary = move || {
-        if blocked == 1 {
+        if blocked == 1 && !can_load {
+            nsh_core::t!("mail.reader.remote_unloadable_one")
+        } else if blocked > 1 && !can_load {
+            nsh_core::t!("mail.reader.remote_unloadable_many", count = blocked)
+        } else if blocked == 1 {
             nsh_core::t!("mail.reader.remote_blocked_one")
         } else if blocked > 1 {
             nsh_core::t!("mail.reader.remote_blocked_many", count = blocked)
         } else if trackers > 0 {
-            nsh_core::t!("mail.reader.trackers_blocked", count = trackers)
+            trackers_blocked()
         } else {
-            nsh_core::t!("mail.reader.hidden_images_blocked", count = hidden_images)
+            hidden_blocked()
         }
     };
     let description = move || {
         let mut label = summary();
         if blocked > 0 && trackers > 0 {
             label.push_str(" · ");
-            label.push_str(&nsh_core::t!(
-                "mail.reader.trackers_detected",
-                count = trackers
-            ));
+            label.push_str(&if trackers == 1 {
+                nsh_core::t!("mail.reader.trackers_detected_one")
+            } else {
+                nsh_core::t!("mail.reader.trackers_detected", count = trackers)
+            });
         } else if blocked == 0 && trackers > 0 && hidden_images > 0 {
             label.push_str(" · ");
-            label.push_str(&nsh_core::t!(
-                "mail.reader.hidden_images_blocked",
-                count = hidden_images
-            ));
+            label.push_str(&hidden_blocked());
         }
         // The color alone must not carry the warning.
         if suspicious {
@@ -766,16 +810,12 @@ pub(crate) fn remote_content_mark(
         .items_center()
         .justify_center()
         .size(control_height())
-        .rounded_full()
-        .bg(move || theme().popover)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .shadow_sm()
-        .hover(|s| s.bg(move || theme().accent))
+        .rounded_full();
+    // Solid under the pointer: a wash alone would bare the message.
+    let trigger = floating_mark(trigger, false)
+        .hover(|s| s.bg(mark_hover))
         .active(|s| s.bg(move || theme().secondary))
-        .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().accent),
-        ))
+        .expanded_style(Style::from(StyleRefinement::default().bg(mark_hover)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .when(is_desktop(), |mark| {
             mark.tooltip(tip(description, Placement::Top))
@@ -806,10 +846,10 @@ pub(crate) fn remote_content_mark(
                     .text_xs()
                     .text_color(move || theme().muted_foreground),
             )
-            .child((blocked > 0).then(move || {
+            .child(can_load.then(move || {
                 menu_item(Some(Icon::Eye), once_label, on_load_once).disabled(loading)
             }))
-            .child((blocked > 0 && can_allow_sender).then(move || {
+            .child((can_load && can_allow_sender).then(move || {
                 menu_item(
                     Some(Icon::ShieldCheck),
                     tr("mail.reader.always_allow_sender"),
@@ -973,14 +1013,14 @@ pub(crate) struct AttachmentCardData {
     pub dangerous: bool,
 }
 
-/// Whether the person can choose where a file is saved. NSH 0.10 has no
+/// Whether the person can choose where a file is saved. NSH 0.11 has no
 /// save dialog on iOS and Android, and a folder picked there is the app's
 /// own copy, so nothing saved into it reaches the person.
 pub(crate) fn can_save_files() -> bool {
     !matches!(os(), Os::Ios | Os::Android)
 }
 
-/// Whether another app can open a file from here. NSH 0.10 opens no local
+/// Whether another app can open a file from here. NSH 0.11 opens no local
 /// paths on iOS, where the app's own preview is the one way in.
 pub(crate) fn can_open_files() -> bool {
     os() != Os::Ios
@@ -1213,24 +1253,258 @@ pub(crate) fn attachment_card(
         .child(download_btn)
 }
 
-/// WebKit passes both wheel axes to NSH with scrolling disabled. Give just
-/// the HTML its own horizontal scroll view, not a second vertical one.
-pub(crate) fn html_body(
-    html_doc: impl IntoReactive<String>,
+/// The message body's size and zoom. The page scales itself
+/// ([`reader_bridge`]); this side gives it the room it reports and moves the
+/// scroll views so that what it zoomed around stays in place.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyZoom {
+    /// The message's: a menu item's own ends as its menu closes.
+    owner: Owner,
+    web: ElementRef,
+    /// Scrolls the whole message.
+    reader: ElementRef,
+    /// Pans a body wider than the pane, on the desktops.
+    frame: ElementRef,
+    /// The width the page takes where it is wider than the pane, else 0.
     extent: Signal<f32>,
+    viewport: Signal<f32>,
+    offset: Signal<f32>,
+    report: Signal<Option<ZoomReport>>,
+    /// How far the message is scrolled.
+    read_to: Stored<f32>,
+    /// What the zoom under way started from.
+    base: Stored<ZoomBase>,
+    /// The body's height while it follows the pane's width.
+    fitted_height: Stored<f32>,
+    /// A step is on its way to the page, and the one to take after it.
+    stepping: Stored<bool>,
+    queued: Stored<Option<ZoomStep>>,
+    /// The bars floating over the message's top.
+    bars: Option<Bars>,
+}
+
+/// Where the message was as a zoom began.
+#[derive(Debug, Clone, Copy, Default)]
+struct ZoomBase {
+    across: f32,
+    down: f32,
+    /// The paging buttons' row was above the body.
+    paged: bool,
+}
+
+/// How long a zoom step takes to reach the page and come back as a size and
+/// a scroll offset, which the next one builds on.
+const ZOOM_STEP_ROUND: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl BodyZoom {
+    pub(crate) fn new() -> Self {
+        Self {
+            owner: Owner::current(),
+            web: element_ref(),
+            reader: element_ref(),
+            frame: element_ref(),
+            extent: signal(0.0),
+            viewport: signal(0.0),
+            offset: signal(0.0),
+            report: signal(None),
+            read_to: stored(0.0),
+            base: stored(ZoomBase::default()),
+            fitted_height: stored(0.0),
+            stepping: stored(false),
+            queued: stored(None),
+            bars: Bars::current(),
+        }
+    }
+
+    /// Whether `step` would change the body's size (tracked).
+    pub(crate) fn can(self, step: ZoomStep) -> bool {
+        let (scale, fitted) = self
+            .report
+            .get()
+            .map_or((1.0, true), |report| (report.scale, report.fitted));
+        match step {
+            ZoomStep::In => scale < 2.99,
+            // A touch screen shows a page no smaller than whole.
+            ZoomStep::Out if is_desktop() => scale > 0.51,
+            ZoomStep::Out | ZoomStep::Fit => !fitted,
+            ZoomStep::Actual => fitted && scale < 0.97,
+        }
+    }
+
+    /// Zooms around the first line in view, which stays where it is.
+    pub(crate) fn zoom(self, step: ZoomStep) {
+        if self.stepping.replace(true) {
+            self.queued.replace(Some(step));
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let mut next = Some(step);
+                while let Some(step) = next {
+                    let Some(above) = self.above().await else {
+                        break;
+                    };
+                    let (word, across) = (step.word(), self.offset.get_untracked());
+                    self.web.post_message(format!("{word} {across} {above}"));
+                    let gesture = || {
+                        self.report
+                            .get_untracked()
+                            .map_or(0, |report| report.gesture)
+                    };
+                    let before = gesture();
+                    // A long page lays out for longer; a step that changes
+                    // nothing never answers.
+                    for _ in 0..5 {
+                        timer(ZOOM_STEP_ROUND).await;
+                        if gesture() != before {
+                            break;
+                        }
+                    }
+                    next = self.queued.replace(None);
+                }
+                self.stepping.replace(false);
+            });
+        });
+    }
+
+    /// Takes a zoom chord the page heard. Except on Windows, where a web view
+    /// keeps its keys, the app may have heard it too.
+    pub(crate) fn zoom_from_page(self, step: ZoomStep) {
+        if os() == Os::Windows || !self.stepping.get() {
+            self.zoom(step);
+        }
+    }
+
+    /// Whether the body is wider than the pane (tracked).
+    fn wide(self) -> bool {
+        let viewport = self.viewport.get();
+        viewport > 0.0 && self.extent.get() > viewport
+    }
+
+    /// How much of the body is above the part in view.
+    async fn above(self) -> Option<f32> {
+        let (web, reader) = (self.web.measure(), self.reader.measure());
+        let (web, reader) = (web.await?, reader.await?);
+        let covered = self.bars.map_or(0.0, |bars| bars.top.get_untracked());
+        let height = web.frame.size.height.0;
+        let above = reader.page.y.0 + covered - web.page.y.0;
+        Some(above.clamp(0.0, height))
+    }
+
+    /// Takes the size the page reports, with the zoom it has there. Batch it
+    /// with the page's height, which the offsets below need.
+    pub(crate) fn follow(self, extent: f32, height: f32, report: Option<ZoomReport>) {
+        let paged = untracked(|| self.wide());
+        self.extent.set(extent);
+        if report.is_none_or(|report| report.fitted) {
+            self.fitted_height.replace(height);
+        }
+        let last = self.report.get_untracked();
+        self.report.set(report);
+        let Some(report) = report else { return };
+        let shift = (report.shift_x, report.shift_y);
+        let started = last.map_or(0, |last| last.gesture) != report.gesture;
+        if started {
+            self.base.replace(ZoomBase {
+                across: self.offset.get_untracked(),
+                down: self.read_to.get(),
+                paged,
+            });
+        }
+        let moved = last
+            .filter(|_| !started)
+            .map_or((0.0, 0.0), |last| (last.shift_x, last.shift_y));
+        if shift == moved {
+            return;
+        }
+        let base = self.base.get();
+        if is_desktop() {
+            let x = px((base.across + shift.0).max(0.0));
+            self.frame.scroll_to(point(x, Points::ZERO), false);
+        }
+        // The paging buttons' row pushes the body as it comes and goes.
+        let row = match (base.paged, untracked(|| self.wide())) {
+            _ if shift.1 == 0.0 => 0.0,
+            (false, true) => pager_height().0,
+            (true, false) => -pager_height().0,
+            _ => 0.0,
+        };
+        let y = px((base.down + shift.1 + row).max(0.0));
+        self.reader.scroll_to(point(Points::ZERO, y), false);
+    }
+
+    /// The page loads anew, fitted. After a zoom the body takes its fitted
+    /// `height` back at once, and the reader stays at the same part of it:
+    /// a page only grows while its images load.
+    fn reload(self, height: Signal<f32>) {
+        let zoomed = self
+            .report
+            .get_untracked()
+            .is_some_and(|report| !report.fitted);
+        batch(|| {
+            self.extent.set(0.0);
+            self.offset.set(0.0);
+            self.report.set(None);
+        });
+        self.base.replace(ZoomBase::default());
+        self.frame
+            .scroll_to(point(Points::ZERO, Points::ZERO), false);
+        if !zoomed {
+            return;
+        }
+        let shown = height.get_untracked();
+        let fitted = self.fitted_height.get();
+        self.owner.run(|| {
+            spawn(async move {
+                let Some(above) = self.above().await else {
+                    return;
+                };
+                // The new page reported its size first.
+                if height.get_untracked().to_bits() != shown.to_bits() || shown <= 0.0 {
+                    return;
+                }
+                let down = self.read_to.get() - above * (1.0 - fitted / shown);
+                height.set(fitted);
+                self.reader
+                    .scroll_to(point(Points::ZERO, px(down.max(0.0))), false);
+            });
+        });
+    }
+}
+
+/// How far the paging buttons keep from the pane's top.
+const PAGER_INSET: Points = px(8.0);
+
+/// The paging buttons' row, with the gap under them.
+fn pager_height() -> Points {
+    strip_button(GROUP_BUTTON) + GROUP_INSET + GROUP_INSET + px(6.0)
+}
+
+/// The sender's HTML. A touch screen pans a wide page inside the web view,
+/// which stays as wide as the pane. A desktop's WebKit passes both wheel axes
+/// to NSH with scrolling disabled: give just the HTML its own horizontal
+/// scroll view, not a second vertical one. The first time the system ends
+/// the page's process the page loads again; `on_unavailable` hears the next.
+pub(crate) fn html_body(
+    html_doc: impl Fn() -> String + 'static,
+    zoom: BodyZoom,
     height: Signal<f32>,
     ready: Signal<bool>,
     on_message: impl Fn(&str) + 'static,
     on_unavailable: impl Fn(&str) + Copy + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
-    let web = element_ref();
-    let scroller = element_ref();
-    let viewport = signal(0.0_f32);
-    let offset = signal(0.0_f32);
+    let BodyZoom {
+        web,
+        frame,
+        extent,
+        viewport,
+        offset,
+        ..
+    } = zoom;
     let limit = computed(move || (extent.get() - viewport.get()).max(0.0));
-    let wide = computed(move || viewport.get() > 0.0 && limit.get() > 0.0);
-    let animated = !reduce_motion();
+    let wide = computed(move || zoom.wide());
+    let reduced = reduce_motion();
     let page = move |direction: f32| {
         // Keep some context between pages, but don't require a separate
         // press for a last sliver narrower than the reading margin.
@@ -1247,9 +1521,42 @@ pub(crate) fn html_body(
         } else {
             current + direction * step
         };
-        scroller.scroll_to(point(px(x), Points::ZERO), animated);
+        frame.scroll_to(point(px(x), Points::ZERO), !reduced);
     };
-    let document = web_view_html(html_doc, None)
+    let pinched = move |event: &PinchEvent| {
+        if event.delta.0 != 0.0 {
+            let (x, y) = (event.position.x.0, event.position.y.0);
+            web.post_message(format!("scale {} {x} {y}", 1.0 + event.delta.0));
+        }
+    };
+    // Windows tells a trackpad's pinch as this too. On Linux a trackpad's
+    // scroll moves the message also with Control held.
+    let wheeled = move |event: &WheelEvent| {
+        if !event.modifiers.ctrl || (os() == Os::Linux && event.delta.precise()) {
+            return;
+        }
+        let turn = event.delta.points(px(20.0)).y.0.clamp(-15.0, 15.0);
+        if turn != 0.0 {
+            let x = event.position.x.0 + offset.get_untracked();
+            let factor = (-turn * 0.01).exp();
+            web.post_message(format!("scale {factor} {x} {}", event.position.y.0));
+        }
+    };
+    // WebKit gives the page a trackpad's pinch itself. Other engines never
+    // hear one over a page that does not scroll.
+    let outside = is_desktop() && os() != Os::MacOs;
+    // The view shows no page after its process ended. Only a changed source
+    // loads one again: WebKit's own reload has no address to return to.
+    let revived = signal(false);
+    let reviving = stored(false);
+    let source = move || {
+        let mut page = html_doc();
+        if revived.get() {
+            page.push_str("\n<!-- again -->");
+        }
+        page
+    };
+    let document = web_view_html(source, None)
         .test_id("reader-html")
         .element_ref(&web)
         .w(move || px(viewport.get().max(extent.get())))
@@ -1257,73 +1564,103 @@ pub(crate) fn html_body(
         .incognito(true)
         .scrollable(false)
         .allow_navigation::<&str>([])
-        .injected_java_script(READER_BRIDGE_JS)
+        .injected_java_script(reader_bridge(
+            !is_desktop(),
+            if reduced { 0.0 } else { BASE_MS },
+        ))
         .url_scheme(CID_SCHEME, cid_handler)
         .on_load_start(move |_: &WebNavigation| {
             ready.set(false);
-            extent.set(0.0);
-            offset.set(0.0);
-            scroller.scroll_to(point(Points::ZERO, Points::ZERO), false);
+            zoom.reload(height);
         })
         .on_load(move |_: &WebNavigation| {
             ready.set(true);
             web.post_message(viewport.get_untracked().to_string());
         })
         .on_message(on_message)
-        .on_process_terminated(on_unavailable)
+        .on_process_terminated(move |message: &str| {
+            if revived.get_untracked() {
+                on_unavailable(message);
+            } else {
+                reviving.replace(true);
+                revived.set(true);
+            }
+        })
         .on_unavailable(on_unavailable)
         .on_error(move |message: &str| {
-            if !ready.get_untracked() {
+            // Runs after the listener above for the same end of the process.
+            let handled = reviving.replace(false);
+            if !handled && !ready.get_untracked() {
                 on_unavailable(message);
             }
         });
-    view()
-        .gap_1()
-        .child(when(wide, move || {
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    toolbar_button(|| (Icon::ChevronLeft, None), tr("mail.reader.scroll_left"))
-                        .disabled(move || offset.get() <= 0.0)
-                        .on_press(move || page(-1.0)),
-                )
-                .child(
-                    text(tr("mail.reader.wide_message"))
-                        .flex_1()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    toolbar_button(
-                        || (Icon::ChevronRight, None),
-                        tr("mail.reader.scroll_right"),
+    let pager = move || {
+        // In a row of its own above the body, whose corner it would cover
+        // for good; floating at the pane's top as the body scrolls by.
+        view()
+            .sticky()
+            .top(PAGER_INSET)
+            .z_index(1)
+            .h(pager_height())
+            .flex_row()
+            .items_start()
+            .justify_end()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                floating_mark(toolbar_group(), false)
+                    .test_id("reader-pager")
+                    .mr_2()
+                    .rounded(small_radius)
+                    .when(!reduced, |pager| {
+                        pager.bind_motion(&motion().entering(fade_in(FAST_MS)))
+                    })
+                    .child(
+                        toolbar_button(|| (Icon::ChevronLeft, None), tr("mail.reader.scroll_left"))
+                            .disabled(move || offset.get() <= 0.0)
+                            .on_press(move || page(-1.0)),
                     )
-                    .disabled(move || offset.get() >= limit.get())
-                    .on_press(move || page(1.0)),
-                )
-        }))
+                    .child(
+                        toolbar_button(
+                            || (Icon::ChevronRight, None),
+                            tr("mail.reader.scroll_right"),
+                        )
+                        .disabled(move || offset.get() >= limit.get())
+                        .on_press(move || page(1.0)),
+                    ),
+            )
+    };
+    let panned = scroll()
+        .test_id("reader-html-viewport")
+        .element_ref(&frame)
+        .horizontal()
+        .w_full()
+        .h(move || px(height.get()))
+        .scrollable(wide)
+        .on_scroll(move |event: &ScrollEvent| offset.set(event.offset.x.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let width = bounds.size.width.0;
+            if width > 0.0 && (width - viewport.get_untracked()).abs() > f32::EPSILON {
+                viewport.set(width);
+                if ready.get_untracked() {
+                    web.post_message(width.to_string());
+                }
+            }
+        })
         .child(
-            scroll()
-                .test_id("reader-html-viewport")
-                .element_ref(&scroller)
-                .horizontal()
-                .w_full()
-                .h(move || px(height.get()))
-                .scrollable(wide)
-                .on_scroll(move |event: &ScrollEvent| offset.set(event.offset.x.0))
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let width = bounds.size.width.0;
-                    if width > 0.0 && (width - viewport.get_untracked()).abs() > f32::EPSILON {
-                        viewport.set(width);
-                        if ready.get_untracked() {
-                            web.post_message(width.to_string());
-                        }
-                    }
+            view()
+                .when(outside, |page| {
+                    // Listening for a pinch's start takes Control and the
+                    // wheel from the scroll views; `wheeled` zooms by it.
+                    page.on_pinch(pinched).on_pinch_start(|_: &GestureEvent| {})
                 })
                 .child(document),
-        )
+        );
+    view().child(when(wide, pager)).child(
+        // Around the scroll view it only listens: plain wheels still scroll.
+        view()
+            .when(outside, |body| body.on_wheel(wheeled))
+            .child(panned),
+    )
 }
 
 /// What the link preview leaves free at the pane's trailing edge, where
@@ -1342,7 +1679,7 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                 .bottom(px(4.0))
                 .child(
                     view().w_full().flex_row().items_center().child(
-                        view()
+                        floating_mark(view(), true)
                             .test_id("link-destination")
                             .max_w(px(420.0))
                             .min_w(px(0.0))
@@ -1354,10 +1691,6 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                             .px_2p5()
                             .py_1()
                             .rounded(small_radius)
-                            .bg(move || theme().popover)
-                            .border(HAIRLINE)
-                            .border_color(move || theme().border)
-                            .shadow_sm()
                             .child(
                                 icon(Icon::ExternalLink, IconSize::Sm)
                                     .text_color(move || theme().muted_foreground),
@@ -1377,7 +1710,8 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
     })
 }
 
-/// Modal confirming whether to open a suspicious or cleartext HTTP link.
+/// Modal confirming whether to open a suspicious or cleartext HTTP link, or
+/// to call the number of a `tel:` link.
 pub(crate) fn link_confirm_dialog(
     url: SharedString,
     warnings: Vec<LinkWarning>,
@@ -1390,39 +1724,61 @@ pub(crate) fn link_confirm_dialog(
     let header_close = Rc::clone(&on_close);
     let cancel_close = Rc::clone(&on_close);
     let modal_close = Rc::clone(&on_close);
+    let number = url
+        .strip_prefix("tel:")
+        .map(|number| SharedString::from(number.to_owned()));
+    let (title, target, open) = if number.is_some() {
+        (
+            "mail.reader.call_title",
+            "mail.reader.call_number",
+            "mail.reader.call_confirm",
+        )
+    } else {
+        (
+            "mail.reader.link_warning_title",
+            "mail.reader.link_destination",
+            "mail.reader.link_open_anyway",
+        )
+    };
+    // An ordinary call is no danger.
+    let open_variant = if number.is_some() && warnings.is_empty() {
+        Variant::Primary
+    } else {
+        Variant::Danger
+    };
+    let shown = number.unwrap_or(url);
     let content = view()
-        .child(dialog_header(
-            tr("mail.reader.link_warning_title"),
-            move || header_close(),
-        ))
+        .child(dialog_header(tr(title), move || header_close()))
         .child(
             view()
                 .px_5()
                 .py_4()
                 .gap_3p5()
-                .child(view().gap_2().children(warnings.into_iter().map(|warning| {
-                    view()
-                        .flex_row()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            icon(Icon::ShieldAlert, IconSize::Sm)
-                                .mt_0p5()
-                                .text_color(move || theme().destructive),
-                        )
-                        .child(
-                            text(tr(warning.key()))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_sm()
-                                .text_color(move || theme().popover_foreground),
-                        )
-                })))
+                .child((!warnings.is_empty()).then(|| {
+                    view().gap_2().children(warnings.into_iter().map(|warning| {
+                        view()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                icon(Icon::ShieldAlert, IconSize::Sm)
+                                    .mt_0p5()
+                                    .text_color(move || theme().destructive),
+                            )
+                            .child(
+                                text(tr(warning.key()))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_sm()
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                    }))
+                }))
                 .child(
                     view()
                         .gap_1()
                         .child(
-                            text(tr("mail.reader.link_destination"))
+                            text(tr(target))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().muted_foreground),
@@ -1434,7 +1790,7 @@ pub(crate) fn link_confirm_dialog(
                                 .rounded(small_radius)
                                 .bg(move || theme().muted.opacity(0.5))
                                 .child(
-                                    text(url)
+                                    text(shown)
                                         .text_xs()
                                         .selectable(true)
                                         .text_color(move || theme().popover_foreground),
@@ -1465,17 +1821,12 @@ pub(crate) fn link_confirm_dialog(
                                 .on_press(move || cancel_close()),
                         )
                         .child(
-                            sized_button(
-                                Variant::Danger,
-                                ButtonSize::Sm,
-                                tr("mail.reader.link_open_anyway"),
-                            )
-                            .on_press(on_open),
+                            sized_button(open_variant, ButtonSize::Sm, tr(open)).on_press(on_open),
                         ),
                 ),
         ));
     modal(
-        tr("mail.reader.link_warning_title"),
+        tr(title),
         DIALOG_WIDTH,
         ModalPlacement::Center,
         move || modal_close(),
@@ -1889,12 +2240,13 @@ mod tests {
     use nsh_engine::{EngineConfig, Root};
     use nsh_testing::Headless;
 
-    use super::{envelope, message};
+    use super::{BodyZoom, envelope, message};
     use crate::ui::state::loading_state;
 
     #[component]
     fn ReaderLoadingFixture() -> impl IntoElement {
         view().flex_1().child(message(
+            BodyZoom::new(),
             signal(None),
             envelope(
                 SharedString::from("Subject line"),

@@ -10,24 +10,29 @@ use std::{rc::Rc, sync::Arc};
 
 use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
-    AccessibilityValue,
+    AccessibilityValue, EllipsizeMode,
     element::{NavPage, os},
     platform::Os,
     prelude::*,
 };
 
 use super::{
-    appearance::{content_surface, sidebar_surface},
+    appearance::{content_surface, on_shell, sidebar_surface},
     button::{ButtonSize, icon_button},
+    columns::clear_column_sides,
+    glass,
+    glide::Glide,
     icon::{Icon, IconSize, icon},
+    layout::clear_sides,
     menu::{context_menu, menu_trigger, trailing_menu},
     motion::settle,
     phone::{bar_button, bar_title, foot_room, in_phone_shell, native_bars, place_title, top_bar},
     tokens::{
-        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, sidebar_row_height,
+        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, SHELL_INSET,
+        sidebar_row_height, surface_radius,
     },
+    tooltip::tip,
 };
-use crate::store::{Preferences, use_preferences};
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
@@ -168,10 +173,13 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
                     }
                 })
             });
-            return view()
-                .flex_1()
-                .min_h(px(0.0))
-                .test_id(surface.test_id())
+            let column = view().flex_1().min_h(px(0.0)).test_id(surface.test_id());
+            let column = match surface {
+                // The drawer reaches only the screen's left side.
+                PaneSurface::Sidebar => column.pl_safe_area(),
+                PaneSurface::Mailbox | PaneSurface::Reader => clear_sides(column),
+            };
+            return column
                 // iOS's drawer is glass, which a fill would hide.
                 .when(
                     surface != PaneSurface::Sidebar || !native_bars(),
@@ -223,13 +231,14 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             .min_h(px(0.0))
             .child(view().flex_1().min_h(px(0.0)).child(content))
             .child(footer);
-        let column = paint(surface, view().flex_1().min_h(px(0.0)))
+        let column = clear_column_sides(surface, view().flex_1().min_h(px(0.0)));
+        let column = paint(surface, column)
             .child(header)
             .child(body)
             .into_element();
-        let prefs = use_preferences();
+        let color = surface_color(surface);
         window_page(column, over, move |page| {
-            let page = system_header(page.title(title), move || surface_color(surface, prefs));
+            let page = system_header(page.title(title), color);
             match back {
                 // iOS's split view shows the way back itself.
                 Some(back) if os() != Os::Ios => page.header_left(back_button(back)),
@@ -249,31 +258,62 @@ impl PaneSurface {
     }
 }
 
-/// Only the reader needs solid paper over a busy desktop.
-fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
-    match surface {
-        PaneSurface::Sidebar => sidebar_surface(prefs),
-        PaneSurface::Mailbox => content_surface(prefs),
+/// The reader is solid paper everywhere.
+fn surface_color(surface: PaneSurface) -> impl Fn() -> AdaptiveColor + Copy + 'static {
+    let sidebar = sidebar_surface();
+    let content = content_surface();
+    move || match surface {
+        PaneSurface::Sidebar => sidebar(),
+        PaneSurface::Mailbox => content(),
         PaneSurface::Reader => theme().card,
     }
 }
 
-/// The two outer panes own the seams. Closing the sidebar takes its line
-/// with it, so the rail and the mailbox never have a double border.
+/// The two outer panes own the seams of a split view. On the shell the
+/// sheet's own edge ends the sidebar, and the desktops' dock draws the line
+/// between the list and the reader.
 fn paint(surface: PaneSurface, column: View) -> View {
-    let prefs = use_preferences();
-    let column = column
-        .test_id(surface.test_id())
-        .bg(move || surface_color(surface, prefs));
+    let column = column.test_id(surface.test_id()).bg(surface_color(surface));
     match surface {
-        PaneSurface::Sidebar => column
+        PaneSurface::Sidebar if !on_shell() => column
             .border_r(HAIRLINE)
             .border_color(move || theme().sidebar_border),
-        PaneSurface::Mailbox => column,
-        PaneSurface::Reader => column
+        PaneSurface::Reader if !is_desktop() => column
             .border_l(HAIRLINE)
             .border_color(move || theme().border),
+        _ => column,
     }
+}
+
+/// What the sheet keeps of the width it is given: the shell past its end
+/// and its two edges.
+pub(super) const SHEET_MARGIN: Points = px(SHELL_INSET.0 + 2.0 * HAIRLINE.0);
+
+/// The one sheet of paper the workbench's content lies on, over the glass
+/// of the shell. Its shadow is on the outer view: the inner one clips the
+/// columns to its corners. Outside the workbench it only holds `content`.
+pub(crate) fn sheet(content: impl IntoElement) -> View {
+    let page = view().flex_1().min_w(px(0.0)).min_h(px(0.0));
+    if !on_shell() {
+        return page.child(content);
+    }
+    page.test_id("content-sheet")
+        .mr(SHELL_INSET)
+        .mb(SHELL_INSET)
+        .rounded(surface_radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .shadow_sm()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .rounded(|| px(surface_radius().0 - HAIRLINE.0))
+                .overflow_hidden()
+                .child(content),
+        )
 }
 
 /// The system's header of `page` (iOS and Android) in the app's colors:
@@ -332,6 +372,7 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
                 .child(
                     text(title)
                         .min_w(px(0.0))
+                        .flex_shrink(1.0)
                         .truncate()
                         .role(AccessibilityRole::Header)
                         .text_lg()
@@ -404,6 +445,66 @@ pub(crate) fn sidebar_heading(
         .child(action)
 }
 
+/// The room beside a sidebar's rows, and how far a nested group is indented.
+const SIDEBAR_GUTTER: Points = px(8.0);
+const SIDEBAR_NESTING: Points = px(12.0);
+
+/// The one selection fill of the sidebar the rows are made in; its places
+/// are the rows' indents.
+#[derive(Clone, Copy)]
+struct SidebarSelection(Glide<Points>);
+
+/// How far the rows made here are indented.
+#[derive(Clone, Copy)]
+struct SidebarIndent(Points);
+
+/// The column of a sidebar's places, inside its scroll view. One selection
+/// fill lies behind all rows that `rows` puts in the column, tabs and
+/// buttons of every group alike, and slides to the place that shows.
+pub(crate) fn sidebar_places(rows: impl Fn(View) -> View + 'static) -> impl IntoElement {
+    // Its own owner: rows beside the column (in a dialog) are not its places.
+    when(
+        || true,
+        move || {
+            let glide = Glide::new();
+            provide_context(SidebarSelection(glide));
+            let fill = glide
+                .mark()
+                .test_id("sidebar-selection")
+                .left(move || px(SIDEBAR_GUTTER.0 + glide.place().unwrap_or_default().0))
+                .right(SIDEBAR_GUTTER)
+                .rounded(move || theme().radius)
+                .style_when(move || glide.place().is_some(), glass::selection());
+            rows(view().px(SIDEBAR_GUTTER).child(fill))
+        },
+    )
+}
+
+/// A group of rows indented under the one that opens it. Make its rows
+/// after it, under the same owner.
+pub(crate) fn sidebar_nested() -> View {
+    let around = use_context::<SidebarIndent>().map_or(0.0, |SidebarIndent(indent)| indent.0);
+    provide_context(SidebarIndent(px(around + SIDEBAR_NESTING.0)));
+    view().ps(SIDEBAR_NESTING)
+}
+
+/// Whether the rows made here share one selection fill ([`sidebar_places`]).
+pub(super) fn shares_selection() -> bool {
+    use_context::<SidebarSelection>().is_some()
+}
+
+/// The handle a row carries for the shared fill to come to it while
+/// `selected` holds. `None` outside [`sidebar_places`], where a row paints
+/// its own.
+pub(super) fn selection_stop(selected: impl Fn() -> bool + 'static) -> Option<ElementRef> {
+    let SidebarSelection(glide) = use_context()?;
+    let indent =
+        use_context::<SidebarIndent>().map_or(Points::ZERO, |SidebarIndent(indent)| indent);
+    let element = element_ref();
+    glide.track(element, indent, selected);
+    Some(element)
+}
+
 /// Native tabs and standalone folder buttons use the same icon and text columns.
 pub(super) fn sidebar_layout<S: Styled>(row: S) -> S {
     row.flex_row()
@@ -442,14 +543,45 @@ pub(crate) fn sidebar_row_with_leading(
     label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
+    labeled_row(leading, text(label).truncate(), selected)
+}
+
+/// A sidebar row named by a folder's `path` (tracked). A path too long for
+/// the row loses its middle, as its end tells sibling folders apart; the
+/// tooltip has it whole.
+pub(crate) fn sidebar_path_row(
+    leading: impl IntoElement,
+    path: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let label = text(path).truncate().text_overflow(EllipsizeMode::Middle);
+    labeled_row(leading, label, selected).tooltip(tip(path, Placement::Right))
+}
+
+fn labeled_row(
+    leading: impl IntoElement,
+    label: Text,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
     let reduced = reduce_motion();
-    let row = sidebar_layout(button())
-        .selected(selected)
-        .style_when(selected, |s| s.bg(move || theme().sidebar_accent))
+    let hovered = glass::selection_hovered();
+    let stop = selection_stop(selected);
+    let shared = stop.is_some();
+    let row = sidebar_layout(button()).selected(selected);
+    let row = match stop {
+        Some(element) => row.element_ref(&element),
+        None => row.style_when(selected, glass::selection()),
+    };
+    let row = row
         .hover(move |s| {
             s.bg(move || {
                 if selected() {
-                    theme().foreground.opacity(0.09)
+                    // The shared fill is behind the row: a wash dims it.
+                    if shared {
+                        AdaptiveColor::TRANSPARENT
+                    } else {
+                        hovered()
+                    }
                 } else {
                     theme().sidebar_accent.opacity(0.6)
                 }
@@ -459,19 +591,13 @@ pub(crate) fn sidebar_row_with_leading(
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
     settle(row, reduced)
         .child(leading)
-        .child(
-            text(label)
-                .flex_1()
-                .truncate()
-                .text_sm()
-                .text_color(move || {
-                    if selected() {
-                        theme().sidebar_accent_foreground
-                    } else {
-                        theme().sidebar_foreground
-                    }
-                }),
-        )
+        .child(label.flex_1().text_sm().text_color(move || {
+            if selected() {
+                theme().sidebar_accent_foreground
+            } else {
+                theme().sidebar_foreground
+            }
+        }))
 }
 
 /// The free width at a row's end that [`sidebar_row_with_menu`] needs where
@@ -572,13 +698,13 @@ pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> imp
             )
             .child(side),
         )
-        .child(
+        .child(sheet(
             paint(
                 PaneSurface::Mailbox,
                 view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
             )
             .child(main),
-        )
+        ))
 }
 
 /// A muted disclosure chevron that turns from right (collapsed) to down
@@ -587,4 +713,54 @@ pub(crate) fn disclosure_chevron(open: impl Fn() -> bool + 'static) -> impl Into
     settle(icon(Icon::ChevronRight, IconSize::Sm), reduce_motion())
         .rotate(move || deg(if open() { 90.0 } else { 0.0 }))
         .text_color(move || theme().muted_foreground)
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{Size, element::desktop::window as app_window, platform::Idiom};
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    #[component]
+    fn HeaderFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let badge = view()
+                .test_id("badge")
+                .child(count_badge(Rc::new(|| 12)))
+                .into_element();
+            view()
+                .w(px(320.0))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(header_titles(Some(|| "m".repeat(60)), None, Some(badge)))
+                .child(view().test_id("actions").flex_shrink(0.0).size(px(120.0)))
+        })
+    }
+
+    #[test]
+    fn a_long_title_leaves_its_badge_clear_of_the_actions() {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(600.0)),
+            ..EngineConfig::new(Root::of::<HeaderFixture>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("id:badge").unwrap();
+
+        let edges = |selector: &str| {
+            let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+            (bounds.origin.x.0, bounds.origin.x.0 + bounds.size.width.0)
+        };
+        let (_, title_end) = edges("role:header");
+        let (badge_start, badge_end) = edges("id:badge");
+        let (actions_start, actions_end) = edges("id:actions");
+        assert!(title_end <= badge_start, "{title_end} {badge_start}");
+        assert!(badge_end - badge_start >= 18.0);
+        assert!(badge_end <= actions_start, "{badge_end} {actions_start}");
+        assert!(actions_end <= 320.5, "{actions_end}");
+    }
 }

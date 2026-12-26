@@ -6,7 +6,7 @@
 
 mod card_dav;
 mod dkim;
-mod guard;
+pub(super) mod guard;
 mod identities;
 mod limits;
 mod mailboxes;
@@ -161,13 +161,7 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
 
 fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let accounts = computed(move || store.accounts());
-    let selected = computed(move || {
-        accounts.with(|items| {
-            nav.settings_account()
-                .filter(|id| items.iter().any(|a| a.id == *id))
-                .or_else(|| items.first().map(|a| a.id))
-        })
-    });
+    let selected = computed(move || accounts.with(|items| nav.shown_settings_account(items)));
     let signatures = signal(false);
     let sidebar = list(
         move || accounts.with(Vec::len),
@@ -410,7 +404,7 @@ fn recovery(
         let refused = failed == Some(FailureKind::Unauthenticated);
         let retry = !refused && failed.is_some_and(|kind| kind != FailureKind::RateLimited);
         if retry || store.uses_oauth(id) {
-            return Some(ui::accounts::recovery_actions(store, id, retry).into_element());
+            return Some(ui::accounts::recovery_actions(store, id, retry, None).into_element());
         }
         let settings = store
             .server_settings_account(id)

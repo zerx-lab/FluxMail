@@ -54,6 +54,8 @@ pub(crate) struct IncomingMailAlert {
     pub(crate) sender_short_name: SharedString,
     pub(crate) sender_address: SharedString,
     pub(crate) subject: SharedString,
+    /// When the message was sent, in Unix seconds; `None` in the preview.
+    pub(crate) date: Option<i64>,
     pub(crate) preview: Option<SharedString>,
     pub(crate) is_vip: bool,
     pub(crate) phishing: bool,
@@ -68,7 +70,7 @@ pub(crate) struct IncomingMailAlert {
 impl IncomingMailAlert {
     /// Builds an alert from a stored [`MessageSummary`].
     pub(crate) fn from_summary(summary: &MessageSummary, is_vip: bool) -> Self {
-        let (sender_name, sender_address) = match &summary.from {
+        let (sender_name, sender_short_name, sender_address) = match &summary.from {
             Some(from) => {
                 let addr = from.address.trim();
                 let name = from
@@ -77,11 +79,17 @@ impl IncomingMailAlert {
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                     .unwrap_or(addr);
-                (name.to_owned(), addr.to_owned())
+                (
+                    name.to_owned(),
+                    short_sender_name(name, addr),
+                    addr.to_owned(),
+                )
             }
-            None => (nsh_core::t!("mail.unknown_sender"), String::new()),
+            None => {
+                let unknown = nsh_core::t!("mail.reader.unknown_sender");
+                (unknown.clone(), unknown, String::new())
+            }
         };
-        let sender_short_name = short_sender_name(&sender_name, &sender_address);
         let subject = summary.subject.trim();
         let subject = if subject.is_empty() {
             nsh_core::t!("mail.no_subject")
@@ -102,6 +110,7 @@ impl IncomingMailAlert {
             sender_short_name: SharedString::from(sender_short_name),
             sender_address: SharedString::from(sender_address),
             subject: SharedString::from(subject),
+            date: Some(summary.date),
             preview,
             is_vip,
             phishing: summary.phishing(),
@@ -127,6 +136,7 @@ impl IncomingMailAlert {
             sender_short_name: SharedString::from(short),
             sender_address: SharedString::from("sam@fluxmail.app"),
             subject: SharedString::from(nsh_core::t!("notifications.island.preview_subject")),
+            date: None,
             preview: None,
             is_vip: false,
             phishing: false,
@@ -213,6 +223,9 @@ pub(crate) struct MailAlerts {
     phase: Signal<IslandPhase>,
     alert: Signal<Option<IncomingMailAlert>>,
     reply_draft: Signal<String>,
+    /// The island was asked to close over a typed reply; the next time
+    /// discards it.
+    discard_asked: Signal<bool>,
     /// The reply field takes the focus once it shows.
     reply_focus: Signal<bool>,
     island: Stored<IslandState>,
@@ -244,6 +257,7 @@ impl MailAlerts {
             phase: signal(IslandPhase::Hidden),
             alert: signal(None),
             reply_draft: signal(String::new()),
+            discard_asked: signal(false),
             reply_focus: signal(false),
             island: stored(IslandState::default()),
             permission: signal(NotificationPermission::Default),
@@ -340,6 +354,7 @@ impl MailAlerts {
                         cache.remove(*id);
                     }
                 });
+                self.forget_queued(ids);
             }
             Event::NewMail {
                 messages,
@@ -352,7 +367,9 @@ impl MailAlerts {
                     .with(|events| *events = events.wrapping_add(1));
                 self.settings.set(Some(settings.clone()));
             }
-            Event::OutboxChanged(_) | Event::MessageSent { .. } => self.follow_reply(event),
+            Event::OutboxChanged(_)
+            | Event::MessageSent { .. }
+            | Event::OutgoingCanceled { .. } => self.follow_reply(event),
             _ => {}
         }
     }

@@ -1,5 +1,8 @@
 -- Preserve usage across derived index invalidation (moves, snoozes, etc.).
 -- Only deletion or replacement of the actual MIME source forgets its parts.
+-- `recent` moves with every recorded or cleared use: it orders them, and
+-- unlike `revision` says nothing about any other list of files.
+ALTER TABLE attachment_revision ADD COLUMN recent INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE attachment_pins (
     message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
     part TEXT NOT NULL,

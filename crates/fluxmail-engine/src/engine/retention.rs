@@ -6,13 +6,20 @@
 //! policy works the same for every driver and while offline. The snooze
 //! timer (see [`super::snooze`]) runs the policies once an [`INTERVAL`];
 //! setting one runs it at once.
+//!
+//! What the person put by for later (snoozed, set aside, pinned, waiting for
+//! a reply) is left alone, however old. The days of a message that came back
+//! from a snooze count from its return, so that the person gets to see it. In
+//! Trash the days count from when a message got there, so that one deleted by
+//! mistake can be taken back.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use fluxmail_proto::{
-    AccountId, Event, FlagChange, MailboxId, MailboxRole, RetentionAction, RetentionPolicy,
-    SearchCriteria, SearchScope,
+    AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId, RetentionAction,
+    RetentionPolicy, SearchCriteria, SearchScope,
 };
 
 use super::Engine;
@@ -48,7 +55,12 @@ impl Engine {
                 .mailbox(policy.mailbox)?
                 .ok_or(Error::MailboxNotFound(policy.mailbox))?
                 .mailbox;
-            if target(&*storage, mailbox.account, policy.action)? == Some(policy.mailbox) {
+            if let Some(archive) = policy.archive
+                && storage.mailbox(archive)?.is_none()
+            {
+                return Err(Error::MailboxNotFound(archive));
+            }
+            if target(&*storage, mailbox.account, &policy)? == Some(policy.mailbox) {
                 return Err(Error::InvalidRetention(
                     "a folder cannot be kept by moving its messages into itself".to_owned(),
                 ));
@@ -104,9 +116,9 @@ pub(crate) fn check(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<Op
 }
 
 /// Archives, trashes or deletes the messages of the policy's folder that
-/// are old enough and not left alone by its options; how many it dealt
-/// with. A message that a queued operation has yet to place is left for the
-/// next run.
+/// are old enough and not left alone by its options or put by for later; how
+/// many it dealt with. A message that a queued operation has yet to place is
+/// left for the next run.
 fn apply(
     shared: &Arc<Shared>,
     storage: &mut Locked<'_>,
@@ -116,18 +128,26 @@ fn apply(
         return Ok(0);
     };
     let account = stored.mailbox.account;
-    // Dated at least `older_than_days` ago.
+    // At least `older_than_days` ago.
     let cutoff = shared
         .clock
         .now()
         .saturating_sub(i64::from(policy.older_than_days).saturating_mul(DAY))
         .saturating_add(1);
+    let in_trash = stored.mailbox.role == MailboxRole::Trash;
     let criteria = SearchCriteria {
-        before: Some(cutoff),
+        before: (!in_trash).then_some(cutoff),
+        saved_before: in_trash.then_some(cutoff),
         unread: policy.only_read.then_some(false),
         flagged: policy.skip_flagged.then_some(false),
         ..SearchCriteria::default()
     };
+    let awaiting_reply: HashSet<MessageId> = storage
+        .reply_reminders()?
+        .into_iter()
+        .filter(|reminder| !reminder.fired)
+        .map(|reminder| reminder.message)
+        .collect();
     let page_len = usize::try_from(PAGE).unwrap_or(usize::MAX);
     let mut ids = Vec::new();
     let mut after = None;
@@ -135,7 +155,17 @@ fn apply(
         let page = storage.search(SearchScope::Mailbox(policy.mailbox), &criteria, after, PAGE)?;
         after = page.last().map(|message| (message.date, message.id));
         let full = page.len() >= page_len;
-        ids.extend(page.iter().map(|message| message.id));
+        ids.extend(
+            page.iter()
+                .filter(|message| {
+                    message.snoozed_until.is_none()
+                        && message.returned_at.is_none_or(|at| at < cutoff)
+                        && !message.set_aside
+                        && !message.pinned
+                        && !awaiting_reply.contains(&message.id)
+                })
+                .map(|message| message.id),
+        );
         if !full {
             break;
         }
@@ -149,32 +179,45 @@ fn apply(
     let placed = place(&**storage, ids)?;
     let count = placed.len();
     let push = |account: AccountId| shared.push_flags(account);
-    match target(&**storage, account, policy.action)? {
+    match target(&**storage, account, policy)? {
+        // The chosen archive is gone, and the server's own is this folder.
+        Some(to) if to == policy.mailbox => return Ok(0),
         Some(to) => move_with(shared, &push, storage, placed, to, &FlagChange::default())?,
         None => erase_placed(shared, &push, storage, account, placed, true)?,
     }
     Ok(count)
 }
 
-/// The folder the action moves messages to; `None` for deleting.
+/// The folder the policy moves messages to; `None` for deleting.
 fn target(
     storage: &dyn Storage,
     account: AccountId,
-    action: RetentionAction,
+    policy: &RetentionPolicy,
 ) -> Result<Option<MailboxId>, Error> {
-    match action {
+    match policy.action {
         RetentionAction::Delete => Ok(None),
         RetentionAction::Trash => role_mailbox(storage, account, MailboxRole::Trash).map(Some),
-        RetentionAction::Archive => match role_mailbox(storage, account, MailboxRole::Archive) {
-            // Gmail keeps its archive in All Mail.
-            Err(Error::NoRoleMailbox { .. }) => role_mailbox(storage, account, MailboxRole::All)
-                .map(Some)
-                .map_err(|_| Error::NoRoleMailbox {
-                    account,
-                    role: MailboxRole::Archive,
-                }),
-            found => found.map(Some),
-        },
+        RetentionAction::Archive => {
+            if let Some(id) = policy.archive
+                && let Some(chosen) = storage.mailbox(id)?
+                && chosen.mailbox.account == account
+                && chosen.mailbox.can_be_archive()
+            {
+                return Ok(Some(id));
+            }
+            match role_mailbox(storage, account, MailboxRole::Archive) {
+                // Gmail keeps its archive in All Mail.
+                Err(Error::NoRoleMailbox { .. }) => {
+                    role_mailbox(storage, account, MailboxRole::All)
+                        .map(Some)
+                        .map_err(|_| Error::NoRoleMailbox {
+                            account,
+                            role: MailboxRole::Archive,
+                        })
+                }
+                found => found.map(Some),
+            }
+        }
     }
 }
 

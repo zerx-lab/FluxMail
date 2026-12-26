@@ -290,6 +290,44 @@ fn folders_follow_every_page() {
 }
 
 #[test]
+fn a_folder_change_whose_answer_was_lost_succeeds_when_it_is_sent_again() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let work = session.create_folder(None, "Work", None).unwrap();
+    // The same name elsewhere is another folder.
+    session.create_folder(None, "Sub", None).unwrap();
+    let lose = |needle: &str| {
+        fake.state().faults.push(BatchFault {
+            method: "POST",
+            needle: needle.to_owned(),
+            status: 0,
+            retry_after: None,
+            committed: true,
+        });
+    };
+
+    lose("childFolders");
+    let error = session.create_folder(Some(&work), "Sub", None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    let made = {
+        let state = fake.state();
+        let made = state.folders.iter().find(|f| f.parent == work).unwrap();
+        made.id.clone()
+    };
+    let sub = session.create_folder(Some(&work), "Sub", None).unwrap();
+    assert_eq!(sub, made);
+    // A name that differs in case only is refused, not taken for it.
+    let error = session.create_folder(Some(&work), "SUB", None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+
+    lose("permanentDelete");
+    assert!(session.delete_folder(&sub).is_err());
+    session.delete_folder(&sub).unwrap();
+    assert!(fake.state().folders.iter().all(|f| f.id != sub));
+    assert_clean(&fake);
+}
+
+#[test]
 fn folders_are_created_renamed_moved_and_deleted() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
@@ -906,6 +944,32 @@ fn messages_paged_back_to_are_followed_from_then_on() {
 }
 
 #[test]
+fn a_message_beyond_the_history_boundary_is_only_followed_by_id() {
+    let fake = FakeGraph::start();
+    let all: Vec<String> = (0..4)
+        .map(|n| add(&fake, INBOX, &format!("p{n}"), T0 + n * 60))
+        .collect();
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 2).unwrap();
+    assert!(!session.reports_whole_folder(&first.state));
+
+    fake.state().update(&all[1], |m| m.read = true);
+    let round = session.changes(INBOX, Some(&first.state), 2).unwrap();
+    assert!(round.upserted.is_empty() && !round.more);
+    fake.state().remove(&all[0]);
+    let found = session.items(INBOX, &[&all[0], &all[1]]).unwrap();
+    assert!(matches!(
+        found.as_slice(),
+        [Ok(None), Ok(Some(item))] if item.flags.seen
+    ));
+
+    let page = session.older(INBOX, &round.state, 10).unwrap();
+    let (_, _, state) = finish_round(session.as_mut(), &page.state.unwrap(), 2);
+    assert!(session.reports_whole_folder(&state));
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_folder_paged_to_its_end_is_followed_whole() {
     let fake = FakeGraph::start();
     let all: Vec<String> = (0..6)
@@ -1406,6 +1470,19 @@ fn a_move_into_a_folder_shows_in_that_folders_next_delta() {
     assert_eq!(ids(&arrived.upserted), [a.as_str()]);
     let left = session.changes(SENT, Some(&sent_before.state), 10).unwrap();
     assert_eq!(left.removed, [a]);
+}
+
+#[test]
+fn a_message_that_is_gone_is_left_out_of_a_move() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let mut session = open(&fake);
+    let moved = session
+        .move_items(&["gone".to_owned(), a.clone()], INBOX, TRASH)
+        .unwrap();
+    assert_eq!(moved, [(a.clone(), a.clone())]);
+    assert_eq!(fake.state().message_ref(&a).folder, TRASH);
+    assert_clean(&fake);
 }
 
 #[test]

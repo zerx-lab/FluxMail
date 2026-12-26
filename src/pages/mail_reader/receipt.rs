@@ -153,6 +153,7 @@ pub(super) fn receipt_bar(
                             address = asked_by.get().unwrap_or_default()
                         )
                     }))
+                    .child(fine_print(tr("mail.reader.receipt.effect")))
                     .child(dynamic(move || {
                         failure
                             .get()

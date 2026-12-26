@@ -131,6 +131,19 @@ fn assess(auth: &MessageAuthentication, shown: Option<&str>, impersonates: bool)
     }
 }
 
+/// Whether DMARC failed, here or by the server's word on this author,
+/// whatever the domain asks to be done about it.
+fn failed_dmarc(auth: &MessageAuthentication) -> bool {
+    let author = auth.dmarc.from_domain.as_deref();
+    auth.dmarc.result == AuthVerdict::Fail
+        || auth.reported.iter().any(|report| {
+            report.dmarc == Some(AuthVerdict::Fail)
+                && report.dmarc_domain.as_deref().is_none_or(|domain| {
+                    author.is_none_or(|author| domain.eq_ignore_ascii_case(author))
+                })
+        })
+}
+
 /// The check of the message shown. It outlives the envelope, which is drawn
 /// again whenever the message's summary changes.
 #[derive(Clone, Copy)]
@@ -141,6 +154,9 @@ pub(super) struct Trust {
     result: Resource<MessageAuthentication, Message>,
     identities: Resource<Vec<Identity>, Message>,
     verdict: Memo<Option<Verdict>>,
+    cleared: Memo<bool>,
+    failed: Memo<bool>,
+    checking: Memo<bool>,
     protected: Memo<Option<Protected>>,
     impersonates: Memo<bool>,
     open: Signal<bool>,
@@ -160,7 +176,7 @@ impl Trust {
         body: BodyHandle,
         address: Memo<Option<String>>,
         account: impl Fn() -> Option<AccountId> + 'static,
-        received: impl Fn() -> bool + 'static,
+        received: impl Fn() -> bool + Copy + 'static,
         reporting: Signal<bool>,
     ) -> Self {
         let ready = computed(move || {
@@ -216,6 +232,30 @@ impl Trust {
             let shown = address.with(|address| author_domain(address.as_deref()?));
             result.with(|auth| auth.map(|auth| assess(auth, shown.as_deref(), false)))
         });
+        let cleared = computed(move || match verdict.get() {
+            Some(Verdict::Verified | Verdict::Unconfirmed) => true,
+            Some(Verdict::Suspicious | Verdict::Unavailable) => false,
+            // Mail of one's own gets no verdict; a check under way has none
+            // yet.
+            None => {
+                !received()
+                    || (ready.get()
+                        && never_arrived.get()
+                        && identities.with(|identities| identities.is_some()))
+            }
+        });
+        let failed = computed(move || {
+            matches!(
+                verdict.get(),
+                Some(Verdict::Unconfirmed | Verdict::Suspicious)
+            ) && result.with(|auth| auth.is_some_and(failed_dmarc))
+        });
+        let checking = computed(move || match verdict.get() {
+            // The person had it tried again.
+            Some(Verdict::Unavailable) => result.loading() || identities.loading(),
+            Some(Verdict::Verified | Verdict::Unconfirmed | Verdict::Suspicious) => false,
+            None => !cleared.get(),
+        });
         Self {
             store,
             id,
@@ -223,6 +263,9 @@ impl Trust {
             result,
             identities,
             verdict,
+            cleared,
+            failed,
+            checking,
             protected: protected(id, body),
             impersonates,
             open: signal(false),
@@ -233,6 +276,30 @@ impl Trust {
 
     pub(super) fn suspicious(self) -> bool {
         self.verdict.get() == Some(Verdict::Suspicious)
+    }
+
+    /// The check is over and gives no cause for alarm.
+    pub(super) fn cleared(self) -> bool {
+        self.cleared.get()
+    }
+
+    /// DMARC failed and nothing else verifies the sender, also where the
+    /// domain asks for nothing to be done and the verdict stays quiet.
+    pub(super) fn failed(self) -> bool {
+        self.failed.get()
+    }
+
+    /// Whether what the person allowed the sender for good holds for this
+    /// message. It waits for the check, and a failed one withholds it: anyone
+    /// can write their address.
+    pub(super) fn honors_permission(self) -> bool {
+        self.cleared() && !self.failed()
+    }
+
+    /// The check is still under way: nothing is known of the sender yet,
+    /// good or bad.
+    pub(super) fn checking(self) -> bool {
+        self.checking.get()
     }
 
     /// The domain the message claims to come from.
@@ -326,6 +393,7 @@ impl Trust {
             reporting,
             ..
         } = self;
+        let checking = move || result.loading() || identities.loading();
         let action = match verdict {
             Verdict::Suspicious => Some(
                 ui::sized_button(
@@ -344,6 +412,8 @@ impl Trust {
             Verdict::Unavailable => Some(
                 ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("common.retry"))
                     .self_start()
+                    .disabled(checking)
+                    .busy(checking)
                     .on_press(move || {
                         if untracked(|| identities.with_error(|error| error.is_some())) {
                             identities.refetch();

@@ -34,12 +34,9 @@ impl ContactPreferences {
             .unwrap_or_default()
     }
 
-    fn save(&self) {
-        if let Ok(json) = serde_json::to_string(self)
-            && let Err(error) = Storage::set_item(KEY, json)
-        {
-            log::warn!("contact preferences: {error:?}");
-        }
+    fn save(&self) -> Result<(), String> {
+        let json = serde_json::to_string(self).map_err(|error| error.to_string())?;
+        Storage::set_item(KEY, json).map_err(|error| format!("{error:?}"))
     }
 }
 
@@ -130,6 +127,7 @@ impl Store {
         existing: Option<Contact>,
         fields: ContactFields,
         account: Option<AccountId>,
+        group: Option<ContactId>,
     ) -> Result<(), Message> {
         // Saving a collected address into a remote book creates a card there;
         // the engine absorbs the collected record while preserving usage.
@@ -138,7 +136,11 @@ impl Store {
                 original: Box::new(card),
                 fields: Box::new(fields),
             },
-            _ => Command::AddContact { fields, account },
+            _ => Command::AddContact {
+                fields,
+                account,
+                group,
+            },
         };
         self.send(command).await.map_err(contact_error)
     }
@@ -172,10 +174,22 @@ impl Store {
     }
 
     fn change_contact_prefs(self, update: impl FnOnce(&mut ContactPreferences)) {
+        let mut saved = Ok(());
         self.contact_prefs.update(|prefs| {
             update(prefs);
-            prefs.save();
+            saved = prefs.save();
         });
+        // Each write saves every choice, so the next success ends the failure.
+        let already_reported = self.contact_prefs_unsaved.replace(saved.is_err());
+        if let Err(error) = saved
+            && !already_reported
+        {
+            log::warn!("contact preferences: not saved: {error}");
+            self.report(
+                "notifications.preferences",
+                Message::Label("notifications.preferences.detail"),
+            );
+        }
     }
 
     pub(crate) fn favorite_contacts(self) -> Vec<ContactId> {

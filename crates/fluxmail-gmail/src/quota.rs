@@ -140,6 +140,9 @@ impl State {
             )
             .with_retry_after(wait));
         }
+        if cost == 0 {
+            return Ok(());
+        }
         while let Some(&(at, units)) = self.charges.front() {
             if now.duration_since(at) < WINDOW {
                 break;
@@ -336,6 +339,20 @@ mod tests {
         assert_eq!(state.throttle(next, Some(requested), 150), requested);
         state.success(next + requested);
         assert_eq!(state.throttle(next + requested, None, 150), first);
+    }
+
+    #[test]
+    fn a_free_request_passes_a_full_window_but_not_a_server_cooldown() {
+        let at = now();
+        let mut state = State::new(at);
+        state.admit(at, USER_LIMIT, Foreground).unwrap();
+        assert!(state.admit(at, 1, Foreground).is_err());
+        for priority in [Foreground, Search, Background] {
+            state.admit(at, 0, priority).unwrap();
+        }
+        state.throttle(at, None, 0);
+        let blocked = state.admit(at, 0, Foreground).unwrap_err();
+        assert_eq!(blocked.kind, RemoteErrorKind::RateLimited);
     }
 
     #[test]

@@ -204,6 +204,7 @@ fn staged_templates_keep_bytes_after_release_and_expired_updates_are_atomic() {
             token: token.clone(),
             size: 3,
             expected_sender: None,
+            copied_from: None,
             source: Some(fluxmail_proto::AttachmentRef {
                 message: fluxmail_proto::MessageId::new(1),
                 generation: 1,
@@ -432,6 +433,36 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
     // A row without a value keeps its placeholder.
     assert!(all[2].1.contains("your code is {{code}}."), "{}", all[2].1);
     assert!(!all.iter().any(|(_, raw)| raw.contains("team@example.org")));
+}
+
+#[test]
+fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
+    const ROWS: usize = 6;
+    let (rig, _) = Rig::sending(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+    rig.drain();
+
+    rig.engine
+        .execute(Command::SendMerge {
+            request: MergeRequest {
+                template,
+                account: rig.account,
+                identity: None,
+                compose: ComposeId(100),
+                rows: (0..ROWS)
+                    .map(|at| row(&format!("reader{at}@example.org"), &[("name", "Ann")]))
+                    .collect(),
+            },
+        })
+        .unwrap();
+
+    // The worker announces what it does with the messages after that.
+    let first = rig.drain().into_iter().find_map(|event| match event {
+        Event::OutboxChanged(items) => Some(items.len()),
+        _ => None,
+    });
+    assert_eq!(first, Some(ROWS));
 }
 
 #[test]

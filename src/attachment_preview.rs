@@ -2,11 +2,12 @@
 //! decoder, image dimension guard, and `${cacheDir}/preview` LRU cache.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use fluxmail_proto::{Attachment, AttachmentLocation};
@@ -69,6 +70,43 @@ pub(crate) enum ArchiveFormat {
     Tar,
     TarGz,
     Gzip,
+}
+
+/// The words the parser adds to a file's own content. It runs off the UI
+/// thread, where no translation can be read, so they come along.
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewLabels {
+    slides_note: String,
+    slide: String,
+    page: String,
+    column: String,
+    sheet: String,
+    truncated: String,
+    no_text: String,
+}
+
+impl PreviewLabels {
+    /// In the language shown now.
+    pub(crate) fn current() -> Self {
+        Self::read(|key| nsh_core::t!(key))
+    }
+
+    fn read(text: impl Fn(&'static str) -> String) -> Self {
+        Self {
+            slides_note: text("mail.reader.preview.slides_note"),
+            slide: text("mail.reader.preview.slide"),
+            page: text("mail.reader.preview.page"),
+            column: text("mail.reader.preview.column"),
+            sheet: text("mail.reader.preview.sheet"),
+            truncated: text("mail.reader.preview.truncated"),
+            no_text: text("mail.reader.preview.no_text"),
+        }
+    }
+}
+
+/// `label` with its number in place.
+fn numbered(label: &str, number: usize) -> String {
+    label.replace("%{number}", &number.to_string())
 }
 
 /// How many bytes the reader should fetch when the user clicks an attachment.
@@ -366,7 +404,9 @@ pub(crate) fn classify_format(
         };
     }
     if is_raster_image(effective_mime, ext.as_deref()) {
-        let mime = if effective_mime.starts_with("image/") {
+        // Any other type is the sender's own text, which would become part
+        // of a `data:` URL.
+        let mime = if is_raster_image(effective_mime, None) {
             effective_mime.to_owned()
         } else {
             raster_mime_from_ext(ext.as_deref()).to_owned()
@@ -453,6 +493,20 @@ pub(crate) fn plan_fetch_strategy(attachment: &Attachment, force_full: bool) -> 
         }
         _ => FetchStrategy::Full,
     }
+}
+
+fn svg_preview(bytes: &[u8], is_partial: bool) -> Result<ParsedPreview, String> {
+    let (markup, _) = decode_text_bytes(bytes, is_partial);
+    Ok(ParsedPreview::Svg {
+        sanitized_markup: sanitize_svg(&markup)?,
+    })
+}
+
+/// Whether `bytes` may be an SVG, plain or compressed. NSH goes by the
+/// content of an image, not by its name, and would draw one itself.
+fn may_be_svg(bytes: &[u8]) -> bool {
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    bytes.starts_with(&[0x1F, 0x8B]) || text.trim_ascii_start().starts_with(b"<")
 }
 
 /// Checks image headers to reject pixel-flood bombs before UI rendering.
@@ -543,14 +597,23 @@ fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Decodes arbitrary text bytes with UTF-8 / UTF-16 BOM / GB18030 / Shift-JIS /
-/// Windows-1252 fallback, stripping invisible spoofing characters.
-pub(crate) fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
+/// Windows-1252 fallback, stripping invisible spoofing characters. The start
+/// of a longer file (`is_partial`) may end inside a character, which is left
+/// out.
+pub(crate) fn decode_text_bytes(bytes: &[u8], is_partial: bool) -> (String, &'static str) {
     if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         let slice = bytes.get(bom_len..).unwrap_or(bytes);
-        let (decoded, _, _) = enc.decode(slice);
+        let (decoded, _) = decode_as(enc, slice, is_partial);
         return (clean_invisible_text(&decoded), enc.name());
     }
-    if let Ok(utf8) = std::str::from_utf8(bytes) {
+    let utf8 = match std::str::from_utf8(bytes) {
+        Ok(utf8) => Some(utf8),
+        Err(error) if is_partial && error.error_len().is_none() => bytes
+            .get(..error.valid_up_to())
+            .and_then(|whole| std::str::from_utf8(whole).ok()),
+        Err(_) => None,
+    };
+    if let Some(utf8) = utf8 {
         return (clean_invisible_text(utf8), "UTF-8");
     }
     // Try GB18030 first (common for CJK email attachments), then Shift_JIS, else Windows-1252.
@@ -559,13 +622,33 @@ pub(crate) fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
         encoding_rs::SHIFT_JIS,
         encoding_rs::WINDOWS_1252,
     ] {
-        let (decoded, _, had_errors) = enc.decode(bytes);
+        let (decoded, had_errors) = decode_as(enc, bytes, is_partial);
         if !had_errors {
             return (clean_invisible_text(&decoded), enc.name());
         }
     }
     let (decoded, _, _) = encoding_rs::UTF_8.decode(bytes);
     (clean_invisible_text(&decoded), "UTF-8 (lossy)")
+}
+
+/// `bytes` in `encoding`, and whether some of them are no text in it. An
+/// unfinished character at the end of a partial file is not such an error.
+fn decode_as<'a>(
+    encoding: &'static encoding_rs::Encoding,
+    bytes: &'a [u8],
+    is_partial: bool,
+) -> (Cow<'a, str>, bool) {
+    if !is_partial {
+        return encoding.decode_without_bom_handling(bytes);
+    }
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut text = String::with_capacity(
+        decoder
+            .max_utf8_buffer_length(bytes.len())
+            .unwrap_or(bytes.len()),
+    );
+    let (_, _, had_errors) = decoder.decode_to_string(bytes, &mut text, false);
+    (Cow::Owned(text), had_errors)
 }
 
 /// Writes non-protected attachment bytes into `${cache_root}/preview/` keyed by
@@ -678,6 +761,7 @@ pub(crate) fn parse_attachment_preview(
     bytes: &[u8],
     is_partial: bool,
     cache_root: Option<&Path>,
+    labels: &PreviewLabels,
 ) -> Result<ParsedPreview, String> {
     let sniffed = sniff_magic_mime(bytes);
     let format = classify_format(attachment, sniffed);
@@ -687,6 +771,7 @@ pub(crate) fn parse_attachment_preview(
         is_partial.then(|| format_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
 
     match format {
+        AttachmentFormat::Image { .. } if may_be_svg(bytes) => svg_preview(bytes, is_partial),
         AttachmentFormat::Image { mime } => {
             let dimensions = check_image_dimensions(bytes)?;
             if let Some(root) = cache_root
@@ -704,20 +789,14 @@ pub(crate) fn parse_attachment_preview(
                 dimensions,
             })
         }
-        AttachmentFormat::Svg => {
-            let (raw_text, _) = decode_text_bytes(bytes);
-            let sanitized = sanitize_svg(&raw_text)?;
-            Ok(ParsedPreview::Svg {
-                sanitized_markup: sanitized,
-            })
-        }
+        AttachmentFormat::Svg => svg_preview(bytes, is_partial),
         AttachmentFormat::Markdown => {
             if looks_binary(bytes) {
                 return Ok(ParsedPreview::Unsupported {
                     mime: attachment.mime_type.clone(),
                 });
             }
-            let (source, charset) = decode_text_bytes(bytes);
+            let (source, charset) = decode_text_bytes(bytes, is_partial);
             Ok(ParsedPreview::Markdown {
                 source,
                 charset: charset.to_owned(),
@@ -730,7 +809,7 @@ pub(crate) fn parse_attachment_preview(
                     mime: attachment.mime_type.clone(),
                 });
             }
-            let (patch, _) = decode_text_bytes(bytes);
+            let (patch, _) = decode_text_bytes(bytes, is_partial);
             Ok(ParsedPreview::Diff {
                 patch,
                 truncated: truncated_note,
@@ -742,7 +821,7 @@ pub(crate) fn parse_attachment_preview(
                     mime: attachment.mime_type.clone(),
                 });
             }
-            let (source, _) = decode_text_bytes(bytes);
+            let (source, _) = decode_text_bytes(bytes, is_partial);
             if !is_partial && let Ok(val) = serde_json::from_str::<serde_json::Value>(&source) {
                 let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| source.clone());
                 let mut count = 0usize;
@@ -767,7 +846,7 @@ pub(crate) fn parse_attachment_preview(
                     mime: attachment.mime_type.clone(),
                 });
             }
-            let (source, _) = decode_text_bytes(bytes);
+            let (source, _) = decode_text_bytes(bytes, is_partial);
             if !is_partial && let Ok(doc) = roxmltree::Document::parse(&source) {
                 let mut count = 0usize;
                 let root = xml_node_to_tree(doc.root_element(), "0", &mut count);
@@ -792,7 +871,7 @@ pub(crate) fn parse_attachment_preview(
                     mime: attachment.mime_type.clone(),
                 });
             }
-            let (source, charset) = decode_text_bytes(bytes);
+            let (source, charset) = decode_text_bytes(bytes, is_partial);
             Ok(ParsedPreview::Code {
                 source,
                 language,
@@ -801,8 +880,8 @@ pub(crate) fn parse_attachment_preview(
             })
         }
         AttachmentFormat::Csv { delimiter } => {
-            let (decoded, _) = decode_text_bytes(bytes);
-            let sheet = parse_csv_sheet(&decoded, delimiter, &safe.name)?;
+            let (decoded, _) = decode_text_bytes(bytes, is_partial);
+            let sheet = parse_csv_sheet(&decoded, delimiter, &safe.name, labels)?;
             Ok(ParsedPreview::Table {
                 sheets: vec![sheet],
                 truncated: truncated_note,
@@ -810,9 +889,9 @@ pub(crate) fn parse_attachment_preview(
         }
         AttachmentFormat::Spreadsheet => {
             let sheets = if ext == "ods" {
-                parse_ods_sheets(bytes)?
+                parse_ods_sheets(bytes, labels)?
             } else {
-                parse_xlsx_sheets(bytes)?
+                parse_xlsx_sheets(bytes, labels)?
             };
             if sheets.is_empty() {
                 return Err("No readable sheets found in spreadsheet.".to_owned());
@@ -826,7 +905,7 @@ pub(crate) fn parse_attachment_preview(
             let md = if ext == "odt" {
                 parse_odt_markdown(bytes)?
             } else {
-                parse_docx_markdown(bytes)?
+                parse_docx_markdown(bytes, labels)?
             };
             Ok(ParsedPreview::RichDocument {
                 title: Some(safe.name),
@@ -835,22 +914,22 @@ pub(crate) fn parse_attachment_preview(
             })
         }
         AttachmentFormat::Presentation => {
-            let md = parse_pptx_markdown(bytes)?;
+            let md = parse_pptx_markdown(bytes, labels)?;
             Ok(ParsedPreview::RichDocument {
                 title: Some(safe.name),
                 markdown: md,
-                note: Some("Slide outline preview (text extracted locally).".to_owned()),
+                note: Some(labels.slides_note.clone()),
             })
         }
         AttachmentFormat::Epub => {
-            let (title, md) = parse_epub_markdown(bytes)?;
+            let (title, md) = parse_epub_markdown(bytes, labels)?;
             Ok(ParsedPreview::RichDocument {
                 title: title.or(Some(safe.name)),
                 markdown: md,
                 note: None,
             })
         }
-        AttachmentFormat::Ofd => parse_ofd_preview(bytes, &safe.name),
+        AttachmentFormat::Ofd => parse_ofd_preview(bytes, &safe.name, labels),
         AttachmentFormat::Archive { kind } => parse_archive_listing(bytes, kind),
         AttachmentFormat::Pdf => {
             let summary = parse_pdf_summary(bytes);
@@ -860,7 +939,7 @@ pub(crate) fn parse_attachment_preview(
             })
         }
         AttachmentFormat::Html => {
-            let (raw, _) = decode_text_bytes(bytes);
+            let (raw, _) = decode_text_bytes(bytes, is_partial);
             let safe_html = ammonia::Builder::default()
                 .url_schemes(std::collections::HashSet::from(["https", "mailto"]))
                 .clean(&raw)
@@ -897,7 +976,7 @@ pub(crate) fn parse_attachment_preview(
         }
         AttachmentFormat::Email => parse_eml_preview(bytes),
         AttachmentFormat::Calendar => {
-            let (raw, _) = decode_text_bytes(bytes);
+            let (raw, _) = decode_text_bytes(bytes, is_partial);
             let events = parse_ics_events(&raw);
             Ok(ParsedPreview::Calendar {
                 events,
@@ -905,7 +984,7 @@ pub(crate) fn parse_attachment_preview(
             })
         }
         AttachmentFormat::Contact => {
-            let (raw, _) = decode_text_bytes(bytes);
+            let (raw, _) = decode_text_bytes(bytes, is_partial);
             let cards = parse_vcf_cards(&raw);
             Ok(ParsedPreview::Contact {
                 cards,
@@ -1012,7 +1091,9 @@ pub(crate) fn parse_zip_central_directory_from_tail(
         let name_start = pos + 46;
         let name_end = name_start.checked_add(name_len)?;
         let raw_name = tail.get(name_start..name_end)?;
-        let path = String::from_utf8_lossy(raw_name).into_owned();
+        let extra = tail.get(name_end..name_end.checked_add(extra_len)?)?;
+        let raw_name = zip_unicode_path(extra).unwrap_or(raw_name);
+        let path = decode_zip_name(raw_name).into_owned();
         if !is_traversal_path(&path) {
             let is_dir = path.ends_with('/');
             entries.push(ArchiveEntry {
@@ -1033,6 +1114,66 @@ pub(crate) fn parse_zip_central_directory_from_tail(
     })
 }
 
+/// The name in the Info-ZIP Unicode Path field (0x7075), which stands for
+/// the entry's own: after a version byte and a checksum of the latter.
+fn zip_unicode_path(mut extra: &[u8]) -> Option<&[u8]> {
+    while let [id_low, id_high, len_low, len_high, rest @ ..] = extra {
+        let len = usize::from(u16::from_le_bytes([*len_low, *len_high]));
+        let (field, next) = rest.split_at_checked(len)?;
+        if u16::from_le_bytes([*id_low, *id_high]) == 0x7075 {
+            return field.get(5..);
+        }
+        extra = next;
+    }
+    None
+}
+
+/// The characters of code page 437 from 0x80 on.
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»\
+    ░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀\
+    αßΓπΣσ\u{b5}τΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+
+/// An entry's name as text. Many programs write names in UTF-8 or in the
+/// system's Chinese encoding without marking which, so the bytes decide.
+/// Otherwise they are in code page 437, the format's own. Listing the whole
+/// archive, listing its tail and extracting all name an entry by this.
+fn decode_zip_name(raw: &[u8]) -> Cow<'_, str> {
+    if let Ok(name) = std::str::from_utf8(raw) {
+        return Cow::Borrowed(name);
+    }
+    if has_common_chinese(raw)
+        && let Some(name) =
+            encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw)
+    {
+        return name;
+    }
+    let decode = |byte: &u8| {
+        byte.checked_sub(0x80)
+            .and_then(|high| CP437_HIGH.chars().nth(usize::from(high)))
+            .unwrap_or_else(|| char::from(*byte))
+    };
+    Cow::Owned(raw.iter().map(decode).collect())
+}
+
+/// Whether `raw`, read as GB18030, has one of the common Chinese characters,
+/// those of GB2312. The accented letters of Western names also pair up with
+/// what follows them, but to rarer characters or, two in a row as in
+/// `compañía`, to the kana and symbols GB2312 has below 0xB0.
+fn has_common_chinese(mut raw: &[u8]) -> bool {
+    while let [lead, rest @ ..] = raw {
+        raw = match rest {
+            [trail, rest @ ..] if !lead.is_ascii() => {
+                if matches!(*lead, 0xB0..=0xF7) && *trail >= 0xA1 {
+                    return true;
+                }
+                rest
+            }
+            _ => rest,
+        };
+    }
+    false
+}
+
 /// Safely extracts one entry from a ZIP, TAR, or TAR.GZ archive for recursive
 /// in-app preview, enforcing path-traversal and size caps.
 pub(crate) fn extract_archive_entry(
@@ -1047,7 +1188,14 @@ pub(crate) fn extract_archive_entry(
         ArchiveFormat::Zip => {
             let mut archive =
                 zip::ZipArchive::new(Cursor::new(archive_bytes)).map_err(|e| e.to_string())?;
-            let mut file = archive.by_name(entry_path).map_err(|e| e.to_string())?;
+            let index = (0..archive.len())
+                .find(|index| {
+                    archive
+                        .by_index_raw(*index)
+                        .is_ok_and(|file| decode_zip_name(file.name_raw()) == entry_path)
+                })
+                .ok_or_else(|| "Archive entry not found.".to_owned())?;
+            let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
             if file.size() > MAX_ARCHIVE_ENTRY_BYTES {
                 return Err("Archive entry exceeds safe preview size limit.".to_owned());
             }
@@ -1123,7 +1271,7 @@ fn parse_archive_listing(bytes: &[u8], kind: ArchiveFormat) -> Result<ParsedPrev
                 let Ok(file) = archive.by_index_raw(idx) else {
                     continue;
                 };
-                let path = file.name().to_owned();
+                let path = decode_zip_name(file.name_raw()).into_owned();
                 if is_traversal_path(&path) {
                     continue;
                 }
@@ -1197,7 +1345,12 @@ fn parse_archive_listing(bytes: &[u8], kind: ArchiveFormat) -> Result<ParsedPrev
     })
 }
 
-fn parse_csv_sheet(text: &str, delimiter: u8, name: &str) -> Result<SheetData, String> {
+fn parse_csv_sheet(
+    text: &str,
+    delimiter: u8,
+    name: &str,
+    labels: &PreviewLabels,
+) -> Result<SheetData, String> {
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
@@ -1223,7 +1376,7 @@ fn parse_csv_sheet(text: &str, delimiter: u8, name: &str) -> Result<SheetData, S
     if rows.is_empty() {
         return Ok(SheetData {
             name: name.to_owned(),
-            headers: vec!["Column 1".to_owned()],
+            headers: vec![numbered(&labels.column, 1)],
             rows: Vec::new(),
             truncated: false,
         });
@@ -1237,7 +1390,7 @@ fn parse_csv_sheet(text: &str, delimiter: u8, name: &str) -> Result<SheetData, S
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("Column {}", idx + 1));
+            .unwrap_or_else(|| numbered(&labels.column, idx + 1));
         headers.push(label);
     }
     for row in &mut rows {
@@ -1265,11 +1418,17 @@ fn read_zip_xml(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Opt
     String::from_utf8(buf).ok()
 }
 
-fn parse_xlsx_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
+fn parse_xlsx_sheets(bytes: &[u8], labels: &PreviewLabels) -> Result<Vec<SheetData>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let shared_strings = read_zip_xml(&mut archive, "xl/sharedStrings.xml")
         .map(|xml| parse_xlsx_shared_strings(&xml))
         .unwrap_or_default();
+    let mut dates = XlsxDates {
+        formats: read_zip_xml(&mut archive, "xl/styles.xml")
+            .map(|xml| parse_xlsx_date_formats(&xml))
+            .unwrap_or_default(),
+        from_1904: false,
+    };
 
     let mut sheet_targets: Vec<(String, String)> = Vec::new();
     if let (Some(wb_xml), Some(rels_xml)) = (
@@ -1290,8 +1449,16 @@ fn parse_xlsx_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
             }
         }
         if let Ok(doc) = roxmltree::Document::parse(&wb_xml) {
+            dates.from_1904 = doc
+                .descendants()
+                .find(|n| n.has_tag_name("workbookPr"))
+                .and_then(|n| n.attribute("date1904"))
+                .is_some_and(|value| matches!(value, "1" | "true"));
             for node in doc.descendants().filter(|n| n.has_tag_name("sheet")) {
-                let name = node.attribute("name").unwrap_or("Sheet").to_owned();
+                let name = node.attribute("name").map_or_else(
+                    || numbered(&labels.sheet, sheet_targets.len() + 1),
+                    str::to_owned,
+                );
                 let rid = node
                     .attributes()
                     .find(|a| a.name() == "id")
@@ -1305,7 +1472,10 @@ fn parse_xlsx_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
         }
     }
     if sheet_targets.is_empty() {
-        sheet_targets.push(("Sheet 1".to_owned(), "xl/worksheets/sheet1.xml".to_owned()));
+        sheet_targets.push((
+            numbered(&labels.sheet, 1),
+            "xl/worksheets/sheet1.xml".to_owned(),
+        ));
     }
 
     let mut sheets = Vec::new();
@@ -1313,7 +1483,7 @@ fn parse_xlsx_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
         let Some(xml) = read_zip_xml(&mut archive, &path) else {
             continue;
         };
-        if let Ok(sheet) = parse_xlsx_worksheet(&sheet_name, &xml, &shared_strings) {
+        if let Ok(sheet) = parse_xlsx_worksheet(&sheet_name, &xml, &shared_strings, &dates) {
             sheets.push(sheet);
         }
     }
@@ -1337,7 +1507,159 @@ fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
     strings
 }
 
-fn parse_xlsx_worksheet(name: &str, xml: &str, shared: &[String]) -> Result<SheetData, String> {
+/// What a workbook says about the numbers that stand for dates.
+struct XlsxDates {
+    /// By cell style; `None` for a style that shows plain numbers.
+    formats: Vec<Option<DateFormat>>,
+    /// Days count from 1904 instead of 1900.
+    from_1904: bool,
+}
+
+/// The parts of a date a number format shows.
+#[derive(Debug, Clone, Copy, Default)]
+struct DateFormat {
+    date: bool,
+    time: bool,
+    /// A length of time: its hours go past 24.
+    elapsed: bool,
+}
+
+impl DateFormat {
+    /// The formats a workbook names without spelling them out, those of the
+    /// Chinese, Japanese and Korean versions included.
+    fn builtin(id: u32) -> Option<Self> {
+        Self::parse(match id {
+            14..=17 | 27..=31 | 36 | 50..=54 | 57 | 58 => "ymd",
+            18..=21 | 32..=35 | 45 | 47 | 55 | 56 => "hms",
+            22 => "ymd hms",
+            46 => "[h]:mm:ss",
+            _ => return None,
+        })
+    }
+
+    fn parse(code: &str) -> Option<Self> {
+        let mut format = Self::default();
+        let mut months_or_minutes = false;
+        let mut chars = code.chars();
+        while let Some(next) = chars.next() {
+            match next.to_ascii_lowercase() {
+                // The formats of negative numbers and zero follow.
+                ';' => break,
+                '"' => {
+                    for quoted in chars.by_ref() {
+                        if quoted == '"' {
+                            break;
+                        }
+                    }
+                }
+                '\\' | '_' | '*' => {
+                    chars.next();
+                }
+                // A color, a language, or hours that go past 24.
+                '[' => {
+                    let inner: String = chars.by_ref().take_while(|c| *c != ']').collect();
+                    let inner = inner.to_ascii_lowercase();
+                    if !inner.is_empty()
+                        && ['h', 'm', 's']
+                            .into_iter()
+                            .any(|unit| inner.trim_matches(unit).is_empty())
+                    {
+                        format.time = true;
+                        format.elapsed = true;
+                    }
+                }
+                'y' | 'd' => format.date = true,
+                'h' | 's' => format.time = true,
+                'm' => months_or_minutes = true,
+                _ => {}
+            }
+        }
+        format.date |= months_or_minutes && !format.time;
+        (format.date || format.time).then_some(format)
+    }
+
+    /// `value`, a count of days, as text. `None` where it is no date.
+    fn show(self, value: &str, from_1904: bool) -> Option<String> {
+        const DAY: u64 = 24 * 60 * 60;
+        let days: f64 = value.trim().parse().ok()?;
+        let total = Duration::try_from_secs_f64(days * 86_400.0 + 0.5)
+            .ok()?
+            .as_secs();
+        let (day, second) = (total / DAY, total % DAY);
+        let clock = |hours: u64| {
+            let (minutes, seconds) = (second / 60 % 60, second % 60);
+            if seconds == 0 {
+                format!("{hours:02}:{minutes:02}")
+            } else {
+                format!("{hours:02}:{minutes:02}:{seconds:02}")
+            }
+        };
+        if self.elapsed {
+            return Some(clock(total / 3600));
+        }
+        // Counting from 1900, day 1 is the first and day 0 no date.
+        let dated = self.date && (day > 0 || from_1904);
+        if !dated {
+            return self.time.then(|| clock(second / 3600));
+        }
+        let date = if day == 60 && !from_1904 {
+            // Excel counts a day that 1900 did not have.
+            "1900-02-29".to_owned()
+        } else {
+            let start = if from_1904 {
+                jiff::civil::date(1904, 1, 1)
+            } else if day < 60 {
+                jiff::civil::date(1899, 12, 31)
+            } else {
+                jiff::civil::date(1899, 12, 30)
+            };
+            let days = jiff::Span::new().try_days(i64::try_from(day).ok()?).ok()?;
+            start.checked_add(days).ok()?.to_string()
+        };
+        Some(if self.time {
+            format!("{date} {}", clock(second / 3600))
+        } else {
+            date
+        })
+    }
+}
+
+/// The date format of each cell style in `xl/styles.xml`.
+fn parse_xlsx_date_formats(xml: &str) -> Vec<Option<DateFormat>> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let custom: HashMap<&str, Option<DateFormat>> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("numFmts"))
+        .flat_map(|n| n.children())
+        .filter_map(|n| {
+            Some((
+                n.attribute("numFmtId")?,
+                DateFormat::parse(n.attribute("formatCode")?),
+            ))
+        })
+        .collect();
+    doc.descendants()
+        .filter(|n| n.has_tag_name("cellXfs"))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name("xf"))
+        .map(|xf| {
+            let id = xf.attribute("numFmtId")?;
+            match custom.get(id) {
+                Some(format) => *format,
+                None => DateFormat::builtin(id.parse().ok()?),
+            }
+        })
+        .collect()
+}
+
+fn parse_xlsx_worksheet(
+    name: &str,
+    xml: &str,
+    shared: &[String],
+    dates: &XlsxDates,
+) -> Result<SheetData, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut max_cols = 0usize;
@@ -1376,11 +1698,19 @@ fn parse_xlsx_worksheet(name: &str, xml: &str, shared: &[String]) -> Result<Shee
                     .collect::<Vec<_>>()
                     .join("")
             } else {
-                cell.children()
+                let raw = cell
+                    .children()
                     .find(|n| n.has_tag_name("v"))
                     .and_then(|n| n.text())
-                    .unwrap_or_default()
-                    .to_owned()
+                    .unwrap_or_default();
+                matches!(cell_type, "" | "n")
+                    .then(|| {
+                        let style: usize = cell.attribute("s")?.parse().ok()?;
+                        let format = (*dates.formats.get(style)?)?;
+                        format.show(raw, dates.from_1904)
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| raw.to_owned())
             };
             if let Some(slot) = row.get_mut(col_idx) {
                 *slot = value;
@@ -1445,7 +1775,7 @@ fn excel_col_letter(mut idx: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn parse_ods_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
+fn parse_ods_sheets(bytes: &[u8], labels: &PreviewLabels) -> Result<Vec<SheetData>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let xml = read_zip_xml(&mut archive, "content.xml")
         .ok_or_else(|| "ODS content.xml not found".to_owned())?;
@@ -1461,7 +1791,7 @@ fn parse_ods_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
             .attributes()
             .find(|a| a.name() == "name")
             .map(|a| a.value().to_owned())
-            .unwrap_or_else(|| format!("Sheet {}", sheets.len() + 1));
+            .unwrap_or_else(|| numbered(&labels.sheet, sheets.len() + 1));
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut max_cols = 0usize;
         let mut truncated = false;
@@ -1534,7 +1864,7 @@ fn parse_ods_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
     Ok(sheets)
 }
 
-fn parse_docx_markdown(bytes: &[u8]) -> Result<String, String> {
+fn parse_docx_markdown(bytes: &[u8], labels: &PreviewLabels) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let xml = read_zip_xml(&mut archive, "word/document.xml")
         .ok_or_else(|| "DOCX word/document.xml not found".to_owned())?;
@@ -1544,7 +1874,7 @@ fn parse_docx_markdown(bytes: &[u8]) -> Result<String, String> {
     if let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") {
         for child in body.children() {
             if md.len() >= MAX_DOC_TEXT_BYTES {
-                md.push_str("\n\n*(Document truncated for preview)*\n");
+                md.push_str(&format!("\n\n*{}*\n", labels.truncated));
                 break;
             }
             match child.tag_name().name() {
@@ -1584,7 +1914,7 @@ fn parse_docx_markdown(bytes: &[u8]) -> Result<String, String> {
         }
     }
     if md.trim().is_empty() {
-        Ok("*(Empty document)*".to_owned())
+        Ok(format!("*{}*", labels.no_text))
     } else {
         Ok(clean_invisible_text(&md))
     }
@@ -1676,7 +2006,7 @@ fn parse_odt_markdown(bytes: &[u8]) -> Result<String, String> {
     Ok(clean_invisible_text(&md))
 }
 
-fn parse_pptx_markdown(bytes: &[u8]) -> Result<String, String> {
+fn parse_pptx_markdown(bytes: &[u8], labels: &PreviewLabels) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut slide_names: Vec<(usize, String)> = Vec::new();
     for idx in 0..archive.len() {
@@ -1703,7 +2033,7 @@ fn parse_pptx_markdown(bytes: &[u8]) -> Result<String, String> {
         let Ok(doc) = roxmltree::Document::parse(&xml) else {
             continue;
         };
-        md.push_str(&format!("## Slide {num}\n\n"));
+        md.push_str(&format!("## {}\n\n", numbered(&labels.slide, num)));
         for p in doc.descendants().filter(|n| n.tag_name().name() == "p") {
             let line: String = p
                 .descendants()
@@ -1719,13 +2049,16 @@ fn parse_pptx_markdown(bytes: &[u8]) -> Result<String, String> {
         md.push('\n');
     }
     if md.trim().is_empty() {
-        Ok("*(No slide text found)*".to_owned())
+        Ok(format!("*{}*", labels.no_text))
     } else {
         Ok(clean_invisible_text(&md))
     }
 }
 
-fn parse_epub_markdown(bytes: &[u8]) -> Result<(Option<String>, String), String> {
+fn parse_epub_markdown(
+    bytes: &[u8],
+    labels: &PreviewLabels,
+) -> Result<(Option<String>, String), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let container = read_zip_xml(&mut archive, "META-INF/container.xml")
         .ok_or_else(|| "EPUB container.xml not found".to_owned())?;
@@ -1774,7 +2107,7 @@ fn parse_epub_markdown(bytes: &[u8]) -> Result<(Option<String>, String), String>
         .take(30)
     {
         if md.len() >= MAX_DOC_TEXT_BYTES {
-            md.push_str("\n\n*(Book preview truncated)*\n");
+            md.push_str(&format!("\n\n*{}*\n", labels.truncated));
             break;
         }
         let Some(idref) = itemref.attribute("idref") else {
@@ -2012,7 +2345,11 @@ fn looks_binary(bytes: &[u8]) -> bool {
 
 /// Parses Chinese OFD (GB/T 33190) fixed-layout documents (e.g. e-invoices)
 /// into both vector SVG page layouts and a structured Markdown text summary.
-fn parse_ofd_preview(bytes: &[u8], fallback_title: &str) -> Result<ParsedPreview, String> {
+fn parse_ofd_preview(
+    bytes: &[u8],
+    fallback_title: &str,
+    labels: &PreviewLabels,
+) -> Result<ParsedPreview, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let ofd_xml = read_zip_xml(&mut archive, "OFD.xml")
         .ok_or_else(|| "OFD.xml not found inside archive".to_owned())?;
@@ -2171,7 +2508,10 @@ fn parse_ofd_preview(bytes: &[u8], fallback_title: &str) -> Result<ParsedPreview
         // Reconstruct reading-order text lines for summary tab.
         text_items.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         if page_idx > 0 {
-            summary_md.push_str(&format!("\n## Page {}\n\n", page_idx + 1));
+            summary_md.push_str(&format!(
+                "\n## {}\n\n",
+                numbered(&labels.page, page_idx + 1)
+            ));
         }
         let mut last_y: Option<f32> = None;
         for (y, _x, txt) in text_items {
@@ -3058,9 +3398,186 @@ mod tests {
     #[test]
     fn decodes_gb18030_chinese_text_without_mojibake() {
         let (encoded, _, _) = encoding_rs::GB18030.encode("附件预览测试内容");
-        let (decoded, charset) = decode_text_bytes(&encoded);
+        let (decoded, charset) = decode_text_bytes(&encoded, false);
         assert_eq!(decoded, "附件预览测试内容");
         assert_eq!(charset, "gb18030");
+    }
+
+    #[test]
+    fn a_file_cut_inside_a_character_keeps_its_encoding() {
+        let whole = "你好".as_bytes();
+        let cut = &whole[..whole.len() - 1];
+        assert_eq!(decode_text_bytes(cut, true), ("你".to_owned(), "UTF-8"));
+        let (whole, _, _) = encoding_rs::GB18030.encode("你好");
+        let cut = &whole[..whole.len() - 1];
+        assert_eq!(decode_text_bytes(cut, true), ("你".to_owned(), "gb18030"));
+        // A whole file that ends in a Latin letter loses nothing.
+        let (whole, _, _) = encoding_rs::WINDOWS_1252.encode("café");
+        assert_eq!(
+            decode_text_bytes(&whole, false),
+            ("café".to_owned(), "windows-1252")
+        );
+    }
+
+    fn labels(tag: &str) -> PreviewLabels {
+        let translations = crate::i18n::translations();
+        PreviewLabels::read(|key| translations.translate(tag, key, &[]))
+    }
+
+    fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// The first column of a workbook with a header and `cells`.
+    fn xlsx_column(workbook_pr: &str, cells: &[(&str, &str)]) -> Vec<String> {
+        let rows: String = cells
+            .iter()
+            .enumerate()
+            .map(|(row, (style, value))| {
+                let row = row + 2;
+                format!("<row r=\"{row}\"><c r=\"A{row}\" s=\"{style}\"><v>{value}</v></c></row>")
+            })
+            .collect();
+        let bytes = zipped(&[
+            (
+                "xl/workbook.xml",
+                &format!(
+                    "<workbook xmlns:r=\"r\"><workbookPr {workbook_pr}/><sheets>\
+                     <sheet name=\"Plan\" r:id=\"rId1\"/></sheets></workbook>"
+                ),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/>\
+                 </Relationships>",
+            ),
+            (
+                "xl/styles.xml",
+                "<styleSheet><numFmts><numFmt numFmtId=\"164\" \
+                 formatCode=\"yyyy&quot;年&quot;m&quot;月&quot;d&quot;日&quot; hh:mm\"/>\
+                 <numFmt numFmtId=\"165\" formatCode=\"[Red]0.00&quot;d&quot;\"/></numFmts>\
+                 <cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/><xf numFmtId=\"164\"/>\
+                 <xf numFmtId=\"165\"/><xf numFmtId=\"20\"/><xf numFmtId=\"46\"/></cellXfs>\
+                 </styleSheet>",
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                &format!(
+                    "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>When\
+                     </t></is></c></row>{rows}</sheetData></worksheet>"
+                ),
+            ),
+        ]);
+        let sheets = parse_xlsx_sheets(&bytes, &labels("en")).unwrap();
+        sheets[0].rows.iter().map(|row| row[0].clone()).collect()
+    }
+
+    #[test]
+    fn excel_dates_show_as_dates_and_other_numbers_stay() {
+        let shown = xlsx_column(
+            "",
+            &[
+                ("0", "46381"),
+                ("1", "46381"),
+                ("2", "46381.628472222219"),
+                ("3", "46381"),
+                ("4", "0.5"),
+                ("5", "1.5"),
+                ("1", "59"),
+                ("1", "61"),
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                "46381",
+                "2026-12-25",
+                "2026-12-25 15:05",
+                "46381",
+                "12:00",
+                "36:00",
+                "1900-02-28",
+                "1900-03-01",
+            ]
+        );
+        assert_eq!(
+            xlsx_column("date1904=\"1\"", &[("1", "44919"), ("1", "0")]),
+            ["2026-12-25", "1904-01-01"]
+        );
+    }
+
+    /// A ZIP with an entry named by the bytes `raw` lists it as `shown`,
+    /// whole or from its tail, and opens it by that name.
+    fn assert_zip_entry_shows_as(raw: &[u8], shown: &str) {
+        // The writer marks names as UTF-8, so a placeholder of the same
+        // length takes the bytes other programs write.
+        let placeholder = "x".repeat(raw.len());
+        let mut bytes = zipped(&[(&placeholder, "第三季度"), ("readme.txt", "hello")]);
+        let mut replaced = 0;
+        for at in 0..bytes.len() - raw.len() {
+            if bytes[at..].starts_with(placeholder.as_bytes()) {
+                bytes[at..at + raw.len()].copy_from_slice(raw);
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 2);
+        let size = u64::try_from(bytes.len()).unwrap();
+        let whole = parse_archive_listing(&bytes, ArchiveFormat::Zip).unwrap();
+        for listing in [
+            parse_zip_central_directory_from_tail(&bytes[10..], size).unwrap(),
+            whole,
+        ] {
+            let ParsedPreview::Archive { entries, .. } = listing else {
+                panic!("expected archive preview");
+            };
+            assert_eq!(entries[0].path, shown);
+            let opened =
+                extract_archive_entry(&bytes, ArchiveFormat::Zip, &entries[0].path).unwrap();
+            assert_eq!(opened, "第三季度".as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_remote_zip_with_chinese_names_lists_and_opens_them() {
+        // The second name also has a character outside GB2312.
+        for name in ["报告.txt", "朱镕基.txt"] {
+            let (raw, _, _) = encoding_rs::GB18030.encode(name);
+            assert_zip_entry_shows_as(&raw, name);
+        }
+    }
+
+    #[test]
+    fn an_older_zip_with_western_names_lists_and_opens_them() {
+        assert_zip_entry_shows_as(b"\x9Abersicht.pdf", "Übersicht.pdf");
+        assert_zip_entry_shows_as(b"M\x81ller.txt", "Müller.txt");
+        assert_zip_entry_shows_as(b"Gr\x94\xE1e.txt", "Größe.txt");
+        assert_zip_entry_shows_as(b"compa\xA4\xA1a.pdf", "compañía.pdf");
+        assert_zip_entry_shows_as(b"N\xA3\xA4ez.pdf", "Núñez.pdf");
+    }
+
+    #[test]
+    fn what_the_preview_adds_to_slides_is_in_the_shown_language() {
+        let bytes = zipped(&[("ppt/slides/slide2.xml", "<sld><p><t>Roadmap</t></p></sld>")]);
+        let deck = make_att(
+            "deck.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            200,
+            AttachmentLocation::LocalMessage,
+        );
+        let parsed = parse_attachment_preview(&deck, &bytes, false, None, &labels("zh")).unwrap();
+        let ParsedPreview::RichDocument { markdown, note, .. } = parsed else {
+            panic!("expected rich doc");
+        };
+        assert_eq!(note.as_deref(), Some("仅显示幻灯片文字"));
+        assert!(markdown.contains("## 第 2 张幻灯片"));
+        assert!(markdown.contains("Roadmap"));
+        assert!(!markdown.contains("Slide"));
     }
 
     #[test]
@@ -3071,9 +3588,14 @@ mod tests {
             40,
             AttachmentLocation::LocalMessage,
         );
-        let parsed =
-            parse_attachment_preview(&csv_att, b"name,score\nAlice,95\nBob,88\n", false, None)
-                .unwrap();
+        let parsed = parse_attachment_preview(
+            &csv_att,
+            b"name,score\nAlice,95\nBob,88\n",
+            false,
+            None,
+            &labels("en"),
+        )
+        .unwrap();
         let ParsedPreview::Table { sheets, .. } = parsed else {
             panic!("expected table");
         };
@@ -3095,8 +3617,14 @@ mod tests {
             200,
             AttachmentLocation::LocalMessage,
         );
-        let docx_parsed =
-            parse_attachment_preview(&docx_att, &docx_buf.into_inner(), false, None).unwrap();
+        let docx_parsed = parse_attachment_preview(
+            &docx_att,
+            &docx_buf.into_inner(),
+            false,
+            None,
+            &labels("en"),
+        )
+        .unwrap();
         let ParsedPreview::RichDocument { markdown, .. } = docx_parsed else {
             panic!("expected rich doc");
         };
@@ -3111,13 +3639,61 @@ mod tests {
             120,
             AttachmentLocation::LocalMessage,
         );
-        let ics_parsed = parse_attachment_preview(&ics_att, ics, false, None).unwrap();
+        let ics_parsed =
+            parse_attachment_preview(&ics_att, ics, false, None, &labels("en")).unwrap();
         let ParsedPreview::Calendar { events, .. } = ics_parsed else {
             panic!("expected calendar");
         };
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].summary, "Design Sync");
         assert_eq!(events[0].location.as_deref(), Some("Room A"));
+    }
+
+    #[test]
+    fn an_svg_named_as_a_photo_is_never_shown_as_one() {
+        let photo = make_att(
+            "photo.png",
+            "image/png",
+            200,
+            AttachmentLocation::LocalMessage,
+        );
+        let parse =
+            |bytes: &[u8]| parse_attachment_preview(&photo, bytes, false, None, &labels("en")).ok();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="9"/></svg>"#;
+        for file in [
+            svg.to_owned(),
+            format!("\u{FEFF}\n<!-- a comment first --><!DOCTYPE svg>{svg}"),
+        ] {
+            assert!(
+                !matches!(
+                    parse(file.as_bytes()),
+                    Some(ParsedPreview::ImageInline { .. } | ParsedPreview::ImageFile { .. })
+                ),
+                "{file}"
+            );
+        }
+        let Some(ParsedPreview::Svg { sanitized_markup }) = parse(svg.as_bytes()) else {
+            panic!("expected an SVG");
+        };
+        assert!(sanitized_markup.contains("<rect"));
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(svg.as_bytes()).unwrap();
+        assert!(parse(&gzip.finish().unwrap()).is_none());
+
+        // The type may hold one too, which `data:{type};base64,` would open.
+        let typed = make_att(
+            "photo.png",
+            "image/svg+xml,%3Csvg/%3E",
+            200,
+            AttachmentLocation::LocalMessage,
+        );
+        assert_eq!(
+            classify_format(&typed, Some("image/png")),
+            AttachmentFormat::Image {
+                mime: "image/png".to_owned()
+            }
+        );
     }
 
     #[test]
@@ -3156,6 +3732,7 @@ mod tests {
             &[0x80, 0x00, 0x01, 0xFF, 0x00, 0x42],
             false,
             None,
+            &labels("en"),
         )
         .unwrap();
         assert!(matches!(parsed_bin, ParsedPreview::Unsupported { .. }));
@@ -3190,7 +3767,8 @@ mod tests {
             AttachmentLocation::LocalMessage,
         );
         let parsed =
-            parse_attachment_preview(&ofd_att, &ofd_buf.into_inner(), false, None).unwrap();
+            parse_attachment_preview(&ofd_att, &ofd_buf.into_inner(), false, None, &labels("en"))
+                .unwrap();
         let ParsedPreview::Ofd {
             title,
             pages,
@@ -3215,7 +3793,7 @@ mod tests {
             80,
             AttachmentLocation::LocalMessage,
         );
-        let parsed = parse_attachment_preview(&att, xml, false, None).unwrap();
+        let parsed = parse_attachment_preview(&att, xml, false, None, &labels("en")).unwrap();
         let ParsedPreview::StructuredTree {
             pretty_source,
             nodes,

@@ -2,7 +2,7 @@
 
 //! Real workbench, temporary local database, no mail account or network.
 use fluxmail_engine::{ContactState, Storage, StoredContact};
-use fluxmail_proto::{Contact, ContactEmail, ContactFields, ContactId};
+use fluxmail_proto::{Contact, ContactAddress, ContactEmail, ContactFields, ContactId};
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
     Size,
@@ -31,6 +31,64 @@ fn open(dir: &Path, phone: bool) -> Headless {
     })
     .unwrap();
     app
+}
+
+const GONE: Duration = Duration::from_secs(5);
+
+#[test]
+fn the_sidebar_has_one_selection_which_moves_between_its_groups() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path(), false);
+    for place in [
+        "All contacts",
+        "Mail history",
+        "On this device",
+        "Favorites",
+    ] {
+        let row = format!("id:pane-sidebar >> role:button[{place}]");
+        app.press(&row).unwrap();
+        app.wait_until("the selection on the row", GONE, |screen| {
+            let frame = |selector: &str| screen.layout(selector).ok().flatten().map(|l| l.bounds);
+            frame("id:sidebar-selection").is_some_and(|fill| Some(fill) == frame(&row))
+        })
+        .unwrap();
+    }
+}
+
+fn database(dir: &Path) -> SqliteStorage {
+    SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
+}
+
+/// Keeps each card as a saved contact of this device.
+fn save(dir: &Path, cards: impl IntoIterator<Item = ContactFields>) {
+    let mut db = database(dir);
+    for (n, fields) in cards.into_iter().enumerate() {
+        db.insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields,
+                uid: format!("saved-{n}"),
+                collected: false,
+                uses: 0,
+                last_used: None,
+                source: None,
+            },
+            members: None,
+            link: None,
+            vcard: None,
+            state: ContactState::Clean,
+        })
+        .unwrap();
+    }
+}
+
+fn create_group(app: &mut Headless, name: &str) -> Result<(), String> {
+    app.press("role:button[More contact actions]")?;
+    app.press("New group…")?;
+    app.wait_for("label:Group name")?;
+    app.type_text("label:Group name", name)?;
+    app.press("role:button[Create group]")?;
+    app.wait_for(&format!("role:button[{name}]"))
 }
 
 fn seed(dir: &Path, count: usize) {
@@ -190,6 +248,218 @@ fn every_match_beyond_the_page_can_be_selected_and_favorited() -> Result<(), Str
 }
 
 #[test]
+fn selecting_all_reaches_past_the_engines_largest_page() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 519);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select all 520]")?;
+    app.wait_for("text:520 selected")
+}
+
+#[test]
+fn saving_after_the_card_changed_elsewhere_keeps_both_edits() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 1);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Edit contact…]")?;
+    app.type_text("label:Organization", "Analytical Engines")?;
+
+    let mut db = database(dir.path());
+    let mut card = db
+        .contacts(&[])
+        .unwrap()
+        .into_iter()
+        .find(|card| card.contact.fields.name == "Friend 000")
+        .unwrap();
+    card.contact.fields.title = "Countess".to_owned();
+    if !db.update_contact(&card).unwrap() {
+        return Err("the card was not there to change".into());
+    }
+
+    app.press("role:button[Save contact]")?;
+    app.wait_for_gone("role:button[Save contact]", GONE)?;
+    app.wait_for("Countess · Analytical Engines")
+}
+
+#[test]
+fn a_contact_created_in_a_group_joins_it() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 1);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    create_group(&mut app, "Reviewers")?;
+    app.press("role:button[Reviewers]")?;
+    app.wait_for("No members yet")?;
+    app.press("role:button[New contact…]")?;
+    app.type_text("label:Display name", "Ada Lovelace")?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for_gone("role:button[Save contact]", GONE)?;
+    app.wait_for("id:pane-mailbox >> text:Ada Lovelace")?;
+    if app.screen().matches("id:pane-mailbox >> text:Friend 000")? {
+        return Err("the list left the group".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_group_that_holds_one_of_the_chosen_takes_the_others() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    create_group(&mut app, "Reviewers")?;
+    app.press("role:button[More contact actions]")?;
+    app.press("Add selected contact to a group…")?;
+    app.wait_for("role:option[Reviewers]")?;
+    app.press("role:option[Reviewers]")?;
+    app.wait_for_gone("role:option[Reviewers]", GONE)?;
+
+    let other = "id:pane-mailbox >> text:Friend 001";
+    app.hold_keys("shift", true)?;
+    app.press(other)?;
+    app.hold_keys("shift", false)?;
+    app.wait_for("text:2 selected")?;
+    app.press("id:pane-mailbox >> role:button[Add to group]")?;
+    app.wait_for("role:option[Reviewers]")?;
+    app.press("role:option[Reviewers]")?;
+    app.wait_for_gone("role:option[Reviewers]", GONE)?;
+    app.press("role:button[Reviewers]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Past recipient", GONE)?;
+    app.wait_for("id:pane-mailbox >> text:Friend 000")?;
+    app.wait_for(other)
+}
+
+#[test]
+fn turning_pages_keeps_the_pressed_button() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 240);
+    let mut app = open(dir.path(), false);
+    let next = "role:button[Next page]";
+    app.wait_for("text:1–80 / 241")?;
+    let button = app.screen().id(next)?;
+    for range in ["81–160", "161–240"] {
+        app.press(next)?;
+        app.wait_for(&format!("text:{range} / 241"))?;
+        // A button made again would have lost the keyboard's focus.
+        if app.screen().id(next)? != button {
+            return Err(format!("the pager was replaced on the way to {range}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn letters_head_their_own_names_and_only_in_name_order() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    save(
+        dir.path(),
+        ('A'..='Z').flat_map(|letter| {
+            (0..3).map(move |n| ContactFields {
+                name: format!("{letter}x Person {n}"),
+                ..ContactFields::default()
+            })
+        }),
+    );
+    let mut app = open(dir.path(), false);
+    let header = |letter: char| format!("id:pane-mailbox >> text:{letter}");
+    let first = |letter: char| format!("id:pane-mailbox >> text:{letter}x Person 0");
+    app.wait_for(&header('A'))?;
+    app.wait_for(&first('A'))?;
+
+    let last = "id:pane-mailbox >> text:Zx Person 2";
+    for _ in 0..4 {
+        if app.screen().matches(last)? {
+            break;
+        }
+        app.scroll("id:pane-mailbox", px(10_000.0))?;
+    }
+    app.wait_for(last)?;
+    app.wait_for(&header('Z'))?;
+    let top = |selector: &str| -> Result<f32, String> {
+        let layout = app.screen().layout(selector)?.ok_or("not laid out")?;
+        Ok(layout.bounds.origin.y.0)
+    };
+    let gap = top(&first('Z'))? - top(&header('Z'))?;
+    if !(0.0..60.0).contains(&gap) {
+        return Err(format!("the letter Z is {gap} above its first name"));
+    }
+    // A reused row must not keep the letter it had at the top.
+    for letter in 'A'..='M' {
+        if app.screen().matches(&header(letter))? != app.screen().matches(&first(letter))? {
+            return Err(format!("the letter {letter} is away from its names"));
+        }
+    }
+
+    app.press("role:button[Sort contacts]")?;
+    app.press("role:menuitemradio[Recently contacted]")?;
+    app.wait_until("no letters", GONE, |screen| {
+        ('A'..='Z').all(|letter| screen.matches(&header(letter)) == Ok(false))
+    })
+}
+
+#[test]
+fn copying_addresses_asks_which_one_of_several_and_says_it_is_done() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let email = |address: &str| ContactEmail {
+        address: address.to_owned(),
+        label: None,
+    };
+    save(
+        dir.path(),
+        [ContactFields {
+            name: "Ada".to_owned(),
+            emails: vec![email("ada@work.example"), email("ada@home.example")],
+            ..ContactFields::default()
+        }],
+    );
+    let mut app = open(dir.path(), false);
+    app.wait_for("id:pane-mailbox >> text:Ada")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:1 selected")?;
+    app.press("role:button[More actions]")?;
+    app.press("role:menuitem[Copy email addresses]")?;
+    app.wait_for("role:button[Email address for Ada]")?;
+    app.press("role:button[Email address for Ada]")?;
+    app.press("role:menuitemradio[ada@home.example]")?;
+    app.wait_for("role:button[Email address for Ada, ada@home.example]")?;
+    // The card behind the dialog has a Copy button for each address; the
+    // dialog's comes first.
+    app.press("role:button[Copy] >> nth=0")?;
+    app.wait_for_gone("role:button[Email address for Ada, ada@home.example]", GONE)?;
+    app.wait_for("Copied")?;
+    if app.screen().clipboard() != Some("ada@home.example") {
+        return Err(format!("copied {:?}", app.screen().clipboard()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_card_names_its_postal_address_and_lists_its_categories() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    save(
+        dir.path(),
+        [ContactFields {
+            name: "Ada".to_owned(),
+            addresses: vec![ContactAddress {
+                label: Some("Cabin".to_owned()),
+                locality: "Porlock".to_owned(),
+                ..ContactAddress::default()
+            }],
+            categories: vec!["Climbing".to_owned()],
+            ..ContactFields::default()
+        }],
+    );
+    let mut app = open(dir.path(), false);
+    app.wait_for("Porlock")?;
+    app.wait_for("Cabin")?;
+    app.wait_for("Climbing")
+}
+
+#[test]
 fn paging_keyboard_and_scope_never_reuse_a_stale_card() -> Result<(), String> {
     let dir = tempdir().unwrap();
     seed(dir.path(), 212);
@@ -300,6 +570,52 @@ fn android_opens_selected_contact_without_an_email_account() -> Result<(), Strin
     app.wait_for_gone("Private note 1", Duration::from_secs(5))?;
     app.wait_for("Friend 001")?;
     Ok(())
+}
+
+#[test]
+fn removing_a_favorite_on_the_phone_keeps_its_card_open() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), true);
+    let row = "role:button[Friend 000 friend0@example.org]";
+    app.wait_for(row)?;
+    app.press(row)?;
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Add to favorites]")?;
+    app.wait_for("role:button[Remove from favorites]")?;
+    app.back()?;
+    app.wait_for_gone("Private note 0", GONE)?;
+    app.press("role:button[Address books]")?;
+    app.press("role:menuitemradio[Favorites]")?;
+    app.wait_for_gone("Friend 001", GONE)?;
+    app.press(row)?;
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Remove from favorites]")?;
+    app.wait_for("role:button[Add to favorites]")?;
+    // The emptied list answers meanwhile.
+    if app
+        .wait_for_gone("Private note 0", Duration::from_millis(500))
+        .is_ok()
+    {
+        return Err("removing the favorite closed its card".into());
+    }
+    app.press("role:button[Add to favorites]")?;
+    app.wait_for("role:button[Remove from favorites]")
+}
+
+#[test]
+fn android_back_ends_a_selection_before_it_leaves_the_contacts() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), true);
+    let row = "role:button[Friend 001 friend1@example.org]";
+    app.wait_for(row)?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:3 selected")?;
+    app.back()?;
+    app.wait_for("role:button[Select contacts]")?;
+    app.wait_for(row)
 }
 
 fn tablet(dir: &Path) -> Headless {

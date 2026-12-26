@@ -6,7 +6,7 @@
 //! follows a change of language.
 
 use fluxmail_proto::{
-    AddressError, Auth, BlindCopyState, Failure, FailureKind, OutboxItem, OutboxKind,
+    AddressError, Auth, BlindCopyState, Failure, FailureKind, OutboxItem, OutboxKind, OutboxState,
     UnsubscribeError,
 };
 use nsh_core::prelude::SharedString;
@@ -130,13 +130,20 @@ impl Message {
 }
 
 /// The locale key that says what of a failed outbox entry has failed. A
-/// message the server has taken is never called unsent: the person would
-/// write it again.
+/// message the server has or may have taken is never called unsent: the
+/// person would write it again.
 pub(crate) fn outbox_failure(item: &OutboxItem) -> &'static str {
     if item.kind == OutboxKind::SaveDraft {
         "compose.outbox.save_failed"
     } else if !item.accepted {
-        "compose.outbox.send_failed"
+        match &item.state {
+            OutboxState::Failed(failure) if failure.kind == FailureKind::Unconfirmed => {
+                "compose.outbox.unconfirmed"
+            }
+            _ => "compose.outbox.send_failed",
+        }
+    } else if item.partial {
+        "compose.outbox.partly_sent"
     } else if item.undelivered.is_empty() {
         "compose.outbox.filing_failed"
     } else if item
@@ -150,9 +157,20 @@ pub(crate) fn outbox_failure(item: &OutboxItem) -> &'static str {
     }
 }
 
+/// Why an outbox entry failed. Its conflicts are a server's refusal or what
+/// the engine could not finish, not an account that exists already: they
+/// carry their own reason.
+pub(crate) fn outbox_reason(entry: &Failure) -> Message {
+    match entry.kind {
+        FailureKind::Conflict => Message::Invalid(sentence(&entry.message)),
+        _ => failure(entry),
+    }
+}
+
 pub(crate) fn failure(failure: &Failure) -> Message {
     match failure.kind {
         FailureKind::Conflict => Message::Conflict,
+        FailureKind::Unconfirmed => Message::Label("compose.outbox.may_have_sent"),
         FailureKind::NotFound => Message::NotFound,
         FailureKind::Unauthenticated => Message::Unauthenticated,
         FailureKind::PermissionDenied => Message::Denied(failure.message.clone()),
@@ -215,6 +233,15 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_outbox_entry_carries_the_servers_reason() {
+        let refused = Failure::new(FailureKind::Conflict, "554 message rejected");
+        assert_eq!(
+            outbox_reason(&refused),
+            Message::Invalid("554 message rejected.".to_owned())
+        );
+    }
+
+    #[test]
     fn an_invalid_input_carries_the_engines_sentence() {
         let invalid = Failure::new(FailureKind::InvalidInput, "the name is too long");
         assert_eq!(
@@ -235,6 +262,19 @@ mod tests {
             failure(&internal),
             Message::Internal("lock poisoned".to_owned())
         );
+    }
+
+    #[test]
+    fn an_unsubscribe_link_that_could_not_be_checked_can_be_tried_again() {
+        let message = Message::Unsubscribe(UnsubscribeError::Verification);
+        for (json, retry) in [
+            (include_str!("../../locales/en.json"), "try again"),
+            (include_str!("../../locales/zh.json"), "重试"),
+        ] {
+            let texts: HashMap<String, String> = serde_json::from_str(json).unwrap();
+            let text = &texts[message.key()];
+            assert!(text.contains(retry), "{text}");
+        }
     }
 
     /// Every message has a text in each language, and the ones with a detail
@@ -265,6 +305,11 @@ mod tests {
             Message::Certificate(Box::default()),
             Message::Server("text from the server".into()),
             Message::Label("accounts.server.changed"),
+            Message::Label("accounts.server.submission_pending"),
+            Message::Label("compose.outbox.gone"),
+            Message::Label("compose.outbox.may_have_sent"),
+            Message::Label("mailbox.manage.name_taken"),
+            Message::Label("mailbox.manage.rename_conflict"),
             Message::Unauthenticated.refused(&Auth::Password),
             Message::Unauthenticated.refused(&Auth::Token),
             Message::Unauthenticated

@@ -3,42 +3,44 @@
 use std::path::{Path, PathBuf};
 
 use fluxmail_proto::{Attachment, AttachmentAction, AttachmentRef, MessageId, PartId};
-use nsh_core::element::{blocking, open_path, pick_save_path};
-use nsh_core::file_dialog::SaveDialog;
-use nsh_core::prelude::{spawn, untracked};
+use nsh_core::element::{blocking, open_path};
+use nsh_core::prelude::{file_dialog, spawn, untracked};
 
 use super::{AttachmentActions, AttachmentData, AttachmentSource, history_source, record_use};
 use crate::attachment_security::{PolicyDecision, evaluate_action};
 use crate::extensions::Extensions;
 use crate::mail_security::sanitize_filename;
+use crate::private_files::{self, Purpose};
 use crate::store::{Message, write_file};
 use crate::ui::{self, reader as styled};
 
 impl AttachmentActions {
-    /// Runs `action` on one file. Others go on beside it.
-    fn run(
+    /// `action` on one file, which shows as busy from now until it ends.
+    /// Others go on beside it; `None` while one runs on this file. It may
+    /// outlive the page.
+    fn exclusive(
         self,
         message: MessageId,
         part: PartId,
         action: impl Future<Output = Result<(), Message>> + 'static,
-    ) {
+    ) -> Option<impl Future<Output = ()> + 'static> {
         if untracked(|| self.busy(message, &part)) {
-            return;
+            return None;
         }
         let file = (message, part);
         self.busy.update(|busy| {
             busy.insert(file.clone());
         });
-        self.owner.run(|| {
-            spawn(async move {
-                if let Err(error) = action.await {
-                    self.store.report("notifications.attachment", error);
-                }
+        Some(async move {
+            if let Err(error) = action.await {
+                self.store.report("notifications.attachment", error);
+            }
+            if self.owner.is_live() {
                 self.busy.update(|busy| {
                     busy.remove(&file);
                 });
-            });
-        });
+            }
+        })
     }
 
     async fn bind_source(
@@ -80,11 +82,27 @@ impl AttachmentActions {
             return;
         }
         let part = source.attachment().part.clone();
-        self.run(message, part, async move {
+        // The page's cache is out of reach once another message is shown.
+        let held = self.cached(message, &part);
+        let save = self.exclusive(message, part, async move {
             // Bind the original before the system dialog can outlive its source.
             let actions = self.bind_source(message, &source).await?;
+            let source = match (source, held) {
+                (AttachmentSource::Part(attachment), Some((stamp, bytes)))
+                    if actions.generation == Some(stamp) =>
+                {
+                    AttachmentSource::Entry(AttachmentData {
+                        source: history_source(message, actions.generation, &attachment),
+                        attachment,
+                        bytes,
+                    })
+                }
+                (source, _) => source,
+            };
             let name = attachment_filename(source.attachment());
-            let Some(dest) = pick_save_path(SaveDialog::new().file_name(&name))
+            let Some(dest) = file_dialog()
+                .file_name(&name)
+                .save_file()
                 .await
                 .map_err(Message::Unavailable)?
             else {
@@ -115,6 +133,9 @@ impl AttachmentActions {
             ));
             Ok(())
         });
+        if let Some(save) = save {
+            self.store.run_operation(save);
+        }
     }
 
     pub(super) fn open_external(self, message: MessageId, source: AttachmentSource) {
@@ -122,7 +143,7 @@ impl AttachmentActions {
             return;
         }
         let part = source.attachment().part.clone();
-        self.run(message, part, async move {
+        let open = self.exclusive(message, part, async move {
             let actions = self.bind_source(message, &source).await?;
             let data = actions.load(message, source).await?;
             match policy(
@@ -152,18 +173,19 @@ impl AttachmentActions {
                 PolicyDecision::Allow | PolicyDecision::Warn => {}
             }
             let file_name = attachment_filename(&data.attachment);
-            let path = blocking(move || {
-                let dir = std::env::temp_dir()
-                    .join("fluxmail-attachments")
-                    .join(format!("msg-{}", message.get()));
-                std::fs::create_dir_all(&dir)?;
-                write_unique(&dir, &file_name, &data.bytes)
-            })
-            .await
-            .map_err(|e| Message::Internal(e.to_string()))?
-            .map_err(|e| Message::Unavailable(e.to_string()))?;
-            open_path(path).await.map_err(Message::Unavailable)
+            let path = private_files::write(Purpose::Attachment, file_name, data.bytes).await?;
+            if let Err(error) = open_path(path.clone()).await {
+                private_files::discard(path).await;
+                return Err(Message::Unavailable(error));
+            }
+            record_use(self.store, data.source);
+            Ok(())
         });
+        if let Some(open) = open {
+            self.owner.run(|| {
+                spawn(open);
+            });
+        }
     }
 }
 
@@ -204,11 +226,8 @@ pub(super) async fn confirm_save(name: &str, count: usize) -> Result<bool, Messa
 fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
 
-    // Neither a path prefix nor a Windows alternate data stream is a file
-    // in the chosen directory. Validate here as well as sanitizing MIME names.
-    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
-        || (cfg!(windows) && name.contains(':'))
-    {
+    // Validate here as well as sanitizing MIME names.
+    if !private_files::is_file_name(name) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
 

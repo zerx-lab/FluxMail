@@ -5,11 +5,6 @@ use fluxmail_proto::{TranslationRequest, TranslationResult};
 use super::Engine;
 use crate::Error;
 
-/// Maximum combined UTF-8 byte length accepted in a single translation query.
-const MAX_TRANSLATION_BYTES: usize = 256 * 1024;
-/// Maximum number of segments accepted in one translation query.
-const MAX_TRANSLATION_SEGMENTS: usize = 512;
-
 impl Engine {
     pub(super) fn translate(
         &self,
@@ -35,9 +30,10 @@ impl Engine {
             }
         }
 
-        if request.texts.len() > MAX_TRANSLATION_SEGMENTS {
+        if request.texts.len() > TranslationRequest::MAX_SEGMENTS {
             return Err(Error::InvalidTranslation(format!(
-                "translation accepts at most {MAX_TRANSLATION_SEGMENTS} segments"
+                "translation accepts at most {} segments",
+                TranslationRequest::MAX_SEGMENTS
             )));
         }
 
@@ -45,9 +41,10 @@ impl Engine {
             .texts
             .iter()
             .fold(0usize, |acc, text| acc.saturating_add(text.len()));
-        if total_bytes > MAX_TRANSLATION_BYTES {
+        if total_bytes > TranslationRequest::MAX_BYTES {
             return Err(Error::InvalidTranslation(format!(
-                "translation text exceeds the {MAX_TRANSLATION_BYTES}-byte limit"
+                "translation text exceeds the {}-byte limit",
+                TranslationRequest::MAX_BYTES
             )));
         }
 

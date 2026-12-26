@@ -1,7 +1,9 @@
 //! Writing: flags, moves, deletions, folders, storing and sending.
 
 use std::collections::HashSet;
+use std::slice;
 
+use fluxmail_engine::compose::same_address;
 use fluxmail_engine::{
     DsnNotify, DsnReturn, Envelope, RemoteEdit, RemoteError, RemoteErrorKind, SubmissionStatus,
 };
@@ -209,14 +211,15 @@ impl JmapSession {
 
     /// Creates a mailbox, with the JMAP role `role` when it is to be a
     /// special folder (a server that already has that role in another
-    /// mailbox refuses); returns its id.
+    /// mailbox refuses); returns its id. A mailbox that is there already is
+    /// the one asked for: the answer to its creation may have been lost.
     pub(crate) fn create_folder(
         &mut self,
         parent: Option<&str>,
         name: &str,
         role: Option<MailboxRole>,
     ) -> Result<String, RemoteError> {
-        let role = match role {
+        let named = match role {
             Some(role) => Some(
                 role_name(role)
                     .ok_or_else(|| unsupported(format!("JMAP has no mailbox role for {role:?}")))?,
@@ -228,13 +231,22 @@ impl JmapSession {
         let call = batch.call(
             "Mailbox/set",
             &account,
-            json!({ "create": { MESSAGE: { "name": name, "parentId": parent, "role": role } } }),
+            json!({ "create": { MESSAGE: { "name": name, "parentId": parent, "role": named } } }),
         );
         let reply = self.run(&batch)?;
         let set: SetResult = reply.require(&call)?;
         match (set.created_id(MESSAGE), set.not_created.get(MESSAGE)) {
             (Some(id), _) => Ok(id.to_owned()),
-            (None, Some(error)) => Err(error.describe(&format!("cannot create folder {name}"))),
+            (None, Some(error)) => self
+                .list_folders()?
+                .into_iter()
+                .find(|folder| {
+                    folder.name == name
+                        && folder.parent.as_deref() == parent
+                        && (role.is_none() || folder.role == role)
+                })
+                .map(|folder| folder.id)
+                .ok_or_else(|| error.describe(&format!("cannot create folder {name}"))),
             (None, None) => Err(protocol("the server did not create the folder")),
         }
     }
@@ -266,7 +278,8 @@ impl JmapSession {
         }
     }
 
-    /// Deletes a mailbox with the messages only it holds.
+    /// Deletes a mailbox with the messages only it holds; one already gone
+    /// is no failure.
     pub(crate) fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
         let account = self.account();
         let mut batch = Batch::new();
@@ -278,8 +291,10 @@ impl JmapSession {
         let reply = self.run(&batch)?;
         let set: SetResult = reply.require(&call)?;
         match set.not_destroyed.get(id) {
-            Some(error) => Err(error.describe(&format!("cannot delete folder {id}"))),
-            None => Ok(()),
+            Some(error) if error.kind != "notFound" => {
+                Err(error.describe(&format!("cannot delete folder {id}")))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -337,11 +352,22 @@ impl JmapSession {
         let set: SetResult = reply.require(&import)?;
         match (set.created_id(MESSAGE), set.not_created.get(MESSAGE)) {
             (Some(id), _) => Ok(id.to_owned()),
-            // The same message is in the folder already: that is the goal.
-            (None, Some(error)) if error.existing_id.is_some() && error.kind == "alreadyExists" => {
-                Ok(error.existing_id.clone().unwrap_or_default())
-            }
-            (None, Some(error)) => Err(error.describe("cannot store the message")),
+            (None, Some(error)) => match &error.existing_id {
+                // The account has the same message, but maybe only in other
+                // mailboxes (RFC 8621 §4.8).
+                Some(existing) if error.kind == "alreadyExists" => {
+                    if self
+                        .copy_items(slice::from_ref(existing), folder)?
+                        .is_empty()
+                    {
+                        return Err(protocol(
+                            "the server has the message, but did not put it into the folder",
+                        ));
+                    }
+                    Ok(existing.clone())
+                }
+                _ => Err(error.describe("cannot store the message")),
+            },
             (None, None) => Err(protocol("the server did not store the message")),
         }
     }
@@ -934,15 +960,13 @@ fn import_entry(blob: &str, mailbox: &str, keywords: Value, received: Option<i64
 fn pick_identity(identities: &[IdentityDoc], from: &str) -> Option<String> {
     let exact = identities
         .iter()
-        .find(|identity| identity.email.eq_ignore_ascii_case(from));
+        .find(|identity| same_address(&identity.email, from));
     let wildcard = || {
         let (_, domain) = from.rsplit_once('@')?;
-        identities.iter().find(|identity| {
-            identity
-                .email
-                .strip_prefix("*@")
-                .is_some_and(|wild| wild.eq_ignore_ascii_case(domain))
-        })
+        let any = format!("*@{domain}");
+        identities
+            .iter()
+            .find(|identity| same_address(&identity.email, &any))
     };
     exact.or_else(wildcard).map(|identity| identity.id.clone())
 }

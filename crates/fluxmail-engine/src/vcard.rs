@@ -93,12 +93,14 @@ impl Property {
         unescape(&self.value)
     }
 
-    /// The `TYPE` values, lowercase, in order.
+    /// The `TYPE` values, lowercase, in order. A quoted value may be a list of
+    /// its own: `TYPE="voice,home"` (RFC 6350 section 6.4.1).
     fn types(&self) -> impl Iterator<Item = String> + '_ {
         self.params
             .iter()
             .filter(|param| param.name == "TYPE")
             .flat_map(|param| &param.values)
+            .flat_map(|value| value.split(','))
             .map(|value| value.trim().to_lowercase())
             .filter(|value| !value.is_empty())
     }

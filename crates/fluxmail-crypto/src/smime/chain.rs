@@ -27,6 +27,7 @@ use der::Decode;
 use der::asn1::BitString;
 use fluxmail_engine::CryptoError;
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use x509_cert::Version;
 use x509_cert::ext::Extension;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
@@ -139,6 +140,25 @@ impl Anchor {
             cert: Some(cert),
         }
     }
+
+    /// Whether this authority issued `cert`, which names `issuer` (DER) as
+    /// its issuer. A person may add a certificate that is no authority's: it
+    /// is trusted as itself, and its key vouches for no other (RFC 5280
+    /// section 4.2.1.9).
+    fn issued(&self, cert: &Cert, issuer: &[u8]) -> bool {
+        self.subject == issuer
+            && self
+                .cert
+                .as_ref()
+                .is_none_or(|own| may_issue(own) || own.der == cert.der)
+            && issued_by(cert, &self.spki)
+    }
+}
+
+/// Whether the certificate of an added authority is one that issues others: a
+/// CA's, or one of X.509 version 1, which has no extension to say so.
+fn may_issue(cert: &Cert) -> bool {
+    cert.is_ca() || cert.parsed.tbs_certificate.version == Version::V1
 }
 
 /// One certificate of a valid chain with the key of the certificate that
@@ -422,7 +442,7 @@ impl Search<'_, '_> {
         let current = certs.last()?.clone();
         let issuer = current.issuer_der();
         for anchor in self.request.anchors.iter().flat_map(|set| set.iter()) {
-            if anchor.subject == issuer && issued_by(&current, &anchor.spki) {
+            if anchor.issued(&current, &issuer) {
                 match self.finish(certs, anchor) {
                     Ok(links) => return Some(links),
                     Err(reason) => self.note(reason),
@@ -567,7 +587,7 @@ pub(crate) fn issuers(chain: &[Cert], anchors: [&[Anchor]; 2]) -> (Vec<Link>, Ve
             None => anchors
                 .iter()
                 .flat_map(|set| set.iter())
-                .find(|anchor| anchor.subject == issuer && issued_by(cert, &anchor.spki))
+                .find(|anchor| anchor.issued(cert, &issuer))
                 .map(|anchor| anchor.spki.clone()),
         };
         match key {

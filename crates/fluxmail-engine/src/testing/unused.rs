@@ -13,9 +13,9 @@ use super::engine::{
     AddressBookConnector, AddressBookSession, AuthError, Authority, Authorizer, AutocryptHeader,
     AutocryptSetupKey, CertificateFetcher, CertificateUsage, Connector, Crypto, CryptoError,
     DirectoryAuth, DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError,
-    DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession,
-    Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect,
-    ProtectFile, Refreshed, RemoteError, Revocation, Revoke, SecretExport, SieveConnector,
+    DkimSigner, Generate, HttpAnswer, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError,
+    MailSession, Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession,
+    Protect, ProtectFile, Refreshed, RemoteError, Revocation, Revoke, SecretExport, SieveConnector,
     SieveSession, StoreConnector, StoreSession, Submission, Submitter, TokenPurpose, Unprotected,
     UnsubscribeHttp,
 };
@@ -319,8 +319,8 @@ impl Crypto for UnusedService {
 }
 
 impl CertificateFetcher for UnusedService {
-    fn get(&self, _url: &str) -> Result<Vec<u8>, RemoteError> {
-        unexpected("CertificateFetcher::get")
+    fn fetch(&self, _url: &str) -> Result<HttpAnswer, RemoteError> {
+        unexpected("CertificateFetcher::fetch")
     }
 
     fn post(&self, _url: &str, _content_type: &str, _body: &[u8]) -> Result<Vec<u8>, RemoteError> {
@@ -360,7 +360,12 @@ impl UnsubscribeHttp for UnusedService {
 }
 
 impl super::engine::ListVerifier for UnusedService {
-    fn permits_one_click(&self, _raw: &[u8], _receiving: &[String]) -> Result<bool, RemoteError> {
+    fn permits_one_click(
+        &self,
+        _raw: &[u8],
+        _receiving: &[String],
+        _arrived_at: Option<i64>,
+    ) -> Result<bool, RemoteError> {
         unexpected("ListVerifier::permits_one_click")
     }
 }
@@ -374,7 +379,12 @@ impl MailAuth for UnusedService {
         unexpected("MailAuth::reported_authentication")
     }
 
-    fn authenticate(&self, _raw: &[u8], _receiving: &[String]) -> MessageAuthentication {
+    fn authenticate(
+        &self,
+        _raw: &[u8],
+        _receiving: &[String],
+        _arrived_at: Option<i64>,
+    ) -> MessageAuthentication {
         unexpected("MailAuth::authenticate")
     }
 

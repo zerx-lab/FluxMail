@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, AuthVerdict, Command, Event, JunkFilter, MailboxRole, MessageId, Query,
-    ReportedAuthentication, Response, SyncState,
+    AccountId, AccountSync, AuthVerdict, Command, Event, JunkFilter, MailboxRole, MessageId,
+    MessageMove, Query, ReportedAuthentication, Response, SyncState, UndoOutcome,
 };
 
 use super::tokens_of;
-use crate::engine::rig::{Rig, is_idle, new_mail, server};
+use crate::engine::rig::{Rig, is_idle, new_mail, server, undo};
 use crate::testing::{FakeMailAuth, unseen};
 use crate::{Error, JunkModel, Storage, TokenCounts};
 
@@ -202,6 +202,38 @@ fn marking_teaches_the_filter_even_while_it_is_off_and_tells_the_subscribers() {
         counts(&rig, "subject:agenda"),
         TokenCounts { junk: 0, ham: 2 }
     );
+}
+
+#[test]
+fn undoing_a_junk_mark_takes_back_what_it_taught() {
+    let rig = rig_with_mail(1, 2);
+    let ham = ids_of(&rig, "INBOX", HAM_SUBJECT);
+    mark(&rig, &ham, false);
+    rig.sync();
+    let new = ids_of(&rig, "INBOX", SPAM_SUBJECT)[0];
+    mark(&rig, &[ham[0], new], true);
+    assert_eq!(learned(&rig), (2, 1));
+    rig.sync();
+
+    let (from, to) = (rig.mailbox("INBOX").id, rig.mailbox("Junk").id);
+    let back = |message, keywords: &[&str]| MessageMove {
+        message,
+        from,
+        to,
+        junk_keywords: Some(keywords.iter().map(|&keyword| keyword.to_owned()).collect()),
+    };
+    let undone = undo(
+        &rig.engine,
+        vec![back(ham[0], &["$NotJunk"]), back(new, &[])],
+    );
+    assert_eq!(undone, [UndoOutcome::Undone, UndoOutcome::Undone]);
+
+    assert_eq!(learned(&rig), (0, 2));
+    assert_eq!(
+        counts(&rig, "subject:agenda"),
+        TokenCounts { junk: 0, ham: 2 }
+    );
+    assert_eq!(counts(&rig, "subject:prize"), TokenCounts::default());
 }
 
 #[test]

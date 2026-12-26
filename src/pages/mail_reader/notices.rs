@@ -28,6 +28,8 @@ pub(super) fn phishing(is_phishing: Memo<bool>) -> Notice {
 #[derive(Clone, Copy, PartialEq)]
 struct Blocked {
     remote: u32,
+    /// Some of it loads once the person allows it.
+    can_load: bool,
     trackers: u32,
     hidden_images: u32,
     can_inspect: bool,
@@ -45,7 +47,13 @@ pub(super) struct RemoteContent {
     pub(super) sender_address: Memo<Option<String>>,
     /// Marked as phishing, or its sender is not who it claims to be.
     pub(super) suspicious: Memo<bool>,
+    /// A rule for the sender would cover this message, and there is none yet.
+    pub(super) can_allow_sender: Memo<bool>,
     pub(super) web_unavailable: Signal<bool>,
+    /// What can load does.
+    pub(super) shows_remote: Memo<bool>,
+    /// The sender is allowed, and only the check of who they are is awaited.
+    pub(super) awaits_sender: Memo<bool>,
     pub(super) once_remote_html: Signal<Option<String>>,
     pub(super) loading: Signal<bool>,
     pub(super) inspecting: Signal<bool>,
@@ -63,27 +71,31 @@ impl RemoteContent {
     }
 
     fn blocked(self) -> Option<Blocked> {
-        let (allowed, remote, raw_trackers, can_inspect) = self.body.with(|body| {
+        let (remote, unloadable, raw_trackers, can_inspect) = self.body.with(|body| {
             let body = body?;
             body.safe_html.as_ref()?;
             Some((
-                body.remote_allowed,
-                body.blocked_remote,
+                // The engine blocks nothing for an allowed sender, but the
+                // reader does until the sender is checked.
+                body.blocked_remote
+                    .max(body.loadable_remote.saturating_add(body.unloadable_remote)),
+                body.unloadable_remote,
                 body.html.as_deref().map_or(0, count_raw_tracking_pixels),
                 body.html.is_some() || body.safe_html.is_some(),
             ))
         })?;
-        if self.web_unavailable.get() {
+        if self.web_unavailable.get() || self.awaits_sender.get() {
             return None;
         }
-        let blocked = if allowed || self.once_remote_html.with(Option::is_some) {
+        let blocked = if self.shows_remote.get() {
             let (trackers, hidden_images) = self.prepared_html.with(|html| {
                 html.as_ref().map_or((0, 0), |html| {
                     (html.trackers_blocked, html.hidden_images_blocked)
                 })
             });
             Blocked {
-                remote: 0,
+                remote: unloadable,
+                can_load: false,
                 trackers,
                 hidden_images,
                 can_inspect,
@@ -91,6 +103,7 @@ impl RemoteContent {
         } else {
             Blocked {
                 remote,
+                can_load: remote > unloadable,
                 trackers: raw_trackers,
                 hidden_images: 0,
                 can_inspect,
@@ -113,10 +126,11 @@ impl RemoteContent {
         styled::remote_content_mark(
             self.suspicious.get(),
             blocked.remote,
+            blocked.can_load,
             blocked.trackers,
             blocked.hidden_images,
             move || loading.get(),
-            sender.is_some(),
+            self.can_allow_sender.get(),
             blocked.can_inspect,
             move || inspecting.set(true),
             move || {

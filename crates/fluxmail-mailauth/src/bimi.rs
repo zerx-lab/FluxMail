@@ -189,8 +189,8 @@ pub(crate) struct Logo {
     /// The domain whose record supplied it.
     pub(crate) domain: String,
     pub(crate) selector: String,
-    /// The SVG, uncompressed.
-    pub(crate) svg: Vec<u8>,
+    /// The SVG as any thread can draw it, a copy of the published one.
+    pub(crate) svg: String,
     pub(crate) evidence: Evidence,
 }
 
@@ -302,12 +302,14 @@ pub(crate) fn discover(
         }
         Err(error) => return Err(Failure::Retry(error)),
     };
-    let svg = logo(bytes)?;
+    let (published, svg) = logo(bytes)?;
     let evidence = match record.evidence.as_deref() {
         None | Some("") => Evidence::Absent,
         Some(location) => match https_url(location) {
             None => Evidence::Refused(EvidenceRefused::BadLocation),
-            Some(location) => evidence(https, revocation, roots, location, request, &svg, now)?,
+            Some(location) => {
+                evidence(https, revocation, roots, location, request, &published, now)?
+            }
         },
     };
     Ok(Logo {
@@ -390,14 +392,15 @@ fn https_url(url: &str) -> Option<&str> {
 }
 
 /// Decompresses `bytes` when they are an SVGZ file, and checks the
-/// document.
-fn logo(bytes: Vec<u8>) -> Result<Vec<u8>, Refused> {
+/// document: the published one, which a certificate embeds, and the copy of
+/// it that is shown.
+fn logo(bytes: Vec<u8>) -> Result<(Vec<u8>, String), Refused> {
     if bytes.len() > LOGO_LIMIT {
         return Err(Refused::LogoTooLarge);
     }
     let svg = decompress(bytes, LOGO_LIMIT).ok_or(Refused::LogoTooLarge)?;
-    validate_svg(&svg).map_err(Refused::BadLogo)?;
-    Ok(svg)
+    let copy = validate_svg(&svg).map_err(Refused::BadLogo)?;
+    Ok((svg, copy))
 }
 
 /// `bytes` themselves, or what they inflate to when they are gzip data;
@@ -441,7 +444,8 @@ const ALLOWED_ELEMENTS: &[&str] = &[
     "solidColor",
 ];
 
-fn validate_svg(svg: &[u8]) -> Result<(), &'static str> {
+/// The copy of an allowed logo that any thread can draw.
+fn validate_svg(svg: &[u8]) -> Result<String, &'static str> {
     let text = std::str::from_utf8(svg).map_err(|_| "it is not UTF-8")?;
     let document = roxmltree::Document::parse(text).map_err(|_| "it is not well-formed XML")?;
     if document.descendants().any(|node| node.is_pi()) {
@@ -489,7 +493,7 @@ fn validate_svg(svg: &[u8]) -> Result<(), &'static str> {
             }
         }
     }
-    Ok(())
+    fluxmail_engine::drawable_svg(text).ok_or("it takes too much to draw")
 }
 
 /// Whether a value uses `url(...)` with anything but a fragment.

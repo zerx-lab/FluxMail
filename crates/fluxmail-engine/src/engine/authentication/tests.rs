@@ -136,6 +136,44 @@ fn only_the_accounts_receiving_infrastructure_is_named_as_trusted() {
 }
 
 #[test]
+fn a_message_is_judged_as_of_the_time_its_server_received_it() {
+    let fixture = Fixture::new();
+    let (engine, message) = start(&fixture);
+    authentication(&engine, message);
+    // What the fake server gives its first message as INTERNALDATE.
+    assert_eq!(fixture.mail_auth.arrivals(), [Some(1_700_000_001)]);
+}
+
+#[test]
+fn a_moved_message_is_still_judged_as_of_the_time_its_server_received_it() {
+    let fixture = Fixture::new();
+    fixture
+        .server
+        .add_mailbox("Archive", Some(MailboxRole::Archive));
+    let (engine, message) = start(&fixture);
+    authentication(&engine, message);
+    let archive = match engine.query(Query::Mailboxes).unwrap() {
+        Response::Mailboxes(folders) => {
+            folders
+                .iter()
+                .find(|folder| folder.role == MailboxRole::Archive)
+                .unwrap()
+                .id
+        }
+        response => panic!("unexpected response: {response:?}"),
+    };
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![message],
+            to: archive,
+        })
+        .unwrap();
+    forget_results(&fixture);
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.arrivals(), [Some(1_700_000_001); 2]);
+}
+
+#[test]
 fn a_lookup_that_failed_to_answer_is_asked_again() {
     let fixture = Fixture::new();
     fixture

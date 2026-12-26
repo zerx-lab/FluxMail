@@ -32,11 +32,17 @@ const META_PREFIX: usize = 4096;
 /// declares none.
 pub(super) type Declared<'a> = &'a dyn Fn() -> Vec<Charset>;
 
+/// Whether `label` names ASCII, which `mail-parser` reads as Windows-1252.
+fn is_ascii(label: &str) -> bool {
+    let label = label.trim().to_ascii_lowercase().replace('_', "-");
+    matches!(label.as_str(), "us-ascii" | "ascii" | "ansi-x3.4-1968")
+}
+
 /// The charset `label` names, when it says how to read text that is not UTF-8.
 /// `us-ascii` does not: it is what a sender that knows of no charset writes.
 pub(super) fn legacy(label: &str) -> Option<Charset> {
     let label = label.trim();
-    if label.eq_ignore_ascii_case("us-ascii") || label.eq_ignore_ascii_case("ascii") {
+    if is_ascii(label) {
         return None;
     }
     Charset::from_label(label.as_bytes()).filter(|charset| {
@@ -68,12 +74,15 @@ fn is_single_byte(charset: Charset) -> bool {
     )
 }
 
-/// Whether `bytes` are UTF-8 although `label` names ASCII or a single-byte
-/// charset. A 7-bit charset such as ISO-2022-JP is valid UTF-8 as well, so its
-/// label counts.
-pub(super) fn is_mislabeled_utf8(label: &str, bytes: &[u8]) -> bool {
-    Charset::from_label(label.trim().as_bytes()).is_some_and(is_single_byte)
-        && std::str::from_utf8(bytes).is_ok()
+/// Whether `bytes` disprove `label`: it names ASCII and they are not, or a
+/// single-byte charset and they are UTF-8. Programs leave the mail's default
+/// label on text they write in another charset. A 7-bit charset such as
+/// ISO-2022-JP is valid UTF-8 as well, so its label counts.
+pub(super) fn is_mislabeled(label: &str, bytes: &[u8]) -> bool {
+    !bytes.is_ascii()
+        && (is_ascii(label)
+            || (Charset::from_label(label.trim().as_bytes()).is_some_and(is_single_byte)
+                && std::str::from_utf8(bytes).is_ok()))
 }
 
 /// The charsets the encoded words in a header block name.

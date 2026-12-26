@@ -12,6 +12,7 @@ use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
+use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::entity::message;
 use crate::marks;
@@ -91,7 +92,8 @@ fn holder_of_uid(
     rows.first().map(|row| column(row, "id")).transpose()
 }
 
-/// Deletes a message whose place `holder` has, and which gets its marks.
+/// Deletes a message whose place `holder` has, and which gets its marks and
+/// the files kept of it.
 fn yield_to(
     db: &impl ConnectionTrait,
     id: MessageId,
@@ -99,6 +101,7 @@ fn yield_to(
     marked: &mut BTreeSet<i64>,
 ) -> Result<(), StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
+    attachment_usage::hand_over(db, id.get(), holder)?;
     delete(db, id)
 }
 
@@ -214,13 +217,13 @@ pub(crate) fn copy_messages(
                 "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
-                     priority, sensitivity, list_id, unsubscribe_hint, category, saved_at, muted,
-                     remote_id, email_id, pending, dirty)
+                     priority, sensitivity, list_id, unsubscribe_hint, category, saved_at,
+                     arrived_at, muted, remote_id, email_id, pending, dirty)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
-                     priority, sensitivity, list_id, unsubscribe_hint, category, saved_at, muted, ?,
-                     email_id, ?, 0
+                     priority, sensitivity, list_id, unsubscribe_hint, category, saved_at,
+                     arrived_at, muted, ?, email_id, ?, 0
                  FROM messages WHERE id = ?
                  RETURNING id",
                 vec![
@@ -315,6 +318,22 @@ pub(crate) fn relocate(
                 holder = holder_of_remote(txn, target, remote, Some(id.get()))?;
             }
             if let Some(holder) = holder {
+                exec(
+                    txn,
+                    "UPDATE messages SET saved_at = moved.saved_at
+                     FROM (SELECT saved_at FROM messages WHERE id = ?) AS moved
+                     WHERE messages.id = ?
+                       AND moved.saved_at > COALESCE(messages.saved_at, messages.date)",
+                    vec![id.get().into(), holder.into()],
+                )?;
+                exec(
+                    txn,
+                    "UPDATE messages SET returned_at = moved.returned_at
+                     FROM (SELECT returned_at FROM messages WHERE id = ?) AS moved
+                     WHERE messages.id = ?
+                       AND moved.returned_at > COALESCE(messages.returned_at, 0)",
+                    vec![id.get().into(), holder.into()],
+                )?;
                 yield_to(txn, id, holder, &mut marked)?;
                 dropped.push(id);
                 continue;

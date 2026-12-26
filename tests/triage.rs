@@ -12,12 +12,13 @@ use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
     Auth, Correspondent, EmailAddress, Endpoint, GmailSettings, GraphSettings, ImapSettings,
     MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, Pop3Retention,
-    Pop3Settings, Screening, Security, SenderDecision, ServerSettings,
+    Pop3Settings, Screening, Search, SearchCriteria, SearchScope, Security, SenderDecision,
+    ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
     Size,
-    platform::{Idiom, Os},
+    platform::{Idiom, Languages, Locale, Os},
     prelude::{point, px},
 };
 use nsh_engine::{Clock, EngineConfig};
@@ -394,7 +395,7 @@ fn strangers_are_let_in_or_blocked_from_the_strip() -> Result<(), String> {
     // One Undo takes back all that was applied together.
     app.wait_for("1 accepted · 1 blocked")?;
     undo(&mut app)?;
-    app.wait_for("Decisions undone. Mail already let in or moved to junk stays where it is.")?;
+    app.wait_for("Decisions undone. Mail already let in or moved to Spam stays where it is.")?;
     app.wait_for(&row("Hello from Kim"))?;
     let policies = open_db(dir.path()).sender_policies().unwrap();
     check(
@@ -446,9 +447,9 @@ fn blocking_asks_and_moves_existing_mail_only_when_told() -> Result<(), String> 
     app.wait_for(&row("Newest offer"))?;
 
     choose(&mut app, "Middle letter", "Block sender…")?;
-    app.press("role:switch[Also move existing mail to junk]")?;
+    app.press("role:switch[Also move existing mail to Spam]")?;
     app.press("role:button[Block]")?;
-    app.wait_for("Blocked ada@friends.example · 2 moved to junk")?;
+    app.wait_for("Blocked ada@friends.example · 2 moved to Spam")?;
     app.wait_for_gone(&row("Middle letter"), GONE)?;
     app.wait_for_gone(&row("Oldest letter"), GONE)?;
 
@@ -662,6 +663,23 @@ fn sender_groups_open_in_place_and_act_on_all_their_mail() -> Result<(), String>
 }
 
 #[test]
+fn chinese_calls_the_trash_folder_what_the_actions_call_it() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    three(dir.path());
+    let mut config = config(dir.path(), false);
+    config.environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+    config.environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(&row("Middle letter"))?;
+    app.press(&row("Middle letter"))?;
+    app.wait_for("Body of Middle letter.")?;
+    app.press("role:button[移到废纸篓]")?;
+    app.wait_for("已移至废纸篓")?;
+    app.press("role:tab[废纸篓]")?;
+    app.wait_for(&row("Middle letter"))
+}
+
+#[test]
 fn a_phone_swipe_acts_past_its_mark_and_can_be_taken_back() -> Result<(), String> {
     let dir = tempdir().unwrap();
     three(dir.path());
@@ -810,8 +828,7 @@ fn what_outlook_refuses_is_said_and_changes_nothing() -> Result<(), String> {
     let mut app = start(dir.path(), false);
     app.wait_for(&row("Other letter"))?;
     choose(&mut app, "Other letter", "Move to Focused")?;
-    // Failures show one at a time: the sync's own came first.
-    app.press("role:button[Dismiss notification]")?;
+    // The sync failed as well: what the person asked for comes first.
     app.wait_for("Couldn’t update the message")?;
     let kept = open_db(dir.path()).summaries(&ids).unwrap();
     check(kept[0].focused == Some(false), "the message stays in Other")?;
@@ -824,7 +841,7 @@ fn what_outlook_refuses_is_said_and_changes_nothing() -> Result<(), String> {
 }
 
 #[test]
-fn settings_change_what_swipes_do_and_who_gets_in() -> Result<(), String> {
+fn settings_change_who_gets_in_and_a_desktop_lists_no_swipes() -> Result<(), String> {
     let dir = tempdir().unwrap();
     three(dir.path());
     let mut app = start(dir.path(), false);
@@ -838,11 +855,24 @@ fn settings_change_what_swipes_do_and_who_gets_in() -> Result<(), String> {
     })?;
 
     app.wait_for(
-        "Still learning: 0 junk and 0 normal messages so far. It acts once it knows 20 of each.",
+        "Still learning: 0 spam and 0 normal messages so far. It acts once it knows 20 of each.",
     )?;
     app.press("role:switch[Filter arriving mail for owner@example.org]")?;
+    absent(&app, SHORT_RIGHT)
+}
 
-    app.press("role:button[Short swipe right: Mark read or unread]")?;
+const SHORT_RIGHT: &str = "role:button[Short swipe right: Mark read or unread]";
+
+#[test]
+fn a_phones_settings_change_what_swipes_do() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    three(dir.path());
+    let mut app = start(dir.path(), true);
+    app.wait_for("label:Search mail")?;
+    app.press("role:tab[Settings]")?;
+    app.press("role:button[Triage]")?;
+    app.wait_for(SHORT_RIGHT)?;
+    app.press(SHORT_RIGHT)?;
     app.press("role:menuitemradio[Set aside]")?;
     app.wait_for("role:button[Short swipe right: Set aside]")?;
     Ok(())
@@ -1010,7 +1040,7 @@ fn undoing_a_block_restores_what_was_decided_before() -> Result<(), String> {
     app.press("role:button[Block]")?;
     app.wait_for("Blocked 2 senders")?;
     undo(&mut app)?;
-    app.wait_for("No longer blocked. Waiting mail that went to junk stays there.")?;
+    app.wait_for("No longer blocked. Waiting mail that went to Spam stays there.")?;
     let policies = open_db(dir.path()).sender_policies().unwrap();
     check(
         policies.blocked == ["old@blocked.example"] && policies.accepted == ["ann@friends.example"],
@@ -1058,18 +1088,18 @@ fn existing_mail_moves_to_junk_from_the_inbox_whatever_labels_it_has() -> Result
     app.wait_for(&row("Labelled offer"))?;
     choose(&mut app, "Labelled offer", "Block sender…")?;
     app.wait_for(
-        "Their new mail and any mail waiting for a decision goes to junk. Mail already in your \
+        "Their new mail and any mail waiting for a decision goes to Spam. Mail already in your \
          inbox stays where it is.",
     )?;
-    app.press("role:switch[Also move existing mail to junk]")?;
+    app.press("role:switch[Also move existing mail to Spam]")?;
     // What it says follows the switch.
     app.wait_for(
-        "Their new mail and any mail waiting for a decision goes to junk, and so does their mail \
+        "Their new mail and any mail waiting for a decision goes to Spam, and so does their mail \
          in your inboxes.",
     )?;
     absent(&app, "Mail already in your inbox stays where it is.")?;
     app.press("role:button[Block]")?;
-    app.wait_for("Blocked shop@offers.example · 1 moved to junk")?;
+    app.wait_for("Blocked shop@offers.example · 1 moved to Spam")?;
     app.wait_for_gone(&row("Labelled offer"), GONE)?;
     let db = open_db(dir.path());
     let left = db
@@ -1245,7 +1275,7 @@ fn a_decision_that_fails_stays_in_the_dialog() -> Result<(), String> {
     // One Undo takes back what each of the two attempts did.
     app.wait_for("1 accepted · 1 blocked")?;
     undo(&mut app)?;
-    app.wait_for("Decisions undone. Mail already let in or moved to junk stays where it is.")?;
+    app.wait_for("Decisions undone. Mail already let in or moved to Spam stays where it is.")?;
     let policies = open_db(dir.path()).sender_policies().unwrap();
     check(
         policies.accepted.is_empty() && policies.blocked.is_empty(),
@@ -1526,6 +1556,281 @@ fn a_phone_goes_back_to_the_list_once_the_open_message_is_dealt_with() -> Result
     absent(&app, "Body of Oldest letter.")?;
     absent(&app, "Body of Newest offer.")?;
     Ok(())
+}
+
+#[test]
+fn a_phones_list_does_not_act_on_the_message_read_before() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let ids = three(dir.path());
+    let mut app = start(dir.path(), true);
+    app.wait_for(&row("Middle letter"))?;
+    app.press(&row("Middle letter"))?;
+    app.wait_for("Body of Middle letter.")?;
+    app.back()?;
+    app.wait_for_gone("Body of Middle letter.", GONE)?;
+    app.press_key("Ctrl+Shift+s")?;
+    app.settle();
+    app.wait_for(&row("Middle letter"))?;
+    absent(&app, UNDO)?;
+    let kept = open_db(dir.path()).summaries(&ids).unwrap();
+    check(
+        kept.iter().all(|message| !message.set_aside),
+        "no message is set aside",
+    )
+}
+
+const BESIDE_FOCUS: &str = "id:reader-beside >> id:reader-focus";
+
+/// Reads "Letter 004" in a pane beside "Letter 002", with the focus beside.
+fn read_beside(data: &Path) -> Result<Headless, String> {
+    seed(data, letters(5));
+    let mut app = start(data, false);
+    app.wait_for(&row("Letter 004"))?;
+    app.press(&row("Letter 004"))?;
+    app.wait_for("id:reader-main >> Body of Letter 004.")?;
+    app.press_key("Meta+\\")?;
+    app.wait_for("id:reader-beside >> Body of Letter 004.")?;
+    app.press(&row("Letter 002"))?;
+    app.wait_for("id:reader-main >> Body of Letter 002.")?;
+    focus_beside(&mut app)?;
+    Ok(app)
+}
+
+/// Moves the focus to the pane beside through its options, whose menu is
+/// gone afterwards.
+fn focus_beside(app: &mut Headless) -> Result<(), String> {
+    app.press("id:reader-beside >> role:button[More reading options]")?;
+    app.wait_for("role:menuitem[Mute conversation]")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("role:menuitem[Mute conversation]", GONE)?;
+    app.wait_for(BESIDE_FOCUS)
+}
+
+#[test]
+fn a_triage_shortcut_acts_on_the_pane_in_focus() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = read_beside(dir.path())?;
+    app.press_key("Meta+Shift+s")?;
+    app.wait_for_gone(&row("Letter 004"), GONE)?;
+    app.wait_for(&row("Letter 002"))?;
+    app.wait_for("id:reader-main >> Body of Letter 002.")
+}
+
+#[test]
+fn the_list_layout_does_not_act_on_a_pane_it_hides() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = read_beside(dir.path())?;
+    app.press("role:button[Switch to list layout]")?;
+    app.wait_for_gone(BESIDE_FOCUS, GONE)?;
+    app.press_key("Meta+Shift+s")?;
+    app.settle();
+    app.wait_for(&row("Letter 004"))?;
+    app.wait_for(&row("Letter 002"))?;
+    absent(&app, UNDO)
+}
+
+#[test]
+fn an_open_pinned_message_closes_once_it_is_dealt_with() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let ids = seed(dir.path(), letters(5));
+    open_db(dir.path()).set_pinned(&ids[1..3], true).unwrap();
+    let mut app = start(dir.path(), false);
+    app.wait_for("Pinned · 2")?;
+    app.press(&row("Letter 003"))?;
+    app.wait_for("id:reader-main >> Body of Letter 003.")?;
+    app.press_key("backspace")?;
+    app.wait_for("id:reader-main >> Body of Letter 002.")?;
+    app.wait_for_gone(&row("Letter 003"), GONE)?;
+    app.settle();
+    app.press_key("Meta+Shift+s")?;
+    app.wait_for("id:reader-main >> Body of Letter 005.")?;
+    app.wait_for_gone(&row("Letter 002"), GONE)?;
+
+    app.press("role:tab[Trash]")?;
+    app.wait_for(&row("Letter 003"))?;
+    app.press(&row("Letter 003"))?;
+    app.wait_for("id:reader-main >> Body of Letter 003.")?;
+    app.on_dialog(|_| DialogAnswer::Press("Delete permanently".to_owned()));
+    app.press_key("backspace")?;
+    app.wait_for_gone(&row("Letter 003"), GONE)?;
+    app.wait_for_gone("Body of Letter 003.", GONE)
+}
+
+#[test]
+fn the_list_going_on_by_itself_leaves_the_focus_beside() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = read_beside(dir.path())?;
+    choose(&mut app, "Letter 002", "Set aside")?;
+    app.wait_for_gone(&row("Letter 002"), GONE)?;
+    app.wait_for("id:reader-main >> Body of Letter 001.")?;
+    app.settle();
+    app.wait_for(BESIDE_FOCUS)?;
+    app.press_key("Meta+Shift+s")?;
+    app.wait_for_gone(&row("Letter 004"), GONE)?;
+    app.wait_for(&row("Letter 001"))
+}
+
+#[test]
+fn an_open_message_stays_open_when_newer_mail_pushes_it_off_the_page() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    // One more than a page holds, the newest of them set aside.
+    let ids = seed(dir.path(), letters(51));
+    open_db(dir.path()).set_aside(&ids[50..], true).unwrap();
+    let mut app = start(dir.path(), false);
+    app.wait_for(&row("Letter 050"))?;
+    // It is kept beside, to come back from there.
+    app.press("role:tab[Set aside]")?;
+    app.wait_for(&row("Letter 051"))?;
+    app.press(&row("Letter 051"))?;
+    app.wait_for("id:reader-main >> Body of Letter 051.")?;
+    app.press_key("Meta+\\")?;
+    app.wait_for("id:reader-beside >> Body of Letter 051.")?;
+    app.press("role:tab[Inbox]")?;
+    app.wait_for(&row("Letter 050"))?;
+    app.scroll(&row("Letter 050"), px(20_000.0))?;
+    app.wait_for(&row("Letter 001"))?;
+    app.press(&row("Letter 001"))?;
+    app.wait_for("id:reader-main >> Body of Letter 001.")?;
+    app.scroll(&row("Letter 001"), px(-20_000.0))?;
+    app.wait_for(&row("Letter 050"))?;
+    focus_beside(&mut app)?;
+    app.press_key("Meta+Shift+s")?;
+    app.wait_for(&row("Letter 051"))?;
+    app.wait_for_gone(&row("Letter 001"), GONE)?;
+    app.settle();
+    app.wait_for("id:reader-main >> Body of Letter 001.")
+}
+
+/// Opens the smart folder "To read" on the unread ones of three letters.
+fn open_unread(data: &Path) -> Result<Headless, String> {
+    three(data);
+    let unread = Search {
+        scope: SearchScope::All,
+        criteria: SearchCriteria {
+            unread: Some(true),
+            ..SearchCriteria::default()
+        },
+        remote: false,
+        limit: 50,
+        cursor: None,
+    };
+    open_db(data)
+        .insert_saved_search("To read", &unread)
+        .unwrap();
+    let mut app = start(data, false);
+    app.wait_for("id:pane-sidebar >> role:button[To read]")?;
+    app.press("id:pane-sidebar >> role:button[To read]")?;
+    app.wait_for(&row("Middle letter"))?;
+    Ok(app)
+}
+
+#[test]
+fn the_arrow_keys_go_on_when_the_message_read_leaves_the_list() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = open_unread(dir.path())?;
+    app.press(&row("Newest offer"))?;
+    app.wait_for("id:reader-main >> Body of Newest offer.")?;
+    app.wait_for_gone(&row("Newest offer"), GONE)?;
+    app.settle();
+    app.wait_for("id:reader-main >> Body of Newest offer.")?;
+    app.press_key("down")?;
+    app.wait_for("id:reader-main >> Body of Middle letter.")?;
+    app.wait_for_gone(&row("Middle letter"), GONE)?;
+    app.settle();
+    app.press_key("down")?;
+    app.wait_for("id:reader-main >> Body of Oldest letter.")
+}
+
+#[test]
+fn reading_a_message_of_an_unread_smart_folder_keeps_it_open() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = open_unread(dir.path())?;
+    app.press(&row("Middle letter"))?;
+    app.wait_for("Body of Middle letter.")?;
+    app.wait_for_gone(&row("Middle letter"), GONE)?;
+    app.wait_for(&row("Oldest letter"))?;
+    app.settle();
+    app.wait_for("Body of Middle letter.")
+}
+
+#[test]
+fn dealing_with_a_reply_filed_elsewhere_returns_to_the_message_it_was_reached_from()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = open_db(dir.path());
+        let folders = add_account(&mut db, OWNER, &pop3(OWNER), &FOLDERS);
+        let mut middle = message(2, "ada@friends.example", "Middle letter");
+        middle.links.message_id = Some("middle@example.org".to_owned());
+        let mut reply = message(4, "ada@friends.example", "Filed reply");
+        reply.links.message_id = Some("reply@example.org".to_owned());
+        reply.links.references = vec!["middle@example.org".to_owned()];
+        fill(
+            &mut db,
+            folders[0],
+            vec![
+                message(1, "ada@friends.example", "Oldest letter"),
+                middle,
+                message(3, "shop@offers.example", "Newest offer"),
+            ],
+        );
+        fill(&mut db, folders[1], vec![reply]);
+    }
+    let mut app = start(dir.path(), false);
+    app.wait_for(&row("Middle letter"))?;
+    app.press(&row("Middle letter"))?;
+    app.wait_for("Body of Middle letter.")?;
+    app.press("id:mail-conversation >> role:button[Filed reply]")?;
+    app.wait_for("Body of Filed reply.")?;
+    app.wait_for("id:mail-conversation >> role:button[Middle letter]")?;
+    app.press_key("backspace")?;
+    app.wait_until("the message it was reached from", GONE, |screen| {
+        screen.selected("id:pane-mailbox >> role:button[/Middle letter/]") == Ok(true)
+    })?;
+    app.wait_for("Body of Middle letter.")
+}
+
+#[test]
+fn a_picked_rows_menu_acts_on_every_pick_with_one_undo() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let ids = three(dir.path());
+    let mut app = start(dir.path(), false);
+    app.wait_for(&row("Middle letter"))?;
+    app.press("role:button[Select messages]")?;
+    app.press(&row("Middle letter"))?;
+    app.press(&row("Oldest letter"))?;
+    app.wait_for("2 selected")?;
+    choose(&mut app, "Oldest letter", "Archive")?;
+    app.wait_for_gone(&row("Middle letter"), GONE)?;
+    app.wait_for_gone(&row("Oldest letter"), GONE)?;
+    app.wait_for_gone("2 selected", GONE)?;
+    check(
+        count_in(dir.path(), &ids, MailboxRole::Archive) == 2,
+        "both picked messages are archived, the third is not",
+    )?;
+    undo(&mut app)?;
+    app.wait_for(&row("Middle letter"))?;
+    app.wait_for(&row("Oldest letter"))?;
+    check(
+        count_in(dir.path(), &ids, MailboxRole::Inbox) == 3,
+        "one Undo brings both back",
+    )
+}
+
+#[test]
+fn the_arrow_keys_open_the_rows_above_and_below() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), letters(8));
+    let mut app = start(dir.path(), false);
+    app.wait_for(&row("Letter 005"))?;
+    app.press(&row("Letter 005"))?;
+    app.wait_for("Body of Letter 005.")?;
+    app.press_key("down")?;
+    app.wait_for("Body of Letter 004.")?;
+    app.press_key("up")?;
+    app.wait_for("Body of Letter 005.")?;
+    app.press_key("up")?;
+    app.wait_for("Body of Letter 006.")
 }
 
 #[test]

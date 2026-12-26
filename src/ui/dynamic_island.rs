@@ -6,18 +6,23 @@
 //! `Workspaces::All`, `WindowPointerEvents::BoxNone`, `activate: false`).
 //!
 //! Phases:
-//! - **Compact**: avatar + sender name + subject/snippet + `"now"`, with
-//!   concave top-left and top-right ears that merge into the display bezel.
+//! - **Compact**: avatar + sender name + subject/snippet + the mail's age,
+//!   with concave top-left and top-right ears that merge into the display
+//!   bezel.
 //! - **Expanded**: springs open to reveal a pill-shaped quick-reply input and
 //!   circular upward-arrow send button.
 //! - **Sending**: sweeps a linear progress fill behind `"Sending to <name>…"`
 //!   and an `"Undo"` button during the undo window.
+//! - **Undoing**: waits to learn whether the reply is taken back; the text
+//!   returns to the input only then.
 //! - **Sent**: confirms with a green `"✓ Sent!"` pill before retracting back
 //!   into the notch.
 
+use std::time::Duration;
+
 use nsh_base::{avatar as base_avatar, button, input, theme};
 use nsh_core::{
-    LayoutTransition, TransformKind,
+    LayoutTransition, LiveRegion, TransformKind,
     desktop::{
         Display, WindowAttributes, WindowFrame, WindowFrameStyle, WindowKind, WindowLevel,
         WindowPointerEvents, WindowPosition, Workspaces,
@@ -31,6 +36,7 @@ use nsh_core::{
 
 use super::{
     avatar::{avatar_color, avatar_foreground},
+    date,
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE, fade_in},
     tokens::{HAIRLINE, RING_WIDTH},
@@ -74,6 +80,14 @@ const PILL_HEIGHT: Points = px(38.0);
 
 /// Diameter of the circular header actions and send button.
 const ACTION_SIZE: Points = px(28.0);
+
+/// Undo's wash of `island-progress-foreground` under the pointer and while
+/// pressed: as strong as its label stays readable over the progress fill.
+pub(super) const UNDO_HOVER: f32 = 0.05;
+pub(super) const UNDO_PRESSED: f32 = 0.08;
+
+/// How often the shown mail's age is worked out again.
+const AGE_TICK: Duration = Duration::from_secs(30);
 
 /// Concave top-left fillet ear connecting the horizontal screen edge to the
 /// vertical left side of the island body.
@@ -174,6 +188,20 @@ fn island_window_content(alerts: MailAlerts) -> impl IntoElement {
     let win = current_window();
     let geometry = computed(move || compute_island_geometry(&displays()));
 
+    // The field keeps its focus when the person turns to another window. It
+    // must not hold the island, and the mail queued behind it, open.
+    let has_keyboard = computed({
+        let win = win.clone();
+        move || win.state().is_some_and(|state| state.focused)
+    });
+    let had_keyboard = stored(false);
+    effect(move || {
+        let has = has_keyboard.get();
+        if had_keyboard.replace(has) && !has {
+            untracked(|| alerts.set_input_focused(false));
+        }
+    });
+
     // Keep the overlay window aligned with the notch if displays or arrangement change.
     effect(move || {
         let g = geometry.get();
@@ -186,8 +214,9 @@ fn island_window_content(alerts: MailAlerts) -> impl IntoElement {
         });
     });
 
-    // Escape dismisses cleanly with the retract animation.
-    on_key("escape", move |_| alerts.dismiss());
+    // Escape dismisses cleanly with the retract animation. In the reply field
+    // it leaves the field first.
+    on_key("escape", move |_| alerts.request_dismiss());
 
     let reduced = reduce_motion();
     let presence = animated_value(if reduced { 1.0 } else { 0.0 });
@@ -213,6 +242,8 @@ fn island_window_content(alerts: MailAlerts) -> impl IntoElement {
             }
             IslandPhase::Compact
             | IslandPhase::Expanded
+            | IslandPhase::Undoing { .. }
+            | IslandPhase::NotUndone
             | IslandPhase::Sent
             | IslandPhase::Kept { .. } => {
                 if prev.is_none()
@@ -244,6 +275,7 @@ fn island_window_content(alerts: MailAlerts) -> impl IntoElement {
             IslandPhase::Sending {
                 undo_secs,
                 send_token,
+                released,
                 ..
             } => {
                 let same_send = matches!(
@@ -262,9 +294,15 @@ fn island_window_content(alerts: MailAlerts) -> impl IntoElement {
                             ..Spring::default()
                         }));
                     }
-                    let duration_ms = f32::from(u16::try_from(*undo_secs).unwrap_or(4)) * 1000.0;
-                    progress.set(0.0);
-                    let _ = progress.timing(1.0, duration_ms, Easing::Linear);
+                    if *released {
+                        // An undo came too late: no window is left to sweep.
+                        progress.set(1.0);
+                    } else {
+                        let duration_ms =
+                            f32::from(u16::try_from(*undo_secs).unwrap_or(4)) * 1000.0;
+                        progress.set(0.0);
+                        let _ = progress.timing(1.0, duration_ms, Easing::Linear);
+                    }
                 }
             }
         }
@@ -335,6 +373,14 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
             .map_or_else(SharedString::default, |a| a.subtitle())
     };
     let avatar = island_avatar(sender_name, move || alerts.sender_picture());
+    let tick = signal(0_u32);
+    set_interval(AGE_TICK, move || {
+        tick.update(|count| *count = count.wrapping_add(1));
+    });
+    let age = move || {
+        let _ = tick.get();
+        age_label(alerts.current_alert().and_then(|alert| alert.date))
+    };
 
     let open = button()
         .test_id("dynamic-island-header")
@@ -383,7 +429,7 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
                                 .truncate(),
                         )
                         .child(
-                            text(tr("notifications.island.now"))
+                            text(age)
                                 .text_xs()
                                 .text_color(island_muted_fg)
                                 .flex_shrink(0.0),
@@ -445,10 +491,23 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
                         "dynamic-island-dismiss",
                         || Icon::Close,
                         tr("notifications.island.dismiss"),
-                        move || alerts.dismiss(),
+                        move || alerts.request_dismiss(),
                     ))
             },
         ))
+}
+
+/// How long ago the mail was sent: "now", minutes within the hour, else its
+/// date as the mail list shows it.
+fn age_label(sent: Option<i64>) -> String {
+    let Some((sent, now)) = sent.zip(date::now_seconds()) else {
+        return nsh_core::t!("notifications.island.now");
+    };
+    match now.saturating_sub(sent).max(0) / 60 {
+        0 => nsh_core::t!("notifications.island.now"),
+        minutes @ 1..60 => nsh_core::t!("notifications.island.minutes_ago", count = minutes),
+        _ => date::list_date(sent).to_string(),
+    }
 }
 
 fn header_action(
@@ -487,8 +546,19 @@ fn action_pill_slot(alerts: MailAlerts, progress: AnimatedValue) -> impl IntoEle
     let mode = computed(move || match alerts.phase() {
         IslandPhase::Expanded => ActionBarMode::Reply,
         IslandPhase::Sending { .. } => ActionBarMode::Sending,
+        IslandPhase::Undoing { .. } => {
+            ActionBarMode::Notice(Icon::Clock, "notifications.island.undoing")
+        }
+        IslandPhase::NotUndone => {
+            ActionBarMode::Notice(Icon::CircleAlert, "notifications.island.not_undone")
+        }
         IslandPhase::Sent => ActionBarMode::Sent,
-        IslandPhase::Kept { failed } => ActionBarMode::Kept { failed },
+        IslandPhase::Kept { failed: true } => {
+            ActionBarMode::Notice(Icon::CircleAlert, "notifications.island.kept_failed")
+        }
+        IslandPhase::Kept { failed: false } => {
+            ActionBarMode::Notice(Icon::Clock, "notifications.island.kept")
+        }
         IslandPhase::Hidden | IslandPhase::Compact | IslandPhase::Closing => ActionBarMode::None,
     });
 
@@ -499,7 +569,9 @@ fn action_pill_slot(alerts: MailAlerts, progress: AnimatedValue) -> impl IntoEle
             Some(
                 view()
                     .when(!reduced, |v| v.bind_motion(&entrance))
+                    .gap_1p5()
                     .child(reply_pill(alerts))
+                    .child(when(move || alerts.discard_asked(), discard_hint))
                     .into_element(),
             )
         }
@@ -513,12 +585,12 @@ fn action_pill_slot(alerts: MailAlerts, progress: AnimatedValue) -> impl IntoEle
                     .into_element(),
             )
         }
-        ActionBarMode::Kept { failed } => {
+        ActionBarMode::Notice(glyph, label) => {
             let entrance = motion().entering(fade_in(FAST_MS));
             Some(
                 view()
                     .when(!reduced, |v| v.bind_motion(&entrance))
-                    .child(kept_pill(failed))
+                    .child(notice_pill(glyph, label))
                     .into_element(),
             )
         }
@@ -531,7 +603,21 @@ enum ActionBarMode {
     Reply,
     Sending,
     Sent,
-    Kept { failed: bool },
+    /// What becomes of a reply that is neither being sent nor sent.
+    Notice(Icon, &'static str),
+}
+
+/// Closing the island over a typed reply asks first.
+fn discard_hint() -> impl IntoElement {
+    view()
+        .test_id("dynamic-island-discard-hint")
+        .items_center()
+        .accessibility_live_region(|| LiveRegion::Polite)
+        .child(
+            text(tr("notifications.island.discard_hint"))
+                .text_xs()
+                .text_color(island_muted_fg),
+        )
 }
 
 fn reply_pill(alerts: MailAlerts) -> impl IntoElement {
@@ -612,7 +698,7 @@ fn reply_pill(alerts: MailAlerts) -> impl IntoElement {
                 .flex_shrink(1.0)
                 .self_stretch()
                 .value(move || draft.get())
-                .on_change(move |next: &str| draft.set(next.to_owned()))
+                .on_change(move |next: &str| alerts.set_reply_draft(next.to_owned()))
                 .on_submit(move |_: &str| alerts.submit_reply())
                 .on_focus(move || alerts.set_input_focused(true))
                 .on_blur(move || alerts.set_input_focused(false))
@@ -658,9 +744,9 @@ fn sending_pill(alerts: MailAlerts, progress: AnimatedValue) -> impl IntoElement
             .px_2p5()
             .py_1()
             .rounded_full()
-            .hover(|s| s.bg(move || island_progress_fg().opacity(0.14)))
-            .active(|s| s.bg(move || island_progress_fg().opacity(0.22)))
-            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+            .hover(|s| s.bg(move || island_progress_fg().opacity(UNDO_HOVER)))
+            .active(|s| s.bg(move || island_progress_fg().opacity(UNDO_PRESSED)))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(island_progress_fg))
             .when(!reduced, |btn| {
                 btn.transition()
                     .duration(INSTANT_MS)
@@ -731,15 +817,10 @@ fn sent_pill() -> impl IntoElement {
         )
 }
 
-/// The reply did not go out yet; the outbox has it.
-fn kept_pill(failed: bool) -> impl IntoElement {
-    let (glyph, label) = if failed {
-        (Icon::CircleAlert, "notifications.island.kept_failed")
-    } else {
-        (Icon::Clock, "notifications.island.kept")
-    };
+/// A short word on a reply that is being taken back or stays in the outbox.
+fn notice_pill(glyph: Icon, label: &'static str) -> impl IntoElement {
     view()
-        .test_id("dynamic-island-kept")
+        .test_id("dynamic-island-notice")
         .h(PILL_HEIGHT)
         .w_full()
         .rounded_full()

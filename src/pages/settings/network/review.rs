@@ -313,6 +313,7 @@ fn choose(
                     )
                     .child(ui::field_row(
                         ui::text_field("network.check.host", host)
+                            .code()
                             .on_edit(move || error.set(None))
                             .on_submit(submit.clone()),
                         ui::text_field("network.check.port", port)

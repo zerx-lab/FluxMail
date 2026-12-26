@@ -249,6 +249,7 @@ mod tests {
             has_attachments: None,
             preview: None,
             snoozed_until: None,
+            returned_at: None,
             pinned: false,
             set_aside: false,
             muted: false,

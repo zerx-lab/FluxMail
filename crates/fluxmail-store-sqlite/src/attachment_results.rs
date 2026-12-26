@@ -196,6 +196,9 @@ fn page_statement(
     }
     // Start at the bounded history, but left-join it when expanding a page:
     // an unused sibling must remain visible without becoming a match.
+    // Uses only change a list of recent files. Both clocks only go forward,
+    // so their sum never names an earlier state.
+    let uses = if filter.recent { "r.recent" } else { "0" };
     let (files, history, rank, order) = if filter.recent {
         matched.push_str(" AND h.sequence IS NOT NULL");
         (
@@ -257,7 +260,7 @@ fn page_statement(
          stats AS (
              SELECT COUNT(*) AS group_count, COALESCE(SUM(files), 0) AS total FROM hits
          )
-         SELECT stats.*, r.revision,
+         SELECT stats.*, r.revision + {uses} AS revision,
              (SELECT COUNT(*) FROM attachment_index i WHERE {scope} AND i.incomplete = 1) AS incomplete,
              p.message_id, i.generation, b.role = {sent} AS sent, (1{matched}) AS matched,
              f.part, f.name, f.mime_type, f.content_id, f.inline, f.local,

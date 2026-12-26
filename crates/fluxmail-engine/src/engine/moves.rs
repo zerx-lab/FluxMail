@@ -11,11 +11,12 @@
 mod copy;
 
 pub(super) use copy::copy_with;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fluxmail_proto::{
-    AccountId, Event, FlagChange, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, MailboxId,
-    MailboxRole, MessageId, Screening,
+    AccountId, Event, Failure, FlagChange, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING,
+    MailboxId, MailboxRole, MessageId, MessageMove, Screening, UndoOutcome, UndoneMove,
 };
 
 use super::Engine;
@@ -67,59 +68,114 @@ impl Engine {
         self.move_placed(&mut storage, placed, to, &FlagChange::default())
     }
 
-    pub(super) fn undo_message_move(
-        &self,
-        message: MessageId,
-        from: MailboxId,
-        to: MailboxId,
-        junk_keywords: Option<Vec<String>>,
-    ) -> Result<(), Error> {
+    /// Takes `moves` back, and what the junk filter learned from them. Those
+    /// no server has heard of leave the queue; the others go back with one
+    /// move for all that share their folders and keywords.
+    pub(super) fn undo_message_moves(&self, moves: Vec<MessageMove>) -> Result<(), Error> {
+        let named: Vec<MessageId> = moves.iter().map(|moved| moved.message).collect();
+        let push = |account| self.shared.push_flags(account);
         let mut storage = self.shared.lock()?;
-        let location = storage
-            .message_location(message)?
-            .ok_or(Error::MessageNotFound(message))?;
-        if location.mailbox != to {
-            return Err(Error::MessageMoved(message));
+        // The messages that do not return.
+        let mut kept: HashMap<MessageId, UndoOutcome> = HashMap::new();
+        let mut marked: BTreeMap<AccountId, Vec<MessageId>> = BTreeMap::new();
+        let mut inverses = BTreeMap::new();
+        let mut routes = Routes::new();
+        for moved in moves {
+            let message = moved.message;
+            match Inverse::of(&*storage, moved, &mut routes) {
+                Ok(inverse) => {
+                    if inverse.restore_keywords {
+                        marked
+                            .entry(inverse.placed.location.account)
+                            .or_default()
+                            .push(message);
+                    }
+                    inverses.insert(message, inverse);
+                }
+                Err(failure) => {
+                    kept.insert(message, UndoOutcome::Refused(failure));
+                }
+            }
         }
-        let account = location.account;
-        if target_account(&*storage, from)? != account {
-            return Err(Error::CrossAccount);
+        let (in_place, away): (BTreeMap<_, _>, BTreeMap<_, _>) = inverses
+            .into_iter()
+            .partition(|(_, inverse)| inverse.from == inverse.placed.location.mailbox);
+        let away = cancel_inverses(&push, &mut storage, away)?;
+
+        let mut busy = HashSet::new();
+        if !away.is_empty() {
+            busy = ops::in_flight(&*storage)?;
+            let accounts: BTreeSet<AccountId> = away
+                .values()
+                .map(|inverse| inverse.placed.location.account)
+                .collect();
+            for account in accounts {
+                busy.extend(ops::busy(&*storage, account)?);
+            }
         }
-        let restore_keywords = junk_keywords.is_some();
-        let retag = if let Some(keywords) = junk_keywords {
-            ensure_rights(&*storage, [to], Needs::Write)?;
-            restore_junk_keywords(&*storage, account, &location.keywords, keywords)?
-        } else {
-            FlagChange::default()
-        };
-        let placed = Placed {
-            id: message,
-            location,
-        };
-        if from == to {
-            return if retag.is_empty() {
+        let mut groups: Vec<(MailboxId, MailboxId, FlagChange, Vec<Placed>)> = Vec::new();
+        for inverse in in_place.into_values().chain(away.into_values()) {
+            let Inverse {
+                placed,
+                from,
+                retag,
+                ..
+            } = inverse;
+            let to = placed.location.mailbox;
+            if from != to && busy.contains(&placed.id) {
+                kept.insert(placed.id, UndoOutcome::Busy);
+                continue;
+            }
+            match groups
+                .iter_mut()
+                .find(|group| group.0 == from && group.1 == to && group.2 == retag)
+            {
+                Some(group) => group.3.push(placed),
+                None => groups.push((from, to, retag, vec![placed])),
+            }
+        }
+        for (from, to, retag, placed) in groups {
+            let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();
+            let restored = if from != to {
+                relocate(
+                    &self.shared,
+                    &push,
+                    &mut storage,
+                    placed,
+                    from,
+                    &retag,
+                    MoveMode::Undo,
+                )
+            } else if retag.is_empty() {
                 Ok(())
             } else {
-                change_flags(&self.shared, &mut storage, vec![placed], &retag)
+                change_flags(&self.shared, &mut storage, placed, &retag)
             };
+            if let Err(error) = restored {
+                let failure = Failure::from(error);
+                kept.extend(
+                    ids.into_iter()
+                        .map(|id| (id, UndoOutcome::Refused(failure.clone()))),
+                );
+            }
         }
 
-        vet_rights(&*storage, std::iter::once(&placed), from, true)?;
-        if cancel_inverse(&mut storage, &placed, from, &retag, restore_keywords)? {
-            self.shared.push_flags(account);
-            return Ok(());
+        for (account, mut messages) in marked {
+            messages.retain(|message| !kept.contains_key(message));
+            // The messages are back whatever the filter makes of it.
+            if let Err(error) = junk::unlearn(&self.shared, &mut storage, account, &messages) {
+                log::warn!("account {account}: cannot take back a junk training: {error}");
+            }
         }
-
-        let push = |account| self.shared.push_flags(account);
-        relocate(
-            &self.shared,
-            &push,
-            &mut storage,
-            vec![placed],
-            from,
-            &retag,
-            MoveMode::Undo,
-        )
+        let undone = named
+            .into_iter()
+            .map(|message| UndoneMove {
+                message,
+                outcome: kept.get(&message).cloned().unwrap_or(UndoOutcome::Undone),
+            })
+            .collect();
+        storage.publish(Event::MessageMovesUndone(undone));
+        Ok(())
     }
 
     /// Copies the messages into the mailbox `to`, which can be of another
@@ -245,7 +301,7 @@ impl Engine {
             // Those already there only change their keywords.
             change_flags(&self.shared, &mut storage, home, &change)?;
             self.move_placed(&mut storage, away, to, &change)?;
-            junk::learn(&mut storage, account, &ids, junk)?;
+            junk::learn(&self.shared, &mut storage, account, &ids, junk)?;
         }
         Ok(())
     }
@@ -366,11 +422,84 @@ fn phishing_change() -> FlagChange {
     change
 }
 
+/// A message to put back into the folder it was moved from.
+struct Inverse {
+    placed: Placed,
+    from: MailboxId,
+    /// What brings its junk keywords back.
+    retag: FlagChange,
+    /// Whether the move changed the junk keywords.
+    restore_keywords: bool,
+}
+
+/// Whether messages can return along a way, from the folder they are in to
+/// the one they were in, with their keywords or without: what holds for one
+/// of a command holds for all.
+type Routes = HashMap<(MailboxId, MailboxId, bool), Result<KeywordRules, Failure>>;
+
+impl Inverse {
+    fn of(storage: &dyn Storage, moved: MessageMove, routes: &mut Routes) -> Result<Self, Failure> {
+        let MessageMove {
+            message,
+            from,
+            to,
+            junk_keywords,
+        } = moved;
+        let location = storage
+            .message_location(message)
+            .map_err(Error::from)?
+            .ok_or(Error::MessageNotFound(message))?;
+        if location.mailbox != to {
+            return Err(Error::MessageMoved(message).into());
+        }
+        let placed = Placed {
+            id: message,
+            location,
+        };
+        let restore_keywords = junk_keywords.is_some();
+        let rules = routes
+            .entry((to, from, restore_keywords))
+            .or_insert_with(|| {
+                Self::route(storage, &placed, from, restore_keywords).map_err(Failure::from)
+            })
+            .clone()?;
+        let retag = match junk_keywords {
+            Some(original) => restore_junk_keywords(rules, &placed.location.keywords, original)?,
+            None => FlagChange::default(),
+        };
+        Ok(Self {
+            placed,
+            from,
+            retag,
+            restore_keywords,
+        })
+    }
+
+    fn route(
+        storage: &dyn Storage,
+        placed: &Placed,
+        from: MailboxId,
+        restore_keywords: bool,
+    ) -> Result<KeywordRules, Error> {
+        let account = placed.location.account;
+        let to = placed.location.mailbox;
+        if target_account(storage, from)? != account {
+            return Err(Error::CrossAccount);
+        }
+        if restore_keywords {
+            ensure_rights(storage, [to], Needs::Write)?;
+        }
+        if from != to {
+            vet_rights(storage, std::iter::once(placed), from, true)?;
+        }
+        KeywordRules::of(storage, account)
+    }
+}
+
 /// Builds a change from the current flags, so unrelated keywords (including
 /// any added since the move) remain in place.
 fn restore_junk_keywords(
-    storage: &dyn Storage,
-    account: AccountId,
+    rules: KeywordRules,
     current: &[String],
     original: Vec<String>,
 ) -> Result<FlagChange, Error> {
@@ -382,7 +511,6 @@ fn restore_junk_keywords(
     if let Some(invalid) = original.iter().find(|keyword| !is_junk_keyword(keyword)) {
         return Err(Error::InvalidKeyword(invalid.clone()));
     }
-    let rules = KeywordRules::of(storage, account)?;
     let matches = |left: &str, right: &str| {
         if matches!(rules, KeywordRules::Graph) {
             left == right
@@ -408,101 +536,157 @@ fn restore_junk_keywords(
     })
 }
 
-/// Takes one message back out of an unsent move, whose exact inverse this is,
-/// after checking mailbox rights; the move's other messages stay queued.
-/// Other operations still block the change, including moves to another account.
-fn cancel_inverse(
+/// Takes messages back out of unsent moves, whose exact inverses these are,
+/// after checking mailbox rights; the moves' other messages stay queued.
+/// Returns those no such move has, or that another operation holds, moves to
+/// another account included. `push` wakes the worker of an account whose
+/// queue changed.
+fn cancel_inverses(
+    push: &dyn Fn(AccountId),
     storage: &mut Locked<'_>,
-    placed: &Placed,
-    from: MailboxId,
-    retag: &FlagChange,
-    restore_keywords: bool,
-) -> Result<bool, Error> {
-    let account = placed.location.account;
-    let to = placed.location.mailbox;
-    for entry in storage.queued_ops(account)? {
-        if entry.discarded || entry.kind != crate::OpKind::Move {
-            continue;
+    mut inverses: BTreeMap<MessageId, Inverse>,
+) -> Result<BTreeMap<MessageId, Inverse>, Error> {
+    let accounts: BTreeSet<AccountId> = inverses
+        .values()
+        .map(|inverse| inverse.placed.location.account)
+        .collect();
+    for account in accounts {
+        let mut canceled = false;
+        for entry in storage.queued_ops(account)? {
+            if entry.discarded || entry.kind != crate::OpKind::Move {
+                continue;
+            }
+            let Some(mut op) = Op::decode(&entry) else {
+                continue;
+            };
+            let Op::Move {
+                items,
+                to,
+                add_keywords,
+                remove_keywords,
+                can_cancel: true,
+                ..
+            } = &mut op
+            else {
+                continue;
+            };
+            let target = *to;
+            let had_keywords = !add_keywords.is_empty() || !remove_keywords.is_empty();
+            let undone = |origin: &Origin| {
+                inverses.get(&origin.id).is_some_and(|inverse| {
+                    inverse.from == origin.mailbox
+                        && inverse.placed.location.mailbox == target
+                        && inverse.restore_keywords == had_keywords
+                })
+            };
+            let mut numbering = BTreeMap::new();
+            for origin in items.iter().filter(|origin| undone(origin)) {
+                if let Entry::Vacant(slot) = numbering.entry(origin.mailbox) {
+                    slot.insert(
+                        storage
+                            .mailbox(origin.mailbox)?
+                            .and_then(|stored| stored.uid_validity),
+                    );
+                }
+            }
+            if numbering.is_empty() {
+                continue;
+            }
+            let mut held = ops::in_flight(&**storage)?;
+            held.extend(ops::busy_except(&**storage, account, Some(entry.id))?);
+            // Since the server renumbered a mailbox, the uid a message had
+            // there is another one's: the worker takes the move back instead.
+            let (taken, rest): (Vec<Origin>, Vec<Origin>) =
+                std::mem::take(items).into_iter().partition(|origin| {
+                    undone(origin)
+                        && !held.contains(&origin.id)
+                        && numbering
+                            .get(&origin.mailbox)
+                            .is_some_and(|stored| ops::current(origin.uid_validity, *stored))
+                });
+            if taken.is_empty() {
+                continue;
+            }
+            let more = !rest.is_empty();
+            *items = rest;
+            let taken: Vec<(Origin, Inverse)> = taken
+                .into_iter()
+                .filter_map(|origin| {
+                    let inverse = inverses.remove(&origin.id)?;
+                    Some((origin, inverse))
+                })
+                .collect();
+            cancel_moves(storage, &entry, more.then_some(&op), &taken)?;
+            canceled = true;
         }
-        let Some(mut op) = Op::decode(&entry) else {
-            continue;
-        };
-        let Op::Move {
-            items,
-            to: target,
-            add_keywords,
-            remove_keywords,
-            can_cancel: true,
-            ..
-        } = &mut op
-        else {
-            continue;
-        };
-        let had_keywords = !add_keywords.is_empty() || !remove_keywords.is_empty();
-        if *target != to || restore_keywords != had_keywords {
-            continue;
+        if canceled {
+            push(account);
         }
-        let stored = storage
-            .mailbox(from)?
-            .and_then(|stored| stored.uid_validity);
-        // Since the server renumbered the mailbox, the uid the message had
-        // there is another one's: the worker takes the move back instead.
-        let Some(at) = items.iter().position(|origin| {
-            origin.id == placed.id
-                && origin.mailbox == from
-                && ops::current(origin.uid_validity, stored)
-        }) else {
-            continue;
-        };
-        let origin = items.remove(at);
-        let rest = (!items.is_empty()).then_some(op);
-        ensure_settled_except(&**storage, std::iter::once(placed), Some(entry.id))?;
-        cancel_move(storage, &entry, rest.as_ref(), origin, placed, retag)?;
-        return Ok(true);
     }
-    Ok(false)
+    Ok(inverses)
 }
 
-/// Takes a message off an unsent move and restores its server identity;
-/// `rest` is what the move still does without it. The same lock protects
+/// Takes messages off an unsent move and restores their server identity;
+/// `rest` is what the move still does without them. The same lock protects
 /// this change and the worker's replay claim.
-fn cancel_move(
+fn cancel_moves(
     storage: &mut Locked<'_>,
     queued: &QueuedOp,
     rest: Option<&Op>,
-    origin: Origin,
-    placed: &Placed,
-    retag: &FlagChange,
+    taken: &[(Origin, Inverse)],
 ) -> Result<(), Error> {
-    let from = origin.mailbox;
-    let to = placed.location.mailbox;
-    let account = placed.location.account;
-    // Emptied since, the mailbox gets the message back as it was.
-    ops::spare(&mut **storage, account, std::slice::from_ref(&origin))?;
-    let restored = if retag.is_empty() {
-        None
-    } else {
-        let rules = KeywordRules::of(&**storage, account)?;
-        Some(rules.apply(retag, &placed.location.keywords))
-    };
-    let relocated = storage.relocate_messages(&[Relocation {
-        id: placed.id,
-        mailbox: from,
-        uid: origin.uid_to_restore(),
-        remote_id: origin.remote_id,
-    }])?;
+    let account = queued.account;
+    // Emptied since, the mailbox gets the messages back as they were.
+    let origins: Vec<Origin> = taken.iter().map(|(origin, _)| origin.clone()).collect();
+    ops::spare(&mut **storage, account, &origins)?;
+    let rules = KeywordRules::of(&**storage, account)?;
+    let relocations: Vec<Relocation> = origins
+        .into_iter()
+        .map(|origin| Relocation {
+            id: origin.id,
+            mailbox: origin.mailbox,
+            uid: origin.uid_to_restore(),
+            remote_id: origin.remote_id,
+        })
+        .collect();
+    let relocated = storage.relocate_messages(&relocations)?;
     let mut moved = relocated.moved;
-    if !moved.is_empty()
-        && let Some(restored) = restored
-    {
-        for summary in storage.set_keywords(&[(placed.id, restored)], true)? {
+    let landed: HashSet<MessageId> = moved.iter().map(|summary| summary.id).collect();
+    let back = taken.iter().map(|(origin, _)| origin);
+    ops::restore_saved(
+        &mut **storage,
+        back.filter(|origin| landed.contains(&origin.id)),
+    )?;
+    let restored: Vec<(MessageId, Vec<String>)> = taken
+        .iter()
+        .map(|(_, inverse)| inverse)
+        .filter(|inverse| !inverse.retag.is_empty() && landed.contains(&inverse.placed.id))
+        .map(|inverse| {
+            let keywords = rules.apply(&inverse.retag, &inverse.placed.location.keywords);
+            (inverse.placed.id, keywords)
+        })
+        .collect();
+    if !restored.is_empty() {
+        for summary in storage.set_keywords(&restored, true)? {
             upsert(&mut moved, summary);
         }
     }
-    let unread = i64::from(u8::from(!placed.location.flags.seen));
-    ops::shift_counts(&mut **storage, to, -1, -unread)?;
+    let mut counts: BTreeMap<MailboxId, (i64, i64)> = BTreeMap::new();
+    for (origin, inverse) in taken {
+        let unread = i64::from(!inverse.placed.location.flags.seen);
+        let left = counts.entry(inverse.placed.location.mailbox).or_default();
+        left.0 -= 1;
+        left.1 -= unread;
+        if landed.contains(&origin.id) {
+            let entered = counts.entry(origin.mailbox).or_default();
+            entered.0 += 1;
+            entered.1 += unread;
+        }
+    }
+    for (mailbox, (total, unread)) in counts {
+        ops::shift_counts(&mut **storage, mailbox, total, unread)?;
+    }
     if !moved.is_empty() {
-        ops::shift_counts(&mut **storage, from, 1, unread)?;
         storage.publish(Event::MessagesUpserted(moved));
     }
     announce(storage, relocated.marked);
@@ -599,7 +783,7 @@ fn relocate(
 ) -> Result<(), Error> {
     let account = target_account(&**storage, to)?;
     let can_cancel_inverse = mode == MoveMode::Command && placed.len() == 1;
-    let moving: Vec<Placed> = placed
+    let mut moving: Vec<Placed> = placed
         .into_iter()
         .filter(|message| message.location.mailbox != to)
         .collect();
@@ -618,17 +802,32 @@ fn relocate(
         let ids = copies(&**storage, moving.iter().map(|message| message.id))?;
         storage.set_screening(&ids, Screening::Clear)?;
     }
-    if can_cancel_inverse
-        && let [message] = moving.as_slice()
-        && cancel_inverse(storage, message, to, retag, false)?
-    {
-        push(account);
-        return Ok(());
+    if can_cancel_inverse {
+        let inverses = moving
+            .into_iter()
+            .map(|placed| {
+                let inverse = Inverse {
+                    placed,
+                    from: to,
+                    retag: retag.clone(),
+                    restore_keywords: false,
+                };
+                (inverse.placed.id, inverse)
+            })
+            .collect();
+        moving = cancel_inverses(push, storage, inverses)?
+            .into_values()
+            .map(|inverse| inverse.placed)
+            .collect();
+        if moving.is_empty() {
+            return Ok(());
+        }
     }
     if mode != MoveMode::AfterCopies {
         ensure_settled(&**storage, moving.iter())?;
     }
     let placement = placement_of(&**storage, account)?;
+    let now = shared.clock.now();
     let rules = (!retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty())
         .then(|| KeywordRules::of(&**storage, account))
         .transpose()?;
@@ -638,7 +837,6 @@ fn relocate(
         .map(|message| Origin::of(message.id, &message.location))
         .collect();
     if placement != Placement::Local {
-        let now = shared.clock.now();
         for (_, items) in by_mailbox(origins.clone()) {
             Op::Move {
                 can_cancel: true,
@@ -652,6 +850,8 @@ fn relocate(
         }
     }
     let relocated = storage.move_messages(&ids, to, placement == Placement::Pending)?;
+    // Its age in the new folder counts from now.
+    storage.set_saved(&ids, Some(now))?;
     let mut upserted = relocated.moved;
     if let Some(rules) = rules {
         let changes: Vec<(MessageId, Vec<String>)> = upserted
@@ -818,21 +1018,13 @@ pub(super) fn ensure_settled<'a>(
     storage: &dyn Storage,
     placed: impl Iterator<Item = &'a Placed> + Clone,
 ) -> Result<(), Error> {
-    ensure_settled_except(storage, placed, None)
-}
-
-fn ensure_settled_except<'a>(
-    storage: &dyn Storage,
-    placed: impl Iterator<Item = &'a Placed> + Clone,
-    except: Option<crate::OpId>,
-) -> Result<(), Error> {
     let accounts: BTreeSet<AccountId> = placed
         .clone()
         .map(|message| message.location.account)
         .collect();
     let mut busy = ops::in_flight(storage)?;
     for account in accounts {
-        busy.extend(ops::busy_except(storage, account, except)?);
+        busy.extend(ops::busy(storage, account)?);
     }
     match placed
         .into_iter()

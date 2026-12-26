@@ -1,6 +1,7 @@
 //! iCalendar objects (RFC 5545) as iMIP mail carries them (RFC 6047): the
 //! content lines are unfolded and split into names, parameters and values, and
-//! the first event of the calendar becomes an [`Invitation`].
+//! the first event of the calendar becomes an [`Invitation`], with the changed
+//! instances the calendar has beside it.
 //!
 //! What cannot be read stays absent: mail in the wild has calendars with
 //! unknown properties, missing time zone definitions and odd line breaks.
@@ -8,6 +9,16 @@
 //! the IANA database (for the `TZID` as written, with a path prefix some
 //! producers add removed, and for Microsoft's zone names); a zone neither
 //! resolves makes the time floating.
+//!
+//! A repeating event needs more than the instant of its start: its instances
+//! keep the wall-clock time of the zone. The engine knows zones by their IANA
+//! name, so a `VTIMEZONE` under any other name is matched by its rules to the
+//! IANA zone that keeps the same time.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use fluxmail_proto::{
     EventStatus, EventTime, EventZone, Invitation, InvitationMethod, InvitationState, Participant,
@@ -22,6 +33,29 @@ const MAX_BYTES: usize = 1 << 20;
 
 /// How deep components nest: `VCALENDAR` > `VEVENT` > `VALARM` is three.
 const MAX_DEPTH: usize = 8;
+
+/// How many changed instances of a series are read.
+const MAX_EXCEPTIONS: usize = 1000;
+
+/// How many repeating observances of a `VTIMEZONE` count, the latest to
+/// start first. A zone's whole history has about ten.
+const MAX_RULES: usize = 16;
+
+/// For how many years, over all its zones, the onsets of a calendar's rules
+/// are worked out. An event names times of a few; a thousand `EXDATE`s, each
+/// in a year of its own, would repeat the work for every one.
+const MAX_ZONE_YEARS: usize = 64;
+
+/// How many years of a `VTIMEZONE` are compared with an IANA zone: enough to
+/// tell "the last Sunday" from "the fourth".
+const COMPARED_YEARS: i16 = 4;
+
+/// The earliest year compared. The rules of an event that started long ago
+/// still decide when it takes place now.
+const COMPARED_FROM: i16 = 2010;
+
+/// More changes than this in the compared years are no real zone's.
+const MAX_CHANGES: usize = 40;
 
 /// One content line: `ATTENDEE;ROLE=CHAIR:mailto:a@example.com`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,15 +357,6 @@ fn parse_written(value: &str) -> Option<Written> {
     })
 }
 
-/// A time zone `VTIMEZONE` defines.
-#[derive(Debug)]
-struct Zone {
-    id: String,
-    /// `X-LIC-LOCATION`: the IANA name some producers add.
-    location: Option<String>,
-    observances: Vec<Observance>,
-}
-
 /// A `STANDARD` or `DAYLIGHT` part of a zone: from each of its onsets the
 /// zone is `to` seconds from UTC.
 #[derive(Debug)]
@@ -343,6 +368,46 @@ struct Observance {
     rule: Option<Rule>,
     /// The onsets `RDATE` adds, as wall-clock seconds.
     extra: Vec<i64>,
+}
+
+/// One change of a zone's offset. The latest onset up to a time is the one in
+/// force; of two at the same time, the greater: that of the observance
+/// written first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Onset {
+    /// Wall-clock seconds in the offset before it.
+    at: i64,
+    /// The position of its observance in the zone.
+    order: Reverse<usize>,
+    /// The offsets before and from the onset on, in seconds.
+    from: i64,
+    to: i64,
+}
+
+/// An observance that repeats.
+#[derive(Debug)]
+struct Repeating {
+    first: Onset,
+    rule: Rule,
+}
+
+/// A time zone `VTIMEZONE` defines.
+#[derive(Debug)]
+struct Zone {
+    /// The `TZID`, as written and with the escapes of a `TEXT` undone:
+    /// producers write a comma in it either way.
+    ids: [String; 2],
+    /// `X-LIC-LOCATION`: the IANA name some producers add.
+    location: Option<String>,
+    /// The offset before the first onset.
+    before: i64,
+    /// The onsets given by date, sorted.
+    dated: Vec<Onset>,
+    repeating: Vec<Repeating>,
+    /// The onsets of `repeating` that matter in a year, sorted.
+    years: RefCell<BTreeMap<i16, Rc<[Onset]>>>,
+    /// The IANA zone that keeps the same time, once looked for.
+    equivalent: OnceCell<Option<String>>,
 }
 
 /// A yearly `RRULE` of an observance.
@@ -390,7 +455,16 @@ fn weekday(code: &str) -> Option<Weekday> {
     })
 }
 
-/// A yearly rule; `None` for any other frequency.
+/// Adds `value` unless `values` has it: a list that repeats itself says
+/// nothing more, and each entry multiplies the onsets of a year.
+fn insert<T: PartialEq>(values: &mut Vec<T>, value: T) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
+/// A yearly rule; `None` for any other frequency, and for a month or day that
+/// no month has.
 fn parse_rule(text: &str) -> Option<Rule> {
     let mut rule = Rule {
         interval: 1,
@@ -415,12 +489,20 @@ fn parse_rule(text: &str) -> Option<Rule> {
             }
             "BYMONTH" => {
                 for month in value.split(',') {
-                    rule.months.push(month.trim().parse().ok()?);
+                    let month = month.trim().parse::<i8>().ok();
+                    insert(
+                        &mut rule.months,
+                        month.filter(|month| (1..=12).contains(month))?,
+                    );
                 }
             }
             "BYMONTHDAY" => {
                 for day in value.split(',') {
-                    rule.month_days.push(day.trim().parse().ok()?);
+                    let day = day.trim().parse::<i8>().ok();
+                    insert(
+                        &mut rule.month_days,
+                        day.filter(|day| *day != 0 && (-31..=31).contains(day))?,
+                    );
                 }
             }
             "BYDAY" => {
@@ -431,10 +513,13 @@ fn parse_rule(text: &str) -> Option<Rule> {
                     let ordinal = if ordinal.is_empty() {
                         0
                     } else {
-                        ordinal.trim_start_matches('+').parse().ok()?
+                        let ordinal = ordinal.trim_start_matches('+').parse::<i8>().ok();
+                        ordinal.filter(|ordinal| (-5..=5).contains(ordinal))?
                     };
-                    rule.days
-                        .push((ordinal, weekday(&code.to_ascii_uppercase())?));
+                    insert(
+                        &mut rule.days,
+                        (ordinal, weekday(&code.to_ascii_uppercase())?),
+                    );
                 }
             }
             _ => {}
@@ -470,44 +555,98 @@ fn parse_observance(component: &Component) -> Option<Observance> {
 
 fn parse_zone(component: &Component) -> Option<Zone> {
     let id = component.line("TZID")?.value.trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
     let observances: Vec<Observance> = component
         .children
         .iter()
         .filter(|child| child.name == "STANDARD" || child.name == "DAYLIGHT")
         .filter_map(parse_observance)
         .collect();
-    (!id.is_empty() && !observances.is_empty()).then(|| Zone {
-        id,
+    let before = observances
+        .iter()
+        .min_by_key(|observance| observance.start)?
+        .from;
+    let mut dated = Vec::new();
+    let mut repeating = Vec::new();
+    for (order, observance) in observances.into_iter().enumerate() {
+        let first = Onset {
+            at: observance.start,
+            order: Reverse(order),
+            from: observance.from,
+            to: observance.to,
+        };
+        dated.push(first);
+        dated.extend(
+            observance
+                .extra
+                .into_iter()
+                .filter(|at| *at >= first.at)
+                .map(|at| Onset { at, ..first }),
+        );
+        if let Some(rule) = observance.rule {
+            repeating.push(Repeating { first, rule });
+        }
+    }
+    dated.sort_unstable();
+    repeating.sort_by_key(|repeating| Reverse(repeating.first.at));
+    repeating.truncate(MAX_RULES);
+    Some(Zone {
+        ids: [unescape(&id), id],
         location: component
             .line("X-LIC-LOCATION")
             .map(|line| line.value.trim().to_owned()),
-        observances,
+        before,
+        dated,
+        repeating,
+        years: RefCell::default(),
+        equivalent: OnceCell::new(),
     })
 }
 
-impl Observance {
-    /// The onsets in `year` as wall-clock seconds.
-    fn onsets_in(&self, rule: &Rule, year: i16) -> Vec<i64> {
-        let Some(start) = naive_from_seconds(self.start) else {
-            return Vec::new();
-        };
-        let years = i64::from(year) - i64::from(start.year());
-        if years < 0 || years % rule.interval != 0 {
-            return Vec::new();
-        }
-        if rule
-            .count
-            .is_some_and(|count| years / rule.interval >= count)
+impl Repeating {
+    /// The last two years up to `year` that the rule names: one of them has
+    /// the onset in force at any time of `year`.
+    fn years(&self, year: i16) -> impl Iterator<Item = i16> {
+        let first = naive_from_seconds(self.first.at).map(|start| i64::from(start.year()));
+        let mut last = i64::from(year);
+        if let Some(until) = self
+            .rule
+            .until
+            .and_then(|until| naive_from_seconds(until.saturating_add(self.first.from)))
         {
-            return Vec::new();
+            last = last.min(i64::from(until.year()));
         }
-        let months = if rule.months.is_empty() {
-            vec![start.month()]
-        } else {
-            rule.months.clone()
+        let interval = self.rule.interval;
+        first
+            .into_iter()
+            .flat_map(move |first| {
+                let mut step = (last - first).div_euclid(interval);
+                if let Some(count) = self.rule.count {
+                    step = step.min(count.saturating_sub(1));
+                }
+                [step.saturating_sub(1), step]
+                    .into_iter()
+                    .filter(|step| *step >= 0)
+                    .map(move |step| first.saturating_add(step.saturating_mul(interval)))
+            })
+            .filter_map(|year| i16::try_from(year).ok())
+    }
+
+    /// Adds the onsets in `year`, one the rule names.
+    fn onsets_in(&self, year: i16, onsets: &mut Vec<Onset>) {
+        let Some(start) = naive_from_seconds(self.first.at) else {
+            return;
         };
-        let mut onsets = Vec::new();
-        for month in months {
+        let rule = &self.rule;
+        let start_month = [start.month()];
+        let months = if rule.months.is_empty() {
+            start_month.as_slice()
+        } else {
+            rule.months.as_slice()
+        };
+        for &month in months {
             let Ok(first) = civil::Date::new(year, month, 1) else {
                 continue;
             };
@@ -533,6 +672,8 @@ impl Observance {
                         dates.extend(first.nth_weekday_of_month(*ordinal, *day).ok());
                     }
                 }
+                dates.sort_unstable();
+                dates.dedup();
                 // With both, the days that satisfy both (RFC 5545 section
                 // 3.3.10): "the Sunday from the 25th to the 31st".
                 dates.retain(|date| {
@@ -550,104 +691,309 @@ impl Observance {
             }
             for date in dates {
                 let time = date.at(start.hour(), start.minute(), start.second(), 0);
-                let Some(seconds) = naive_seconds(time) else {
+                let Some(at) = naive_seconds(time) else {
                     continue;
                 };
-                if rule
+                let ended = rule
                     .until
-                    .is_some_and(|until| seconds.saturating_sub(self.from) > until)
-                {
-                    continue;
+                    .is_some_and(|until| at.saturating_sub(self.first.from) > until);
+                if at >= self.first.at && !ended {
+                    onsets.push(Onset { at, ..self.first });
                 }
-                onsets.push(seconds);
             }
         }
-        onsets
     }
+}
+
+/// The last of `onsets`, which are sorted, up to the wall-clock time `wall`.
+fn latest(onsets: &[Onset], wall: i64) -> Option<&Onset> {
+    let after = onsets.partition_point(|onset| onset.at <= wall);
+    onsets.get(after.checked_sub(1)?)
+}
+
+/// The offset in force at the instant `at` by `steps`: sorted instants, each
+/// with the offset from then on.
+fn offset_by(steps: &[(i64, i64)], at: i64) -> Option<i64> {
+    let after = steps.partition_point(|(from, _)| *from <= at);
+    steps.get(after.checked_sub(1)?).map(|(_, offset)| *offset)
+}
+
+/// For how many seconds up to `end` two zones are at different offsets.
+fn disagreement(left: &[(i64, i64)], right: &[(i64, i64)], end: i64) -> i64 {
+    let mut bounds: Vec<i64> = left
+        .iter()
+        .chain(right)
+        .map(|(at, _)| *at)
+        .chain([end])
+        .collect();
+    bounds.sort_unstable();
+    bounds
+        .windows(2)
+        .filter_map(|bounds| match bounds {
+            [from, to] if offset_by(left, *from) != offset_by(right, *from) => Some(to - from),
+            _ => None,
+        })
+        .sum()
 }
 
 impl Zone {
+    /// The onsets its rules have in `year` or carry into it, sorted. `None`
+    /// once the calendar has used up `years_left`.
+    fn repeated(&self, year: i16, years_left: &Cell<usize>) -> Option<Rc<[Onset]>> {
+        if let Some(known) = self.years.borrow().get(&year) {
+            return Some(Rc::clone(known));
+        }
+        years_left.set(years_left.get().checked_sub(1)?);
+        let mut onsets = Vec::new();
+        for repeating in &self.repeating {
+            for named in repeating.years(year) {
+                repeating.onsets_in(named, &mut onsets);
+            }
+        }
+        onsets.sort_unstable();
+        let onsets: Rc<[Onset]> = onsets.into();
+        self.years.borrow_mut().insert(year, Rc::clone(&onsets));
+        Some(onsets)
+    }
+
     /// The offset from UTC in seconds at the wall-clock time `wall`.
-    fn offset_at(&self, wall: i64) -> Option<i64> {
+    fn offset_at(&self, wall: i64, years_left: &Cell<usize>) -> Option<i64> {
         let year = naive_from_seconds(wall)?.year();
-        let mut latest: Option<(i64, i64)> = None;
-        for observance in &self.observances {
-            let mut onsets = vec![observance.start];
-            onsets.extend(&observance.extra);
-            if let Some(rule) = &observance.rule {
-                // The rule's last year too, when it ended before the year
-                // before this one.
-                let last = rule
-                    .until
-                    .and_then(naive_from_seconds)
-                    .map(|until| until.year())
-                    .filter(|last| *last < year.saturating_sub(1));
-                for candidate in last.into_iter().chain([year.saturating_sub(1), year]) {
-                    onsets.extend(observance.onsets_in(rule, candidate));
-                }
-            }
-            for onset in onsets {
-                if onset <= wall
-                    && onset >= observance.start
-                    && latest.is_none_or(|(held, _)| onset > held)
-                {
-                    latest = Some((onset, observance.to));
-                }
-            }
+        let repeated = self.repeated(year, years_left)?;
+        let onset = latest(&self.dated, wall).max(latest(&repeated, wall));
+        Some(onset.map_or(self.before, |onset| onset.to))
+    }
+
+    /// The name of the IANA zone that keeps this zone's time around `wall`
+    /// and after. No zone matches rules that were in force once, or that
+    /// somebody made up: then the zone that differs for the shortest time of
+    /// those that agree at `wall`, a fixed offset among them. `None` when
+    /// none agrees.
+    fn equivalent(&self, wall: i64, years_left: &Cell<usize>) -> Option<String> {
+        self.equivalent
+            .get_or_init(|| self.find_equivalent(wall, years_left))
+            .clone()
+    }
+
+    fn find_equivalent(&self, wall: i64, years_left: &Cell<usize>) -> Option<String> {
+        let first = naive_from_seconds(wall)?.year().max(COMPARED_FROM);
+        let year_start = |year: i16| {
+            let date = civil::Date::new(year, 1, 1).ok()?;
+            naive_seconds(date.at(0, 0, 0, 0))
+        };
+        let begin = year_start(first)?;
+        let end = year_start(first.checked_add(COMPARED_YEARS)?)?;
+
+        let mut onsets: Vec<Onset> = Vec::new();
+        for year in (first..).take(usize::try_from(COMPARED_YEARS).ok()?) {
+            onsets.extend(self.repeated(year, years_left)?.iter());
         }
-        match latest {
-            Some((_, offset)) => Some(offset),
-            // Before the zone's first onset: the offset it began from.
-            None => self
-                .observances
+        onsets.extend(&self.dated);
+        onsets.retain(|onset| begin < onset.at && onset.at < end);
+        onsets.sort_unstable();
+        let mut steps = vec![(begin, self.offset_at(begin, years_left)?)];
+        steps.extend(
+            onsets
                 .iter()
-                .min_by_key(|observance| observance.start)
-                .map(|observance| observance.from),
+                .map(|onset| ((onset.at - onset.from).max(begin), onset.to)),
+        );
+        steps.sort_by_key(|(at, _)| *at);
+        steps.dedup_by_key(|(_, offset)| *offset);
+        if steps.len() > MAX_CHANGES {
+            return None;
         }
+
+        let wall = wall.max(begin);
+        let offset = self.offset_at(wall, years_left)?;
+        let at = Timestamp::from_second(wall - offset).ok()?;
+        let since = Timestamp::from_second(begin).ok()?;
+        // POSIX signs: `Etc/GMT-1` is an hour ahead of UTC.
+        let fixed = (offset % 3600 == 0).then(|| match offset / 3600 {
+            0 => "Etc/UTC".to_owned(),
+            hours => format!("Etc/GMT{:+}", -hours),
+        });
+        WINDOWS_ZONES
+            .iter()
+            .map(|(_, iana)| *iana)
+            .chain(fixed.as_deref())
+            .filter_map(|name| {
+                let zone = TimeZone::get(name).ok()?;
+                if i64::from(zone.to_offset(at).seconds()) != offset {
+                    return None;
+                }
+                let mut theirs = vec![(begin, i64::from(zone.to_offset(since).seconds()))];
+                theirs.extend(
+                    zone.following(since)
+                        .map(|change| {
+                            (
+                                change.timestamp().as_second(),
+                                i64::from(change.offset().seconds()),
+                            )
+                        })
+                        .take_while(|(at, _)| *at < end),
+                );
+                Some((disagreement(&steps, &theirs, end), name))
+            })
+            // Of zones that share their rules, the one whose city the name
+            // has: "(UTC+01:00) Amsterdam, Berlin, Bern".
+            .min_by_key(|(differs, name)| {
+                let city = name.rsplit('/').next().unwrap_or(name).replace('_', " ");
+                (*differs, !self.ids.iter().any(|id| id.contains(&city)))
+            })
+            .map(|(_, name)| name.to_owned())
     }
 }
 
-/// Microsoft's names for zones, as the IANA zone of their main territory.
+/// Microsoft's names for zones, as the IANA zone of their main territory
+/// (Unicode CLDR `windowsZones`, and names Windows no longer has), from west
+/// to east. Among zones that keep the same time the best known comes first:
+/// a `VTIMEZONE` that matches them all takes its name.
 const WINDOWS_ZONES: &[(&str, &str)] = &[
-    ("AUS Eastern Standard Time", "Australia/Sydney"),
-    ("Alaskan Standard Time", "America/Anchorage"),
-    ("Arab Standard Time", "Asia/Riyadh"),
-    ("Arabian Standard Time", "Asia/Dubai"),
-    ("Argentina Standard Time", "America/Argentina/Buenos_Aires"),
-    ("Atlantic Standard Time", "America/Halifax"),
-    ("Canada Central Standard Time", "America/Regina"),
-    ("Central Europe Standard Time", "Europe/Budapest"),
-    ("Central European Standard Time", "Europe/Warsaw"),
-    ("Central Standard Time", "America/Chicago"),
-    ("China Standard Time", "Asia/Shanghai"),
-    ("E. Australia Standard Time", "Australia/Brisbane"),
-    ("E. Europe Standard Time", "Europe/Chisinau"),
-    ("E. South America Standard Time", "America/Sao_Paulo"),
-    ("Eastern Standard Time", "America/New_York"),
-    ("Egypt Standard Time", "Africa/Cairo"),
-    ("FLE Standard Time", "Europe/Kyiv"),
-    ("GMT Standard Time", "Europe/London"),
-    ("GTB Standard Time", "Europe/Bucharest"),
-    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("Dateline Standard Time", "Etc/GMT+12"),
+    ("UTC-11", "Etc/GMT+11"),
     ("Hawaiian Standard Time", "Pacific/Honolulu"),
-    ("India Standard Time", "Asia/Kolkata"),
-    ("Israel Standard Time", "Asia/Jerusalem"),
-    ("Korea Standard Time", "Asia/Seoul"),
-    ("Mexico Standard Time", "America/Mexico_City"),
-    ("Mountain Standard Time", "America/Denver"),
-    ("New Zealand Standard Time", "Pacific/Auckland"),
-    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("Aleutian Standard Time", "America/Adak"),
+    ("Marquesas Standard Time", "Pacific/Marquesas"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("UTC-09", "Etc/GMT+9"),
     ("Pacific Standard Time", "America/Los_Angeles"),
-    ("Romance Standard Time", "Europe/Paris"),
-    ("Russian Standard Time", "Europe/Moscow"),
-    ("Singapore Standard Time", "Asia/Singapore"),
-    ("South Africa Standard Time", "Africa/Johannesburg"),
-    ("Taipei Standard Time", "Asia/Taipei"),
-    ("Tokyo Standard Time", "Asia/Tokyo"),
-    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Pacific Standard Time (Mexico)", "America/Tijuana"),
+    ("British Columbia Standard Time", "America/Vancouver"),
+    ("UTC-08", "Etc/GMT+8"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("Alberta Standard Time", "America/Edmonton"),
     ("US Mountain Standard Time", "America/Phoenix"),
-    ("W. Australia Standard Time", "Australia/Perth"),
+    ("Mountain Standard Time (Mexico)", "America/Mazatlan"),
+    ("Yukon Standard Time", "America/Whitehorse"),
+    ("Central Standard Time", "America/Chicago"),
+    ("Manitoba Standard Time", "America/Winnipeg"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("Mexico Standard Time", "America/Mexico_City"),
+    ("Canada Central Standard Time", "America/Regina"),
+    ("Central America Standard Time", "America/Guatemala"),
+    ("Easter Island Standard Time", "Pacific/Easter"),
+    ("Eastern Standard Time", "America/New_York"),
+    ("US Eastern Standard Time", "America/Indiana/Indianapolis"),
+    ("Haiti Standard Time", "America/Port-au-Prince"),
+    ("Turks And Caicos Standard Time", "America/Grand_Turk"),
+    ("Cuba Standard Time", "America/Havana"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("Eastern Standard Time (Mexico)", "America/Cancun"),
+    ("Atlantic Standard Time", "America/Halifax"),
+    ("SA Western Standard Time", "America/La_Paz"),
+    ("Venezuela Standard Time", "America/Caracas"),
+    ("Central Brazilian Standard Time", "America/Cuiaba"),
+    ("Pacific SA Standard Time", "America/Santiago"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("Argentina Standard Time", "America/Argentina/Buenos_Aires"),
+    ("Paraguay Standard Time", "America/Asuncion"),
+    ("Montevideo Standard Time", "America/Montevideo"),
+    ("Bahia Standard Time", "America/Bahia"),
+    ("Tocantins Standard Time", "America/Araguaina"),
+    ("SA Eastern Standard Time", "America/Cayenne"),
+    ("Magallanes Standard Time", "America/Punta_Arenas"),
+    ("Saint Pierre Standard Time", "America/Miquelon"),
+    ("Greenland Standard Time", "America/Nuuk"),
+    ("UTC-02", "Etc/GMT+2"),
+    ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+    ("Azores Standard Time", "Atlantic/Azores"),
+    ("Cape Verde Standard Time", "Atlantic/Cape_Verde"),
+    ("UTC", "Etc/UTC"),
+    ("GMT Standard Time", "Europe/London"),
+    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("Sao Tome Standard Time", "Africa/Sao_Tome"),
     ("W. Europe Standard Time", "Europe/Berlin"),
+    ("Romance Standard Time", "Europe/Paris"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("Central Europe Standard Time", "Europe/Budapest"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("Morocco Standard Time", "Africa/Casablanca"),
+    ("FLE Standard Time", "Europe/Kyiv"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("E. Europe Standard Time", "Europe/Chisinau"),
+    ("Egypt Standard Time", "Africa/Cairo"),
+    ("Israel Standard Time", "Asia/Jerusalem"),
+    ("Middle East Standard Time", "Asia/Beirut"),
+    ("West Bank Standard Time", "Asia/Hebron"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("Kaliningrad Standard Time", "Europe/Kaliningrad"),
+    ("Libya Standard Time", "Africa/Tripoli"),
+    ("Namibia Standard Time", "Africa/Windhoek"),
+    ("South Sudan Standard Time", "Africa/Juba"),
+    ("Sudan Standard Time", "Africa/Khartoum"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Arab Standard Time", "Asia/Riyadh"),
+    ("Arabic Standard Time", "Asia/Baghdad"),
+    ("Belarus Standard Time", "Europe/Minsk"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("Jordan Standard Time", "Asia/Amman"),
+    ("Syria Standard Time", "Asia/Damascus"),
+    ("Volgograd Standard Time", "Europe/Volgograd"),
+    ("Iran Standard Time", "Asia/Tehran"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Azerbaijan Standard Time", "Asia/Baku"),
+    ("Caucasus Standard Time", "Asia/Yerevan"),
+    ("Georgian Standard Time", "Asia/Tbilisi"),
+    ("Mauritius Standard Time", "Indian/Mauritius"),
+    ("Astrakhan Standard Time", "Europe/Astrakhan"),
+    ("Russia Time Zone 3", "Europe/Samara"),
+    ("Saratov Standard Time", "Europe/Saratov"),
+    ("Afghanistan Standard Time", "Asia/Kabul"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("West Asia Standard Time", "Asia/Tashkent"),
+    ("Ekaterinburg Standard Time", "Asia/Yekaterinburg"),
+    ("Qyzylorda Standard Time", "Asia/Qyzylorda"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Sri Lanka Standard Time", "Asia/Colombo"),
+    ("Nepal Standard Time", "Asia/Kathmandu"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("Central Asia Standard Time", "Asia/Bishkek"),
+    ("Omsk Standard Time", "Asia/Omsk"),
+    ("Myanmar Standard Time", "Asia/Yangon"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("Altai Standard Time", "Asia/Barnaul"),
+    ("N. Central Asia Standard Time", "Asia/Novosibirsk"),
+    ("North Asia Standard Time", "Asia/Krasnoyarsk"),
+    ("Tomsk Standard Time", "Asia/Tomsk"),
+    ("W. Mongolia Standard Time", "Asia/Hovd"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("North Asia East Standard Time", "Asia/Irkutsk"),
+    ("Ulaanbaatar Standard Time", "Asia/Ulaanbaatar"),
+    ("Aus Central W. Standard Time", "Australia/Eucla"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("North Korea Standard Time", "Asia/Pyongyang"),
+    ("Transbaikal Standard Time", "Asia/Chita"),
+    ("Yakutsk Standard Time", "Asia/Yakutsk"),
+    ("Cen. Australia Standard Time", "Australia/Adelaide"),
+    ("AUS Central Standard Time", "Australia/Darwin"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("Tasmania Standard Time", "Australia/Hobart"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("Vladivostok Standard Time", "Asia/Vladivostok"),
+    ("West Pacific Standard Time", "Pacific/Port_Moresby"),
+    ("Lord Howe Standard Time", "Australia/Lord_Howe"),
+    ("Bougainville Standard Time", "Pacific/Bougainville"),
+    ("Central Pacific Standard Time", "Pacific/Guadalcanal"),
+    ("Magadan Standard Time", "Asia/Magadan"),
+    ("Norfolk Standard Time", "Pacific/Norfolk"),
+    ("Russia Time Zone 10", "Asia/Srednekolymsk"),
+    ("Sakhalin Standard Time", "Asia/Sakhalin"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("Fiji Standard Time", "Pacific/Fiji"),
+    ("Kamchatka Standard Time", "Asia/Kamchatka"),
+    ("Russia Time Zone 11", "Asia/Kamchatka"),
+    ("UTC+12", "Etc/GMT-12"),
+    ("Chatham Islands Standard Time", "Pacific/Chatham"),
+    ("Samoa Standard Time", "Pacific/Apia"),
+    ("Tonga Standard Time", "Pacific/Tongatapu"),
+    ("UTC+13", "Etc/GMT-13"),
+    ("Line Islands Standard Time", "Pacific/Kiritimati"),
 ];
 
 /// The IANA zone a `TZID` names: as written, without the path some
@@ -669,56 +1015,112 @@ fn iana(tzid: &str) -> Option<TimeZone> {
         .find_map(|suffix| TimeZone::get(suffix).ok())
 }
 
-/// The instant of the wall-clock time `time` in the zone `tzid` names.
-fn resolve(tzid: &str, time: civil::DateTime, wall: i64, zones: &[Zone]) -> Option<i64> {
-    if let Some(zone) = zones.iter().find(|zone| zone.id == tzid) {
-        if let Some(offset) = zone.offset_at(wall) {
-            return Some(wall - offset);
-        }
-        if let Some(location) = &zone.location
-            && let Some(tz) = iana(location)
-        {
-            return tz.to_timestamp(time).ok().map(Timestamp::as_second);
+/// The longest `TZID` that names a zone, in bytes. Programs write a hundred at
+/// most, and every time of an event may hold a copy.
+const MAX_TZID: usize = 1024;
+
+/// The zones a calendar defines.
+#[derive(Debug)]
+struct Zones {
+    defined: Vec<Zone>,
+    /// For how many more years of a zone onsets are worked out.
+    years_left: Cell<usize>,
+}
+
+/// The zone a property's `TZID` names.
+struct Named<'a> {
+    tzid: &'a str,
+    defined: Option<&'a Zone>,
+    known: Option<TimeZone>,
+    years_left: &'a Cell<usize>,
+}
+
+impl Zones {
+    fn of(calendar: &Component) -> Self {
+        Self {
+            defined: calendar
+                .children("VTIMEZONE")
+                .filter_map(parse_zone)
+                .collect(),
+            years_left: Cell::new(MAX_ZONE_YEARS),
         }
     }
-    iana(tzid)?
-        .to_timestamp(time)
-        .ok()
-        .map(Timestamp::as_second)
+
+    /// The zone the times of `line` are in; `None` without a `TZID`, or with
+    /// one longer than [`MAX_TZID`].
+    fn of_line<'a>(&'a self, line: &'a Line) -> Option<Named<'a>> {
+        let tzid = line.param("TZID").filter(|tzid| tzid.len() <= MAX_TZID)?;
+        let defined = self
+            .defined
+            .iter()
+            .find(|zone| zone.ids.iter().any(|id| id == tzid));
+        Some(Named {
+            tzid,
+            defined,
+            known: iana(tzid).or_else(|| iana(defined?.location.as_deref()?)),
+            years_left: &self.years_left,
+        })
+    }
+}
+
+impl Named<'_> {
+    /// The instant of the wall-clock time `time`, which `wall` is in seconds.
+    fn instant(&self, time: civil::DateTime, wall: i64) -> Option<i64> {
+        if let Some(offset) = self
+            .defined
+            .and_then(|zone| zone.offset_at(wall, self.years_left))
+        {
+            return Some(wall - offset);
+        }
+        self.known
+            .as_ref()?
+            .to_timestamp(time)
+            .ok()
+            .map(Timestamp::as_second)
+    }
+
+    /// The name later code finds the zone by: an IANA name wherever one
+    /// keeps its time around `wall`.
+    fn name(&self, wall: i64) -> String {
+        if let Some(name) = self.known.as_ref().and_then(TimeZone::iana_name) {
+            return name.to_owned();
+        }
+        self.defined
+            .and_then(|zone| zone.equivalent(wall, self.years_left))
+            .unwrap_or_else(|| self.tzid.to_owned())
+    }
 }
 
 /// A date or date-time property as an event time.
-fn event_time(line: &Line, zones: &[Zone]) -> Option<EventTime> {
-    let written = parse_written(&line.value)?;
+fn event_time(line: &Line, zones: &Zones) -> Option<EventTime> {
+    time_in(&line.value, zones.of_line(line).as_ref())
+}
+
+/// One value of a date or date-time property in the zone the property names.
+fn time_in(value: &str, zone: Option<&Named<'_>>) -> Option<EventTime> {
+    let written = parse_written(value)?;
     let wall = naive_seconds(written.time)?;
-    if written.date_only {
-        return Some(EventTime {
-            seconds: wall,
-            zone: EventZone::Floating,
-            all_day: true,
-        });
-    }
     let floating = EventTime {
         seconds: wall,
         zone: EventZone::Floating,
-        all_day: false,
+        all_day: written.date_only,
     };
+    if written.date_only {
+        return Some(floating);
+    }
     if written.utc {
         return Some(EventTime {
             zone: EventZone::Utc,
             ..floating
         });
     }
-    let Some(tzid) = line.param("TZID") else {
+    let Some(zone) = zone else {
         return Some(floating);
     };
-    let zone = iana(tzid)
-        .and_then(|zone| zone.iana_name().map(str::to_owned))
-        .unwrap_or_else(|| tzid.to_owned());
-    Some(match resolve(tzid, written.time, wall, zones) {
+    Some(match zone.instant(written.time, wall) {
         Some(seconds) => EventTime {
             seconds,
-            zone: EventZone::Named(zone),
+            zone: EventZone::Named(zone.name(wall)),
             all_day: false,
         },
         None => floating,
@@ -770,13 +1172,19 @@ fn duration(value: &str) -> Option<i64> {
 
 // --------------------------------------------------------- participants
 
+/// The address of a `mailto:` URI; `None` for any other value.
+fn mailto(value: &str) -> Option<&str> {
+    let (scheme, address) = value.trim().split_at_checked(7)?;
+    scheme
+        .eq_ignore_ascii_case("mailto:")
+        .then(|| address.trim())
+}
+
 fn participant(line: &Line, organizer: bool) -> Option<Participant> {
     let value = line.value.trim();
-    let address = match value.get(..7) {
-        Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => value.get(7..)?,
-        _ => line.param("EMAIL").unwrap_or(value),
-    };
-    let address = address.trim();
+    let address = mailto(value)
+        .or_else(|| line.param("EMAIL").map(str::trim))
+        .unwrap_or(value);
     if !address.contains('@') {
         return None;
     }
@@ -835,17 +1243,16 @@ fn method_of(name: &str) -> Option<InvitationMethod> {
 /// calendar or else `method_hint` (the `method` parameter of the part's
 /// content type, RFC 6047 section 2.4), or `PUBLISH` when neither is there.
 /// `None` when the text holds no event with a `UID`, or names a method that
-/// iTIP does not define.
+/// iTIP does not define. The first event is the first that is not a single
+/// instance of a series; the instances of the same `UID` beside it are its
+/// exceptions, at most [`MAX_EXCEPTIONS`].
 pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> {
     if raw.len() > MAX_BYTES {
         return None;
     }
     let roots = components(raw)?;
     let calendar = roots.iter().find(|root| root.name == "VCALENDAR")?;
-    let zones: Vec<Zone> = calendar
-        .children("VTIMEZONE")
-        .filter_map(parse_zone)
-        .collect();
+    let zones = Zones::of(calendar);
     let method = match calendar
         .line("METHOD")
         .map(|line| line.value.as_str())
@@ -855,17 +1262,33 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
         None => InvitationMethod::Publish,
     };
     // The event itself, before the overrides of single instances.
-    let event = calendar
+    let Some(series) = calendar
         .children("VEVENT")
         .find(|event| event.line("RECURRENCE-ID").is_none())
-        .or_else(|| calendar.children("VEVENT").next())?;
+    else {
+        return read_event(calendar.children("VEVENT").next()?, method, &zones);
+    };
+    let mut invitation = read_event(series, method, &zones)?;
+    invitation.exceptions = calendar
+        .children("VEVENT")
+        .filter(|event| event.line("RECURRENCE-ID").is_some())
+        .filter(|event| event.text("UID").as_ref() == Some(&invitation.uid))
+        .filter_map(|event| read_event(event, method, &zones))
+        .filter(|exception| exception.recurrence_id.is_some())
+        .take(MAX_EXCEPTIONS)
+        .collect();
+    Some(invitation)
+}
+
+/// What one `VEVENT` says, without exceptions; `None` without a `UID`.
+fn read_event(event: &Component, method: InvitationMethod, zones: &Zones) -> Option<Invitation> {
     let uid = event.text("UID")?;
     let start = event
         .line("DTSTART")
-        .and_then(|line| event_time(line, &zones));
+        .and_then(|line| event_time(line, zones));
     let end = event
         .line("DTEND")
-        .and_then(|line| event_time(line, &zones))
+        .and_then(|line| event_time(line, zones))
         .or_else(|| {
             let start = start.as_ref()?;
             let length = match event.line("DURATION") {
@@ -880,13 +1303,12 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
         });
     let mut exdates = Vec::new();
     for line in event.lines.iter().filter(|line| line.name == "EXDATE") {
-        for value in line.value.split(',') {
-            let mut single = line.clone();
-            single.value = value.trim().to_owned();
-            if let Some(time) = event_time(&single, &zones) {
-                exdates.push(time);
-            }
-        }
+        let zone = zones.of_line(line);
+        exdates.extend(
+            line.value
+                .split(',')
+                .filter_map(|value| time_in(value, zone.as_ref())),
+        );
     }
     Some(Invitation {
         method,
@@ -897,10 +1319,10 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
             .unwrap_or(0),
         recurrence_id: event
             .line("RECURRENCE-ID")
-            .and_then(|line| event_time(line, &zones)),
+            .and_then(|line| event_time(line, zones)),
         stamp: event
             .line("DTSTAMP")
-            .and_then(|line| event_time(line, &zones))
+            .and_then(|line| event_time(line, zones))
             .map(|stamp| stamp.seconds),
         summary: event.text("SUMMARY"),
         location: event.text("LOCATION"),
@@ -924,12 +1346,19 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
         organizer: event
             .line("ORGANIZER")
             .and_then(|line| participant(line, true)),
+        sent_by: event
+            .line("ORGANIZER")
+            .and_then(|line| line.param("SENT-BY"))
+            .map(|sent_by| mailto(sent_by).unwrap_or(sent_by.trim()))
+            .filter(|address| address.contains('@'))
+            .map(str::to_owned),
         attendees: event
             .lines
             .iter()
             .filter(|line| line.name == "ATTENDEE")
             .filter_map(|line| participant(line, false))
             .collect(),
+        exceptions: Vec::new(),
         state: InvitationState::default(),
     })
 }

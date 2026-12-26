@@ -50,8 +50,19 @@ enum Token {
 impl HtmlTranslationPlan {
     /// Parses sanitized HTML into verbatim structural parts and a list of
     /// translatable segments ready for `TranslationRequest::texts`.
+    ///
+    /// Preformatted text is taken for code and kept, unless the message has
+    /// no other prose: then its lines are the message.
     pub(crate) fn parse(html: &str) -> Self {
-        let tokens = tokenize(html);
+        let plan = Self::from_tokens(tokenize(html, false));
+        if plan.segments.is_empty() {
+            Self::from_tokens(tokenize(html, true))
+        } else {
+            plan
+        }
+    }
+
+    fn from_tokens(tokens: Vec<Token>) -> Self {
         let mut parts = Vec::new();
         let mut segments = Vec::new();
         let mut run = Vec::new();
@@ -119,8 +130,30 @@ fn push_verbatim(parts: &mut Vec<PlanPart>, text: String) {
     }
 }
 
-fn tokenize(html: &str) -> Vec<Token> {
+/// Pushes text as a token, or line by line with the breaks kept as they are.
+fn push_text(tokens: &mut Vec<Token>, text: &str, by_line: bool) {
+    if !by_line {
+        tokens.push(Token::Text(text.to_owned()));
+        return;
+    }
+    for line in text.split_inclusive('\n') {
+        let prose = line.trim_end_matches(['\r', '\n']);
+        if !prose.is_empty() {
+            tokens.push(Token::Text(prose.to_owned()));
+        }
+        if let Some(end) = line.get(prose.len()..)
+            && !end.is_empty()
+        {
+            tokens.push(Token::Raw(end.to_owned()));
+        }
+    }
+}
+
+/// The tokens of `html`. With `pre_lines`, the lines of preformatted text are
+/// prose of their own; without it such text is kept whole.
+fn tokenize(html: &str, pre_lines: bool) -> Vec<Token> {
     let mut tokens = Vec::new();
+    let mut in_pre = false;
     let bytes = html.as_bytes();
     let mut pos = 0usize;
     let mut skip_tag: Option<String> = None;
@@ -144,7 +177,7 @@ fn tokenize(html: &str) -> Vec<Token> {
 
         let Some(lt_rel) = rest.find('<') else {
             if !rest.is_empty() {
-                tokens.push(Token::Text(rest.to_owned()));
+                push_text(&mut tokens, rest, in_pre);
             }
             break;
         };
@@ -152,7 +185,7 @@ fn tokenize(html: &str) -> Vec<Token> {
         if lt_rel > 0
             && let Some(text) = rest.get(..lt_rel)
         {
-            tokens.push(Token::Text(text.to_owned()));
+            push_text(&mut tokens, text, in_pre);
         }
         pos = pos.saturating_add(lt_rel);
         let tag_rest = html.get(pos..).unwrap_or_default();
@@ -198,6 +231,12 @@ fn tokenize(html: &str) -> Vec<Token> {
             .to_ascii_lowercase();
 
         if name.is_empty() {
+            tokens.push(Token::Raw(raw_tag.to_owned()));
+            continue;
+        }
+
+        if pre_lines && name == "pre" {
+            in_pre = !is_closing;
             tokens.push(Token::Raw(raw_tag.to_owned()));
             continue;
         }
@@ -1088,6 +1127,24 @@ mod tests {
         assert_eq!(
             out,
             r#"<style>.card { color: red; }</style><p>2026-12-10</p><p>https://example.com/a</p><pre>cargo test</pre><p>你好 &amp; 欢迎</p>"#
+        );
+    }
+
+    #[test]
+    fn a_message_written_in_pre_is_translated_line_by_line() {
+        let html = "<pre>Bonjour Ada,\n\n  merci pour <b>votre</b> message.\n<code>cargo test</code>\n</pre>";
+        let plan = HtmlTranslationPlan::parse(html);
+        assert_eq!(
+            plan.segments,
+            ["Bonjour Ada,", r#"merci pour <b id="0">votre</b> message."#]
+        );
+        let out = plan.apply(&[
+            "Hello Ada,".to_owned(),
+            r#"thank you for <b id="0">your</b> message."#.to_owned(),
+        ]);
+        assert_eq!(
+            out,
+            "<pre>Hello Ada,\n\n  thank you for <b>your</b> message.\n<code>cargo test</code>\n</pre>"
         );
     }
 

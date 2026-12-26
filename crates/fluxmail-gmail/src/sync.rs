@@ -684,6 +684,16 @@ pub(crate) fn find_message(
     Ok(found.into_iter().next())
 }
 
+/// Whether the account has a message with this `Message-ID`, Spam and Trash
+/// included.
+pub(crate) fn has_message(http: &Http, message_id: &str) -> Result<bool, RemoteError> {
+    let page: MessagePage = http.get(&format!(
+        "/messages?includeSpamTrash=true&q={}&maxResults=1",
+        segment(&format!("rfc822msgid:{message_id}"))
+    ))?;
+    Ok(!page.messages.is_empty())
+}
+
 /// A page of the ids of the messages of label `folder` that arrived before
 /// `before` (Unix seconds), with the token of the next one.
 pub(crate) fn list_ids(

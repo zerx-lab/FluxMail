@@ -1,21 +1,25 @@
 //! Contact group, address-book synchronization and vCard protocol operations.
 
 use fluxmail_proto::{
-    AccountId, Bytes, Command, ContactGroup, ContactId, ContactPageRequest, ContactScope,
-    ContactSort, ContactSummary, Query, Response, ServerSettings,
+    AccountId, Bytes, Command, ContactGroup, ContactId, ContactImport, ContactPageRequest,
+    ContactScope, ContactSort, ContactSummary, Query, Response, ServerSettings,
 };
 use nsh_core::prelude::SharedString;
 
 use super::{Message, Store};
 
 /// A synced group can only refer to saved cards in its own address book.
-pub(crate) fn can_join_group(person: &ContactSummary, group: &ContactGroup) -> bool {
+pub(crate) fn fits_group(person: &ContactSummary, group: &ContactGroup) -> bool {
     !person.collected
-        && !group.members.contains(&person.id)
         && group
             .source
             .as_ref()
             .is_none_or(|source| person.source.as_ref() == Some(source))
+}
+
+/// Whether `person` fits `group` and is not in it yet.
+pub(crate) fn can_join_group(person: &ContactSummary, group: &ContactGroup) -> bool {
+    fits_group(person, group) && !group.members.contains(&person.id)
 }
 
 impl Store {
@@ -113,23 +117,32 @@ impl Store {
             .into_iter()
             .find(|group| group.id == id)
             .ok_or(Message::NotFound)?;
-        let mut people = Vec::with_capacity(group.members.len());
-        // Fetch the exact membership in batches, without reading photos or notes.
-        for members in group.members.chunks(100) {
+        let people = self.contact_summaries(&group.members).await?;
+        if people.len() != group.members.len() {
+            return Err(Message::Label("contacts.tools.group_changed"));
+        }
+        Ok((group.name, people))
+    }
+
+    /// The contacts of `ids` that still exist, fetched in batches without
+    /// reading photos or notes.
+    pub(crate) async fn contact_summaries(
+        self,
+        ids: &[ContactId],
+    ) -> Result<Vec<ContactSummary>, Message> {
+        let mut people = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(100) {
             let page = self
                 .contact_page(ContactPageRequest {
-                    scope: ContactScope::Ids(members.to_vec()),
+                    scope: ContactScope::Ids(ids.to_vec()),
                     sort: ContactSort::Name,
                     limit: 100,
                     ..ContactPageRequest::default()
                 })
                 .await?;
-            if page.items.len() != members.len() {
-                return Err(Message::Label("contacts.tools.group_changed"));
-            }
             people.extend(page.items);
         }
-        Ok((group.name, people))
+        Ok(people)
     }
 
     pub(crate) async fn contact_sync_accounts(
@@ -206,6 +219,20 @@ impl Store {
 
     pub(crate) async fn import_contact_vcard(self, data: Bytes) -> Result<(), Message> {
         self.send(Command::ImportVcard { data }).await
+    }
+
+    /// Says what an import did: its dialog is closed by then.
+    pub(super) fn contacts_imported(self, report: ContactImport) {
+        self.notifications
+            .done(if report == ContactImport::default() {
+                nsh_core::t!("contacts.tools.import_unchanged")
+            } else {
+                nsh_core::t!(
+                    "contacts.tools.imported",
+                    added = report.added,
+                    updated = report.updated
+                )
+            });
     }
 
     /// The cards of `ids`, or of every contact when empty.

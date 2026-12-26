@@ -30,6 +30,13 @@ pub struct TranslationRequest {
     pub texts: Vec<String>,
 }
 
+impl TranslationRequest {
+    /// The most segments one request may hold.
+    pub const MAX_SEGMENTS: usize = 512;
+    /// The most UTF-8 bytes the segments of one request may hold together.
+    pub const MAX_BYTES: usize = 256 * 1024;
+}
+
 /// The translated segments and any metadata the provider returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationResult {

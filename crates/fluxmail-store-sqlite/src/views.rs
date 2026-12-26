@@ -159,7 +159,7 @@ fn view_match_sql(view: MailView, alias: &str, tag: Option<&Tag>, by_view: bool)
 ///
 /// The twins are found by their ids: the unary plus keeps SQLite from walking
 /// the whole folder for each message instead.
-fn listed_matching_copy_sql(alias: &str, twin_conditions: &str) -> String {
+pub(crate) fn listed_matching_copy_sql(alias: &str, twin_conditions: &str) -> String {
     let all = role_text(MailboxRole::All);
     let same = same_server_message_sql("twin", alias);
     format!(

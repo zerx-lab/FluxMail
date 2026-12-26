@@ -357,7 +357,7 @@ fn saving_a_filtered_selection_records_only_the_exported_part() {
     app.wait_for_gone("chart.txt", GONE).unwrap();
     app.wait_for("notes.txt").unwrap();
     click(&mut app, "id:attachment-select-all");
-    app.on_pick_paths(vec![output.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     click(&mut app, "id:attachment-save-selected");
     app.wait_for("Saved 1 attachment").unwrap();
     assert_eq!(
@@ -452,6 +452,14 @@ fn phone_back_exits_selection_and_compose_with_selection_starts_without_recipien
     app.wait_for_gone("id:attachment-send-selected", GONE)
         .unwrap();
     app.wait_for("role:button[Preview chart.txt]").unwrap();
+    // Another place ends the selection too.
+    click(&mut app, "id:attachment-select-mode");
+    click(&mut app, FIRST);
+    app.wait_for("id:attachment-send-selected").unwrap();
+    click(&mut app, "role:tab[Settings]");
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("role:button[Preview chart.txt]").unwrap();
+    assert!(!app.screen().matches("id:attachment-send-selected").unwrap());
     click(&mut app, "id:attachment-select-mode");
     click(&mut app, FIRST);
     click(&mut app, "id:attachment-send-selected");

@@ -1,18 +1,44 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    Attachment, AttachmentAction, AttachmentContent, AttachmentLocation, NewAttachment, PartId,
-    Query, Response,
+    Attachment, AttachmentAction, AttachmentContent, AttachmentLocation, AttachmentSecurityReport,
+    NewAttachment, PartId, Query, Response,
 };
 use nsh_core::{element::blocking, prelude::SharedString};
 
 use crate::{
     attachment_security::{
-        PolicyDecision, evaluate_action, inspect_attachment_bytes, inspect_staged_probe,
+        PolicyDecision, UNINSPECTED, evaluate_action, inspect_attachment_bytes,
+        inspect_staged_probe,
     },
     extensions::{AttachmentInspectionInput, Extensions},
     store::{StagedFile, Store},
 };
+
+/// What the checks say about sending a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    pub decision: PolicyDecision,
+    /// An inspector of an extension failed on it, or gave no answer.
+    pub uninspected: bool,
+}
+
+impl Verdict {
+    const DENIED: Self = Self {
+        decision: PolicyDecision::Deny,
+        uninspected: false,
+    };
+
+    fn of(report: &AttachmentSecurityReport) -> Self {
+        Self {
+            decision: evaluate_action(report, AttachmentAction::Forward),
+            uninspected: report
+                .findings
+                .iter()
+                .any(|finding| finding.detector == UNINSPECTED),
+        }
+    }
+}
 
 fn metadata(file: &NewAttachment, size: u64) -> (i64, Attachment) {
     let (message_id, part) = match &file.content {
@@ -40,13 +66,14 @@ fn metadata(file: &NewAttachment, size: u64) -> (i64, Attachment) {
 pub(crate) async fn inspect_staged(
     file: &NewAttachment,
     store: Store,
-    extensions: Extensions,
+    inspectors: Option<Extensions>,
     leases: &[StagedFile],
-) -> Option<PolicyDecision> {
+) -> Option<Verdict> {
     let AttachmentContent::Staged { token, size, .. } = &file.content else {
         return None;
     };
-    if store.attachment_streaming() && !extensions.has_outgoing_inspectors() {
+    let inspected = || inspectors.is_some_and(Extensions::has_outgoing_inspectors);
+    if store.attachment_streaming() && !inspected() {
         let queried;
         let probe = if let Some(lease) = leases.iter().find(|lease| lease.matches_token(token)) {
             lease.probe()
@@ -67,10 +94,10 @@ pub(crate) async fn inspect_staged(
             if probe.size != *size {
                 return None;
             }
-            if !extensions.has_outgoing_inspectors()
+            if !inspected()
                 && let Some(report) = inspect_staged_probe(&metadata(file, *size).1, probe)
             {
-                return Some(evaluate_action(&report, AttachmentAction::Forward));
+                return Some(Verdict::of(&report));
             }
         }
     }
@@ -86,18 +113,19 @@ pub(crate) async fn inspect_staged(
     if u64::try_from(bytes.0.len()) != Ok(*size) {
         return None;
     }
-    Some(inspect(file, bytes.0, extensions).await.0)
+    Some(inspect(file, bytes.0, inspectors).await.0)
 }
 
 /// Inspect the actual outgoing bytes, not the source's estimated size or a
 /// preview. Move the buffer onto the worker and back instead of cloning it.
+/// Without `inspectors` only the checks built in run.
 pub(crate) async fn inspect(
     file: &NewAttachment,
     bytes: Vec<u8>,
-    extensions: Extensions,
-) -> (PolicyDecision, Vec<u8>) {
+    inspectors: Option<Extensions>,
+) -> (Verdict, Vec<u8>) {
     let Ok(size) = u64::try_from(bytes.len()) else {
-        return (PolicyDecision::Deny, bytes);
+        return (Verdict::DENIED, bytes);
     };
     let (message_id, attachment) = metadata(file, size);
     let Ok((report, bytes, part)) = blocking(move || {
@@ -106,10 +134,9 @@ pub(crate) async fn inspect(
     })
     .await
     else {
-        return (PolicyDecision::Deny, Vec::new());
+        return (Verdict::DENIED, Vec::new());
     };
-    let action = AttachmentAction::Forward;
-    let report = if extensions.has_outgoing_inspectors() {
+    let report = if let Some(extensions) = inspectors.filter(|e| e.has_outgoing_inspectors()) {
         let input = AttachmentInspectionInput {
             message_id,
             part: part.0.into(),
@@ -120,23 +147,20 @@ pub(crate) async fn inspect(
             size,
             is_partial: false,
             bytes: Rc::from(bytes.as_slice()),
-            action,
+            action: AttachmentAction::Forward,
         };
-        let Ok(merged) = extensions.inspect_outgoing(input, report).await else {
-            return (PolicyDecision::Deny, bytes);
-        };
-        merged
+        extensions.run_security_inspectors(input, report).await
     } else {
         report
     };
-    (evaluate_action(&report, action), bytes)
+    (Verdict::of(&report), bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::extensions::{AttachmentSecurityInspectorRegistration, ExtensionId};
-    use fluxmail_proto::{AttachmentSecurityReport, Bytes};
+    use fluxmail_proto::Bytes;
     use nsh_core::prelude::*;
 
     #[component]
@@ -169,14 +193,20 @@ mod tests {
                 content_id: None,
                 content: AttachmentContent::Bytes(Bytes(Vec::new())),
             };
-            for (payload, expected) in [
-                ("public", PolicyDecision::Allow),
-                ("private", PolicyDecision::Deny),
-                ("unavailable", PolicyDecision::Deny),
+            for (payload, decision, uninspected) in [
+                ("public", PolicyDecision::Allow, false),
+                ("private", PolicyDecision::Deny, false),
+                ("unavailable", PolicyDecision::Confirm, true),
             ] {
-                let (decision, bytes) =
-                    inspect(&file, payload.as_bytes().to_vec(), extensions).await;
-                assert_eq!(decision, expected);
+                let (verdict, bytes) =
+                    inspect(&file, payload.as_bytes().to_vec(), Some(extensions)).await;
+                assert_eq!(
+                    verdict,
+                    Verdict {
+                        decision,
+                        uninspected
+                    }
+                );
                 assert_eq!(bytes, payload.as_bytes());
             }
             token.unregister();
@@ -186,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn outbound_content_blocks_and_unavailable_inspectors_both_prevent_import() {
+    fn a_blocked_file_is_denied_and_one_no_inspector_could_check_needs_consent() {
         let dir = tempfile::tempdir().unwrap();
         let mut config =
             nsh_engine::EngineConfig::new(crate::configure_root(nsh_core::element::Root::of::<

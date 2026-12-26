@@ -3,21 +3,22 @@
 
 use std::{rc::Rc, time::Duration};
 
+use fluxmail_proto::AccountId;
 use nsh_base::{SwipeDirection, theme, toast};
 use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button, success_color},
-    glass::{native_glass, panel},
+    glass::{Edge, Host, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, rise_in},
-    tokens::{GUTTER, HAIRLINE},
+    tokens::GUTTER,
     tooltip::tip,
 };
 use crate::{
     i18n::tr,
     nav::ensure_nav,
-    store::{MoveReceipt, Notifications, UndoOffer, use_store},
+    store::{MoveReceipt, Notifications, Store, UndoOffer, use_store},
 };
 
 const MAX_WIDTH: Points = px(400.0);
@@ -29,6 +30,7 @@ pub(crate) fn notification_layer(
     dialog: Option<u64>,
 ) -> impl IntoElement {
     let visible = computed(move || notifications.visible(dialog));
+    let material = material(Host::Window);
     dynamic(move || {
         let desktop = is_desktop();
         let content = if let Some((id, text)) = notifications.finished(dialog) {
@@ -92,13 +94,38 @@ pub(crate) fn notification_layer(
                                 )
                                 .child(notice.sync_account.and_then(|account| {
                                     let store = use_store();
+                                    // The settings open under a dialog,
+                                    // which would hide them.
+                                    let open_settings = dialog.is_none().then(|| {
+                                        let nav = ensure_nav();
+                                        Rc::new(move || {
+                                            dismiss();
+                                            nav.open_account_settings(account);
+                                        }) as Rc<dyn Fn()>
+                                    });
+                                    if notice.message == crate::store::Message::Unauthenticated
+                                        && let Some(label) = credential_label(store, account)
+                                    {
+                                        return open_settings.map(|open| {
+                                            super::accounts::credential_button(label, move || {
+                                                open();
+                                            })
+                                            .into_element()
+                                        });
+                                    }
                                     let paused =
                                         notice.message == crate::store::Message::RateLimited;
                                     let auth = notice.message
                                         == crate::store::Message::Label("accounts.auth.required")
                                         || notice.title == "accounts.auth.failed";
                                     (!paused).then(move || {
-                                        super::accounts::recovery_actions(store, account, !auth)
+                                        super::accounts::recovery_actions(
+                                            store,
+                                            account,
+                                            !auth,
+                                            open_settings,
+                                        )
+                                        .into_element()
                                     })
                                 }))
                                 .child(
@@ -155,7 +182,8 @@ pub(crate) fn notification_layer(
                 // the focus. Escape stays with what the person is in (the
                 // palette, a dialog, a search field).
                 .child(
-                    panel(view(), || theme().popover)
+                    material
+                        .raise(view(), Weight::Panel, Edge::All, || theme().popover)
                         .bind_motion(&entrance)
                         .rounded(move || {
                             if native_glass() {
@@ -164,14 +192,19 @@ pub(crate) fn notification_layer(
                                 theme().radius
                             }
                         })
-                        .border(HAIRLINE)
-                        .border_color(move || theme().border)
+                        .border_curve(BorderCurve::Continuous)
                         .text_color(move || theme().popover_foreground)
-                        .shadow_lg()
                         .child(content),
                 ),
         )
     })
+}
+
+/// The action that gives `account` a new password or token, for a server
+/// that refused the one it has.
+fn credential_label(store: Store, account: AccountId) -> Option<&'static str> {
+    let settings = untracked(|| store.server_settings_account(account))?.settings?;
+    super::accounts::credential_label(&settings.auth())
 }
 
 fn done_feedback(notifications: Notifications, id: u64, done: SharedString) -> impl IntoElement {

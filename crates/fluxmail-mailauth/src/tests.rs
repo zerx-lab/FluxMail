@@ -401,7 +401,7 @@ fn sign(w: &World, raw: &[u8], domain: &str, selector: &str, algorithm: DkimAlgo
 }
 
 fn check(w: &World, raw: &[u8]) -> MessageAuthentication {
-    w.auth.authenticate(raw, &receiving())
+    w.auth.authenticate(raw, &receiving(), None)
 }
 
 // ---------------------------------------------------------------- DKIM
@@ -1040,7 +1040,7 @@ fn the_reports_gmail_and_fastmail_write_are_read_where_they_write_them() {
             "ada@example.test",
             BODY,
         );
-        let result = w.auth.authenticate(&raw, &receiving);
+        let result = w.auth.authenticate(&raw, &receiving, None);
         let ids: Vec<_> = result
             .reported
             .iter()
@@ -1051,7 +1051,7 @@ fn the_reports_gmail_and_fastmail_write_are_read_where_they_write_them() {
         assert_eq!(result.spf, None);
         // When the server says fail, no field below it says otherwise.
         let failed = text(&raw).replacen("spf=pass", "spf=fail", 1);
-        let result = w.auth.authenticate(failed.as_bytes(), &receiving);
+        let result = w.auth.authenticate(failed.as_bytes(), &receiving, None);
         assert_eq!(result.dmarc.result, AuthVerdict::Fail, "{id}");
     }
 }
@@ -1072,7 +1072,7 @@ fn only_gmails_border_server_reports_below_its_own_hop() {
         GMAIL.replace("by mx.google.com with", "by smtp.google.com with"),
     ] {
         let raw = mail(&block, "ada@example.test", BODY);
-        let result = w.auth.authenticate(&raw, &receiving);
+        let result = w.auth.authenticate(&raw, &receiving, None);
         assert!(result.reported.is_empty(), "{:?}", result.reported);
         assert_eq!(result.dmarc.result, AuthVerdict::Fail);
     }
@@ -1093,7 +1093,7 @@ fn exchange_online_mail_is_checked_from_the_hop_that_took_it_in() {
         ("v=spf1 ip4:198.51.100.9 -all", AuthVerdict::Fail),
     ] {
         let w = spf_world(record);
-        let result = w.auth.authenticate(&raw, &receiving);
+        let result = w.auth.authenticate(&raw, &receiving, None);
         assert!(result.reported.is_empty(), "{:?}", result.reported);
         assert_eq!(
             result.spf.unwrap().client_ip,
@@ -1422,7 +1422,7 @@ fn only_a_message_no_server_received_never_arrived() {
     ] {
         let raw = mail(&block, "ada@recv.test", BODY);
         assert_eq!(
-            w.auth.authenticate(&raw, receiving).arrived,
+            w.auth.authenticate(&raw, receiving, None).arrived,
             arrived,
             "{block}"
         );
@@ -1521,7 +1521,9 @@ fn a_message_with_two_authors_has_no_dmarc_result() {
 #[test]
 fn an_unreadable_message_gets_an_empty_result() {
     let w = world();
-    let result = w.auth.authenticate(b"no header block at all", &receiving());
+    let result = w
+        .auth
+        .authenticate(b"no header block at all", &receiving(), None);
     assert!(result.dkim.is_empty());
     assert_eq!(result.dmarc.result, AuthVerdict::None);
 }
@@ -1870,7 +1872,19 @@ const LIST_VALUES: &[(&str, &str)] = &[
 ];
 
 fn permits(zone: &Arc<Zone>, raw: &[u8]) -> Result<bool, RemoteError> {
-    DkimListVerifier::new(Arc::new(At(NOW)), zone.clone()).permits_one_click(raw, &receiving())
+    permits_arrived(zone, raw, None)
+}
+
+fn permits_arrived(
+    zone: &Arc<Zone>,
+    raw: &[u8],
+    arrived_at: Option<i64>,
+) -> Result<bool, RemoteError> {
+    DkimListVerifier::new(Arc::new(At(NOW)), zone.clone()).permits_one_click(
+        raw,
+        &receiving(),
+        arrived_at,
+    )
 }
 
 #[test]
@@ -1958,6 +1972,35 @@ fn a_signature_counts_as_of_the_time_the_message_was_received() {
             "{received}"
         );
     }
+    // The account's server knows when the message arrived where no field of
+    // a host known to be its own says so; such a field still comes first.
+    let week = 604_800;
+    for (received, arrived_at, valid) in [
+        (hop("mx22 (Coremail)", late), NOW - week + 60, true),
+        (hop("mx.hoster.test", late), NOW - week + 60, true),
+        (hop("mx.hoster.test", late), NOW, false),
+        (hop("mx.recv.test", late), NOW - week + 60, false),
+        // A mailbox moved between servers may say a time before the
+        // signature was made.
+        (String::new(), NOW - 2 * week, true),
+    ] {
+        let raw =
+            format!("{received}{seal}{arc_signature}{arc_results}{signature}{headers}\r\n{BODY}");
+        let raw = raw.as_bytes();
+        let expected = if valid {
+            AuthVerdict::Pass
+        } else {
+            AuthVerdict::Fail
+        };
+        let result = w.auth.authenticate(raw, &receiving(), Some(arrived_at));
+        assert_eq!(result.dkim[0].result, expected, "{received} {arrived_at}");
+        assert_eq!(result.arc.result, expected, "{received} {arrived_at}");
+        assert_eq!(
+            permits_arrived(&w.zone, raw, Some(arrived_at)).unwrap(),
+            valid,
+            "{received} {arrived_at}"
+        );
+    }
 }
 
 #[test]
@@ -2030,6 +2073,11 @@ fn a_duplicate_list_header_cannot_stand_in_for_the_signed_one() {
 // ---------------------------------------------------------------- BIMI
 
 const SVG: &str = r#"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>Example</title><rect width="10" height="10" fill="blue"/></svg>"#;
+
+/// What the app gets of a published logo.
+fn copied(svg: &str) -> Vec<u8> {
+    fluxmail_engine::drawable_svg(svg).unwrap().into_bytes()
+}
 const LOGO_URL: &str = "https://logo.example.test/logo.svg";
 const EVIDENCE_URL: &str = "https://logo.example.test/mark.pem";
 const SHA256_OID: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
@@ -2090,7 +2138,7 @@ fn a_passing_message_of_a_domain_with_a_logo_gets_it_unverified_without_evidence
     let found = logo(&w, &passing_mail("")).unwrap().unwrap();
     assert_eq!(found.domain, "example.test");
     assert_eq!(found.selector, "default");
-    assert_eq!(found.svg.0, SVG.as_bytes());
+    assert_eq!(found.svg.0, copied(SVG));
     assert!(!found.verified);
     assert_eq!(found.certificate, None);
     let asked = w.web.asked.lock().unwrap().clone();
@@ -2324,7 +2372,7 @@ fn a_gzipped_logo_is_inflated() {
     std::io::Write::write_all(&mut encoder, SVG.as_bytes()).unwrap();
     w.web.put(LOGO_URL, &encoder.finish().unwrap());
     let found = logo(&w, &passing_mail("")).unwrap().unwrap();
-    assert_eq!(found.svg.0, SVG.as_bytes());
+    assert_eq!(found.svg.0, copied(SVG));
 }
 
 #[test]
@@ -2371,6 +2419,26 @@ fn a_logo_that_is_not_svg_tiny_ps_is_refused() {
         (
             "wrong namespace",
             SVG.replace("http://www.w3.org/2000/svg", "http://example.test/svg"),
+        ),
+        (
+            "deep nesting",
+            wrap(&format!(
+                "<title>x</title>{}{}",
+                "<g>".repeat(300),
+                "</g>".repeat(300)
+            )),
+        ),
+        (
+            "uses that double at every step",
+            wrap(&format!(
+                "<title>x</title><rect id=\"u0\" width=\"1\" height=\"1\"/>{}",
+                (1..20)
+                    .map(|at| format!(
+                        "<g id=\"u{at}\"><use href=\"#u{0}\"/><use href=\"#u{0}\"/></g>",
+                        at - 1
+                    ))
+                    .collect::<String>()
+            )),
         ),
     ];
     for (name, svg) in cases {

@@ -6,15 +6,15 @@ use std::{
     collections::HashSet,
     future::{pending, ready},
     rc::Rc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use fluxmail_proto::{
     Auth, Endpoint, ImapSettings, JmapSettings, OAuthProvider, Security, ServerSettings,
 };
 use nsh_core::{JsonValue, platform::Os};
-use nsh_engine::{EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_engine::{Clock, EngineConfig, Root};
+use nsh_testing::{DialogAnswer, Headless};
 
 use super::*;
 use crate::{
@@ -34,6 +34,10 @@ const DIALOG: &str = "Add an account";
 const REAUTHORIZE: &str = "role:button[Reauthorize]";
 const REOPEN: &str = "role:button[Open browser again]";
 const CANCEL_SIGN_IN: &str = "role:button[Cancel sign-in]";
+const WAITING: &str = "Waiting for browser…";
+const SERVERS: &str = "role:button[Server settings]";
+const INCOMING: &str = "label:Incoming host";
+const PASTED: &str = "label:Page address";
 const USE_CODE: &str = "role:button[Sign in on another device]";
 const USE_BROWSER: &str = "role:button[Use the browser on this device]";
 const NEW_CODE: &str = "role:button[Get a new code]";
@@ -53,6 +57,8 @@ struct FakeEngine {
     codes: Cell<u32>,
     waiting: RefCell<HashSet<AccountId>>,
     secrets: RefCell<Vec<Option<String>>>,
+    /// Lookups of `@slow.example` addresses, answered once dropped.
+    lookups: RefCell<Vec<Sender<()>>>,
 }
 
 thread_local! {
@@ -177,6 +183,9 @@ impl FakeEngine {
                 if secret.as_deref() == Some("wrong") {
                     return Err(Failure::new(FailureKind::Unauthenticated, "refused"));
                 }
+                if secret.as_deref() == Some("while sending") {
+                    return Err(Failure::new(FailureKind::Conflict, "still submitting"));
+                }
                 self.secrets.borrow_mut().push(secret);
                 let account = {
                     let mut accounts = self.accounts.borrow_mut();
@@ -227,6 +236,17 @@ impl Backend for Connection {
             Query::SenderPolicies => Response::SenderPolicies(Default::default()),
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
             Query::PendingOperations => Response::PendingOperations(Vec::new()),
+            Query::ServerSettings { address } if address.as_str().ends_with("@slow.example") => {
+                let (answer, answered) = async_channel::bounded::<()>(1);
+                self.0.lookups.borrow_mut().push(answer);
+                return Box::pin(async move {
+                    answered.recv().await.ok();
+                    Ok(Response::ServerSettings(vec![imap(
+                        &address,
+                        Auth::Password,
+                    )]))
+                });
+            }
             Query::ServerSettings { address } => {
                 let password = imap(&address, Auth::Password);
                 Response::ServerSettings(if address.as_str().ends_with("@password.example") {
@@ -281,6 +301,17 @@ fn app(settings_page: bool) -> impl IntoElement {
         engine().answer(Err(FailureKind::Unauthenticated));
     });
     on_host_event("expire", |_| engine().answer(Err(FailureKind::CodeExpired)));
+    on_host_event("approve-second", |_| {
+        let account = AccountId::new(2);
+        engine().waiting.borrow_mut().remove(&account);
+        engine().publish(&Event::AuthorizationCompleted {
+            account,
+            provider: OAuthProvider::Microsoft,
+        });
+    });
+    on_host_event("answer-lookups", |_| {
+        engine().lookups.take();
+    });
     on_host_event("other-address", |_| {
         engine().answer(Err(FailureKind::WrongAddress));
     });
@@ -311,6 +342,11 @@ fn app(settings_page: bool) -> impl IntoElement {
         .child(text(move || tally.get()))
         .child(text(move || format!("cancels {}", cancels.get())))
         .child(text(move || {
+            nav.settings_account()
+                .map(|id| format!("Settings of account {id}"))
+                .unwrap_or_default()
+        }))
+        .child(text(move || {
             if store.has_accounts() {
                 "Mail shows"
             } else {
@@ -340,6 +376,32 @@ fn OAuthAccount() -> impl IntoElement {
 }
 
 #[component]
+fn TwoOAuthAccounts() -> impl IntoElement {
+    for address in ["ann@example.net", "bob@example.net"] {
+        let address = EmailAddress::parse(address).unwrap();
+        let settings = imap(&address, Auth::OAuth2(OAuthProvider::Microsoft));
+        engine().insert(address, Some(settings));
+    }
+    app(true)
+}
+
+#[component]
+fn PasswordAccount() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@password.example").unwrap();
+    let settings = imap(&address, Auth::Password);
+    engine().insert(address, Some(settings));
+    app(true)
+}
+
+/// Added, but the app ended before its sign-in did.
+#[component]
+fn UnfinishedAccount() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@example.net").unwrap();
+    engine().insert(address, None);
+    app(true)
+}
+
+#[component]
 fn TokenAccount() -> impl IntoElement {
     let address = EmailAddress::parse("ann@example.net").unwrap();
     let settings = jmap(&address);
@@ -347,10 +409,14 @@ fn TokenAccount() -> impl IntoElement {
     app(true)
 }
 
-fn start(root: Root) -> Headless {
+fn config(root: Root) -> EngineConfig {
     let mut config = EngineConfig::new(root.translations(crate::i18n::translations()));
     config.environment.os = Os::Android;
-    Headless::start(config).unwrap()
+    config
+}
+
+fn start(root: Root) -> Headless {
+    Headless::start(config(root)).unwrap()
 }
 
 fn send(app: &mut Headless, event: &str) -> Result<(), String> {
@@ -360,6 +426,14 @@ fn send(app: &mut Headless, event: &str) -> Result<(), String> {
 fn tally(app: &mut Headless, expected: &str) -> Result<(), String> {
     send(app, "tally")?;
     app.wait_for(expected)
+}
+
+fn same<T: PartialEq + std::fmt::Debug>(found: T, wanted: T) -> Result<(), String> {
+    if found == wanted {
+        Ok(())
+    } else {
+        Err(format!("found {found:?}, wanted {wanted:?}"))
+    }
 }
 
 fn without_notice(app: &mut Headless) -> Result<(), String> {
@@ -607,6 +681,200 @@ fn the_browser_opens_again_while_reauthorization_waits() {
 }
 
 #[test]
+fn a_lookup_can_be_cancelled_and_its_late_answer_changes_nothing() -> Result<(), String> {
+    let mut app = Headless::start(EngineConfig {
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..config(Root::of::<Adding>())
+    })
+    .unwrap();
+    second_step(&mut app, "ann@slow.example")?;
+    app.wait_for(CANCEL)?;
+    app.press(CANCEL)?;
+    app.wait_for_gone(CANCEL, GONE)?;
+    app.type_text(ADDRESS, ".uk")?;
+
+    send(&mut app, "answer-lookups")?;
+    app.run_for(Duration::from_millis(300))?;
+    app.wait_for(CONTINUE)?;
+    same(app.screen().count("label:Password")?, 0)?;
+    same(
+        app.screen().input_text(ADDRESS)?,
+        Some("ann@slow.example.uk"),
+    )
+}
+
+#[test]
+fn an_unfinished_account_resumes_its_browser_sign_in() -> Result<(), String> {
+    let mut app = start(Root::of::<UnfinishedAccount>());
+    app.wait_for("role:button[Set up]")?;
+    app.press("role:button[Set up]")?;
+    app.press("role:button[Find server settings]")?;
+    app.wait_for(SIGN_IN)?;
+    app.press(SIGN_IN)?;
+    app.wait_for(USE_CODE)?;
+    // A refusal leaves the account for another try.
+    send(&mut app, "decline")?;
+    app.wait_for("role:alert")?;
+    tally(&mut app, "pages 1 removals 0 accounts 1 secrets []")?;
+
+    app.press(SIGN_IN)?;
+    app.wait_for(USE_CODE)?;
+    send(&mut app, "approve")?;
+    app.wait_for_gone(SIGN_IN, GONE)?;
+    tally(&mut app, "pages 2 removals 0 accounts 1 secrets [None]")?;
+    app.wait_for(REAUTHORIZE)
+}
+
+#[test]
+fn a_code_still_works_where_no_browser_opens() -> Result<(), String> {
+    let mut app = start(Root::of::<Adding>());
+    app.fail_open_urls("https://login.example.net/*")?;
+    second_step(&mut app, "ann@example.net")?;
+    app.wait_for(SIGN_IN)?;
+    app.press(SIGN_IN)?;
+    app.wait_for("Couldn’t open the browser to sign in.")?;
+    app.press(USE_CODE)?;
+    app.wait_for("CODE-1")?;
+    send(&mut app, "approve")?;
+    app.wait_for("Mail shows")
+}
+
+#[test]
+fn a_device_code_is_not_called_waiting_for_the_browser() -> Result<(), String> {
+    let mut app = start(Root::of::<OAuthAccount>());
+    app.wait_for(REAUTHORIZE)?;
+    app.press(REAUTHORIZE)?;
+    app.wait_for(WAITING)?;
+    app.press(USE_CODE)?;
+    app.wait_for("CODE-1")?;
+    app.wait_for_gone(WAITING, GONE)?;
+    app.wait_for_gone(REOPEN, GONE)
+}
+
+#[test]
+fn a_notice_leads_to_the_device_code_without_replacing_it() -> Result<(), String> {
+    let mut app = start(Root::of::<OAuthAccount>());
+    app.wait_for(REAUTHORIZE)?;
+    send(&mut app, "refuse-sync")?;
+    app.wait_for(DISMISS)?;
+    app.press("role:button[Reauthorize] >> nth=0")?;
+    app.wait_for(USE_CODE)?;
+    app.press(USE_CODE)?;
+    app.wait_for("CODE-1")?;
+    send(&mut app, "expire")?;
+    app.wait_for(EXPIRED)?;
+
+    // Only the notice has it: the page shows the code's own ways on.
+    same(app.screen().count(REAUTHORIZE)?, 1)?;
+    app.press(REAUTHORIZE)?;
+    app.wait_for_gone(DISMISS, GONE)?;
+    app.wait_for("Settings of account 1")?;
+    app.wait_for(EXPIRED)?;
+    tally(&mut app, "pages 1 removals 0 accounts 1 secrets []")
+}
+
+#[test]
+fn another_accounts_sign_in_keeps_a_pasted_address() -> Result<(), String> {
+    let mut app = start(Root::of::<TwoOAuthAccounts>());
+    app.wait_for(REAUTHORIZE)?;
+    app.press("role:button[Reauthorize] >> nth=0")?;
+    app.wait_for(WAITING)?;
+    app.press("role:button[/The browser didn’t return/]")?;
+    app.type_text(PASTED, "http://127.0.0.1/?code=1")?;
+
+    app.press(REAUTHORIZE)?;
+    app.wait_for_gone(REAUTHORIZE, GONE)?;
+    send(&mut app, "approve-second")?;
+    app.wait_for(REAUTHORIZE)?;
+    same(
+        app.screen().input_text(PASTED)?,
+        Some("http://127.0.0.1/?code=1"),
+    )
+}
+
+#[test]
+fn a_refused_password_notice_leads_to_the_password() -> Result<(), String> {
+    const ENTER: &str = "role:button[Enter password]";
+    let mut app = start(Root::of::<PasswordAccount>());
+    app.wait_for(SERVERS)?;
+    send(&mut app, "refuse-sync")?;
+    app.wait_for(DISMISS)?;
+    same(app.screen().count("role:button[Retry sync]")?, 0)?;
+    // The account's own card has the first one, the notice the other.
+    same(app.screen().count(ENTER)?, 2)?;
+    app.press("role:button[Enter password] >> nth=1")?;
+    app.wait_for_gone(DISMISS, GONE)?;
+    app.wait_for("Settings of account 1")?;
+    app.press(ENTER)?;
+    app.wait_for("label:Password")
+}
+
+#[test]
+fn server_settings_ask_before_discarding_what_was_typed() -> Result<(), String> {
+    let mut app = start(Root::of::<PasswordAccount>());
+    app.wait_for(SERVERS)?;
+    app.press(SERVERS)?;
+    app.wait_for(INCOMING)?;
+    app.press(CLOSE)?;
+    app.wait_for_gone(INCOMING, GONE)?;
+    same(app.screen().dialogs().len(), 0)?;
+
+    app.press(SERVERS)?;
+    app.wait_for(INCOMING)?;
+    app.type_text(INCOMING, ".uk")?;
+    app.answer_dialogs_myself();
+    app.press(CLOSE)?;
+    app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 1)?;
+    same(
+        app.pending_dialog()
+            .and_then(|dialog| dialog.title.as_deref()),
+        Some("Discard your changes?"),
+    )?;
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+    same(
+        app.screen().input_text(INCOMING)?,
+        Some("imap.example.net.uk"),
+    )?;
+
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.press(CANCEL)?;
+    app.wait_for_gone(INCOMING, GONE)
+}
+
+#[test]
+fn return_in_a_server_field_submits() -> Result<(), String> {
+    const NO_PASSWORD: &str = "Enter your mail password.";
+    let mut app = start(Root::of::<PasswordAccount>());
+    app.wait_for(SERVERS)?;
+    app.press(SERVERS)?;
+    app.wait_for(INCOMING)?;
+    app.submit(INCOMING)?;
+    app.wait_for(NO_PASSWORD)?;
+
+    let mut app = start(Root::of::<Adding>());
+    second_step(&mut app, "ann@password.example")?;
+    app.wait_for("role:button[/Server settings/]")?;
+    app.press("role:button[/Server settings/]")?;
+    app.wait_for("label:Username")?;
+    app.submit("label:Username")?;
+    app.wait_for(NO_PASSWORD)
+}
+
+#[test]
+fn servers_changed_while_a_message_goes_out_say_to_wait_for_it() -> Result<(), String> {
+    let mut app = start(Root::of::<TokenAccount>());
+    app.wait_for("role:button[Server settings]")?;
+    app.press("role:button[Server settings]")?;
+    app.wait_for("label:API token")?;
+    app.type_text("label:API token", "while sending")?;
+    app.press("role:button[Save settings]")?;
+    app.wait_for(
+        "A message is still being sent through the current server. Wait until it finishes, then \
+         save again.",
+    )
+}
+
+#[test]
 fn a_refused_api_token_is_replaced_from_the_account() {
     let mut app = start(Root::of::<TokenAccount>());
     app.wait_for("role:button[Server settings]").unwrap();
@@ -615,7 +883,10 @@ fn a_refused_api_token_is_replaced_from_the_account() {
         0
     );
     send(&mut app, "refuse-sync").unwrap();
-    app.wait_for("role:button[Enter API token]").unwrap();
+    // The notice offers the same.
+    app.wait_for(DISMISS).unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone(DISMISS, GONE).unwrap();
     app.press("role:button[Enter API token]").unwrap();
     app.wait_for("label:API token").unwrap();
 

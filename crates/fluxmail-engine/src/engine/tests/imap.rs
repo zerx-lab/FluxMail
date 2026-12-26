@@ -6,8 +6,9 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    Failure, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags, OperationId,
-    OperationKind, PartId, Search, SearchCriteria, SearchScope, ThreadNode,
+    Failure, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags, MessageMove,
+    OperationId, OperationKind, PartId, Search, SearchCriteria, SearchScope, ThreadNode,
+    UndoOutcome,
 };
 
 use super::{
@@ -16,6 +17,7 @@ use super::{
     Storage, body_of, flush, inbox_messages, is_failure, is_idle, mailboxes, manual_sync, new_mail,
     pending, seen, start, unseen, wait_for,
 };
+use crate::engine::rig::undo;
 use crate::{
     BodyPart, BodyState, Disposition, ListVerifier, PartEncoding, RemoteError, RemoteErrorKind,
 };
@@ -130,6 +132,8 @@ fn refused_copy_and_move_roll_back_rows_counts_and_queue() {
     let original = inbox_messages(&engine, 10);
     let keep = original.iter().find(|m| m.subject == "Keep").unwrap().id;
     let copy = original.iter().find(|m| m.subject == "Copy").unwrap().id;
+    let saved = |id| fx.storage.message_location(id).unwrap().unwrap().saved;
+    let kept_since = saved(keep);
     fx.server.set_unreachable(true);
     engine
         .execute(Command::CopyMessages {
@@ -168,6 +172,7 @@ fn refused_copy_and_move_roll_back_rows_counts_and_queue() {
         if rows.iter().any(|row| row.id == keep && row.mailbox == inbox)))
     );
     assert_eq!(inbox_messages(&engine, 10), original);
+    assert_eq!(saved(keep), kept_since);
     assert_eq!(mailbox(&engine, &["INBOX"]).unread, 1);
     assert_eq!(fx.server.uids_of("INBOX"), [keep_uid, copy_uid]);
     assert!(fx.storage.queued_ops(account).unwrap().is_empty());
@@ -264,14 +269,16 @@ fn undo_a_settled_junk_move_restores_its_folder_and_preserves_later_flags() {
     engine
         .execute(change(Some(true), vec!["later".to_owned()]))
         .unwrap();
-    engine
-        .execute(Command::UndoMessageMove {
+    let undone = undo(
+        &engine,
+        vec![MessageMove {
             message,
             from,
             to,
             junk_keywords: Some(vec!["$NotJunk".to_owned()]),
-        })
-        .unwrap();
+        }],
+    );
+    assert_eq!(undone, [UndoOutcome::Undone]);
     flush(&engine, &events, account);
 
     assert!(fx.server.uids_of("Junk").is_empty());
@@ -315,14 +322,16 @@ fn undo_a_phishing_report_in_place_keeps_existing_junk_and_other_keywords() {
         messages(&engine, folder)[0].keywords,
         ["$Junk", "$Phishing", "work"]
     );
-    engine
-        .execute(Command::UndoMessageMove {
+    let undone = undo(
+        &engine,
+        vec![MessageMove {
             message,
             from: folder,
             to: folder,
             junk_keywords: Some(vec!["$Junk".to_owned()]),
-        })
-        .unwrap();
+        }],
+    );
+    assert_eq!(undone, [UndoOutcome::Undone]);
     flush(&engine, &events, account);
 
     let restored = messages(&engine, folder).remove(0);
@@ -339,16 +348,21 @@ fn undo_a_phishing_report_in_place_keeps_existing_junk_and_other_keywords() {
 fn undo_rejects_a_stale_destination_and_a_denied_return_to_the_original_folder() {
     let (fx, engine, events, account, message, archive) = synced_with_a_message_to_archive();
     let inbox = mailbox(&engine, &["INBOX"]).id;
-    let undo = || Command::UndoMessageMove {
-        message,
-        from: inbox,
-        to: archive,
-        junk_keywords: None,
+    let take_back = || {
+        undo(
+            &engine,
+            vec![MessageMove {
+                message,
+                from: inbox,
+                to: archive,
+                junk_keywords: None,
+            }],
+        )
     };
-    assert!(matches!(
-        engine.execute(undo()),
-        Err(Error::MessageMoved(id)) if id == message
-    ));
+    assert_eq!(
+        take_back(),
+        [UndoOutcome::Refused(Error::MessageMoved(message).into())]
+    );
     engine
         .execute(Command::MoveMessages {
             messages: vec![message],
@@ -366,8 +380,8 @@ fn undo_rejects_a_stale_destination_and_a_denied_return_to_the_original_folder()
     );
     flush(&engine, &events, account);
     assert!(matches!(
-        engine.execute(undo()),
-        Err(Error::NotPermitted { mailbox, .. }) if mailbox == inbox
+        take_back().as_slice(),
+        [UndoOutcome::Refused(failure)] if failure.kind == FailureKind::PermissionDenied
     ));
     assert_eq!(messages(&engine, archive)[0].id, message);
     assert!(fx.storage.queued_ops(account).unwrap().is_empty());
@@ -375,7 +389,7 @@ fn undo_rejects_a_stale_destination_and_a_denied_return_to_the_original_folder()
     fx.server
         .set_access("INBOX", true, Some(MailboxRights::ALL));
     flush(&engine, &events, account);
-    engine.execute(undo()).unwrap();
+    assert_eq!(take_back(), [UndoOutcome::Undone]);
     flush(&engine, &events, account);
     assert_eq!(inbox_messages(&engine, 10)[0].id, message);
     assert!(fx.server.uids_of("Archive").is_empty());
@@ -517,6 +531,15 @@ fn create_rename_subscribe_and_delete_preserve_child_identity_until_deletion() {
     );
     assert_eq!(fx.server.uids_of("Research/2025"), [1]);
     assert!(!fx.server.mailbox_names().contains(&"Work".to_owned()));
+    // The account follows them under their new names, and no longer the old.
+    for path in [&["Research"][..], &["Research", "2025"]] {
+        assert_eq!(fx.server.is_subscribed(&path.join("/")), Some(true));
+        assert!(mailbox(&engine, path).subscribed, "{path:?}");
+    }
+    let calls = fx.server.calls();
+    for old in ["Work", "Work/2025"] {
+        assert!(calls.contains(&Call::Unsubscribe(old.to_owned())), "{old}");
+    }
 
     engine
         .execute(Command::SetSubscribed {
@@ -804,7 +827,14 @@ fn fetch_older_pages_from_lowest_uid_and_stops_when_exhausted() {
             if rows.iter().any(|row| row.subject == *expected.last().unwrap())))
         );
     }
-    assert!(!fx.storage.mailbox(inbox).unwrap().unwrap().has_older);
+    assert!(
+        !fx.storage
+            .mailbox(inbox)
+            .unwrap()
+            .unwrap()
+            .mailbox
+            .has_older
+    );
     assert_eq!(
         fx.server.calls(),
         [
@@ -864,7 +894,12 @@ fn a_search_hit_among_the_oldest_mail_leaves_everything_between_within_reach() {
             .unwrap();
         (
             subjects(&engine, inbox),
-            fx.storage.mailbox(inbox).unwrap().unwrap().has_older,
+            fx.storage
+                .mailbox(inbox)
+                .unwrap()
+                .unwrap()
+                .mailbox
+                .has_older,
         )
     };
 
@@ -929,7 +964,12 @@ fn an_unanswered_message_of_an_older_page_costs_no_stored_mail_and_no_later_page
             .unwrap();
         (
             subjects(&engine, inbox),
-            fx.storage.mailbox(inbox).unwrap().unwrap().has_older,
+            fx.storage
+                .mailbox(inbox)
+                .unwrap()
+                .unwrap()
+                .mailbox
+                .has_older,
         )
     };
 
@@ -1074,6 +1114,126 @@ fn a_move_whose_answer_was_lost_leaves_one_message() {
             fx.storage.queued_ops(account).unwrap().is_empty(),
             "{server}"
         );
+    }
+}
+
+/// Runs rounds until the server has answered everything queued, and one
+/// more, which finds what is left to find.
+fn until_answered(
+    fx: &Fixture,
+    engine: &Engine,
+    events: &async_channel::Receiver<Event>,
+    account: AccountId,
+) {
+    for _ in 0..5 {
+        full_round(engine, events, account);
+        if fx.storage.queued_ops(account).unwrap().is_empty() {
+            full_round(engine, events, account);
+            return;
+        }
+    }
+    panic!("the queue does not empty");
+}
+
+#[test]
+fn a_transfer_refused_halfway_settles_what_landed_and_takes_back_the_rest() {
+    for (uidplus, uid_move) in TRANSFERS {
+        for (moved, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("UIDPLUS {uidplus}, MOVE {uid_move}, moved {moved}, lost {lost}");
+            let fx = Fixture::new();
+            fx.server.offer(|features| {
+                features.uidplus = uidplus;
+                features.uid_move = uid_move;
+            });
+            fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+            fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+            for subject in ["A", "B", "C"] {
+                fx.server.deliver("INBOX", subject, unseen());
+            }
+            let (engine, events, account) = synced(&fx, manual_sync(50));
+            let inbox = mailbox(&engine, &["INBOX"]).id;
+            let archive = mailbox(&engine, &["Archive"]).id;
+            let mut listed = messages(&engine, inbox);
+            listed.sort_by(|a, b| a.subject.cmp(&b.subject));
+            let ids: Vec<MessageId> = listed.iter().map(|message| message.id).collect();
+            let send = |messages: Vec<MessageId>| {
+                let command = if moved {
+                    Command::MoveMessages {
+                        messages,
+                        to: archive,
+                    }
+                } else {
+                    Command::CopyMessages {
+                        messages,
+                        to: archive,
+                    }
+                };
+                engine.execute(command).unwrap();
+                until_answered(&fx, &engine, &events, account);
+            };
+
+            fx.server.set_room(Some(2));
+            if lost {
+                fx.server.lose_next_reply();
+            }
+            send(ids.clone());
+
+            assert_eq!(fx.server.uids_of("Archive").len(), 2, "{case}");
+            assert_eq!(sorted_subjects(&engine, archive), ["A", "B"], "{case}");
+            if moved {
+                assert_eq!(fx.server.uids_of("INBOX").len(), 1, "{case}");
+                // Each is the message it was.
+                assert_eq!(messages(&engine, inbox)[0].id, ids[2], "{case}");
+                assert!(
+                    messages(&engine, archive)
+                        .iter()
+                        .all(|message| ids[..2].contains(&message.id)),
+                    "{case}"
+                );
+            }
+            let left: &[&str] = if moved { &["C"] } else { &["A", "B", "C"] };
+            assert_eq!(sorted_subjects(&engine, inbox), left, "{case}");
+
+            // The person tries again what was refused.
+            fx.server.set_room(None);
+            send(vec![ids[2]]);
+            assert_eq!(fx.server.uids_of("Archive").len(), 3, "{case}");
+            assert_eq!(sorted_subjects(&engine, archive), ["A", "B", "C"], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_move_whose_originals_may_not_be_deleted_shows_both_and_copies_once() {
+    for (uidplus, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("UIDPLUS {uidplus}, lost {lost}");
+        let fx = Fixture::new();
+        fx.server.offer(|features| {
+            features.uidplus = uidplus;
+            features.uid_move = false;
+        });
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+        fx.server.deliver("INBOX", "Keep", unseen());
+        let (engine, events, account) = synced(&fx, manual_sync(50));
+        let archive = mailbox(&engine, &["Archive"]).id;
+        let id = inbox_messages(&engine, 10)[0].id;
+
+        fx.server.keep_messages();
+        if lost {
+            fx.server.lose_next_reply();
+        }
+        move_to(&engine, id, archive);
+        until_answered(&fx, &engine, &events, account);
+
+        assert_eq!(fx.server.uids_of("INBOX").len(), 1, "{case}");
+        assert_eq!(fx.server.uids_of("Archive").len(), 1, "{case}");
+        let kept: Vec<MessageId> = inbox_messages(&engine, 10)
+            .into_iter()
+            .map(|message| message.id)
+            .collect();
+        assert_eq!(kept, [id], "{case}");
+        assert_eq!(subjects(&engine, archive), ["Keep"], "{case}");
     }
 }
 
@@ -2327,6 +2487,58 @@ fn archiving_during_a_download_still_returns_the_listed_file() {
 }
 
 #[test]
+fn a_slow_download_goes_on_and_a_file_given_up_behind_it_is_never_fetched() {
+    let limit = std::time::Duration::from_millis(300);
+    let (fx, engine, account, id, _) = synced_with_a_listed_pdf(EngineOptions {
+        fetch_timeout: limit,
+        ..manual_sync(50)
+    });
+    refresh_index(&engine, account, None, Vec::new());
+    let location = fx.storage.message_location(id).unwrap().unwrap();
+    fx.server.clear_calls();
+    let (release, reached) = fx.server.hold_next_fetch();
+    let (reply, answer) = std::sync::mpsc::channel();
+    let bytes = std::thread::scope(|scope| {
+        let download = scope.spawn(|| {
+            engine.query(Query::Attachment {
+                message: id,
+                part: PartId("2".into()),
+                range: None,
+            })
+        });
+        reached.recv().unwrap();
+        let abandon = crate::Abandon::default();
+        let job = crate::driver::Job {
+            request: crate::driver::Request::Part {
+                id,
+                location,
+                part: PartId("1".into()),
+            },
+            reply,
+            abandon: abandon.clone(),
+        };
+        let control = crate::shared::Control::Request(Box::new(job));
+        assert!(engine.shared.send(account, control));
+        abandon.abandon();
+        // The download takes longer than other requests may.
+        assert!(answer.recv_timeout(limit * 2).is_err());
+        release.send(()).unwrap();
+        download.join().unwrap()
+    });
+    assert_eq!(
+        bytes.unwrap(),
+        Response::Attachment(fluxmail_proto::Bytes(b"%PDF".to_vec()))
+    );
+    // Dropped without an answer.
+    assert!(answer.recv().is_err());
+    let calls = fx.server.calls();
+    let fetches = calls
+        .iter()
+        .filter(|call| matches!(call, crate::testing::Call::FetchSections { .. }));
+    assert_eq!(fetches.count(), 1, "{calls:?}");
+}
+
+#[test]
 fn a_download_overtaken_by_another_source_is_returned_but_not_kept() {
     let part = PartId("2".into());
     for indexed in [false, true] {
@@ -3022,6 +3234,7 @@ fn partial_body_verifies_original_list_headers_and_preserves_ordinary_options_on
             &self,
             source: &[u8],
             receiving: &[String],
+            _: Option<i64>,
         ) -> Result<bool, RemoteError> {
             if source != RAW || !receiving.iter().any(|host| host == "example.com") {
                 return Err(RemoteError::new(
@@ -3278,15 +3491,16 @@ fn a_failed_move_is_listed_with_its_failure_until_given_up_and_then_taken_back()
         Response::PendingOperations(operations.clone())
     );
     assert!(inbox_messages(&engine, 10).is_empty());
-    assert!(matches!(
-        engine.execute(Command::UndoMessageMove {
+    let undone = undo(
+        &engine,
+        vec![MessageMove {
             message: id,
             from: mailbox(&engine, &["INBOX"]).id,
             to: archive,
             junk_keywords: None,
-        }),
-        Err(Error::MessageBusy(busy)) if busy == id
-    ));
+        }],
+    );
+    assert_eq!(undone, [UndoOutcome::Busy]);
 
     let operation = operation.id;
     // The worker logs in again before it calls the round failed. Reached by
@@ -3336,14 +3550,16 @@ fn undo_an_unsent_imap_move_restores_the_original_uid_without_sending_the_move()
         })
         .unwrap();
     assert_eq!(messages(&engine, archive)[0].id, message);
-    engine
-        .execute(Command::UndoMessageMove {
+    let undone = undo(
+        &engine,
+        vec![MessageMove {
             message,
             from: original.mailbox,
             to: archive,
             junk_keywords: None,
-        })
-        .unwrap();
+        }],
+    );
+    assert_eq!(undone, [UndoOutcome::Undone]);
     assert_eq!(
         fx.storage.message_location(message).unwrap().unwrap(),
         original
@@ -3360,6 +3576,98 @@ fn undo_an_unsent_imap_move_restores_the_original_uid_without_sending_the_move()
             .iter()
             .any(|call| matches!(call, Call::Move { .. }))
     );
+}
+
+#[test]
+fn undoing_a_move_of_many_synced_messages_is_one_move_on_the_server() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    for number in 0..100 {
+        fx.server
+            .deliver("INBOX", &format!("Mail {number}"), unseen());
+    }
+    let (engine, events, account) = synced(&fx, manual_sync(200));
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let archive = mailbox(&engine, &["Archive"]).id;
+    let ids: Vec<_> = inbox_messages(&engine, 200)
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids.len(), 100);
+    engine
+        .execute(Command::MoveMessages {
+            messages: ids.clone(),
+            to: archive,
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    assert_eq!(fx.server.uids_of("Archive").len(), 100);
+    fx.server.clear_calls();
+
+    let moves = ids
+        .iter()
+        .map(|&message| MessageMove {
+            message,
+            from: inbox,
+            to: archive,
+            junk_keywords: None,
+        })
+        .collect();
+    assert_eq!(undo(&engine, moves), vec![UndoOutcome::Undone; 100]);
+    flush(&engine, &events, account);
+
+    let sent = fx
+        .server
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::Move { .. }))
+        .count();
+    assert_eq!(sent, 1);
+    assert_eq!(fx.server.uids_of("INBOX").len(), 100);
+    assert!(fx.server.uids_of("Archive").is_empty());
+    assert_eq!(mailbox(&engine, &["INBOX"]).total, 100);
+}
+
+#[test]
+fn a_move_the_server_is_making_can_be_undone_once_it_settled() {
+    let (fx, engine, events, account, message, archive) = synced_with_a_message_to_archive();
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let take_back = || {
+        undo(
+            &engine,
+            vec![MessageMove {
+                message,
+                from: inbox,
+                to: archive,
+                junk_keywords: None,
+            }],
+        )
+    };
+    let (release, reached) = fx.server.hold_next_move();
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![message],
+            to: archive,
+        })
+        .unwrap();
+    reached
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(take_back(), [UndoOutcome::Busy]);
+    assert_eq!(messages(&engine, archive)[0].id, message);
+
+    release.send(()).unwrap();
+    wait_for(&events, |event| {
+        matches!(event, Event::PendingOperationsChanged { operations, .. }
+            if operations.is_empty())
+    });
+    assert_eq!(take_back(), [UndoOutcome::Undone]);
+    flush(&engine, &events, account);
+    assert_eq!(inbox_messages(&engine, 10)[0].id, message);
+    assert_eq!(fx.server.uids_of("INBOX").len(), 1);
+    assert!(fx.server.uids_of("Archive").is_empty());
 }
 
 fn create_archive(engine: &Engine, account: AccountId) -> MailboxId {
@@ -5210,6 +5518,120 @@ fn folder_changes_the_server_puts_off_are_not_undone_by_its_listing() {
     assert_eq!(fx.server.is_subscribed("Lists"), Some(false));
 }
 
+/// Renames "Project", which has a folder in it, to "Plans" on a server that
+/// `lose` has drop the connection before it answers. `meanwhile` runs before
+/// the next connection. Returns once the queue is empty.
+fn renamed_without_an_answer(
+    fx: &Fixture,
+    lose: impl FnOnce(),
+    meanwhile: impl FnOnce(&Engine),
+) -> (Engine, AccountId) {
+    fx.server.add_mailbox("Project/Old", None);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    fx.server.add_mailbox("Project", None);
+    fx.server.deliver("Project", "Keep", unseen());
+    fx.server.deliver("Archive", "Filed", unseen());
+    let (engine, events, account) = synced(fx, manual_sync(50));
+    fx.server.clear_calls();
+    let release = fx.server.hold_next_connect();
+    lose();
+    rename_project(&engine);
+    fx.server.wait_for_calls("the rename", |calls| {
+        calls.iter().any(|call| matches!(call, Call::Rename { .. }))
+    });
+    meanwhile(&engine);
+    release.send(()).unwrap();
+    until_answered(fx, &engine, &events, account);
+    (engine, account)
+}
+
+#[test]
+fn a_rename_whose_answer_was_lost_keeps_the_folder_and_what_is_moved_into_it() {
+    let fx = Fixture::new();
+    let mut before = None;
+    let (engine, _account) = renamed_without_an_answer(
+        &fx,
+        || fx.server.lose_next_reply(),
+        |engine| {
+            let project = mailbox(engine, &["Plans"]).id;
+            let child = mailbox(engine, &["Plans", "Old"]).id;
+            let kept = messages(engine, project)[0].id;
+            let archive = mailbox(engine, &["Archive"]).id;
+            move_to(engine, messages(engine, archive)[0].id, project);
+            before = Some((project, child, kept));
+        },
+    );
+    let (project, child, kept) = before.unwrap();
+
+    assert_eq!(mailbox(&engine, &["Plans"]).id, project);
+    assert_eq!(mailbox(&engine, &["Plans", "Old"]).id, child);
+    assert_eq!(sorted_subjects(&engine, project), ["Filed", "Keep"]);
+    assert!(
+        messages(&engine, project)
+            .iter()
+            .any(|message| message.id == kept)
+    );
+    let mut names = fx.server.mailbox_names();
+    names.sort();
+    assert_eq!(names, ["Archive", "INBOX", "Plans", "Plans/Old"]);
+    assert_eq!(fx.server.uids_of("Plans").len(), 2);
+    assert!(fx.server.uids_of("Archive").is_empty());
+    for name in ["Plans", "Plans/Old"] {
+        assert_eq!(fx.server.is_subscribed(name), Some(true), "{name}");
+    }
+    // Sent once: the retry found it done.
+    assert_eq!(folder_changes(&fx).len(), 1);
+}
+
+#[test]
+fn a_folder_deleted_after_a_rename_whose_answer_was_lost_is_deleted_by_its_new_name() {
+    let fx = Fixture::new();
+    let (engine, _account) = renamed_without_an_answer(
+        &fx,
+        || fx.server.lose_next_reply(),
+        |engine| {
+            delete_folder(engine, &["Plans", "Old"]);
+            delete_folder(engine, &["Plans"]);
+        },
+    );
+
+    assert_eq!(fx.server.mailbox_names(), ["INBOX", "Archive"]);
+    assert_eq!(mailboxes(&engine).len(), 2);
+}
+
+#[test]
+fn a_rename_that_never_arrived_does_not_take_another_folder_of_that_name() {
+    let fx = Fixture::new();
+    let mut project = None;
+    let (engine, _account) = renamed_without_an_answer(
+        &fx,
+        || {
+            let mut dropped = false;
+            fx.server.drop_on(move |call| {
+                matches!(call, Call::Rename { .. }) && !std::mem::replace(&mut dropped, true)
+            });
+        },
+        |engine| {
+            project = Some(mailbox(engine, &["Plans"]).id);
+            // Numbered like the other: only its old name tells them apart.
+            fx.server.add_mailbox("Plans", None);
+            fx.server.deliver("Plans", "Theirs", unseen());
+        },
+    );
+
+    // The retry is refused, and the folder has its old name back.
+    assert_eq!(Some(mailbox(&engine, &["Project"]).id), project);
+    assert_eq!(
+        subjects(&engine, mailbox(&engine, &["Project"]).id),
+        ["Keep"]
+    );
+    assert_eq!(
+        subjects(&engine, mailbox(&engine, &["Plans"]).id),
+        ["Theirs"]
+    );
+}
+
 fn rename_project(engine: &Engine) {
     engine
         .execute(Command::RenameMailbox {
@@ -6479,6 +6901,93 @@ fn a_conversation_is_completed_with_the_replies_the_server_holds_in_any_folder()
     // A second request finds nothing more to store.
     engine.execute(Command::FetchThread { thread }).unwrap();
     assert_eq!(subjects_of(inbox), ["Re: Root", "Root"]);
+}
+
+#[test]
+fn a_folder_the_server_does_not_open_leaves_the_others_searched() {
+    for kind in [RemoteErrorKind::Protocol, RemoteErrorKind::Deferred] {
+        for whole_thread in [false, true] {
+            let case = format!("{kind:?}, conversation {whole_thread}");
+            let fx = Fixture::new();
+            fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+            for name in ["Board", "Lookup", "Zeta"] {
+                fx.server.add_mailbox(name, None);
+            }
+            // May be listed, but not read.
+            fx.server
+                .set_access("Lookup", true, Some(MailboxRights::default()));
+            fx.server.deliver_raw(
+                "INBOX",
+                &thread_message("Report", "root@example.org", ""),
+                unseen(),
+            );
+            let (engine, _events, account) = synced(&fx, manual_sync(50));
+            let thread = inbox_messages(&engine, 10)[0].thread;
+            for (name, id) in [("INBOX", "one@example.org"), ("Zeta", "two@example.org")] {
+                fx.server.deliver_raw(
+                    name,
+                    &thread_message("Re: Report", id, "In-Reply-To: <root@example.org>\r\n"),
+                    unseen(),
+                );
+            }
+            fx.server.refuse_select("Board", kind);
+            fx.server.clear_calls();
+            let search = || {
+                let response = engine
+                    .query(Query::Search(Search {
+                        scope: SearchScope::Account(account),
+                        criteria: SearchCriteria {
+                            subject: Some("report".into()),
+                            ..SearchCriteria::default()
+                        },
+                        remote: true,
+                        limit: 20,
+                        cursor: None,
+                    }))
+                    .unwrap();
+                let Response::Search(found) = response else {
+                    panic!("{response:?}");
+                };
+                found
+            };
+
+            if whole_thread {
+                engine.execute(Command::FetchThread { thread }).unwrap();
+            } else {
+                let found = search();
+                assert_eq!(
+                    found.remote,
+                    fluxmail_proto::RemoteSearch::Complete,
+                    "{case}"
+                );
+                assert_eq!(found.messages.len(), 3, "{case}");
+            }
+
+            let inbox = mailbox(&engine, &["INBOX"]).id;
+            let zeta = mailbox(&engine, &["Zeta"]).id;
+            assert_eq!(messages(&engine, inbox).len(), 2, "{case}");
+            assert_eq!(messages(&engine, zeta).len(), 1, "{case}");
+            assert!(
+                !fx.server
+                    .calls()
+                    .contains(&Call::Select("Lookup".to_owned())),
+                "{case}"
+            );
+
+            // With nothing left to search, the refusal is the answer.
+            for name in ["INBOX", "Zeta"] {
+                fx.server.refuse_select(name, kind);
+            }
+            if whole_thread {
+                engine.execute(Command::FetchThread { thread }).unwrap_err();
+            } else {
+                assert!(
+                    matches!(search().remote, fluxmail_proto::RemoteSearch::Failed(_)),
+                    "{case}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

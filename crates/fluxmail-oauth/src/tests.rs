@@ -1209,6 +1209,14 @@ fn queries_round_trip_through_encoding() {
             ("u".to_owned(), "é~-._".to_owned()),
         ]
     );
+    // An endpoint's own query stays, and the parameters join it.
+    assert_eq!(
+        redirect::with_query(
+            "https://example.test/auth?p=policy1",
+            &[("response_type", "code"), ("scope", "mail")],
+        ),
+        "https://example.test/auth?p=policy1&response_type=code&scope=mail"
+    );
     assert_eq!(redirect::query_of("http://h/?a=1#f?b=2"), Some("a=1"));
     assert_eq!(redirect::query_of("http://h/#f"), None);
     let plus: Vec<_> = redirect::pairs("k=a+b&flag&&=v").collect();

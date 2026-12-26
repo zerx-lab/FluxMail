@@ -101,7 +101,14 @@ impl AttachmentActions {
         open_preview(self, message, files, index, PreviewRequest::Automatic);
     }
 
+    fn cancel_preview_task(self) {
+        if let Some(task) = self.preview_task.replace(None) {
+            task.cancel();
+        }
+    }
+
     pub(crate) fn close(self) {
+        self.cancel_preview_task();
         self.preview.set(None);
         if self.original.is_some() {
             self.cache.with(|cache| cache.select(None));

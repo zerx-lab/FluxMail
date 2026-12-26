@@ -18,7 +18,7 @@ use crate::shared::{Locked, Shared};
 use crate::{
     AutocryptPeer, CertificateTrust, CertificateUsage, CryptoError, Error, Fetch, Generate,
     HeldKey, KeyLookup, KeyMaterial, KeyQuery, NewKey, Protect, ProtectFile, Revocation, Revoke,
-    SecretSlot, Storage, StoredKey, Unprotected,
+    SecretSlot, Storage, StorageError, StoredKey, Unprotected,
 };
 
 mod autocrypt;
@@ -749,8 +749,32 @@ fn place_key(
             return attach_certificate(shared, &pending, material);
         }
     }
-    let (new, secret) = new_key(material, account, origin);
+    let (new, secret) = new_key(with_held(shared, material)?, account, origin);
     store_key(shared, new, secret, verified)
+}
+
+/// `material` with what the held copy of the same OpenPGP key says that it
+/// does not: a copy from before a revocation must not undo it.
+fn with_held(shared: &Shared, material: KeyMaterial) -> Result<KeyMaterial, Error> {
+    if material.scheme != CryptoScheme::OpenPgp {
+        return Ok(material);
+    }
+    let held = shared
+        .lock()?
+        .key_by_fingerprint(material.scheme, &material.fingerprint)?;
+    let Some(held) = held.filter(|held| held.public != material.public) else {
+        return Ok(material);
+    };
+    let mut merged = shared.crypto.renew(&material.public, &held.public)?;
+    if merged.public == material.public {
+        return Ok(material);
+    }
+    merged.secret = material
+        .secret
+        .as_deref()
+        .map(|secret| shared.crypto.update_secret(secret, &merged.public))
+        .transpose()?;
+    Ok(merged)
 }
 
 /// Gives an S/MIME key pair that awaited its certificate the certificate the
@@ -919,7 +943,6 @@ pub(super) fn render_draft(
     protection: Option<Protection>,
     resolve: &compose::ResolveFiles<'_>,
 ) -> Result<Vec<u8>, Error> {
-    let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
     let prepared = prepare(shared, account, outgoing, protection, resolve)?;
     let (mut encrypt_to, mut hidden_to) = prepared.recipients();
     // A draft reaches no recipient who could learn of another.
@@ -940,7 +963,6 @@ pub(super) fn render_copies(
     protection: Option<Protection>,
     resolve: &compose::ResolveFiles<'_>,
 ) -> Result<Copies, Error> {
-    let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
     let prepared = prepare(shared, account, outgoing, protection, resolve)?;
     let mut recipients = compose::envelope(outgoing).recipients;
     let mut hidden = Vec::new();
@@ -985,6 +1007,15 @@ struct ChosenKeys {
     hidden: Vec<(String, Vec<u8>)>,
     /// Serialize once, even when S/MIME needs a separate envelope per Bcc.
     entity: Vec<u8>,
+}
+
+/// The sender's keys for a message to protect.
+struct SenderKeys {
+    option: Protection,
+    /// The key that signs, or why its secret part is not to be had.
+    sign: Option<Result<StoredKey, Error>>,
+    /// The key to encrypt to for the sender's own copy.
+    reader: Option<HeldKey>,
 }
 
 impl Prepared<'_> {
@@ -1035,6 +1066,57 @@ impl Prepared<'_> {
     }
 }
 
+/// The ways `address` may be spelled where a key or a peer is held, lowercase:
+/// mail names an international domain in ASCII, a person in its own script.
+fn spellings(address: &str) -> Vec<String> {
+    let wire = compose::wire_address(address).to_lowercase();
+    let shown = compose::shown_address(&wire).to_lowercase();
+    let mut all = vec![wire];
+    for other in [shown, address.to_lowercase()] {
+        if !all.contains(&other) {
+            all.push(other);
+        }
+    }
+    all
+}
+
+/// The keys held for `address`, however it is spelled.
+fn keys_for(
+    storage: &dyn Storage,
+    address: &str,
+    scheme: Option<CryptoScheme>,
+) -> Result<Vec<HeldKey>, StorageError> {
+    let mut found: Vec<HeldKey> = Vec::new();
+    for spelling in spellings(address) {
+        for key in storage.keys_for_address(&spelling, scheme)? {
+            if !found.iter().any(|held| held.info.id == key.info.id) {
+                found.push(key);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What `account` learned of the Autocrypt of `address`, however it is
+/// spelled: the state with the newest header.
+fn peer_for(
+    storage: &dyn Storage,
+    account: AccountId,
+    address: &str,
+) -> Result<Option<AutocryptPeer>, StorageError> {
+    let mut newest: Option<AutocryptPeer> = None;
+    for spelling in spellings(address) {
+        if let Some(peer) = storage.autocrypt_peer(account, &spelling)?
+            && newest
+                .as_ref()
+                .is_none_or(|known| known.autocrypt_timestamp < peer.autocrypt_timestamp)
+        {
+            newest = Some(peer);
+        }
+    }
+    Ok(newest)
+}
+
 fn prepare<'a>(
     shared: &Shared,
     account: AccountId,
@@ -1044,15 +1126,16 @@ fn prepare<'a>(
 ) -> Result<Prepared<'a>, Error> {
     let from = &outgoing.from.address;
     let now = shared.clock.now();
-    let pgp = shared
-        .lock()?
-        .keys_for_address(from, Some(CryptoScheme::OpenPgp))?;
+    // The rows and the secret store have to agree.
+    let serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+    let pgp = keys_for(&*shared.lock()?, from, Some(CryptoScheme::OpenPgp))?;
     let prefer_encrypt = shared.lock()?.autocrypt_prefer_encrypt(account)?;
     let autocrypt = own_key(&pgp, account, now)
         .map(|key| {
             shared
                 .crypto
                 .autocrypt_header(from, &key.public, prefer_encrypt)
+                .map(|value| compose::wire_autocrypt(value, from))
         })
         .transpose();
     // A key may be signing-only, in which case it cannot advertise Autocrypt.
@@ -1061,9 +1144,15 @@ fn prepare<'a>(
         Err(CryptoError::Unusable(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    let keys = protection
+    let sender = protection
         .filter(|option| option.sign || option.encrypt)
-        .map(|option| choose_keys(shared, account, outgoing, option, pgp, now, resolve))
+        .map(|option| sender_keys(shared, account, from, option, pgp, now))
+        .transpose()?;
+    // The recipients' certificates may take the network to check, and
+    // opening other mail must not wait for that.
+    drop(serial);
+    let keys = sender
+        .map(|sender| choose_keys(shared, account, outgoing, sender, now, resolve))
         .transpose()?;
     Ok(Prepared {
         autocrypt,
@@ -1072,25 +1161,25 @@ fn prepare<'a>(
     })
 }
 
-fn choose_keys(
+/// The keys of `from` that `option` needs. Call it with
+/// [`Shared::key_changes`] locked.
+fn sender_keys(
     shared: &Shared,
     account: AccountId,
-    outgoing: &Outgoing<'_>,
+    from: &str,
     option: Protection,
     pgp: Vec<HeldKey>,
     now: i64,
-    resolve: &compose::ResolveFiles<'_>,
-) -> Result<ChosenKeys, Error> {
+) -> Result<SenderKeys, Error> {
     let scheme = option.scheme;
-    let from = &outgoing.from.address;
-    let sender_keys = if scheme == CryptoScheme::OpenPgp {
+    let held = if scheme == CryptoScheme::OpenPgp {
         pgp
     } else {
-        shared.lock()?.keys_for_address(from, Some(scheme))?
+        keys_for(&*shared.lock()?, from, Some(scheme))?
     };
     // The two are one key, or for S/MIME often two certificates.
     let own = |purpose: Purpose| {
-        own_key_for(shared, &sender_keys, account, now, purpose)?
+        own_key_for(shared, &held, account, now, purpose)?
             .ok_or_else(|| Error::from(missing_key(from)))
     };
     let signer = option.sign.then(|| own(|usage| usage.sign)).transpose()?;
@@ -1098,16 +1187,46 @@ fn choose_keys(
         .encrypt
         .then(|| own(|usage| usage.encrypt))
         .transpose()?;
+    Ok(SenderKeys {
+        option,
+        sign: signer.map(|signer| {
+            Ok::<_, Error>(StoredKey {
+                public: signer.public.clone(),
+                secret: Some(require_secret(shared, &signer.info)?),
+            })
+        }),
+        reader: reader.cloned(),
+    })
+}
+
+/// Adds the recipients' keys to the sender's. May ask the network about
+/// their certificates: not to be called with the storage or
+/// [`Shared::key_changes`] locked.
+fn choose_keys(
+    shared: &Shared,
+    account: AccountId,
+    outgoing: &Outgoing<'_>,
+    sender: SenderKeys,
+    now: i64,
+    resolve: &compose::ResolveFiles<'_>,
+) -> Result<ChosenKeys, Error> {
+    let SenderKeys {
+        option,
+        sign,
+        reader,
+    } = sender;
+    let scheme = option.scheme;
+    let from = &outgoing.from.address;
     let mut visible: Vec<(String, Vec<u8>)> = Vec::new();
     let mut hidden: Vec<(String, Vec<u8>)> = Vec::new();
     let mut gossip: Vec<(String, Vec<u8>)> = Vec::new();
     let mut others = 0_usize;
-    if let Some(reader) = reader {
+    if let Some(reader) = &reader {
         let mut named = HashSet::from([reader.info.id]);
         // The visible recipients come first, so that a key one of them
         // shares with a hidden one is known to be named already.
         for address in compose::envelope(outgoing).recipients {
-            if address.eq_ignore_ascii_case(from) {
+            if compose::same_address(&address, from) {
                 continue;
             }
             let key = recipient_key(shared, account, &address, scheme, now)?
@@ -1135,14 +1254,7 @@ fn choose_keys(
     if scheme == CryptoScheme::Smime {
         refuse_revoked(shared, account, visible.iter().chain(&hidden))?;
     }
-    let sign = signer
-        .map(|signer| {
-            Ok::<_, Error>(StoredKey {
-                public: signer.public.clone(),
-                secret: Some(require_secret(shared, &signer.info)?),
-            })
-        })
-        .transpose()?;
+    let sign = sign.transpose()?;
     // The text is all that inline OpenPGP protects; an invitation has no
     // place in it.
     if option.inline && outgoing.calendar.is_some() {
@@ -1173,7 +1285,7 @@ fn choose_keys(
     Ok(ChosenKeys {
         option,
         sign,
-        own: reader.map(|reader| reader.public.clone()),
+        own: reader.map(|reader| reader.public),
         visible,
         hidden,
         entity,
@@ -1367,7 +1479,8 @@ fn serves(shared: &Shared, key: &HeldKey, purpose: Purpose) -> Result<bool, Erro
 /// Whether mail for `address` may be encrypted to `key`. Anyone can sign a
 /// message with a certificate that names any address, so one that came with
 /// a signature must be trusted, or verified by the person. May ask the
-/// network for an issuer: not to be called with the storage locked.
+/// network for an issuer: not to be called with the storage or
+/// [`Shared::key_changes`] locked.
 fn vouched_for(
     shared: &Shared,
     account: AccountId,
@@ -1384,9 +1497,16 @@ fn vouched_for(
         shared,
         account: Some(account),
     };
-    Ok(shared
-        .crypto
-        .certificate_trusted(&key.public, address, &lookup)?)
+    // A certificate names its address in one spelling.
+    for spelling in spellings(address) {
+        if shared
+            .crypto
+            .certificate_trusted(&key.public, &spelling, &lookup)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`own_key`] among those that serve `purpose`.
@@ -1422,7 +1542,7 @@ fn own_key<'a>(
 }
 
 /// The key to encrypt mail for `address` to. Not to be called with the
-/// storage locked.
+/// storage or [`Shared::key_changes`] locked.
 fn recipient_key(
     shared: &Shared,
     account: AccountId,
@@ -1430,9 +1550,7 @@ fn recipient_key(
     scheme: CryptoScheme,
     now: i64,
 ) -> Result<Option<HeldKey>, Error> {
-    let held: Vec<HeldKey> = shared
-        .lock()?
-        .keys_for_address(address, Some(scheme))?
+    let held: Vec<HeldKey> = keys_for(&*shared.lock()?, address, Some(scheme))?
         .into_iter()
         .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
         .collect();
@@ -1469,7 +1587,7 @@ fn recipient_key(
         };
     }
     let storage = shared.lock()?;
-    let Some(peer) = storage.autocrypt_peer(account, address)? else {
+    let Some(peer) = peer_for(&*storage, account, address)? else {
         return Ok(None);
     };
     // The key the peer's own header gave, however old: the recommendation
@@ -1587,13 +1705,20 @@ pub(super) fn received_body(
         body.text = content.text;
         body.html = content.html;
         body.attachments = content.attachments;
-        for file in &mut body.attachments {
+        body.calendars = content.calendars;
+        // The event shown is the one read outside. Of an encrypted message
+        // there is none, so its calendar shows as a file.
+        if body.invitation.is_none() {
+            body.attachments.append(&mut body.calendars);
+        }
+        for file in body.attachments.iter_mut().chain(&mut body.calendars) {
             file.part.0.insert_str(0, PROTECTED_PART);
         }
     } else {
         body.text = None;
         body.html = None;
         body.attachments.clear();
+        body.calendars.clear();
     }
     if let Some(protected) = protected {
         adopt_protected(shared, &mut body, protected)?;
@@ -1644,14 +1769,15 @@ pub(super) fn received_part(
         .ok_or(Error::MessageGone(id))
 }
 
-/// Opens a message as it is stored, without learning anything from it.
+/// Opens a message as it is stored, without learning anything from it. May
+/// ask the network about a certificate: not to be called with the storage or
+/// [`Shared::key_changes`] locked.
 pub(super) fn open(
     shared: &Shared,
     account: AccountId,
     raw: &[u8],
     sender: Option<&str>,
 ) -> Result<Option<Unprotected>, Error> {
-    let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
     let lookup = Lookup {
         shared,
         account: Some(account),
@@ -1670,7 +1796,7 @@ fn learn_peer(
     let now = shared.clock.now();
     let date = date.unwrap_or_default().min(now);
     let storage = shared.lock()?;
-    let existing = storage.autocrypt_peer(account, sender)?;
+    let existing = peer_for(&*storage, account, sender)?;
     if header.is_none() && existing.is_none() {
         return Ok(());
     }
@@ -1765,6 +1891,12 @@ impl<'a> Lookup<'a> {
 
 impl KeyLookup for Lookup<'_> {
     fn own(&self, scheme: CryptoScheme) -> Result<Vec<StoredKey>, CryptoError> {
+        // The rows and the secret store have to agree.
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| lookup_error(Error::Poisoned))?;
         let storage = self.shared.lock().map_err(lookup_error)?;
         let own = storage
             .keys()
@@ -1798,12 +1930,11 @@ impl KeyLookup for Lookup<'_> {
     ) -> Result<Vec<StoredKey>, CryptoError> {
         let storage = self.shared.lock().map_err(lookup_error)?;
         let held: Vec<HeldKey> = match query {
-            KeyQuery::Address(address) => storage
-                .keys_for_address(address, Some(scheme))
-                .map_err(lookup_error)?
-                .into_iter()
-                .filter(|key| !key.info.pending)
-                .collect(),
+            KeyQuery::Address(address) => {
+                let mut held = keys_for(&*storage, address, Some(scheme)).map_err(lookup_error)?;
+                held.retain(|key| !key.info.pending);
+                held
+            }
             KeyQuery::Fingerprint(fingerprint) => storage
                 .key_by_fingerprint(scheme, fingerprint)
                 .map_err(lookup_error)?

@@ -3,7 +3,7 @@
 use fluxmail_engine::RemoteFolder;
 use serde_json::json;
 
-use super::fake::{Fake, Mail};
+use super::fake::{Fake, Garble, Mail};
 use super::{connect, seed};
 
 fn names(folders: &[RemoteFolder]) -> Vec<&str> {
@@ -140,6 +140,36 @@ fn changes_the_client_made_itself_are_not_missed() {
         names(&session.folders().unwrap()),
         ["Archive", "Drafts", "Inbox", "Sent"]
     );
+}
+
+#[test]
+fn a_folder_change_whose_answer_was_lost_succeeds_when_it_is_sent_again() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let parent = session.create_folder(None, "Parent", None).unwrap();
+    // The same name elsewhere is another folder.
+    session.create_folder(None, "Mine", None).unwrap();
+    let lose = |lost: bool| {
+        fake.with(|model| {
+            model.config.garble = lost.then_some(("Mailbox/set", Garble::Truncated));
+        });
+    };
+
+    lose(true);
+    assert!(session.create_folder(Some(&parent), "Mine", None).is_err());
+    lose(false);
+    let id = session.create_folder(Some(&parent), "Mine", None).unwrap();
+    fake.with(|model| {
+        let made = &model.mailboxes[&id];
+        assert_eq!(made.parent.as_deref(), Some(parent.as_str()));
+        assert_eq!(model.mailboxes.len(), 7);
+    });
+
+    lose(true);
+    assert!(session.delete_folder(&id).is_err());
+    lose(false);
+    session.delete_folder(&id).unwrap();
+    fake.with(|model| assert_eq!(model.mailboxes.len(), 6));
 }
 
 #[test]

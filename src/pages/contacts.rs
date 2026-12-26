@@ -132,15 +132,38 @@ impl Book {
         if self.draft.with_untracked(Option::is_some) {
             return;
         }
-        let account = match self.place.get_untracked() {
-            Place::Account(id) => Some(id),
-            _ => None,
+        let (account, group) = match self.place.get_untracked() {
+            Place::Account(id) => (Some(id), None),
+            Place::Group(id) => {
+                let account = self.groups.with_untracked(|groups| {
+                    let group = groups.iter().find(|group| group.id == id)?;
+                    group.source.as_ref().map(|source| source.account)
+                });
+                (account, Some(id))
+            }
+            _ => (None, None),
         };
         self.draft.set(Some(EditContact {
-            existing: None,
-            fields: Default::default(),
             account,
+            group,
+            in_book: true,
+            ..EditContact::default()
         }));
+    }
+
+    /// After a card is saved to the book of `account` (and to `group`),
+    /// leaves a place that does not list it for that book.
+    fn reveal(self, account: Option<AccountId>, group: Option<ContactId>) {
+        let listed = match self.place.get_untracked() {
+            Place::Saved => true,
+            Place::Local => account.is_none(),
+            Place::Account(id) => account == Some(id),
+            Place::Group(id) => group == Some(id),
+            Place::Favorites | Place::Frequent | Place::Collected => false,
+        };
+        if !listed {
+            self.choose(account.map_or(Place::Local, Place::Account));
+        }
     }
 }
 
@@ -181,7 +204,10 @@ pub(super) fn wide_contacts(book: Book) -> impl IntoElement {
 
 /// Owned by the shell, not by the replaceable list, detail or workbench tab.
 pub(crate) fn contact_editor_overlay() -> impl IntoElement {
-    editor(provide_book().draft)
+    let book = provide_book();
+    editor(book.draft, move |account, group| {
+        book.reveal(account, group)
+    })
 }
 
 pub(super) fn mobile_detail(book: Book) -> impl IntoElement {
@@ -289,10 +315,9 @@ fn sidebar(store: Store, book: Book) -> AnyElement {
         )
         .on_press(move || book.choose(place))
     };
-    ui::pane(PaneSurface::Sidebar, tr("contacts.title")).content(
-        scroll().flex_1().child(
-            view()
-                .px_2()
+    ui::pane(PaneSurface::Sidebar, tr("contacts.title")).content(scroll().flex_1().child(
+        ui::sidebar_places(move |places| {
+            places
                 .pb_3()
                 .gap_0p5()
                 .child(ui::sidebar_heading(tr("contacts.title"), None))
@@ -320,9 +345,9 @@ fn sidebar(store: Store, book: Book) -> AnyElement {
                     move || book.groups.get(),
                     |g: &ContactGroup| g.id,
                     move |g, _| item(Place::Group(g.with_untracked(|g| g.id)), Icon::Folder),
-                )),
-        ),
-    )
+                ))
+        }),
+    ))
 }
 
 fn place_menu(store: Store, book: Book) -> impl IntoElement {
@@ -433,6 +458,12 @@ struct Results {
     page: ContactPage,
 }
 
+/// Whether two scopes are one place of the sidebar. Only the favorites are
+/// asked for by their ids, which change with every star.
+fn same_place(a: &ContactScope, b: &ContactScope) -> bool {
+    a == b || matches!((a, b), (ContactScope::Ids(_), ContactScope::Ids(_)))
+}
+
 fn directory(
     store: Store,
     book: Book,
@@ -447,16 +478,34 @@ fn directory(
         offset: book.offset.get(),
         limit: PAGE,
     });
+    let asked = stored(request.with_untracked(|request| request.search.clone()));
     let list = resource(
         move || {
             matches!(store.load(), Load::Ready).then(|| (request.get(), store.contacts_revision()))
         },
-        move |(request, _), _| async move {
-            let page = store.contact_page(request.clone()).await?;
-            Ok::<_, Message>(Rc::new(Results { request, page }))
+        move |(request, _), _| {
+            let typing = asked.with(|asked| {
+                let typing = !request.search.is_empty() && *asked != request.search;
+                asked.clone_from(&request.search);
+                typing
+            });
+            async move {
+                if typing {
+                    timer(ui::TYPING_PAUSE).await;
+                }
+                let page = store.contact_page(request.clone()).await?;
+                Ok::<_, Message>(Rc::new(Results { request, page }))
+            }
         },
     );
-    let results = move || list.get().filter(|r| request.with(|q| *q == r.request));
+    // The list keeps the last answer for its place, dimmed, until the one for
+    // the current search, order and page is here.
+    let results = move || {
+        list.get()
+            .filter(|r| request.with(|q| same_place(&q.scope, &r.request.scope)))
+    };
+    let fresh = move || results().filter(|r| request.with(|q| *q == r.request));
+    let stale = computed(move || results().is_some() && fresh().is_none());
     // A contact's `uses` ranks it (writes and arrivals since collection),
     // it is no message count: the rows show the mail kept on this device.
     let people = computed(move || {
@@ -482,7 +531,7 @@ fn directory(
             ))
         },
     );
-    let selection = select::Selection::new(book.selected);
+    let selection = select::Selection::new(book.selected, stale);
     let pointer = is_desktop().then(|| ui::PointerSelection::new(selection));
     let last = stored(book.search.get_untracked());
     effect(move || {
@@ -508,23 +557,76 @@ fn directory(
         }
     });
     effect(move || {
-        let Some(result) = results() else { return };
+        let Some(result) = fresh() else { return };
         if result.page.items.is_empty() && result.request.offset > 0 {
             book.offset
                 .set(result.page.total.saturating_sub(1) / PAGE * PAGE);
             return;
         }
-        let current = book.selected.get_untracked();
-        if !result.page.items.iter().any(|row| Some(row.id) == current) {
-            book.selected.set(if is_desktop() {
-                result.page.items.first().map(|c| c.id)
-            } else {
-                None
-            });
+        if is_desktop() && book.selected.with_untracked(Option::is_none) {
+            book.selected.set(result.page.items.first().map(|c| c.id));
         }
+    });
+    // An open card outlives its row: a star, a new name or a group can take
+    // the row off this page. Only a contact that is gone gives way, to the
+    // row now in its place.
+    let position = stored(0_usize);
+    effect(move || {
+        let Some(id) = book.selected.get() else {
+            return;
+        };
+        let row = fresh().and_then(|r| r.page.items.iter().position(|row| row.id == id));
+        if let Some(row) = row {
+            position.replace(row);
+        }
+    });
+    let gone = resource(
+        move || {
+            let result = fresh()?;
+            let id = book.selected.get()?;
+            let listed = result.page.items.iter().any(|row| row.id == id);
+            (!listed).then(|| (id, store.contacts_revision()))
+        },
+        move |(id, _), _| async move {
+            match store.contact(id).await {
+                Ok(_) => Ok(None),
+                Err(Message::NotFound) => Ok(Some(id)),
+                Err(error) => Err(error),
+            }
+        },
+    );
+    effect(move || {
+        let Some(id) = gone.get().flatten() else {
+            return;
+        };
+        if book.selected.get_untracked() != Some(id) {
+            return;
+        }
+        let next = untracked(fresh).filter(|_| is_desktop()).and_then(|r| {
+            let last = r.page.items.len().checked_sub(1)?;
+            r.page.items.get(position.get().min(last)).map(|c| c.id)
+        });
+        book.selected.set(next);
     });
     let search_handle = element_ref();
     let list_handle = element_ref();
+    // Another search, order or page starts at its top.
+    let shown_request = stored(None::<ContactPageRequest>);
+    effect(move || {
+        let Some(result) = fresh() else { return };
+        let now = &result.request;
+        let turned = shown_request
+            .replace(Some(now.clone()))
+            .is_some_and(|before| {
+                before.search != now.search
+                    || before.sort != now.sort
+                    || before.offset != now.offset
+                    || !same_place(&before.scope, &now.scope)
+            });
+        if turned && !result.page.items.is_empty() {
+            list_handle.scroll_to_index(0, nsh_core::geometry::percentage(0.0), px(0.0), false);
+        }
+    });
     let focus_target = signal(None::<ContactId>);
     let list_focused = signal(false);
     let search_focused = signal(false);
@@ -541,7 +643,7 @@ fn directory(
             }
         });
         let step = move |delta: isize| {
-            let Some(r) = untracked(results) else { return };
+            let Some(r) = untracked(fresh) else { return };
             let position = r
                 .page
                 .items
@@ -579,7 +681,7 @@ fn directory(
         book.search,
         move || !book.search.with(String::is_empty),
         move || {
-            if let Some(page) = untracked(results)
+            if let Some(page) = untracked(fresh)
                 && let Some(row) = page.page.items.first()
             {
                 book.selected.set(Some(row.id));
@@ -672,23 +774,11 @@ fn directory(
             let letter = computed(move || {
                 let index = at.index();
                 results().and_then(|r| {
-                    let current = r.page.items.get(index)?.id;
-                    let first = |id| {
-                        r.page
-                            .items
-                            .iter()
-                            .find(|row| row.id == id)
-                            .map(display_name)
-                            .and_then(|name| name.chars().next())
-                            .map(|c| c.to_uppercase().to_string())
-                    };
-                    let current = first(current)?;
+                    let current = *r.page.initials.get(index)?;
                     let previous = index
                         .checked_sub(1)
-                        .and_then(|index| r.page.items.get(index))
-                        .map(|row| row.id)
-                        .and_then(first);
-                    (previous.as_ref() != Some(&current)).then_some(current)
+                        .and_then(|index| r.page.initials.get(index));
+                    (previous != Some(&current)).then(|| current.to_string())
                 })
             });
             let cell = view()
@@ -701,7 +791,7 @@ fn directory(
                             .pt_3()
                             .pb_1()
                             .child(ui::contacts::muted(move || {
-                                letter.get_untracked().unwrap_or_default()
+                                letter.get().unwrap_or_default()
                             }))
                     },
                 ))
@@ -715,6 +805,9 @@ fn directory(
                         .element_ref(&handle)
                         .on_press(move || {
                             let Some(current) = untracked(id) else { return };
+                            if stale.get_untracked() {
+                                return;
+                            }
                             match pointer {
                                 Some(pointer) if pointer.click(current, false) => return,
                                 None if selection.active.get_untracked() => {
@@ -780,6 +873,12 @@ fn directory(
         };
         ui::pane_placeholder(Icon::Contacts, tr(title), tr(hint)).into_element()
     });
+    let turn = move |offset: u32| {
+        batch(|| {
+            book.offset.set(offset);
+            book.selected.set(None);
+        });
+    };
     let pager = when(
         move || results().is_some_and(|r| r.page.total > PAGE),
         move || {
@@ -791,7 +890,9 @@ fn directory(
                     .child(
                         ui::header_button(Icon::ChevronLeft, "book.previous", || false)
                             .disabled(move || book.offset.get() == 0)
-                            .on_press(move || book.offset.update(|o| *o = o.saturating_sub(PAGE))),
+                            .on_press(move || {
+                                turn(book.offset.get_untracked().saturating_sub(PAGE));
+                            }),
                     )
                     .child(ui::contacts::muted(move || {
                         results()
@@ -809,10 +910,12 @@ fn directory(
                         ui::header_button(Icon::ChevronRight, "book.next", || false)
                             .disabled(move || {
                                 results().is_none_or(|r| {
-                                    r.request.offset.saturating_add(PAGE) >= r.page.total
+                                    book.offset.get().saturating_add(PAGE) >= r.page.total
                                 })
                             })
-                            .on_press(move || book.offset.update(|o| *o = o.saturating_add(PAGE))),
+                            .on_press(move || {
+                                turn(book.offset.get_untracked().saturating_add(PAGE));
+                            }),
                     ),
             )
         },
@@ -825,7 +928,7 @@ fn directory(
     let every = move || {
         request.with_untracked(|request| ContactPageRequest {
             offset: 0,
-            limit: total(),
+            limit: 0,
             ..request.clone()
         })
     };
@@ -850,7 +953,7 @@ fn directory(
             move || ui::retry_state("book.group_error", move || groups.refetch()),
         ))
         .child(state)
-        .child(rows.style_when(
+        .child(ui::attachments::subdued(stale).child(rows).style_when(
             move || results().is_none_or(|r| r.page.items.is_empty()) || list.error().is_some(),
             |s| s.hidden(),
         ))

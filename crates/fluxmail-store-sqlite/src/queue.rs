@@ -2,11 +2,11 @@
 //! and in the order the operations were queued. The payload is the engine's
 //! own encoding; storage never reads it.
 
-use fluxmail_engine::{OpId, QueuedOp, StorageError};
+use fluxmail_engine::{NewOp, OpId, QueuedOp, StorageError};
 use fluxmail_proto::AccountId;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, QueryOrder, Set,
 };
 
 use crate::convert::{Refused, op_kind_from_text, op_kind_text};
@@ -33,28 +33,40 @@ pub(crate) fn enqueue(
     payload: Vec<u8>,
     queued_at: i64,
 ) -> Result<QueuedOp, StorageError> {
-    write(db, |txn| {
-        let known = account::Entity::find_by_id(account.get())
-            .one(txn)
-            .map_err(backend)?;
-        if known.is_none() {
-            return Err(StorageError::backend(Refused("no such account")));
-        }
-        let row = queued_op::ActiveModel {
-            account_id: Set(account.get()),
-            kind: Set(op_kind_text(kind).to_owned()),
-            payload: Set(payload),
-            queued_at: Set(queued_at),
-            attempts: Set(0),
-            failure: Set(None),
-            discarded: Set(false),
-            mark: Set(None),
-            ..Default::default()
-        }
-        .insert(txn)
+    let new = NewOp {
+        account,
+        kind,
+        payload,
+        queued_at,
+    };
+    write(db, |txn| enqueue_within(txn, new))
+}
+
+/// [`enqueue`] as part of the caller's transaction.
+pub(crate) fn enqueue_within(
+    txn: &DatabaseTransaction,
+    new: NewOp,
+) -> Result<QueuedOp, StorageError> {
+    let known = account::Entity::find_by_id(new.account.get())
+        .one(txn)
         .map_err(backend)?;
-        convert(row)
-    })
+    if known.is_none() {
+        return Err(StorageError::backend(Refused("no such account")));
+    }
+    let row = queued_op::ActiveModel {
+        account_id: Set(new.account.get()),
+        kind: Set(op_kind_text(new.kind).to_owned()),
+        payload: Set(new.payload),
+        queued_at: Set(new.queued_at),
+        attempts: Set(0),
+        failure: Set(None),
+        discarded: Set(false),
+        mark: Set(None),
+        ..Default::default()
+    }
+    .insert(txn)
+    .map_err(backend)?;
+    convert(row)
 }
 
 pub(crate) fn list(

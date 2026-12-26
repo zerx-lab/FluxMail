@@ -4,6 +4,7 @@
 use std::io::Cursor;
 
 use fluxmail_engine::compose::mime_type_for;
+use fluxmail_engine::parse::decode_charset;
 use fluxmail_engine::{CryptoError, KeyLookup, KeyQuery, Unprotected};
 use fluxmail_proto::{CryptoScheme, MessageSecurity, Signature, SignatureStatus};
 use mail_parser::{MessageParser, html_to_text};
@@ -78,17 +79,26 @@ impl Issuer {
 /// Decides what a signature is worth: the first candidate key that checks it
 /// names its signer; a key that is the issuer but does not check it means
 /// the message was changed; no candidate being the issuer means no key here
-/// can say.
-fn judge(
+/// can say. `verify` answers the signature that a verifier checks.
+fn judge<'s>(
     candidates: &[Candidate],
     issuer: &Issuer,
     now: i64,
-    verify: impl Fn(&Verifier<'_>) -> bool,
+    verify: impl Fn(&Verifier<'_>) -> Option<&'s pgp::packet::Signature>,
 ) -> Signature {
     for candidate in candidates {
-        if verifiers(&candidate.key).iter().any(&verify) {
+        let made_by = verifiers(&candidate.key)
+            .into_iter()
+            .find_map(|verifier| verify(&verifier).map(|signature| (verifier, signature)));
+        if let Some((verifier, signature)) = made_by {
             let summary = summarize(&candidate.key);
-            let trusted = candidate.for_sender && usable_at(&candidate.key, now);
+            // The signer's claim of when it signed is believed only for the
+            // past, as with S/MIME.
+            let signed_at = signature
+                .created()
+                .map_or(now, |created| keys::seconds(created).min(now));
+            let live = verifier.live_at(signed_at);
+            let trusted = candidate.for_sender && live && usable_at(&candidate.key, now);
             return Signature {
                 status: if !trusted {
                     SignatureStatus::Untrusted
@@ -99,7 +109,9 @@ fn judge(
                 },
                 signer: summary.names.first().cloned(),
                 fingerprint: Some(summary.fingerprint),
-                note: None,
+                note: (!live).then(|| {
+                    "the subkey that signed is revoked, or had expired by then".to_owned()
+                }),
             };
         }
     }
@@ -244,12 +256,18 @@ pub(crate) fn unprotect(
                 now,
                 security: None,
                 pieces: Vec::new(),
+                readable: false,
             };
-            let replaced = walk.entity(entity, 0)?;
+            let mut shown = walk.entity(entity, 0)?;
+            // Nothing was opened: what lies beside the protected parts is
+            // shown all the same, and the encrypted files stay to be saved.
+            if shown.is_none() && walk.readable && walk.security.is_some() {
+                shown = Some([entity.head, b"\r\n", entity.body].concat());
+            }
             Ok(walk.verdict().map(|security| Layer {
                 opened: Unprotected {
                     security,
-                    entity: replaced,
+                    entity: shown,
                     learned: None,
                 },
                 inline: true,
@@ -277,6 +295,9 @@ struct Inline<'a> {
     /// The signature on each piece of content the message shows, `None` for
     /// one that is not signed.
     pieces: Vec<Option<Signature>>,
+    /// The message holds more than encrypted text that no key opened: text
+    /// to read, or a file, encrypted or not.
+    readable: bool,
 }
 
 impl Inline<'_> {
@@ -345,6 +366,7 @@ impl Inline<'_> {
             }
             _ => {
                 self.pieces.push(None);
+                self.readable = true;
                 Ok(None)
             }
         }
@@ -359,9 +381,11 @@ impl Inline<'_> {
             );
             if !body.trim_ascii().is_empty() {
                 self.pieces.push(None);
+                self.readable = true;
             }
             return Ok(None);
         };
+        self.readable |= !alone || opened.entity.is_some();
         self.pieces.push(opened.security.signature.clone());
         if !alone {
             self.pieces.push(None);
@@ -378,6 +402,7 @@ impl Inline<'_> {
     ) -> Result<Option<Vec<u8>>, CryptoError> {
         let Some(boundary) = content_type.param("boundary") else {
             self.pieces.push(None);
+            self.readable = true;
             return Ok(None);
         };
         let mut changed = false;
@@ -406,6 +431,7 @@ impl Inline<'_> {
     /// is no encrypted OpenPGP message, or that no key opens, stays as it
     /// is (the latter is noted as encrypted and not decrypted).
     fn file(&mut self, entity: &Entity<'_>, name: &str) -> Result<Option<Vec<u8>>, CryptoError> {
+        self.readable = true;
         let data = mime::decode_transfer(
             entity.body,
             entity.header("content-transfer-encoding").as_deref(),
@@ -628,6 +654,7 @@ fn verify_message(
             message
                 .verify_nested_explicit(index, verifier.key())
                 .is_ok()
+                .then_some(signature)
         });
         // The first signature that verifies decides; failing that, the
         // first verdict stands.
@@ -662,8 +689,9 @@ fn verify_detached(
     let exact = mime::crlf(content);
     let stripped = mime::canonicalize(content);
     Ok(judge(&candidates, &issuer, now, |verifier| {
-        verifier.verifies_detached(&signature, &exact)
-            || (stripped != exact && verifier.verifies_detached(&signature, &stripped))
+        (verifier.verifies_detached(&signature, &exact)
+            || (stripped != exact && verifier.verifies_detached(&signature, &stripped)))
+        .then_some(&signature.signature)
     }))
 }
 
@@ -679,9 +707,24 @@ struct Block {
     alone: bool,
 }
 
+/// `bytes` as text with one character for each byte. A signature covers the
+/// bytes of a charset that need not be UTF-8, and the armor around them is
+/// ASCII: this way it is found without changing any of them.
+fn characters(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// The bytes [`characters`] made `text` of.
+fn bytes(text: &str) -> Vec<u8> {
+    text.chars()
+        .filter_map(|character| u8::try_from(character).ok())
+        .collect()
+}
+
 /// Inline PGP in one text part: an armored message or a cleartext signature
 /// somewhere in its text. `html` says the part is HTML: the block is looked
-/// for in the text the page shows, and the part becomes plain text.
+/// for in the text the page shows, and the part becomes plain text. What
+/// only looks like a block (a quoted, damaged or made-up one) is text.
 fn inline(
     entity: &Entity<'_>,
     html: bool,
@@ -693,37 +736,31 @@ fn inline(
         entity.body,
         entity.header("content-transfer-encoding").as_deref(),
     );
-    let decoded = String::from_utf8_lossy(&body);
-    let shown;
-    let text: &str = if html {
-        shown = html_to_text(&decoded);
-        &shown
+    let content_type = entity.content_type();
+    let declared = content_type.param("charset");
+    let (text, charset) = if html {
+        let page = html_to_text(&decode_charset(declared, &body));
+        (characters(page.as_bytes()), "utf-8")
     } else {
-        &decoded
+        (characters(&body), declared.unwrap_or("utf-8"))
     };
-    let charset = if html {
-        "utf-8".to_owned()
-    } else {
-        entity
-            .content_type()
-            .param("charset")
-            .unwrap_or("utf-8")
-            .to_owned()
-    };
+    let text = text.as_str();
     let wrap = |before: &str, middle: &[u8], after: &str| -> Vec<u8> {
         let mut out = format!(
             "Content-Type: text/plain; charset={charset}\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
         )
         .into_bytes();
-        out.extend_from_slice(&mime::crlf(before.as_bytes()));
+        out.extend_from_slice(&mime::crlf(&bytes(before)));
         out.extend_from_slice(&mime::crlf(middle));
-        out.extend_from_slice(&mime::crlf(after.as_bytes()));
+        out.extend_from_slice(&mime::crlf(&bytes(after)));
         out
     };
     let alone = |before: &str, after: &str| before.trim().is_empty() && after.trim().is_empty();
 
-    if let Some((before, block, after)) = armor_block(text, MESSAGE_BEGIN, MESSAGE_END) {
-        let mut opened = decrypt(block.as_bytes(), sender, keys, now)?;
+    if let Some((before, block, after)) = armor_block(text, MESSAGE_BEGIN, MESSAGE_END)
+        && let Ok(message) = parse_message(block.as_bytes())
+    {
+        let mut opened = decrypt_message(message, sender, keys, now)?;
         if let Some(plain) = opened.entity.take() {
             opened.entity = Some(wrap(before, &plain, after));
         }
@@ -742,8 +779,9 @@ fn inline(
             .map(Issuer::of)
             .unwrap_or_default();
         let candidates = candidates(keys, sender, &issuer)?;
+        let signed = bytes(&message.signed_text());
         let signature = judge(&candidates, &issuer, now, |verifier| {
-            verifier.verifies_cleartext(&message)
+            verifier.verified_cleartext(message.signatures(), &signed)
         });
         return Ok(Some(Block {
             opened: Unprotected {
@@ -753,7 +791,7 @@ fn inline(
                     decrypted: false,
                     signature: Some(signature),
                 },
-                entity: Some(wrap(before, message.signed_text().as_bytes(), after)),
+                entity: Some(wrap(before, &signed, after)),
                 learned: None,
             },
             alone: alone(before, after),
@@ -762,11 +800,26 @@ fn inline(
     Ok(None)
 }
 
+/// Where the first line of `text` that begins with `marker` has it. In the
+/// middle of a line, as in a quote (`> `) or behind a dash escape, it marks
+/// nothing.
+fn marker_line(text: &str, marker: &str) -> Option<usize> {
+    let mut at = 0_usize;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_start();
+        if content.starts_with(marker) {
+            return at.checked_add(line.len().checked_sub(content.len())?);
+        }
+        at = at.checked_add(line.len())?;
+    }
+    None
+}
+
 /// The text before, the armor block (with its end line) and the text after.
 fn armor_block<'a>(text: &'a str, begin: &str, end: &str) -> Option<(&'a str, &'a str, &'a str)> {
-    let start = text.find(begin)?;
+    let start = marker_line(text, begin)?;
     let tail = text.get(start..)?;
-    let stop = tail.find(end)?.checked_add(end.len())?;
+    let stop = marker_line(tail, end)?.checked_add(end.len())?;
     Some((
         text.get(..start)?,
         tail.get(..stop)?,

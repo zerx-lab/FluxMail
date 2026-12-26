@@ -91,6 +91,7 @@ pub(super) fn mailboxes_dialog(
         let original = original.clone();
         move || picked.with(|picked| *picked != original)
     };
+    guard.hold(changed.clone(), move || saving.get());
     let dismiss = {
         let changed = changed.clone();
         move || {

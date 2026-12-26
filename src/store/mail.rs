@@ -1,15 +1,35 @@
 //! Mail reads and commands exposed to the workbench.
 
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc, time::Duration};
 
+use async_channel::Receiver;
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Correspondence, CorrespondencePage, CorrespondenceStats,
-    FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageScope, MessageSummary,
-    OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchCriteria, SearchResult,
-    SearchScope, TranslationRequest, TranslationResult,
+    Event, FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageMove, MessageScope,
+    MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchCriteria,
+    SearchResult, SearchScope, SyncState, TranslationRequest, TranslationResult, UndoOutcome,
+    UndoneMove,
 };
+use nsh_core::prelude::timer;
 
-use super::{BodyResult, Message, MoveReceipt, PendingBody, Store};
+use super::{BodyResult, Message, MoveReceipt, PendingBody, Store, describe, translate::batches};
+
+/// The most messages one undo command names, as the moves do.
+const UNDO_BATCH: usize = 500;
+
+/// How long an undo waits before it asks again about a message that no
+/// listed change names any more.
+const UNDO_RETRY: Duration = Duration::from_millis(500);
+
+/// How often one undo does that before it gives such messages up.
+const UNDO_RETRIES: u32 = 6;
+
+/// What an undo under way follows of the engine's events.
+enum UndoNews {
+    Answer(Vec<UndoneMove>),
+    /// The changes on their way to a server are others now.
+    Queue,
+}
 
 /// The first page of a text search; the mail list asks for its own depth.
 const SEARCH_PAGE: u32 = 50;
@@ -45,6 +65,21 @@ impl Store {
     /// The current sync information for all accounts (tracked where read).
     pub(crate) fn sync_states(self) -> Vec<AccountSync> {
         self.sync.get()
+    }
+
+    /// Whether `account`, or any without one, is syncing and has completed no
+    /// sync since the app opened: what its folders lack may still arrive
+    /// (tracked).
+    pub(crate) fn first_sync_runs(self, account: Option<AccountId>) -> bool {
+        self.synced.with(|synced| {
+            self.sync.with(|states| {
+                states.iter().any(|sync| {
+                    account.is_none_or(|id| id == sync.account)
+                        && sync.state == SyncState::Syncing
+                        && !synced.contains(&sync.account)
+                })
+            })
+        })
     }
 
     /// The current outgoing queue (tracked where read).
@@ -296,19 +331,49 @@ impl Store {
         }
     }
 
-    /// Translates text segments through the engine's translation service.
+    /// Translates text segments through the engine's translation service, in
+    /// as many requests as its limits ask for.
     pub(crate) async fn translate(
         self,
         request: TranslationRequest,
     ) -> Result<TranslationResult, Message> {
-        match self
-            .request(Query::Translate(request))
-            .await
-            .map_err(mail_failure)?
-        {
-            Response::Translate(result) => Ok(result),
-            _ => Err(Message::MailOperation),
+        let TranslationRequest {
+            provider,
+            source,
+            target,
+            texts,
+        } = request;
+        let mut joined = TranslationResult {
+            provider,
+            detected_source: None,
+            translations: vec![String::new(); texts.len()],
+        };
+        for batch in batches(texts) {
+            let request = TranslationRequest {
+                provider,
+                source: source.clone(),
+                target: target.clone(),
+                texts: batch.texts,
+            };
+            let result = match self
+                .request(Query::Translate(request))
+                .await
+                .map_err(mail_failure)?
+            {
+                Response::Translate(result) => result,
+                _ => return Err(Message::MailOperation),
+            };
+            if joined.detected_source.is_none() {
+                joined.detected_source = result.detected_source;
+            }
+            for (place, translation) in batch.places.iter().zip(result.translations) {
+                if let Some(whole) = joined.translations.get_mut(place.text) {
+                    whole.push_str(&place.gap);
+                    whole.push_str(&translation);
+                }
+            }
         }
+        Ok(joined)
     }
 
     /// A catalog request must still refer to the MIME source that supplied
@@ -394,11 +459,14 @@ impl Store {
         .await
     }
 
+    /// Puts back what a command moved. A message whose move the server is
+    /// carrying out returns once that settled; the person is told of the
+    /// wait and of its end.
     pub(crate) fn undo_move(self, receipt: &MoveReceipt) {
-        let commands: Vec<_> = receipt
+        let moves: Vec<MessageMove> = receipt
             .moves
             .iter()
-            .map(|moved| Command::UndoMessageMove {
+            .map(|moved| MessageMove {
                 message: moved.message,
                 from: moved.from,
                 to: moved.to,
@@ -406,21 +474,165 @@ impl Store {
             })
             .collect();
         self.run_operation(async move {
-            // One message that changed since keeps none of the others away.
-            let mut failure = None;
-            for command in commands {
-                if let Err(error) = self.send(command).await {
-                    failure.get_or_insert(error);
+            let (told, news) = async_channel::unbounded();
+            let listener = self.subscribe_events(move |event| {
+                let item = match event {
+                    Event::MessageMovesUndone(undone) => UndoNews::Answer(undone.clone()),
+                    Event::PendingOperationsChanged { .. } | Event::AccountRemoved { .. } => {
+                        UndoNews::Queue
+                    }
+                    _ => return,
+                };
+                // Closed: the undo has just ended.
+                drop(told.try_send(item));
+            });
+            self.take_back_moves(moves, &news).await;
+            self.unsubscribe_event(listener);
+        });
+    }
+
+    async fn take_back_moves(self, mut moves: Vec<MessageMove>, news: &Receiver<UndoNews>) {
+        // One message that changed since keeps none of the others away.
+        let mut refused = None;
+        let mut waited = false;
+        let mut retries = UNDO_RETRIES;
+        loop {
+            let mut busy = HashSet::new();
+            for batch in moves.chunks(UNDO_BATCH) {
+                match self.undo_batch(batch, news).await {
+                    Ok(undone) => {
+                        for undone in undone {
+                            match undone.outcome {
+                                UndoOutcome::Undone => {}
+                                UndoOutcome::Busy => {
+                                    busy.insert(undone.message);
+                                }
+                                UndoOutcome::Refused(failure) => {
+                                    refused.get_or_insert_with(|| describe(&failure));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        refused.get_or_insert(error);
+                    }
                 }
             }
-            if let Some(error) = failure {
+            moves.retain(|moved| busy.contains(&moved.message));
+            if moves.is_empty() {
+                break;
+            }
+            if !waited {
+                waited = true;
+                self.notifications
+                    .done(nsh_core::t!("mail.move.undo_waiting"));
+            }
+            let waiting = moves.len();
+            self.moves_settled(&mut moves, &mut retries, news).await;
+            if moves.len() < waiting {
+                refused.get_or_insert(Message::Conflict);
+            }
+            if moves.is_empty() {
+                break;
+            }
+        }
+        match refused {
+            Some(error) => {
                 let reason = match error {
                     Message::Conflict | Message::NotFound => Message::Label("mail.move.changed"),
                     other => other,
                 };
                 self.report("mail.move.undo_failed", reason);
             }
+            None if waited => self.notifications.done(nsh_core::t!("mail.move.undone")),
+            None => {}
+        }
+    }
+
+    /// Asks the engine to take `moves` back and returns what it did with each.
+    async fn undo_batch(
+        self,
+        moves: &[MessageMove],
+        news: &Receiver<UndoNews>,
+    ) -> Result<Vec<UndoneMove>, Message> {
+        self.send(Command::UndoMessageMoves {
+            moves: moves.to_vec(),
+        })
+        .await?;
+        // An undo of other messages can be under way beside this one.
+        loop {
+            if let UndoNews::Answer(undone) = news.recv().await.map_err(|_| Message::NotReady)?
+                && undone
+                    .iter()
+                    .map(|undone| undone.message)
+                    .eq(moves.iter().map(|moved| moved.message))
+            {
+                return Ok(undone);
+            }
+        }
+    }
+
+    /// Waits until a change on its way to a server lets go of one of `moves`,
+    /// so that asking again can help. Takes off `moves` the messages that are
+    /// not worth asking for again: the server did not take the change that
+    /// holds them, or no listed change has named any for all `retries`.
+    async fn moves_settled(
+        self,
+        moves: &mut Vec<MessageMove>,
+        retries: &mut u32,
+        news: &Receiver<UndoNews>,
+    ) {
+        let mut before = None::<usize>;
+        loop {
+            let (held, failed) = self.held_by_changes(moves);
+            moves.retain(|moved| !failed.contains(&moved.message));
+            if moves.is_empty() {
+                return;
+            }
+            match before {
+                Some(before) if held.len() < before => return,
+                None if held.is_empty() => {
+                    let Some(rest) = retries.checked_sub(1) else {
+                        moves.clear();
+                        return;
+                    };
+                    *retries = rest;
+                    timer(UNDO_RETRY).await;
+                    return;
+                }
+                _ => before = Some(held.len()),
+            }
+            if news.recv().await.is_err() {
+                moves.clear();
+                return;
+            }
+        }
+    }
+
+    /// Which messages of `moves` the changes on their way to a server name:
+    /// those that only wait, and those with a change that failed.
+    fn held_by_changes(self, moves: &[MessageMove]) -> (HashSet<MessageId>, HashSet<MessageId>) {
+        let asked: HashSet<MessageId> = moves.iter().map(|moved| moved.message).collect();
+        let mut held = HashSet::new();
+        let mut failed = HashSet::new();
+        self.pending_operations.with_untracked(|operations| {
+            for operation in operations {
+                let found = if operation.failure.is_some() {
+                    &mut failed
+                } else {
+                    &mut held
+                };
+                found.extend(
+                    operation
+                        .messages
+                        .iter()
+                        .copied()
+                        .filter(|id| asked.contains(id)),
+                );
+            }
         });
+        held.retain(|id| !failed.contains(id));
+        (held, failed)
     }
 
     /// Deletes permanently when requested, when the message is already in
@@ -448,7 +660,7 @@ impl Store {
 }
 
 /// The shared conflict and missing resource copy talks about accounts.
-fn mail_failure(message: Message) -> Message {
+pub(super) fn mail_failure(message: Message) -> Message {
     match message {
         Message::Conflict | Message::NotFound => Message::MailOperation,
         other => other,

@@ -4,10 +4,10 @@
 
 use std::{path::Path, time::Duration};
 
-use fluxmail_engine::{LocalRules, Storage};
+use fluxmail_engine::{LocalRules, MailboxRecord, Storage};
 use fluxmail_proto::{
-    AccountId, Auth, EmailAddress, Endpoint, MatchKind, NewAccount, Pop3Retention, Pop3Settings,
-    Rule, RuleAction, RuleCondition, Security, ServerSettings, TextMatch, Vacation,
+    AccountId, Auth, EmailAddress, Endpoint, MailboxRole, MatchKind, NewAccount, Pop3Retention,
+    Pop3Settings, Rule, RuleAction, RuleCondition, Security, ServerSettings, TextMatch, Vacation,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -412,6 +412,108 @@ fn reload_shows_rules_and_reply_saved_elsewhere() {
 }
 
 #[test]
+fn a_reply_whose_end_has_passed_cannot_be_turned_on() {
+    let dir = tempdir().unwrap();
+    let ada = account(&mut storage(dir.path()), ADA);
+    let over = Vacation {
+        text: "Away in September".to_owned(),
+        from: Some(1_600_000_000),
+        until: Some(1_600_086_400),
+        ..Vacation::default()
+    };
+    storage(dir.path())
+        .set_local_rules(
+            ada,
+            &LocalRules {
+                rules: Vec::new(),
+                vacation: over.clone(),
+            },
+        )
+        .unwrap();
+    let mut app = open(dir.path());
+    app.press("role:radio[On]").unwrap();
+    app.press(SAVE_REPLY).unwrap();
+    app.wait_for("The end time has already passed. Choose a later one.")
+        .unwrap();
+    drop(app);
+    assert_eq!(storage(dir.path()).local_rules(ada).unwrap().vacation, over);
+}
+
+#[test]
+fn a_rule_row_shows_a_negated_condition_and_every_action() {
+    let dir = tempdir().unwrap();
+    let ada = account(&mut storage(dir.path()), ADA);
+    storage(dir.path())
+        .set_local_rules(
+            ada,
+            &LocalRules {
+                rules: vec![Rule {
+                    id: None,
+                    name: String::new(),
+                    enabled: true,
+                    all: true,
+                    conditions: vec![RuleCondition::From(TextMatch {
+                        how: MatchKind::Contains,
+                        value: "boss@example.net".to_owned(),
+                        negated: true,
+                    })],
+                    actions: vec![RuleAction::MarkRead, RuleAction::Delete],
+                    stop: false,
+                }],
+                vacation: Vacation::default(),
+            },
+        )
+        .unwrap();
+    let mut app = open(dir.path());
+    app.wait_for("Except Sender: boss@example.net").unwrap();
+    app.wait_for("Mark as read, Move to Trash").unwrap();
+}
+
+#[test]
+fn the_folder_menu_of_a_rule_is_translated_with_the_inbox_first() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = storage(dir.path());
+        let ada = account(&mut db, ADA);
+        db.create_local_mailbox(ada, vec!["Bills".to_owned()], MailboxRole::Other)
+            .unwrap();
+        db.insert_mailbox(
+            ada,
+            &MailboxRecord {
+                remote: "INBOX".to_owned(),
+                path: vec!["INBOX".to_owned()],
+                role: MailboxRole::Inbox,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap();
+    }
+    let mut app = open(dir.path());
+    app.press("role:tab[Appearance]").unwrap();
+    app.press("role:radio[简体中文]").unwrap();
+    app.press("role:tab[邮件规则]").unwrap();
+    app.wait_for("role:button[添加规则…]").unwrap();
+    app.press("role:button[添加规则…]").unwrap();
+    app.press("role:button[动作类型]").unwrap();
+    app.press("role:menuitemradio[移至文件夹]").unwrap();
+    app.press("role:button[目标文件夹]").unwrap();
+    app.wait_for("role:menuitemradio[收件箱]").unwrap();
+    let top = |name: &str| {
+        app.screen()
+            .layout(&format!("role:menuitemradio[{name}]"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+            .0
+    };
+    assert!(top("收件箱") < top("Bills"));
+}
+
+#[test]
 fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
     let dir = tempdir().unwrap();
     let ada = {
@@ -422,8 +524,8 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
             &LocalRules {
                 rules: Vec::new(),
                 vacation: Vacation {
-                    // 2027-01-02T09:00:00Z
-                    from: Some(1_798_880_400),
+                    // 2099-01-02T09:00:00Z
+                    from: Some(4_071_027_600),
                     days: Some(3),
                     ..Vacation::default()
                 },
@@ -438,15 +540,15 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
     // The end's calendar opens on the start's month, with the days before
     // it unavailable; a picked day takes the start's time of day.
     app.press(END).unwrap();
-    app.wait_for("label:2027-01-02").unwrap();
-    assert!(!app.screen().enabled("label:2027-01-01").unwrap());
-    app.press("label:2027-01-02").unwrap();
+    app.wait_for("label:2099-01-02").unwrap();
+    assert!(!app.screen().enabled("label:2099-01-01").unwrap());
+    app.press("label:2099-01-02").unwrap();
     app.press_key("Escape").unwrap();
     app.press(SAVE_REPLY).unwrap();
     app.wait_for("The end time must be after the start time.")
         .unwrap();
     app.press(END).unwrap();
-    app.press("label:2027-01-03").unwrap();
+    app.press("label:2099-01-03").unwrap();
     app.press_key("Escape").unwrap();
     app.press(SAVE_REPLY).unwrap();
     saved(&mut app, SAVE_REPLY);
@@ -456,8 +558,8 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
     let stored = storage(dir.path()).local_rules(ada).unwrap().vacation;
     assert!(stored.enabled);
     assert_eq!(stored.text, "I am away this week.");
-    assert_eq!(stored.from, Some(1_798_880_400));
-    assert_eq!(stored.until, Some(1_798_966_800));
+    assert_eq!(stored.from, Some(4_071_027_600));
+    assert_eq!(stored.until, Some(4_071_114_000));
     assert_eq!(stored.days, Some(3));
 
     let mut app = open(dir.path());

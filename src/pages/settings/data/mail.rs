@@ -3,17 +3,14 @@
 use std::path::PathBuf;
 
 use fluxmail_proto::{AccountId, ArchiveFormat, MailboxId};
-use nsh_core::{
-    element::{pick_paths, pick_save_path},
-    file_dialog::{OpenDialog, SaveDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 use super::{Picker, folder_label, status};
 use crate::{
     i18n::tr,
     mail_security::sanitize_filename,
     nav::folder_sort_rank,
+    picked_file::PickedFile,
     store::{ExportFilter, ExportSource, ImportSource, Message, Store},
     ui::{self, Variant, reader::can_save_files},
 };
@@ -196,14 +193,13 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
             let (source, name) = match target {
                 Target::Folder { id, name } if format == ArchiveFormat::Mbox => {
                     let file = sanitize_filename(Some(name.as_ref()), "mail").name;
-                    let picked = pick_save_path(
-                        SaveDialog::new()
-                            .title(nsh_core::t!("data.export.title"))
-                            .button_label(nsh_core::t!("data.export.submit"))
-                            .file_name(format!("{file}.mbox")),
-                    )
-                    .await
-                    .map_err(Message::Unavailable)?;
+                    let picked = file_dialog()
+                        .title(nsh_core::t!("data.export.title"))
+                        .button_label(nsh_core::t!("data.export.submit"))
+                        .file_name(format!("{file}.mbox"))
+                        .save_file()
+                        .await
+                        .map_err(Message::Unavailable)?;
                     if let Some(path) = picked {
                         let source = ExportSource::FolderFile {
                             mailbox: id,
@@ -293,16 +289,15 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
         picker.run(async move {
             // Mail apps name mbox files as they like: any file may be chosen
             // and its content decides.
-            let picked = pick_paths(
-                OpenDialog::files()
-                    .multiple(true)
-                    .title(nsh_core::t!("data.import.title"))
-                    .button_label(nsh_core::t!("data.import.submit")),
-            )
-            .await
-            .map_err(Message::Unavailable)?;
-            if let Some(paths) = picked.filter(|paths| !paths.is_empty()) {
-                store.import_mail(ImportSource::Files { paths, mailbox: id }, name);
+            let paths = file_dialog()
+                .title(nsh_core::t!("data.import.title"))
+                .button_label(nsh_core::t!("data.import.submit"))
+                .open_files()
+                .await
+                .map_err(Message::Unavailable)?;
+            if !paths.is_empty() {
+                let files = PickedFile::all(paths);
+                store.import_mail(ImportSource::Files { files, mailbox: id }, name);
             }
             Ok(())
         });
@@ -360,12 +355,10 @@ async fn pick_folder(
     title: &'static str,
     button: &'static str,
 ) -> Result<Option<PathBuf>, Message> {
-    let picked = pick_paths(
-        OpenDialog::folders()
-            .title(nsh_core::t!(title))
-            .button_label(nsh_core::t!(button)),
-    )
-    .await
-    .map_err(Message::Unavailable)?;
-    Ok(picked.and_then(|paths| paths.into_iter().next()))
+    file_dialog()
+        .title(nsh_core::t!(title))
+        .button_label(nsh_core::t!(button))
+        .open_folder()
+        .await
+        .map_err(Message::Unavailable)
 }

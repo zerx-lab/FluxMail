@@ -3,6 +3,8 @@
     "light": {
       "primary": "#076D53",
       "primary-foreground": "#FFFFFF",
+      "primary-hover": "#066049",
+      "primary-pressed": "#05533F",
       "ring": "#188667",
       "sidebar-primary": "#076D53",
       "sidebar-primary-foreground": "#FFFFFF",
@@ -11,6 +13,8 @@
     "dark": {
       "primary": "#73D9B4",
       "primary-foreground": "#092D23",
+      "primary-hover": "#84DEBD",
+      "primary-pressed": "#95E2C6",
       "ring": "#58C7A3",
       "sidebar-primary": "#73D9B4",
       "sidebar-primary-foreground": "#092D23",

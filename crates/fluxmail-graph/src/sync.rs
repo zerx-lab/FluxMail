@@ -151,6 +151,19 @@ pub(crate) fn checkpoint_has_older(state: &str) -> Option<bool> {
     Some(checkpoint.older.is_some())
 }
 
+/// Whether the delta of `state` covers the whole folder, with no history
+/// boundary beyond which changes are left out.
+pub(crate) fn reports_whole_folder(state: &str) -> bool {
+    matches!(
+        Checkpoint::decode(state),
+        Ok(Some(Checkpoint {
+            older: None,
+            reach: Reach::All,
+            ..
+        }))
+    )
+}
+
 /// The page size to ask a delta for, given how many items the engine wants.
 fn page_size(limit: u32) -> u32 {
     limit.clamp(25, ITEM_PAGE)

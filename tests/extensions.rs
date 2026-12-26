@@ -23,8 +23,9 @@ use nsh_app_fluxmail::{
     ActivityPlacement, AttachmentInspectionInput, AttachmentSecurityInspectorRegistration,
     AttachmentViewerContext, AttachmentViewerRegistration, CommandRegistration, ExtensionId,
     ExtensionToken, Extensions, Icon, SettingsSectionRegistration, SlotId, SurfaceId,
-    WorkspaceRegistration, app_provider, configure_root, contacts_module,
-    test_root_with_extensions, welcome_module,
+    TranslationOutcome, TranslationPayload, TranslatorRegistration, WorkspaceRegistration,
+    app_provider, configure_root, contacts_module, mail_list_module, test_root_with_extensions,
+    welcome_module,
 };
 use nsh_base::{button, theme};
 use nsh_core::{
@@ -33,7 +34,7 @@ use nsh_core::{
     platform::{Idiom, Os},
     prelude::*,
 };
-use nsh_engine::EngineConfig;
+use nsh_engine::{Clock, EngineConfig};
 use nsh_testing::Headless;
 use tempfile::tempdir;
 
@@ -353,6 +354,69 @@ fn standalone_modules_compose_cleanly_without_default_workbench_shell() {
     app.wait_for("No contacts yet").unwrap();
 }
 
+#[component]
+fn MailListShell() -> impl IntoElement {
+    app_window()
+        .id("mail-list")
+        .content(|| app_provider().ephemeral(true).child(mail_list_module()))
+}
+
+#[test]
+fn a_row_date_in_a_custom_shell_turns_to_yesterday_at_midnight() {
+    use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+    use fluxmail_proto::{EmailAddress, MailboxRole, NewAccount};
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let (account, _) = storage
+            .insert_account_with_identity(&NewAccount {
+                display_name: String::new(),
+                address: EmailAddress::parse("grace@example.org").unwrap(),
+            })
+            .unwrap();
+        let inbox = storage
+            .insert_mailbox(
+                account.id,
+                &MailboxRecord {
+                    remote: "INBOX".to_owned(),
+                    path: vec!["INBOX".to_owned()],
+                    role: MailboxRole::Inbox,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap()
+            .mailbox
+            .id;
+        let message = NewMessage {
+            uid: 1,
+            subject: "Late reading".to_owned(),
+            date: 1_700_000_000,
+            ..NewMessage::default()
+        };
+        storage.insert_messages(inbox, vec![message]).unwrap();
+    }
+    // The message came at 22:13 UTC; the app opens an hour later.
+    let mut config = EngineConfig {
+        viewport: Size::new(px(960.0), px(640.0)),
+        clock: Clock::manual(std::time::UNIX_EPOCH + Duration::from_secs(1_700_003_600)),
+        ..EngineConfig::new(configure_root(Root::of::<MailListShell>()))
+    };
+    config.data_dir = Some(dir.path().to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Late reading").unwrap();
+    app.settle();
+    assert!(!app.screen().matches("text:Yesterday").unwrap());
+
+    app.fast_forward(Duration::from_secs(3600)).unwrap();
+    app.wait_for("text:Yesterday").unwrap();
+}
+
 #[test]
 fn attachment_security_inspector_and_custom_viewer_extensions_hot_register_and_block() {
     let dir = tempdir().unwrap();
@@ -455,6 +519,58 @@ fn attachment_security_inspector_and_custom_viewer_extensions_hot_register_and_b
     app.wait_for("CAD Preview: blueprint.cad").unwrap();
     app.press("Run Security Probe").unwrap();
     app.wait_for("Verdict: BLOCKED").unwrap();
+}
+
+#[test]
+fn a_silent_translation_provider_fails_in_the_end() {
+    let dir = tempdir().unwrap();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1120.0), px(760.0)),
+        clock: Clock::manual(std::time::UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
+        ..EngineConfig::new(test_root_with_extensions(|ext| {
+            ext.register_translator(TranslatorRegistration::new(
+                ExtensionId::new("ext.silent"),
+                "Silent",
+                |_| std::future::pending::<Result<TranslationOutcome, String>>(),
+            ))
+            .leak();
+            let told = signal(String::from("Not asked"));
+            ext.register_slot(
+                SlotId::WelcomeActions,
+                ExtensionId::new("ext.translation.probe"),
+                0,
+                move || {
+                    view().child(text(move || told.get())).child(
+                        button().child(text("Translate it")).on_press(move || {
+                            let provider = ext.translator("ext.silent").unwrap();
+                            told.set("Asked".to_owned());
+                            spawn(async move {
+                                let answer = provider
+                                    .translate(TranslationPayload {
+                                        source: None,
+                                        target: "en".to_owned(),
+                                        texts: vec!["Bonjour".to_owned()],
+                                    })
+                                    .await;
+                                told.set(answer.map_or_else(|error| error, |_| "Done".to_owned()));
+                            });
+                        }),
+                    )
+                },
+            )
+            .leak();
+        }))
+    };
+    config.data_dir = Some(dir.path().to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Translate it").unwrap();
+    app.press("Translate it").unwrap();
+    app.wait_for("Asked").unwrap();
+    app.run_for(Duration::from_secs(121)).unwrap();
+    app.wait_for("the translation service didn’t answer")
+        .unwrap();
 }
 
 fn phone_with(data_dir: &Path, setup: impl FnOnce(Extensions) + Send + 'static) -> Headless {

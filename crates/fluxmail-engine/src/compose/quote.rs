@@ -7,6 +7,7 @@
 //! message's data. Everything here is a pure function of its input.
 
 use fluxmail_proto::{Correspondent, QuoteStyle, SignaturePosition};
+use mail_parser::html_to_text;
 
 use crate::calendar::local_minutes;
 use crate::threading::starts_with_marker;
@@ -261,6 +262,121 @@ pub(crate) fn arrange_html(
         }
         (None, _) => format!("<p><br></p>{quoted}"),
     }
+}
+
+/// What [`arrange_html`] opens the place to write in with.
+const EMPTY_LINE: &str = "<p><br></p>";
+
+/// What opens the quoted message in [`quote_html`].
+const CITE: &str = "<blockquote type=\"cite\"";
+
+/// Whether `html` starts with a signature, whosever it is.
+fn signed(html: &str) -> bool {
+    html.starts_with("<div>-- <br>") || html.starts_with("<p>-- <br>")
+}
+
+/// Undoes [`arrange_html`] in the body of a message written here: what the
+/// person wrote, and the quote with the empty line above it, `None` when the
+/// message quotes nothing. The signature of a message without a quote, which
+/// ends it, is left out: it is added again when the message is queued.
+pub(crate) fn split_html<'a>(html: &'a str, signature: Option<&str>) -> (&'a str, Option<&'a str>) {
+    // The editor writes no `div`: one that follows an empty line opens the
+    // quote, perhaps below a signature the identity no longer has.
+    let quote = html.match_indices(EMPTY_LINE).find_map(|(at, line)| {
+        let (written, quote) = html.split_at_checked(at)?;
+        let rest = quote.strip_prefix(line)?;
+        let below = signature
+            .and_then(|signature| rest.strip_prefix(signature))
+            .unwrap_or(rest);
+        let quotes = if signed(below) {
+            below.contains(CITE)
+        } else {
+            below.starts_with("<div>")
+        };
+        quotes.then_some((written, quote))
+    });
+    if let Some((written, quote)) = quote {
+        return (written, Some(quote));
+    }
+    let written = html.trim_end();
+    let written = signature
+        .and_then(|signature| written.strip_suffix(signature.trim_end()))
+        .unwrap_or(written);
+    (written, None)
+}
+
+/// The plain text of the `quote` that [`split_html`] found with
+/// `html_signature`, as [`arrange_text`] made it: `text`, the message's whole
+/// text, from the line that introduces the quote, or from the `signature`
+/// above that line.
+pub(crate) fn split_text(
+    text: &str,
+    quote: &str,
+    signature: Option<&str>,
+    html_signature: Option<&str>,
+) -> String {
+    let below = quote.strip_prefix(EMPTY_LINE).unwrap_or(quote);
+    let below = html_signature
+        .and_then(|signature| below.strip_prefix(signature))
+        .unwrap_or(below);
+    let lead = if signed(below) {
+        below
+            .split(CITE)
+            .next()
+            .and_then(|above| above.rsplit("<div>").next())
+    } else {
+        below.strip_prefix("<div>")
+    };
+    let lead = lead
+        .and_then(|block| block.split("</div>").next())
+        .map(html_to_text)
+        .unwrap_or_default();
+    let lead = lead.trim();
+    let mut start = 0;
+    let found = text.split_inclusive('\n').find_map(|line| {
+        let at = start;
+        start += line.len();
+        (!lead.is_empty() && line.trim() == lead).then_some(at)
+    });
+    let Some((above, quoted)) = found.and_then(|at| text.split_at_checked(at)) else {
+        return format!("\n\n{}", html_to_text(quote).trim());
+    };
+    let quoted = quoted.trim_end();
+    match signature {
+        Some(signature) if above.trim_end().ends_with(signature.trim_end()) => {
+            arrange_text(quoted, Some(signature), SignaturePosition::Above)
+        }
+        _ => arrange_text(quoted, None, SignaturePosition::Above),
+    }
+}
+
+/// The quote that [`split_html`] and [`split_text`] found, as text and HTML,
+/// without the signature that [`arrange_html`] and [`arrange_text`] put above
+/// or below it. `None` when the HTML holds no `html_signature`.
+pub(crate) fn unsigned(
+    text: &str,
+    html: &str,
+    signature: Option<&str>,
+    html_signature: Option<&str>,
+) -> Option<(String, String)> {
+    let block = html_signature?.trim_end();
+    let below = html.strip_prefix(EMPTY_LINE).unwrap_or(html);
+    let bare = below
+        .strip_prefix(block)
+        .or_else(|| below.trim_end().strip_suffix(block))?;
+    let html = arrange_html(bare, None, SignaturePosition::Above);
+    let text = signature
+        .and_then(|signature| {
+            let signature = signature.trim_end();
+            let text = text.trim();
+            text.strip_prefix(signature)
+                .or_else(|| text.strip_suffix(signature))
+        })
+        .map_or_else(|| html_to_text(&html), str::to_owned);
+    Some((
+        arrange_text(text.trim(), None, SignaturePosition::Above),
+        html,
+    ))
 }
 
 /// The name of the file a message attached to a forward gets: its subject,

@@ -2,7 +2,7 @@
 
 use std::{
     io::ErrorKind,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -392,13 +392,18 @@ pub(super) fn is_public_ip(ip: IpAddr) -> bool {
         ),
         // Allow only global unicast. Exclude special-use space, Teredo, 6to4
         // and documentation ranges inside that allocation.
-        IpAddr::V6(ip) => {
-            matches!(ip.segments(), [0x2000..=0x3fff, ..])
-                && !matches!(
-                    ip.segments(),
-                    [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
-                )
-        }
+        IpAddr::V6(ip) => match ip.segments() {
+            // NAT64 (RFC 6052): what a DNS64 resolver makes of a name that
+            // has only IPv4 addresses. The gateway dials the IPv4 address in
+            // the last 32 bits, so that is the one to judge.
+            [0x0064, 0xff9b, 0, 0, 0, 0, ..] => {
+                let [.., a, b, c, d] = ip.octets();
+                is_public_ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)))
+            }
+            [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..] => false,
+            [0x2000..=0x3fff, ..] => true,
+            _ => false,
+        },
     }
 }
 
@@ -406,7 +411,7 @@ pub(super) fn is_public_ip(ip: IpAddr) -> bool {
 mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::{Ipv4Addr, TcpListener},
+        net::TcpListener,
         sync::Mutex,
         thread,
     };
@@ -767,7 +772,17 @@ mod tests {
             "::",
             "::1",
             "::ffff:127.0.0.1",
+            // An IPv4 address inside an IPv6 one, in every form there is.
+            "::7f00:1",
+            "::5db8:d822",
+            "::ffff:93.184.216.34",
             "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c612:7",
+            "64:ff9b::1:5db8:d822",
+            "64:ff9b:1::5db8:d822",
+            "2002:5db8:d822::",
             "2001::1",
             "2002:7f00:1::",
             "3fff::1",
@@ -777,7 +792,7 @@ mod tests {
         ] {
             assert!(!is_public_ip(blocked.parse().unwrap()), "{blocked}");
         }
-        for public in ["93.184.216.34", "2606:4700::1111"] {
+        for public in ["93.184.216.34", "2606:4700::1111", "64:ff9b::5db8:d822"] {
             assert!(is_public_ip(public.parse().unwrap()), "{public}");
         }
     }

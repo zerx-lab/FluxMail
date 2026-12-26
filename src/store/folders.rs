@@ -6,7 +6,7 @@ use fluxmail_proto::{
     MessageScope, Query, Quota, Response, ServerSettings,
 };
 
-use super::{Message, Store, describe};
+use super::{Message, Store, describe, mail::mail_failure};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FolderSupport {
@@ -51,10 +51,7 @@ pub(crate) enum ArchiveTarget {
 }
 
 pub(crate) fn archive_candidate(folder: &Mailbox) -> bool {
-    folder.role == MailboxRole::Other
-        && !folder.shared
-        && folder.selectable
-        && folder.rights.is_none_or(|rights| rights.insert)
+    folder.can_be_archive()
 }
 
 /// A device preference never changes the server's special-use roles.
@@ -247,6 +244,10 @@ impl Store {
             role: None,
         })
         .await
+        .map_err(|message| match message {
+            Message::Conflict => Message::Label("mailbox.manage.name_taken"),
+            message => message,
+        })
     }
 
     /// CreateMailbox acknowledges the command without returning an ID.
@@ -297,21 +298,30 @@ impl Store {
                 .find(|folder| folder.id == id)
                 .and_then(|folder| parent_of(folders, folder))
         });
-        self.send(Command::RenameMailbox { id, parent, name }).await
+        self.send(Command::RenameMailbox { id, parent, name })
+            .await
+            .map_err(|message| match message {
+                Message::Conflict => Message::Label("mailbox.manage.rename_conflict"),
+                message => mail_failure(message),
+            })
     }
 
     pub(crate) async fn delete_folder(self, id: MailboxId) -> Result<(), Message> {
         if !self.folder_actions(id).delete {
             return Err(protected());
         }
-        self.send(Command::DeleteMailbox { id }).await
+        self.send(Command::DeleteMailbox { id })
+            .await
+            .map_err(mail_failure)
     }
 
     pub(crate) async fn empty_trash(self, id: MailboxId) -> Result<(), Message> {
         if !self.folder_actions(id).empty {
             return Err(protected());
         }
-        self.send(Command::EmptyMailbox { id }).await
+        self.send(Command::EmptyMailbox { id })
+            .await
+            .map_err(mail_failure)
     }
 
     /// The unread messages of `scope` as its folders count them (tracked).

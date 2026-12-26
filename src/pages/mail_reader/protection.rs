@@ -4,7 +4,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    CryptoScheme, KeyId, KeyInfo, MessageId, MessageSecurity, MessageSummary, SignatureStatus,
+    CryptoScheme, Event, KeyId, KeyInfo, MessageId, MessageSecurity, MessageSummary,
+    SignatureStatus,
 };
 use nsh_core::prelude::*;
 
@@ -78,6 +79,15 @@ fn settled(security: &MessageSecurity) -> Option<Protected> {
     })
 }
 
+/// The secret keys that might open a closed message.
+struct Keys {
+    /// Those of the message's account that a passphrase locks.
+    lockable: Vec<KeyInfo>,
+    /// The account has none, but another account does: the engine never
+    /// tries those.
+    elsewhere: bool,
+}
+
 /// The bar of a message that is still closed or whose signature is not
 /// known to be good, and the dialog that unlocks its key.
 pub(super) fn protection(
@@ -104,17 +114,28 @@ pub(super) fn protection(
         move || closed.get().zip(account.get()),
         move |(scheme, account), _| async move {
             store.message_keys().await.map(|keys| {
-                keys.into_iter()
-                    .filter(|key| {
-                        key.secret
-                            && key.protected
-                            && key.scheme == scheme
-                            && key.account.is_none_or(|owner| owner == account)
-                    })
-                    .collect::<Vec<_>>()
+                let (own, others): (Vec<_>, Vec<_>) = keys
+                    .into_iter()
+                    .filter(|key| key.secret && key.scheme == scheme)
+                    .partition(|key| key.account.is_none_or(|owner| owner == account));
+                Keys {
+                    elsewhere: own.is_empty() && !others.is_empty(),
+                    lockable: own.into_iter().filter(|key| key.protected).collect(),
+                }
             })
         },
     );
+    // A key imported, verified or locked elsewhere changes what opens and
+    // what the signature is worth.
+    let subscription = store.subscribe_events(move |event| {
+        if matches!(event, Event::KeysChanged(_)) && security.with_untracked(Option::is_some) {
+            keys.refetch();
+            // Most changes are about other people's keys, which arrive with
+            // their mail: they must not disturb what is being read.
+            body.refresh(owner);
+        }
+    });
+    cleanup(move || store.unsubscribe_event(subscription));
     let unlocking = signal(false);
     // A key was opened and the message still is not: another one is needed.
     let unlocked = signal(false);
@@ -136,15 +157,19 @@ pub(super) fn protection(
     };
     let closed_bar = move || {
         let failed = keys.with_error(|error| error.is_some());
-        let lockable = keys.with(|keys| keys.is_some_and(|keys| !keys.is_empty()));
+        let lockable = keys.with(|keys| keys.is_some_and(|keys| !keys.lockable.is_empty()));
         let detail = if failed {
             "mail.reader.protection.keys_failed"
+        } else if unlocked.get() && body.loading() {
+            "mail.reader.protection.opening"
         } else if unlocked.get() {
             "mail.reader.protection.other_key"
         } else if lockable {
             "mail.reader.protection.locked_hint"
         } else if keys.with(|keys| keys.is_none()) {
             "mail.reader.protection.keys_loading"
+        } else if keys.with(|keys| keys.is_some_and(|keys| keys.elsewhere)) {
+            "mail.reader.protection.other_account_key"
         } else {
             "mail.reader.protection.no_key"
         };
@@ -192,19 +217,21 @@ pub(super) fn protection(
         move || {
             unlock_dialog(
                 store,
-                untracked(|| keys.with(|keys| keys.cloned().unwrap_or_default())),
+                untracked(|| keys.with(|keys| keys.map_or_else(Vec::new, |k| k.lockable.clone()))),
                 move || unlocking.set(false),
                 move || {
                     // The message may have been left while the key opened.
                     if !owner.is_live() {
                         return;
                     }
+                    // Before the bar speaks of the key: it still opens the
+                    // message.
+                    body.refetch();
                     batch(|| {
                         unlocking.set(false);
                         unlocked.set(true);
                         focus.settled(Kind::Protection, Weight::Problem);
                     });
-                    body.refetch();
                 },
             )
         },

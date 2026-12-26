@@ -7,7 +7,7 @@
 //! lists. This module keeps only safe rules:
 //! - Only qualified rules and `@media` (max depth 2) survive; `@import`,
 //!   `@font-face`, `@keyframes`, etc. are dropped (with remote references
-//!   counted when blocking).
+//!   counted).
 //! - Every selector is validated and scoped under `#fluxmail-root`, with
 //!   leading `html` / `body` / `:root` mapped to the sender's document boxes.
 //! - Every declaration must pass the same property whitelist (`STYLE_PROPERTIES`)
@@ -17,7 +17,7 @@
 //! - Output never contains `<` or `\`, preventing `</style>` breakout and CSS
 //!   escape smuggling.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 use html5ever::{
     Attribute,
@@ -27,7 +27,9 @@ use html5ever::{
     },
 };
 
-use super::{Remote, STYLE_PROPERTIES, Surface, declarations, keep_declaration, remote_references};
+use super::{
+    Found, Remote, STYLE_PROPERTIES, Surface, declarations, keep_declaration, remote_references,
+};
 
 /// The wrapper element ID inside the sandboxed reader document.
 pub(super) const SCOPE_ROOT: &str = "#fluxmail-root";
@@ -58,19 +60,19 @@ pub(super) struct Presentation {
 struct Collector<'a> {
     presentation: Presentation,
     remote: Remote,
-    blocked: &'a AtomicU32,
+    found: &'a Found,
     template_depth: usize,
     sheet: Option<(String, String)>,
 }
 
-pub(super) fn presentation(html: &str, remote: Remote, blocked: &AtomicU32) -> Presentation {
+pub(super) fn presentation(html: &str, remote: Remote, found: &Found) -> Presentation {
     let mut input = BufferQueue::default();
     input.push_back(html.into());
     let mut tokenizer = Tokenizer::new(
         Collector {
             presentation: Presentation::default(),
             remote,
-            blocked,
+            found,
             template_depth: 0,
             sheet: None,
         },
@@ -123,10 +125,10 @@ impl TokenSink for Collector<'_> {
                             || media.eq_ignore_ascii_case("all")
                             || media.eq_ignore_ascii_case("screen")
                         {
-                            sanitize_rules(&css, self.remote, self.blocked, 0, out);
+                            sanitize_rules(&css, self.remote, self.found, 0, out);
                         } else {
                             let mut inner = String::new();
-                            sanitize_rules(&css, self.remote, self.blocked, 1, &mut inner);
+                            sanitize_rules(&css, self.remote, self.found, 1, &mut inner);
                             if !inner.is_empty() {
                                 out.push_str(&format!("@media {media}{{{inner}}}"));
                             }
@@ -158,15 +160,24 @@ impl TokenSink for Collector<'_> {
 
 /// Removes `/* ... */` comments and legacy HTML `<!--` / `-->` wrappers
 /// (CSS CDO/CDC tokens) outside quoted strings, replacing each with a space
-/// so adjacent tokens never merge.
+/// so adjacent tokens never merge. A line break ends a string and spoils its
+/// declaration: a backslash takes its place, which [`keep_declaration`]
+/// rejects, so what follows is read as an engine reads it.
 fn strip_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut chars = css.char_indices().peekable();
     let mut quote: Option<char> = None;
+    let mut opened = 0;
 
     while let Some((idx, ch)) = chars.next() {
         match (quote, ch) {
-            (Some(_), '\\') => {
+            (Some(_), '\n' | '\r' | '\u{c}') => {
+                quote = None;
+                out.truncate(opened);
+                out.push('\\');
+                out.push(ch);
+            }
+            (_, '\\') => {
                 out.push(ch);
                 if let Some((_, next_ch)) = chars.next() {
                     out.push(next_ch);
@@ -179,6 +190,7 @@ fn strip_comments(css: &str) -> String {
             (Some(_), _) => out.push(ch),
             (None, '"' | '\'') => {
                 quote = Some(ch);
+                opened = out.len();
                 out.push(ch);
             }
             (None, '/') if chars.peek().is_some_and(|&(_, next)| next == '*') => {
@@ -211,7 +223,7 @@ fn strip_comments(css: &str) -> String {
 
 /// Parses and sanitizes a sequence of CSS rules (either top-level or inside a
 /// `@media` block).
-fn sanitize_rules(css: &str, remote: Remote, blocked: &AtomicU32, depth: u8, out: &mut String) {
+fn sanitize_rules(css: &str, remote: Remote, found: &Found, depth: u8, out: &mut String) {
     let mut pos = 0usize;
     while pos < css.len() {
         let rest = css.get(pos..).unwrap_or_default();
@@ -228,12 +240,8 @@ fn sanitize_rules(css: &str, remote: Remote, blocked: &AtomicU32, depth: u8, out
             pos = next_pos;
             match kind {
                 PreludeEnd::Semicolon => {
-                    if remote == Remote::Block {
-                        let count = remote_references(&prelude.to_ascii_lowercase());
-                        if count > 0 {
-                            blocked.fetch_add(count, Ordering::Relaxed);
-                        }
-                    }
+                    let count = remote_references(&prelude.to_ascii_lowercase());
+                    found.unloadable.fetch_add(count, Ordering::Relaxed);
                 }
                 PreludeEnd::OpenBrace => {
                     let Some((block, after_block)) = scan_block(css, pos) else {
@@ -245,7 +253,7 @@ fn sanitize_rules(css: &str, remote: Remote, blocked: &AtomicU32, depth: u8, out
                         && is_safe_media_query(media_query)
                     {
                         let mut inner = String::new();
-                        sanitize_rules(block, remote, blocked, depth + 1, &mut inner);
+                        sanitize_rules(block, remote, found, depth + 1, &mut inner);
                         if !inner.is_empty() {
                             out.push_str("@media ");
                             out.push_str(media_query);
@@ -253,11 +261,9 @@ fn sanitize_rules(css: &str, remote: Remote, blocked: &AtomicU32, depth: u8, out
                             out.push_str(&inner);
                             out.push('}');
                         }
-                    } else if remote == Remote::Block {
+                    } else {
                         let count = remote_references(&block.to_ascii_lowercase());
-                        if count > 0 {
-                            blocked.fetch_add(count, Ordering::Relaxed);
-                        }
+                        found.unloadable.fetch_add(count, Ordering::Relaxed);
                     }
                 }
             }
@@ -275,7 +281,7 @@ fn sanitize_rules(css: &str, remote: Remote, blocked: &AtomicU32, depth: u8, out
                         break;
                     };
                     pos = after_block;
-                    sanitize_qualified_rule(prelude, block, remote, blocked, out);
+                    sanitize_qualified_rule(prelude, block, remote, found, out);
                 }
             }
         }
@@ -327,7 +333,9 @@ fn scan_prelude(css: &str, start: usize) -> Option<(&str, PreludeEnd, usize)> {
 }
 
 /// Scans the contents of a `{ ... }` block starting immediately after `{`.
-/// Returns `(inner_text, pos_after_closing_brace)`.
+/// Returns `(inner_text, pos_after_closing_brace)`. The end of the sheet closes
+/// what is open (CSS Syntax Level 3, "consume a simple block"); a sheet that
+/// ends inside a string gives `None`.
 fn scan_block(css: &str, start: usize) -> Option<(&str, usize)> {
     let slice = css.get(start..)?;
     let mut quote: Option<char> = None;
@@ -353,7 +361,7 @@ fn scan_block(css: &str, start: usize) -> Option<(&str, usize)> {
             _ => {}
         }
     }
-    None
+    quote.is_none().then_some((slice, css.len()))
 }
 
 fn parse_media_prelude(prelude: &str) -> Option<&str> {
@@ -376,7 +384,8 @@ fn parse_media_prelude(prelude: &str) -> Option<&str> {
 
 fn is_safe_media_query(query: &str) -> bool {
     if query.is_empty()
-        || query.contains('\\')
+        || query.contains(['\\', '"', '\''])
+        || query.contains("/*")
         || query.contains('<')
         || query.contains(';')
         || query.contains('{')
@@ -408,7 +417,7 @@ fn sanitize_qualified_rule(
     prelude: &str,
     block: &str,
     remote: Remote,
-    blocked: &AtomicU32,
+    found: &Found,
     out: &mut String,
 ) {
     let mut root_selectors = Vec::new();
@@ -428,11 +437,7 @@ fn sanitize_qualified_rule(
     let mut all_decls = Vec::new();
     let mut root_decls = Vec::new();
 
-    for raw_decl in declarations(block) {
-        let decl = raw_decl.trim();
-        if decl.is_empty() {
-            continue;
-        }
+    for decl in declarations(block) {
         let Some((raw_prop, raw_val)) = decl.split_once(':') else {
             continue;
         };
@@ -442,7 +447,7 @@ fn sanitize_qualified_rule(
             continue;
         }
         let allowed_prop = STYLE_PROPERTIES.contains(&prop.as_str());
-        if !keep_declaration(decl, Surface::Stylesheet, remote, blocked) {
+        if !keep_declaration(&decl, Surface::Stylesheet, remote, found) {
             continue;
         }
         if !allowed_prop {
@@ -517,6 +522,7 @@ fn scope_selector(raw: &str) -> Option<(String, bool)> {
         || sel.contains('{')
         || sel.contains('}')
         || sel.contains(';')
+        || sel.contains("/*")
     {
         return None;
     }
@@ -597,4 +603,33 @@ fn document_element(sel: &str) -> Option<(&'static str, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet(css: &str) -> String {
+        let html = format!("<style>{css}</style>");
+        presentation(&html, Remote::Block, &Found::default()).css
+    }
+
+    #[test]
+    fn the_end_of_a_sheet_closes_the_blocks_it_leaves_open() {
+        let whole = "@media (max-width:600px){.col{width:100%!important}}";
+        let kept = "@media (max-width:600px){#fluxmail-root .col{width:100%!important}}";
+        for cut in 0..=2 {
+            let css = whole.get(..whole.len() - cut).unwrap();
+            assert_eq!(sheet(css), kept, "{css}");
+        }
+        assert_eq!(
+            sheet(".a{color:red}.b{color:blue"),
+            "#fluxmail-root .a{color:red}#fluxmail-root .b{color:blue}"
+        );
+        // Inside a string it is not certain what the rest means.
+        assert_eq!(
+            sheet(".a{color:red}.b{color:blue;font-family:\"x"),
+            "#fluxmail-root .a{color:red}"
+        );
+    }
 }

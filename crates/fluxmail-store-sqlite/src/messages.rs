@@ -18,8 +18,9 @@ use fluxmail_proto::{
 };
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult,
-    JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select, Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
+    Select, Set,
 };
 
 use crate::categories::{category_text, refile};
@@ -135,6 +136,7 @@ pub(crate) fn summary_select() -> Select<message::Entity> {
             Column::HasAttachments,
             Column::Preview,
             Column::SnoozedUntil,
+            Column::ReturnedAt,
             Column::Focused,
             Column::Priority,
             Column::Sensitivity,
@@ -692,11 +694,15 @@ struct Numbered {
 /// pairs them with their messages again. Each message starts as a thread of
 /// its own (`thread = id`); one linked to others joins the lowest of their
 /// threads, and the threads it links are merged into that one.
+///
+/// `finish` runs last in the same transaction when a message was stored: an
+/// error it returns takes the messages back.
 pub(crate) fn insert(
     db: &DatabaseConnection,
     mailbox: MailboxId,
     messages: Vec<NewMessage>,
     copied: &HashSet<Uid>,
+    finish: impl FnOnce(&DatabaseTransaction, &mut Inserted) -> Result<(), StorageError>,
 ) -> Result<Inserted, StorageError> {
     use message::Column;
 
@@ -782,6 +788,7 @@ pub(crate) fn insert(
                         remote_id: Set(new.remote_id.clone()),
                         email_id: Set(new.email_id.clone()),
                         saved_at: Set(new.saved),
+                        arrived_at: Set(new.arrived),
                         preview: Set(new.preview.clone()),
                         focused: Set(new.focused),
                         priority: Set(priority_code(new.priority)),
@@ -867,7 +874,9 @@ pub(crate) fn insert(
         let added = summaries_in_order(txn, &ids)?;
         let rethreaded: Vec<i64> = rethreaded.into_iter().collect();
         let rethreaded = summaries_in_order(txn, &rethreaded)?;
-        Ok(Inserted { added, rethreaded })
+        let mut inserted = Inserted { added, rethreaded };
+        finish(txn, &mut inserted)?;
+        Ok(inserted)
     })
 }
 
@@ -1329,6 +1338,30 @@ pub(crate) fn rename_keywords(
     })
 }
 
+/// Records that the messages reached their mailbox at `at`; `None`: not known.
+pub(crate) fn set_saved(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+    at: Option<i64>,
+) -> Result<(), StorageError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    write(db, |txn| {
+        for chunk in ids.chunks(CHUNK) {
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    saved_at: Set(at),
+                    ..Default::default()
+                })
+                .filter(message::Column::Id.is_in(chunk.iter().map(|id| id.get())))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        Ok(())
+    })
+}
+
 /// Snoozes the messages until `until`, or ends their snooze with `None`.
 /// Returns the messages that exist as stored, in the order given.
 pub(crate) fn set_snoozed(
@@ -1348,6 +1381,35 @@ pub(crate) fn set_snoozed(
                     ..Default::default()
                 })
                 .filter(message::Column::Id.is_in(chunk.iter().copied()))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        summaries_in_order(txn, &ids)
+    })
+}
+
+/// Ends the snooze of those messages that are snoozed, noting that they came
+/// back at `at`. Returns the messages that exist as stored, in the order
+/// given.
+pub(crate) fn end_snoozes(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+    at: i64,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    write(db, |txn| {
+        for chunk in ids.chunks(CHUNK) {
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    snoozed_until: Set(None),
+                    returned_at: Set(Some(at)),
+                    ..Default::default()
+                })
+                .filter(message::Column::Id.is_in(chunk.iter().copied()))
+                .filter(message::Column::SnoozedUntil.is_not_null())
                 .exec(txn)
                 .map_err(backend)?;
         }
@@ -1651,6 +1713,8 @@ struct LocationRow {
     added_keywords: String,
     removed_keywords: String,
     has_attachments: Option<bool>,
+    saved_at: Option<i64>,
+    arrived_at: Option<i64>,
 }
 
 pub(crate) fn location(
@@ -1675,6 +1739,8 @@ pub(crate) fn location(
             Column::AddedKeywords,
             Column::RemovedKeywords,
             Column::HasAttachments,
+            Column::SavedAt,
+            Column::ArrivedAt,
         ])
         .columns([
             mailbox::Column::AccountId,
@@ -1705,6 +1771,8 @@ pub(crate) fn location(
             keywords: decode(&row.keywords)?,
             edits: edits(row.edited_flags, &row.added_keywords, &row.removed_keywords)?,
             has_attachments: row.has_attachments,
+            saved: row.saved_at,
+            arrived: row.arrived_at,
         })
     })
     .transpose()

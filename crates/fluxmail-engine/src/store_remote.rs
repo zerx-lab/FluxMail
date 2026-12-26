@@ -359,6 +359,13 @@ pub trait StoreSession: Send {
         None
     }
 
+    /// Whether `changes` from the checkpoint `state` on tells what happens
+    /// to every message of the folder. When not, the engine asks for the
+    /// messages it has from elsewhere, as from a search, by id.
+    fn reports_whole_folder(&self, _state: &str) -> bool {
+        true
+    }
+
     /// Up to `count` older items, newest first. `boundary` is either a
     /// checkpoint with more results or the oldest stored item's ID.
     fn older(

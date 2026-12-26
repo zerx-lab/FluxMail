@@ -96,6 +96,22 @@ pub(super) fn possible(line: &str) -> bool {
             .is_some_and(|re| re.find_iter(line).any(|token| fits(token.as_str())))
 }
 
+/// Whether `code` is as likely a year (`2026`) or a name that ends in a number
+/// (`Auth0`, `Office365`): mail about signing in is full of both. Letters all
+/// in capitals are no name: codes are written so.
+pub(super) fn is_year_or_name(code: &str) -> bool {
+    let year = code.len() == 4
+        && code
+            .parse::<u16>()
+            .is_ok_and(|number| (1900..=2199).contains(&number));
+    let word = code.trim_end_matches(|c: char| c.is_ascii_digit());
+    let name = word.len() >= 3
+        && word.len() < code.len()
+        && word.bytes().all(|b| b.is_ascii_alphabetic())
+        && word.bytes().any(|b| b.is_ascii_lowercase());
+    year || name
+}
+
 pub(super) fn scan(line: &str, mut visit: impl FnMut(&str, &str, &str)) {
     let Some(re) = TOKEN.as_ref() else { return };
     for token in re.find_iter(line) {

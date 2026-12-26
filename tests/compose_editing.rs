@@ -1,0 +1,388 @@
+#![cfg(test)]
+
+use std::{
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use fluxmail_engine::{Envelope, MailboxRecord, NewMessage, NewOutbox, OutboxPhase, Storage};
+use fluxmail_proto::{
+    AccountId, ComposeId, Correspondent, EmailAddress, Failure, FailureKind, GmailSettings,
+    IdentityFields, IdentityId, MailboxRole, NewAccount, OutboxKind, OutboxState, ServerSettings,
+    SignaturePosition,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_app_fluxmail::test_root;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os, TimeZone},
+    prelude::px,
+};
+use nsh_engine::{Clock, EngineConfig};
+use nsh_testing::Headless;
+use tempfile::tempdir;
+
+const GONE: Duration = Duration::from_secs(5);
+const SEND: &str = "role:button[Send]";
+const SEND_LATER: &str = "role:button[Send later…]";
+const UNDO: &str = "role:button[Undo]";
+const SUBJECT: &str = "label:Subject";
+const TO: &str = "label:To";
+const BODY: &str = "label:Message";
+
+fn storage(path: &Path) -> SqliteStorage {
+    SqliteStorage::open(&path.join("fluxmail.sqlite")).unwrap()
+}
+
+fn seed(path: &Path) -> AccountId {
+    let mut db = storage(path);
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+            display_name: "Ada".to_owned(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    for (remote, role) in [
+        ("INBOX", MailboxRole::Inbox),
+        ("Drafts", MailboxRole::Drafts),
+    ] {
+        let mailbox = db
+            .insert_mailbox(
+                account.id,
+                &MailboxRecord {
+                    remote: remote.to_owned(),
+                    path: vec![remote.to_owned()],
+                    role,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap();
+        if role == MailboxRole::Drafts {
+            db.insert_messages(
+                mailbox.mailbox.id,
+                vec![NewMessage {
+                    uid: 1,
+                    subject: "Plans".to_owned(),
+                    date: 1_800_000_000,
+                    from: Some(person("ada@example.org")),
+                    raw: Some(
+                        b"From: ada@example.org\r\nTo: grace@example.org\r\n\
+Bcc: eve@example.org\r\nSubject: Plans\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+First words."
+                            .to_vec(),
+                    ),
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap();
+        }
+    }
+    account.id
+}
+
+fn person(address: &str) -> Correspondent {
+    Correspondent {
+        address: address.to_owned(),
+        name: None,
+    }
+}
+
+fn start(path: &Path) -> Headless {
+    let mut cfg = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: Clock::manual(UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
+        ..EngineConfig::new(test_root())
+    };
+    cfg.data_dir = Some(path.to_owned());
+    cfg.environment.os = Os::MacOs;
+    cfg.environment.idiom = Idiom::Desktop;
+    cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
+    app
+}
+
+/// Writes a message with a blind recipient and a file, and sends it.
+fn send_with_everything(app: &mut Headless, dir: &Path) {
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, b"note").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("Attach").unwrap();
+    app.wait_for("notes.txt").unwrap();
+    app.press("role:button[Bcc]").unwrap();
+    app.type_text("label:Bcc", "eve@example.org,").unwrap();
+    app.type_text(TO, "grace@example.org,").unwrap();
+    app.type_text(SUBJECT, "Night shift").unwrap();
+    app.type_text(BODY, "Check the telescope.").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+}
+
+#[test]
+fn a_saved_draft_is_edited_and_sent_in_its_place() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Plans").unwrap();
+    app.press("Plans").unwrap();
+    app.wait_for("role:button[Edit draft]").unwrap();
+    app.press("role:button[Edit draft]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    assert_eq!(app.screen().input_text(SUBJECT).unwrap(), Some("Plans"));
+    app.type_text(BODY, "More words.").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+
+    let db = storage(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    let entry = outbox.first().unwrap();
+    assert!(entry.replaces.is_some(), "the draft would stay behind");
+    let mut recipients = entry.envelope.recipients.clone();
+    recipients.sort();
+    assert_eq!(recipients, ["eve@example.org", "grace@example.org"]);
+    let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let body = parsed.body_text(0).unwrap();
+    assert!(body.contains("First words.") && body.contains("More words."));
+}
+
+fn identity(address: &str, signature: &str, is_default: bool) -> IdentityFields {
+    IdentityFields {
+        name: String::new(),
+        address: EmailAddress::parse(address).unwrap(),
+        reply_to: None,
+        signature: signature.to_owned(),
+        signature_html: None,
+        is_default,
+        signature_position: SignaturePosition::Above,
+    }
+}
+
+#[test]
+fn changing_the_sender_of_a_saved_forward_changes_its_signature() {
+    let dir = tempdir().unwrap();
+    let account = seed(dir.path());
+    {
+        let mut db = storage(dir.path());
+        let own = identity("ada@example.org", "Private corner", true);
+        db.update_identity(IdentityId::new(1), &own)
+            .unwrap()
+            .unwrap();
+        let work = identity("work@example.org", "Work desk", false);
+        db.insert_identity(account, &work).unwrap();
+        let drafts = db
+            .mailboxes(Some(account))
+            .unwrap()
+            .into_iter()
+            .find(|mailbox| mailbox.mailbox.role == MailboxRole::Drafts)
+            .unwrap();
+        db.insert_messages(
+            drafts.mailbox.id,
+            vec![NewMessage {
+                uid: 2,
+                subject: "Fwd: Rota".to_owned(),
+                date: 1_800_000_100,
+                from: Some(person("ada@example.org")),
+                raw: Some(
+                    b"From: ada@example.org\r\nTo: grace@example.org\r\nSubject: Fwd: Rota\r\n\
+MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Please read</p><p><br></p><p>-- <br>Private corner</p>\
+<div>---------- Forwarded message ----------</div><div>From: eve@example.org<br></div><br>\
+<p>The night rota</p>"
+                        .to_vec(),
+                ),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap();
+    }
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Fwd: Rota").unwrap();
+    app.press("Fwd: Rota").unwrap();
+    app.wait_for("role:button[Edit draft]").unwrap();
+    app.press("role:button[Edit draft]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.press("label:Choose sending account").unwrap();
+    app.press("work@example.org").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+
+    let db = storage(dir.path());
+    let id = db.outbox(None).unwrap().first().unwrap().item.id;
+    let raw = db.outbox_raw(id).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    for body in [parsed.body_text(0).unwrap(), parsed.body_html(0).unwrap()] {
+        assert_eq!(body.matches("Work desk").count(), 1, "{body}");
+        assert!(!body.contains("Private corner"), "{body}");
+        assert!(body.contains("The night rota"), "{body}");
+    }
+}
+
+/// Leaves a message to a mistyped address failed in the outbox.
+fn fail_outgoing(path: &Path, account: AccountId, phase: OutboxPhase, failure: Failure) {
+    let mut db = storage(path);
+    let entry = db
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(1),
+            account,
+            kind: OutboxKind::Send,
+            raw: b"From: ada@example.org\r\nTo: grcae@example.org\r\nSubject: Night shift\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\nCheck the telescope."
+                .to_vec(),
+            envelope: Envelope::new("ada@example.org", vec!["grcae@example.org".to_owned()]),
+            subject: "Night shift".to_owned(),
+            to: vec![person("grcae@example.org")],
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 1_800_000_000,
+            phase,
+            schedule: None,
+        })
+        .unwrap();
+    db.set_outbox_state(entry.item.id, &OutboxState::Failed(failure))
+        .unwrap();
+}
+
+#[test]
+fn a_message_that_may_have_been_sent_says_so_and_is_not_opened_again() {
+    let dir = tempdir().unwrap();
+    let account = seed(dir.path());
+    fail_outgoing(
+        dir.path(),
+        account,
+        OutboxPhase::Submitting,
+        Failure::new(FailureKind::Unconfirmed, "the connection was lost"),
+    );
+    let mut app = start(dir.path());
+    // The account that cannot sign in has an error of its own.
+    let notice = "role:button[Dismiss notification]";
+    loop {
+        app.wait_for(notice).unwrap();
+        if app.screen().shows(
+            "The server didn’t confirm this message, so it may already have been sent. Sending it again could deliver it twice.",
+        ) {
+            break;
+        }
+        app.press(notice).unwrap();
+    }
+    assert!(!app.screen().shows("That address is already added."));
+
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("role:button[Edit]").unwrap();
+    app.press("role:button[Edit]").unwrap();
+
+    assert!(!app.screen().matches(SEND_LATER).unwrap());
+    assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
+}
+
+#[test]
+fn a_message_the_server_refused_shows_the_servers_reason() {
+    let dir = tempdir().unwrap();
+    let account = seed(dir.path());
+    fail_outgoing(
+        dir.path(),
+        account,
+        OutboxPhase::Ready,
+        Failure::new(FailureKind::Conflict, "554 message rejected"),
+    );
+    let mut app = start(dir.path());
+    // The account that cannot sign in has an error of its own.
+    let notice = "role:button[Dismiss notification]";
+    loop {
+        app.wait_for(notice).unwrap();
+        assert!(!app.screen().shows("That address is already added."));
+        if app.screen().shows("554 message rejected.") {
+            break;
+        }
+        app.press(notice).unwrap();
+    }
+}
+
+#[test]
+fn a_refused_message_is_corrected_from_the_outbox() {
+    let dir = tempdir().unwrap();
+    let account = seed(dir.path());
+    fail_outgoing(
+        dir.path(),
+        account,
+        OutboxPhase::Ready,
+        Failure::new(FailureKind::InvalidInput, "no such user"),
+    );
+    let mut app = start(dir.path());
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("role:button[Edit]").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.wait_for("Check the telescope.").unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+
+    app.press("role:button[Remove grcae@example.org]").unwrap();
+    app.type_text(TO, "grace@example.org,").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+
+    let outbox = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    let entry = outbox.first().unwrap();
+    assert_eq!(entry.item.subject, "Night shift");
+    assert_eq!(entry.envelope.recipients, ["grace@example.org"]);
+}
+
+#[test]
+fn undo_brings_a_sent_message_back_whole() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    send_with_everything(&mut app, dir.path());
+    assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
+
+    app.wait_for(UNDO).unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Night shift")
+    );
+    for part in [
+        "grace@example.org",
+        "eve@example.org",
+        "Check the telescope.",
+        "notes.txt",
+    ] {
+        app.wait_for(part).unwrap();
+    }
+}
+
+#[test]
+fn undo_that_comes_too_late_says_so_and_opens_nothing() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    // The seeded account cannot sign in: that error is already waiting.
+    app.wait_for("Couldn’t sync mail").unwrap();
+    send_with_everything(&mut app, dir.path());
+    app.wait_for(UNDO).unwrap();
+    // The message went out meanwhile.
+    {
+        let mut db = storage(dir.path());
+        let id = db.outbox(None).unwrap().first().unwrap().item.id;
+        assert!(db.delete_outbox(id).unwrap());
+    }
+
+    app.press(UNDO).unwrap();
+    app.wait_for("Couldn’t undo sending").unwrap();
+    assert!(!app.screen().matches(SEND_LATER).unwrap());
+}

@@ -8,6 +8,8 @@ use nsh_core::prelude::*;
 use super::{EditorScope, RuleSupport, match_picker};
 use crate::{
     i18n::tr,
+    nav::folder_sort_rank,
+    pages::settings::data::folder_label,
     ui::{self, Variant},
 };
 
@@ -105,8 +107,8 @@ impl From<&RuleAction> for Kind {
     }
 }
 
-pub(in crate::pages::settings::rules) fn action_label(action: &RuleAction) -> SharedString {
-    SharedString::from(nsh_core::t!(Kind::from(action).key()))
+pub(in crate::pages::settings::rules) fn action_label(action: &RuleAction) -> String {
+    nsh_core::t!(Kind::from(action).key())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -268,14 +270,16 @@ pub(super) fn row(
                 Kind::Reject | Kind::Ereject => {
                     body.child(ui::text_field("rules.reason", line.primary))
                 }
-                Kind::Keyword => body.child(ui::text_field("rules.keyword_name", line.primary)),
+                Kind::Keyword => {
+                    body.child(ui::text_field("rules.keyword_name", line.primary).code())
+                }
                 Kind::Read | Kind::Flag | Kind::Delete | Kind::Discard => body,
                 Kind::Notify => body
                     .child(ui::text_field("rules.address", line.primary).email())
                     .child(ui::text_field("rules.notify_message", line.secondary).optional()),
                 Kind::AddHeader => body
-                    .child(ui::text_field("rules.header_name", line.primary))
-                    .child(ui::text_field("rules.value", line.secondary))
+                    .child(ui::text_field("rules.header_name", line.primary).code())
+                    .child(ui::text_field("rules.value", line.secondary).code())
                     .child(ui::switch_row(
                         "rules.header_last",
                         None,
@@ -283,7 +287,7 @@ pub(super) fn row(
                         move |next| line.flag.set(next),
                     )),
                 Kind::DeleteHeader => body
-                    .child(ui::text_field("rules.header_name", line.primary))
+                    .child(ui::text_field("rules.header_name", line.primary).code())
                     .child(ui::switch_row(
                         "rules.only_matching",
                         None,
@@ -302,7 +306,7 @@ pub(super) fn row(
                                     MatchKind::Regex,
                                 ],
                             ))
-                            .child(ui::text_field("rules.value", line.secondary))
+                            .child(ui::text_field("rules.value", line.secondary).code())
                     })),
             }
         }))
@@ -332,12 +336,16 @@ fn folder_picker(
         .gap_1()
         .child(ui::caption(tr("rules.folder")))
         .child(dynamic(move || {
-            let folders = scope
-                .store
-                .mailboxes()
-                .into_iter()
-                .filter(|m| filing_folder(m, scope, host, kind))
-                .map(|m| (m.id, SharedString::from(m.path.join(" / "))))
+            let mut folders = scope.store.mailboxes();
+            folders.retain(|folder| filing_folder(folder, scope, host, kind));
+            folders.sort_unstable_by(|a, b| {
+                folder_sort_rank(a)
+                    .cmp(&folder_sort_rank(b))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let folders = folders
+                .iter()
+                .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
                 .collect::<Vec<_>>();
             if folders.is_empty() {
                 return ui::note(tr("rules.no_folders")).into_element();

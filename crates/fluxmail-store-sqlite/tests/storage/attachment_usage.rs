@@ -76,6 +76,198 @@ fn pin_survives_eviction_and_restart_until_explicit_release() {
     assert_eq!(recent(&db).total, 1);
 }
 
+fn retained(db: &SqliteStorage) -> Vec<PartId> {
+    let results = db.attachment_results(&Default::default(), 0, 50).unwrap();
+    results
+        .groups
+        .into_iter()
+        .flat_map(|group| group.retained)
+        .collect()
+}
+
+#[test]
+fn a_new_listing_keeps_what_belongs_to_the_files_it_still_has() {
+    let (mut db, account, inbox) = with_inbox();
+    let summary = db
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added
+        .remove(0);
+    let file = catalog_file();
+    let image = fluxmail_proto::Attachment {
+        part: PartId("1.3".into()),
+        name: Some("logo.png".into()),
+        mime_type: "image/png".into(),
+        ..catalog_file()
+    };
+    db.index_attachments(
+        summary.id,
+        None,
+        listing(&[image.clone(), file.clone()], false),
+    )
+    .unwrap();
+    let generation = db.attachment_generation(summary.id).unwrap().unwrap();
+    let sources = [&image, &file].map(|file| AttachmentRef {
+        message: summary.id,
+        generation,
+        part: file.part.clone(),
+    });
+    for source in &sources {
+        assert!(db.retain_attachment(source, Some(b"bytes")).unwrap());
+        used(&mut db, source);
+    }
+    let id = db
+        .enqueue_outbox(queued(account.id, 1, "resend", 0))
+        .unwrap()
+        .item
+        .id;
+    db.track_attachment_send(id, &sources).unwrap();
+
+    // Reading the text shows that it displays the image itself.
+    db.set_message_body(summary.id, b"mime".to_vec(), String::new())
+        .unwrap();
+    db.index_attachments(
+        summary.id,
+        None,
+        listing(std::slice::from_ref(&file), false),
+    )
+    .unwrap();
+
+    assert_ne!(
+        db.attachment_generation(summary.id).unwrap(),
+        Some(generation)
+    );
+    assert_eq!(retained(&db), std::slice::from_ref(&file.part));
+    assert_eq!(
+        db.message_part(summary.id, &file.part).unwrap().unwrap(),
+        b"bytes"
+    );
+    assert!(!db.part_cached(summary.id, &image.part).unwrap());
+    assert_eq!(recent(&db).total, 1);
+    db.clear_attachment_history(None, 0).unwrap();
+    assert!(db.finish_attachment_send(id).unwrap());
+    assert_eq!(recent(&db).total, 1);
+}
+
+#[test]
+fn the_copy_that_stays_gets_the_files_kept_of_the_one_that_goes() {
+    for (name, listed, kept) in [
+        ("note.txt", false, 1),
+        ("note.txt", true, 1),
+        // The same number of another file is not the file that was kept.
+        ("other.txt", false, 0),
+        ("other.txt", true, 0),
+    ] {
+        let (mut db, account, inbox) = with_inbox();
+        let archive = add_mailbox(&mut db, account.id, "Archive", MailboxRole::Archive);
+        let mut add = |folder| {
+            db.insert_messages(folder, vec![message(1, 10)])
+                .unwrap()
+                .added
+                .remove(0)
+        };
+        let (moved, holder) = (add(inbox), add(archive));
+        let source = publish(&mut db, &moved);
+        assert!(db.retain_attachment(&source, Some(b"bytes")).unwrap());
+        used(&mut db, &source);
+        let id = db
+            .enqueue_outbox(queued(account.id, 1, "resend", 0))
+            .unwrap()
+            .item
+            .id;
+        db.track_attachment_send(id, &[source]).unwrap();
+        let file = fluxmail_proto::Attachment {
+            name: Some(name.into()),
+            ..catalog_file()
+        };
+        let list = |db: &mut SqliteStorage| {
+            db.index_attachments(holder.id, None, listing(std::slice::from_ref(&file), false))
+                .unwrap();
+        };
+        if listed {
+            list(&mut db);
+        }
+        let done = db
+            .relocate_messages(&[Relocation {
+                id: moved.id,
+                mailbox: archive,
+                uid: Some(1),
+                remote_id: None,
+            }])
+            .unwrap();
+        assert_eq!(done.dropped, [moved.id]);
+        if !listed {
+            list(&mut db);
+        }
+        let case = format!("{name}, listed before: {listed}");
+        assert_eq!(retained(&db).len(), kept, "{case}");
+        assert_eq!(recent(&db).total, u32::try_from(kept).unwrap(), "{case}");
+        db.prune_parts(0).unwrap();
+        assert_eq!(
+            db.message_part(holder.id, &file.part).unwrap(),
+            (kept == 1).then(|| b"bytes".to_vec()),
+            "{case}"
+        );
+        assert_eq!(db.finish_attachment_send(id).unwrap(), kept == 1, "{case}");
+    }
+}
+
+#[test]
+fn a_file_of_mail_in_the_trash_can_be_let_go_but_not_kept() {
+    let (mut db, account, inbox) = with_inbox();
+    let trash = add_mailbox(&mut db, account.id, "Trash", MailboxRole::Trash);
+    let summary = db
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added
+        .remove(0);
+    let source = publish(&mut db, &summary);
+    assert!(db.retain_attachment(&source, Some(b"bytes")).unwrap());
+    db.relocate_messages(&[Relocation {
+        id: summary.id,
+        mailbox: trash,
+        uid: Some(1),
+        remote_id: None,
+    }])
+    .unwrap();
+    assert!(!db.attachment_member(&source).unwrap());
+    db.prune_parts(0).unwrap();
+    assert!(db.part_cached(summary.id, &source.part).unwrap());
+
+    assert!(!db.retain_attachment(&source, Some(b"bytes")).unwrap());
+    let earlier = AttachmentRef {
+        generation: source.generation - 1,
+        ..source.clone()
+    };
+    assert!(!db.retain_attachment(&earlier, None).unwrap());
+    assert!(db.retain_attachment(&source, None).unwrap());
+    db.prune_parts(0).unwrap();
+    assert!(!db.part_cached(summary.id, &source.part).unwrap());
+}
+
+#[test]
+fn a_use_changes_only_the_list_of_recent_files() {
+    let (mut db, _, inbox) = with_inbox();
+    let summary = db
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added
+        .remove(0);
+    let source = publish(&mut db, &summary);
+    let all = |db: &SqliteStorage| {
+        db.attachment_results(&Default::default(), 0, 1)
+            .unwrap()
+            .revision
+    };
+    let (every, used_before) = (all(&db), recent(&db).revision);
+    used(&mut db, &source);
+    let used_once = recent(&db).revision;
+    assert!(used_once > used_before);
+    db.clear_attachment_history(None, 0).unwrap();
+    assert!(recent(&db).revision > used_once);
+    assert_eq!(all(&db), every);
+}
+
 #[test]
 fn failed_pin_is_atomic_and_unpublished_invisible_or_unknown_parts_are_refused() {
     let dir = tempfile::tempdir().unwrap();

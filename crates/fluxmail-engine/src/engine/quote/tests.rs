@@ -128,6 +128,39 @@ Cc: eve@example.net\r\nSubject: Plans\r\n\r\nBody\r\n",
 }
 
 #[test]
+fn a_follow_up_to_the_account_s_own_message_keeps_the_address_that_sent_it() {
+    let (rig, id) =
+        start("From: shop@example.com\r\nTo: bob@example.org\r\nSubject: Order\r\n\r\nBody\r\n");
+    rig.engine
+        .execute(Command::AddIdentity {
+            account: rig.account,
+            fields: IdentityFields {
+                name: "Shop".to_owned(),
+                address: EmailAddress::parse("shop@example.com").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: SignaturePosition::Above,
+            },
+        })
+        .unwrap();
+    let Response::Identities(identities) = rig.engine.query(Query::Identities).unwrap() else {
+        panic!("not identities");
+    };
+    let shop = identities
+        .iter()
+        .find(|identity| identity.address.as_str() == "shop@example.com")
+        .unwrap();
+
+    for kind in [QuoteKind::Reply, QuoteKind::ReplyAll] {
+        let draft = quote(&rig, id, kind);
+        assert_eq!(draft.identity, Some(shop.id));
+        assert_eq!(addresses(&draft.to), ["bob@example.org"]);
+    }
+}
+
+#[test]
 fn a_reply_to_a_web_form_s_message_goes_to_the_visitor() {
     let (rig, id) = start(
         "From: ada@example.com\r\nReply-To: visitor@example.net\r\nTo: ada@example.com\r\n\
@@ -154,6 +187,106 @@ fn a_forwarded_attachment_stays_one_though_it_has_a_content_id() {
     };
     assert_eq!(file.name, "notes.txt");
     assert_eq!(file.content_id, None);
+}
+
+#[test]
+fn an_inline_forward_carries_the_calendar_the_reader_shows_as_an_event() {
+    let (rig, id) = start(
+        "From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Planning\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nPlanning\r\n\
+--b\r\nContent-Type: text/html\r\n\r\n<p>Planning</p>\r\n\
+--b\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:1@example.org\r\n\
+DTSTART:20261210T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n",
+    );
+    let Response::MessageBody(body) = rig.engine.query(Query::MessageBody { id }).unwrap() else {
+        panic!("not a body");
+    };
+    assert!(body.invitation.is_some());
+    assert!(body.attachments.is_empty());
+
+    let draft = quote(&rig, id, QuoteKind::ForwardInline);
+
+    let [file] = draft.attachments.as_slice() else {
+        panic!("{:?}", draft.attachments);
+    };
+    assert_eq!(file.name, "invite.ics");
+    assert_eq!(file.mime_type, "text/calendar");
+    let AttachmentContent::Part { message, part } = &file.content else {
+        panic!("{:?}", file.content);
+    };
+    let Response::Attachment(bytes) = rig
+        .engine
+        .query(Query::Attachment {
+            message: *message,
+            part: part.clone(),
+            range: None,
+        })
+        .unwrap()
+    else {
+        panic!("not an attachment");
+    };
+    assert!(bytes.0.starts_with(b"BEGIN:VCALENDAR"));
+
+    // An answer does not send the event back.
+    let reply = quote(&rig, id, QuoteKind::Reply);
+    assert!(reply.attachments.is_empty());
+}
+
+#[test]
+fn an_inline_forward_carries_an_invitation_that_is_attached_too_only_once() {
+    const EVENT: &str = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+UID:1@example.org\r\nDTSTART:20261210T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    for kind in ["application/ics", "text/calendar"] {
+        let (rig, id) = start(&format!(
+            "From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Planning\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nPlanning\r\n\
+--b\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n{EVENT}--b--\r\n\
+--m\r\nContent-Type: {kind}; name=\"event.ics\"\r\n\
+Content-Disposition: attachment; filename=\"event.ics\"\r\n\r\n{EVENT}--m--\r\n"
+        ));
+
+        let draft = quote(&rig, id, QuoteKind::ForwardInline);
+
+        let [file] = draft.attachments.as_slice() else {
+            panic!("{kind}: {:?}", draft.attachments);
+        };
+        assert_eq!(file.name, "event.ics");
+        assert_eq!(file.mime_type, kind);
+    }
+}
+
+#[test]
+fn an_inline_forward_carries_an_invitation_beside_an_attached_calendar_of_another_event() {
+    let event = |uid: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+UID:{uid}\r\nDTSTART:20261210T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let (rig, id) = start(&format!(
+        "From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Planning\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nPlanning\r\n\
+--b\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n{}--b--\r\n\
+--m\r\nContent-Type: text/calendar; name=\"event.ics\"\r\n\
+Content-Disposition: attachment; filename=\"event.ics\"\r\n\r\n{}--m--\r\n",
+        event("1@example.org"),
+        event("2@example.org"),
+    ));
+
+    let draft = quote(&rig, id, QuoteKind::ForwardInline);
+
+    let names: Vec<&str> = draft
+        .attachments
+        .iter()
+        .map(|file| file.name.as_str())
+        .collect();
+    assert_eq!(names, ["event.ics", "invite.ics"]);
 }
 
 #[test]

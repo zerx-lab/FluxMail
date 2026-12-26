@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use fluxmail_proto::{AccountId, Contact, ContactFields, ContactSource};
+use fluxmail_proto::{AccountId, Contact, ContactFields, ContactId, ContactSource};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -16,19 +16,37 @@ mod photo;
 
 const EDITOR_WIDTH: Points = px(560.0);
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct EditContact {
     pub existing: Option<Contact>,
     pub fields: ContactFields,
     pub account: Option<AccountId>,
+    /// The group a new contact joins; a synced one is of `account`.
+    pub group: Option<ContactId>,
+    /// Started from the contacts, which show the saved contact.
+    pub in_book: bool,
 }
 
-pub(super) fn editor(draft: Signal<Option<EditContact>>) -> impl IntoElement {
+impl EditContact {
+    /// The group the contact joins when it is saved to the book of
+    /// `account`: a synced group takes only contacts of its own account.
+    fn group_in(&self, account: Option<AccountId>) -> Option<ContactId> {
+        self.group
+            .filter(|_| self.account.is_none() || self.account == account)
+    }
+}
+
+/// `on_saved` hears where a contact started from the contacts was saved: its
+/// account and the group it joined.
+pub(super) fn editor(
+    draft: Signal<Option<EditContact>>,
+    on_saved: impl Fn(Option<AccountId>, Option<ContactId>) + Copy + 'static,
+) -> impl IntoElement {
     let store = use_store();
     dynamic(move || {
         draft
             .get()
-            .map(|shown| untracked(|| session(store, draft, Rc::new(shown))))
+            .map(|shown| untracked(|| session(store, draft, Rc::new(shown), on_saved)))
     })
 }
 
@@ -68,6 +86,7 @@ fn session(
     store: Store,
     draft: Signal<Option<EditContact>>,
     shown: Rc<EditContact>,
+    on_saved: impl Fn(Option<AccountId>, Option<ContactId>) + Copy + 'static,
 ) -> impl IntoElement {
     let owner = Owner::current();
     let existing_book = shown.existing.as_ref().filter(|contact| !contact.collected);
@@ -179,29 +198,24 @@ fn session(
                 work.set(Work::Saving);
             });
             store.run_operation(async move {
-                let result = check_save(store, shown.existing.as_ref(), &fields, account).await;
-                if !owner.is_live()
-                    || !draft.with_untracked(|current| current.as_ref() == Some(shown.as_ref()))
-                {
-                    return;
-                }
-                if let Err(issue) = result {
-                    batch(|| {
+                match save(store, &shown, fields, account).await {
+                    Ok(true) => {
+                        if shown.in_book && owner.is_live() {
+                            on_saved(account, shown.group_in(account));
+                        }
+                        dismiss();
+                    }
+                    Ok(false) => {
+                        work.try_set(Work::Idle);
+                    }
+                    Err(issue) if owner.is_live() => batch(|| {
                         work.set(Work::Idle);
                         feedback.set(Some(issue));
-                    });
-                    return;
-                }
-                match store
-                    .save_contact(shown.existing.clone(), fields, account)
-                    .await
-                {
-                    Ok(()) => dismiss(),
-                    Err(message) if owner.is_live() => batch(|| {
-                        work.set(Work::Idle);
-                        feedback.set(Some(Feedback::Save(message)));
                     }),
-                    Err(message) => store.report("contact_editor.save_notification", message),
+                    Err(Feedback::Save(message)) => {
+                        store.report("contact_editor.save_notification", message);
+                    }
+                    Err(_) => {}
                 }
             });
         }
@@ -384,6 +398,150 @@ fn destination_picker(
         ))
 }
 
+/// Saves the edited contact. A card that changed since the form opened keeps
+/// what changed there and what was edited here; the person decides only about
+/// a field both sides changed, or a card that is gone. `false`: they went
+/// back to the form.
+async fn save(
+    store: Store,
+    shown: &EditContact,
+    mut fields: ContactFields,
+    account: Option<AccountId>,
+) -> Result<bool, Feedback> {
+    let mut existing = shown.existing.clone();
+    loop {
+        let result = match check_save(store, existing.as_ref(), &fields, account).await {
+            Ok(()) => store
+                .save_contact(
+                    existing.clone(),
+                    fields.clone(),
+                    account,
+                    shown.group_in(account),
+                )
+                .await
+                .map_err(Feedback::Save),
+            Err(issue) => Err(issue),
+        };
+        let Some(original) = existing.as_ref() else {
+            return result.map(|()| true);
+        };
+        if result != Err(Feedback::Save(Message::Label("book.changed"))) {
+            return result.map(|()| true);
+        }
+        match store.contact(original.id).await {
+            Ok(current) if same_card(&current, original) => return result.map(|()| true),
+            Ok(current) => {
+                let (mut merged, clashes) = merge(&original.fields, &fields, &current.fields, true);
+                if !clashes.is_empty() {
+                    let names = clashes
+                        .iter()
+                        .map(|key| nsh_core::t!(*key))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    match ui::choose_version(
+                        nsh_core::t!("contact_editor.clash_title"),
+                        nsh_core::t!("contact_editor.clash_hint", fields = names),
+                        "contact_editor.clash_mine",
+                        "contact_editor.clash_theirs",
+                    )
+                    .await
+                    .map_err(Feedback::Save)?
+                    {
+                        Some(true) => {}
+                        Some(false) => {
+                            (merged, _) = merge(&original.fields, &fields, &current.fields, false);
+                        }
+                        None => return Ok(false),
+                    }
+                }
+                fields = merged;
+                // A collected address saved meanwhile to another book stays
+                // there; this one still goes where the person chose.
+                let here = current.collected
+                    || !original.collected
+                    || current.source.as_ref().map(|source| source.account) == account;
+                existing = here.then_some(current);
+            }
+            Err(Message::NotFound) => {
+                if !ui::confirm_text(
+                    nsh_core::t!("contact_editor.gone_title"),
+                    nsh_core::t!("contact_editor.gone_hint"),
+                    "contact_editor.gone_save",
+                )
+                .await
+                .map_err(Feedback::Save)?
+                {
+                    return Ok(false);
+                }
+                existing = None;
+            }
+            Err(error) => return Err(Feedback::Save(error)),
+        }
+    }
+}
+
+/// `theirs` with the fields changed in `mine` since `base`, and the names of
+/// the fields both changed differently, which go to `mine` if `mine_wins`.
+fn merge(
+    base: &ContactFields,
+    mine: &ContactFields,
+    theirs: &ContactFields,
+    mine_wins: bool,
+) -> (ContactFields, Vec<&'static str>) {
+    let mut merged = theirs.clone();
+    let mut clashes = Vec::new();
+    // Whether the edited value of a field goes into the card.
+    let mut edited = |label, changed: bool, same: bool, held: bool| {
+        if !changed || same {
+            return false;
+        }
+        if held {
+            return true;
+        }
+        clashes.push(label);
+        mine_wins
+    };
+    // The parts of a name go together: the engine derives them from it.
+    let names = |fields: &ContactFields| {
+        [
+            fields.name.clone(),
+            fields.given_name.clone(),
+            fields.family_name.clone(),
+        ]
+    };
+    let (old, new, now) = (names(base), names(mine), names(theirs));
+    if edited("contact_editor.name", new != old, new == now, now == old) {
+        [merged.name, merged.given_name, merged.family_name] = new;
+    }
+    macro_rules! field {
+        ($($field:ident: $label:literal),+ $(,)?) => {$(
+            if edited(
+                $label,
+                mine.$field != base.$field,
+                mine.$field == theirs.$field,
+                theirs.$field == base.$field,
+            ) {
+                merged.$field.clone_from(&mine.$field);
+            }
+        )+};
+    }
+    field! {
+        nickname: "contact_editor.nickname",
+        organization: "contact_editor.organization",
+        title: "contact_editor.title",
+        notes: "contact_editor.notes",
+        photo: "contact_editor.photo_name",
+        birthday: "contact_editor.birthday",
+        anniversary: "contact_editor.anniversary",
+        emails: "contact_editor.emails",
+        phones: "contact_editor.phones",
+        urls: "contact_editor.websites",
+        addresses: "contact_editor.addresses",
+        categories: "contact_editor.categories",
+    }
+    (merged, clashes)
+}
+
 async fn check_save(
     store: Store,
     existing: Option<&Contact>,
@@ -459,8 +617,6 @@ fn same_card(current: &Contact, original: &Contact) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::ContactId;
-
     use super::*;
 
     fn collected() -> Contact {
@@ -492,6 +648,42 @@ mod tests {
         current.collected = true;
         current.fields.name = "Ada Lovelace".into();
         assert!(!same_card(&current, &original));
+    }
+
+    #[test]
+    fn a_merge_asks_only_about_a_field_both_sides_changed() {
+        let base = ContactFields {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            notes: "Old".into(),
+            ..ContactFields::default()
+        };
+        let mine = ContactFields {
+            notes: "Mine".into(),
+            title: "Countess".into(),
+            ..base.clone()
+        };
+        let mut theirs = ContactFields {
+            name: "Ada Lovelace".into(),
+            family_name: "Lovelace".into(),
+            title: "Countess".into(),
+            ..base.clone()
+        };
+        let (merged, clashes) = merge(&base, &mine, &theirs, true);
+        assert_eq!(clashes, Vec::<&str>::new());
+        assert_eq!(
+            merged,
+            ContactFields {
+                notes: "Mine".into(),
+                ..theirs.clone()
+            }
+        );
+
+        theirs.notes = "Theirs".into();
+        let (merged, clashes) = merge(&base, &mine, &theirs, true);
+        assert_eq!(clashes, ["contact_editor.notes"]);
+        assert_eq!(merged.notes, "Mine");
+        assert_eq!(merge(&base, &mine, &theirs, false).0, theirs);
     }
 
     #[test]

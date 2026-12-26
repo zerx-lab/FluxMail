@@ -11,8 +11,14 @@
 
 use std::{fs, net::TcpListener, path::Path, time::Duration};
 
-use fluxmail_engine::Storage;
-use fluxmail_proto::{EmailAddress, NewAccount};
+use fluxmail_crypto::Cryptography;
+use fluxmail_engine::{
+    Crypto, DkimSetup, Envelope, Generate, NewKey, NewOutbox, OutboxPhase, Storage,
+};
+use fluxmail_proto::{
+    ComposeId, CryptoScheme, DkimAlgorithm, EmailAddress, KeyOrigin, NewAccount, OpenPgpVersion,
+    OutboxKind,
+};
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Languages, Locale, Os};
 use nsh_engine::EngineConfig;
@@ -137,6 +143,30 @@ fn the_dialog_goes_back_to_the_choice_and_closes() {
     app.press("role:button[Close]").unwrap();
     app.wait_for_gone("Add an account", GONE).unwrap();
     assert!(app.screen().shows(WELCOME));
+}
+
+#[test]
+fn the_other_way_of_adding_keeps_the_address_and_name() {
+    let dir = tempdir().unwrap();
+    // From the settings: the welcome has the same choices as the dialog.
+    let mut app = settings_with(dir.path(), &[("Ada", "ada@example.org")]);
+    open_settings_form(&mut app);
+    app.type_text(ADDRESS, "grace@example.org").unwrap();
+    app.type_text(DISPLAY_NAME, "Grace").unwrap();
+
+    app.press("role:button[Back]").unwrap();
+    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    app.press(GOOGLE_WAY).unwrap();
+    app.wait_for(GOOGLE).unwrap();
+
+    assert_eq!(
+        app.screen().input_text(ADDRESS).unwrap(),
+        Some("grace@example.org")
+    );
+    assert_eq!(
+        app.screen().input_text(DISPLAY_NAME).unwrap(),
+        Some("Grace")
+    );
 }
 
 #[test]
@@ -422,16 +452,28 @@ fn removing_asks_first_and_the_last_one_leads_back_to_the_welcome() {
     let dir = tempdir().unwrap();
     let mut app = settings_with(dir.path(), &[("Grace", "grace@example.org")]);
 
-    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    // The question comes once the engine has said what would be lost.
+    app.answer_dialogs_myself();
     app.press(&remove_button("grace@example.org")).unwrap();
+    app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 1)
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
     app.wait_for(&remove_button("grace@example.org")).unwrap();
     assert!(app.screen().shows("Grace"));
 
-    app.on_dialog(|dialog| {
-        assert_eq!(dialog.title.as_deref(), Some("Remove grace@example.org?"));
-        DialogAnswer::Press("Remove".to_owned())
-    });
     app.press(&remove_button("grace@example.org")).unwrap();
+    app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 2)
+        .unwrap();
+    let dialog = app.pending_dialog().unwrap();
+    assert_eq!(dialog.title.as_deref(), Some("Remove grace@example.org?"));
+    // Nothing waits, so nothing is said to be lost.
+    assert_eq!(
+        dialog.message.as_deref(),
+        Some("The account and its mail are removed from this device. Mail on the server stays.")
+    );
+    app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))
+        .unwrap();
     app.wait_for(EMPTY).unwrap();
     assert_eq!(app.screen().count(ANY_REMOVE).unwrap(), 0);
     assert_eq!(app.screen().dialogs().len(), 2);
@@ -444,6 +486,130 @@ fn removing_asks_first_and_the_last_one_leads_back_to_the_welcome() {
     app.back().unwrap();
     app.wait_for(WELCOME).unwrap();
     app.wait_for_gone(ACCOUNTS_ROW, GONE).unwrap();
+}
+
+#[test]
+fn removing_names_the_unsent_mail_and_private_keys_lost_with_the_account() {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let (account, _) = storage
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Grace".to_owned(),
+                address: EmailAddress::parse("grace@example.org").unwrap(),
+            })
+            .unwrap();
+        storage
+            .enqueue_outbox(NewOutbox {
+                compose: ComposeId(1),
+                account: account.id,
+                kind: OutboxKind::Send,
+                raw: b"Subject: Plans\r\n\r\nbody".to_vec(),
+                envelope: Envelope::new("grace@example.org", vec!["bob@example.org".to_owned()]),
+                subject: "Plans".to_owned(),
+                to: Vec::new(),
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 1_800_000_000,
+                phase: OutboxPhase::Ready,
+                schedule: None,
+            })
+            .unwrap();
+        let key = Cryptography::default()
+            .generate(&Generate {
+                scheme: CryptoScheme::OpenPgp,
+                name: "",
+                address: "grace@example.org",
+                algorithm: None,
+                expires_in_days: None,
+                version: OpenPgpVersion::V4,
+            })
+            .unwrap();
+        storage
+            .put_key(NewKey {
+                scheme: key.scheme,
+                fingerprint: key.fingerprint,
+                addresses: key.addresses,
+                names: key.names,
+                secret: true,
+                account: Some(account.id),
+                created: key.created,
+                expires: key.expires,
+                origin: KeyOrigin::Generated,
+                protected: false,
+                pending: false,
+                revoked: false,
+                public: key.public,
+            })
+            .unwrap();
+    }
+    let mut app = settings_with(dir.path(), &[]);
+    app.wait_for(&remove_button("grace@example.org")).unwrap();
+
+    app.answer_dialogs_myself();
+    app.press(&remove_button("grace@example.org")).unwrap();
+    app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 1)
+        .unwrap();
+
+    let message = app.pending_dialog().unwrap().message.clone().unwrap();
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    for part in [
+        "Mail on the server stays.",
+        "1 message or draft hasn’t reached the server yet and will be lost.",
+        "The private keys added for this account will be deleted.",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("Folders kept only on this device"));
+    assert!(!message.contains("DKIM"));
+}
+
+#[test]
+fn removing_names_the_signing_keys_of_that_account_alone() {
+    const LOST: &str = "This account’s DKIM signing keys will be deleted from this device";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let [grace, _] = ["grace@example.org", "ada@example.org"].map(|address| {
+            storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: String::new(),
+                    address: EmailAddress::parse(address).unwrap(),
+                })
+                .unwrap()
+        });
+        let (_, identity) = grace;
+        storage
+            .put_dkim_setup(&DkimSetup {
+                identity: identity.id,
+                domain: "example.org".to_owned(),
+                selector: "mail".to_owned(),
+                algorithm: DkimAlgorithm::Ed25519,
+                record: "v=DKIM1; k=ed25519; p=AAAA".to_owned(),
+            })
+            .unwrap();
+    }
+    let mut app = settings_with(dir.path(), &[]);
+    app.answer_dialogs_myself();
+    for (asked, (address, signs)) in [("grace@example.org", true), ("ada@example.org", false)]
+        .into_iter()
+        .enumerate()
+    {
+        app.wait_for(&remove_button(address)).unwrap();
+        app.press(&remove_button(address)).unwrap();
+        app.wait_until("the question", GONE, move |screen| {
+            screen.dialogs().len() > asked
+        })
+        .unwrap();
+        let message = app.pending_dialog().unwrap().message.clone().unwrap();
+        app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+            .unwrap();
+        assert_eq!(message.contains(LOST), signs, "{address}: {message}");
+        assert!(!message.contains("private keys"), "{message}");
+    }
 }
 
 #[test]

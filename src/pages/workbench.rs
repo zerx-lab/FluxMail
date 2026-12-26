@@ -3,7 +3,8 @@
 //! search button. The slim activity rail down the start edge holds
 //! mail, contacts and attachments, every account's mail and each account's own
 //! (folded past a few), a light/dark theme toggle pill, appearance shortcut
-//! and settings. The active tab fills the rest.
+//! and settings. All of it is one shell of glass; the active tab's content
+//! lies on a sheet of paper over it, with its sidebar beside the sheet.
 
 use fluxmail_proto::{Account, AccountId, MailboxRole, MessageScope};
 use nsh_core::prelude::*;
@@ -14,7 +15,7 @@ use super::{
     command_keys::{bind_command_keys, command_palette},
     compose::{compose_tab, ensure_compose_cache},
     contacts::contacts_surface,
-    mail::{FolderManagement, account_actions, mail_surface},
+    mail::{FolderManagement, account_actions, folder_management, mail_surface},
     settings::settings_tab_surface,
     tasks::task_bell,
     welcome::welcome_panel_surface,
@@ -65,6 +66,7 @@ fn workbench_view() -> impl IntoElement {
     provide_context(cx.panes);
     provide_context(cx.mail);
     provide_planner();
+    let shell = ui::appearance::shell();
     bind_command_keys(cx, move || nav.active() == Tab::Contacts);
     let rail_tools = view()
         .items_center()
@@ -112,7 +114,8 @@ fn workbench_view() -> impl IntoElement {
             }
         }
     });
-    view()
+    shell
+        .test_id("workbench-shell")
         .flex_1()
         .min_h(px(0.0))
         .child(ui::window_titlebar(
@@ -166,6 +169,7 @@ fn workbench_view() -> impl IntoElement {
                 .child(ui::activity_bar(
                     "workbench.places",
                     ui::rail_primary(Icon::Compose, "mail.compose_new", "mod+n")
+                        .disabled(move || !store.has_sending_account())
                         .on_press(move || nav.open_compose(ComposeRequest::New)),
                     top_activities,
                     rail_accounts(store, nav),
@@ -185,6 +189,7 @@ fn workbench_view() -> impl IntoElement {
         )
         .child(extensions.render_slot(SlotId::WorkbenchOverlay))
         .child(add_account_dialog())
+        .child(folder_management(store))
         .children(calendar_dialogs())
         .child(when(
             move || nav.palette_open(),
@@ -198,6 +203,7 @@ fn workbench_view() -> impl IntoElement {
 /// mail shows stays out of the fold.
 fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let management = FolderManagement::ensure();
+    let planner = provide_planner();
     let unfolded = signal(false);
     // `Some(None)`: every account's mail shows; `Some(Some(id))`: one
     // account's; `None`: another tab shows.
@@ -230,9 +236,11 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
     };
     let fold_label = move || {
         if unfolded.get() {
-            nsh_core::t!("accounts.rail.fold")
-        } else {
-            nsh_core::t!("accounts.rail.unfold", count = folded())
+            return nsh_core::t!("accounts.rail.fold");
+        }
+        match folded() {
+            1 => nsh_core::t!("accounts.rail.unfold_one"),
+            count => nsh_core::t!("accounts.rail.unfold", count = count),
         }
     };
     view()
@@ -246,17 +254,18 @@ fn rail_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     .gap_1()
                     .child(ui::rail_divider())
                     .child(
-                        ui::context_menu(
-                            ui::rail_all_accounts(
-                                tr("mail.all_accounts"),
-                                move || scope.get() == Some(None),
-                                all_unread,
-                            )
-                            .on_press(move || choose_account(nav, None)),
-                        )
-                        .child(super::mark_all_read_item(store, || {
-                            vec![MessageScope::Role(MailboxRole::Inbox)]
-                        })),
+                        planner
+                            .context_menu(ui::context_menu(
+                                ui::rail_all_accounts(
+                                    tr("mail.all_accounts"),
+                                    move || scope.get() == Some(None),
+                                    all_unread,
+                                )
+                                .on_press(move || choose_account(nav, None)),
+                            ))
+                            .child(super::mark_all_read_item(store, || {
+                                vec![MessageScope::Role(MailboxRole::Inbox)]
+                            })),
                     )
                     .child(each(
                         move || shown.get(),
@@ -300,16 +309,17 @@ fn rail_account(
     let id = account.with_untracked(|account| account.id);
     let address = move || account.with(|account| account.address.to_string());
     let preferences = use_preferences();
-    ui::context_menu(
-        ui::rail_account(
-            address,
-            move || scope.get() == Some(Some(id)),
-            move || store.inbox_unread(id),
-            move || preferences.account_color(id).map(ui::hue_color),
-        )
-        .on_press(move || choose_account(nav, Some(id))),
-    )
-    .children(account_actions(store, nav, account, management))
+    provide_planner()
+        .context_menu(ui::context_menu(
+            ui::rail_account(
+                address,
+                move || scope.get() == Some(Some(id)),
+                move || store.inbox_unread(id),
+                move || preferences.account_color(id).map(ui::hue_color),
+            )
+            .on_press(move || choose_account(nav, Some(id))),
+        ))
+        .children(account_actions(store, nav, account, management))
 }
 
 /// How a tab shows in the strip.
@@ -399,7 +409,9 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
 }
 
 /// The active tab's body. The mail shows the welcome until there is an account.
-/// Replace the body in place so pane tints never fade toward the window glass.
+/// Replace the body in place so its paper never fades toward the window glass.
+/// Pages with a sidebar place their own [`ui::sheet`] beside it; the others
+/// lie on one whole.
 fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Shown {
@@ -431,7 +443,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
         Tab::Compose(id) => Shown::Compose(id),
         Tab::Extension(id) => Shown::Extension(id),
     });
-    // The account workspace owns the list, split readers and their drafts.
+    // The account workspace owns the list and the split readers.
     // Only losing the last account disposes it, not switching tabs.
     let hidden = move || nav.active() != Tab::Mail;
     let settings_hidden = move || nav.active() != Tab::Settings;
@@ -461,7 +473,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
                     .min_h(px(0.0))
                     .style_when(hidden, |style| style.hidden())
                     .accessibility_elements_hidden(hidden)
-                    .child(super::attachment_center())
+                    .child(ui::sheet(super::attachment_center()))
             },
         ))
         .child(super::correspondence::mail_pages(store, nav, true))
@@ -477,14 +489,17 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
         .child(dynamic(move || {
             let active = shown.get();
             untracked(move || match active {
-                Shown::Welcome => welcome_panel_surface().into_element(),
+                Shown::Welcome => ui::sheet(welcome_panel_surface()).into_element(),
                 Shown::Mounted => view().hidden().into_element(),
                 Shown::Calendar => calendar_surface().into_element(),
                 Shown::Contacts => contacts_surface().into_element(),
-                Shown::Compose(id) => compose_tab(id, cache).into_element(),
-                Shown::Extension(id) => extensions
-                    .render_workspace(id)
-                    .unwrap_or_else(|| welcome_panel_surface().into_element()),
+                Shown::Compose(id) => ui::sheet(compose_tab(id, cache)).into_element(),
+                Shown::Extension(id) => ui::sheet(
+                    extensions
+                        .render_workspace(id)
+                        .unwrap_or_else(|| welcome_panel_surface().into_element()),
+                )
+                .into_element(),
             })
         }))
 }

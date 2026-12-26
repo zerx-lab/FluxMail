@@ -366,7 +366,10 @@ impl Transaction<'_> {
                 !self.downloaded.contains_key(&entry.uid)
                     && (index < newest || self.is_historical(&entry.uid))
             });
-        ctx.lock()?.set_mailbox_has_older(inbox, has_older)?;
+        let mut storage = ctx.lock()?;
+        if storage.set_mailbox_has_older(inbox, has_older)? {
+            announce_mailboxes(&storage, ctx)?;
+        }
         Ok(())
     }
 

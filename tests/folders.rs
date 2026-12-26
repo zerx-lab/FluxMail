@@ -342,12 +342,19 @@ fn right_clicking_an_account_routes_each_action_to_that_account() {
     app.press("role:tab[Mail] >> nth=0").unwrap();
     app.wait_for(GRACE).unwrap();
 
-    app.on_dialog(|dialog| {
-        assert_eq!(dialog.title.as_deref(), Some("Remove grace@example.org?"));
-        DialogAnswer::Press("Remove".to_owned())
-    });
+    // The question comes once the engine has said what would be lost.
+    app.answer_dialogs_myself();
     app.right_click(GRACE).unwrap();
     app.press("text:Remove").unwrap();
+    app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())
+        .unwrap();
+    assert_eq!(
+        app.pending_dialog()
+            .and_then(|dialog| dialog.title.as_deref()),
+        Some("Remove grace@example.org?")
+    );
+    app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))
+        .unwrap();
     app.wait_for_gone(GRACE, GONE).unwrap();
     app.wait_for(ADA).unwrap();
     app.wait_for("role:tab[Inbox]").unwrap();
@@ -488,6 +495,95 @@ fn account_menu_manages_nested_folders_and_keeps_a_renamed_child_under_its_paren
             .iter()
             .any(|row| row.mailbox.path == ["Projects", "Invoices"])
     );
+}
+
+#[test]
+fn the_rail_manages_folders_without_the_sidebar_or_the_mail() {
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        pop_inbox(&mut cache, ada);
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(ADA).unwrap();
+    app.press("role:button[Hide mailbox sidebar]").unwrap();
+    app.wait_for("role:button[Show mailbox sidebar]").unwrap();
+    app.right_click(ADA).unwrap();
+    app.press("text:Manage folders…").unwrap();
+    app.wait_for("id:folder-management-list").unwrap();
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone("id:folder-management-list", GONE)
+        .unwrap();
+
+    app.press("role:tab[Contacts]").unwrap();
+    app.wait_for("No contacts yet").unwrap();
+    app.right_click(ADA).unwrap();
+    app.press("text:Manage folders…").unwrap();
+    app.wait_for("id:folder-management-list").unwrap();
+    assert!(app.shows("No contacts yet"));
+}
+
+#[test]
+fn a_nested_folders_row_tells_its_whole_path() -> Result<(), String> {
+    const PATH: &str = "Clients / Northwind / Invoices 2026";
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        pop_inbox(&mut cache, ada);
+        let path = ["Clients", "Northwind", "Invoices 2026"].map(str::to_owned);
+        for depth in 1..=path.len() {
+            cache
+                .create_local_mailbox(ada, path[..depth].to_vec(), MailboxRole::Other)
+                .unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(ADA)?;
+    app.press(ADA)?;
+    let row = format!("id:pane-sidebar >> role:button[{PATH}]");
+    app.wait_for(&row)?;
+    app.hover(&row)?;
+    app.wait_until("the tooltip with the path", GONE, |screen| {
+        screen.count(&format!("text:{PATH}")) == Ok(2)
+    })
+}
+
+#[test]
+fn a_folder_name_in_use_is_explained_when_creating_and_renaming() {
+    const ABOUT_ACCOUNTS: &str = "That address is already added.";
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        pop_inbox(&mut cache, ada);
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        local_folder(&mut cache, ada, "Receipts", MailboxRole::Other);
+    }
+    let mut app = desktop(dir.path());
+    manage(&mut app);
+
+    app.press("role:button[New folder…]").unwrap();
+    app.type_text(NAME, "Projects").unwrap();
+    app.press("role:button[Create folder]").unwrap();
+    app.wait_for("A folder with this name already exists. Choose another name.")
+        .unwrap();
+    assert!(!app.screen().shows(ABOUT_ACCOUNTS));
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for(MANAGE).unwrap();
+
+    actions(&mut app, "Receipts");
+    app.press("text:Rename folder…").unwrap();
+    app.clear(NAME).unwrap();
+    app.type_text(NAME, "Projects").unwrap();
+    app.submit(NAME).unwrap();
+    app.wait_for(
+        "This name is taken, or the folder is still being created. Choose another name, or try \
+         again after syncing.",
+    )
+    .unwrap();
+    assert!(!app.screen().shows(ABOUT_ACCOUNTS));
 }
 
 #[test]
@@ -1156,6 +1252,76 @@ fn open_standalone_correspondence(app: &mut Headless) -> Result<(), String> {
     app.wait_for("role:button[View all]")?;
     app.press("role:button[View all]")?;
     app.wait_for("Correspondence with friend1@example.org")?;
+    Ok(())
+}
+
+/// How tall Android's three-button navigation bar is over the app.
+const NAVIGATION_BAR: Points = px(48.0);
+
+fn show_navigation_bar(app: &mut Headless) -> Result<(), String> {
+    app.set_environment("three-button navigation", |env| {
+        env.safe_area.bottom = NAVIGATION_BAR;
+    })
+}
+
+fn clears_the_navigation_bar(app: &Headless, selector: &str) {
+    let row = bounds(app, selector);
+    let end = row.origin.y.0 + row.size.height.0;
+    assert!(end <= 844.0 - NAVIGATION_BAR.0 + 0.5, "{selector}: {row:?}");
+}
+
+#[test]
+fn the_end_of_a_phones_drawer_clears_the_navigation_bar() -> Result<(), String> {
+    const LAST: &str = "role:button[Place 23]";
+
+    let dir = tempdir().unwrap();
+    let _ = seed_phone_account(dir.path());
+    let root = test_root_with_extensions(|ext| {
+        for number in 0..24 {
+            ext.register_workspace(WorkspaceRegistration::new(
+                ExtensionId::new(format!("test.place.{number}")),
+                format!("Place {number}"),
+                Icon::Clock,
+                || text("Workspace"),
+            ))
+            .leak();
+        }
+    });
+    let mut app = phone_with_root(dir.path(), root);
+    show_navigation_bar(&mut app)?;
+    to_sidebar(&mut app)?;
+    app.wait_for(LAST)?;
+    app.scroll(LAST, px(5000.0))?;
+    clears_the_navigation_bar(&app, LAST);
+    Ok(())
+}
+
+#[test]
+fn load_more_in_a_phones_correspondence_clears_the_navigation_bar() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let ada = seed_phone_account(dir.path());
+    seed_phone_contact(dir.path());
+    {
+        let mut cache = storage(dir.path());
+        let inbox = pop_inbox(&mut cache, ada);
+        let letters = (1..=60)
+            .map(|uid| NewMessage {
+                uid,
+                subject: format!("Letter {uid}"),
+                from: Some(fluxmail_proto::Correspondent {
+                    address: "friend1@example.org".to_owned(),
+                    name: None,
+                }),
+                ..NewMessage::default()
+            })
+            .collect();
+        cache.insert_messages(inbox, letters).unwrap();
+    }
+    let mut app = phone(dir.path());
+    show_navigation_bar(&mut app)?;
+    open_standalone_correspondence(&mut app)?;
+    app.wait_for("role:button[Load more]")?;
+    clears_the_navigation_bar(&app, "role:button[Load more]");
     Ok(())
 }
 

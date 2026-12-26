@@ -449,8 +449,10 @@ pub struct Unprotected {
     pub security: MessageSecurity,
     /// The entity to show instead of the message: the decrypted one, or for
     /// a signed message the signed content, without its signature part.
-    /// `None` when nothing could be opened (`security.encrypted` without
-    /// `security.decrypted`).
+    /// `None` when there is nothing to show: no key opened it, and it holds
+    /// nothing else. A message with text or files beside what no key opened
+    /// (`security.encrypted` without `security.decrypted`) is shown with
+    /// that part as it came.
     pub entity: Option<Vec<u8>>,
     /// The signer's certificate, for an S/MIME signature that verified and
     /// whose certificate the lookup did not hold: the engine keeps it with

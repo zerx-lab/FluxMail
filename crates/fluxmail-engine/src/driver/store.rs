@@ -178,6 +178,9 @@ impl Driver for StoreDriver {
             }
         }
         // Once the new mail of every folder is in.
+        if full && round.check_followed(&synced)?.is_break() {
+            return Ok(());
+        }
         for id in synced {
             if round.check_unlisted(id)?.is_break() {
                 return Ok(());

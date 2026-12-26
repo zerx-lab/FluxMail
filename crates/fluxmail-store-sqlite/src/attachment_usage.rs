@@ -29,6 +29,25 @@ pub(crate) fn member(
     .map_err(backend)
 }
 
+/// Whether `source` still names a file of that listing, shown or not: mail
+/// in the trash or put off keeps its files, which can be let go there too.
+fn listed(db: &impl ConnectionTrait, source: &AttachmentRef) -> Result<bool, StorageError> {
+    let Ok(generation) = i64::try_from(source.generation) else {
+        return Ok(false);
+    };
+    let found = query(
+        db,
+        "SELECT 1 FROM attachment_index i JOIN attachment_files f USING (message_id)
+         WHERE i.message_id = ? AND i.generation = ? AND f.part = ? LIMIT 1",
+        vec![
+            source.message.get().into(),
+            generation.into(),
+            source.part.0.as_str().into(),
+        ],
+    )?;
+    Ok(!found.is_empty())
+}
+
 fn advance(db: &impl ConnectionTrait) -> Result<(), StorageError> {
     exec(
         db,
@@ -44,7 +63,12 @@ pub(crate) fn retain(
     data: Option<Vec<u8>>,
 ) -> Result<bool, StorageError> {
     write(db, |txn| {
-        if !member(txn, &source)? {
+        let known = if data.is_some() {
+            member(txn, &source)?
+        } else {
+            listed(txn, &source)?
+        };
+        if !known {
             return Ok(false);
         }
         let message = source.message.get();
@@ -78,14 +102,23 @@ pub(crate) fn retain(
     })
 }
 
-// The results revision is already a durable, strictly increasing clock.
-// Never order by a wall clock (ties, clock corrections and restarts).
+fn advance_recent(db: &impl ConnectionTrait) -> Result<(), StorageError> {
+    exec(
+        db,
+        "UPDATE attachment_revision SET recent = recent + 1",
+        vec![],
+    )?;
+    Ok(())
+}
+
+// A durable, strictly increasing clock. Never order by a wall clock (ties,
+// clock corrections and restarts).
 fn record(db: &impl ConnectionTrait, message: i64, part: String) -> Result<(), StorageError> {
-    advance(db)?;
+    advance_recent(db)?;
     exec(
         db,
         "INSERT INTO attachment_recent (message_id, part, sequence)
-         VALUES (?, ?, (SELECT revision FROM attachment_revision))
+         VALUES (?, ?, (SELECT recent FROM attachment_revision))
          ON CONFLICT (message_id, part) DO UPDATE SET sequence = excluded.sequence",
         vec![message.into(), part.into()],
     )?;
@@ -151,10 +184,114 @@ pub(crate) fn clear(
             None => exec(txn, "DELETE FROM attachment_recent", vec![])?,
         };
         if removed != 0 {
-            advance(txn)?;
+            advance_recent(txn)?;
         }
         Ok(())
     })
+}
+
+/// What refers to the files of a message besides its listing.
+pub(crate) struct Ties {
+    recent: Vec<(String, i64)>,
+    sends: Vec<(i64, String)>,
+}
+
+/// The uses of the `parts` of a message, to [`tie`] them again once a new
+/// listing has dropped them all.
+pub(crate) fn ties(
+    db: &impl ConnectionTrait,
+    message: i64,
+    parts: &[&str],
+) -> Result<Ties, StorageError> {
+    let kept = |part: &String| parts.contains(&part.as_str());
+    let mut ties = Ties {
+        recent: Vec::new(),
+        sends: Vec::new(),
+    };
+    for row in query(
+        db,
+        "SELECT part, sequence FROM attachment_recent WHERE message_id = ?",
+        vec![message.into()],
+    )? {
+        let part = column(&row, "part")?;
+        if kept(&part) {
+            ties.recent.push((part, column(&row, "sequence")?));
+        }
+    }
+    for row in query(
+        db,
+        "SELECT outbox_id, part FROM attachment_sends WHERE message_id = ? ORDER BY rowid",
+        vec![message.into()],
+    )? {
+        let part = column(&row, "part")?;
+        if kept(&part) {
+            ties.sends.push((column(&row, "outbox_id")?, part));
+        }
+    }
+    Ok(ties)
+}
+
+pub(crate) fn tie(db: &impl ConnectionTrait, message: i64, ties: Ties) -> Result<(), StorageError> {
+    for (part, sequence) in ties.recent {
+        exec(
+            db,
+            "INSERT INTO attachment_recent (message_id, part, sequence) VALUES (?, ?, ?)",
+            vec![message.into(), part.into(), sequence.into()],
+        )?;
+    }
+    for (outbox, part) in ties.sends {
+        exec(
+            db,
+            "INSERT INTO attachment_sends (outbox_id, message_id, part) VALUES (?, ?, ?)",
+            vec![outbox.into(), message.into(), part.into()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Gives the files kept, used or on their way out of the message `from` to
+/// `to`, another row of the same message, which stays in its place. A listing
+/// of `to` that names a part differently does not get it. One not listed yet
+/// gets the listing too, for its own to be compared with.
+pub(crate) fn hand_over(db: &impl ConnectionTrait, from: i64, to: i64) -> Result<(), StorageError> {
+    const SAME: &str = "EXISTS (
+             SELECT 1 FROM attachment_files old JOIN attachment_files new
+               ON new.part = old.part AND new.name IS old.name AND new.mime_type = old.mime_type
+             WHERE old.message_id = ?1 AND new.message_id = ?2 AND old.part = t.part
+         )";
+    for sql in [
+        "INSERT INTO attachment_files
+         (message_id, ordinal, part, name, mime_type, size, content_id, inline, local, category, search)
+         SELECT ?2, f.ordinal, f.part, f.name, f.mime_type, f.size, f.content_id, f.inline, f.local,
+                f.category, f.search
+         FROM attachment_files f JOIN attachment_index i ON i.message_id = ?2 AND i.listed = 0
+         WHERE f.message_id = ?1",
+        "UPDATE attachment_index SET listed = 1
+         WHERE message_id = ?2 AND listed = 0
+           AND EXISTS (SELECT 1 FROM attachment_files WHERE message_id = ?1)",
+        // The bytes first: a file is only kept with them.
+        "INSERT INTO message_parts (message_id, part, data)
+         SELECT ?2, t.part, t.data FROM message_parts t
+         JOIN attachment_pins pin ON pin.message_id = t.message_id AND pin.part = t.part
+         WHERE t.message_id = ?1 AND {same} ON CONFLICT DO NOTHING",
+        "INSERT INTO attachment_pins (message_id, part)
+         SELECT ?2, t.part FROM attachment_pins t
+         WHERE t.message_id = ?1 AND {same} ON CONFLICT DO NOTHING",
+        "INSERT INTO attachment_recent (message_id, part, sequence)
+         SELECT ?2, t.part, t.sequence FROM attachment_recent t
+         WHERE t.message_id = ?1 AND {same}
+         ON CONFLICT (message_id, part) DO UPDATE SET sequence = max(sequence, excluded.sequence)",
+        "INSERT INTO attachment_sends (outbox_id, message_id, part)
+         SELECT t.outbox_id, ?2, t.part FROM attachment_sends t
+         WHERE t.message_id = ?1 AND {same} ORDER BY t.rowid ON CONFLICT DO NOTHING",
+    ] {
+        exec(
+            db,
+            &sql.replace("{same}", SAME),
+            vec![from.into(), to.into()],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn track_send(

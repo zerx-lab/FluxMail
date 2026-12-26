@@ -11,12 +11,14 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     rc::Rc,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
+    time::Duration,
 };
 
 use nsh_core::prelude::*;
@@ -26,6 +28,7 @@ pub use attachments::{AttachmentContext, AttachmentSnapshot, use_attachment_cont
 pub(crate) use attachments::{attachment_toolbar, picker_toolbar};
 
 use crate::{
+    attachment_security::UNINSPECTED,
     commands::Group,
     ui::{self, Icon, UiLabel},
 };
@@ -685,6 +688,23 @@ impl CommandRegistration {
     }
 }
 
+/// How long a translation provider may take: a large message goes to it in
+/// one request.
+const TRANSLATION_PATIENCE: Duration = Duration::from_secs(120);
+/// How long a security inspector may take over one attachment.
+const INSPECTION_PATIENCE: Duration = Duration::from_secs(30);
+
+/// What `answer` gives, or none once `patience` has passed.
+async fn answer_within<T>(answer: impl Future<Output = T>, patience: Duration) -> Option<T> {
+    let mut answer = pin!(answer);
+    let mut deadline = pin!(timer(patience));
+    std::future::poll_fn(|cx| match answer.as_mut().poll(cx) {
+        Poll::Ready(answer) => Poll::Ready(Some(answer)),
+        Poll::Pending => deadline.as_mut().poll(cx).map(|()| None),
+    })
+    .await
+}
+
 /// Input passed to a dynamically registered translation provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationPayload {
@@ -749,9 +769,20 @@ impl TranslatorRegistration {
         self
     }
 
-    /// Executes this provider on `payload`.
+    /// Executes this provider on `payload`. One that stays silent or answers
+    /// with another number of texts than it was given has failed.
     pub fn translate(&self, payload: TranslationPayload) -> TranslationFuture {
-        (self.handler)(payload)
+        let asked = payload.texts.len();
+        let answer = (self.handler)(payload);
+        Box::pin(async move {
+            let outcome = answer_within(answer, TRANSLATION_PATIENCE)
+                .await
+                .unwrap_or_else(|| Err(nsh_core::t!("translation.provider.silent")))?;
+            if outcome.translations.len() != asked {
+                return Err(nsh_core::t!("translation.provider.incomplete"));
+            }
+            Ok(outcome)
+        })
     }
 }
 
@@ -928,21 +959,6 @@ impl Drop for ExtensionToken {
     }
 }
 
-// Only the registry owns the lifetime of a mounted inspector. Snapshots taken
-// for async scans must not keep a removed component alive.
-struct RegisteredInspector {
-    registration: AttachmentSecurityInspectorRegistration,
-    on_remove: Option<Box<dyn FnOnce()>>,
-}
-
-impl Drop for RegisteredInspector {
-    fn drop(&mut self) {
-        if let Some(remove) = self.on_remove.take() {
-            remove();
-        }
-    }
-}
-
 struct RegistryTable {
     next_reg_id: u64,
     slots: HashMap<SlotId, Vec<SlotEntry>>,
@@ -951,7 +967,7 @@ struct RegistryTable {
     settings: Vec<SettingsSectionRegistration>,
     commands: Vec<CommandRegistration>,
     translators: Vec<TranslatorRegistration>,
-    security_inspectors: Vec<RegisteredInspector>,
+    security_inspectors: Vec<AttachmentSecurityInspectorRegistration>,
     attachment_viewers: Vec<AttachmentViewerRegistration>,
     notify_tx: async_channel::Sender<()>,
 }
@@ -1099,7 +1115,7 @@ impl Extensions {
             let before_sec_insp = table.security_inspectors.len();
             table
                 .security_inspectors
-                .retain(|entry| entry.registration.reg_id != reg_id);
+                .retain(|entry| entry.reg_id != reg_id);
             removed |= table.security_inspectors.len() != before_sec_insp;
 
             let before_viewers = table.attachment_viewers.len();
@@ -1296,15 +1312,7 @@ impl Extensions {
     /// `id` hot-replaces the prior inspector in place.
     pub fn register_security_inspector(
         self,
-        reg: AttachmentSecurityInspectorRegistration,
-    ) -> ExtensionToken {
-        self.register_scoped_security_inspector(reg, None)
-    }
-
-    pub(crate) fn register_scoped_security_inspector(
-        self,
         mut reg: AttachmentSecurityInspectorRegistration,
-        on_remove: Option<Box<dyn FnOnce()>>,
     ) -> ExtensionToken {
         let reg_id = self
             .with_table_mut(|table| {
@@ -1314,14 +1322,11 @@ impl Extensions {
                 let id = reg.id;
                 table
                     .security_inspectors
-                    .retain(|existing| existing.registration.id != id);
-                table.security_inspectors.push(RegisteredInspector {
-                    registration: reg,
-                    on_remove,
-                });
+                    .retain(|existing| existing.id != id);
+                table.security_inspectors.push(reg);
                 table
                     .security_inspectors
-                    .sort_by_key(|entry| (entry.registration.order, entry.registration.reg_id));
+                    .sort_by_key(|entry| (entry.order, entry.reg_id));
                 reg_id
             })
             .unwrap_or(0);
@@ -1578,13 +1583,7 @@ impl Extensions {
     }
 
     fn inspector_snapshot(self) -> Option<Vec<AttachmentSecurityInspectorRegistration>> {
-        self.with_table(|table| {
-            table
-                .security_inspectors
-                .iter()
-                .map(|entry| entry.registration.clone())
-                .collect()
-        })
+        self.with_table(|table| table.security_inspectors.clone())
     }
 
     /// Tracked list of registered attachment security inspectors.
@@ -1594,7 +1593,8 @@ impl Extensions {
     }
 
     /// Runs every registered external security inspector over `input` and merges
-    /// their findings and policy blocks into `report`.
+    /// their findings and policy blocks into `report`. One that fails or stays
+    /// silent leaves a high-risk finding, so the person is warned or asked.
     pub async fn run_security_inspectors(
         self,
         input: AttachmentInspectionInput,
@@ -1602,13 +1602,25 @@ impl Extensions {
     ) -> fluxmail_proto::AttachmentSecurityReport {
         let inspectors = self.inspector_snapshot().unwrap_or_default();
         for inspector in inspectors {
-            match inspector.inspect(input.clone()).await {
+            let answer = answer_within(inspector.inspect(input.clone()), INSPECTION_PATIENCE)
+                .await
+                .unwrap_or_else(|| Err("no answer in time".to_owned()));
+            match answer {
                 Ok(extra) => report.merge(extra),
                 Err(err) => {
                     log::warn!(
                         "attachment security inspector '{}' failed: {err}",
                         inspector.id.as_str()
                     );
+                    report.push(fluxmail_proto::AttachmentFinding {
+                        kind: fluxmail_proto::AttachmentThreatKind::Custom(
+                            "uninspected".to_owned(),
+                        ),
+                        level: fluxmail_proto::AttachmentRiskLevel::HighRisk,
+                        detector: UNINSPECTED.to_owned(),
+                        summary: nsh_core::t!("mail.reader.threat.uninspected"),
+                        detail: Some(inspector.label.resolve().to_string()),
+                    });
                 }
             }
         }
@@ -1620,20 +1632,6 @@ impl Extensions {
     pub(crate) fn has_outgoing_inspectors(self) -> bool {
         self.with_table(|table| !table.security_inspectors.is_empty())
             .unwrap_or(true)
-    }
-
-    /// Unlike viewing an existing message, sending a copy must fail closed
-    /// when an installed security policy cannot inspect it.
-    pub(crate) async fn inspect_outgoing(
-        self,
-        input: AttachmentInspectionInput,
-        mut report: fluxmail_proto::AttachmentSecurityReport,
-    ) -> Result<fluxmail_proto::AttachmentSecurityReport, ()> {
-        let inspectors = self.inspector_snapshot().ok_or(())?;
-        for inspector in inspectors {
-            report.merge(inspector.inspect(input.clone()).await.map_err(|_| ())?);
-        }
-        Ok(report)
     }
 
     /// Tracked list of registered custom attachment viewers.

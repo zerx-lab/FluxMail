@@ -6,7 +6,7 @@
 //! everyone. A message nobody chose the protection of waits for its
 //! assessment before it is sent ([`Check`]).
 
-use std::{rc::Rc, time::Duration};
+use std::{borrow::Cow, rc::Rc, time::Duration};
 
 use fluxmail_proto::{
     AccountId, CryptoScheme, Draft, EmailAddress, EncryptionRecommendation, Event, KeyInfo,
@@ -555,6 +555,22 @@ fn status_text(status: impl Fn() -> Status + Copy + 'static) -> impl IntoElement
         }))
 }
 
+/// Whether two lowercase spellings are one address: an international domain
+/// is written in its own script or in ASCII. As the engine finds keys.
+fn same_address(one: &str, other: &str) -> bool {
+    fn wire(address: &str) -> Cow<'_, str> {
+        if let Some((local, domain)) = address.rsplit_once('@')
+            && local.is_ascii()
+            && !domain.is_ascii()
+            && let Ok(url::Host::Domain(domain)) = url::Host::parse(domain)
+        {
+            return Cow::Owned(format!("{local}@{domain}"));
+        }
+        Cow::Borrowed(address)
+    }
+    one == other || wire(one) == wire(other)
+}
+
 async fn assess(store: Store, subject: &Subject) -> Result<Assessment, Message> {
     let keys = store.compose_keys().await?;
     let now = delivery::now().map(|now| now.as_second());
@@ -571,7 +587,9 @@ async fn assess(store: Store, subject: &Subject) -> Result<Assessment, Message> 
         .collect();
     let held = |scheme, address: &str, test: fn(&KeyInfo) -> bool| {
         usable.iter().any(|key| {
-            key.scheme == scheme && key.addresses.iter().any(|name| name == address) && test(key)
+            key.scheme == scheme
+                && key.addresses.iter().any(|name| same_address(name, address))
+                && test(key)
         })
     };
     let coverage = |scheme| Coverage {
@@ -580,7 +598,10 @@ async fn assess(store: Store, subject: &Subject) -> Result<Assessment, Message> 
             key.scheme == scheme
                 && key.secret
                 && key.account.is_none_or(|account| account == subject.account)
-                && key.addresses.contains(&subject.from)
+                && key
+                    .addresses
+                    .iter()
+                    .any(|name| same_address(name, &subject.from))
         }),
         missing: Vec::new(),
     };

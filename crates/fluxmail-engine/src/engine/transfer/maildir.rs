@@ -7,13 +7,16 @@
 //! (forwarded), `R` replied (answered), `S` seen, and `T` trashed, which a
 //! reader drops as it drops the mbox `deleted` flag. A message in `new` was
 //! never looked at by a program and is unread whatever its name says. One
-//! with no flag at all is written to `new`, without the `:2,`.
+//! with no flag at all is written to `new`, without the `:2,`. Windows does
+//! not allow `:` in a file name: there `;` takes its place, as other mail
+//! programs do it, and a reader takes either.
 //!
 //! In a Maildir++ tree the inbox is the directory itself and every other
 //! folder a directory `.Parent.Child` below it, with a `maildirfolder`
 //! marker file. The folder names are the engine's (UTF-8), and a character
-//! that cannot stand in a directory name or is the separator (`%`, `.`, `/`,
-//! `\`, `:`) is written `%` and its two hex digits.
+//! that cannot stand in a directory name on some system or is the separator
+//! (`%`, `.`, `/`, `\`, `:`, `?`, `*`, `"`, `<`, `>`, `|`) is written `%` and
+//! its two hex digits.
 
 use fluxmail_proto::{MessageFlags, MessageId};
 
@@ -24,6 +27,9 @@ pub(super) const TMP: &str = "tmp";
 
 /// The empty file that marks a directory as a Maildir++ folder.
 pub(super) const FOLDER_MARKER: &str = "maildirfolder";
+
+/// What stands between the unique part of a name and its flags.
+const INFO_MARK: char = if cfg!(windows) { ';' } else { ':' };
 
 /// The letters of `flags`, in the order a name wants them.
 fn letters(flags: MessageFlags) -> String {
@@ -42,12 +48,21 @@ fn letters(flags: MessageFlags) -> String {
 /// Where the message goes in its Maildir and under what name: unique among
 /// the messages of one export, since it holds the id.
 pub(super) fn file_name(date: i64, id: MessageId, flags: MessageFlags) -> (&'static str, String) {
+    file_name_with(INFO_MARK, date, id, flags)
+}
+
+fn file_name_with(
+    mark: char,
+    date: i64,
+    id: MessageId,
+    flags: MessageFlags,
+) -> (&'static str, String) {
     let unique = format!("{date}.M{}.fluxmail", id.get());
     let letters = letters(flags);
     if letters.is_empty() {
         (NEW, unique)
     } else {
-        (CUR, format!("{unique}:2,{letters}"))
+        (CUR, format!("{unique}{mark}2,{letters}"))
     }
 }
 
@@ -57,7 +72,7 @@ pub(super) fn flags_of(name: &str, directory: &str) -> MessageFlags {
     if directory != CUR {
         return flags;
     }
-    let Some((_, info)) = name.rsplit_once(':') else {
+    let Some((_, info)) = name.rsplit_once([':', ';']) else {
         return flags;
     };
     let Some(letters) = info.strip_prefix("2,") else {
@@ -83,7 +98,10 @@ pub(super) fn escape(name: &str) -> String {
         match u8::try_from(ch) {
             Ok(byte)
                 if ch.is_ascii()
-                    && (matches!(ch, '%' | '.' | '/' | '\\' | ':') || ch.is_control()) =>
+                    && (matches!(
+                        ch,
+                        '%' | '.' | '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|'
+                    ) || ch.is_control()) =>
             {
                 out.push_str(&format!("%{byte:02X}"));
             }
@@ -178,9 +196,29 @@ mod tests {
             ..MessageFlags::default()
         };
         assert_eq!(
-            file_name(100, id, seen),
+            file_name_with(':', 100, id, seen),
             (CUR, "100.M7.fluxmail:2,S".to_owned())
         );
+    }
+
+    /// The characters Windows refuses in a file name.
+    const RESERVED: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+    #[test]
+    fn names_that_windows_accepts_keep_the_flags_and_the_folder() {
+        let seen = MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        };
+        let (directory, name) = file_name_with(';', 100, MessageId::new(7), seen);
+        assert!(!name.contains(RESERVED), "{name}");
+        assert_eq!(flags_of(&name, directory), seen);
+
+        let path = [r#"What? <a|b> "*""#.to_owned()];
+        let dir = folder_dir(&path);
+        assert!(!dir.contains(RESERVED), "{dir}");
+        assert_eq!(folder_of_dir(&dir), Some(path.to_vec()));
+        assert_eq!(mbox_file(&["What?".to_owned()]), "What%3F.mbox");
     }
 
     #[test]

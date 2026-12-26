@@ -8,6 +8,7 @@ use std::rc::Rc;
 use fluxmail_proto::{Account, AccountId, CardDavSettings, Event, ServerSettings};
 use nsh_core::prelude::*;
 
+use super::guard::{Guard, error_line};
 use crate::{
     i18n::tr,
     store::{Message, Store},
@@ -195,6 +196,10 @@ pub(super) fn card_dav_dialog(
     let work = signal(Work::Idle);
     let feedback = signal(None::<Feedback>);
     let edits = stored(Edits::default());
+    let dirty = signal(false);
+    let refused = signal(None::<Message>);
+    let guard = Guard::new(refused);
+    guard.hold(move || dirty.get(), move || work.get() == Work::Saving);
 
     // A newer CardDavChanged event supersedes the initial snapshot.
     let owner = Owner::current();
@@ -223,7 +228,13 @@ pub(super) fn card_dav_dialog(
     });
 
     let busy = move || work.get() != Work::Idle;
-    let edited = move || feedback.set(None);
+    let edited = move || {
+        batch(|| {
+            dirty.set(true);
+            feedback.set(None);
+            refused.set(None);
+        });
+    };
     let is_note = move || feedback.with(|value| matches!(value, Some(Feedback::Note(_))));
     let is_error = move || feedback.with(|value| matches!(value, Some(Feedback::Error(_))));
     let feedback_text = move || {
@@ -264,6 +275,7 @@ pub(super) fn card_dav_dialog(
                     });
                     url.set(settings.url);
                     username.set(settings.username.unwrap_or_default());
+                    dirty.set(true);
                     feedback.set(Some(Feedback::Note("accounts.card_dav.found")));
                     work.set(Work::Idle);
                 }),
@@ -286,6 +298,7 @@ pub(super) fn card_dav_dialog(
         });
     };
 
+    let save_address = address.clone();
     let save: Rc<dyn Fn()> = Rc::new(move || {
         if work.get_untracked() != Work::Idle {
             return;
@@ -308,26 +321,59 @@ pub(super) fn card_dav_dialog(
             feedback.set(None);
             work.set(Work::Saving);
         });
+        let known = state.with_untracked(|state| match state {
+            CardDavState::Ready(saved) => Some(saved.clone()),
+            CardDavState::Loading | CardDavState::Failed(_) => None,
+        });
         let owner = Owner::current();
+        let address = save_address.clone();
         store.run_operation(async move {
-            let result = match store.set_card_dav(id, Some(settings), password).await {
-                Ok(()) => store.sync_address_book(id).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(()) if owner.is_live() => {
-                    work.try_set(Work::Idle);
-                    close();
+            let stored = async {
+                let saved = match known {
+                    Some(saved) => saved,
+                    None => store.card_dav(id).await?,
+                };
+                // The engine drops the contacts of another server or login.
+                let moved = saved.is_some_and(|saved| saved != settings);
+                if moved
+                    && !ui::confirm_destructive(
+                        nsh_core::t!("accounts.card_dav.change_title", address = &address),
+                        "accounts.card_dav.change_consequence",
+                        "accounts.card_dav.change",
+                    )
+                    .await?
+                {
+                    return Ok(false);
                 }
-                Ok(()) => {
-                    work.try_set(Work::Idle);
-                }
-                Err(error) => {
-                    work.try_set(Work::Idle);
-                    if owner.is_live() {
-                        feedback.set(Some(Feedback::Error(error.text())));
+                store
+                    .set_card_dav(id, Some(settings), password)
+                    .await
+                    .map(|()| true)
+            }
+            .await;
+            let failed = match stored {
+                Ok(false) => None,
+                Ok(true) => {
+                    dirty.try_set(false);
+                    match store.sync_address_book(id).await {
+                        Ok(()) => {
+                            work.try_set(Work::Idle);
+                            if owner.is_live() {
+                                close();
+                            }
+                            return;
+                        }
+                        Err(error) => Some(nsh_core::t!(
+                            "accounts.card_dav.sync_failed",
+                            error = error.text()
+                        )),
                     }
                 }
+                Err(error) => Some(error.text()),
+            };
+            work.try_set(Work::Idle);
+            if owner.is_live() {
+                feedback.set(failed.map(Feedback::Error));
             }
         });
     });
@@ -384,7 +430,7 @@ pub(super) fn card_dav_dialog(
     };
     let dismiss = move || {
         if work.get_untracked() != Work::Saving {
-            close();
+            guard.leave(dirty.get_untracked(), close);
         }
     };
     let title = move || nsh_core::t!("accounts.card_dav.title");
@@ -404,6 +450,7 @@ pub(super) fn card_dav_dialog(
         }))
         .child(
             ui::text_field("accounts.card_dav.url", url)
+                .code()
                 .placeholder("accounts.card_dav.url_placeholder")
                 .disabled(busy)
                 .on_edit(move || {
@@ -414,6 +461,7 @@ pub(super) fn card_dav_dialog(
         )
         .child(
             ui::text_field("accounts.card_dav.username", username)
+                .code()
                 .placeholder_value(move || login.clone())
                 .optional()
                 .disabled(busy)
@@ -425,13 +473,27 @@ pub(super) fn card_dav_dialog(
         .child(
             ui::text_field("accounts.card_dav.password", password)
                 .masked()
-                .placeholder("accounts.card_dav.password_placeholder")
+                .placeholder_value(move || {
+                    let key = if configured() {
+                        "accounts.card_dav.password_kept_placeholder"
+                    } else {
+                        "accounts.card_dav.password_placeholder"
+                    };
+                    nsh_core::t!(key)
+                })
                 .optional()
                 .disabled(busy)
                 .on_edit(edited)
                 .on_submit(submit_password),
         )
-        .child(ui::note(tr("accounts.card_dav.password_hint")))
+        .child(ui::note(move || {
+            let key = if configured() {
+                "accounts.card_dav.password_kept_hint"
+            } else {
+                "accounts.card_dav.password_hint"
+            };
+            nsh_core::t!(key)
+        }))
         .child(when(is_note, move || ui::note(feedback_text)))
         .child(
             ui::button(Variant::Outline, tr("accounts.card_dav.discover"))
@@ -452,7 +514,7 @@ pub(super) fn card_dav_dialog(
         .child(
             ui::button(Variant::Ghost, tr("common.cancel"))
                 .disabled(move || work.get() == Work::Saving)
-                .on_press(close),
+                .on_press(dismiss),
         )
         .child(
             ui::button(Variant::Primary, tr("accounts.card_dav.save"))
@@ -465,6 +527,7 @@ pub(super) fn card_dav_dialog(
             .flex_1()
             .gap_2()
             .child(when(is_error, move || ui::inline_error(feedback_text)))
+            .child(error_line(refused))
             .child(actions),
     );
     let body = view()

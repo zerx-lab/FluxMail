@@ -76,14 +76,15 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
             scope.nav.guard_settings(give_up_code);
         }
     });
+    let typed = move || {
+        passphrase.with(|text| !text.is_empty()) || entered_code.with(|text| !text.is_empty())
+    };
+    scope.hold(move || !code_used.get() && typed());
     let dismiss = move || {
         if code_used.get_untracked() {
             return give_up_code(Box::new(|| {}));
         }
-        let typed = untracked(|| {
-            passphrase.with(|text| !text.is_empty()) || entered_code.with(|text| !text.is_empty())
-        });
-        scope.leave(typed, move || scope.close());
+        scope.leave(untracked(typed), move || scope.close());
     };
     let send = move || {
         if work.busy.get_untracked() {
@@ -252,6 +253,7 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
                         ))
                         .child(
                             ui::text_field("security.transfer.enter_code", entered_code)
+                                .code()
                                 .placeholder("security.transfer.code_example")
                                 .disabled(work.locks())
                                 .on_submit(import),

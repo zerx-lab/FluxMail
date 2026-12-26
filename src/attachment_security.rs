@@ -37,6 +37,55 @@ const STEGO_TRAILING_THRESHOLD: usize = 512;
 /// Threshold for flagging oversized PNG text/private chunks.
 const PNG_SUSPICIOUS_CHUNK_BYTES: usize = 64 * 1024;
 
+/// The detector of the finding that stands for an inspector of an extension
+/// that failed or never answered.
+pub(crate) const UNINSPECTED: &str = "builtin.uninspected";
+
+/// Why `finding` was raised, in the language shown. An inspector of an
+/// extension speaks for itself.
+pub(crate) fn finding_text(finding: &AttachmentFinding) -> String {
+    match finding.detector.as_str() {
+        "builtin.filename.hidden_characters" => {
+            nsh_core::t!("mail.reader.threat.hidden_characters")
+        }
+        "builtin.filename.double_extension" => {
+            nsh_core::t!("mail.reader.threat.double_extension")
+        }
+        "builtin.extension" => nsh_core::t!("mail.reader.threat.executable"),
+        "builtin.macro" => nsh_core::t!("mail.reader.threat.macro_format"),
+        "builtin.magic.executable" => nsh_core::t!("mail.reader.threat.program"),
+        "builtin.magic.disguised" => nsh_core::t!("mail.reader.threat.disguised"),
+        "builtin.magic.mismatch" => nsh_core::t!("mail.reader.threat.mismatch"),
+        "builtin.archive.entries" | "builtin.tar.entries" => {
+            nsh_core::t!("mail.reader.threat.archive_entries")
+        }
+        "builtin.archive.traversal" | "builtin.tar.traversal" => {
+            nsh_core::t!("mail.reader.threat.archive_traversal")
+        }
+        "builtin.archive.size" | "builtin.tar.size" => {
+            nsh_core::t!("mail.reader.threat.archive_size")
+        }
+        "builtin.archive.executable" | "builtin.tar.executable" => {
+            nsh_core::t!("mail.reader.threat.archive_executable")
+        }
+        "builtin.archive.encrypted" => nsh_core::t!("mail.reader.threat.archive_encrypted"),
+        "builtin.ooxml_macro" | "builtin.ole2_macro" => {
+            nsh_core::t!("mail.reader.threat.macro")
+        }
+        "builtin.ooxml_rels" => nsh_core::t!("mail.reader.threat.external_template"),
+        "builtin.pdf.active" => nsh_core::t!("mail.reader.threat.pdf_active"),
+        "builtin.pdf.actions" => nsh_core::t!("mail.reader.threat.pdf_actions"),
+        "builtin.rtf" => nsh_core::t!("mail.reader.threat.rtf_objects"),
+        "builtin.svg.script" => nsh_core::t!("mail.reader.threat.svg_script"),
+        "builtin.svg.links" => nsh_core::t!("mail.reader.threat.svg_links"),
+        "builtin.stego.chunk" => nsh_core::t!("mail.reader.threat.large_metadata"),
+        "builtin.stego.payload" => nsh_core::t!("mail.reader.threat.hidden_payload"),
+        "builtin.stego.trailing" => nsh_core::t!("mail.reader.threat.trailing_data"),
+        UNINSPECTED => nsh_core::t!("mail.reader.threat.uninspected"),
+        _ => finding.summary.clone(),
+    }
+}
+
 /// Policy decision returned before executing an attachment action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PolicyDecision {
@@ -203,7 +252,7 @@ pub(crate) fn inspect_attachment_metadata(attachment: &Attachment) -> Attachment
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::SpoofedFilename,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.filename".to_owned(),
+            detector: "builtin.filename.hidden_characters".to_owned(),
             summary: "Filename contains hidden bidirectional/control spoofing characters."
                 .to_owned(),
             detail: attachment.name.clone(),
@@ -213,7 +262,7 @@ pub(crate) fn inspect_attachment_metadata(attachment: &Attachment) -> Attachment
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::SpoofedFilename,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.filename".to_owned(),
+            detector: "builtin.filename.double_extension".to_owned(),
             summary: "Filename uses a deceptive double extension disguising an executable/script."
                 .to_owned(),
             detail: Some(safe.name.clone()),
@@ -409,10 +458,8 @@ pub(crate) fn evaluate_action(
             }
         }
         AttachmentAction::Save => {
-            if report.level >= AttachmentRiskLevel::Blocked {
+            if report.level >= AttachmentRiskLevel::HighRisk {
                 PolicyDecision::Confirm
-            } else if report.level >= AttachmentRiskLevel::HighRisk {
-                PolicyDecision::Warn
             } else {
                 PolicyDecision::Allow
             }
@@ -431,12 +478,17 @@ pub(crate) fn evaluate_action(
     }
 }
 
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+
 /// Produces a sanitized SVG document stripped of `<script>`, `<foreignObject>`,
-/// active event handlers (`on*`), and external network references.
+/// active event handlers (`on*`), and external network references, and of
+/// what drawing programs add for themselves.
 pub(crate) fn sanitize_svg(raw: &str) -> Result<String, String> {
     let doc = roxmltree::Document::parse(raw).map_err(|err| err.to_string())?;
     let root = doc.root_element();
-    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+    if !root.tag_name().name().eq_ignore_ascii_case("svg") || !is_svg_element(root) {
         return Err("root element is not <svg>".to_owned());
     }
     let mut out = String::with_capacity(raw.len().min(64 * 1024));
@@ -445,6 +497,10 @@ pub(crate) fn sanitize_svg(raw: &str) -> Result<String, String> {
 }
 
 const MAX_SVG_DEPTH: usize = 64;
+
+fn is_svg_element(node: roxmltree::Node<'_, '_>) -> bool {
+    matches!(node.tag_name().namespace(), None | Some(SVG_NAMESPACE))
+}
 
 fn write_sanitized_svg_node(
     node: roxmltree::Node<'_, '_>,
@@ -460,7 +516,7 @@ fn write_sanitized_svg_node(
         }
         return Ok(());
     }
-    if !node.is_element() {
+    if !node.is_element() || !is_svg_element(node) {
         return Ok(());
     }
     let name = node.tag_name().name();
@@ -493,10 +549,20 @@ fn write_sanitized_svg_node(
 
     out.push('<');
     out.push_str(name);
-    if depth == 0 && node.attribute("xmlns").is_none() {
-        out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+    if depth == 0 {
+        out.push_str(&format!(
+            r#" xmlns="{SVG_NAMESPACE}" xmlns:xlink="{XLINK_NAMESPACE}""#
+        ));
     }
     for attr in node.attributes() {
+        // Without its prefix, a program's own attribute may repeat one of
+        // SVG's: no reader takes such a file.
+        let prefix = match attr.namespace() {
+            None => "",
+            Some(XLINK_NAMESPACE) => "xlink:",
+            Some(XML_NAMESPACE) => "xml:",
+            Some(_) => continue,
+        };
         let attr_name = attr.name();
         let attr_lower = attr_name.to_ascii_lowercase();
         if attr_lower.starts_with("on") {
@@ -520,12 +586,7 @@ fn write_sanitized_svg_node(
             continue;
         }
         out.push(' ');
-        if let Some(ns) = attr.namespace()
-            && ns == "http://www.w3.org/1999/xlink"
-            && !attr_name.contains(':')
-        {
-            out.push_str("xlink:");
-        }
+        out.push_str(prefix);
         out.push_str(attr_name);
         out.push_str("=\"");
         push_xml_escaped(out, val);
@@ -640,15 +701,15 @@ fn check_type_mismatch(
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ExecutableOrScript,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.magic".to_owned(),
+            detector: "builtin.magic.executable".to_owned(),
             summary: format!("Binary/script header detected ({magic})."),
-            detail: ext.map(str::to_owned),
+            detail: Some(magic.to_owned()),
         });
         if claims_benign {
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::TypeMismatch,
                 level: AttachmentRiskLevel::HighRisk,
-                detector: "builtin.magic".to_owned(),
+                detector: "builtin.magic.disguised".to_owned(),
                 summary: format!(
                     "Disguised executable: content is {magic} despite extension/MIME."
                 ),
@@ -680,7 +741,7 @@ fn check_type_mismatch(
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::TypeMismatch,
             level,
-            detector: "builtin.magic".to_owned(),
+            detector: "builtin.magic.mismatch".to_owned(),
             summary: format!("File header ({magic}) does not match extension."),
             detail: ext.map(|e| format!(".{e} vs {magic}")),
         });
@@ -697,7 +758,7 @@ fn inspect_zip_security(bytes: &[u8], ext: Option<&str>, report: &mut Attachment
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ArchiveHazard,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.archive".to_owned(),
+            detector: "builtin.archive.entries".to_owned(),
             summary: format!(
                 "Archive contains too many entries ({count} > {MAX_ARCHIVE_ENTRIES})."
             ),
@@ -726,7 +787,7 @@ fn inspect_zip_security(bytes: &[u8], ext: Option<&str>, report: &mut Attachment
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::ArchiveHazard,
                 level: AttachmentRiskLevel::HighRisk,
-                detector: "builtin.archive".to_owned(),
+                detector: "builtin.archive.traversal".to_owned(),
                 summary: "Archive contains path-traversal entry.".to_owned(),
                 detail: Some(raw_name.clone()),
             });
@@ -745,7 +806,7 @@ fn inspect_zip_security(bytes: &[u8], ext: Option<&str>, report: &mut Attachment
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::ArchiveHazard,
                 level: AttachmentRiskLevel::HighRisk,
-                detector: "builtin.archive".to_owned(),
+                detector: "builtin.archive.size".to_owned(),
                 summary: "Potential decompression bomb (excessive size or compression ratio)."
                     .to_owned(),
                 detail: Some(raw_name.clone()),
@@ -821,7 +882,7 @@ fn inspect_zip_security(bytes: &[u8], ext: Option<&str>, report: &mut Attachment
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ArchiveHazard,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.archive".to_owned(),
+            detector: "builtin.archive.executable".to_owned(),
             summary: "Archive contains an executable, script, or macro-enabled file.".to_owned(),
             detail: Some(entry),
         });
@@ -830,7 +891,7 @@ fn inspect_zip_security(bytes: &[u8], ext: Option<&str>, report: &mut Attachment
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ArchiveHazard,
             level: AttachmentRiskLevel::Suspicious,
-            detector: "builtin.archive".to_owned(),
+            detector: "builtin.archive.encrypted".to_owned(),
             summary: "Password-protected archive entries cannot be inspected statically."
                 .to_owned(),
             detail: None,
@@ -858,7 +919,7 @@ fn inspect_tar_security(bytes: &[u8], gzipped: bool, report: &mut AttachmentSecu
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::ArchiveHazard,
                 level: AttachmentRiskLevel::HighRisk,
-                detector: "builtin.tar".to_owned(),
+                detector: "builtin.tar.entries".to_owned(),
                 summary: format!("TAR archive exceeds entry limit ({MAX_ARCHIVE_ENTRIES})."),
                 detail: None,
             });
@@ -877,7 +938,7 @@ fn inspect_tar_security(bytes: &[u8], gzipped: bool, report: &mut AttachmentSecu
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::ArchiveHazard,
                 level: AttachmentRiskLevel::HighRisk,
-                detector: "builtin.tar".to_owned(),
+                detector: "builtin.tar.traversal".to_owned(),
                 summary: "TAR archive contains path-traversal entry.".to_owned(),
                 detail: Some(path_str.clone()),
             });
@@ -889,7 +950,7 @@ fn inspect_tar_security(bytes: &[u8], gzipped: bool, report: &mut AttachmentSecu
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::ArchiveHazard,
                 level: AttachmentRiskLevel::HighRisk,
-                detector: "builtin.tar".to_owned(),
+                detector: "builtin.tar.size".to_owned(),
                 summary: "TAR archive exceeds safe decompression size limit.".to_owned(),
                 detail: Some(path_str),
             });
@@ -906,7 +967,7 @@ fn inspect_tar_security(bytes: &[u8], gzipped: bool, report: &mut AttachmentSecu
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ArchiveHazard,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.tar".to_owned(),
+            detector: "builtin.tar.executable".to_owned(),
             summary: "TAR archive contains executable, script, or macro-enabled file.".to_owned(),
             detail: Some(entry),
         });
@@ -956,7 +1017,7 @@ fn inspect_pdf_security(bytes: &[u8], report: &mut AttachmentSecurityReport) {
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ActiveMacro,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.pdf".to_owned(),
+            detector: "builtin.pdf.active".to_owned(),
             summary: format!(
                 "PDF contains active script/launch actions ({}).",
                 active_hits.join(", ")
@@ -981,7 +1042,7 @@ fn inspect_pdf_security(bytes: &[u8], report: &mut AttachmentSecurityReport) {
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ExternalReference,
             level: AttachmentRiskLevel::Suspicious,
-            detector: "builtin.pdf".to_owned(),
+            detector: "builtin.pdf.actions".to_owned(),
             summary: format!(
                 "PDF contains auto-action, embedded file, or form submit ({}).",
                 notice_hits.join(", ")
@@ -1027,7 +1088,7 @@ fn inspect_svg_security(bytes: &[u8], report: &mut AttachmentSecurityReport) {
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ActiveMacro,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.svg".to_owned(),
+            detector: "builtin.svg.script".to_owned(),
             summary: "SVG contains active script or foreignObject elements (stripped in preview)."
                 .to_owned(),
             detail: None,
@@ -1036,7 +1097,7 @@ fn inspect_svg_security(bytes: &[u8], report: &mut AttachmentSecurityReport) {
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::ExternalReference,
             level: AttachmentRiskLevel::Notice,
-            detector: "builtin.svg".to_owned(),
+            detector: "builtin.svg.links".to_owned(),
             summary: "SVG contains external URL references (stripped in preview).".to_owned(),
             detail: None,
         });
@@ -1129,7 +1190,7 @@ fn inspect_png_stego(bytes: &[u8], report: &mut AttachmentSecurityReport) {
             report.push(AttachmentFinding {
                 kind: AttachmentThreatKind::SteganographySuspicion,
                 level: AttachmentRiskLevel::Suspicious,
-                detector: "builtin.stego".to_owned(),
+                detector: "builtin.stego.chunk".to_owned(),
                 summary: format!(
                     "PNG contains abnormally large metadata/private chunk '{chunk_name}' ({chunk_len} B)."
                 ),
@@ -1155,7 +1216,7 @@ fn inspect_gif_stego(bytes: &[u8], report: &mut AttachmentSecurityReport) {
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::SteganographySuspicion,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.stego".to_owned(),
+            detector: "builtin.stego.payload".to_owned(),
             summary: format!("GIF contains embedded polyglot/trailing payload ({embedded})."),
             detail: Some(embedded.to_owned()),
         });
@@ -1170,7 +1231,7 @@ fn check_trailing_stego(trailing: &[u8], marker_name: &str, report: &mut Attachm
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::SteganographySuspicion,
             level: AttachmentRiskLevel::HighRisk,
-            detector: "builtin.stego".to_owned(),
+            detector: "builtin.stego.payload".to_owned(),
             summary: format!(
                 "Polyglot/hidden payload ({embedded}) appended after {marker_name} ({} B).",
                 trailing.len()
@@ -1181,7 +1242,7 @@ fn check_trailing_stego(trailing: &[u8], marker_name: &str, report: &mut Attachm
         report.push(AttachmentFinding {
             kind: AttachmentThreatKind::SteganographySuspicion,
             level: AttachmentRiskLevel::Suspicious,
-            detector: "builtin.stego".to_owned(),
+            detector: "builtin.stego.trailing".to_owned(),
             summary: format!(
                 "Unexpected trailing data ({} B) appended after {marker_name}.",
                 trailing.len()
@@ -1444,6 +1505,10 @@ mod tests {
             evaluate_action(&report, AttachmentAction::OpenExternal),
             PolicyDecision::Confirm
         );
+        assert_eq!(
+            evaluate_action(&report, AttachmentAction::Save),
+            PolicyDecision::Confirm
+        );
     }
 
     #[test]
@@ -1567,6 +1632,36 @@ mod tests {
         assert!(!clean.contains("tracker.example"));
         assert!(clean.contains("<circle"));
         assert!(clean.contains("url(#g1)"));
+    }
+
+    #[test]
+    fn an_svg_from_a_drawing_program_is_still_one_once_sanitized() {
+        let drawn = r##"<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 9 9"
+            xmlns:xlink="http://www.w3.org/1999/xlink"
+            xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+            xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+            inkscape:version="1.4 (e7c3feb1, 2024-10-09)">
+            <sodipodi:namedview id="base" inkscape:zoom="2"><inkscape:grid id="grid"/></sodipodi:namedview>
+            <defs><path id="wing" d="M0 0h9v9z" sodipodi:nodetypes="ccc"/></defs>
+            <text xml:space="preserve">a  b</text>
+            <use xlink:href="#wing" inkscape:label="Wing" id="shown"/>
+        </svg>"##;
+        let clean = sanitize_svg(drawn).unwrap();
+        let document = roxmltree::Document::parse(&clean).unwrap();
+        let root = document.root_element();
+        assert_eq!(root.tag_name().namespace(), Some(SVG_NAMESPACE));
+        assert_eq!(root.attribute("version"), Some("1.1"));
+        let shown = root
+            .children()
+            .find(|node| node.attribute("id") == Some("shown"))
+            .unwrap();
+        assert_eq!(shown.attribute((XLINK_NAMESPACE, "href")), Some("#wing"));
+        assert_eq!(shown.attribute("label"), None);
+        assert!(
+            !clean.contains("namedview") && !clean.contains("grid"),
+            "{clean}"
+        );
+        assert!(clean.contains(r#"xml:space="preserve""#), "{clean}");
     }
 
     #[test]

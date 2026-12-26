@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fluxmail_proto::{Attachment, AttachmentAction, MessageId};
-use nsh_core::element::{blocking, pick_paths};
-use nsh_core::file_dialog::OpenDialog;
+use nsh_core::element::blocking;
+use nsh_core::prelude::file_dialog;
 
 use super::export::{attachment_filename, confirm_save, policy};
 use super::{AttachmentActions, AttachmentData, history_source, reader_generation, record_use};
@@ -142,13 +142,12 @@ async fn run_batch(
             file.generation = generation;
         }
     }
-    match pick_paths(OpenDialog::folders()).await {
-        Ok(dirs) => {
-            if let Some(dir) = dirs.and_then(|dirs| dirs.into_iter().next()) {
-                store.begin_attachment_batch(total, missing);
-                save_to_folder(store, extensions, &dir, files, missing).await;
-            }
+    match file_dialog().open_folder().await {
+        Ok(Some(dir)) => {
+            store.begin_attachment_batch(total, missing);
+            save_to_folder(store, extensions, &dir, files, missing).await;
         }
+        Ok(None) => {}
         Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
     }
 }

@@ -22,8 +22,7 @@ use fluxmail_proto::{
     TranslationRequest, attachment_kind,
 };
 use nsh_core::{
-    element::{blocking, open_url, pick_save_path, set_clipboard_text},
-    file_dialog::SaveDialog,
+    element::{blocking, open_url, set_clipboard_text},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -39,12 +38,15 @@ use super::{
 use crate::{
     attachment_actions::AttachmentActions,
     attachment_security::inspect_attachment_metadata,
-    commands::{MailTargets, MessageAction, MessageTarget},
-    extensions::{MessageContext, SlotId, SurfaceId, TranslationPayload, ensure_extensions},
+    commands::{MailTargets, MessageAction, MessageTarget, TriageAction, TriageTarget},
+    extensions::{
+        BUILTIN_GOOGLE_FREE_PROVIDER, MessageContext, SlotId, SurfaceId, TranslationPayload,
+        ensure_extensions,
+    },
     i18n::tr,
     mail_html_translate::{HtmlTranslationPlan, needs_translation},
     mail_security::{
-        BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, build_safe_html_document,
+        BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, ZoomStep, build_safe_html_document,
         clean_invisible_text, decode_cid_request_part, format_file_size, inspect_blocked_content,
         inspect_link, is_dangerous_attachment, parse_bridge_message, sanitize_filename,
         truncate_source_preview, visible_attachments,
@@ -60,8 +62,6 @@ use crate::{
         reader::{self as styled, AttachmentCardData},
     },
 };
-
-pub(crate) use print::clean_up_printed_pages;
 
 /// Standalone hot-swappable message reader column surface.
 pub(crate) fn mail_reader_surface() -> AnyElement {
@@ -199,6 +199,7 @@ fn selected_message(
     let viewing_source = signal(false);
     let web_unavailable = signal(false);
     let web_height = signal(store.cached_body_height(id).unwrap_or(260.0_f32));
+    let zoom = styled::BodyZoom::new();
     let once_remote_html = signal(None::<String>);
     let loading_remote = signal(false);
     let hovered_link = signal(None::<SharedString>);
@@ -218,6 +219,16 @@ fn selected_message(
                 b.is_some_and(|b| b.id == id && (b.text.is_some() || b.safe_html.is_some()))
             })
     });
+    let subject_shown = move || {
+        body.with(|body| {
+            selected.with(|message| {
+                message
+                    .as_ref()
+                    .map(|message| shown_subject(message, body).to_owned())
+            })
+        })
+        .unwrap_or_default()
+    };
     let needs_translate = computed(move || {
         if !prefs.show_translation_button() || !can_translate.get() {
             return false;
@@ -227,9 +238,7 @@ fn selected_message(
         let Some(body_text) = body_text else {
             return false;
         };
-        let subject = selected
-            .with(|msg| msg.as_ref().map(|m| m.subject.clone()))
-            .unwrap_or_default();
+        let subject = subject_shown();
         if subject.trim().is_empty() {
             needs_translation(&body_text, &target_code)
         } else {
@@ -237,6 +246,105 @@ fn selected_message(
             needs_translation(&sample, &target_code)
         }
     });
+    let is_phishing = computed(move || {
+        selected.with(|message| message.as_ref().is_some_and(|message| message.phishing()))
+    });
+    let sender_address = computed(move || {
+        body.with(|body| {
+            let protected_from = body
+                .and_then(|b| b.protected_headers.as_deref())
+                .and_then(|h| h.from.as_ref())
+                .map(|c| c.address.clone());
+            protected_from.or_else(|| {
+                selected.with(|message| {
+                    message
+                        .as_ref()
+                        .and_then(|m| m.from.as_ref())
+                        .map(|c| c.address.clone())
+                })
+            })
+        })
+    });
+    let location = computed(move || {
+        selected.with(|message| {
+            message
+                .as_ref()
+                .map(|message| (message.account, message.mailbox))
+        })
+    });
+    let folders = computed(move || {
+        location
+            .get()
+            .map_or_else(FolderActions::default, |(account, source)| {
+                FolderActions::new(
+                    store.mailboxes(),
+                    account,
+                    source,
+                    store.mail_configured(account),
+                    prefs.archive_folder(account),
+                )
+            })
+    });
+    let role = move || folders.with(|folders| folders.source_role);
+    let received = move || !matches!(role(), Some(MailboxRole::Sent | MailboxRole::Drafts));
+    let is_draft = computed(move || role() == Some(MailboxRole::Drafts));
+    let edit_draft = move || super::edit_draft(store, nav, id);
+    let reporting = signal(false);
+    let trust = trust::Trust::new(
+        store,
+        id,
+        body,
+        sender_address,
+        move || location.get().map(|(account, _)| account),
+        received,
+        reporting,
+    );
+    // Why every link of the message asks first, if it does.
+    let link_risk = computed(move || {
+        if is_phishing.get() {
+            Some(LinkWarning::PhishingMessage)
+        } else if trust.suspicious() {
+            Some(LinkWarning::SuspiciousSender)
+        } else {
+            trust.checking().then_some(LinkWarning::UncheckedSender)
+        }
+    });
+    let suspicious = computed(move || {
+        link_risk
+            .get()
+            .is_some_and(|risk| risk != LinkWarning::UncheckedSender)
+    });
+    // The verdict may arrive while the question about a link is open.
+    let asked_link = computed(move || {
+        let (url, mut warnings) = pending_link.get()?;
+        if let Some(risk) = link_risk.get() {
+            for warning in &mut warnings {
+                if *warning == LinkWarning::UncheckedSender {
+                    *warning = risk;
+                }
+            }
+        }
+        Some((url, warnings))
+    });
+    // The address a message names for complaints may be its forger's.
+    let doubtful_contact = computed(move || is_phishing.get() || !trust.cleared());
+    // A sender's standing permission holds only for mail that is theirs. The
+    // body may be older than the mark that it is junk or phishing.
+    let is_junk = computed(move || {
+        role() == Some(MailboxRole::Junk)
+            || selected.with(|message| {
+                message
+                    .as_ref()
+                    .is_some_and(|message| message.junk_state() == JunkState::Junk)
+            })
+    });
+    let remote_allowed =
+        computed(move || body.with(|body| body.is_some_and(|body| body.remote_allowed)));
+    let permitted = move || remote_allowed.get() && !is_phishing.get() && !is_junk.get();
+    let shows_remote = computed(move || {
+        once_remote_html.with(Option::is_some) || (permitted() && trust.honors_permission())
+    });
+    let awaits_sender = computed(move || !shows_remote.get() && permitted() && trust.checking());
     let prepared_html = computed(move || {
         body.with(|body| {
             let data = body?;
@@ -255,7 +363,7 @@ fn selected_message(
                 let mut prepared = build_safe_html_document(
                     rendered.as_deref().unwrap_or(html),
                     &data.attachments,
-                    data.remote_allowed,
+                    shows_remote.get(),
                     once.is_some(),
                 );
                 // A reused web view loads only a changed source: two
@@ -374,57 +482,6 @@ fn selected_message(
                 .is_some_and(|message| message.flags.flagged)
         })
     });
-    let is_phishing = computed(move || {
-        selected.with(|message| message.as_ref().is_some_and(|message| message.phishing()))
-    });
-    let sender_address = computed(move || {
-        body.with(|body| {
-            let protected_from = body
-                .and_then(|b| b.protected_headers.as_deref())
-                .and_then(|h| h.from.as_ref())
-                .map(|c| c.address.clone());
-            protected_from.or_else(|| {
-                selected.with(|message| {
-                    message
-                        .as_ref()
-                        .and_then(|m| m.from.as_ref())
-                        .map(|c| c.address.clone())
-                })
-            })
-        })
-    });
-    let location = computed(move || {
-        selected.with(|message| {
-            message
-                .as_ref()
-                .map(|message| (message.account, message.mailbox))
-        })
-    });
-    let folders = computed(move || {
-        location
-            .get()
-            .map_or_else(FolderActions::default, |(account, source)| {
-                FolderActions::new(
-                    store.mailboxes(),
-                    account,
-                    source,
-                    store.mail_configured(account),
-                    prefs.archive_folder(account),
-                )
-            })
-    });
-    let role = move || folders.with(|folders| folders.source_role);
-    let received = move || !matches!(role(), Some(MailboxRole::Sent | MailboxRole::Drafts));
-    let reporting = signal(false);
-    let trust = trust::Trust::new(
-        store,
-        id,
-        body,
-        sender_address,
-        move || location.get().map(|(account, _)| account),
-        received,
-        reporting,
-    );
     let printing = print::Printing {
         store,
         id,
@@ -432,7 +489,7 @@ fn selected_message(
         envelope,
         prepared_html,
         shows_html,
-        once_remote_html,
+        shows_remote,
         translated,
         show_translated,
         actions,
@@ -442,6 +499,9 @@ fn selected_message(
     let choosing_archive = signal(None);
     let creating_archive = signal(false);
     let pending = signal(None::<Action>);
+    // The message is on its way out: neither a flag that changes nor a
+    // question still open says so.
+    let leaving = signal(false);
 
     // Wait for the picker to close before dispatch. Once started,
     // the operation reports its failure even if this message is left.
@@ -463,7 +523,7 @@ fn selected_message(
         });
         let owner = Owner::current();
         store.run_operation(async move {
-            match apply(store, id, folders, action, owner).await {
+            match apply(store, id, folders, action, owner, leaving).await {
                 Ok(departed) => {
                     if let Some(receipt) = receipt {
                         store.notifications().moved(receipt);
@@ -476,7 +536,10 @@ fn selected_message(
                 }
                 Err(error) => store.report("notifications.message_action", error),
             }
-            pending.try_set(None);
+            batch(|| {
+                leaving.try_set(false);
+                pending.try_set(None);
+            });
         });
     });
     let busy = move || creating_archive.get() || pending.with(Option::is_some);
@@ -488,9 +551,7 @@ fn selected_message(
     };
     let trigger_translate = move |target_code: String| {
         let provider_id = prefs.translation().provider;
-        let subject = selected
-            .with_untracked(|msg| msg.as_ref().map(|m| m.subject.clone()))
-            .unwrap_or_default();
+        let subject = untracked(subject_shown);
         let plan = untracked(|| {
             if web_unavailable.get() {
                 return None;
@@ -521,11 +582,19 @@ fn selected_message(
                 .done(nsh_core::t!("mail.reader.nothing_to_translate"));
             return;
         }
+        let dynamic_provider = untracked(|| extensions.translator(&provider_id));
+        // The text goes to nobody the person did not choose.
+        if dynamic_provider.is_none() && provider_id != BUILTIN_GOOGLE_FREE_PROVIDER {
+            store.report(
+                "notifications.translate",
+                Message::Label("translation.provider.missing"),
+            );
+            return;
+        }
 
         let seq = translation_seq.get_untracked().wrapping_add(1);
         translation_seq.set(seq);
         translating.set(true);
-        let dynamic_provider = untracked(|| extensions.translator(&provider_id));
         // Spawn on the store's root owner so re-rendering the translation
         // notice (which disposes its dropdown menu's owner when `translating`
         // flips to `true`) does not cancel the in-flight translation task.
@@ -541,8 +610,6 @@ fn selected_message(
                 .map(|res| (label, res.detected_source, res.translations))
                 .map_err(Message::Unavailable)
             } else {
-                // Fall back to the built-in free Google Translate provider when no
-                // extension overrides the selected provider ID.
                 let request = TranslationRequest {
                     provider: TranslationProvider::GoogleFree,
                     source: None,
@@ -632,16 +699,9 @@ fn selected_message(
     });
     let archive = move || folders.with(|f| f.archive);
     let deletion = move || folders.with(FolderActions::deletion);
-    let split = ensure_mail_workspace().split;
-    let quick_draft = signal(split.quick_draft(id));
-    effect(move || {
-        let text = quick_draft.get();
-        split.set_quick_draft(id, text);
-    });
+    let quick_reply = computed(move || store.quick_reply(id));
     let answer = move |everyone: bool| {
-        let mut draft = String::new();
-        quick_draft.update(|value| draft = std::mem::take(value));
-        split.set_quick_draft(id, String::new());
+        let draft = store.take_quick_reply(id);
         let text = (!draft.trim().is_empty()).then(|| SharedString::from(draft));
         nav.open_compose(if everyone {
             ComposeRequest::ReplyAll(id, text)
@@ -671,12 +731,58 @@ fn selected_message(
             "mail.reader.trash"
         }
     };
-    // More than one recipient: there is someone else to answer.
-    let has_others = computed(move || {
+    // The account's other addresses are looked up only for a message that
+    // names someone besides its own address. Until they are here, only a
+    // second recipient counts, so an alias does not flash the button.
+    let account = computed(move || location.get().map(|(account, _)| account));
+    let own_address = computed(move || {
+        account
+            .get()
+            .map(|account| store.folder_account_address(account))
+            .unwrap_or_default()
+    });
+    let names_others = computed(move || {
         selected.with(|message| {
-            message
-                .as_ref()
-                .is_some_and(|message| message.to.len() + message.cc.len() > 1)
+            message.as_ref().is_some_and(|message| {
+                own_address.with(|own| {
+                    reaches_others(message, |address| own.eq_ignore_ascii_case(address))
+                })
+            })
+        })
+    });
+    let aliases = resource(
+        move || names_others.get().then(|| account.get()).flatten(),
+        move |account, _| async move {
+            store.identities().await.map(|identities| {
+                identities
+                    .into_iter()
+                    .filter(|identity| identity.account == account)
+                    .map(|identity| identity.address.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        },
+    );
+    let has_others = computed(move || {
+        if !names_others.get() {
+            return false;
+        }
+        let unknown = aliases.with_error(|error| error.is_some());
+        selected.with(|message| {
+            message.as_ref().is_some_and(|message| {
+                aliases.with(|aliases| {
+                    let Some(aliases) = aliases else {
+                        return unknown || message.to.len() + message.cc.len() > 1;
+                    };
+                    own_address.with(|own| {
+                        reaches_others(message, |address| {
+                            own.eq_ignore_ascii_case(address)
+                                || aliases
+                                    .iter()
+                                    .any(|alias| alias.eq_ignore_ascii_case(address))
+                        })
+                    })
+                })
+            })
         })
     });
     if let Some(targets) = use_context::<MailTargets>() {
@@ -687,6 +793,15 @@ fn selected_message(
                 MessageAction::ReplyAll => Some("mail.reader.reply_all"),
                 MessageAction::Forward => Some("mail.reader.forward"),
                 MessageAction::Print => printing.ready().then_some("mail.reader.print.action"),
+                MessageAction::ZoomIn => {
+                    (shows_html.get() && zoom.can(ZoomStep::In)).then_some("mail.reader.zoom_in")
+                }
+                MessageAction::ZoomOut => {
+                    (shows_html.get() && zoom.can(ZoomStep::Out)).then_some("mail.reader.zoom_out")
+                }
+                MessageAction::ZoomFit => {
+                    (shows_html.get() && zoom.can(ZoomStep::Fit)).then_some("mail.reader.zoom_fit")
+                }
                 MessageAction::Archive => {
                     (!busy() && can_archive()).then_some("mail.reader.archive")
                 }
@@ -712,16 +827,55 @@ fn selected_message(
                 MessageAction::ReplyAll => answer(true),
                 MessageAction::Forward => forward(),
                 MessageAction::Print => printing.start(),
+                MessageAction::ZoomIn => zoom.zoom(ZoomStep::In),
+                MessageAction::ZoomOut => zoom.zoom(ZoomStep::Out),
+                MessageAction::ZoomFit => zoom.zoom(ZoomStep::Fit),
                 MessageAction::Archive => file_away(),
                 MessageAction::Move => moving.set(true),
                 MessageAction::Delete => delete(),
                 MessageAction::ToggleRead => start(Action::Seen(!seen.get_untracked())),
                 MessageAction::ToggleStar => start(Action::Star(!starred.get_untracked())),
             }),
+            triage: TriageTarget {
+                label: Rc::new(move |action| match action {
+                    TriageAction::Junk if busy() => None,
+                    TriageAction::Junk => folders.with(|folders| folders.junk_action).map(|junk| {
+                        if junk {
+                            "mail.reader.mark_junk"
+                        } else {
+                            "mail.reader.not_junk"
+                        }
+                    }),
+                    action => selected.with(|message| {
+                        let message = message.as_deref()?;
+                        message_actions::triage_label(store, action, std::slice::from_ref(message))
+                    }),
+                }),
+                run: Rc::new(move |action| match action {
+                    TriageAction::Junk => {
+                        if let Some(junk) = folders.with_untracked(|folders| folders.junk_action) {
+                            start(Action::Junk(junk));
+                        }
+                    }
+                    action => {
+                        if let Some(message) = selected.get_untracked() {
+                            message_actions::run_triage(
+                                store,
+                                action,
+                                std::slice::from_ref(&*message),
+                            );
+                        }
+                    }
+                }),
+            },
         });
     }
     let phone = ui::phone::in_phone_shell();
     let respond = styled::toolbar_group()
+        .child(when(is_draft, move || {
+            styled::toolbar_button(|| (Icon::Pencil, None), tr("mail.reader.edit_draft"))
+                .on_press(edit_draft)
+        }))
         .child(
             styled::keyed_toolbar_button(
                 || (Icon::Reply, None),
@@ -802,8 +956,21 @@ fn selected_message(
         body,
         prepared_html,
         sender_address,
-        suspicious: computed(move || is_phishing.get() || trust.suspicious()),
+        suspicious,
+        can_allow_sender: computed(move || {
+            !remote_allowed.get()
+                && !suspicious.get()
+                && !trust.failed()
+                && !is_junk.get()
+                && !body.with(|body| {
+                    body.and_then(|body| body.security.as_ref())
+                        .is_some_and(|security| security.encrypted)
+                })
+                && sender_address.with(Option::is_some)
+        }),
         web_unavailable,
+        shows_remote,
+        awaits_sender,
         once_remote_html,
         loading: loading_remote,
         inspecting: inspecting_blocked,
@@ -910,6 +1077,24 @@ fn selected_message(
         .child(phone.then(ui::menu_separator))
         .child(message_actions::menu(store, action_targets))
         .child(ui::menu_separator())
+        .child(when(
+            move || shows_html.get() && zoom.can(ZoomStep::Actual),
+            move || {
+                ui::menu_item(
+                    Some(Icon::ZoomIn),
+                    tr("mail.reader.zoom_actual"),
+                    move || zoom.zoom(ZoomStep::Actual),
+                )
+            },
+        ))
+        .child(when(
+            move || shows_html.get() && zoom.can(ZoomStep::Fit),
+            move || {
+                ui::menu_item(Some(Icon::ZoomOut), tr("mail.reader.zoom_fit"), move || {
+                    zoom.zoom(ZoomStep::Fit)
+                })
+            },
+        ))
         .child(print::can_print().then(|| {
             ui::menu_item(
                 Some(Icon::Printer),
@@ -1198,8 +1383,19 @@ fn selected_message(
             reply_height,
             action_row()
                 .child(
-                    action_item(Icon::Reply, "compose.reply", false, tr("mail.reader.reply"))
-                        .on_press(open_reply),
+                    when(is_draft, move || {
+                        action_item(
+                            Icon::Pencil,
+                            "compose.outbox.edit",
+                            false,
+                            tr("mail.reader.edit_draft"),
+                        )
+                        .on_press(edit_draft)
+                    })
+                    .otherwise(move || {
+                        action_item(Icon::Reply, "compose.reply", false, tr("mail.reader.reply"))
+                            .on_press(open_reply)
+                    }),
                 )
                 .child(answer_all)
                 .child(when(can_archive, move || {
@@ -1231,11 +1427,15 @@ fn selected_message(
         .flex_1()
         .min_h(px(0.0))
         .child(header)
-        .child(when(busy, || ui::loading_banner("mail.reader.moving")))
+        .child(when(
+            move || creating_archive.get() || leaving.get(),
+            styled::moving_strip,
+        ))
         // Unkeyed, the next message reuses these native nodes: its HTML loads
         // into the warm WebView instead of a new one (process, data store and
         // a few frames). `styled::message` resets the scroll offset.
         .child(styled::message(
+            zoom,
             hovered_link,
             extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
                 dynamic(move || {
@@ -1276,9 +1476,10 @@ fn selected_message(
                             id,
                             prepared_html,
                             shows_html,
-                            is_phishing,
+                            link_risk,
                             web_unavailable,
                             web_height,
+                            zoom,
                             web_ready,
                             hovered_link,
                             pending_link,
@@ -1306,7 +1507,13 @@ fn selected_message(
                 .child(extensions.render_surface_with(
                     SurfaceId::ReaderQuickReply,
                     message_ctx,
-                    move || styled::quick_reply_bar(quick_draft, open_reply),
+                    move || {
+                        styled::quick_reply_bar(
+                            quick_reply,
+                            move |text| store.set_quick_reply(id, text),
+                            open_reply,
+                        )
+                    },
                 ))
                 .into_element()
         })
@@ -1314,13 +1521,12 @@ fn selected_message(
             message_source_dialog(store, id, move || viewing_source.set(false))
         }))
         .child(when(reporting, move || {
-            let fraud = untracked(|| is_phishing.get() || trust.suspicious());
-            let kind = if fraud {
+            let kind = if suspicious.get_untracked() {
                 AbuseKind::Fraud
             } else {
                 AbuseKind::Abuse
             };
-            abuse::abuse_dialog(store, id, kind, move || {
+            abuse::abuse_dialog(store, id, kind, doubtful_contact, move || {
                 reporting.try_set(false);
             })
         }))
@@ -1345,7 +1551,7 @@ fn selected_message(
             )
         }))
         .child(dynamic(move || {
-            pending_link.get().map(|(url, warnings)| {
+            asked_link.get().map(|(url, warnings)| {
                 let copy_url = url.clone();
                 let open_target = url.clone();
                 styled::link_confirm_dialog(
@@ -1373,20 +1579,15 @@ fn selected_message(
             if !inspecting_blocked.get() {
                 return None;
             }
-            let (raw_html, remote_allowed) = body.with(|body| {
-                body.and_then(|b| {
-                    let html = b.html.clone().or_else(|| b.safe_html.clone())?;
-                    Some((html, b.remote_allowed))
-                })
-            })?;
-            let allow_remote_https = remote_allowed || once_remote_html.with(Option::is_some);
+            let raw_html = body
+                .with(|body| body.and_then(|b| b.html.clone().or_else(|| b.safe_html.clone())))?;
             let items = inspect_blocked_content(&raw_html);
             let (preview_source, truncated) = truncate_source_preview(&raw_html);
             let full_source_for_copy = raw_html;
             Some(
                 styled::blocked_content_dialog(
                     items,
-                    allow_remote_https,
+                    shows_remote.get(),
                     SharedString::from(preview_source),
                     truncated,
                     copy_to_clipboard,
@@ -1449,7 +1650,7 @@ fn message_source_dialog(
 
 async fn save_eml(id: MessageId, bytes: Arc<Vec<u8>>) -> Result<(), String> {
     let name = format!("message-{}.eml", id.get());
-    if let Some(path) = pick_save_path(SaveDialog::new().file_name(&name)).await? {
+    if let Some(path) = file_dialog().file_name(&name).save_file().await? {
         blocking(move || std::fs::write(path, bytes.as_slice()))
             .await
             .map_err(|error| error.to_string())?
@@ -1493,14 +1694,18 @@ struct MessageWeb {
     id: MessageId,
     prepared_html: Memo<Option<Rc<PreparedHtml>>>,
     shows_html: Memo<bool>,
-    is_phishing: Memo<bool>,
+    link_risk: Memo<Option<LinkWarning>>,
     web_unavailable: Signal<bool>,
     web_height: Signal<f32>,
+    zoom: styled::BodyZoom,
     web_ready: Signal<bool>,
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
     cid_route: CidRoute,
 }
+
+/// How long a clicked link waits for the check of the sender before it asks.
+const SENDER_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The message's HTML, hidden while a fallback or nothing shows. It stays in
 /// the tree then too, so the web view outlives plain and loading messages.
@@ -1513,15 +1718,15 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
         id,
         prepared_html,
         shows_html,
-        is_phishing,
+        link_risk,
         web_unavailable,
         web_height,
+        zoom,
         web_ready,
         hovered_link,
         pending_link,
         cid_route,
     } = web;
-    let extent = signal(0.0_f32);
     let document = move || {
         prepared_html.with(|prepared| {
             prepared
@@ -1529,11 +1734,26 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
                 .map_or_else(String::new, |prepared| prepared.document.clone())
         })
     };
+    // The link clicked last, while nothing but the check of the sender
+    // stands between it and the browser.
+    let waiting = stored(None::<(String, String)>);
+    let owner = Owner::current();
+    let follow = move |risk: Option<LinkWarning>| {
+        if let Some((href, text)) = waiting.replace(None) {
+            owner.run(|| handle_link_click(&href, &text, risk, store, nav, pending_link));
+        }
+    };
+    effect(move || {
+        let risk = link_risk.get();
+        if risk != Some(LinkWarning::UncheckedSender) {
+            follow(risk);
+        }
+    });
     view()
         .style_when(move || !shows_html.get(), |style| style.hidden())
         .child(styled::html_body(
             document,
-            extent,
+            zoom,
             web_height,
             web_ready,
             move |raw: &str| {
@@ -1545,36 +1765,50 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
                         width,
                         height,
                         complete,
+                        zoom: report,
                     } => {
                         // A page whose images are still loading only grows.
                         // Until it completes, keep the taller height shown
                         // (a reopened message's last one, a reload's
                         // previous page): shrinking first would pull a
                         // reader already scrolled into it back.
-                        let height = if complete {
+                        // A zoom changes the height on purpose.
+                        let zoomed = report.is_some_and(|report| report.gesture > 0);
+                        let height = if complete || zoomed {
                             height
                         } else {
                             height.max(web_height.get_untracked())
                         };
                         batch(|| {
-                            extent.set(width);
                             web_height.set(height);
+                            zoom.follow(width, height, report);
                             web_ready.set(true);
                         });
-                        if complete {
+                        // It opens fitted again, whatever the zoom now.
+                        if complete && report.is_none_or(|report| report.fitted) {
                             store.remember_body_height(id, height);
                         }
                     }
+                    BridgeMessage::Zoom(step) => zoom.zoom_from_page(step),
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
-                        handle_link_click(
-                            &href,
-                            &text,
-                            is_phishing.get_untracked(),
-                            store,
-                            nav,
-                            pending_link,
+                        let risk = link_risk.get_untracked();
+                        let waits = matches!(
+                            inspect_link(&href, &text, risk),
+                            LinkDecision::Confirm { warnings, .. }
+                                if warnings == [LinkWarning::UncheckedSender]
                         );
+                        if !waits {
+                            waiting.replace(None);
+                            handle_link_click(&href, &text, risk, store, nav, pending_link);
+                        } else if waiting.replace(Some((href, text))).is_none() {
+                            owner.run(|| {
+                                spawn(async move {
+                                    timer(SENDER_CHECK_WAIT).await;
+                                    follow(link_risk.get_untracked());
+                                });
+                            });
+                        }
                     }
                 }
             },
@@ -1683,12 +1917,12 @@ fn message_content(ctx: ReaderContentCtx) -> Option<AnyElement> {
 fn handle_link_click(
     href: &str,
     display_text: &str,
-    is_phishing: bool,
+    sender: Option<LinkWarning>,
     store: Store,
     nav: Nav,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
 ) {
-    match inspect_link(href, display_text, is_phishing) {
+    match inspect_link(href, display_text, sender) {
         LinkDecision::Mailto(addr) => nav.open_compose(ComposeRequest::NewTo(addr)),
         LinkDecision::Open(url) => {
             spawn(async move {
@@ -1699,6 +1933,10 @@ fn handle_link_click(
         }
         LinkDecision::Confirm { url, warnings } => {
             pending_link.set(Some((SharedString::from(url), warnings)));
+        }
+        LinkDecision::Phone { number, warnings } => {
+            let url = SharedString::from(format!("tel:{number}"));
+            pending_link.set(Some((url, warnings)));
         }
         LinkDecision::Blocked => {
             store.report(
@@ -1813,6 +2051,34 @@ impl BodyHandle {
             self.remote.refetch();
         }
     }
+
+    /// Reads the body again for `owner`, and shows it only if it changed.
+    /// The present one stays meanwhile, and when it cannot be read again.
+    fn refresh(self, owner: Owner) {
+        owner.run(|| {
+            if self.using_initial() || self.remote.loading() {
+                // Forgetting the body fails a load under way: start it over.
+                self.refetch();
+                return;
+            }
+            self.store.invalidate_body(self.id);
+            spawn(async move {
+                let Ok(body) = self.store.body(self.id).await else {
+                    return;
+                };
+                untracked(|| {
+                    let same = self.remote.with_error(|error| error.is_none())
+                        && self
+                            .remote
+                            .with(|shown| shown.is_some_and(|shown| shown.message == body));
+                    // A load started since then shows what it finds.
+                    if !same && !self.remote.loading() {
+                        self.remote.mutate(Body::new(body));
+                    }
+                });
+            });
+        });
+    }
 }
 
 #[derive(PartialEq)]
@@ -1831,12 +2097,18 @@ struct Envelope {
     date: Option<SharedString>,
 }
 
+/// The subject the reader shows: a protected one stands in for the outer one,
+/// which can have changed on the way.
+fn shown_subject<'a>(message: &'a MessageSummary, body: Option<&'a Body>) -> &'a str {
+    body.and_then(|body| body.protected_headers.as_deref())
+        .and_then(|headers| headers.subject.as_deref())
+        .unwrap_or(&message.subject)
+}
+
 impl Envelope {
     fn new(message: &MessageSummary, body: Option<&Body>) -> Self {
         let protected = body.and_then(|body| body.protected_headers.as_deref());
-        let subject = protected
-            .and_then(|headers| headers.subject.as_deref())
-            .unwrap_or(&message.subject);
+        let subject = shown_subject(message, body);
         let from = protected
             .and_then(|headers| headers.from.as_ref())
             .or(message.from.as_ref());
@@ -2220,13 +2492,31 @@ impl Action {
     }
 }
 
-/// True if the command moved or removed the message.
+/// Whether an answer to everyone goes to someone an answer to the sender
+/// leaves out; `is_own` knows the account's addresses. An answer to a
+/// message the account sent goes to its recipients either way.
+fn reaches_others(message: &MessageSummary, is_own: impl Fn(&str) -> bool) -> bool {
+    let from = message.from.as_ref().map(|from| from.address.trim());
+    if from.is_some_and(&is_own) {
+        return message.to.len() + message.cc.len() > 1;
+    }
+    message.to.iter().chain(&message.cc).any(|person| {
+        let address = person.address.trim();
+        !address.is_empty()
+            && !is_own(address)
+            && from.is_none_or(|from| !from.eq_ignore_ascii_case(address))
+    })
+}
+
+/// True if the command moved or removed the message. `leaving` turns true
+/// once it starts to, after any question.
 async fn apply(
     store: Store,
     id: MessageId,
     folders: Memo<FolderActions>,
     action: Action,
     owner: Owner,
+    leaving: Signal<bool>,
 ) -> Result<bool, Message> {
     match action {
         Action::Seen(seen) => {
@@ -2254,6 +2544,7 @@ async fn apply(
             Ok(false)
         }
         Action::Move(to) | Action::Archive(to) => {
+            leaving.try_set(true);
             // Delete-to-Trash can expunge mail when Trash is unavailable. A move cannot.
             store.move_message(id, to).await?;
             Ok(true)
@@ -2271,15 +2562,18 @@ async fn apply(
             if !folders.with_untracked(FolderActions::permanent_delete) {
                 return Err(Message::MailOperation);
             }
+            leaving.try_set(true);
             store.delete_message(id, true).await?;
             Ok(true)
         }
         Action::Junk(junk) => {
+            leaving.try_set(true);
             store.mark_junk(id, junk).await?;
             Ok(true)
         }
         Action::ReportPhishing => {
             let moves = folders.with_untracked(|f| f.source_role != Some(MailboxRole::Junk));
+            leaving.try_set(moves);
             store.report_phishing(id).await?;
             Ok(moves)
         }
@@ -2433,6 +2727,7 @@ mod tests {
             subscribed: true,
             selectable,
             color: None,
+            has_older: false,
             shared: false,
             rights: None,
         }

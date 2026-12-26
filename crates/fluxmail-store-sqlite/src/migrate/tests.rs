@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use fluxmail_engine::{Storage, StorageError};
-use fluxmail_proto::{Auth, Endpoint, ImapSettings, Security, ServerSettings};
+use fluxmail_engine::{InvitationRecord, Storage, StorageError};
+use fluxmail_proto::{AccountId, Auth, Endpoint, ImapSettings, Security, ServerSettings};
 use rusqlite::Connection;
 
 use super::*;
@@ -242,6 +242,53 @@ fn attachment_usage_upgrade_preserves_reader_listings_and_backfills_contacts_wit
 }
 
 #[test]
+fn the_sender_of_an_invitation_is_kept_whether_or_not_an_earlier_build_added_it() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == INVITATION_SENDER_STEP)
+        .unwrap();
+    for added in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fluxmail.sqlite");
+        {
+            let mut db = Connection::open(&path).unwrap();
+            prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+            if added {
+                db.execute_batch("ALTER TABLE invitations ADD COLUMN sender TEXT;")
+                    .unwrap();
+            }
+            db.execute_batch(
+                "INSERT INTO accounts (id, display_name, address)
+                    VALUES (1, 'Ada', 'ada@example.com');",
+            )
+            .unwrap();
+        }
+        let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+        let record = InvitationRecord {
+            account: AccountId::new(1),
+            uid: "weekly@example.org".to_owned(),
+            instance: String::new(),
+            sequence: 1,
+            cancelled: false,
+            organizer: Some("grace@example.org".to_owned()),
+            sent_by: None,
+            sender: Some("calendar@example.net".to_owned()),
+            stamp: Some(10),
+            response: None,
+            attendees: Vec::new(),
+        };
+        assert!(storage.put_invitation(&record).unwrap());
+        assert_eq!(
+            storage
+                .invitation(record.account, &record.uid, "")
+                .unwrap()
+                .as_ref(),
+            Some(&record)
+        );
+    }
+}
+
+#[test]
 fn nullable_attachment_migration_preserves_legacy_bits_and_message_bodies() {
     let mut db = Connection::open_in_memory().unwrap();
     let step = MIGRATIONS
@@ -334,6 +381,63 @@ fn contact_migration_recovers_details_and_group_members_from_saved_cards() {
         )
         .unwrap();
     assert_eq!(member, "abc");
+}
+
+#[test]
+fn generated_addresses_leave_the_collected_contacts_and_the_saved_ones_stay() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == GENERATED_CONTACTS_STEP)
+        .unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    let command = "1axcpq7nnr5bmlac4594-ada=example.com@lists.example";
+    let random = "reply+550e8400-e29b-41d4-a716-446655440000@example.org";
+    for (uid, address, collected, uses) in [
+        ("person", "bob@example.org", 1, 1),
+        ("command", command, 1, 5),
+        ("saved command", command, 0, 0),
+        ("random", random, 1, 1),
+        ("random in use", random, 1, 2),
+        ("saved random", random, 0, 1),
+    ] {
+        db.execute(
+            "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+                 collected, uses, addressbook, state)
+             VALUES (?1, '', json_array(json_object('address', ?2, 'label', NULL)), '[]', '', '',
+                 '', ?3, ?4, '', 'clean')",
+            rusqlite::params![uid, address, collected, uses],
+        )
+        .unwrap();
+    }
+    // Rows without a readable address must not keep the database from opening.
+    db.execute_batch(
+        "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+             collected, uses, addressbook, state)
+         VALUES ('no address', '', '[]', '[]', '', '', '', 1, 1, '', 'clean'),
+             ('damaged', '', '[{', '[]', '', '', '', 1, 1, '', 'clean');",
+    )
+    .unwrap();
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let left: Vec<String> = db
+        .prepare("SELECT uid FROM contacts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        left,
+        [
+            "person",
+            "saved command",
+            "random in use",
+            "saved random",
+            "no address",
+            "damaged"
+        ]
+    );
 }
 
 #[test]
@@ -803,7 +907,7 @@ fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
     // The mailbox is a subscribed, selectable server folder.
     let inbox = storage.mailboxes(Some(ada)).unwrap().remove(0);
     assert!(inbox.mailbox.subscribed && inbox.mailbox.selectable);
-    assert!(!inbox.local && !inbox.has_older);
+    assert!(!inbox.local && !inbox.mailbox.has_older);
     assert_eq!(inbox.sync_state, None);
     assert_eq!(inbox.parent_remote, None);
     assert_eq!(inbox.uid_validity, Some(7));
@@ -1150,6 +1254,131 @@ fn mailboxes_synced_before_their_history_was_tracked_have_all_older_mail_read_ag
 }
 
 #[test]
+fn messages_from_before_arrivals_were_kept_take_their_save_date_for_it() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == ARRIVAL_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+         INSERT INTO mailboxes (id, account_id, remote, path, role)
+            VALUES (1, 1, 'INBOX', '[\"INBOX\"]', 'inbox');
+         INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen, flagged,
+                               answered, draft, size, saved_at)
+            VALUES (1, 1, 1, 'Told', '[]', 100, 1, 0, 0, 0, 10, 500),
+                   (2, 1, 2, 'Not told', '[]', 100, 1, 0, 0, 0, 10, NULL);",
+    )
+    .unwrap();
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+
+    let arrived: Vec<Option<i64>> = db
+        .prepare("SELECT arrived_at FROM messages ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(arrived, [Some(500), None]);
+}
+
+#[test]
+fn site_icons_not_found_before_are_looked_for_again() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == SITE_ICON_MISSES_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    db.execute_batch(
+        "INSERT INTO site_icons (domain, media_type, data, checked_at)
+            VALUES ('found.example', 'image/png', X'89504E47', 100),
+                   ('missing.example', NULL, NULL, 100);",
+    )
+    .unwrap();
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+
+    let known: Vec<String> = db
+        .prepare("SELECT domain FROM site_icons")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(known, ["found.example"]);
+}
+
+#[test]
+fn stored_logos_become_copies_or_are_taken_out() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == COPIED_LOGOS_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    let nested = |levels: usize| {
+        let logo = SenderLogo {
+            domain: "example.com".to_owned(),
+            selector: "default".to_owned(),
+            svg: fluxmail_proto::Bytes(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg"><title>x</title>{}<rect width="9" height="9"/>{}</svg>"#,
+                    "<g>".repeat(levels),
+                    "</g>".repeat(levels)
+                )
+                .into_bytes(),
+            ),
+            verified: false,
+            certificate: None,
+        };
+        serde_json::to_string(&logo).unwrap()
+    };
+    for (domain, logo) in [
+        ("none.example", None),
+        ("plain.example", Some(nested(2))),
+        ("hostile.example", Some(nested(1000))),
+        ("damaged.example", Some("{".to_owned())),
+    ] {
+        db.execute(
+            "INSERT INTO sender_logos (domain, logo, checked_at) VALUES (?1, ?2, 100)",
+            rusqlite::params![domain, logo],
+        )
+        .unwrap();
+    }
+    // Damage that `quick_check` does not find.
+    db.execute_batch(
+        "INSERT INTO sender_logos (domain, logo, checked_at) VALUES
+            ('garbled.example', CAST(X'7BFF7D' AS TEXT), 100),
+            (CAST(X'FF' AS TEXT), '{', 100);",
+    )
+    .unwrap();
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+
+    let known: Vec<(String, Option<String>)> = db
+        .prepare("SELECT domain, logo FROM sender_logos ORDER BY domain")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let [(none, None), (plain, Some(logo))] = known.as_slice() else {
+        panic!("{known:?}");
+    };
+    assert_eq!(
+        (none.as_str(), plain.as_str()),
+        ("none.example", "plain.example")
+    );
+    let logo: SenderLogo = serde_json::from_str(logo).unwrap();
+    let svg = std::str::from_utf8(&logo.svg.0).unwrap();
+    assert!(svg.contains("<rect") && !svg.contains("<title"), "{svg}");
+    assert_eq!(logo.domain, "example.com");
+}
+
+#[test]
 fn adding_the_focused_column_keeps_stored_messages_unclassified() {
     let step = MIGRATIONS
         .iter()
@@ -1317,6 +1546,57 @@ fn migrating_a_released_database_backs_it_up_and_keeps_its_rows() {
     fs::remove_file(&backup).unwrap();
     drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
     assert!(!backup.exists());
+}
+
+#[test]
+fn only_the_copy_from_the_newest_migration_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    version_one(&path);
+    prepare(
+        &mut Connection::open(&path).unwrap(),
+        &MIGRATIONS[..2],
+        Some(&path),
+    )
+    .unwrap();
+    assert_eq!(user_version_of(&backup_path(&path, 1)), 1);
+
+    drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
+
+    assert_eq!(user_version_of(&backup_path(&path, 2)), 2);
+    assert!(!backup_path(&path, 1).exists());
+}
+
+#[test]
+fn an_upgrade_that_took_two_attempts_keeps_the_copy_from_before_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    version_one(&path);
+    // The first pending step commits, the second fails.
+    let error = prepare(
+        &mut Connection::open(&path).unwrap(),
+        &[MIGRATIONS[0], MIGRATIONS[1], "NOT SQL"],
+        Some(&path),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, OpenError::Migration { version: 3, .. }),
+        "{error}"
+    );
+    assert_eq!(user_version_of(&path), 2);
+
+    drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
+    assert_eq!(user_version_of(&backup_path(&path, 1)), 1);
+
+    // The next upgrade starts from a complete schema: its copy replaces them.
+    let mut steps = MIGRATIONS.to_vec();
+    steps.push("CREATE TABLE later (id INTEGER PRIMARY KEY);");
+    prepare(&mut Connection::open(&path).unwrap(), &steps, Some(&path)).unwrap();
+    let version = i64::try_from(MIGRATIONS.len()).unwrap();
+    assert_eq!(user_version_of(&backup_path(&path, version)), version);
+    for older in 1..version {
+        assert!(!backup_path(&path, older).exists(), "version {older}");
+    }
 }
 
 #[test]

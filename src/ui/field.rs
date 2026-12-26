@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
-    glass::{floating, native_glass},
+    glass::{Host, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
     tokens::{HAIRLINE, RING_WIDTH, SHORT_FIELD_WIDTH, control_height},
@@ -271,7 +271,7 @@ pub(crate) fn search_field(
 pub(super) fn touch_search_frame(frame: View) -> View {
     let frame = frame.ps_3p5().pe_1().rounded_full();
     if native_glass() {
-        return floating(frame, || theme().popover);
+        return material(Host::Window).lay(frame, Weight::Mark, || theme().popover);
     }
     frame
         .bg(move || theme().foreground.opacity(0.055))

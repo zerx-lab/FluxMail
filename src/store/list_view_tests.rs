@@ -1,0 +1,381 @@
+//! The mail list's header and empty states over the real engine, with sync
+//! states told and page reads held back as a slow server would.
+
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_proto::{
+    MailView, MailboxRole, MessageFlags, MessageScope, MessageSummary, NewAccount, ThreadId,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::platform::{Idiom, Os};
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::Headless;
+use serde_json::json;
+use tempfile::tempdir;
+
+use super::*;
+use crate::backend::{Backend, open_ephemeral};
+
+const ACCOUNT: AccountId = AccountId::new(1);
+const MESSAGE: MessageId = MessageId::new(1);
+const SUBJECT: &str = "Dome schedule";
+/// The newer message a server tells of while others keep changing.
+const ARRIVAL: &str = "Comet sighted";
+const SHOW_ALL: &str = "id:pane-mailbox >> role:button[Show all messages]";
+const GONE: Duration = Duration::from_secs(5);
+/// Longer than an answer of the engine takes to arrive.
+const SETTLED: Duration = Duration::from_millis(300);
+/// Longer than a burst of changes lasts, so each change stands alone.
+const APART: Duration = Duration::from_millis(150);
+/// Longer than the changes are apart.
+const SLOW_READ: Duration = Duration::from_millis(400);
+
+/// Page reads that wait. Only one test holds them.
+static HELD: AtomicU32 = AtomicU32::new(0);
+/// The page reads a burst of changes caused. Only one test counts them.
+static COUNTED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The page reads that changes during a held one caused, itself included.
+/// Only one test counts them.
+static RELOADS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+thread_local! {
+    static GATE: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
+    static READS: Cell<u32> = const { Cell::new(0) };
+    /// Whether [`ARRIVAL`] is there and pages are read slowly.
+    static ARRIVED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct HoldingBackend(SharedBackend);
+
+impl Backend for HoldingBackend {
+    fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        // The sidebar counts what is set aside with a page read of its own.
+        let listed = matches!(
+            &query,
+            Query::Messages { scope, .. } if *scope != MessageScope::View(MailView::SetAside)
+        );
+        let gate = if listed {
+            READS.set(READS.get() + 1);
+            GATE.with_borrow(|gate| gate.as_ref().map(|(_, closed)| closed.clone()))
+        } else {
+            None
+        };
+        let answer = self.0.request(query);
+        if listed && ARRIVED.get() {
+            return Box::pin(async move {
+                timer(SLOW_READ).await;
+                let mut answer = answer.await?;
+                if let Response::Messages(rows) = &mut answer
+                    && let Some(older) = rows.first().cloned()
+                {
+                    let newer = MessageSummary {
+                        id: MessageId::new(2),
+                        thread: ThreadId::new(2),
+                        subject: ARRIVAL.to_owned(),
+                        date: older.date + 1,
+                        ..older
+                    };
+                    rows.insert(0, newer);
+                }
+                Ok(answer)
+            });
+        }
+        let Some(gate) = gate else {
+            return answer;
+        };
+        HELD.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            while gate.recv().await.is_ok() {}
+            answer.await
+        })
+    }
+
+    fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        self.0.send(command)
+    }
+
+    fn subscribe(&self) -> Receiver<Event> {
+        self.0.subscribe()
+    }
+}
+
+fn open_holding() -> BoxFuture<Result<SharedBackend, Failure>> {
+    let engine = open_ephemeral();
+    Box::pin(async move { Ok(Rc::new(HoldingBackend(engine.await?)) as SharedBackend) })
+}
+
+#[component]
+fn ListApp() -> impl IntoElement {
+    let shell = crate::app_shell(open_holding, None, None);
+    let store = use_context::<Store>().unwrap();
+    on_host_event("sync", move |state| {
+        store.apply(Event::SyncStateChanged(AccountSync {
+            account: ACCOUNT,
+            state: serde_json::from_value(state.clone()).unwrap(),
+            retry_at: None,
+        }));
+    });
+    on_host_event("reload-slowly", move |_| {
+        GATE.replace(Some(async_channel::unbounded()));
+        store.apply(Event::MessagesUpserted(Vec::new()));
+    });
+    on_host_event("release", |_| drop(GATE.take()));
+    // The message leaves while the list reads a page that still has it. That
+    // answer arrives next, and the one to the reading after it never does.
+    on_host_event("leave-while-reading", move |_| {
+        GATE.replace(Some(async_channel::unbounded()));
+        let before = READS.get();
+        store.apply(Event::MessagesUpserted(Vec::new()));
+        spawn(async move {
+            while READS.get() == before {
+                timer(Duration::from_millis(5)).await;
+            }
+            store.apply(Event::MessagesRemoved { ids: vec![MESSAGE] });
+            drop(GATE.replace(Some(async_channel::unbounded())));
+        });
+    });
+    // A sync tells of its messages one after another. The count is taken
+    // once the list has had time to read what the last one changed.
+    on_host_event("upserts", move |count| {
+        let count = count.as_u64().unwrap();
+        spawn(async move {
+            timer(Duration::from_secs(1)).await;
+            READS.set(0);
+            for _ in 0..count {
+                store.apply(Event::MessagesUpserted(Vec::new()));
+                timer(Duration::from_millis(5)).await;
+            }
+            timer(Duration::from_secs(1)).await;
+            COUNTED.store(READS.get(), Ordering::SeqCst);
+        });
+    });
+    // A long sync, still telling of changes when the test is over.
+    on_host_event("arrive-amid-changes", move |_| {
+        ARRIVED.set(true);
+        spawn(async move {
+            for _ in 0..200 {
+                store.apply(Event::MessagesUpserted(Vec::new()));
+                timer(APART).await;
+            }
+        });
+    });
+    on_host_event("change-while-reading", move |_| {
+        spawn(async move {
+            timer(Duration::from_secs(1)).await;
+            GATE.replace(Some(async_channel::unbounded()));
+            READS.set(0);
+            for _ in 0..5 {
+                store.apply(Event::MessagesUpserted(Vec::new()));
+                timer(APART).await;
+            }
+            drop(GATE.take());
+            timer(Duration::from_secs(1)).await;
+            RELOADS.store(READS.get(), Ordering::SeqCst);
+        });
+    });
+    shell
+}
+
+/// The desktop app on an inbox of one read message without a star.
+fn start(data: &Path) -> Headless {
+    let message = NewMessage {
+        uid: 1,
+        subject: SUBJECT.to_owned(),
+        date: 1_700_000_000,
+        flags: MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        },
+        ..NewMessage::default()
+    };
+    let mut app = start_with(data, Some(message));
+    app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))
+        .unwrap();
+    app
+}
+
+/// The desktop app on an inbox of `message` alone, or of nothing.
+fn start_with(data: &Path, message: Option<NewMessage>) -> Headless {
+    let mut storage = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    // Without server settings no worker tells sync states of its own.
+    let (account, _) = storage
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    assert_eq!(account.id, ACCOUNT);
+    let inbox = storage
+        .insert_mailbox(
+            ACCOUNT,
+            &MailboxRecord {
+                remote: "INBOX".to_owned(),
+                path: vec!["INBOX".to_owned()],
+                role: MailboxRole::Inbox,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox
+        .id;
+    if let Some(message) = message {
+        let stored = storage.insert_messages(inbox, vec![message]).unwrap();
+        assert_eq!(stored.added[0].id, MESSAGE);
+    }
+    drop(storage);
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1280.0), px(860.0)),
+        ..EngineConfig::new(crate::configure_root(Root::of::<ListApp>()))
+    };
+    config.data_dir = Some(data.to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).unwrap()
+}
+
+/// The count of page reads once the app has stored it in `reads`.
+fn counted(app: &mut Headless, reads: &AtomicU32) -> u32 {
+    // `wait_until` looks again only when something renders, and the count
+    // does not.
+    let counted = (0..100).any(|_| {
+        app.wait(Duration::from_millis(50)).unwrap();
+        reads.load(Ordering::SeqCst) != u32::MAX
+    });
+    assert!(counted, "the reads were not counted");
+    reads.load(Ordering::SeqCst)
+}
+
+#[test]
+fn the_list_header_says_how_the_sync_stands() {
+    const SYNCING: &str = "id:pane-mailbox >> text:Syncing mail…";
+    const INCOMPLETE: &str = "id:pane-mailbox >> text:Mail sync is incomplete";
+    const SCOPE: &str = "id:pane-mailbox >> text:All accounts";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.wait_for(SCOPE).unwrap();
+
+    app.send_host_event("sync", json!(SyncState::Syncing))
+        .unwrap();
+    app.wait_for(SYNCING).unwrap();
+    assert!(!app.screen().matches(SCOPE).unwrap());
+
+    let failure = Failure::new(FailureKind::Unavailable, "the server is away");
+    app.send_host_event("sync", json!(SyncState::Failed(failure)))
+        .unwrap();
+    app.wait_for(INCOMPLETE).unwrap();
+    assert!(!app.screen().matches(SYNCING).unwrap());
+    assert!(!app.shows("Just updated"));
+
+    app.send_host_event("sync", json!(SyncState::Idle)).unwrap();
+    app.wait_for(SCOPE).unwrap();
+    assert!(!app.screen().matches(INCOMPLETE).unwrap());
+}
+
+#[test]
+fn a_burst_of_changes_reloads_the_list_at_most_twice() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    let mut reads = |count: u32| {
+        COUNTED.store(u32::MAX, Ordering::SeqCst);
+        app.send_host_event("upserts", json!(count)).unwrap();
+        counted(&mut app, &COUNTED)
+    };
+    let one = reads(1);
+    assert!(one > 0);
+    let burst = reads(20);
+    assert!(burst <= 2 * one, "{burst} reads, {one} for one change");
+}
+
+#[test]
+fn new_mail_shows_while_changes_keep_coming_faster_than_the_list_reads() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("arrive-amid-changes", json!(null))
+        .unwrap();
+    app.wait_for_within(&format!("id:pane-mailbox >> text:{ARRIVAL}"), GONE)
+        .unwrap();
+}
+
+#[test]
+fn changes_during_a_reload_cause_one_more() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("change-while-reading", json!(null))
+        .unwrap();
+    assert_eq!(counted(&mut app, &RELOADS), 2);
+}
+
+#[test]
+fn a_folder_known_to_be_empty_stays_so_during_later_syncs() {
+    const EMPTY: &str = "id:pane-mailbox >> text:No messages";
+    const FETCHING: &str = "id:pane-mailbox >> text:Checking the mail server…";
+    const SYNCING: &str = "id:pane-mailbox >> text:Syncing mail…";
+    let dir = tempdir().unwrap();
+    let mut app = start_with(dir.path(), None);
+    app.wait_for(EMPTY).unwrap();
+
+    // Until a sync ends, nobody knows what the server holds.
+    app.send_host_event("sync", json!(SyncState::Syncing))
+        .unwrap();
+    app.wait_for(FETCHING).unwrap();
+    assert!(!app.screen().matches(EMPTY).unwrap());
+
+    app.send_host_event("sync", json!(SyncState::Idle)).unwrap();
+    app.wait_for(EMPTY).unwrap();
+    app.wait_for_gone(SYNCING, GONE).unwrap();
+
+    app.send_host_event("sync", json!(SyncState::Syncing))
+        .unwrap();
+    app.wait_for(SYNCING).unwrap();
+    assert!(app.screen().matches(EMPTY).unwrap());
+    assert!(!app.screen().matches(FETCHING).unwrap());
+}
+
+#[test]
+fn a_message_that_left_does_not_return_with_an_older_answer() {
+    let row = format!("id:pane-mailbox >> text:{SUBJECT}");
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("leave-while-reading", json!(null))
+        .unwrap();
+    app.wait_for_gone(&row, GONE).unwrap();
+    // Nothing on screen tells that the answer arrived.
+    app.wait(SETTLED).unwrap();
+    assert!(!app.screen().matches(&row).unwrap());
+}
+
+#[test]
+fn a_reload_keeps_the_button_of_an_empty_list() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.press("role:button[/^Starred/]").unwrap();
+    app.wait_for(SHOW_ALL).unwrap();
+    let button = app.screen().press_target(SHOW_ALL).unwrap();
+    assert!(button.is_some());
+
+    app.send_host_event("reload-slowly", json!(null)).unwrap();
+    app.wait_until("the list reads its page again", GONE, |_| {
+        HELD.load(Ordering::SeqCst) > 0
+    })
+    .unwrap();
+    app.settle();
+    assert_eq!(app.screen().press_target(SHOW_ALL).unwrap(), button);
+
+    app.send_host_event("release", json!(null)).unwrap();
+    // Nothing on screen tells that the answer arrived.
+    assert!(app.wait_until("nothing", SETTLED, |_| false).is_err());
+    assert_eq!(app.screen().press_target(SHOW_ALL).unwrap(), button);
+    app.press(SHOW_ALL).unwrap();
+    app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))
+        .unwrap();
+}

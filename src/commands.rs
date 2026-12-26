@@ -29,10 +29,15 @@ pub(crate) enum MessageAction {
     ToggleRead,
     ToggleStar,
     Print,
+    /// Enlarges the message's body.
+    ZoomIn,
+    ZoomOut,
+    /// Lets the body follow the pane's width again.
+    ZoomFit,
 }
 
 impl MessageAction {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::Reply,
         Self::ReplyAll,
         Self::Forward,
@@ -42,6 +47,9 @@ impl MessageAction {
         Self::ToggleRead,
         Self::ToggleStar,
         Self::Print,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomFit,
     ];
 
     /// Its locale key while no message says which way it goes.
@@ -56,6 +64,9 @@ impl MessageAction {
             Self::ToggleRead => "mail.reader.mark_read",
             Self::ToggleStar => "mail.reader.star",
             Self::Print => "mail.reader.print.action",
+            Self::ZoomIn => "mail.reader.zoom_in",
+            Self::ZoomOut => "mail.reader.zoom_out",
+            Self::ZoomFit => "mail.reader.zoom_fit",
         }
     }
 
@@ -71,6 +82,9 @@ impl MessageAction {
             Self::ToggleRead => Some("mod+shift+u"),
             Self::ToggleStar => Some("mod+shift+l"),
             Self::Print => Some("mod+p"),
+            Self::ZoomIn => Some("mod+plus"),
+            Self::ZoomOut => Some("mod+-"),
+            Self::ZoomFit => Some("mod+0"),
         }
     }
 
@@ -79,7 +93,13 @@ impl MessageAction {
     pub(crate) fn changes_message(self) -> bool {
         !matches!(
             self,
-            Self::Reply | Self::ReplyAll | Self::Forward | Self::Print
+            Self::Reply
+                | Self::ReplyAll
+                | Self::Forward
+                | Self::Print
+                | Self::ZoomIn
+                | Self::ZoomOut
+                | Self::ZoomFit
         )
     }
 
@@ -87,6 +107,8 @@ impl MessageAction {
     pub(crate) fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Delete => &["delete", "mod+backspace"],
+            // `+` typed with Shift.
+            Self::ZoomIn => &["mod+shift+plus"],
             _ => &[],
         }
     }
@@ -155,6 +177,9 @@ pub(crate) enum Command {
     SyncMail,
     /// Shows a mailbox in the mail.
     GoTo(Mailbox),
+    /// Opens the calendar's tab.
+    Calendar,
+    NewEvent,
     /// Opens the contacts' tab.
     Contacts,
     NewContact,
@@ -240,6 +265,16 @@ pub(crate) struct MessageTarget {
     /// does not (tracked).
     pub(crate) label: Rc<dyn Fn(MessageAction) -> Option<&'static str>>,
     pub(crate) run: Rc<dyn Fn(MessageAction)>,
+    pub(crate) triage: TriageTarget,
+}
+
+/// How a reader or the list takes the triage commands.
+#[derive(Clone)]
+pub(crate) struct TriageTarget {
+    /// The locale key naming an action as it applies now; `None` while it
+    /// does not (tracked).
+    pub(crate) label: Rc<dyn Fn(TriageAction) -> Option<&'static str>>,
+    pub(crate) run: Rc<dyn Fn(TriageAction)>,
 }
 
 /// The mail list the search and sync commands act through.
@@ -251,10 +286,7 @@ pub(crate) struct ListTarget {
     /// Whether a sync can start now (tracked).
     pub(crate) can_sync: Rc<dyn Fn() -> bool>,
     pub(crate) sync: Rc<dyn Fn()>,
-    /// The locale key naming a triage action as it applies now; `None`
-    /// while it does not (tracked).
-    pub(crate) triage_label: Rc<dyn Fn(TriageAction) -> Option<&'static str>>,
-    pub(crate) triage: Rc<dyn Fn(TriageAction)>,
+    pub(crate) triage: TriageTarget,
 }
 
 /// The mail the commands act on. The list and every reader name themselves
@@ -313,8 +345,22 @@ impl MailTargets {
         (self.reader()?.label)(action)
     }
 
+    /// What takes `action`: the reader in front, which there is none of
+    /// while rows are picked, else the list. The review of strangers is the
+    /// list's alone.
+    fn triage(self, action: TriageAction) -> Option<TriageTarget> {
+        let reader = if action == TriageAction::Review {
+            None
+        } else {
+            self.reader()
+        };
+        reader
+            .map(|reader| reader.triage)
+            .or_else(|| self.list().map(|list| list.triage))
+    }
+
     fn triage_label(self, action: TriageAction) -> Option<&'static str> {
-        (self.list()?.triage_label)(action)
+        (self.triage(action)?.label)(action)
     }
 }
 
@@ -361,8 +407,7 @@ impl Command {
     /// Built-in commands, in the palette's order.
     pub(crate) fn all() -> Vec<Command> {
         let mut all = Command::mail();
-        all.extend(Mailbox::ALL.map(Command::GoTo));
-        all.extend([Command::Contacts, Command::NewContact, Command::Attachments]);
+        all.extend(Command::places());
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
@@ -379,6 +424,19 @@ impl Command {
         mail
     }
 
+    /// The app's own places, and what each of them makes.
+    fn places() -> Vec<Command> {
+        let mut places = Vec::from(Mailbox::ALL.map(Command::GoTo));
+        places.extend([
+            Command::Calendar,
+            Command::NewEvent,
+            Command::Contacts,
+            Command::NewContact,
+            Command::Attachments,
+        ]);
+        places
+    }
+
     /// Built-in commands merged with dynamically registered workspaces,
     /// settings sections, and extension commands in group order.
     pub(crate) fn all_with(extensions: Extensions) -> Vec<Command> {
@@ -393,8 +451,7 @@ impl Command {
         let mut all = Command::mail();
         push_custom(&mut all, Group::Mail);
 
-        all.extend(Mailbox::ALL.map(Command::GoTo));
-        all.extend([Command::Contacts, Command::NewContact, Command::Attachments]);
+        all.extend(Command::places());
         for ws in extensions.workspaces() {
             all.push(Command::GoToExtension(ws.id));
         }
@@ -431,6 +488,8 @@ impl Command {
             Command::SearchMail => Some("mail.search_label"),
             Command::SyncMail => Some("mail.refresh"),
             Command::GoTo(mailbox) => Some(mailbox.label()),
+            Command::Calendar => Some("calendar.title"),
+            Command::NewEvent => Some("calendar.new_event"),
             Command::Contacts => Some("contacts.title"),
             Command::Attachments => Some("attachments.title"),
             Command::NewContact => Some("book.new"),
@@ -464,6 +523,8 @@ impl Command {
             Command::SearchMail => UiLabel::Key("mail.search_label"),
             Command::SyncMail => UiLabel::Key("mail.refresh"),
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
+            Command::Calendar => UiLabel::Key("calendar.title"),
+            Command::NewEvent => UiLabel::Key("calendar.new_event"),
             Command::Contacts => UiLabel::Key("contacts.title"),
             Command::Attachments => UiLabel::Key("attachments.title"),
             Command::NewContact => UiLabel::Key("book.new"),
@@ -493,6 +554,8 @@ impl Command {
             | Command::SearchMail
             | Command::SyncMail => Group::Mail,
             Command::GoTo(_)
+            | Command::Calendar
+            | Command::NewEvent
             | Command::Contacts
             | Command::Attachments
             | Command::NewContact
@@ -548,10 +611,15 @@ impl Command {
     }
 
     /// Whether the command exists on this target at all, whatever is shown:
-    /// closing a pane, a tab or the window belongs to the desktops.
+    /// the calendar, and closing a pane, a tab or the window, belong to the
+    /// desktops.
     pub(crate) fn available_on_target(self) -> bool {
         match self {
-            Command::ClosePane | Command::CloseTab | Command::CloseWindow => is_desktop(),
+            Command::Calendar
+            | Command::NewEvent
+            | Command::ClosePane
+            | Command::CloseTab
+            | Command::CloseWindow => is_desktop(),
             _ => true,
         }
     }
@@ -571,6 +639,7 @@ impl Command {
             }
         }
         match self {
+            Command::Calendar | Command::NewEvent => is_desktop(),
             // Phones and tablets have neither tabs nor a window of the app's.
             Command::ClosePane => is_desktop() && cx.panes.closable(),
             Command::CloseTab => is_desktop() && cx.nav.active().closable_with(cx.extensions),
@@ -578,12 +647,9 @@ impl Command {
             Command::GoTo(_) => {
                 crate::store::try_use_store().is_some_and(|store| store.has_accounts())
             }
-            Command::Compose => crate::store::try_use_store().is_some_and(|store| {
-                store
-                    .accounts()
-                    .iter()
-                    .any(|account| account.settings.is_some())
-            }),
+            Command::Compose => {
+                crate::store::try_use_store().is_some_and(|store| store.has_sending_account())
+            }
             Command::Message(action) => cx.mail.label(action).is_some(),
             Command::Triage(action) => cx.mail.triage_label(action).is_some(),
             Command::SearchMail => cx.mail.list().is_some(),
@@ -600,8 +666,16 @@ impl Command {
     /// What its shortcut runs now: the first available of what goes
     /// before it, itself, and what it falls back to. `⌘W` / `Ctrl+W`
     /// closes a pane of the split shown first, then the tab, and the
-    /// window when neither can close, as an editor's does.
+    /// window when neither can close, as an editor's does. Under a dialog or
+    /// the palette it closes nothing: what it would close is out of reach.
     pub(crate) fn for_shortcut(self, cx: Context) -> Option<Command> {
+        if self == Command::CloseTab
+            && (cx.nav.modal_owns_keyboard()
+                || crate::store::try_use_store()
+                    .is_some_and(|store| store.notifications().open_dialogs() > 0))
+        {
+            return None;
+        }
         let (before, fallback) = match self {
             Command::CloseTab => (Some(Command::ClosePane), Some(Command::CloseWindow)),
             _ => (None, None),
@@ -643,8 +717,8 @@ impl Command {
                 }
             }
             Command::Triage(action) => {
-                if let Some(list) = mail.list() {
-                    (list.triage)(action);
+                if let Some(target) = mail.triage(action) {
+                    (target.run)(action);
                 }
             }
             Command::SearchMail => {
@@ -658,6 +732,8 @@ impl Command {
                 }
             }
             Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
+            Command::Calendar => crate::pages::open_calendar(nav, |_| {}),
+            Command::NewEvent => crate::pages::open_calendar(nav, |planner| planner.create()),
             Command::Contacts => crate::pages::open_contacts(nav, |_| {}),
             Command::Attachments => nav.activate(Tab::Attachments),
             Command::NewContact => crate::pages::open_contacts(nav, |book| book.create()),
@@ -730,6 +806,8 @@ mod tests {
                 | Command::SearchMail
                 | Command::SyncMail => Group::Mail,
                 Command::GoTo(_)
+                | Command::Calendar
+                | Command::NewEvent
                 | Command::Contacts
                 | Command::Attachments
                 | Command::NewContact

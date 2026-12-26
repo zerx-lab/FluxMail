@@ -343,11 +343,14 @@ fn editor(filters: Signal<Filters>, open: Signal<bool>) -> AnyElement {
         let notifications = crate::store::use_store().notifications();
         let dialog = notifications.enter_dialog();
         ui::dialog::ios_escape(dialog, dismiss);
+        let material = ui::glass::material(ui::glass::Host::Window);
         sheet()
             .open(Some(true))
             .side(Placement::Bottom)
             .accessibility_label(move || Some(SharedString::from(title())))
-            .popup_style(|s: StyleRefinement| ui::menu::surface(s).max_h(percentage(0.94)))
+            .popup_style(move |s: StyleRefinement| {
+                ui::menu::surface(s, material).max_h(percentage(0.94))
+            })
             .backdrop_style(|s: StyleRefinement| s.bg(ui::dialog::scrim))
             .on_cancel(dismiss)
             .child(content)

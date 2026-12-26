@@ -2,15 +2,15 @@
 
 行格式:`- [<id>](entries/<id>.md) · <kind> · <summary>`;kind 取 decision|constraint|gotcha|preference|fact。协议见 `.omp/RULES.md`。
 
-- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 用 ephemeral;手机分栏设 Os::Android;滑杆与活动栏用 Tab 聚焦,外观页模糊强度滑杆须是最后一个 Tab 停靠点;非负 nth;文字 shows、选择器 matches;点击前先等控件出现(满载时会抢跑);窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件;逐个 press_key;假后端不得 panic
+- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 用 ephemeral;手机分栏设 Os::Android;手机导航页标题自 0.11.0 起算屏上文字;滑杆与活动栏用 Tab 聚焦,外观页模糊强度滑杆须是最后一个 Tab 停靠点;非负 nth;文字 shows、选择器 matches;点击前先等控件出现(满载时会抢跑);窗口合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件;逐个 press_key;假后端不得 panic
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target;nsh 自动选最新 NDK 并覆盖 CC_*,装坏的 NDK 须移出 sdk/ndk
-- [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.9.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
-- [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
+- [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH split_view 可用 sidebar_width/content_width 设 min/ideal/max,但不报告用户拖动后的宽度;桌面仍用受控 dock_area 保存和恢复列宽,用 window().restore_bounds(true) 恢复窗口位置
+- [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH(0.11.0 仍在)在 macOS/Windows 默认给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃,可用 content_background(false) 关掉;桌面主窗口表面仍不用 nav_stack/nav_page
 - [cn-imap-quirks](entries/cn-imap-quirks.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 就拒绝 SELECT(Unsafe Login);QQ 邮箱声明 IDLE 但实测不推送 EXISTS,新邮件到达后 SELECT 的 UIDNEXT 可能滞后,无 CONDSTORE/UNSELECT
 - [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID;FETCH 漏答不代表邮件已删
 - [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已启动已配置账户的同步线程。Store 先订阅，再取全部启动快照(含 Tags、SavedSearches、ReplyReminders)，随后消费事件；测试假后端漏答任一快照查询则整个 Store 不加载
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
-- [engine-test-barriers](entries/engine-test-barriers.md) · gotcha · PushFlags 通常不发 Idle；限流等待期间发件箱到期可独立处理。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
+- [engine-test-barriers](entries/engine-test-barriers.md) · gotcha · PushFlags 和发件箱处理都不发 Idle。发件测试等目标条目的结果事件或用 `settled` 作屏障，IMAP 正文请求用暂停点作屏障
 - [fts-trigram-search](entries/fts-trigram-search.md) · gotcha · message_search 是 FTS5 trigram 虚拟表。少于 3 个字符用 instr 做字面匹配。加列须重建表及删除触发器。通用文本条件限于 subject、sender、recipients、body。虚拟表由手写迁移管理
 - [oauth-provider-quirks](entries/oauth-provider-quirks.md) · fact · OAuth 服务商怪癖:Entra 拒绝 [::1] 回调(重定向主机保持 localhost);设备码只给 Microsoft(Google 禁 Gmail 范围);Fastmail 令牌端点是 /oauth/refresh;Yandex 回调须精确匹配含端口,只能吊销设备令牌
 - [doh-resolver-limits](entries/doh-resolver-limits.md) · fact · DoH JSON 接口差异:doh.pub 不支持 SRV 查询(400),不能作默认解析器;Google/AliDNS 用 /resolve,Cloudflare 用 /dns-query;发现阶段顺序中 Microsoft v2 必须最后(会发送完整地址)
@@ -19,7 +19,7 @@
 - [carddav-single-host](entries/carddav-single-host.md) · decision · fluxmail-carddav 只把凭据发往账户配置 URL 的主机,重定向或 href 指向其他主机即报 Protocol 错误;iCloud 这类跨主机服务商因此不可用,放宽前先设计按主机授权
 - [stable-rust-release-build](entries/stable-rust-release-build.md) · gotcha · 本机默认工具链是 nightly,发布 CI(macos-release.yml)用 stable;nightly 借用检查放行的写法(如 if let Some(x) = &mut self.f { return Ok(x) } 后再 insert)在 stable 报 E0499,改动后用 cargo +stable check 复核
 - [cargo-shared-target-lock](entries/cargo-shared-target-lock.md) · gotcha · 本机 huacnlee cargo 忽略 CARGO_TARGET_DIR/build-dir,所有检出共用 ~/.cargo/targets 并按单元 flock;多个子代理同时冷编译(如 rustup 更新后)会互锁挂死,需杀掉卡住的 cargo 后串行构建
-- [nsh-drag-ancestor-touch](entries/nsh-drag-ancestor-touch.md) · gotcha · NSH 0.10 拖拽源开始拖拽时只取消按下与 responder，祖先的 on_touch 仍收到整段 Move/End；on_touch 由手指向外(最内层先)触发，邮件行头像拖拽靠 PointerSelection::grab 标记让列表不起框选
+- [nsh-drag-ancestor-touch](entries/nsh-drag-ancestor-touch.md) · gotcha · NSH 0.11.0 拖拽源开始拖拽时只取消按下与 responder,祖先的 on_touch 仍收到整段 Move/End;on_touch 由手指向外(最内层先)触发,邮件行头像拖拽靠 PointerSelection::grab 标记让列表不起框选;放下的命中不看滚动裁剪;目标包在滚动区外时自动滚动不再发 DragOver,落点要在 on_scroll 里重算
 - [mail-parser-charset-gaps](entries/mail-parser-charset-gaps.md) · gotcha · mail-parser(full_encoding)把 ISO-2022-KR 与 HZ-GB-2312 整段替换为占位符,引擎在 parse/charsets.rs 自行解码;新增字符集问题先查这里
 - [pgp-crate-quirks](entries/pgp-crate-quirks.md) · gotcha · pgp 0.21.1:锁定私钥签名只报 invalid input(先查 is_encrypted 返回 PassphraseRequired);v6 有效期在直接密钥签名里;secret::export 忽略 public 参数，吊销/续期后用 Crypto::update_secret 同步
 - [carddav-ntlm-connection](entries/carddav-ntlm-connection.md) · decision · CardDAV 的 HTTP NTLM 每个请求在同一连接上走完三步握手,依赖 agent 每主机只留一条空闲连接加交换锁;服务器在 NTLM 质询里回 Connection: close 即报 Protocol 错误
@@ -27,15 +27,13 @@
 - [arrival-hooks-per-round](entries/arrival-hooks-per-round.md) · decision · 新邮件到达类钩子(回复提醒取消、IMAP 正文预取)挂在 worker 每轮同步末按轮运行,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
 - [jscontact-vcard-bridge](entries/jscontact-vcard-bridge.md) · gotcha · JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
 - [contacts-api-quirks](entries/contacts-api-quirks.md) · fact · Google People:syncToken 约 7 天过期回 400/410 须全量重拉且绑定 personFields;etag 冲突是 400 非 412;成员需 batchGet;缺作用域 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT,项目未启用 API 403 SERVICE_DISABLED。Graph:contactFolders 不列默认文件夹;delta 按文件夹;无 UID 查找(重试会重复)、无分组、无删照片
-- [nsh-part-state-styles](entries/nsh-part-state-styles.md) · gotcha · NSH 0.9.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
+- [nsh-style-gotchas](entries/nsh-style-gotchas.md) · gotcha · NSH 样式四坑:响应式样式总是覆盖静态样式(圆形按钮只设 .rounded_full(),不先绑定 .rounded(fn));布局用 React Native 默认值(flex_shrink 0),要让出宽度须显式 .flex_shrink(1.0) 或 .flex_1();部件样式(item_style 等)没有 focus:/hover: 方法,状态走 *_class 主题类;date_picker 的 focus:bg-accent 会盖掉 selected:bg-primary,焦点改用 focus-visible:ring
 - [modular-hot-ui-architecture](entries/modular-hot-ui-architecture.md) · preference · UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
-- [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
-- [nsh-rn-layout-defaults](entries/nsh-rn-layout-defaults.md) · gotcha · NSH 沿用 React Native 布局默认值(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
 - [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 监听 on_cancel 会抢先消费 Escape；受控 dialog 须设 close_on_escape(false) 才能返回子页或等待放弃确认；非输入控件的方向键用聚焦时绑定的 on_key_with，capture_keys/on_key_down 在 Headless 收不到
-- [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
+- [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图，不准启动 GUI 时用 layout_nodes + view_style 导出 SVG 看布局与配色),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios 或 android:跑真实系统界面并 app.screenshot 出 PNG;iOS 需 rustup target aarch64-apple-ios-sim;open 不可传 width/height;iOS 系统标签栏按不到,改用 Meta+k 命令面板或 Meta+逗号;iOS 的 app.back() 先走根的 escape,有 on_back_press 监听时即使返回 false 也不再退栈
-- [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 在 macOS 下 scrollable(false) 会拦截双轴滚轮；Android(0.10.1)上从 scrollable(false) WebView 起拖不滚外层 Scroll(nsh#6837);主帧拒绝 blob:null 和非 HTTP(S) base_url；Tree 自带滚动，需 render_item 画缩进与箭头；点 WebView 正文时外层祖先的按下/聚焦监听能收到
-- [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 的 dynamic 重建取消旧 Owner 的 spawn，仅复用静态同类节点；Owner 先销毁子节点再 cleanup；按键给最新绑定；Renderer 相同 key 和值跨挂载共享上下文
+- [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.11.0 WebView 在 macOS 下 scrollable(false) 会拦截双轴滚轮;正文缩放:触屏 WebView 不可宽于栏宽,用 transform 不用 CSS zoom,Windows 捏合要听 on_wheel+on_pinch_start;主帧拒绝 blob:null 和非 HTTP(S) base_url;Tree 自带滚动,需 render_item 画缩进与箭头;点 WebView 正文时外层祖先的按下/聚焦监听能收到
+- [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0–0.11.0 中 dynamic 重建会取消旧 Owner 下的 spawn;重建只复用静态子树里未加 key 的同类原生节点(嵌套区域总新建),阅读栏借此跨邮件复用 WebView;跨重建任务用稳定父 Owner;Owner 先销毁子节点再跑自身 cleanup，那里读自己的 stored/signal 会 panic 且被引擎吞掉、测试照过;按键给最新绑定(空处理也吞键);Renderer 相同 key 和值跨挂载共享上下文
 - [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿;桌面控件高度须与内容相称，不留偏高的条带
 - [reader-direct-actions](entries/reader-direct-actions.md) · preference · 首屏显示原生安全 HTML；退订不常驻信头；操作靠左，删除红色，归档可配置或隐藏；历史分批加载，打开旧信保留列表位置；多选用图标，完成靠右；附件中心专注找文件，保留同信关联
 - [verification-logging](entries/verification-logging.md) · preference · 邮件验证码识别要记录清楚判定过程，允许日志包含命中的验证码
@@ -43,4 +41,5 @@
 - [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
 - [calendar-local-first](entries/calendar-local-first.md) · decision · 日历本地优先:事件存 SQLite,iTIP 邀请按 uid 镜像到账户只读邀请日历;RRULE 按事件时区墙钟展开(DST 不变),floating 按查询 zone;提醒挂 snooze 计时线程,已发键持久化;单实例编辑/删除写 override(含时间/文本/提醒),邀请支持 EXDATE 与先实例后主事件
-- [nsh-date-picker-state-cascade](entries/nsh-date-picker-state-cascade.md) · gotcha · NSH date_picker 的 item_class 里 focus:bg-accent 会盖掉 selected:bg-primary,选中日期白字浅底看不清;焦点改 focus-visible:ring;禁用/外月 opacity 提到 0.6/0.65;浅色 primary #2563EB、muted-foreground #5B5F69
+- [glass-shell-and-sheet](entries/glass-shell-and-sheet.md) · preference · 用户嫌整窗铺玻璃发灰不好看；桌面玻璃只作外壳(标题栏、活动栏、侧栏共用一层底色、无分隔线)，列表与阅读栏放在一张实色圆角卡片里；macOS 窗口底用侧栏材质，不用 Liquid Glass
+- [nsh-svg-untrusted](entries/nsh-svg-untrusted.md) · gotcha · NSH 0.11.0 在应用进程内画 SVG,按字节识别(不看文件名与 MIME,含 svgz);三个 mask/pattern 互相引用或嵌套过深会撑爆 512 KB 工作线程栈,直接终止应用。陌生人的 SVG 只画 fluxmail_engine::drawable_svg 给出的抄写件,或在锁死的 WebView 里以 <img> 显示;text_view 的 Markdown 默认加载远程图片,附件须设 images: false

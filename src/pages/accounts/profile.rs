@@ -30,13 +30,13 @@ pub(super) fn profile_dialog(
     let error = signal(None::<Message>);
     let guard = Guard::new(error);
 
-    let color = move || marked.get_untracked().then(|| hue.get_untracked());
+    let color = move || marked.get().then(|| hue.get());
+    let changed = move || name.with(|name| name.trim() != saved_name) || color() != saved_color;
+    guard.hold(changed.clone(), move || saving.get());
     let dismiss = move || {
-        if saving.get_untracked() {
-            return;
+        if !saving.get_untracked() {
+            guard.leave(untracked(&changed), close);
         }
-        let dirty = name.with_untracked(|name| name.trim() != saved_name) || color() != saved_color;
-        guard.leave(dirty, close);
     };
     let save = move || {
         if saving.get_untracked() {
@@ -52,7 +52,7 @@ pub(super) fn profile_dialog(
             match store.rename_account(id, next).await {
                 Ok(()) => {
                     if owner.is_live() {
-                        preferences.set_account_color(id, color());
+                        preferences.set_account_color(id, untracked(color));
                         close();
                     }
                 }

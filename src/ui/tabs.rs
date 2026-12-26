@@ -12,11 +12,12 @@ use nsh_core::{geometry::Axis, prelude::*};
 use super::{
     UiLabel,
     button::ButtonSize,
-    glass::control,
+    glass::{self, control},
     icon::{Icon, IconSize, icon},
     menu::context_menu,
     motion::settle,
-    pane::{count_badge, sidebar_layout, unread_value},
+    pane::{count_badge, selection_stop, shares_selection, sidebar_layout, unread_value},
+    theme::primary_hover,
     tokens::{
         GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop,
         touch_slop_across,
@@ -132,9 +133,26 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                 .on_press(move |_: &()| on_select(value))
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
             let item = match variant {
-                TabsVariant::Sidebar => sidebar_layout(item)
-                    .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
-                    .active(|s| s.bg(move || theme().sidebar_accent)),
+                TabsVariant::Sidebar => {
+                    let item = match selection_stop(current.clone()) {
+                        Some(element) => item.element_ref(&element),
+                        None => item,
+                    };
+                    let shown = current.clone();
+                    sidebar_layout(item)
+                        .hover(move |s| {
+                            let shown = shown.clone();
+                            s.bg(move || {
+                                // The selection is behind the tab: a wash dims it.
+                                if shown() {
+                                    AdaptiveColor::TRANSPARENT
+                                } else {
+                                    theme().sidebar_accent.opacity(0.6)
+                                }
+                            })
+                        })
+                        .active(|s| s.bg(move || theme().sidebar_accent))
+                }
                 TabsVariant::Segmented => {
                     let height = px(control_height().0 - 2.0 * GROUP_INSET.0);
                     item.flex_row()
@@ -209,18 +227,24 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
             }
         },
     );
+    let selection = glass::selection();
     let list = tabs().accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))));
     match variant {
-        TabsVariant::Sidebar => list
-            .orientation(Axis::Vertical)
-            .gap_0p5()
-            .indicator_style(|s| {
-                s.left(px(0.0))
-                    .right(px(0.0))
-                    .rounded(move || theme().radius)
-                    .bg(move || theme().sidebar_accent)
-            })
-            .child(rows),
+        TabsVariant::Sidebar => {
+            let list = list.orientation(Axis::Vertical).gap_0p5();
+            let list = if shares_selection() {
+                list
+            } else {
+                list.indicator_style(move |s| {
+                    selection(
+                        s.left(px(0.0))
+                            .right(px(0.0))
+                            .rounded(move || theme().radius),
+                    )
+                })
+            };
+            list.child(rows)
+        }
         TabsVariant::Underline => list
             .orientation(Axis::Horizontal)
             .flex_row()
@@ -332,7 +356,7 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || match (active(), desktop) {
                             (true, true) => theme().foreground,
-                            (true, false) => theme().primary,
+                            (true, false) => primary_hover(),
                             (false, _) => theme().muted_foreground,
                         }),
                 )
@@ -347,7 +371,7 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                                 .tabular_nums()
                                 .text_color(move || {
                                     if active() && !desktop {
-                                        theme().primary
+                                        primary_hover()
                                     } else {
                                         theme().muted_foreground
                                     }

@@ -105,8 +105,8 @@ function Later({ copy }: { copy: DayCopy["later"] }) {
 }
 
 const poses = [
-  "-translate-x-6 -rotate-6 md:-translate-x-14",
-  "translate-x-6 rotate-5 md:translate-x-14",
+  "-translate-x-3 -rotate-6 sm:-translate-x-6 md:-translate-x-14",
+  "translate-x-3 rotate-5 sm:translate-x-6 md:translate-x-14",
   "translate-y-6 -rotate-1",
 ];
 
@@ -116,7 +116,7 @@ function Letters({ copy }: { copy: DayCopy["letters"] }) {
       {copy.names.map((name, index) => (
         <div
           key={name}
-          className={`${panel} col-start-1 row-start-1 w-64 px-6 py-6 md:w-72 ${poses[index]}`}
+          className={`${panel} col-start-1 row-start-1 w-52 px-6 py-6 sm:w-64 md:w-72 ${poses[index]}`}
         >
           <p>
             {copy.greeting[0]}

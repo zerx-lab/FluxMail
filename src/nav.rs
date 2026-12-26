@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, GmailView, MailCategory, MailView, MailboxId, MailboxRole, MessageId, MessageScope,
-    SavedSearchId, TagId,
+    Account, AccountId, ComposeId, GmailView, MailCategory, MailView, MailboxId, MailboxRole,
+    MessageId, MessageScope, SavedSearchId, TagId,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
@@ -18,6 +18,24 @@ use crate::{
     store::{AddMethod, Store, next_compose_id},
     ui::{Icon, UiLabel},
 };
+
+/// A message written here before, to be edited again.
+#[derive(PartialEq, Eq)]
+pub(crate) struct EditedDraft {
+    /// Everything but the files and what was written: its texts hold only
+    /// the message it quotes.
+    pub(crate) draft: Rc<fluxmail_proto::Draft>,
+    /// `draft` for another sender: its quote without the signature of the
+    /// one who wrote it. `None` when the quote holds none.
+    pub(crate) unsigned: Option<Rc<fluxmail_proto::Draft>>,
+    pub(crate) files: Vec<fluxmail_proto::NewAttachment>,
+    pub(crate) text: String,
+    pub(crate) html: Option<String>,
+    /// The saved draft it takes the place of.
+    pub(crate) replaces: Option<MessageId>,
+    /// It is kept nowhere else.
+    pub(crate) unsaved: bool,
+}
 
 /// The entry points for a new composition tab or modal.
 #[derive(Clone, PartialEq, Eq)]
@@ -33,6 +51,7 @@ pub(crate) enum ComposeRequest {
     /// Answers the sender and everyone else the message went to.
     ReplyAll(MessageId, Option<SharedString>),
     Forward(MessageId),
+    Edit(Rc<EditedDraft>),
 }
 
 impl ComposeRequest {
@@ -44,6 +63,7 @@ impl ComposeRequest {
             Self::Reply(_, _) => "compose.reply",
             Self::ReplyAll(_, _) => "compose.reply_all",
             Self::Forward(_) => "compose.forward",
+            Self::Edit(_) => "compose.edit.title",
         }
     }
 }
@@ -54,6 +74,8 @@ impl ComposeRequest {
 #[derive(Clone, PartialEq)]
 pub(crate) struct ComposeTabMeta {
     pub(crate) request: ComposeRequest,
+    /// The place selected as it opened, whose account a new message is from.
+    pub(crate) place: MailTarget,
     pub(crate) title: Option<SharedString>,
     pub(crate) dirty: bool,
     pub(crate) busy: bool,
@@ -65,6 +87,8 @@ pub(crate) struct ComposeTabMeta {
 pub(crate) struct MobileCompose {
     pub(crate) id: u64,
     pub(crate) request: ComposeRequest,
+    /// The place selected as it opened, whose account a new message is from.
+    pub(crate) place: MailTarget,
     /// Whether it holds edits a newer message must not replace.
     pub(crate) dirty: bool,
     /// Whether it is being sent or saved: it stays in front until that ends.
@@ -616,10 +640,21 @@ pub(crate) struct MailRoute {
 
 /// An account is a destination even before its first folder snapshot arrives.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MailTarget {
+pub(crate) enum MailTarget {
     Unified(Mailbox),
     Account(AccountId),
     Folder(MailboxId, Option<GmailView>),
+}
+
+impl MailTarget {
+    /// The account it belongs to; `None` for one of every account (tracked).
+    pub(crate) fn account(self, store: Store) -> Option<AccountId> {
+        match self {
+            Self::Unified(_) => None,
+            Self::Account(id) => Some(id),
+            Self::Folder(id, _) => store.folder_account(id),
+        }
+    }
 }
 
 /// How deep the settings' pages stand off the desktops: closed, the list of
@@ -631,7 +666,8 @@ enum SettingsPage {
     Section,
 }
 
-/// Installed by a settings section only while leaving would lose edits.
+/// Installed by a settings section, or a dialog over it, only while leaving
+/// would lose edits.
 type SettingsGuard = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 
 /// A `Copy` handle to where the person is: the root makes it and hands it
@@ -649,7 +685,8 @@ pub(crate) struct Nav {
     tabs: Signal<Vec<Tab>>,
     active: Signal<Tab>,
     section: Signal<SettingsSection>,
-    settings_guard: Signal<Option<SettingsGuard>>,
+    /// The one installed last asks for all of them.
+    settings_guards: Signal<Vec<SettingsGuard>>,
     settings_account: Signal<Option<AccountId>>,
     settings_page: Signal<SettingsPage>,
     extension_page: Signal<Option<ExtensionId>>,
@@ -698,7 +735,7 @@ impl Nav {
             tabs: signal(vec![Tab::Mail]),
             active: signal(Tab::Mail),
             section: signal(SettingsSection::default()),
-            settings_guard: signal_with(None, SignalEquals::Never),
+            settings_guards: signal_with(Vec::new(), SignalEquals::Never),
             settings_account: signal(None),
             settings_page: signal(SettingsPage::Closed),
             extension_page: signal(None),
@@ -730,11 +767,18 @@ impl Nav {
     }
 
     pub(crate) fn mail_account(self, store: Store) -> Option<AccountId> {
-        match self.mail_target.get() {
-            MailTarget::Unified(_) => None,
-            MailTarget::Account(id) => Some(id),
-            MailTarget::Folder(id, _) => store.folder_account(id),
-        }
+        self.mail_target.get().account(store)
+    }
+
+    /// The place selected in the activity bar (untracked).
+    fn compose_place(self) -> MailTarget {
+        untracked(|| match self.active.get() {
+            Tab::Attachments => self
+                .attachment_account
+                .get()
+                .map_or(MailTarget::Unified(Mailbox::Inbox), MailTarget::Account),
+            _ => self.mail_target.get(),
+        })
     }
 
     /// Opening the center takes a snapshot of the rail's scope. The mail
@@ -964,6 +1008,7 @@ impl Nav {
     /// leaves the open message or the drawer for its places.
     pub(crate) fn open_over_page(self) {
         self.dismiss_standalone_pages();
+        self.attachment_selecting.set(false);
         if let Some(id) = self
             .mobile_compose
             .with_untracked(|stack| stack.last().map(|compose| compose.id))
@@ -1234,9 +1279,15 @@ impl Nav {
     /// message already being written waits under the new one, its work
     /// kept; one left untouched gives way to it.
     pub(crate) fn open_compose(self, request: ComposeRequest) {
+        self.open_compose_as(next_compose_id(), request);
+    }
+
+    /// As [`Self::open_compose`], for a session whose id the caller needs.
+    pub(crate) fn open_compose_as(self, compose: ComposeId, request: ComposeRequest) {
+        let id = compose.0;
+        let place = self.compose_place();
         let dirty = matches!(request, ComposeRequest::WithAttachments { .. });
         if !is_desktop() {
-            let id = next_compose_id().0;
             batch(|| {
                 self.dismiss_standalone_pages();
                 self.release_composer();
@@ -1244,6 +1295,7 @@ impl Nav {
                     let compose = MobileCompose {
                         id,
                         request,
+                        place,
                         dirty,
                         busy: false,
                         importing: false,
@@ -1265,9 +1317,9 @@ impl Nav {
             });
             return;
         }
-        let id = next_compose_id().0;
         let meta = ComposeTabMeta {
             request,
+            place,
             title: None,
             dirty,
             busy: false,
@@ -1299,6 +1351,12 @@ impl Nav {
                 }
             });
         }
+    }
+    /// Whether an open compose tab holds unsaved work, or is sending or
+    /// saving it: quitting now would lose it.
+    pub(crate) fn compose_at_stake(self) -> bool {
+        self.compose_tabs
+            .with_untracked(|tabs| tabs.values().any(|meta| meta.dirty || meta.busy))
     }
 
     /// Looks up the metadata for an open desktop compose tab (tracked).
@@ -1411,30 +1469,32 @@ impl Nav {
     /// Keep the current page mounted until its owner approves leaving.
     pub(crate) fn guard_settings(self, guard: impl Fn(Box<dyn FnOnce()>) + 'static) {
         let guard: SettingsGuard = Rc::new(guard);
-        self.settings_guard.set(Some(Rc::clone(&guard)));
+        self.settings_guards
+            .update(|guards| guards.push(Rc::clone(&guard)));
         cleanup(move || {
-            // A new placement can mount before the old one is disposed.
-            if self
-                .settings_guard
-                .try_get()
-                .flatten()
-                .is_some_and(|current| Rc::ptr_eq(&current, &guard))
-            {
-                self.settings_guard.set(None);
+            // Only its own: a page's guard outlives that of a dialog over
+            // it, and a new placement can mount before the old one is
+            // disposed.
+            if let Some(mut guards) = self.settings_guards.try_get() {
+                guards.retain(|installed| !Rc::ptr_eq(installed, &guard));
+                self.settings_guards.try_set(guards);
             }
         });
     }
 
     pub(crate) fn settings_guarded(self) -> bool {
-        self.settings_guard.with(Option::is_some)
+        self.settings_guards.with(|guards| !guards.is_empty())
     }
 
     fn leave_settings(self, leave: impl FnOnce() + 'static) {
-        if let Some(guard) = self.settings_guard.get_untracked() {
+        let guard = self
+            .settings_guards
+            .with_untracked(|guards| guards.last().cloned());
+        if let Some(guard) = guard {
             guard(Box::new(move || {
                 batch(|| {
                     // A hidden settings tab stays mounted only while guarded.
-                    self.settings_guard.set(None);
+                    self.settings_guards.set(Vec::new());
                     leave();
                 });
             }));
@@ -1504,16 +1564,39 @@ impl Nav {
         self.settings_account.get()
     }
 
+    /// The one of `accounts` the desktop inspector shows: the requested
+    /// one, else the first (tracked).
+    pub(crate) fn shown_settings_account(self, accounts: &[Account]) -> Option<AccountId> {
+        self.settings_account()
+            .filter(|id| accounts.iter().any(|account| account.id == *id))
+            .or_else(|| accounts.first().map(|account| account.id))
+    }
+
     pub(crate) fn select_settings_account(self, account: Option<AccountId>) {
         self.settings_account.set(account);
     }
 
     /// Opens account settings with the given account selected on desktop.
+    /// Taking the place of another account's details closes their dialogs,
+    /// so it asks as leaving the section does.
     pub(crate) fn open_account_settings(self, account: AccountId) {
-        batch(|| {
-            self.select_settings_account(Some(account));
-            self.open_settings(SettingsSection::Accounts);
-        });
+        let open = move || {
+            batch(|| {
+                self.select_settings_account(Some(account));
+                self.open_settings(SettingsSection::Accounts);
+            });
+        };
+        let stays = self.section.get_untracked() == SettingsSection::Accounts
+            && (!is_desktop()
+                || untracked(|| {
+                    crate::store::try_use_store()
+                        .and_then(|store| self.shown_settings_account(&store.accounts()))
+                }) == Some(account));
+        if stays {
+            open();
+        } else {
+            self.leave_settings(open);
+        }
     }
 
     /// Whether the settings' page is open over the others (phones and
@@ -1560,10 +1643,13 @@ impl Nav {
     }
 
     /// Opens the dialog that adds an account at `step`, over the palette.
+    /// One already open stays as it is, with what was typed and its sign-in.
     pub(crate) fn open_add_account(self, step: AddStep) {
         batch(|| {
             self.palette.set(false);
-            self.add_account.set(Some(step));
+            if self.add_account.get_untracked().is_none() {
+                self.add_account.set(Some(step));
+            }
         });
     }
 
@@ -1763,6 +1849,245 @@ mod tests {
             return Err("The jump from All accounts did not select the destination folder".into());
         }
         Ok(())
+    }
+
+    /// What a pressed new mail alert does, while a dialog of the settings
+    /// holds something typed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opening_a_mail_alert_keeps_what_was_typed_in_a_settings_dialog() {
+        use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+        use fluxmail_proto::{EmailAddress, NewAccount};
+        use fluxmail_store_sqlite::SqliteStorage;
+        use nsh_core::platform::{Idiom, Os};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{DialogAnswer, Headless};
+
+        use crate::extensions::SlotId;
+
+        const BODY: &str = "The alerted message body.";
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, target) = {
+            let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+            let (account, _) = storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: "Ada".to_owned(),
+                    address: EmailAddress::parse("ada@example.org").unwrap(),
+                })
+                .unwrap();
+            let folder = storage
+                .insert_mailbox(
+                    account.id,
+                    &MailboxRecord {
+                        remote: "INBOX".to_owned(),
+                        path: vec!["INBOX".to_owned()],
+                        role: MailboxRole::Inbox,
+                        selectable: true,
+                        subscribed: true,
+                        parent_remote: None,
+                    },
+                )
+                .unwrap()
+                .mailbox
+                .id;
+            let message = NewMessage {
+                uid: 1,
+                subject: "Alerted".to_owned(),
+                date: 1,
+                raw: Some(
+                    format!(
+                        "From: Sender <sender@example.org>\r\n\
+                         Subject: Alerted\r\n\
+                         MIME-Version: 1.0\r\n\
+                         Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                         {BODY}"
+                    )
+                    .into_bytes(),
+                ),
+                ..NewMessage::default()
+            };
+            let added = storage.insert_messages(folder, vec![message]).unwrap();
+            (folder, added.added.first().unwrap().id)
+        };
+        let root = crate::test_root_with_extensions(move |extensions| {
+            extensions
+                .register_slot(
+                    SlotId::TitlebarEnd,
+                    ExtensionId::new("test.mail-alert"),
+                    0,
+                    move || {
+                        let nav = ensure_nav();
+                        on_host_event("open-alert", move |_| {
+                            nav.open_message(Some(folder), target);
+                        });
+                        view()
+                    },
+                )
+                .leak();
+        });
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1200.0), px(850.0)),
+            ..EngineConfig::new(root)
+        };
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:tab[Inbox]").unwrap();
+        app.press_key("Meta+,").unwrap();
+        app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+
+        let dialogs: [(&str, &[&str], &str, &str); 3] = [
+            (
+                "role:tab[Data]",
+                &["role:button[Add cleanup rule…]"],
+                "label:Older than (days)",
+                "45",
+            ),
+            (
+                "role:tab[Security]",
+                &["role:button[Advanced]", "role:button[Add keyserver…]"],
+                "label:Server address",
+                "keys.example.net",
+            ),
+            (
+                "role:tab[Network]",
+                &[
+                    "role:button[Connection for ada@example.org]",
+                    "role:menuitemradio[Custom proxy]",
+                ],
+                "label:Proxy host",
+                "proxy.example.net",
+            ),
+        ];
+        for (section, openers, field, typed) in dialogs {
+            for control in [section].iter().chain(openers) {
+                app.wait_for(control).unwrap();
+                app.press(control).unwrap();
+            }
+            app.wait_for(field).unwrap();
+            app.clear(field).unwrap();
+            app.type_text(field, typed).unwrap();
+            let asked = app.screen().dialogs().len();
+
+            app.send_host_event("open-alert", nsh_core::JsonValue::Null)
+                .unwrap();
+            app.wait_for(BODY).unwrap();
+            app.press("role:tab[Settings] >> nth=0").unwrap();
+            app.wait_for(field).unwrap();
+            assert_eq!(app.screen().dialogs().len(), asked, "{section}");
+            assert_eq!(
+                app.screen().input_text(field).unwrap(),
+                Some(typed),
+                "{section}"
+            );
+
+            app.press_key("Escape").unwrap();
+            app.wait_for_gone(field, TIMEOUT).unwrap();
+        }
+    }
+
+    /// A dialog of one account, held behind the mail, is not closed by
+    /// going to the settings of another without a question.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn going_to_another_accounts_settings_asks_about_a_held_dialog() {
+        use fluxmail_engine::Storage;
+        use fluxmail_proto::{EmailAddress, NewAccount};
+        use fluxmail_store_sqlite::SqliteStorage;
+        use nsh_core::{
+            JsonValue,
+            platform::{Idiom, Os},
+        };
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{DialogAnswer, Headless};
+
+        use crate::extensions::SlotId;
+
+        const EDIT_ADA: &str = "role:button[Edit the name and color of ada@example.org]";
+        const EDIT_GRACE: &str = "role:button[Edit the name and color of grace@example.org]";
+        const NAME: &str = "label:Display name";
+        const TYPED: &str = "Ada Lovelace";
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let [ada, grace] = {
+            let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+            [("Ada", "ada@example.org"), ("Grace", "grace@example.org")].map(|(name, address)| {
+                storage
+                    .insert_account_with_identity(&NewAccount {
+                        display_name: name.to_owned(),
+                        address: EmailAddress::parse(address).unwrap(),
+                    })
+                    .unwrap()
+                    .0
+                    .id
+            })
+        };
+        let root = crate::test_root_with_extensions(move |extensions| {
+            extensions
+                .register_slot(
+                    SlotId::TitlebarEnd,
+                    ExtensionId::new("test.account-settings"),
+                    0,
+                    move || {
+                        let nav = ensure_nav();
+                        on_host_event("open-mail", move |_| nav.select_mailbox(Mailbox::Inbox));
+                        on_host_event("open-ada", move |_| nav.open_account_settings(ada));
+                        on_host_event("open-grace", move |_| nav.open_account_settings(grace));
+                        view()
+                    },
+                )
+                .leak();
+        });
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1200.0), px(850.0)),
+            ..EngineConfig::new(root)
+        };
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:tab[Inbox]").unwrap();
+        // No account was picked: the first one shows.
+        app.press_key("Meta+,").unwrap();
+        app.wait_for("role:tab[Accounts]").unwrap();
+        app.press("role:tab[Accounts]").unwrap();
+        app.wait_for(EDIT_ADA).unwrap();
+        app.press(EDIT_ADA).unwrap();
+        app.wait_for(NAME).unwrap();
+        app.clear(NAME).unwrap();
+        app.type_text(NAME, TYPED).unwrap();
+
+        // Its own account's settings are where the dialog is.
+        app.send_host_event("open-mail", JsonValue::Null).unwrap();
+        app.wait_for("role:tab[Inbox]").unwrap();
+        app.send_host_event("open-ada", JsonValue::Null).unwrap();
+        app.wait_for(NAME).unwrap();
+        assert!(app.screen().dialogs().is_empty());
+        assert_eq!(app.screen().input_text(NAME).unwrap(), Some(TYPED));
+
+        app.send_host_event("open-mail", JsonValue::Null).unwrap();
+        app.wait_for("role:tab[Inbox]").unwrap();
+        app.on_dialog(|dialog| {
+            assert_eq!(dialog.title.as_deref(), Some("Discard your changes?"));
+            DialogAnswer::Press("Cancel".to_owned())
+        });
+        app.send_host_event("open-grace", JsonValue::Null).unwrap();
+        assert_eq!(app.screen().dialogs().len(), 1);
+        app.press("role:tab[Settings] >> nth=0").unwrap();
+        app.wait_for(NAME).unwrap();
+        assert_eq!(app.screen().input_text(NAME).unwrap(), Some(TYPED));
+
+        app.send_host_event("open-mail", JsonValue::Null).unwrap();
+        app.wait_for("role:tab[Inbox]").unwrap();
+        app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+        app.send_host_event("open-grace", JsonValue::Null).unwrap();
+        app.wait_for(EDIT_GRACE).unwrap();
+        app.wait_for_gone(NAME, TIMEOUT).unwrap();
+        assert_eq!(app.screen().dialogs().len(), 2);
     }
 
     /// Off the desktops a message started over another keeps the other's

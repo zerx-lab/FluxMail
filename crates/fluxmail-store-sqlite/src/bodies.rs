@@ -5,7 +5,8 @@ use fluxmail_engine::{BodyState, MessageText, StorageError};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    QueryFilter, QuerySelect, Set,
 };
 
 use crate::attachment_index::refresh_context;
@@ -98,45 +99,51 @@ pub(crate) fn set_text(
     id: MessageId,
     text: &MessageText,
 ) -> Result<Option<MessageSummary>, StorageError> {
-    write(db, |txn| {
-        let Some(current) = summary(txn, id)? else {
-            return Ok(None);
-        };
-        let (attachments, media_types) =
-            (lines(&text.attachment_names), lines(&text.attachment_types));
-        let held = indexed_text(txn, id)?;
-        let unchanged = current.preview.as_deref() == Some(text.preview.as_str())
-            && current.has_attachments == Some(text.has_attachments)
-            && held.is_some_and(|held| {
-                held.body.as_deref() == Some(text.text.as_str())
-                    && held.attachments.as_deref() == Some(attachments.as_str())
-                    && held.media_types.as_deref() == Some(media_types.as_str())
-            });
-        if unchanged {
-            return Ok(Some(current));
-        }
-        message::Entity::update_many()
-            .set(message::ActiveModel {
-                preview: Set(Some(text.preview.clone())),
-                has_attachments: Set(Some(text.has_attachments)),
-                ..Default::default()
-            })
-            .filter(message::Column::Id.eq(id.get()))
-            .exec(txn)
-            .map_err(backend)?;
-        exec(
-            txn,
-            "UPDATE message_search SET body = ?, attachments = ?, media_types = ?
-             WHERE rowid = ?",
-            vec![
-                text.text.as_str().into(),
-                attachments.into(),
-                media_types.into(),
-                id.get().into(),
-            ],
-        )?;
-        summary(txn, id)
-    })
+    write(db, |txn| set_text_within(txn, id, text))
+}
+
+/// [`set_text`] as part of the caller's transaction.
+pub(crate) fn set_text_within(
+    txn: &DatabaseTransaction,
+    id: MessageId,
+    text: &MessageText,
+) -> Result<Option<MessageSummary>, StorageError> {
+    let Some(current) = summary(txn, id)? else {
+        return Ok(None);
+    };
+    let (attachments, media_types) = (lines(&text.attachment_names), lines(&text.attachment_types));
+    let held = indexed_text(txn, id)?;
+    let unchanged = current.preview.as_deref() == Some(text.preview.as_str())
+        && current.has_attachments == Some(text.has_attachments)
+        && held.is_some_and(|held| {
+            held.body.as_deref() == Some(text.text.as_str())
+                && held.attachments.as_deref() == Some(attachments.as_str())
+                && held.media_types.as_deref() == Some(media_types.as_str())
+        });
+    if unchanged {
+        return Ok(Some(current));
+    }
+    message::Entity::update_many()
+        .set(message::ActiveModel {
+            preview: Set(Some(text.preview.clone())),
+            has_attachments: Set(Some(text.has_attachments)),
+            ..Default::default()
+        })
+        .filter(message::Column::Id.eq(id.get()))
+        .exec(txn)
+        .map_err(backend)?;
+    exec(
+        txn,
+        "UPDATE message_search SET body = ?, attachments = ?, media_types = ?
+         WHERE rowid = ?",
+        vec![
+            text.text.as_str().into(),
+            attachments.into(),
+            media_types.into(),
+            id.get().into(),
+        ],
+    )?;
+    summary(txn, id)
 }
 
 pub(crate) fn set_subject(

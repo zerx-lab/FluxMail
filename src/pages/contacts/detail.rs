@@ -100,6 +100,7 @@ fn content(
             existing: Some((*original).clone()),
             fields: original.fields.clone(),
             account: original.source.as_ref().map(|s| s.account),
+            ..EditContact::default()
         }))
     });
     let star = (!card.collected).then(|| {
@@ -268,7 +269,11 @@ fn content(
         )));
     }
     for url in &fields.urls {
-        profile = profile.child(field(tr("book.web"), url.url.clone(), view()));
+        profile = profile.child(field(
+            label(url.label.as_deref(), "book.web"),
+            url.url.clone(),
+            view(),
+        ));
     }
     for address in &fields.addresses {
         let value = [
@@ -285,7 +290,18 @@ fn content(
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
-        profile = profile.child(field(tr("book.address"), value, view()));
+        profile = profile.child(field(
+            label(address.label.as_deref(), "book.address"),
+            value,
+            view(),
+        ));
+    }
+    if !fields.categories.is_empty() {
+        profile = profile.child(field(
+            tr("contact_editor.categories"),
+            fields.categories.join(", "),
+            view(),
+        ));
     }
     for (key, date) in [
         ("book.birthday", fields.birthday),

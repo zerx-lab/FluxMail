@@ -8,6 +8,7 @@ use nsh_core::{EllipsizeMode, prelude::*};
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button},
+    glass::{Edge, Host, Material, Weight, material},
     icon::Icon,
     motion::{BASE_MS, RISE_MD, fade_in, pop_in},
     tokens::{GUTTER, HAIRLINE, surface_radius},
@@ -22,6 +23,9 @@ use crate::{
 pub(crate) enum ModalPlacement {
     /// Centered: a short form.
     Center,
+    /// Centered and solid under any glass: a file, whose own colors nothing
+    /// may tint.
+    Viewer,
     /// Near the top, under the title bar: the command palette, which grows
     /// downward as its list does.
     Top,
@@ -38,6 +42,8 @@ fn fill_panel<S: Styled>(panel: S) -> S {
         .flex_1()
         .min_h(px(0.0))
         .pt(move || safe_area().top)
+        .pl(move || safe_area().left)
+        .pr(move || safe_area().right)
         .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
 }
 
@@ -45,9 +51,13 @@ fn framed_panel<S: Styled>(panel: S, width: Points) -> S {
     panel
         .max_w(width)
         .rounded(surface_radius)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .shadow_lg()
+        .border_curve(BorderCurve::Continuous)
+}
+
+fn glass_panel<S: Styled>(panel: S, width: Points, material: Material) -> S {
+    material.raise(framed_panel(panel, width), Weight::Sheet, Edge::All, || {
+        theme().popover
+    })
 }
 
 /// What dims the window behind a dialog or a sheet.
@@ -108,12 +118,17 @@ pub(crate) fn modal(
         .overflow_hidden()
         .child(content);
     let framed = || !super::is_compact();
+    let material = material(Host::Window);
     let panel = match placement {
         ModalPlacement::Fill => fill_panel(panel),
-        ModalPlacement::Center | ModalPlacement::Top => framed_panel(panel, width),
+        ModalPlacement::Center | ModalPlacement::Top => glass_panel(panel, width, material),
+        ModalPlacement::Viewer => framed_panel(panel, width)
+            .border(HAIRLINE)
+            .border_color(move || theme().border)
+            .shadow_xl(),
         ModalPlacement::Adaptive => panel
             .style_when(super::is_compact, fill_panel)
-            .style_when(framed, |s| framed_panel(s, width)),
+            .style_when(framed, |s| glass_panel(s, width, material)),
     };
     let layer = view()
         .absolute()
@@ -122,7 +137,7 @@ pub(crate) fn modal(
         .child(scrim)
         .child(panel);
     let layer = match placement {
-        ModalPlacement::Center => layer.p(GUTTER).justify_center(),
+        ModalPlacement::Center | ModalPlacement::Viewer => layer.p(GUTTER).justify_center(),
         ModalPlacement::Top => layer.p(GUTTER).justify_start().pt_16(),
         ModalPlacement::Fill => layer,
         ModalPlacement::Adaptive => layer.style_when(framed, |s| s.p(GUTTER).justify_center()),
@@ -250,7 +265,7 @@ pub(crate) fn dialog_notice(
         .py_1p5()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
-        .bg(move || theme().muted)
+        .bg(move || theme().muted.opacity(0.5))
         .child(
             text(message)
                 .flex_1()
@@ -321,6 +336,52 @@ pub(crate) async fn confirm_text(
     action: &'static str,
 ) -> Result<bool, Message> {
     ask(title, consequence, action, false).await
+}
+
+/// Asks which of `actions` (their ids and the keys of their labels) to take,
+/// in the platform's alert. `None` when the person takes none of them.
+pub(crate) async fn choose_text<const N: usize>(
+    title: String,
+    consequence: String,
+    actions: [(&'static str, &'static str); N],
+) -> Result<Option<SharedString>, Message> {
+    let alert = alert_dialog()
+        .title(title)
+        .description(consequence)
+        .cancel("cancel", nsh_core::t!("common.cancel"));
+    let result = actions
+        .into_iter()
+        .fold(alert, |alert, (id, label)| {
+            alert.action(id, nsh_core::t!(label))
+        })
+        .show()
+        .await
+        .map_err(|error| Message::Internal(error.to_string()))?;
+    Ok(result.action.filter(|action| action.as_ref() != "cancel"))
+}
+
+/// Asks which of two versions of something to keep: `mine` and `theirs` are
+/// the keys of their actions. `Some(true)` is `mine`; `None` is Cancel.
+pub(crate) async fn choose_version(
+    title: String,
+    consequence: String,
+    mine: &'static str,
+    theirs: &'static str,
+) -> Result<Option<bool>, Message> {
+    let result = alert_dialog()
+        .title(title)
+        .description(consequence)
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .action("theirs", nsh_core::t!(theirs))
+        .action("mine", nsh_core::t!(mine))
+        .show()
+        .await
+        .map_err(|error| Message::Internal(error.to_string()))?;
+    Ok(match result.action.as_deref() {
+        Some("mine") => Some(true),
+        Some("theirs") => Some(false),
+        _ => None,
+    })
 }
 
 async fn ask(

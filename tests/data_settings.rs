@@ -174,6 +174,21 @@ fn choose_folder(app: &mut Headless, name: &str) {
     app.press(&format!("role:menuitemradio[{name}]")).unwrap();
 }
 
+/// Opens the actions of "Receipts" in Ada's folder management.
+fn open_receipts_menu(app: &mut Headless) {
+    let ada = format!("role:button[{ADA}]");
+    app.wait_for(&ada).unwrap();
+    if !app.screen().selected(&ada).unwrap() {
+        app.press(&ada).unwrap();
+    }
+    app.press(&format!("role:button[Actions for {ADA}]"))
+        .unwrap();
+    app.press("text:Manage folders…").unwrap();
+    app.press("id:folder-management-list >> label:Folder Receipts")
+        .unwrap();
+    app.press("role:button[Folder actions]").unwrap();
+}
+
 fn wait_for(app: &mut Headless, text: &str) {
     app.wait_for_within(text, TIMEOUT).unwrap();
 }
@@ -244,7 +259,7 @@ fn backup_with_secret_key(files: &Path, passphrase: &str) -> PathBuf {
     seed(dir.path());
     let file = files.join("with key.json");
     let mut app = open(dir.path());
-    app.on_pick_save_path(Some(file.clone())).unwrap();
+    app.on_save_dialog(Some(file.clone())).unwrap();
     app.press(BACK_UP).unwrap();
     wait_for(&mut app, "Settings backed up");
     drop(app);
@@ -291,12 +306,12 @@ fn a_backup_is_saved_shown_and_restored_after_a_preview() {
     let file = files.path().join("settings.json");
     let mut app = open(dir.path());
 
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     app.press(BACK_UP).unwrap();
     assert!(!app.screen().shows("Settings backed up"));
     assert!(app.screen().enabled(BACK_UP).unwrap());
 
-    app.on_pick_save_path(Some(file.clone())).unwrap();
+    app.on_save_dialog(Some(file.clone())).unwrap();
     app.press(BACK_UP).unwrap();
     wait_for(&mut app, "Settings backed up");
     assert!(fs::read_to_string(&file).unwrap().contains(ADA));
@@ -318,7 +333,7 @@ fn a_backup_is_saved_shown_and_restored_after_a_preview() {
     let other = tempdir().unwrap();
     account(&mut storage(other.path()), GRACE);
     let mut app = open(other.path());
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press(RESTORE_FROM).unwrap();
     wait_for(
         &mut app,
@@ -345,8 +360,8 @@ fn secret_keys_need_a_repeated_passphrase() {
     seed(dir.path());
     let file = files.path().join("settings.json");
     let mut app = open(dir.path());
-    app.on_pick_save_path(Some(file.clone())).unwrap();
-    app.press("role:switch[Include secret keys]").unwrap();
+    app.on_save_dialog(Some(file.clone())).unwrap();
+    app.press("role:switch[Include private keys]").unwrap();
     assert!(!app.screen().enabled(BACK_UP).unwrap());
     app.type_text("label:Backup passphrase", "correct horse")
         .unwrap();
@@ -373,7 +388,7 @@ fn a_wrong_passphrase_changes_nothing_and_is_corrected_in_the_dialog() {
     let file = backup_with_secret_key(files.path(), "correct horse");
     account(&mut storage(dir.path()), GRACE);
     let mut app = open(dir.path());
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press(RESTORE_FROM).unwrap();
     app.wait_for_within(RESTORE, TIMEOUT).unwrap();
 
@@ -404,7 +419,7 @@ fn a_restore_says_what_came_back_and_what_the_person_has_to_do() {
     let file = backup_with_secret_key(files.path(), "correct horse");
     account(&mut storage(dir.path()), GRACE);
     let mut app = open(dir.path());
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press(RESTORE_FROM).unwrap();
     app.wait_for_within(RESTORE, TIMEOUT).unwrap();
     app.press(RESTORE).unwrap();
@@ -433,7 +448,7 @@ fn a_restore_that_stops_partway_says_what_it_did_and_why_it_stopped() {
     fs::write(&file, serde_json::to_vec(&backup).unwrap()).unwrap();
     account(&mut storage(dir.path()), GRACE);
     let mut app = open(dir.path());
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press(RESTORE_FROM).unwrap();
     app.wait_for_within(RESTORE, TIMEOUT).unwrap();
     app.press(RESTORE).unwrap();
@@ -472,7 +487,7 @@ fn files_that_are_no_backup_are_refused_before_the_preview() {
             "This backup was made by a newer version of FluxMail. Update FluxMail, then try again.",
         ),
     ] {
-        app.on_pick_paths(vec![write(files.path(), name, text)])
+        app.on_open_dialog(vec![write(files.path(), name, text)])
             .unwrap();
         app.press(RESTORE_FROM).unwrap();
         wait_for(&mut app, refusal);
@@ -488,14 +503,14 @@ fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     choose_folder(&mut app, "Receipts");
 
     let all = files.path().join("all.mbox");
-    app.on_pick_save_path(Some(all.clone())).unwrap();
+    app.on_save_dialog(Some(all.clone())).unwrap();
     app.press(EXPORT).unwrap();
     wait_for(&mut app, "Export finished. Messages: 2, folders: 1");
     let text = fs::read_to_string(&all).unwrap();
     assert!(text.contains("Subject: Read note") && text.contains("Subject: Unread note"));
 
     let unread = files.path().join("unread.mbox");
-    app.on_pick_save_path(Some(unread.clone())).unwrap();
+    app.on_save_dialog(Some(unread.clone())).unwrap();
     app.press("role:radio[Unread]").unwrap();
     app.press(EXPORT).unwrap();
     wait_for(&mut app, "Export finished. Messages: 1, folders: 1");
@@ -503,7 +518,7 @@ fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     assert!(!text.contains("Subject: Read note") && text.contains("Subject: Unread note"));
 
     let starred = files.path().join("starred.mbox");
-    app.on_pick_save_path(Some(starred.clone())).unwrap();
+    app.on_save_dialog(Some(starred.clone())).unwrap();
     app.press("role:radio[Starred]").unwrap();
     app.press(EXPORT).unwrap();
     wait_for(
@@ -513,7 +528,7 @@ fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     assert!(!starred.exists());
 
     let parent = tempdir().unwrap();
-    app.on_pick_paths(vec![parent.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![parent.path().to_owned()]).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
     app.press(EXPORT).unwrap();
     wait_for(&mut app, "Export finished. Messages: 2, folders: 1");
@@ -543,12 +558,12 @@ fn a_failed_export_leaves_no_file_behind_and_a_cancelled_one_starts_nothing() {
         .unwrap();
     let mut app = open(dir.path());
     choose_folder(&mut app, "Inbox");
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     app.press(EXPORT).unwrap();
     assert!(!app.screen().matches(DISMISS).unwrap());
     assert!(app.screen().enabled(EXPORT).unwrap());
 
-    app.on_pick_save_path(Some(files.path().join("inbox.mbox")))
+    app.on_save_dialog(Some(files.path().join("inbox.mbox")))
         .unwrap();
     app.press(EXPORT).unwrap();
     wait_for(&mut app, "Couldn’t export mail");
@@ -560,7 +575,7 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
     let (dir, parent) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());
     let mut app = open(dir.path());
-    app.on_pick_paths(vec![parent.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![parent.path().to_owned()]).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
     app.press(EXPORT).unwrap();
     app.wait_for_within("text:/^Export finished. Messages: 2/", TIMEOUT)
@@ -570,7 +585,7 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
         panic!("expected one new folder, got {written:?}");
     };
 
-    app.on_pick_paths(vec![exported.clone()]).unwrap();
+    app.on_open_dialog(vec![exported.clone()]).unwrap();
     app.press(IMPORT_MAILDIR).unwrap();
     wait_for(&mut app, "Import finished. Messages: 2");
     assert_eq!(subjects(dir.path(), folders.receipts).len(), 4);
@@ -585,16 +600,16 @@ fn imports_name_the_files_that_failed() {
     let mut app = open(dir.path());
     choose_folder(&mut app, "Trash");
 
-    app.on_pick_paths(Vec::new()).unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
     app.press(IMPORT_FILES).unwrap();
     assert!(!app.screen().matches(DISMISS).unwrap());
 
-    app.on_pick_paths(vec![note.clone()]).unwrap();
+    app.on_open_dialog(vec![note.clone()]).unwrap();
     app.press(IMPORT_FILES).unwrap();
     wait_for(&mut app, "Couldn’t import mail");
     wait_for(&mut app, "note.mbox: This isn’t an mbox or eml file.");
 
-    app.on_pick_paths(vec![mail.clone(), note]).unwrap();
+    app.on_open_dialog(vec![mail.clone(), note]).unwrap();
     app.press(IMPORT_FILES).unwrap();
     wait_for(&mut app, "Messages imported: 2. The rest failed");
     wait_for(&mut app, "They’re kept on this device only.");
@@ -606,7 +621,7 @@ fn imports_name_the_files_that_failed() {
     assert!(mail.exists(), "a desktop import keeps the person's file");
 
     // A folder that is no Maildir, then one that is.
-    app.on_pick_paths(vec![files.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
     app.press(IMPORT_MAILDIR).unwrap();
     app.wait_for_within("text:/^This folder isn’t a Maildir/", TIMEOUT)
         .unwrap();
@@ -619,7 +634,7 @@ fn imports_name_the_files_that_failed() {
         "1700000000.1.host:2,S",
         "Subject: From a Maildir\n\nThree.\n",
     );
-    app.on_pick_paths(vec![maildir.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![maildir.path().to_owned()]).unwrap();
     app.press(IMPORT_MAILDIR).unwrap();
     wait_for(&mut app, "Import finished. Messages: 1");
     assert_eq!(subjects(dir.path(), folders.trash).len(), 3);
@@ -632,7 +647,7 @@ fn files_that_all_fail_are_all_named_under_a_failed_title() {
     let names = ["one.mbox", "two.mbox", "three.mbox"];
     let mut app = open(dir.path());
     choose_folder(&mut app, "Trash");
-    app.on_pick_paths(
+    app.on_open_dialog(
         names
             .map(|name| write(files.path(), name, "Not mail at all."))
             .to_vec(),
@@ -672,7 +687,7 @@ fn an_import_that_fails_midway_says_what_stayed_and_a_retry_adds_the_rest() {
 
     let mut app = open(dir.path());
     choose_folder(&mut app, "Trash");
-    app.on_pick_paths(vec![maildir.path().to_owned()]).unwrap();
+    app.on_open_dialog(vec![maildir.path().to_owned()]).unwrap();
     app.press(IMPORT_MAILDIR).unwrap();
     wait_for(&mut app, "Messages imported: 20. The rest failed");
     announced(&app, "Messages imported: 20. The rest failed");
@@ -716,7 +731,7 @@ fn an_import_says_how_many_messages_it_could_not_compare() {
     );
     let mut app = open(dir.path());
     choose_folder(&mut app, "Trash");
-    app.on_pick_paths(vec![mail]).unwrap();
+    app.on_open_dialog(vec![mail]).unwrap();
     app.press(IMPORT_FILES).unwrap();
     wait_for(&mut app, "Import finished. Messages: 1");
     wait_for(
@@ -735,7 +750,7 @@ fn the_result_of_an_import_comes_into_sight_in_a_short_window() {
     let mut app = open(dir.path());
     app.set_viewport(window).unwrap();
     choose_folder(&mut app, "Trash");
-    app.on_pick_paths(vec![mail]).unwrap();
+    app.on_open_dialog(vec![mail]).unwrap();
     leave_the_top(&mut app);
     app.press(IMPORT_FILES).unwrap();
     wait_in_sight(&mut app, "Import finished. Messages: 2", window);
@@ -779,6 +794,7 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
         mailbox: folders.receipts,
         older_than_days: 90,
         action: RetentionAction::Trash,
+        archive: None,
         only_read: true,
         skip_flagged: true,
     };
@@ -811,6 +827,75 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
         .unwrap();
     wait_for(&mut app, "No folder is cleaned up automatically.");
     assert_eq!(storage(dir.path()).retention_policies().unwrap(), []);
+}
+
+#[test]
+fn cleanup_does_not_count_a_message_put_by_for_later_or_just_back_from_a_snooze() {
+    let dir = tempdir().unwrap();
+    let folders = seed(dir.path());
+    {
+        let mut db = storage(dir.path());
+        let ids: Vec<_> = db
+            .messages(MessageScope::Mailbox(folders.receipts), None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.id)
+            .collect();
+        db.set_pinned(&ids[..1], true).unwrap();
+        db.set_snoozed(&ids[1..], Some(1)).unwrap();
+        db.end_snoozes(&ids[1..], i64::MAX).unwrap();
+    }
+    let mut app = open(dir.path());
+    app.press(ADD_RULE).unwrap();
+    choose_folder(&mut app, "Receipts");
+    wait_for(&mut app, "No messages match right now.");
+}
+
+#[test]
+fn cleanup_names_and_uses_the_archive_folder_the_person_chose() {
+    let dir = tempdir().unwrap();
+    let folders = seed(dir.path());
+    let archive = {
+        let mut db = storage(dir.path());
+        let ada = db.mailbox(folders.inbox).unwrap().unwrap().mailbox.account;
+        db.insert_messages(folders.inbox, vec![message("Old letter", true)])
+            .unwrap();
+        db.create_local_mailbox(ada, vec!["Archive".to_owned()], MailboxRole::Archive)
+            .unwrap()
+            .mailbox
+            .id
+    };
+    let mut app = start(dir.path());
+    open_receipts_menu(&mut app);
+    app.press("text:Use as archive folder").unwrap();
+    app.press("role:button[Folder actions]").unwrap();
+    app.wait_for("text:Reset archive folder").unwrap();
+    drop(app);
+
+    let mut app = open(dir.path());
+    app.press(ADD_RULE).unwrap();
+    choose_folder(&mut app, "Inbox");
+    app.clear(DAYS).unwrap();
+    app.type_text(DAYS, "1").unwrap();
+    app.press("role:radio[Archive]").unwrap();
+    app.wait_for(
+        "Matching mail moves to “Receipts”, now and as more of it gets old. You can move it back at any time.",
+    )
+    .unwrap();
+    wait_for(&mut app, "Messages that match right now: 1");
+    app.on_dialog(|dialog| {
+        let message = dialog.message.as_deref().unwrap();
+        assert!(message.contains("moves to “Receipts”"), "{message}");
+        DialogAnswer::Press("Turn on cleanup".to_owned())
+    });
+    app.press(TURN_ON).unwrap();
+    app.wait_for_gone(TURN_ON, TIMEOUT).unwrap();
+    wait_for(&mut app, "Archive to “Receipts” after 1 day");
+    assert_eq!(
+        subjects(dir.path(), folders.receipts),
+        ["Old letter", "Read note", "Unread note"]
+    );
+    assert_eq!(subjects(dir.path(), archive), Vec::<String>::new());
 }
 
 #[test]
@@ -848,25 +933,15 @@ fn the_folder_menu_exports_and_imports_one_folder() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());
     let mut app = start(dir.path());
-    let ada = format!("role:button[{ADA}]");
-    app.wait_for(&ada).unwrap();
-    if !app.screen().selected(&ada).unwrap() {
-        app.press(&ada).unwrap();
-    }
-    app.press(&format!("role:button[Actions for {ADA}]"))
-        .unwrap();
-    app.press("text:Manage folders…").unwrap();
-    app.press("id:folder-management-list >> label:Folder Receipts")
-        .unwrap();
-    app.press("role:button[Folder actions]").unwrap();
+    open_receipts_menu(&mut app);
     app.press("text:Export or import…").unwrap();
     app.wait_for(EXPORT).unwrap();
 
     let file = files.path().join("receipts.mbox");
-    app.on_pick_save_path(Some(file.clone())).unwrap();
+    app.on_save_dialog(Some(file.clone())).unwrap();
     app.press(EXPORT).unwrap();
     wait_for(&mut app, "Export finished. Messages: 2, folders: 1");
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press(IMPORT_FILES).unwrap();
     wait_for(&mut app, "Import finished. Messages: 2");
     assert_eq!(subjects(dir.path(), folders.receipts).len(), 4);
@@ -886,6 +961,10 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     let full = config.viewport;
     let mut app = Headless::start(config).unwrap();
     app.wait_for("label:Search mail").unwrap();
+    // The account has no password, and the notice of it would lie over the
+    // page's controls.
+    app.wait_for("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
     app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Data]").unwrap();
     app.wait_for(RESTORE_FROM).unwrap();
@@ -897,7 +976,7 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
 
     choose_folder(&mut app, "Receipts");
     let copy = write(files.path(), "picked.mbox", MBOX);
-    app.on_pick_paths(vec![copy.clone()]).unwrap();
+    app.on_open_dialog(vec![copy.clone()]).unwrap();
     let window = Size::new(px(390.0), px(700.0));
     app.set_viewport(window).unwrap();
     leave_the_top(&mut app);
@@ -907,7 +986,7 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     assert_eq!(subjects(dir.path(), folders.receipts).len(), 4);
     assert!(!copy.exists(), "the picker's copy stays on the phone");
 
-    app.on_pick_paths(vec![write(
+    app.on_open_dialog(vec![write(
         files.path(),
         "backup.json",
         "{\"format\": 1, \"accounts\": []}",

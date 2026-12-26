@@ -173,7 +173,14 @@ pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoEleme
                     } else {
                         pane.actions(back())
                     };
-                    pane.content(results(store, nav, addresses))
+                    // A phone's page reaches the screen's bottom edge.
+                    pane.content(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .when(phone, |page| page.pb_safe_area())
+                            .child(results(store, nav, addresses)),
+                    )
                 }
                 MailPage::Reader(id) => {
                     let pane = ui::pane(PaneSurface::Reader, tr("mail.message"));
@@ -191,7 +198,7 @@ pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoEleme
                 .min_h(px(0.0))
                 .style_when(hidden, |style| style.hidden())
                 .accessibility_elements_hidden(hidden)
-                .child(content)
+                .child(ui::sheet(content))
         },
     )
 }

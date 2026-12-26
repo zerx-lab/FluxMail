@@ -4,13 +4,13 @@
 use std::{collections::VecDeque, time::Duration};
 
 use fluxmail_proto::{
-    ComposeId, Event, FailureKind, FlagChange, OutboxId, OutboxState, QuoteKind, QuoteLabels,
-    QuoteRequest, QuoteStyle,
+    ComposeId, Event, FailureKind, FlagChange, MessageId, OutboxId, OutboxItem, OutboxState,
+    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{platform::Os, prelude::*};
 
 use super::{IncomingMailAlert, MailAlerts};
-use crate::store::{Message, next_compose_id};
+use crate::store::{Message, next_compose_id, quote_offset_minutes};
 
 /// How long the quick-reply undo bar sweeps before releasing the send.
 pub(crate) const ISLAND_UNDO_SECONDS: u32 = 4;
@@ -27,6 +27,10 @@ const SENT_HOLD: Duration = Duration::from_millis(1300);
 /// How long a released reply may take to be delivered before the island says
 /// it waits in the outbox.
 const DELIVERY_GRACE: Duration = Duration::from_secs(6);
+
+/// How long a server that was asked to give a reply back may take to answer
+/// before the island leaves the answer to the outbox.
+const UNDO_ANSWER: Duration = Duration::from_secs(30);
 
 /// How long the island says that a reply stayed in the outbox.
 const KEPT_HOLD: Duration = Duration::from_secs(3);
@@ -59,6 +63,18 @@ pub(crate) enum IslandPhase {
         /// The undo window is over and delivery has begun.
         released: bool,
     },
+    /// Undo was pressed. Whether the reply is taken back is not known yet:
+    /// its text returns to the input only once that is confirmed.
+    Undoing {
+        compose_id: ComposeId,
+        /// `None` until the outbox reports the entry to cancel.
+        outbox_id: Option<OutboxId>,
+        reply_text: SharedString,
+        send_token: u64,
+    },
+    /// The reply could not be taken back, or no answer came; the outbox has
+    /// what becomes of it.
+    NotUndone,
     /// Reply confirmed sent ("✓ Sent!" green pill) before retracting.
     Sent,
     /// The reply is still in the outbox, which takes over from here: not
@@ -68,17 +84,35 @@ pub(crate) enum IslandPhase {
     Closing,
 }
 
+/// A reply asked back whose server has not said yet what becomes of it. A
+/// confirmed cancel deletes the outbox entry, so the text is kept here.
+struct UnansweredUndo {
+    id: OutboxId,
+    alert: IncomingMailAlert,
+    reply_text: SharedString,
+}
+
+/// Whether taking `item` back still awaits its server's answer.
+fn cancel_pending(item: &OutboxItem) -> bool {
+    item.undo.is_some_and(|undo| undo.cancellation_requested)
+        || item
+            .scheduled
+            .is_some_and(|scheduled| scheduled.cancellation_requested)
+}
+
 #[derive(Default)]
 pub(super) struct IslandState {
     queue: VecDeque<IncomingMailAlert>,
+    unanswered: Vec<UnansweredUndo>,
+    /// Replies given back after the island had moved on; they show before
+    /// the queue.
+    returned: VecDeque<UnansweredUndo>,
     hovered: bool,
     input_focused: bool,
     /// Generation counter cancelling stale auto-dismiss / hover / close timers.
     timer_gen: u64,
     /// Generation counter for active quick-reply send attempts.
     send_gen: u64,
-    /// Set if the user pressed Undo before `OutboxChanged` reported the `OutboxId`.
-    pending_cancel_compose: Option<ComposeId>,
 }
 
 impl MailAlerts {
@@ -116,6 +150,36 @@ impl MailAlerts {
         self.reply_draft
     }
 
+    /// Replaces the quick-reply text. Closing the island asks again before
+    /// it discards the new one.
+    pub(crate) fn set_reply_draft(self, text: String) {
+        batch(|| {
+            self.reply_draft.set(text);
+            self.discard_asked.set(false);
+        });
+    }
+
+    /// Whether closing the island once more discards the typed reply
+    /// (tracked).
+    pub(crate) fn discard_asked(self) -> bool {
+        self.discard_asked.get()
+    }
+
+    fn has_draft(self) -> bool {
+        self.reply_draft
+            .with_untracked(|text| !text.trim().is_empty())
+    }
+
+    /// Whether retracting now would lose a reply: one typed, being sent or
+    /// being taken back.
+    fn holds_reply(self) -> bool {
+        match self.phase.get_untracked() {
+            IslandPhase::Sending { .. } | IslandPhase::Undoing { .. } => true,
+            IslandPhase::Compact | IslandPhase::Expanded => self.has_draft(),
+            _ => false,
+        }
+    }
+
     /// Opens a sample Dynamic Island alert from Settings for live preview.
     pub(crate) fn present_preview(self) {
         if !dynamic_island_supported() {
@@ -124,17 +188,20 @@ impl MailAlerts {
         self.present_alert(IncomingMailAlert::preview_sample());
     }
 
-    /// Presents `alert` in the macOS Dynamic Island (or queues it if the user is
-    /// actively composing/sending a reply on another alert).
+    /// Presents `alert` in the macOS Dynamic Island, or queues it while the
+    /// person is at another alert: an action must reach the message it was
+    /// aimed at.
     pub(crate) fn present_alert(self, alert: IncomingMailAlert) {
         if !dynamic_island_supported() {
             return;
         }
-        let busy = matches!(
-            self.phase.get_untracked(),
-            IslandPhase::Sending { .. } | IslandPhase::Sent | IslandPhase::Kept { .. }
-        ) || (matches!(self.phase.get_untracked(), IslandPhase::Expanded)
-            && !self.reply_draft.with_untracked(|s| s.trim().is_empty()));
+        let busy = match self.phase.get_untracked() {
+            IslandPhase::Hidden => false,
+            IslandPhase::Compact => self
+                .island
+                .with(|state| state.hovered || state.input_focused),
+            _ => true,
+        };
         if busy {
             self.island.with(|state| {
                 if state.queue.len() >= 8 {
@@ -153,7 +220,7 @@ impl MailAlerts {
         let target = alert.message_id.filter(|_| !alert.phishing);
         let timer_gen = self.bump_timer();
         batch(|| {
-            self.reply_draft.set(String::new());
+            self.set_reply_draft(String::new());
             self.reply_focus.set(false);
             self.alert.set(Some(alert));
             self.phase.set(IslandPhase::Compact);
@@ -213,11 +280,16 @@ impl MailAlerts {
 
     /// Tracks pointer hover over the Dynamic Island body.
     pub(crate) fn set_hovered(self, hovered: bool) {
-        // Pointer movement during retraction must not invalidate the close timer.
+        if matches!(self.phase.get_untracked(), IslandPhase::Hidden) {
+            return;
+        }
+        // The pointer may come or go while a reply is on its way or the island
+        // retracts before the next alert.
+        self.island.with(|state| state.hovered = hovered);
+        // Its movement must not invalidate the timers of those phases.
         if !self.accepts_actions() {
             return;
         }
-        self.island.with(|state| state.hovered = hovered);
         if hovered {
             self.bump_timer();
             if matches!(self.phase.get_untracked(), IslandPhase::Compact) {
@@ -226,15 +298,14 @@ impl MailAlerts {
             return;
         }
         let phase = self.phase.get_untracked();
-        let has_draft = self.reply_draft.with_untracked(|s| !s.trim().is_empty());
         let focused = self.island.with(|state| state.input_focused);
-        if matches!(phase, IslandPhase::Expanded) && !has_draft && !focused {
+        if matches!(phase, IslandPhase::Expanded) && !self.has_draft() && !focused {
             let timer_id = self.bump_timer();
             self.spawn_task(async move {
                 timer(HOVER_COLLAPSE_GRACE).await;
                 let still_idle = self.island.with(|state| {
                     state.timer_gen == timer_id && !state.hovered && !state.input_focused
-                }) && self.reply_draft.with_untracked(|s| s.trim().is_empty())
+                }) && !self.has_draft()
                     && matches!(self.phase.get_untracked(), IslandPhase::Expanded);
                 if still_idle {
                     self.phase.set(IslandPhase::Compact);
@@ -281,8 +352,9 @@ impl MailAlerts {
 
         self.bump_timer();
         let send_token = self.island.with(|state| {
+            // The input leaves the island with its focus.
+            state.input_focused = false;
             state.send_gen = state.send_gen.wrapping_add(1);
-            state.pending_cancel_compose = None;
             state.send_gen
         });
 
@@ -290,8 +362,9 @@ impl MailAlerts {
 
         if let Some(message_id) = alert.message_id {
             let compose_id = next_compose_id();
+            let utc_offset_minutes = alert.date.map_or(0, quote_offset_minutes);
             batch(|| {
-                self.reply_draft.set(String::new());
+                self.set_reply_draft(String::new());
                 self.phase.set(IslandPhase::Sending {
                     compose_id: Some(compose_id),
                     outbox_id: None,
@@ -321,7 +394,7 @@ impl MailAlerts {
                                 to: nsh_core::t!("compose.to"),
                                 cc: nsh_core::t!("compose.cc"),
                             },
-                            utc_offset_minutes: 0,
+                            utc_offset_minutes,
                         },
                     })
                     .await;
@@ -329,13 +402,14 @@ impl MailAlerts {
                 let mut draft = match prepared {
                     Ok((draft, _)) => draft,
                     Err(error) => {
-                        self.restore_failed_reply(send_token, reply_shared, error);
+                        self.restore_unsent(send_token, &reply_shared, error);
                         return;
                     }
                 };
 
-                // If the user already pressed Undo while prepare_quote was in flight, abort.
-                if !self.is_active_send(send_token) {
+                // Undo came before anything was queued: there is nothing to cancel.
+                if self.is_undoing(send_token) {
+                    self.restore_reply(&reply_shared);
                     return;
                 }
 
@@ -349,7 +423,7 @@ impl MailAlerts {
                 });
 
                 if let Err(error) = self.store.send_with_undo(draft, ISLAND_UNDO_SECONDS).await {
-                    self.restore_failed_reply(send_token, reply_shared, error);
+                    self.restore_unsent(send_token, &reply_shared, error);
                     return;
                 }
 
@@ -365,7 +439,7 @@ impl MailAlerts {
         } else {
             // Preview alert from Settings: simulate the undo window locally.
             batch(|| {
-                self.reply_draft.set(String::new());
+                self.set_reply_draft(String::new());
                 self.phase.set(IslandPhase::Sending {
                     compose_id: None,
                     outbox_id: None,
@@ -384,40 +458,79 @@ impl MailAlerts {
         }
     }
 
-    /// Cancels an in-flight quick reply during the undo window and restores the
-    /// draft text so the user can edit or discard it.
+    /// Asks for a quick reply back during its undo window. The text returns
+    /// to the input once the reply is known not to go out.
     pub(crate) fn undo_send(self) {
         let IslandPhase::Sending {
             compose_id,
             outbox_id,
             reply_text,
+            send_token,
             released: false,
             ..
         } = self.phase.get_untracked()
         else {
             return;
         };
+        let Some(compose_id) = compose_id else {
+            // A settings preview sends nothing.
+            self.restore_reply(&reply_text);
+            return;
+        };
+        self.phase.set(IslandPhase::Undoing {
+            compose_id,
+            outbox_id,
+            reply_text,
+            send_token,
+        });
+        // Without an ID yet, `follow_reply` cancels the entry once it shows up.
+        if let Some(id) = outbox_id {
+            self.cancel_reply(id, send_token);
+        }
+    }
 
-        self.bump_timer();
-        self.island.with(|state| {
-            state.send_gen = state.send_gen.wrapping_add(1);
-            if outbox_id.is_none() {
-                state.pending_cancel_compose = compose_id;
+    /// Cancels the outbox entry of the reply being undone. Success only means
+    /// that the request was taken: `OutgoingCanceled` confirms it.
+    fn cancel_reply(self, id: OutboxId, send_token: u64) {
+        self.spawn_task(async move {
+            let Err(error) = self.store.cancel_outgoing(id).await else {
+                timer(UNDO_ANSWER).await;
+                if self.is_undoing(send_token) {
+                    self.keep_unanswered(id);
+                    self.finish(IslandPhase::NotUndone);
+                }
+                return;
+            };
+            log::debug!("dynamic island undo of outbox={id} failed: {error:?}");
+            let IslandPhase::Undoing {
+                compose_id,
+                reply_text,
+                send_token: active,
+                ..
+            } = self.phase.get_untracked()
+            else {
+                return;
+            };
+            if active != send_token {
+                return;
+            }
+            self.store.report(
+                "notifications.island.undo_failed",
+                Message::Label("notifications.island.undo_failed_detail"),
+            );
+            self.phase.set(IslandPhase::Sending {
+                compose_id: Some(compose_id),
+                outbox_id: Some(id),
+                reply_text,
+                undo_secs: ISLAND_UNDO_SECONDS,
+                send_token,
+                released: true,
+            });
+            timer(DELIVERY_GRACE).await;
+            if self.is_active_send(send_token) {
+                self.finish(IslandPhase::Kept { failed: false });
             }
         });
-
-        batch(|| {
-            self.reply_draft.set(reply_text.to_string());
-            self.phase.set(IslandPhase::Expanded);
-        });
-
-        if let Some(id) = outbox_id {
-            self.spawn_task(async move {
-                if let Err(error) = self.store.cancel_outgoing(id).await {
-                    log::debug!("dynamic island undo cancel failed: {error:?}");
-                }
-            });
-        }
     }
 
     /// Only incoming alerts have actions; a pending send has its own Undo control.
@@ -435,7 +548,9 @@ impl MailAlerts {
         let message = self
             .alert
             .with_untracked(|alert| alert.as_ref().and_then(|a| a.message_id));
-        self.dismiss();
+        if !self.holds_reply() {
+            self.dismiss();
+        }
         if let Some(id) = message {
             self.spawn_task(async move {
                 let read = FlagChange {
@@ -450,7 +565,7 @@ impl MailAlerts {
     }
 
     /// Opens the currently displayed email in FluxMail's main window and closes
-    /// the Dynamic Island.
+    /// the Dynamic Island, unless it holds a reply.
     pub(crate) fn open_current_message(self) {
         let Some(alert) = self.alert.get_untracked() else {
             self.dismiss();
@@ -458,25 +573,37 @@ impl MailAlerts {
         };
         if let Some(message_id) = alert.message_id {
             self.open_message(message_id);
-            self.dismiss();
+            if !self.holds_reply() {
+                self.dismiss();
+            }
         } else {
             // Preview alert: clicking the header expands the quick reply bar.
-            self.expand();
+            self.start_reply();
+        }
+    }
+
+    /// Escape and the close button. A typed reply is discarded only when
+    /// asked for twice, and a reply being sent or taken back stays until its
+    /// end is known.
+    pub(crate) fn request_dismiss(self) {
+        match self.phase.get_untracked() {
+            IslandPhase::Sending { .. } | IslandPhase::Undoing { .. } => {}
+            IslandPhase::Expanded if self.has_draft() && !self.discard_asked.get_untracked() => {
+                self.discard_asked.set(true);
+            }
+            _ => self.dismiss(),
         }
     }
 
     /// Smoothly retracts the Dynamic Island back into the notch and closes the
     /// overlay window.
-    pub(crate) fn dismiss(self) {
+    fn dismiss(self) {
         let current = self.phase.get_untracked();
         if matches!(current, IslandPhase::Hidden | IslandPhase::Closing) {
             return;
         }
         let timer_id = self.bump_timer();
-        self.island.with(|state| {
-            state.hovered = false;
-            state.input_focused = false;
-        });
+        self.island.with(|state| state.input_focused = false);
 
         if reduce_motion() {
             self.close_now();
@@ -494,13 +621,66 @@ impl MailAlerts {
         });
     }
 
+    /// Mail deleted while its alert waited is no news any more.
+    pub(super) fn forget_queued(self, removed: &[MessageId]) {
+        self.island.with(|state| {
+            state
+                .queue
+                .retain(|alert| !alert.message_id.is_some_and(|id| removed.contains(&id)));
+        });
+    }
+
+    /// Keeps the reply being undone for an answer that comes late.
+    fn keep_unanswered(self, id: OutboxId) {
+        let IslandPhase::Undoing { reply_text, .. } = self.phase.get_untracked() else {
+            return;
+        };
+        let Some(alert) = self.alert.get_untracked() else {
+            return;
+        };
+        self.island.with(|state| {
+            state.unanswered.push(UnansweredUndo {
+                id,
+                alert,
+                reply_text,
+            });
+        });
+    }
+
+    /// The server gave `id` back after all: its text returns to the input as
+    /// soon as the island is free.
+    fn return_unanswered(self, id: OutboxId) {
+        let returned = self.island.with(|state| {
+            let at = state.unanswered.iter().position(|undo| undo.id == id)?;
+            let undo = state.unanswered.remove(at);
+            state.returned.push_back(undo);
+            Some(())
+        });
+        if returned.is_some()
+            && matches!(
+                self.phase.get_untracked(),
+                IslandPhase::Hidden | IslandPhase::NotUndone
+            )
+        {
+            self.close_now();
+        }
+    }
+
     fn close_now(self) {
+        if let Some(undo) = self.island.with(|state| state.returned.pop_front()) {
+            self.show_alert(undo.alert);
+            self.expand();
+            self.set_reply_draft(undo.reply_text.to_string());
+            return;
+        }
         let next = self.island.with(|state| state.queue.pop_front());
         if let Some(alert) = next {
             self.show_alert(alert);
         } else {
+            // The window closes under the pointer, which is not told so.
+            self.island.with(|state| state.hovered = false);
             batch(|| {
-                self.reply_draft.set(String::new());
+                self.set_reply_draft(String::new());
                 self.alert.set(None);
                 self.phase.set(IslandPhase::Hidden);
             });
@@ -537,13 +717,21 @@ impl MailAlerts {
         }
     }
 
-    fn restore_failed_reply(self, send_token: u64, reply_text: SharedString, error: Message) {
-        if !self.is_active_send(send_token) {
+    /// The reply never reached the outbox. That is a failure to report unless
+    /// it was being undone anyway.
+    fn restore_unsent(self, send_token: u64, reply_text: &SharedString, error: Message) {
+        if self.is_active_send(send_token) {
+            self.store.report("compose.outbox.send_failed", error);
+        } else if !self.is_undoing(send_token) {
             return;
         }
-        self.store.report("compose.outbox.send_failed", error);
+        self.restore_reply(reply_text);
+    }
+
+    /// Puts the text of a reply that does not go out back into the input.
+    fn restore_reply(self, reply_text: &SharedString) {
         batch(|| {
-            self.reply_draft.set(reply_text.to_string());
+            self.set_reply_draft(reply_text.to_string());
             self.phase.set(IslandPhase::Expanded);
         });
     }
@@ -552,6 +740,16 @@ impl MailAlerts {
         matches!(
             self.phase.get_untracked(),
             IslandPhase::Sending {
+                send_token: active,
+                ..
+            } if active == send_token
+        )
+    }
+
+    fn is_undoing(self, send_token: u64) -> bool {
+        matches!(
+            self.phase.get_untracked(),
+            IslandPhase::Undoing {
                 send_token: active,
                 ..
             } if active == send_token
@@ -580,39 +778,42 @@ impl MailAlerts {
     /// Follows the quick reply through the outbox.
     pub(super) fn follow_reply(self, event: &Event) {
         match event {
-            Event::OutboxChanged(items) => {
-                // Check for deferred undo cancellation first.
-                let pending_cancel = self.island.with(|state| state.pending_cancel_compose);
-                if let Some(compose_id) = pending_cancel
-                    && let Some(item) = items.iter().find(|item| item.compose == compose_id)
-                {
-                    let id = item.id;
-                    self.island
-                        .with(|state| state.pending_cancel_compose = None);
-                    self.spawn_task(async move {
-                        if let Err(error) = self.store.cancel_outgoing(id).await {
-                            log::debug!("dynamic island deferred cancel failed: {error:?}");
-                        }
-                    });
-                }
-
+            Event::OutboxChanged(items) => self.island.with(|state| {
+                // Refused for good: the outbox keeps the reply and its text.
+                // An entry that is gone was sent or given back, which its
+                // own event tells.
+                state.unanswered.retain(|undo| {
+                    items
+                        .iter()
+                        .find(|item| item.id == undo.id)
+                        .is_none_or(cancel_pending)
+                });
+            }),
+            Event::MessageSent { id, .. } => self
+                .island
+                .with(|state| state.unanswered.retain(|undo| undo.id != *id)),
+            Event::OutgoingCanceled { id, .. } => self.return_unanswered(*id),
+            _ => {}
+        }
+        match event {
+            Event::OutboxChanged(items) => match self.phase.get_untracked() {
                 // Bind OutboxId for an active quick-reply send.
-                let current = self.phase.get_untracked();
-                if let IslandPhase::Sending {
+                IslandPhase::Sending {
                     compose_id: Some(cid),
                     outbox_id,
                     reply_text,
                     undo_secs,
                     send_token,
                     released,
-                } = current
-                    && let Some(item) = items.iter().find(|item| item.compose == cid)
-                {
+                } => {
+                    let Some(item) = items.iter().find(|item| item.compose == cid) else {
+                        return;
+                    };
                     // The outbox reports the failure and keeps the reply; a
                     // second copy here could be sent twice. Without a
                     // connection it goes out later by itself.
                     if let OutboxState::Failed(failure) = &item.state {
-                        self.finish(if item.accepted {
+                        self.finish(if item.accepted && !item.partial {
                             IslandPhase::Sent
                         } else {
                             IslandPhase::Kept {
@@ -630,15 +831,64 @@ impl MailAlerts {
                         });
                     }
                 }
-            }
+                IslandPhase::Undoing {
+                    compose_id,
+                    outbox_id,
+                    reply_text,
+                    send_token,
+                } => {
+                    let Some(item) = items.iter().find(|item| item.compose == compose_id) else {
+                        return;
+                    };
+                    // A server that refuses to give the reply back fails the
+                    // entry, which the outbox reports. One out of reach is
+                    // asked again.
+                    if let OutboxState::Failed(failure) = &item.state {
+                        if item.accepted && !item.partial {
+                            self.finish(IslandPhase::Sent);
+                        } else if !cancel_pending(item) {
+                            self.finish(IslandPhase::NotUndone);
+                        } else if failure.kind != FailureKind::Unavailable {
+                            // It is asked again only once the person acts,
+                            // on a sign-in for example.
+                            self.keep_unanswered(item.id);
+                            self.finish(IslandPhase::NotUndone);
+                        }
+                    } else if outbox_id.is_none() {
+                        self.phase.set(IslandPhase::Undoing {
+                            compose_id,
+                            outbox_id: Some(item.id),
+                            reply_text,
+                            send_token,
+                        });
+                        self.cancel_reply(item.id, send_token);
+                    }
+                }
+                _ => {}
+            },
             Event::MessageSent { id, .. } => {
                 if let IslandPhase::Sending {
+                    outbox_id: Some(active_id),
+                    ..
+                }
+                | IslandPhase::Undoing {
                     outbox_id: Some(active_id),
                     ..
                 } = self.phase.get_untracked()
                     && active_id == *id
                 {
                     self.finish(IslandPhase::Sent);
+                }
+            }
+            Event::OutgoingCanceled { id, .. } => {
+                if let IslandPhase::Undoing {
+                    outbox_id: Some(active_id),
+                    reply_text,
+                    ..
+                } = self.phase.get_untracked()
+                    && active_id == *id
+                {
+                    self.restore_reply(&reply_text);
                 }
             }
             _ => {}

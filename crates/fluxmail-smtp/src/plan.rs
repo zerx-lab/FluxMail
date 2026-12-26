@@ -498,6 +498,48 @@ mod tests {
     }
 
     #[test]
+    fn a_composed_message_to_an_international_domain_needs_no_smtputf8() {
+        use fluxmail_engine::compose::{self, Outgoing};
+
+        let person = |address: &str| fluxmail_proto::Correspondent {
+            name: None,
+            address: address.to_owned(),
+        };
+        let outgoing = Outgoing {
+            from: person("a@x.org"),
+            reply_to: None,
+            to: vec![person("bob@b\u{fc}cher.example")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_owned(),
+            text: Some("Plain words.".to_owned()),
+            html: None,
+            files: Vec::new(),
+            reply: None,
+            date: 1_764_577_800,
+            message_id: "id1@x.org".to_owned(),
+            request_receipt: false,
+            autocrypt: None,
+            priority: None,
+            sensitivity: None,
+            headers: Vec::new(),
+            calendar: None,
+        };
+        let lines = plan_lines(
+            &compose::envelope(&outgoing),
+            &compose::build(&outgoing),
+            &[],
+        );
+        assert_eq!(
+            lines,
+            [
+                "MAIL FROM:<a@x.org>\r\n",
+                "RCPT TO:<bob@xn--bcher-kva.example>\r\n",
+            ]
+        );
+    }
+
+    #[test]
     fn a_non_ascii_local_part_without_smtputf8_is_refused_naming_the_address() {
         let to = envelope("a@x.org", &["j\u{fc}rgen@b\u{fc}cher.example"]);
         let error = refused(&to, b"x\r\n", &["8BITMIME"], true);

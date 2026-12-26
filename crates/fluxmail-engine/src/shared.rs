@@ -70,13 +70,11 @@ pub(crate) struct Shared {
     pub(crate) addressbook: Box<dyn crate::AddressBookConnector>,
     pub(crate) files: Box<dyn crate::Files>,
     pub(crate) translator: Box<dyn crate::Translator>,
-    /// Held while an account's address books sync, so that the account's
-    /// worker and an explicit request never sync them at the same time.
-    pub(crate) contact_sync: Mutex<()>,
+    /// The accounts whose address books are being synced, so that the
+    /// account's worker and an explicit request never do it at the same time.
+    pub(crate) contact_sync: crate::engine::contacts::Claims,
     pub(crate) authentications: crate::engine::authentication::Cache,
-    /// Whether the domains of arriving mail get their website icons
-    /// fetched; the app says, off until it does.
-    pub(crate) site_icons_on: AtomicBool,
+    /// The domains whose website icons are looked for.
     pub(crate) site_icon_queue: crate::engine::site_icons::Queue,
     /// The secret parts of passphrase-protected keys, while unlocked.
     pub(crate) unlocked: Mutex<HashMap<KeyId, String>>,
@@ -112,6 +110,9 @@ pub(crate) struct Shared {
     /// Calendar reminders already announced while this engine runs:
     /// `(event id, instance start, minutes before)`.
     pub(crate) calendar_reminders: Mutex<HashSet<(i64, i64, u32)>>,
+    /// How the junk filter had learned each message before the person's last
+    /// mark taught it anew, for an undo of that mark; a leaf lock.
+    pub(crate) junk_undo: Mutex<HashMap<MessageId, Option<crate::JunkTraining>>>,
 }
 
 /// See [`Locked::publish`].
@@ -167,9 +168,14 @@ pub(crate) enum Control {
     /// Replay the operations queued for the server and send the flags and
     /// keywords changed here, and nothing else: no folder listing, no sync.
     PushFlags,
+    /// Send, take back or file what waits in the outbox, without a sync.
+    Outbox,
     /// Do what [`PushFlags`](Self::PushFlags) does, then sync this one
     /// mailbox, without listing the folders.
     SyncMailbox(MailboxId),
+    /// Sync the address books, and nothing else: they were in use when the
+    /// worker last wanted to.
+    SyncContacts,
     /// Recompute the poll timers from the account's updated sync interval.
     Reschedule,
     /// The account's settings or password changed: log in again, then sync.
@@ -178,6 +184,23 @@ pub(crate) enum Control {
     Request(Box<Job>),
     /// Log out and end the thread.
     Stop,
+}
+
+/// Tells the engine that nobody waits for the answer to a query any more
+/// (see [`Engine::query_unless`](crate::Engine::query_unless)). Clones share
+/// one state.
+#[derive(Clone, Debug, Default)]
+pub struct Abandon(Arc<AtomicBool>);
+
+impl Abandon {
+    /// Gives the answer up, for good.
+    pub fn abandon(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// What the engine and one worker thread tell each other without a message.
@@ -193,6 +216,9 @@ pub(crate) struct Signals {
     sync_queued: AtomicBool,
     /// A [`Control::PushFlags`] waits that no push has answered yet.
     push_queued: AtomicBool,
+    /// A [`Control::Outbox`] waits that no pass over the outbox has answered
+    /// yet.
+    outbox_queued: AtomicBool,
     /// The mailboxes with a [`Control::SyncMailbox`] waiting that no round
     /// has taken up yet.
     mailboxes_queued: Mutex<Vec<MailboxId>>,
@@ -251,6 +277,12 @@ impl Signals {
     /// queues another push.
     pub(crate) fn push_started(&self) {
         self.push_queued.store(false, Ordering::Release);
+    }
+
+    /// Called before the outbox is read: an entry queued after that asks for
+    /// another pass.
+    pub(crate) fn outbox_started(&self) {
+        self.outbox_queued.store(false, Ordering::Release);
     }
 
     /// Called as a round takes `mailbox` up, before it looks at the server:
@@ -342,6 +374,12 @@ impl Worker {
         self.signals.push_queued.swap(true, Ordering::AcqRel) || self.send(Control::PushFlags)
     }
 
+    /// Asks for a pass over the outbox unless one is already queued; `false`
+    /// when the thread has ended.
+    fn wake_outbox(&self) -> bool {
+        self.signals.outbox_queued.swap(true, Ordering::AcqRel) || self.send(Control::Outbox)
+    }
+
     /// Asks for a sync of `mailbox` unless one is already queued; `false`
     /// when the thread has ended.
     fn sync_mailbox(&self, mailbox: MailboxId) -> bool {
@@ -383,7 +421,6 @@ impl Shared {
             list_verifier: services.list_verifier,
             mail_auth: services.mail_auth,
             authentications: Default::default(),
-            site_icons_on: AtomicBool::new(false),
             site_icon_queue: Default::default(),
             unlocked: Mutex::new(HashMap::new()),
             oauth_state: Default::default(),
@@ -397,7 +434,7 @@ impl Shared {
             addressbook: services.addressbook,
             files: services.files,
             translator: services.translator,
-            contact_sync: Mutex::new(()),
+            contact_sync: crate::engine::contacts::Claims::default(),
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -406,6 +443,7 @@ impl Shared {
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
             calendar_reminders: Mutex::new(HashSet::new()),
+            junk_undo: Mutex::new(HashMap::new()),
         }
     }
 
@@ -427,14 +465,48 @@ impl Shared {
     /// most the configured fetch timeout. The worker finishes the request
     /// (and keeps what it downloads) even when nobody waits any longer.
     pub(crate) fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
-        let (reply, answer) = mpsc::channel();
-        if !self.send(account, Control::Request(Box::new(Job { request, reply }))) {
-            return Err(Error::SyncUnavailable(account));
-        }
+        let answer = self.hand_over(account, request, Abandon::default())?;
         match answer.recv_timeout(self.options.fetch_timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::FetchTimedOut),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::SyncUnavailable(account)),
+        }
+    }
+
+    /// [`ask`](Self::ask) for a part of a message, however long the worker is
+    /// busy before and the download takes: every read from a server has a
+    /// time limit of its own, so only a transfer that stands still fails.
+    /// The worker skips the request when it is given up with `abandon`
+    /// before its turn comes.
+    pub(crate) fn ask_part(
+        &self,
+        account: AccountId,
+        request: Request,
+        abandon: &Abandon,
+    ) -> Result<Reply, Error> {
+        self.hand_over(account, request, abandon.clone())?
+            .recv()
+            .unwrap_or(Err(Error::SyncUnavailable(account)))
+    }
+
+    /// Queues `request` with the account's worker. The channel closes
+    /// without an answer when the worker ends or skips it.
+    fn hand_over(
+        &self,
+        account: AccountId,
+        request: Request,
+        abandon: Abandon,
+    ) -> Result<mpsc::Receiver<Result<Reply, Error>>, Error> {
+        let (reply, answer) = mpsc::channel();
+        let job = Job {
+            request,
+            reply,
+            abandon,
+        };
+        if self.send(account, Control::Request(Box::new(job))) {
+            Ok(answer)
+        } else {
+            Err(Error::SyncUnavailable(account))
         }
     }
 
@@ -452,7 +524,15 @@ impl Shared {
 
     pub(crate) fn subscribe(&self) -> Receiver<Event> {
         let (sender, receiver) = async_channel::unbounded();
-        self.subscribers().push(sender);
+        let first = {
+            let mut subscribers = self.subscribers();
+            subscribers.push(sender);
+            subscribers.len() == 1
+        };
+        if first {
+            // Calendar reminders wait for someone to hear them.
+            self.wake_snooze_timer();
+        }
         receiver
     }
 
@@ -582,6 +662,16 @@ impl Shared {
     pub(crate) fn wake(self: &Arc<Self>, account: AccountId) {
         let mut workers = self.workers();
         if workers.get(&account).is_some_and(Worker::wake) {
+            return;
+        }
+        self.spawn(&mut workers, account);
+    }
+
+    /// Has the account's worker see to the outbox now, without a sync: wakes
+    /// its worker, or starts one (which syncs, then does) when none runs.
+    pub(crate) fn wake_outbox(self: &Arc<Self>, account: AccountId) {
+        let mut workers = self.workers();
+        if workers.get(&account).is_some_and(Worker::wake_outbox) {
             return;
         }
         self.spawn(&mut workers, account);

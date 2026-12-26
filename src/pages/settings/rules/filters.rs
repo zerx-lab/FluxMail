@@ -284,7 +284,19 @@ impl RulesPane {
             index,
             ui::icon(Icon::ListOrdered, ui::IconSize::Sm),
             title,
-            move || entry.with(|entry| entry.rule.actions.first().map(rule_form::action_label)),
+            move || {
+                entry.with(|entry| {
+                    let actions = &entry.rule.actions;
+                    (!actions.is_empty()).then(|| {
+                        actions
+                            .iter()
+                            .map(rule_form::action_label)
+                            .collect::<Vec<_>>()
+                            .join(&nsh_core::t!("rules.action_separator"))
+                            .into()
+                    })
+                })
+            },
             ui::list_status(
                 move || {
                     entry.with(|entry| {

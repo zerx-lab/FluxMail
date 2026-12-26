@@ -12,7 +12,7 @@
 //! `UISplitViewController`, and its like on an Android tablet. Where one
 //! column fits (a phone) the mail has its own shell instead.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{
     ColumnVisibility, HandleEdge, ResizeHandleContext,
@@ -20,14 +20,21 @@ use nsh_base::{
     dock_area, resize_handle, split_view, theme,
 };
 use nsh_core::{
-    element::{LayoutAnimation, LayoutCurve, LayoutTransition, StyleRefinement},
+    AccessibilityActionDef, AccessibilityValue,
+    element::{
+        KeyOptions, LayoutAnimation, LayoutCurve, LayoutTransition, StyleRefinement, on_key_with,
+    },
     geometry::Axis,
+    platform::Os,
     prelude::*,
 };
 
 use super::{
+    appearance::on_shell,
+    layout::clear_sides,
     motion::{BASE_MS, settle},
-    tokens::{HAIRLINE, LIST_WIDTH, SIDEBAR_WIDTH},
+    pane::{PaneSurface, SHEET_MARGIN, sheet},
+    tokens::{HAIRLINE, LIST_WIDTH, RING_WIDTH, SIDEBAR_WIDTH},
 };
 use crate::store::{ColumnLayout, ColumnWidths};
 /// The dock area's panel keys of the center columns.
@@ -35,6 +42,8 @@ const LIST: &str = "list";
 const DETAIL: &str = "detail";
 /// Class for column resize handle grips: hidden until hovered or dragged.
 pub(super) const HANDLE_THUMB_CLASS: &str = "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
+/// Points per arrow press or assistive adjustment of a resize handle.
+pub(super) const RESIZE_STEP: f32 = 16.0;
 /// The least width the desktop mail sidebar keeps while dragged: enough for
 /// an account row's provider mark, a readable part of its name, its unread
 /// count, disclosure chevron and actions menu trigger.
@@ -43,6 +52,60 @@ const SIDEBAR_MIN_WIDTH: Points = px(168.0);
 /// reader gutters. The dock's 100pt default cannot fit either.
 const LIST_MIN_WIDTH: Points = px(248.0);
 const DETAIL_MIN_WIDTH: Points = px(292.0);
+
+/// Calls `nudge` with the points to move by as the arrow keys along its axis
+/// are pressed while the handle inside `handle` has the focus.
+pub(super) fn nudge_by_keys(
+    handle: ElementRef,
+    stacked: bool,
+    nudge: impl Fn(f32) + Copy + 'static,
+) {
+    // Only Linux hands a focused view its keys; the keymap works everywhere.
+    let focused = signal(false);
+    handle.on_focus_in(move || focused.set(true));
+    handle.on_focus_out(move || focused.set(false));
+    effect(move || {
+        if focused.get() {
+            let options = KeyOptions {
+                repeat: true,
+                ..KeyOptions::default()
+            };
+            let (back, forward) = if stacked {
+                ("up", "down")
+            } else {
+                ("left", "right")
+            };
+            on_key_with(back, options, move |_| nudge(-RESIZE_STEP));
+            on_key_with(forward, options, move |_| nudge(RESIZE_STEP));
+        }
+    });
+}
+
+/// Provided around a tablet's columns: which of them show (tracked).
+#[derive(Clone)]
+struct TabletColumns(Rc<dyn Fn() -> ColumnVisibility>);
+
+/// Keeps what `column`, the column of `surface`, holds clear of what covers
+/// the window's sides it reaches; its background still reaches them. iOS
+/// gives each column the insets it has there. Elsewhere every column hears
+/// the whole window's, so only the outer ones take them.
+pub(super) fn clear_column_sides(surface: PaneSurface, column: View) -> View {
+    let columns = use_context::<TabletColumns>().filter(|_| os() != Os::Ios);
+    let Some(TabletColumns(shown)) = columns else {
+        return clear_sides(column);
+    };
+    match surface {
+        PaneSurface::Sidebar => column.pl_safe_area(),
+        PaneSurface::Mailbox => column.style_when(
+            move || shown() == ColumnVisibility::DoubleColumn,
+            |s| s.pl_safe_area(),
+        ),
+        PaneSurface::Reader => column.pr_safe_area().style_when(
+            move || shown() == ColumnVisibility::DetailOnly,
+            |s| s.pl_safe_area(),
+        ),
+    }
+}
 
 /// Platform split view on mobile: the platform owns how the columns
 /// present themselves, and the page follows its visibility changes.
@@ -53,9 +116,11 @@ pub(crate) fn tablet_columns(
     list: impl FnOnce() -> AnyElement,
     detail: impl FnOnce() -> AnyElement,
 ) -> AnyElement {
+    let shown: Rc<dyn Fn() -> ColumnVisibility> = Rc::new(visibility);
+    provide_context(TabletColumns(Rc::clone(&shown)));
     split_view()
         .flex_1()
-        .column_visibility(move || Some(visibility()))
+        .column_visibility(move || Some(shown()))
         .on_column_visibility_change(move |next: &ColumnVisibility| on_visibility_change(*next))
         .sidebar(sidebar())
         .content(list())
@@ -135,6 +200,11 @@ fn desktop_shell(
     let area_width = signal(Points::ZERO);
     let drag = signal(None::<(Points, Points)>);
     let mounted = follow_sidebar_open(sidebar_open);
+    let margin = if on_shell() {
+        SHEET_MARGIN
+    } else {
+        Points::ZERO
+    };
 
     let sidebar_width = move |raw| {
         let reserve = if split() {
@@ -142,7 +212,7 @@ fn desktop_shell(
         } else {
             LIST_MIN_WIDTH
         };
-        fit_column(raw, SIDEBAR_MIN_WIDTH, area_width.get(), reserve)
+        fit_column(raw, SIDEBAR_MIN_WIDTH, area_width.get(), reserve + margin)
     };
     let expanded_width = move || {
         let raw = match drag.get() {
@@ -152,14 +222,49 @@ fn desktop_shell(
         sidebar_width(raw)
     };
 
+    let save = move |width: Points| {
+        let previous = untracked(|| layout.widths());
+        layout.set_widths(ColumnWidths {
+            sidebar: Some(width.0),
+            ..previous
+        });
+    };
+    let nudge = move |delta: f32| {
+        let shown = untracked(expanded_width);
+        let width = untracked(|| sidebar_width(shown + px(delta)));
+        if width != shown {
+            save(width);
+        }
+    };
+    let action = |name: &str| AccessibilityActionDef {
+        name: name.into(),
+        label: None,
+    };
+
     let sidebar_handle = move || {
-        resize_handle()
+        let handle = resize_handle()
+            .focusable(true)
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
             .axis(Axis::Horizontal)
             .edge(HandleEdge::Trailing)
             .thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
             .thumb_style(move |s: StyleRefinement| settle(s, reduced))
             .accessibility_label(move || {
                 Some(SharedString::from(nsh_core::t!("mail.column_width")))
+            })
+            .accessibility_value(move || {
+                let size = expanded_width().0.round();
+                Some(AccessibilityValue {
+                    now: Some(size),
+                    text: Some(nsh_core::t!("mail.column_width_value", size = size).into()),
+                    ..AccessibilityValue::default()
+                })
+            })
+            .accessibility_actions(vec![action("increment"), action("decrement")])
+            .on_accessibility_action(move |name: &str| match name {
+                "increment" => nudge(RESIZE_STEP),
+                "decrement" => nudge(-RESIZE_STEP),
+                _ => {}
             })
             .on_drag_start(move || {
                 let from = untracked(expanded_width);
@@ -177,14 +282,24 @@ fn desktop_shell(
                     return;
                 };
                 drag.set(None);
-                let width = untracked(|| sidebar_width(from + *offset));
-                let previous = untracked(|| layout.widths());
-                layout.set_widths(ColumnWidths {
-                    sidebar: Some(width.0),
-                    ..previous
-                });
+                // A press that moved nothing chose no width: the one shown
+                // can be narrower than the saved one.
+                if *offset != Points::ZERO {
+                    save(untracked(|| sidebar_width(from + *offset)));
+                }
             })
-            .child(view().w(px(1.0)))
+            .child(view().w(px(1.0)));
+        let edge = element_ref();
+        nudge_by_keys(edge, false, nudge);
+        view()
+            .absolute()
+            .pointer_events(PointerEvents::BoxNone)
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .right(px(0.0))
+            .w(px(0.0))
+            .element_ref(&edge)
+            .child(handle)
     };
 
     let sidebar_shell = view()
@@ -215,7 +330,6 @@ fn desktop_shell(
         ))
         .child(when(sidebar_open, sidebar_handle));
 
-    // Each pane owns its tint. A second fill here would compound its opacity.
     view()
         .flex_1()
         .flex_row()
@@ -223,7 +337,7 @@ fn desktop_shell(
         .min_h(px(0.0))
         .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
         .child(sidebar_shell)
-        .child(center)
+        .child(sheet(center))
         .into_element()
 }
 
@@ -251,7 +365,7 @@ fn desktop_dock(
         // A column is not a tab: no tab bar shows.
         .tab_bar_style(|s: StyleRefinement| s.hidden())
         .dock_class(Some(SharedString::from("overflow-visible")))
-        // The panes own their seams; handles stay invisible until hovered.
+        // The detail draws the seam; handles stay invisible until hovered.
         .render_handle(move |_: &ResizeHandleContext| view().absolute().inset_0().into_element())
         .handle_thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
         .handle_thumb_style(move |s: StyleRefinement| settle(s, reduced))
@@ -260,7 +374,14 @@ fn desktop_dock(
         })
         .render_panel(move |panel: &DockPanel| match panel.id.as_str() {
             LIST => list(),
-            _ => detail(),
+            _ => view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .border_l(HAIRLINE)
+                .border_color(move || theme().border)
+                .child(detail())
+                .into_element(),
         })
         .on_layout_change(move |next: &DockAreaLayout| {
             let previous = untracked(|| layout.widths());

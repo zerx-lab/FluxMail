@@ -9,17 +9,23 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, Command, ComposeId, DiscoveredKey, Draft, EmailAddress, EncryptionRecommendation,
-    Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId, OutboxId, OutboxItem,
-    OutboxKind, Query, QuoteRequest, Response, ServerSettings, SubmissionCapabilities, Template,
-    TemplateDraft, TemplateId, TemplateRequest,
+    AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
+    EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
+    OutboxId, OutboxItem, OutboxKind, Query, QuoteRequest, Response, ServerSettings,
+    SubmissionCapabilities, Template, TemplateDraft, TemplateId, TemplateRequest,
 };
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nsh_core::prelude::SharedString;
 
 use super::{Message, Store};
 
 static NEXT_COMPOSE: AtomicU64 = AtomicU64::new(1);
+
+/// How long a message sent from the composer is held for its Undo: as long
+/// as the notice that offers it shows.
+const UNDO_SECONDS: u32 = 8;
+
+const TOO_LATE: Message = Message::Label("compose.outbox.too_late");
 
 /// Allocates a distinct id for each compose session in this app.
 pub(crate) fn next_compose_id() -> ComposeId {
@@ -48,6 +54,16 @@ pub(super) fn pass_compose_ids(items: &[OutboxItem]) {
     }
 }
 
+/// How far local time was from UTC at `date` (Unix seconds), in minutes: a
+/// quote dates its original as the reader does, daylight saving included.
+pub(crate) fn quote_offset_minutes(date: i64) -> i32 {
+    offset_minutes_in(&crate::ui::local_zone(), date)
+}
+
+pub(super) fn offset_minutes_in(zone: &TimeZone, date: i64) -> i32 {
+    Timestamp::from_second(date).map_or(0, |at| zone.to_offset(at).seconds() / 60)
+}
+
 /// The draft a compose session left in the mailbox.
 #[derive(Debug, Default)]
 pub(super) struct SessionDraft {
@@ -63,6 +79,8 @@ pub(super) type SessionDrafts = HashMap<ComposeId, SessionDraft>;
 pub(crate) enum Submission {
     SaveDraft,
     Send,
+    /// Held for a moment, so that [`Store::undo_send`] can take it back.
+    SendWithUndo,
     /// For the requested instant. With `server_hold` a server that cannot
     /// give the message back may hold it too, which ends the ability to
     /// cancel it.
@@ -164,6 +182,11 @@ impl Store {
         self.send(match submission {
             Submission::SaveDraft => Command::SaveDraft { draft, replaces },
             Submission::Send => Command::SendMessage { draft, replaces },
+            Submission::SendWithUndo => Command::SendWithUndo {
+                draft,
+                replaces,
+                seconds: UNDO_SECONDS,
+            },
             Submission::Later { at, server_hold } => Command::SendLater {
                 draft,
                 replaces,
@@ -185,6 +208,108 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Takes a message written here apart so that it can be edited again.
+    pub(crate) async fn editable_draft(
+        self,
+        source: DraftSource,
+    ) -> Result<EditableDraft, Message> {
+        let query = Query::EditableDraft {
+            source,
+            compose: next_compose_id(),
+        };
+        match self.request(query).await {
+            Ok(Response::EditableDraft(draft)) => Ok(*draft),
+            Ok(_) => Err(Message::Internal("expected an editable draft".to_owned())),
+            Err(error) => Err(match (source, error) {
+                (DraftSource::Outbox(_), Message::Conflict) => TOO_LATE,
+                (DraftSource::Outbox(id), error) => self.outbox_refused(id, error),
+                (DraftSource::Message(_), Message::NotFound) => Message::Label("compose.edit.gone"),
+                (DraftSource::Message(_), error) => error,
+            }),
+        }
+    }
+
+    /// Makes `draft` the one that `compose` replaces when it saves or sends.
+    pub(crate) fn adopt_draft(self, compose: ComposeId, draft: Option<MessageId>) {
+        self.session_drafts
+            .with(|drafts| drafts.entry(compose).or_default().saved = draft);
+    }
+
+    /// Lets `next` go on with the draft that `sent`, taken back, had saved.
+    pub(crate) fn pass_draft_on(self, sent: ComposeId, next: ComposeId) {
+        let saved = self
+            .session_drafts
+            .with(|drafts| drafts.get(&sent).and_then(|draft| draft.saved));
+        self.adopt_draft(next, saved);
+    }
+
+    /// Takes back what `compose` sent with [`Submission::SendWithUndo`].
+    /// `Ok` means that it does not go out.
+    pub(crate) async fn undo_send(self, compose: ComposeId) -> Result<(), Message> {
+        let id = self
+            .current_outbox()
+            .await?
+            .iter()
+            .find(|item| item.compose == compose && item.kind == OutboxKind::Send)
+            .map(|item| item.id)
+            .ok_or(TOO_LATE)?;
+        self.take_back_outgoing(id).await
+    }
+
+    /// Removes `id` from the outbox. Unlike [`Self::cancel_outgoing`], `Ok`
+    /// means that it is gone and does not go out: a server that holds it has
+    /// given it back.
+    pub(crate) async fn take_back_outgoing(self, id: OutboxId) -> Result<(), Message> {
+        let (changed, changes) = async_channel::unbounded();
+        let subscription = self.subscribe_events(move |event| {
+            let sent = match event {
+                Event::MessageSent { id: sent, .. } => *sent == id,
+                Event::OutboxChanged(_) => false,
+                _ => return,
+            };
+            changed.try_send(sent).ok();
+        });
+        let taken = self.confirm_taken_back(id, &changes).await;
+        self.unsubscribe_event(subscription);
+        taken
+    }
+
+    async fn confirm_taken_back(
+        self,
+        id: OutboxId,
+        changes: &async_channel::Receiver<bool>,
+    ) -> Result<(), Message> {
+        self.send(Command::TakeBackOutgoing { id })
+            .await
+            .map_err(|error| match self.outbox_refused(id, error) {
+                // The entry is being worked on, or its server keeps it.
+                Message::Invalid(_) | Message::Conflict => TOO_LATE,
+                error => error,
+            })?;
+        loop {
+            // The request was taken. Should the outbox not answer now, what
+            // was written must still come back.
+            let Ok(outbox) = self.current_outbox().await else {
+                return Ok(());
+            };
+            while let Ok(sent) = changes.try_recv() {
+                if sent {
+                    return Err(TOO_LATE);
+                }
+            }
+            let Some(item) = outbox.iter().find(|item| item.id == id) else {
+                return Ok(());
+            };
+            let asked = item.undo.is_some_and(|undo| undo.cancellation_requested)
+                || item
+                    .scheduled
+                    .is_some_and(|scheduled| scheduled.cancellation_requested);
+            if !asked || changes.recv().await != Ok(false) {
+                return Err(TOO_LATE);
+            }
+        }
     }
 
     /// Takes back the draft saves of `compose` that have not reached the
@@ -431,11 +556,33 @@ impl Store {
         .await
     }
 
+    /// Sends now what this device still holds for its undo window.
+    pub(crate) async fn end_undo_windows(self) -> Result<(), Message> {
+        self.send(Command::EndUndoWindows).await
+    }
+
     pub(crate) async fn retry_outgoing(self, id: OutboxId) -> Result<(), Message> {
-        self.send(Command::RetryOutgoing { id }).await
+        self.send(Command::RetryOutgoing { id })
+            .await
+            .map_err(|error| self.outbox_refused(id, error))
     }
 
     pub(crate) async fn cancel_outgoing(self, id: OutboxId) -> Result<(), Message> {
-        self.send(Command::CancelOutgoing { id }).await
+        self.send(Command::CancelOutgoing { id })
+            .await
+            .map_err(|error| self.outbox_refused(id, error))
+    }
+
+    /// Why a command on the outbox entry `id` was refused. The shared text
+    /// for a missing thing speaks of accounts. An entry that is gone did not
+    /// fail either: its failure must not stand before this answer.
+    fn outbox_refused(self, id: OutboxId, error: Message) -> Message {
+        match error {
+            Message::NotFound => {
+                self.notifications.clear_outbox(|gone| gone == id);
+                Message::Label("compose.outbox.gone")
+            }
+            error => error,
+        }
     }
 }

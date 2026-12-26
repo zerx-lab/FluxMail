@@ -183,8 +183,8 @@ fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() 
     assert!(rig.fx.storage.attachment_member(&source).unwrap());
 
     let operation = begin(&rig.engine);
-    assert!(rig.engine.attachments.claim(operation).unwrap());
-    let data = rig.engine.retention_data(&source, true);
+    let abandon = rig.engine.attachments.claim(operation).unwrap().unwrap();
+    let data = rig.engine.retention_data(&source, true, &abandon);
     let mut raw = rig
         .fx
         .storage
@@ -264,9 +264,12 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
     assert_eq!(engine.query(set(&source, early, true)).unwrap(), canceled);
     // Stop at the fetch/commit boundary, without relying on thread timing.
     let fetching = begin(engine);
-    assert!(engine.attachments.claim(fetching).unwrap());
-    let data = engine.retention_data(&source, true);
+    let abandon = engine.attachments.claim(fetching).unwrap().unwrap();
+    let data = engine.retention_data(&source, true, &abandon);
+    assert!(!abandon.is_abandoned());
     cancel(fetching);
+    // Whoever still waits for a download stops waiting.
+    assert!(abandon.is_abandoned());
     assert_eq!(
         engine.finish_retention(&source, fetching, data).unwrap(),
         canceled

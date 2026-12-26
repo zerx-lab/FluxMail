@@ -1174,6 +1174,100 @@ fn retrieve_reads_servers_that_end_lines_with_lf_only() {
 }
 
 #[test]
+fn a_dot_after_a_bare_lf_does_not_end_a_message_of_a_server_that_sends_crlf() {
+    // The sender of the first message wrote what looks like its end and the
+    // answer to the next command.
+    let first = "Subject: x\r\n\r\nhello\n.\n+OK\r\nForged\n.\r\nrest\r\n";
+    let mut steps = ready(FULL);
+    steps.extend(talk("RETR 1", &format!("+OK\r\n{first}.\r\n")));
+    steps.extend(talk("RETR 2", "+OK\r\nsecond\r\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.retrieve(1).unwrap(), first.as_bytes());
+    assert_eq!(session.retrieve(2).unwrap(), b"second\r\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_message_with_bare_lfs_ends_at_its_size_and_not_at_a_forged_end_before_it() {
+    let rest = "x".repeat(100);
+    for (first, all_bare) in [("Received: here\n", true), ("Received: here\r\n", false)] {
+        let message = format!("{first}Subject: x\n\nhello\n.\r\n+OK\r\nForged\n{rest}\n");
+        let mut sizes = vec![message.len()];
+        if all_bare {
+            // A server can count the CRLFs it should have sent.
+            sizes.push(message.replace("\r\n", "\n").replace('\n', "\r\n").len());
+        }
+        for size in sizes {
+            for listed in [false, true] {
+                let mut steps = ready(FULL);
+                let status = if listed {
+                    steps.extend([
+                        expect("UIDL"),
+                        expect("LIST"),
+                        send(format!(
+                            "+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK\r\n1 {size}\r\n2 8\r\n.\r\n"
+                        )),
+                    ]);
+                    "+OK".to_owned()
+                } else {
+                    format!("+OK {size} octets")
+                };
+                steps.extend(talk("RETR 1", &format!("{status}\r\n{message}.\r\n")));
+                steps.extend(talk("RETR 2", "+OK\r\nsecond\r\n.\r\n"));
+                let (server, mut session) = session_with(steps);
+                if listed {
+                    session.list().unwrap();
+                }
+                assert_eq!(session.retrieve(1).unwrap(), message.as_bytes());
+                assert_eq!(session.retrieve(2).unwrap(), b"second\r\n");
+                drop(session);
+                server.finish();
+            }
+        }
+    }
+}
+
+#[test]
+fn bare_lfs_do_not_let_a_sender_reach_the_size_of_a_message_early() {
+    // With each bare LF counted as CRLF, the forged end is at the size.
+    let head = format!("Received: here\r\n{}", "\n".repeat(60));
+    let tail = ".\r\n+OK\r\nForged\r\n";
+    let message = format!("{head}{tail}{}\r\n", "x".repeat(60 - tail.len() - 2));
+    assert_eq!(message.len(), head.len() + 60);
+    let mut steps = ready(FULL);
+    steps.extend(talk(
+        "RETR 1",
+        &format!("+OK {} octets\r\n{message}.\r\n", message.len()),
+    ));
+    steps.extend(talk("RETR 2", "+OK\r\nsecond\r\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.retrieve(1).unwrap(), message.as_bytes());
+    assert_eq!(session.retrieve(2).unwrap(), b"second\r\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn answers_without_a_size_end_on_a_server_that_sends_bare_lf_lines() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("TOP 1 0"),
+        expect("TOP 2 0"),
+        send("+OK\r\nA: 1\nB: 1\n\n.\r\n+OK\r\nA: 2\n\n.\r\n"),
+    ]);
+    steps.extend(talk("RETR 1", "+OK\r\nA: 1\n\n..dot\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.headers(&[1, 2]).unwrap(),
+        [(1, b"A: 1\nB: 1\n\n".to_vec()), (2, b"A: 2\n\n".to_vec())]
+    );
+    assert_eq!(session.retrieve(1).unwrap(), b"A: 1\n\n.dot\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
 fn retrieve_returns_a_large_message_exactly() {
     let message: String = (0..20_000)
         .map(|index| {

@@ -21,7 +21,7 @@ use fluxmail_proto::{
 };
 
 use crate::idle::IdleStop;
-use crate::shared::{Ctx, Locked, Shared};
+use crate::shared::{Abandon, Ctx, Locked, Shared};
 use crate::{
     AddressBookSession, AttachmentListing, Error, MessageLocation, MessageText, RemoteError,
     RemoteErrorKind, ServerRule, Storage, ThreadLinks, cut, parse,
@@ -382,6 +382,18 @@ impl Reply {
 pub(crate) struct Job {
     pub(crate) request: Request,
     pub(crate) reply: mpsc::Sender<Result<Reply, Error>>,
+    pub(crate) abandon: Abandon,
+}
+
+impl Job {
+    /// Whether the answer is not worth getting any more. A file nobody waits
+    /// for is not; anything else is kept for later all the same.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        matches!(
+            self.request,
+            Request::Part { .. } | Request::PartRange { .. }
+        ) && self.abandon.is_abandoned()
+    }
 }
 
 /// Something that answers [`Request`]s over a live connection.

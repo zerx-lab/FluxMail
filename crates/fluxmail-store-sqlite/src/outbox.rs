@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use fluxmail_engine::{
     CopyState, DsnNotify, DsnRequest, DsnReturn, Envelope, Filing, HiddenCopy, NewCopy, NewOutbox,
-    OutboxEntry, OutboxPhase, Schedule, StorageError, StoredPart, accepted, undelivered,
+    OutboxEntry, OutboxPhase, Schedule, StorageError, StoredPart, accepted, partial, undelivered,
 };
 use fluxmail_proto::{
     AccountId, ComposeId, DeliverBy, MessageId, OutboxId, OutboxItem, OutboxState, Priority,
@@ -51,6 +51,8 @@ struct EnvelopeRow {
     /// the same checkpoint, independent of the auxiliary recent-use write.
     #[serde(default)]
     delivered: bool,
+    #[serde(default)]
+    reached: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +100,7 @@ fn envelope_text(
         filing: None,
         uncertain: false,
         delivered: false,
+        reached: false,
         dsn: envelope.dsn.map(|dsn| DsnRow {
             notify: match dsn.notify {
                 DsnNotify::Never => NotifyRow::Never,
@@ -205,7 +208,8 @@ impl Row {
                     subject: self.subject,
                     to: decode(&self.recipients)?,
                     queued_at: self.queued_at,
-                    accepted: accepted(kind, &envelope.phase, &copies),
+                    accepted: accepted(kind, &envelope.phase, &copies, envelope.reached),
+                    partial: partial(&envelope.phase, envelope.reached),
                     undelivered: undelivered(&copies, &state),
                     state,
                     undo,
@@ -216,6 +220,7 @@ impl Row {
             schedule: envelope.schedule,
             filing: envelope.filing,
             uncertain: envelope.uncertain,
+            reached: envelope.reached,
             phase: std::mem::take(&mut envelope.phase),
             envelope: envelope.into_envelope(),
             replaces: self.replaces.map(MessageId::new),
@@ -466,8 +471,8 @@ pub(crate) fn set_progress(
                 envelope.phase = phase.clone();
             }
             if changed || (released && !envelope.delivered) {
-                envelope.delivered |=
-                    released || accepted(decode(&row.kind)?, &envelope.phase, &[]);
+                envelope.delivered |= released
+                    || accepted(decode(&row.kind)?, &envelope.phase, &[], envelope.reached);
                 envelope_text = Some(encode(&envelope)?);
             }
         }
@@ -519,6 +524,7 @@ pub(crate) fn set_recipients(
         }
         recipients.clone_into(&mut envelope.recipients);
         envelope.delivered = true;
+        envelope.reached = true;
         let text = encode(&envelope)?;
         outbox::Entity::update_many()
             .set(outbox::ActiveModel {

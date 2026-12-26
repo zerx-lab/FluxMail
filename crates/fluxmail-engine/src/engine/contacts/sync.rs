@@ -7,9 +7,11 @@
 //! same way, so it neither holds up the other cards nor is sent again.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::slice;
-use std::sync::PoisonError;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 use fluxmail_proto::{
     AccountId, CardDavSettings, Contact, ContactId, ContactSource, Event, ServerSettings,
@@ -19,17 +21,93 @@ use super::{
     MAX_TEXT, absorb_collected, adopt_uid, card_of, leave_groups, new_uid, normalize, rename_member,
 };
 use crate::driver::{self, credentials};
-use crate::shared::Shared;
+use crate::shared::{Control, Ctx, Locked, Shared, Signals};
 use crate::{
     AddressBookSession, BookChanges, BookState, Condition, ContactLink, ContactState, Credential,
     Error, Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind,
-    Removed, SecretSlot, Storage, Stored, StoredAddressBook, StoredContact, vcard::VCard,
+    Removed, SecretSlot, Storage, Stored, StoredAddressBook, StoredContact,
+    vcard::{VCard, member_key},
 };
 
 /// How many cards one request asks for.
 const MULTIGET: usize = 100;
 
+/// The accounts whose address books are in use: being synced, or being
+/// pointed at another server. Each account has its own claim, so a slow
+/// server holds up no other account.
+#[derive(Default)]
+pub(crate) struct Claims {
+    /// Whether the account's worker asked for a sync meanwhile.
+    busy: Mutex<HashMap<AccountId, bool>>,
+    freed: Condvar,
+}
+
+impl Claims {
+    fn busy(&self) -> MutexGuard<'_, HashMap<AccountId, bool>> {
+        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The address books of one account, until dropped. The account's worker is
+/// then told to sync them if it asked to meanwhile. Drop it without holding
+/// the storage.
+pub(crate) struct Claim {
+    shared: Arc<Shared>,
+    account: AccountId,
+}
+
+impl Claim {
+    /// Claims `account`'s address books once nobody else has them.
+    pub(crate) fn wait(shared: &Arc<Shared>, account: AccountId) -> Self {
+        let claims = &shared.contact_sync;
+        claims
+            .freed
+            .wait_while(claims.busy(), |busy| busy.contains_key(&account))
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(account, false);
+        Self {
+            shared: Arc::clone(shared),
+            account,
+        }
+    }
+
+    /// [`wait`](Self::wait) for the account's worker, which does not wait:
+    /// `None` while somebody else has them, whose claim then ends with a
+    /// [`Control::SyncContacts`].
+    fn or_later(shared: &Arc<Shared>, account: AccountId) -> Option<Self> {
+        match shared.contact_sync.busy().entry(account) {
+            Entry::Occupied(mut asked) => {
+                asked.insert(true);
+                return None;
+            }
+            Entry::Vacant(free) => {
+                free.insert(false);
+            }
+        }
+        Some(Self {
+            shared: Arc::clone(shared),
+            account,
+        })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let claims = &self.shared.contact_sync;
+        let asked = claims.busy().remove(&self.account) == Some(true);
+        claims.freed.notify_all();
+        // The worker of now: the one that asked may have been replaced.
+        if asked && !self.shared.send(self.account, Control::SyncContacts) {
+            log::debug!(
+                "account {}: no worker syncs its address books",
+                self.account
+            );
+        }
+    }
+}
+
 /// How an account reaches its address books.
+#[derive(PartialEq)]
 enum Server {
     CardDav(CardDavSettings),
     /// The server the mail is on keeps them next to it (JMAP Contacts).
@@ -38,8 +116,7 @@ enum Server {
 
 /// The server of `account`'s address books: its CardDAV server, else the
 /// one its mail protocol keeps them on.
-fn server(shared: &Shared, account: AccountId) -> Result<Option<Server>, Error> {
-    let storage = shared.lock()?;
+fn server(storage: &dyn Storage, account: AccountId) -> Result<Option<Server>, Error> {
     if let Some(settings) = storage.card_dav(account)? {
         return Ok(Some(Server::CardDav(settings)));
     }
@@ -50,20 +127,83 @@ fn server(shared: &Shared, account: AccountId) -> Result<Option<Server>, Error> 
         .map(Server::Mail))
 }
 
+/// Takes the storage for a sync with `server`. Refused once the account was
+/// stopped, or its address books are on another server or none: what was
+/// removed with the old one must not come back.
+fn lock<'a>(ctx: &Ctx<'a>, server: &Server) -> Result<Locked<'a>, Error> {
+    let storage = ctx.lock()?;
+    if self::server(&*storage, ctx.account)?.as_ref() != Some(server) {
+        return Err(Error::SyncStopped);
+    }
+    Ok(storage)
+}
+
 /// Syncs the address books of `account`'s CardDAV server, or of the server
 /// its mail is on when that keeps them; does nothing for an account that
 /// has neither. Publishes all contact changes, including any recovery copies.
-pub(crate) fn sync_account(shared: &Shared, account: AccountId) -> Result<Outcome, Error> {
-    let _serial = shared
-        .contact_sync
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let Some(server) = server(shared, account)? else {
+/// Waits for a sync of the same account that is under way. Fails with
+/// [`Error::SyncStopped`] when the server is removed meanwhile.
+pub(crate) fn sync_account(shared: &Arc<Shared>, account: AccountId) -> Result<Outcome, Error> {
+    let _claim = Claim::wait(shared, account);
+    let Some(server) = server(&*shared.lock()?, account)? else {
         return Ok(Outcome::default());
     };
+    let signals = Signals::default();
+    let ctx = Ctx {
+        shared,
+        account,
+        signals: &signals,
+    };
+    sync_claimed(&ctx, &server)
+}
+
+/// [`sync_account`] on a thread of its own, for the account's worker, whose
+/// mail must not wait for a server that does not answer. While somebody else
+/// is at the address books, the worker is told to call this again once they
+/// are done. Once `signals` stop, the thread stores nothing more, and ends
+/// with the request under way.
+pub(crate) fn start_sync(
+    shared: &Arc<Shared>,
+    account: AccountId,
+    signals: &Arc<Signals>,
+) -> Result<(), Error> {
+    let Some(claim) = Claim::or_later(shared, account) else {
+        return Ok(());
+    };
+    let Some(server) = server(&*shared.lock()?, account)? else {
+        return Ok(());
+    };
+    let thread_shared = Arc::clone(shared);
+    let thread_signals = Arc::clone(signals);
+    let spawned = thread::Builder::new()
+        .name(format!("fluxmail-contacts-{account}"))
+        .spawn(move || {
+            let _claim = claim;
+            let ctx = Ctx {
+                shared: &thread_shared,
+                account,
+                signals: &thread_signals,
+            };
+            match sync_claimed(&ctx, &server) {
+                Ok(_) | Err(Error::SyncStopped) => {}
+                Err(error) => {
+                    log::warn!("account {account}: the address books did not sync: {error}");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log::error!("cannot start the address book thread of account {account}: {error}");
+    }
+    Ok(())
+}
+
+/// Syncs the address books the account has on `server`, which the caller has
+/// claimed.
+fn sync_claimed(ctx: &Ctx<'_>, server: &Server) -> Result<Outcome, Error> {
+    let (shared, account) = (ctx.shared, ctx.account);
     let _scope = shared.network.enter(account);
-    let mut session = match &server {
-        Server::CardDav(settings) => open(shared, account, settings)?,
+    let mut session = match server {
+        Server::CardDav(settings) => open(ctx, server, settings)?,
         Server::Mail(settings) => match driver::address_book(shared, account, settings) {
             Ok(Some(session)) => session,
             Ok(None) => return Ok(Outcome::default()),
@@ -75,8 +215,10 @@ pub(crate) fn sync_account(shared: &Shared, account: AccountId) -> Result<Outcom
         },
     };
     let mut outcome = Outcome::default();
-    let result = sync_books(shared, &mut *session, account, &mut outcome);
+    let result = sync_books(ctx, server, &mut *session, &mut outcome);
     if outcome.changed {
+        // Also after a stop: the next sync finds these stored already and
+        // would not announce them.
         shared.lock()?.publish(Event::ContactsChanged);
     }
     result.map(|()| outcome)
@@ -116,17 +258,17 @@ pub(super) fn mail_password(
 /// Signs in with the CardDAV password the account keeps, else with the
 /// account's mail credentials.
 fn open(
-    shared: &Shared,
-    account: AccountId,
+    ctx: &Ctx<'_>,
+    server: &Server,
     settings: &CardDavSettings,
 ) -> Result<Box<dyn AddressBookSession>, Error> {
-    let mail = {
-        let storage = shared.lock()?;
-        storage
-            .account(account)?
-            .ok_or(Error::AccountNotFound(account))?
-    };
+    let (shared, account) = (ctx.shared, ctx.account);
+    // Before the settings are looked at again: removing the server takes the
+    // password last, and a server without one gets the mail credentials.
     let own = shared.secrets.get(SecretSlot::CardDavPassword(account))?;
+    let mail = lock(ctx, server)?
+        .account(account)?
+        .ok_or(Error::AccountNotFound(account))?;
     let username = settings
         .username
         .clone()
@@ -164,14 +306,15 @@ pub(crate) struct Outcome {
 }
 
 fn sync_books(
-    shared: &Shared,
+    ctx: &Ctx<'_>,
+    server: &Server,
     session: &mut dyn AddressBookSession,
-    account: AccountId,
     outcome: &mut Outcome,
 ) -> Result<(), Error> {
+    let (shared, account) = (ctx.shared, ctx.account);
     let books = session.address_books()?;
     {
-        let mut storage = shared.lock()?;
+        let mut storage = lock(ctx, server)?;
         let known = storage.address_books(account)?;
         for gone in known
             .iter()
@@ -204,6 +347,8 @@ fn sync_books(
     }
     for (index, book) in books.iter().enumerate() {
         let mut pass = Pass {
+            ctx,
+            server,
             shared,
             session: &mut *session,
             account,
@@ -220,6 +365,8 @@ fn sync_books(
 
 /// One address book's sync.
 struct Pass<'a> {
+    ctx: &'a Ctx<'a>,
+    server: &'a Server,
     shared: &'a Shared,
     session: &'a mut dyn AddressBookSession,
     account: AccountId,
@@ -229,7 +376,11 @@ struct Pass<'a> {
     refused: Vec<ContactId>,
 }
 
-impl Pass<'_> {
+impl<'a> Pass<'a> {
+    /// The storage, for as long as this sync may still use it (see [`lock`]).
+    fn lock(&self) -> Result<Locked<'a>, Error> {
+        lock(self.ctx, self.server)
+    }
     fn link(&self, href: &str, etag: Option<String>) -> ContactLink {
         ContactLink {
             book: self.book.href.clone(),
@@ -255,13 +406,14 @@ impl Pass<'_> {
 
     // ------------------------------------------------------------- upload
 
-    /// Uploads what changed here. A contact made for the account without an
-    /// address book goes to the first one (`first`).
+    /// Uploads what changed here. A contact made for the account goes to the
+    /// address book of the group it was made in, else to the first one
+    /// (`first`).
     fn push_changes(&mut self, first: bool) -> Result<(), Error> {
         let mut people = Vec::new();
         let mut groups = Vec::new();
         {
-            let mut storage = self.shared.lock()?;
+            let mut storage = self.lock()?;
             for stored in self.book_contacts(&mut *storage)? {
                 match (stored.state, stored.members.is_some()) {
                     (ContactState::Modified | ContactState::Deleted, false) => {
@@ -271,22 +423,13 @@ impl Pass<'_> {
                     _ => {}
                 }
             }
-            if first {
-                people.extend(
-                    storage
-                        .contacts(&[])?
-                        .into_iter()
-                        .filter(|stored| self.made_here(stored))
-                        .map(|stored| stored.contact.id),
-                );
-            }
+            people.extend(self.made_for_book(&*storage, first)?);
         }
         self.push_each(people)?;
         // Listed only now: a server may have named the contacts uploaded
         // above, which changes the groups that list them.
         groups.extend(
-            self.shared
-                .lock()?
+            self.lock()?
                 .contact_groups()?
                 .into_iter()
                 .filter(|stored| match &stored.link {
@@ -336,6 +479,37 @@ impl Pass<'_> {
             .is_some_and(|source| source.account == self.account)
     }
 
+    /// The contacts made here that go to this address book. A server's group
+    /// lists only contacts of its own book, so one that such a group lists
+    /// goes there; any other goes to the first book.
+    fn made_for_book(&self, storage: &dyn Storage, first: bool) -> Result<Vec<ContactId>, Error> {
+        let mut homes = HashMap::new();
+        for group in storage.contact_groups()? {
+            if !self.of_account(&group) {
+                continue;
+            }
+            if let Some(link) = group.link {
+                for key in group.members.into_iter().flatten() {
+                    homes.entry(key).or_insert_with(|| link.book.clone());
+                }
+            }
+        }
+        if !first && !homes.values().any(|book| *book == self.book.href) {
+            return Ok(Vec::new());
+        }
+        Ok(storage
+            .contacts(&[])?
+            .into_iter()
+            .filter(|stored| {
+                self.made_here(stored)
+                    && homes
+                        .get(&member_key(&stored.contact.uid))
+                        .map_or(first, |book| *book == self.book.href)
+            })
+            .map(|stored| stored.contact.id)
+            .collect())
+    }
+
     /// Whether `stored` was made here for the account and not uploaded yet.
     fn made_here(&self, stored: &StoredContact) -> bool {
         stored.state == ContactState::Created && stored.link.is_none() && self.of_account(stored)
@@ -345,7 +519,7 @@ impl Pass<'_> {
         for id in pending {
             // Group memberships and pending edits may have changed since the
             // start of the pass, including as a result of an earlier upload.
-            let current = self.shared.lock()?.contact(id)?;
+            let current = self.lock()?.contact(id)?;
             if let Some(stored) = current {
                 self.push(stored)?;
             }
@@ -443,7 +617,7 @@ impl Pass<'_> {
     fn keep_refused(&mut self) -> Result<(), Error> {
         for id in std::mem::take(&mut self.refused) {
             let now = self.shared.clock.now();
-            let mut storage = self.shared.lock()?;
+            let mut storage = self.lock()?;
             let Some(stored) = storage.contact(id)? else {
                 continue;
             };
@@ -468,7 +642,7 @@ impl Pass<'_> {
         etag: Option<String>,
         complete: bool,
     ) -> Result<(), Error> {
-        let mut storage = self.shared.lock()?;
+        let mut storage = self.lock()?;
         let Some(mut current) = storage.contact(uploaded.contact.id)? else {
             drop(storage);
             // A newly created card was removed here while its first upload
@@ -504,7 +678,7 @@ impl Pass<'_> {
 
     /// The contact was removed both here and on the server.
     fn forget(&mut self, id: ContactId) -> Result<(), Error> {
-        let mut storage = self.shared.lock()?;
+        let mut storage = self.lock()?;
         if let Some(stored) = storage.contact(id)? {
             self.apply_removal(&mut *storage, stored)?;
         }
@@ -515,7 +689,7 @@ impl Pass<'_> {
     /// basis for a write. A newer local edit may have arrived meanwhile.
     fn server_wins(&mut self, id: ContactId, href: &str) -> Result<(), Error> {
         let card = self.fetch_one(href)?;
-        let mut storage = self.shared.lock()?;
+        let mut storage = self.lock()?;
         let Some(current) = storage.contact(id)? else {
             return Ok(());
         };
@@ -558,7 +732,6 @@ impl Pass<'_> {
     /// Reads what changed on the server.
     fn pull(&mut self) -> Result<(), Error> {
         let known = self
-            .shared
             .lock()?
             .address_books(self.account)?
             .into_iter()
@@ -579,7 +752,6 @@ impl Pass<'_> {
                 let listed: HashSet<&str> =
                     entries.iter().map(|entry| entry.href.as_str()).collect();
                 let removed: Vec<String> = self
-                    .shared
                     .lock()?
                     .book_contacts(self.account, &self.book.href)?
                     .into_iter()
@@ -594,7 +766,7 @@ impl Pass<'_> {
     }
 
     fn keep(&mut self, state: BookState) -> Result<(), Error> {
-        self.shared.lock()?.put_address_book(&StoredAddressBook {
+        self.lock()?.put_address_book(&StoredAddressBook {
             account: self.account,
             href: self.book.href.clone(),
             name: self.book.name.clone(),
@@ -607,7 +779,6 @@ impl Pass<'_> {
     /// removal of the cards at `removed`.
     fn receive(&mut self, changed: &[RemoteEntry], removed: &[String]) -> Result<(), Error> {
         let held: HashMap<_, _> = self
-            .shared
             .lock()?
             .book_contacts(self.account, &self.book.href)?
             .into_iter()
@@ -617,7 +788,7 @@ impl Pass<'_> {
             })
             .collect();
         {
-            let mut storage = self.shared.lock()?;
+            let mut storage = self.lock()?;
             for href in removed {
                 if let Some(&(id, _, _)) = held.get(href)
                     && let Some(current) = storage.contact(id)?
@@ -638,7 +809,7 @@ impl Pass<'_> {
             .collect();
         for hrefs in wanted.chunks(MULTIGET) {
             let cards = self.session.fetch(&self.book.href, hrefs)?;
-            let mut storage = self.shared.lock()?;
+            let mut storage = self.lock()?;
             for card in cards {
                 let existing = match held.get(&card.href) {
                     Some(&(id, _, _)) => {

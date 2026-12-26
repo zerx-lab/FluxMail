@@ -6,16 +6,15 @@ mod plan;
 mod run;
 mod steps;
 
-use std::{path::Path, rc::Rc};
+use std::{collections::BTreeSet, path::Path, rc::Rc};
 
 use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Template};
-use nsh_core::{
-    element::{blocking, pick_paths},
-    file_dialog::OpenDialog,
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
-use crate::store::{ComposeSender, Store, reserve_compose_ids};
+use crate::{
+    picked_file::PickedFile,
+    store::{ComposeSender, Store, reserve_compose_ids},
+};
 
 use self::{
     plan::{Mapping, Plan},
@@ -43,6 +42,9 @@ enum Step {
 #[derive(Clone, Copy)]
 pub(super) struct Merge {
     store: Store,
+    /// Outlives every step and the editor: what is loaded or read goes on
+    /// when the part of the dialog that asked for it is gone.
+    owner: Owner,
     sender: Signal<ComposeSender>,
     protection: Signal<Option<Protection>>,
     open: Signal<bool>,
@@ -62,17 +64,15 @@ pub(super) struct Merge {
 }
 
 impl Merge {
-    /// The merge of one composer. Its state outlives the dialog, so closing
-    /// it by accident loses no table and results keep following the outbox.
-    pub(super) fn new(
-        store: Store,
-        sender: Signal<ComposeSender>,
-        protection: Signal<Option<Protection>>,
-    ) -> Self {
+    /// The merge of one composer, owned by whatever runs this. Its state
+    /// outlives the dialog, so closing it by accident loses no table and
+    /// results keep following the outbox.
+    pub(super) fn new(store: Store, sender: ComposeSender, protection: Option<Protection>) -> Self {
         let merge = Self {
             store,
-            sender,
-            protection,
+            owner: Owner::current(),
+            sender: signal(sender),
+            protection: signal(protection),
             open: signal(false),
             step: signal(Step::Template),
             templates: signal(None),
@@ -98,11 +98,31 @@ impl Merge {
         merge
     }
 
+    /// Takes the sender and protection of the draft from the editor that
+    /// shows it now, for as long as that editor lives.
+    pub(super) fn follow_draft(
+        self,
+        sender: Signal<ComposeSender>,
+        protection: Signal<Option<Protection>>,
+    ) {
+        effect(move || self.sender.set(sender.get()));
+        effect(move || self.protection.set(protection.get()));
+    }
+
+    fn spawn(self, task: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            spawn(task);
+        });
+    }
+
     pub(super) fn show(self) {
-        // Started over, the merge would write to those it already reached.
+        // Started over, the merge would forget messages still waiting, and
+        // write again to those it already reached.
         if self.step.get_untracked() == Step::Results
             && !self.busy.get_untracked()
-            && !untracked(|| self.has_unqueued())
+            && self
+                .run
+                .with_untracked(|run| run.as_ref().is_none_or(Run::settled))
         {
             self.restart();
         }
@@ -128,7 +148,7 @@ impl Merge {
     }
 
     fn load(self) {
-        spawn(async move {
+        self.spawn(async move {
             match self.store.templates().await {
                 Ok(templates) => self.accept(templates),
                 Err(error) => self.issue.set(Some(error.text().into())),
@@ -196,14 +216,8 @@ impl Merge {
                 return;
             }
         };
-        let names = self.template.with_untracked(|template| {
-            template
-                .as_ref()
-                .map(|template| placeholders(&template.draft))
-                .unwrap_or_default()
-        });
         batch(|| {
-            self.mapping.set(Mapping::guess(&table, names));
+            self.mapping.set(Mapping::guess(&table, self.names()));
             self.table.set(Some(Rc::new(table)));
             // The file takes the place of what was pasted.
             if source.is_some() {
@@ -214,21 +228,38 @@ impl Merge {
         });
     }
 
+    /// The placeholders of the chosen template.
+    fn names(self) -> BTreeSet<String> {
+        self.template.with_untracked(|template| {
+            template
+                .as_ref()
+                .map(|template| placeholders(&template.draft))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Goes on with the table read before. The template may be another one
+    /// by now, with other placeholders.
+    fn keep_table(self) {
+        let Some(table) = self.table.get_untracked() else {
+            return;
+        };
+        batch(|| {
+            self.mapping
+                .update(|mapping| mapping.fit(&table, self.names()));
+            self.go(Step::Columns);
+        });
+    }
+
     fn choose_file(self) {
         if self.busy.get_untracked() {
             return;
         }
         self.busy.set(true);
         self.issue.set(None);
-        let dialog =
-            OpenDialog::files().title(nsh_core::t!("compose.merge.table.choose").to_string());
-        spawn(async move {
-            let picked = pick_paths(dialog).await;
-            let path = match picked {
-                Ok(Some(paths)) => paths.into_iter().next(),
-                _ => None,
-            };
-            let Some(path) = path else {
+        let dialog = file_dialog().title(nsh_core::t!("compose.merge.table.choose"));
+        self.spawn(async move {
+            let Ok(Some(path)) = dialog.open_file().await else {
                 self.busy.set(false);
                 return;
             };
@@ -236,7 +267,7 @@ impl Merge {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let read = blocking(move || read_file(&path)).await;
+            let read = PickedFile::new(path).read(read_file).await;
             self.busy.set(false);
             match read {
                 Ok(Ok(Some(bytes))) => {
@@ -367,10 +398,10 @@ impl Merge {
         });
         // On the store too: closing the dialog must not leave some to go out.
         self.store.run_operation(async move {
-            for (at, id) in entries {
+            for (_, id) in entries {
                 // An event says whether it was taken back in time.
                 if let Err(error) = self.store.cancel_outgoing(id).await {
-                    self.edit_run(|run| run.cancel_refused(at));
+                    self.edit_run(|run| run.cancel_refused(id));
                     self.issue.try_set(Some(error.text().into()));
                 }
             }

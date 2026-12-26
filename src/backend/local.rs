@@ -3,7 +3,7 @@
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use async_channel::Receiver;
-use fluxmail_engine::Engine;
+use fluxmail_engine::{Abandon, Engine};
 use fluxmail_host::Keychain;
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use nsh_core::prelude::{blocking, data_dir};
@@ -71,6 +71,15 @@ impl LocalBackend {
     }
 }
 
+/// Gives a query up when the future that waits for its answer is dropped.
+struct AbandonOnDrop(Abandon);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 impl Backend for LocalBackend {
     fn attachment_updates(&self) -> bool {
         true
@@ -78,9 +87,11 @@ impl Backend for LocalBackend {
 
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let engine = Arc::clone(&self.engine);
-        Box::pin(run_blocking(move || {
-            engine.query(query).map_err(Failure::from)
-        }))
+        let waiting = AbandonOnDrop(Abandon::default());
+        Box::pin(async move {
+            let abandon = waiting.0.clone();
+            run_blocking(move || engine.query_unless(query, &abandon).map_err(Failure::from)).await
+        })
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {

@@ -16,7 +16,7 @@ use fluxmail_proto::{
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
     Size,
-    platform::{Idiom, Os},
+    platform::{Idiom, Os, TimeZone},
     prelude::px,
 };
 use nsh_engine::{Clock, EngineConfig};
@@ -29,15 +29,24 @@ const SNOOZED: &str = "role:tab[Snoozed]";
 const SENT: &str = "role:tab[Sent]";
 const OPTIONS: &str = "role:button[More reading options]";
 
+/// 08:00 UTC on a Friday.
+const MORNING: u64 = 1_800_000_000;
+
 fn desktop(dir: &Path) -> Headless {
+    desktop_at(dir, MORNING)
+}
+
+/// The app on a desktop in UTC, opened at `now` (Unix seconds).
+fn desktop_at(dir: &Path, now: u64) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
-        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(now)),
         ..EngineConfig::new(nsh_app_fluxmail::test_root())
     };
     config.data_dir = Some(dir.to_owned());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
+    config.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
     Headless::start(config).unwrap()
 }
 
@@ -238,6 +247,40 @@ fn creating_a_tag_and_tagging_a_message_lists_it_under_the_tag() -> Result<(), S
 }
 
 #[test]
+fn a_new_tag_from_a_message_tab_goes_on_that_message_only() -> Result<(), String> {
+    const CREATE: &str = "role:button[Create tag]";
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[Switch to list layout]")?;
+    app.press("id:pane-mailbox >> text:Alpha report")?;
+    app.wait_for("role:tab[Alpha report]")?;
+    app.wait_for(OPTIONS)?;
+    app.press(OPTIONS)?;
+    app.press("role:menuitem[New tag…]")?;
+    app.wait_for(CREATE)?;
+    app.type_text("label:Name", "Work")?;
+    app.press(CREATE)?;
+    app.wait_for_gone(CREATE, GONE)?;
+
+    app.press("role:tab[Mail] >> nth=0")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+    app.press("id:pane-sidebar >> role:button[Work]")?;
+    expect_message(&mut app, "Alpha report")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
+
+    // The next tag starts with no message.
+    app.press("role:button[New tag]")?;
+    app.type_text("label:Name", "Spare")?;
+    app.press(CREATE)?;
+    app.wait_for("id:pane-sidebar >> role:button[Spare]")?;
+    app.press("id:pane-sidebar >> role:button[Spare]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Alpha report", GONE)?;
+    Ok(())
+}
+
+#[test]
 fn creating_a_smart_folder_lists_only_matching_messages() -> Result<(), String> {
     let dir = tempdir().unwrap();
     seed(dir.path());
@@ -269,6 +312,19 @@ fn snoozing_moves_a_message_from_inbox_to_snoozed() -> Result<(), String> {
     app.press(SNOOZED)?;
     expect_message(&mut app, "Beta report")?;
     Ok(())
+}
+
+#[test]
+fn snoozing_late_in_the_evening_offers_nothing_later_today() {
+    const HALF_PAST_TEN_PM: u64 = MORNING + 14 * 3600 + 1800;
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop_at(dir.path(), HALF_PAST_TEN_PM);
+    app.wait_for(INBOX).unwrap();
+    open_reader(&mut app, "Beta report").unwrap();
+    app.press("role:menuitem[Snooze]").unwrap();
+    app.wait_for("role:menuitem[Tomorrow morning]").unwrap();
+    assert!(!app.screen().matches("role:menuitem[Later today]").unwrap());
 }
 
 #[test]

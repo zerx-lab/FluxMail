@@ -411,6 +411,7 @@ pub(super) fn sieve_dialog(
         conflict: signal(None),
     };
     let guard = Guard::new(error);
+    guard.hold(move || panel.dirty.get(), move || panel.busy.get());
     // Escape and the close button step back to the list first.
     let dismiss = move || {
         if panel.busy.get_untracked() {

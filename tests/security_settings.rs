@@ -202,12 +202,12 @@ fn certified(app: &mut Headless, dir: &Path) -> KeyInfo {
     app.wait_for_gone(CREATE, SLOW).unwrap();
     let pending = keys(dir).remove(0);
     app.press(SMIME_KEY).unwrap();
-    app.on_pick_save_path(Some(request.clone())).unwrap();
+    app.on_save_dialog(Some(request.clone())).unwrap();
     app.press("role:button[Save as file…]").unwrap();
     app.wait_for("Saved.").unwrap();
     std::fs::write(&issued, issue(&std::fs::read_to_string(request).unwrap())).unwrap();
     app.press("role:button[Import the certificate…]").unwrap();
-    app.on_pick_paths(vec![issued]).unwrap();
+    app.on_open_dialog(vec![issued]).unwrap();
     app.press("role:button[Choose file…]").unwrap();
     app.wait_for("issued.pem").unwrap();
     app.press(IMPORT).unwrap();
@@ -331,7 +331,7 @@ fn a_backup_restores_the_key_and_its_public_part_becomes_a_contacts_key() {
     create(&mut app).unwrap();
     app.press("role:button[Share or back up]").unwrap();
     // Cancelling the save dialog changes nothing and says nothing.
-    app.on_pick_save_path(None).unwrap();
+    app.on_save_dialog(None).unwrap();
     let save = "role:button[Save as file…]";
     app.press(save).unwrap();
     app.wait_until("the cancelled save ends", SLOW, |screen| {
@@ -339,14 +339,14 @@ fn a_backup_restores_the_key_and_its_public_part_becomes_a_contacts_key() {
     })
     .unwrap();
     assert!(!app.shows("Saved."));
-    app.on_pick_save_path(Some(public.clone())).unwrap();
+    app.on_save_dialog(Some(public.clone())).unwrap();
     app.press("role:button[Save as file…]").unwrap();
     app.wait_for("Saved.").unwrap();
     app.type_text("label:Backup passphrase", "keep safe")
         .unwrap();
     app.type_text("label:Repeat passphrase", "keep safe")
         .unwrap();
-    app.on_pick_save_path(Some(backup.clone())).unwrap();
+    app.on_save_dialog(Some(backup.clone())).unwrap();
     app.press("role:button[Save backup…]").unwrap();
     app.wait_for_within("Backup made. Keep its passphrase somewhere else.", SLOW)
         .unwrap();
@@ -365,7 +365,7 @@ fn a_backup_restores_the_key_and_its_public_part_becomes_a_contacts_key() {
     app.press_key("Escape").unwrap();
     assert_eq!(app.screen().input_text(PASTE).unwrap(), Some("not a key"));
     app.clear(PASTE).unwrap();
-    app.on_pick_paths(vec![public]).unwrap();
+    app.on_open_dialog(vec![public]).unwrap();
     app.press("role:button[Choose file…]").unwrap();
     app.wait_for("public.asc").unwrap();
     app.press(IMPORT).unwrap();
@@ -397,7 +397,7 @@ fn a_backup_restores_the_key_and_its_public_part_becomes_a_contacts_key() {
 
     app.press(ADD).unwrap();
     app.press("role:radio[Import]").unwrap();
-    app.on_pick_paths(vec![backup]).unwrap();
+    app.on_open_dialog(vec![backup]).unwrap();
     app.press("role:button[Choose file…]").unwrap();
     app.wait_for("backup.asc").unwrap();
     app.type_text("label:Passphrase of the file", "keep safe")
@@ -431,7 +431,7 @@ fn an_smime_key_waits_for_its_certificate_and_hands_out_its_request() {
     };
     assert!(key.pending && key.scheme == CryptoScheme::Smime);
     app.press("role:button[/Waiting for certificate/]").unwrap();
-    app.on_pick_save_path(Some(request.clone())).unwrap();
+    app.on_save_dialog(Some(request.clone())).unwrap();
     app.press("role:button[Save as file…]").unwrap();
     app.wait_for("Saved.").unwrap();
     let text = std::fs::read_to_string(request).unwrap();
@@ -488,7 +488,7 @@ fn an_issued_certificate_completes_a_key_that_a_p12_backup_restores() {
     app.press(SMIME_KEY).unwrap();
     app.press("role:button[Share or back up]").unwrap();
     fill(&mut app, &["label:Backup passphrase", REPEAT], "keep safe");
-    app.on_pick_save_path(Some(backup.clone())).unwrap();
+    app.on_save_dialog(Some(backup.clone())).unwrap();
     app.press("role:button[Save backup…]").unwrap();
     app.wait_for_within("Backup made. Keep its passphrase somewhere else.", SLOW)
         .unwrap();
@@ -500,7 +500,7 @@ fn an_issued_certificate_completes_a_key_that_a_p12_backup_restores() {
 
     app.press("role:button[Import…]").unwrap();
     for (passphrase, opens) in [("wrong", false), ("keep safe", true)] {
-        app.on_pick_paths(vec![backup.clone()]).unwrap();
+        app.on_open_dialog(vec![backup.clone()]).unwrap();
         app.press("role:button[Choose file…]").unwrap();
         app.wait_for("backup.p12").unwrap();
         fill(&mut app, &[FILE_PASSPHRASE], passphrase);
@@ -552,17 +552,17 @@ fn an_authority_is_read_from_a_file() {
     app.press("role:button[Advanced]").unwrap();
     app.press("role:button[Add authority…]").unwrap();
     let file = "role:button[Choose file…]";
-    app.on_pick_paths(Vec::new()).unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
     app.press(file).unwrap();
     app.wait_until("the cancelled pick ends", SLOW, |screen| {
         screen.enabled(file).unwrap_or(false)
     })
     .unwrap();
-    app.on_pick_paths(vec![binary]).unwrap();
+    app.on_open_dialog(vec![binary]).unwrap();
     app.press(file).unwrap();
     app.wait_for("This file isn’t a certificate in PEM format.")
         .unwrap();
-    app.on_pick_paths(vec![pem]).unwrap();
+    app.on_open_dialog(vec![pem]).unwrap();
     app.press(file).unwrap();
     trust(&mut app);
     app.wait_for("role:button[/^Remove .*Example Mail CA/]")

@@ -41,7 +41,12 @@ fn close_action(prefs: Preferences) -> impl IntoElement {
             move || prefs.close_action(),
             move |action| prefs.set_close_action(action),
         ))
-        .child(ui::note(tr("general.close.hint")))
+        .child(ui::note(move || {
+            nsh_core::t!(match prefs.close_action() {
+                CloseAction::Background => "general.close.hint",
+                CloseAction::Quit => "general.close.quit_hint",
+            })
+        }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

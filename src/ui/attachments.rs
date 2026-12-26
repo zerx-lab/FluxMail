@@ -15,7 +15,7 @@ use nsh_base::{CheckboxElement, checkbox, theme};
 use nsh_core::prelude::*;
 
 use crate::i18n::tr;
-use crate::store::{AttachmentBatch, use_preferences};
+use crate::store::AttachmentBatch;
 use crate::ui::appearance::content_surface;
 use crate::ui::tokens::{DISABLED_OPACITY, RING_WIDTH, control_height};
 use crate::ui::{
@@ -199,14 +199,13 @@ const ACTIONS: Points = px(64.0);
 /// The column of the line that ties the files of a letter together.
 const GUIDE: Points = px(44.0);
 
-/// The page under the list, as see-through as the other columns of mail.
+/// The page under the list, on the surface the other columns of mail have.
 pub(crate) fn page() -> View {
-    let prefs = use_preferences();
     view()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .bg(move || content_surface(prefs))
+        .bg(content_surface())
 }
 
 /// Every kind of row is this high.
@@ -310,6 +309,7 @@ pub(crate) fn footer(
                 Note::Quiet => String::new(),
                 Note::Scope => nsh_core::t!("attachments.scope"),
                 Note::Scanning => nsh_core::t!("attachments.scanning"),
+                Note::Incomplete(1) => nsh_core::t!("attachments.incomplete_one"),
                 Note::Incomplete(count) => nsh_core::t!("attachments.incomplete", count = count),
                 Note::Failed(key) => tr(key)(),
             })

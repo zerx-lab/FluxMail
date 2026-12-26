@@ -192,6 +192,7 @@ pub(crate) fn stored_mailbox(
             total: row.total,
             unread: row.unread,
             size: status.and_then(|status| status.size),
+            has_older: row.has_older,
             subscribed: row.subscribed,
             selectable: row.selectable,
             color: row.color.as_deref().map(decode).transpose()?,
@@ -204,7 +205,6 @@ pub(crate) fn stored_mailbox(
         uid_validity: row.uid_validity,
         status,
         sync_state: row.sync_state,
-        has_older: row.has_older,
         history_from: row.history_from,
     })
 }
@@ -297,6 +297,7 @@ pub(crate) struct SummaryRow {
     has_attachments: Option<bool>,
     preview: Option<String>,
     snoozed_until: Option<i64>,
+    returned_at: Option<i64>,
     focused: Option<bool>,
     priority: Option<i64>,
     sensitivity: Option<i64>,
@@ -336,6 +337,7 @@ impl SummaryRow {
             has_attachments: self.has_attachments,
             preview: self.preview,
             snoozed_until: self.snoozed_until,
+            returned_at: self.returned_at,
             focused: self.focused,
             priority: priority_of(self.priority),
             sensitivity: sensitivity_of(self.sensitivity),

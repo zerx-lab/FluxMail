@@ -5,11 +5,9 @@ use nsh_core::{platform::Os, prelude::*};
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
+    crate::picked_file::PickedFile,
     fluxmail_proto::Bytes,
-    nsh_core::{
-        element::{blocking, pick_paths, pick_save_path},
-        file_dialog::{FileFilter, OpenDialog, SaveDialog},
-    },
+    nsh_core::{element::blocking, file_dialog::FileFilter},
     std::io::Read,
 };
 
@@ -84,6 +82,7 @@ pub(in crate::pages::contacts) async fn export_vcard(
         if set_clipboard_text(text).await == ClipboardWrite::Failed {
             return Err(Message::Label("contacts.tools.clipboard_failure"));
         }
+        store.notifications().done(nsh_core::t!("common.copied"));
         Ok(())
     }
 }
@@ -111,19 +110,18 @@ async fn export_file(store: Store, ids: Vec<ContactId>) -> Result<(), Message> {
     } else {
         "contacts.tools.export_all_title"
     };
-    let picked = pick_save_path(
-        SaveDialog::new()
-            .title(nsh_core::t!(title))
-            .button_label(nsh_core::t!("contacts.tools.export_submit"))
-            .file_name(if ids.len() == 1 {
-                "contact.vcf"
-            } else {
-                "contacts.vcf"
-            })
-            .filter(vcard_filter()),
-    )
-    .await
-    .map_err(Message::Unavailable)?;
+    let picked = file_dialog()
+        .title(nsh_core::t!(title))
+        .button_label(nsh_core::t!("contacts.tools.export_submit"))
+        .file_name(if ids.len() == 1 {
+            "contact.vcf"
+        } else {
+            "contacts.vcf"
+        })
+        .filter(vcard_filter())
+        .save_file()
+        .await
+        .map_err(Message::Unavailable)?;
     if let Some(path) = picked {
         let data = export_data(store, ids).await?;
         blocking(move || std::fs::write(path, data.0))
@@ -136,30 +134,23 @@ async fn export_file(store: Store, ids: Vec<ContactId>) -> Result<(), Message> {
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn import_file(store: Store) -> Result<bool, Message> {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .title(nsh_core::t!("contacts.tools.import_title"))
-            .button_label(nsh_core::t!("contacts.tools.import_submit"))
-            .filter(vcard_filter()),
-    )
-    .await
-    .map_err(Message::Unavailable)?;
-    let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+    let picked = file_dialog()
+        .title(nsh_core::t!("contacts.tools.import_title"))
+        .button_label(nsh_core::t!("contacts.tools.import_submit"))
+        .filter(vcard_filter())
+        .open_file()
+        .await
+        .map_err(Message::Unavailable)?;
+    let Some(path) = picked else {
         return Ok(false);
     };
-    let temporary = matches!(os(), Os::Ios | Os::Android);
-    let data = blocking(move || {
-        let result = std::fs::File::open(&path)
-            .map_err(|error| Message::Unavailable(error.to_string()))
-            .and_then(|file| read_vcard(file, 32 * 1024 * 1024));
-        // Mobile pickers return app-owned copies of the chosen file.
-        if temporary && let Err(error) = std::fs::remove_file(path) {
-            log::warn!("could not remove the vCard picker copy: {error}");
-        }
-        result
-    })
-    .await
-    .map_err(|error| Message::Internal(error.to_string()))??;
+    let data = PickedFile::new(path)
+        .read(|path| {
+            std::fs::File::open(path)
+                .map_err(|error| Message::Unavailable(error.to_string()))
+                .and_then(|file| read_vcard(file, 32 * 1024 * 1024))
+        })
+        .await??;
     store.import_contact_vcard(data).await?;
     Ok(true)
 }

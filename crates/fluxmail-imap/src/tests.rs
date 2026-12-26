@@ -1763,6 +1763,61 @@ mod messages {
     }
 
     #[test]
+    fn a_search_answer_that_names_billions_of_messages_is_refused() {
+        in_inbox(
+            1,
+            vec![
+                expect(
+                    "UID SEARCH UID 1:4294967295",
+                    "* ESEARCH UID ALL 1:4294967295\r\n<TAG> OK Search completed\r\n",
+                ),
+                expect(
+                    "UID SEARCH UID 7:7",
+                    "* SEARCH 7\r\n<TAG> OK Search completed\r\n",
+                ),
+            ],
+            |session| {
+                let error = session.search_uids(1..=u32::MAX).unwrap_err();
+                assert_eq!(error.kind, RemoteErrorKind::Protocol);
+                assert_eq!(session.search_uids(7..=7).unwrap(), [7]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_long_conversation_is_searched_for_in_commands_a_server_must_take() {
+        let ids: Vec<String> = (0..100).map(|n| format!("{n:0>58}@example.org")).collect();
+        assert!(ids.iter().all(|id| id.len() == 70));
+        let search = |ids: &[String]| {
+            let keys: String = ids
+                .iter()
+                .flat_map(|id| {
+                    ["Message-ID", "References", "In-Reply-To"]
+                        .map(|field| format!(" HEADER {field} \"<{id}>\""))
+                })
+                .collect();
+            format!("UID SEARCH{}{keys}", " OR".repeat(ids.len() * 3 - 1))
+        };
+        // 289 bytes for each id, of the 7000 a command may spend on them.
+        let commands: Vec<String> = ids.chunks(24).map(search).collect();
+        assert_eq!(commands.len(), 5);
+        let steps = commands
+            .iter()
+            .zip(["9 4", "", "4 7", "", "1"])
+            .map(|(command, hits)| {
+                expect(
+                    command,
+                    &format!("* SEARCH {hits}\r\n<TAG> OK Search completed\r\n"),
+                )
+            })
+            .collect();
+        let seen = in_inbox(9, steps, |session| {
+            assert_eq!(session.search_thread(&ids).unwrap(), [1, 4, 7, 9]);
+        });
+        assert!(seen.iter().all(|command| command.len() <= 7_900));
+    }
+
+    #[test]
     fn fetch_raw_returns_the_message_or_none_when_it_is_gone() {
         let raw = "From: ann@example.org\r\nSubject: Hello\r\n\r\nSee you at 5.\r\n";
         in_inbox(

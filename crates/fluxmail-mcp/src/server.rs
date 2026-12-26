@@ -14,8 +14,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, AttachmentContent, Bytes, Command, ComposeId, Correspondent,
-    Draft, EmailAddress, Event, Failure, Identity, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageScope, MessageSecurity, MessageSummary, NewAttachment, OutboxId, OutboxItem,
+    Draft, EmailAddress, Event, Failure, FailureKind, Identity, Mailbox, MailboxId, MailboxRole,
+    MessageId, MessageScope, MessageSecurity, MessageSummary, NewAttachment, OutboxId, OutboxItem,
     OutboxState, PartId, Query, RemoteSearch, Response, Search, SearchCriteria, SearchCursor,
     SearchScope, SignatureStatus, SyncState, ThreadId,
 };
@@ -68,6 +68,10 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// How long a setup tool waits for the person before it has the agent call
 /// again: MCP clients give up on a call after a minute or so.
 pub(crate) const SETUP_PATIENCE: Duration = Duration::from_secs(45);
+/// How long the outcome of a setup answers the request that began it. After
+/// that the same request is a new one, unless it added an account that is
+/// still there.
+pub(crate) const UNHEARD: Duration = Duration::from_secs(5 * 60);
 /// How long a setup that was called off may take to end.
 const CANCEL_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -81,6 +85,7 @@ pub(crate) struct MailServer {
     files: Option<PathBuf>,
     browse: Browse,
     setup_patience: Duration,
+    unheard: Duration,
     /// By address in lower case, until the agent heard how each ended.
     setups: Arc<Mutex<HashMap<String, Setup>>>,
     tool_router: ToolRouter<Self>,
@@ -91,7 +96,10 @@ pub(crate) struct Options {
     pub(crate) files: Option<PathBuf>,
     pub(crate) read_only: bool,
     pub(crate) browse: Browse,
+    /// How long a setup tool waits for the person in one call.
     pub(crate) patience: Duration,
+    /// How long an outcome nobody asked for yet is kept.
+    pub(crate) unheard: Duration,
 }
 
 /// An account being signed in while the person is at the browser.
@@ -375,6 +383,10 @@ struct OutboxView {
     /// The server has it already: sending it anew would reach people twice.
     #[serde(skip_serializing_if = "is_false")]
     already_delivered: bool,
+    /// The server has it for some of the recipients only; the state is that
+    /// of the others.
+    #[serde(skip_serializing_if = "is_false")]
+    partly_delivered: bool,
 }
 
 #[expect(
@@ -418,6 +430,7 @@ impl MailServer {
             files: options.files,
             browse: options.browse,
             setup_patience: options.patience,
+            unheard: options.unheard,
             setups: Arc::default(),
             tool_router,
         }
@@ -454,11 +467,11 @@ impl MailServer {
     )]
     async fn sign_in_account(&self, Parameters(args): Parameters<KnownAccount>) -> Answer {
         let id = AccountId::new(args.account_id);
-        let account = ask!(self, Query::Accounts, Accounts)
-            .into_iter()
-            .find(|account: &Account| account.id == id)
+        let address = self
+            .address(id)
+            .await?
             .ok_or_else(|| format!("there is no account {id}"))?;
-        self.set_up(account.address, Request::SignIn).await
+        self.set_up(address, Request::SignIn).await
     }
 
     #[tool(
@@ -471,7 +484,9 @@ impl MailServer {
     )]
     async fn remove_account(&self, Parameters(args): Parameters<KnownAccount>) -> Answer {
         let id = AccountId::new(args.account_id);
-        self.execute(Command::RemoveAccount { id }).await?;
+        if !self.end_setup(id).await? {
+            self.execute(Command::RemoveAccount { id }).await?;
+        }
         Ok(format!("account {id} is removed"))
     }
 
@@ -545,15 +560,27 @@ impl MailServer {
             .map_or(MessageScope::Role(MailboxRole::Inbox), |id| {
                 MessageScope::Mailbox(MailboxId::new(id))
             });
+        let before = args.before_id.map(MessageId::new);
         let messages = ask!(
             self,
             Query::Messages {
                 scope,
-                before: args.before_id.map(MessageId::new),
+                before,
                 limit,
             },
             Messages
         );
+        // The engine finds nothing after a message it does not have, which
+        // is not the end of the folder.
+        if messages.is_empty()
+            && let Some(id) = before
+            && !self.has_message(id).await?
+        {
+            return Err(format!(
+                "message {id} is gone, so the list cannot continue after it; list again without \
+                 before_id"
+            ));
+        }
         let full = u32::try_from(messages.len()).is_ok_and(|count| count == limit);
         json(&MessagePage {
             next_before_id: messages.last().filter(|_| full).map(|last| last.id),
@@ -807,7 +834,7 @@ impl MailServer {
     }
 
     #[tool(
-        description = "Send an email. It leaves at once and cannot be taken back, so the user must have asked for it and know the recipients and the text. The result says whether it was sent or is still queued; never send a queued message again.",
+        description = "Send an email. It leaves at once and cannot be taken back, so the user must have asked for it and know the recipients and the text. The result says whether it was sent, was sent to some of the recipients only (`partly_sent`) or is still queued; never send a queued or partly sent message again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -832,9 +859,9 @@ impl MailServer {
             compose,
             account: identity.account,
             identity: Some(identity.id),
-            to: args.to.iter().map(|text| recipient(text)).collect(),
-            cc: args.cc.iter().map(|text| recipient(text)).collect(),
-            bcc: args.bcc.iter().map(|text| recipient(text)).collect(),
+            to: recipients(&args.to)?,
+            cc: recipients(&args.cc)?,
+            bcc: recipients(&args.bcc)?,
             subject: args.subject,
             text: Some(args.text),
             html: args.html,
@@ -914,7 +941,8 @@ impl MailServer {
                     queued_at: local_time(item.queued_at),
                     state,
                     error,
-                    already_delivered: item.accepted,
+                    already_delivered: item.accepted && !item.partial,
+                    partly_delivered: item.partial,
                 }
             })
             .collect();
@@ -965,14 +993,86 @@ impl MailServer {
         let url = progress.borrow().url.clone();
         json(&Waiting {
             status: "waiting_for_user",
+            note: if url.is_some() {
+                "a page is open in the user's browser; tell the user to finish there, or to open \
+                 the url on this computer, then call this tool again with the same arguments"
+            } else {
+                "the sign-in is still being prepared and no page is open yet: the mail servers \
+                 may take a while to look up; call this tool again now with the same arguments"
+            },
             url,
-            note: "a page is open in the user's browser; tell the user to finish there, or to open \
-                   the url on this computer, then call this tool again with the same arguments",
         })
     }
 
-    /// The running setup of the address. One that was asked for differently
-    /// is called off first.
+    /// Forgets the setup of an account that is to be removed, after calling
+    /// it off when it still runs. Whether the account went with it: a first
+    /// setup that is called off undoes itself.
+    async fn end_setup(&self, id: AccountId) -> Result<bool, String> {
+        let Some(address) = self.address(id).await? else {
+            return Ok(false);
+        };
+        let key = address.as_str().to_lowercase();
+        let mut setups = self.setups.lock().await;
+        let Some(setup) = setups.get_mut(&key) else {
+            return Ok(false);
+        };
+        self.call_off(setup, &address).await?;
+        setups.remove(&key);
+        Ok(self.address(id).await?.is_none())
+    }
+
+    /// Calls off a setup that still runs. Its thread is done with the account
+    /// when this returns.
+    async fn call_off(&self, setup: &mut Setup, address: &EmailAddress) -> Result<(), String> {
+        if setup.progress.borrow().outcome.is_some() {
+            return Ok(());
+        }
+        setup.cancel.notify_one();
+        let address = address.clone();
+        self.with_client(move |client| {
+            match accounts::named(accounts::accounts(client)?, address.as_str()) {
+                Some(account) => client.execute(Command::CancelAuthorization {
+                    account: account.id,
+                }),
+                None => Ok(()),
+            }
+        })
+        .await?;
+        let ended = setup
+            .progress
+            .wait_for(|progress| progress.outcome.is_some());
+        if tokio::time::timeout(CANCEL_PATIENCE, ended).await.is_err() {
+            return Err("an earlier setup of this address is still ending; try again".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether the setup answers its own request made again: while it runs,
+    /// and once it ended for as long as the outcome is news. An account it
+    /// added stays added, however late the agent asks.
+    async fn is_current(&self, setup: &Setup, address: &EmailAddress) -> Result<bool, String> {
+        let added = {
+            let progress = setup.progress.borrow();
+            let Some(ended) = progress.ended else {
+                return Ok(true);
+            };
+            if !matches!(
+                (&setup.request, &progress.outcome),
+                (Request::Add(_), Some(Ok(_)))
+            ) {
+                return Ok(ended.elapsed() < self.unheard);
+            }
+            address.clone()
+        };
+        self.with_client(move |client| {
+            Ok(accounts::named(accounts::accounts(client)?, added.as_str())
+                .is_some_and(|account| account.settings.is_some()))
+        })
+        .await
+    }
+
+    /// The setup of the address that runs, or that ended a moment ago. One
+    /// that was asked for differently is called off first.
     async fn setup(
         &self,
         key: &str,
@@ -981,28 +1081,10 @@ impl MailServer {
     ) -> Result<watch::Receiver<Progress>, String> {
         let mut setups = self.setups.lock().await;
         if let Some(setup) = setups.get_mut(key) {
-            if setup.request == request {
+            if setup.request == request && self.is_current(setup, &address).await? {
                 return Ok(setup.progress.clone());
             }
-            setup.cancel.notify_one();
-            let address = address.clone();
-            self.with_client(move |client| {
-                match accounts::named(accounts::accounts(client)?, address.as_str()) {
-                    Some(account) => client.execute(Command::CancelAuthorization {
-                        account: account.id,
-                    }),
-                    None => Ok(()),
-                }
-            })
-            .await?;
-            let ended = setup
-                .progress
-                .wait_for(|progress| progress.outcome.is_some());
-            if tokio::time::timeout(CANCEL_PATIENCE, ended).await.is_err() {
-                return Err(
-                    "an earlier setup of this address is still ending; try again".to_owned(),
-                );
-            }
+            self.call_off(setup, &address).await?;
         }
         let (report, progress) = watch::channel(Progress::default());
         let cancel = Arc::new(Notify::new());
@@ -1066,6 +1148,24 @@ impl MailServer {
             .await
     }
 
+    async fn address(&self, id: AccountId) -> Result<Option<EmailAddress>, String> {
+        Ok(ask!(self, Query::Accounts, Accounts)
+            .into_iter()
+            .find(|account: &Account| account.id == id)
+            .map(|account| account.address))
+    }
+
+    async fn has_message(&self, id: MessageId) -> Result<bool, String> {
+        self.with_client(
+            move |client| match client.query(Query::MessageSummary { id }) {
+                Ok(_) => Ok(true),
+                Err(failure) if failure.kind == FailureKind::NotFound => Ok(false),
+                Err(failure) => Err(failure),
+            },
+        )
+        .await
+    }
+
     /// Who a message is sent as: the address asked for, else the account that
     /// holds the message it answers, else the only account.
     async fn sender(
@@ -1082,7 +1182,7 @@ impl MailServer {
                 .join(", ")
         };
         if let Some(from) = from {
-            let address = recipient(from).address;
+            let address = recipient(from)?.address;
             return match identities
                 .iter()
                 .position(|identity| identity.address.as_str().eq_ignore_ascii_case(&address))
@@ -1137,6 +1237,9 @@ fn outcome(sent: bool, entry: Option<OutboxItem>) -> Answer {
             queued(None, "the mail engine did not say what became of it")
         });
     };
+    if entry.partial {
+        return json(&partly_sent(&entry));
+    }
     match entry.state {
         OutboxState::Failed(failure) if entry.accepted => json(&Sent {
             outbox_id: Some(entry.id),
@@ -1160,6 +1263,33 @@ fn outcome(sent: bool, entry: Option<OutboxItem>) -> Answer {
         OutboxState::Queued | OutboxState::Working => {
             json(&queued(Some(entry.id), "it has not left yet"))
         }
+    }
+}
+
+/// The answer for a message that the server took for some of its recipients,
+/// in groups, while others are still to go.
+fn partly_sent(entry: &OutboxItem) -> Sent {
+    let others = match &entry.state {
+        OutboxState::Failed(failure) if !is_retried(failure) => format!(
+            "sending it to the others failed: {failure}. That is not tried again; ask the user \
+             what to do about them"
+        ),
+        OutboxState::Failed(failure) => format!(
+            "it could not take it for the others now ({failure}), and is tried again by itself as \
+             soon as possible"
+        ),
+        OutboxState::Queued | OutboxState::Working => {
+            "it goes to the others by itself as soon as possible".to_owned()
+        }
+    };
+    Sent {
+        status: "partly_sent",
+        outbox_id: Some(entry.id),
+        note: Some(format!(
+            "the server took the message for some of the recipients only; {others}. Do not send \
+             it again, which would reach the first ones twice: see list_outbox, or give the \
+             others up with cancel_outgoing"
+        )),
     }
 }
 
@@ -1198,32 +1328,69 @@ fn view(message: MessageSummary) -> MessageView {
     }
 }
 
+/// The person as [`recipient`] reads them.
 fn correspondent(person: &Correspondent) -> String {
     match person.name.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) if name.starts_with('"') || name.contains(SEPARATORS) => {
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{name}\" <{}>", person.address)
+        }
         Some(name) => format!("{name} <{}>", person.address),
         None => person.address.clone(),
     }
 }
 
-/// Reads `Ada <ada@example.org>` or a bare address; the engine judges it.
-fn recipient(text: &str) -> Correspondent {
+fn recipients(texts: &[String]) -> Result<Vec<Correspondent>, String> {
+    texts.iter().map(|text| recipient(text)).collect()
+}
+
+/// Reads `Ada <ada@example.org>` or a bare address; the engine judges the
+/// address. More than one mailbox is refused: it would lose all but the last.
+fn recipient(text: &str) -> Result<Correspondent, String> {
     let text = text.trim();
     let named = text
         .strip_suffix('>')
         .and_then(|text| text.rsplit_once('<'));
-    match named {
-        Some((name, address)) => {
-            let name = name.trim().trim_matches('"').trim();
-            Correspondent {
-                name: (!name.is_empty()).then(|| name.to_owned()),
-                address: address.trim().to_owned(),
-            }
-        }
-        None => Correspondent {
+    let Some((name, address)) = named else {
+        return Ok(Correspondent {
             name: None,
             address: text.to_owned(),
-        },
+        });
+    };
+    let name = display_name(name.trim()).ok_or_else(|| {
+        format!(
+            "`{text}` is not one recipient: give each its own entry, and put a name that has \
+             any of < > @ , in double quotes"
+        )
+    })?;
+    Ok(Correspondent {
+        name: Some(name).filter(|name| !name.is_empty()),
+        address: address.trim().to_owned(),
+    })
+}
+
+/// What has to be quoted in a name, or it reads as another mailbox (RFC 5322
+/// §3.4).
+const SEPARATORS: [char; 4] = ['<', '>', '@', ','];
+
+/// The name before an address, out of its quotes. `None` when it holds more
+/// than a name.
+fn display_name(text: &str) -> Option<String> {
+    unquoted(text).or_else(|| (!text.contains(SEPARATORS)).then(|| text.to_owned()))
+}
+
+/// The text of one quoted string; `None` when `text` is anything else.
+fn unquoted(text: &str) -> Option<String> {
+    let mut rest = text.strip_prefix('"')?.chars();
+    let mut name = String::with_capacity(text.len());
+    loop {
+        match rest.next()? {
+            '"' => break,
+            '\\' => name.push(rest.next()?),
+            character => name.push(character),
+        }
     }
+    rest.next().is_none().then(|| name.trim().to_owned())
 }
 
 /// Seconds since the Unix epoch in this machine's time zone, as RFC 3339.

@@ -26,6 +26,8 @@ pub struct Model {
     pub sender: String,
     pub date: i64,
     pub snoozed_until: Option<i64>,
+    /// When it last came back from a snooze.
+    pub returned_at: Option<i64>,
     /// The ids of its tags, JSON.
     #[sea_orm(column_type = "Text")]
     pub tags: String,

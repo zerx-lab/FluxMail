@@ -1,18 +1,21 @@
+use std::cell::Cell;
+
+use async_channel::Receiver;
 use fluxmail_proto::{
-    AccountId, Bytes, Command, CryptoScheme, Draft, Event, EventTime, EventZone, Failure,
-    FailureKind, Invitation, InvitationMethod, InvitationResponse, KeyImport, MailboxRole,
-    MessageId, MessageScope, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
-    Protection, Query, Response,
+    AccountId, Bytes, CalendarOccurrence, Command, CryptoScheme, Draft, Event, EventTime,
+    EventZone, Failure, FailureKind, Invitation, InvitationMethod, InvitationResponse, KeyImport,
+    MailboxRole, MessageId, MessageScope, NewInvitation, Participant, ParticipantRole,
+    ParticipationStatus, Protection, Query, Response,
 };
 
 use super::{Http, draft, outbox, queue, setup, start, sync, until};
-use crate::engine::Engine;
+use crate::engine::{Engine, calendar::check_reminders};
 use crate::parse::{
     self,
     ical::tests::{GOOGLE_REQUEST, OUTLOOK_REQUEST},
 };
-use crate::testing::{ScriptedPgp, manual_sync, unseen};
-use crate::{Clock, Storage};
+use crate::testing::{Fixture, ScriptedPgp, manual_sync, unseen};
+use crate::{Clock, InvitationRecord, Storage};
 
 /// A message from `from` carrying `ics` as the calendar alternative of a
 /// `multipart/alternative`, as Google and Exchange send invitations.
@@ -563,7 +566,8 @@ fn an_encrypted_invitation_is_remembered_once_it_is_sent() {
     };
     assert!(remembered().is_none());
 
-    fixture.clock.set(fixture.clock.now() + 20);
+    // The second under way when it was queued does not count.
+    fixture.clock.set(fixture.clock.now() + 21);
     sync(&engine, &events, account);
 
     assert!(outbox(&engine).is_empty());
@@ -572,6 +576,716 @@ fn an_encrypted_invitation_is_remembered_once_it_is_sent() {
     assert!(!String::from_utf8_lossy(wire).contains("text/calendar"));
     let record = remembered().expect("the sent event is remembered");
     assert_eq!(record.organizer.as_deref(), Some("ada@example.com"));
+}
+
+const GRACE: &str = "grace@example.org";
+const BOB: &str = "bob@example.org";
+const EVE: &str = "eve@example.net";
+const ASSISTANT: &str = "assistant@example.org";
+const ADA: &str = "ada@example.com";
+/// 2026-12-16T09:00:00Z, when the first [`event`] starts.
+const FIRST: i64 = 1_797_411_600;
+const HOUR: i64 = 3_600;
+const WEEK: i64 = 7 * 24 * HOUR;
+const WEEKLY: &str = "RRULE:FREQ=WEEKLY;COUNT=3\r\n";
+const SECOND_WEEK: &str = "RECURRENCE-ID:20261223T090000Z\r\n";
+const THIRD_WEEK: &str = "RECURRENCE-ID:20261230T090000Z\r\n";
+
+/// A `VEVENT` of Grace's for Ada and Bob that takes half an hour from
+/// `start` (a date and an hour), stamped on the day `stamp` of December.
+fn event(sequence: u32, stamp: u32, start: &str, more: &str) -> String {
+    format!(
+        "BEGIN:VEVENT\r\nUID:weekly@example.org\r\nSEQUENCE:{sequence}\r\n\
+DTSTAMP:202612{stamp:02}T080000Z\r\nDTSTART:{start}0000Z\r\nDTEND:{start}3000Z\r\n\
+SUMMARY:Weekly\r\nORGANIZER:mailto:{GRACE}\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{ADA}\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{BOB}\r\n{more}END:VEVENT\r\n"
+    )
+}
+
+/// The `VEVENT` of an answer that says how each of `answers` stands.
+fn answer(stamp: u32, answers: &[(&str, &str)], more: &str) -> String {
+    let lines: String = answers
+        .iter()
+        .map(|(address, status)| format!("ATTENDEE;PARTSTAT={status}:mailto:{address}\r\n"))
+        .collect();
+    format!(
+        "BEGIN:VEVENT\r\nUID:weekly@example.org\r\nSEQUENCE:0\r\n\
+DTSTAMP:202612{stamp:02}T080000Z\r\nORGANIZER:mailto:{GRACE}\r\n{lines}{more}END:VEVENT\r\n"
+    )
+}
+
+fn ics(method: &str, events: &[String]) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\n{}END:VCALENDAR\r\n",
+        events.concat()
+    )
+}
+
+fn by_assistant(ics: &str) -> String {
+    ics.replace(
+        "ORGANIZER:",
+        &format!("ORGANIZER;SENT-BY=\"mailto:{ASSISTANT}\":"),
+    )
+}
+
+/// Ada's inbox and the calendar its invitations are mirrored into.
+struct Inbox {
+    fixture: Fixture,
+    account: AccountId,
+    engine: Engine,
+    events: Receiver<Event>,
+    mails: Cell<u32>,
+}
+
+impl Inbox {
+    fn open() -> Self {
+        let (fixture, account, smtp) = setup();
+        let (engine, events) = start(&fixture, &smtp, Http::default());
+        Self {
+            fixture,
+            account,
+            engine,
+            events,
+            mails: Cell::new(0),
+        }
+    }
+
+    fn deliver(&self, from: &str, ics: &str) -> MessageId {
+        let number = self.mails.get() + 1;
+        self.mails.set(number);
+        let subject = format!("Mail {number}");
+        self.fixture.server.deliver_raw(
+            "INBOX",
+            &mail(from, &subject, &format!("m{number}@example.org"), ics),
+            unseen(),
+        );
+        sync(&self.engine, &self.events, self.account);
+        by_subject(&self.engine, &subject)
+    }
+
+    /// Delivers a mail from `from` and opens it.
+    fn read(&self, from: &str, ics: &str) -> Invitation {
+        invitation_of(&self.engine, self.deliver(from, ics))
+    }
+
+    fn shown(&self) -> Vec<CalendarOccurrence> {
+        let Response::CalendarEvents(shown) = self
+            .engine
+            .query(Query::CalendarEvents {
+                from: FIRST - WEEK,
+                to: FIRST + 8 * WEEK,
+                zone: None,
+            })
+            .unwrap()
+        else {
+            panic!("not calendar events");
+        };
+        shown
+    }
+
+    fn starts(&self) -> Vec<i64> {
+        self.shown().iter().map(|shown| shown.start).collect()
+    }
+
+    /// How `address` stands for each instance shown.
+    fn standing(&self, address: &str) -> Vec<ParticipationStatus> {
+        self.shown()
+            .iter()
+            .map(|shown| {
+                shown
+                    .attendees
+                    .iter()
+                    .find(|person| person.address == address)
+                    .unwrap_or_else(|| panic!("{address} is not an attendee"))
+                    .status
+            })
+            .collect()
+    }
+
+    /// Deletes the first event shown, or `instance` of it.
+    fn delete(&self, instance: Option<i64>) -> Result<(), crate::Error> {
+        let id = self.shown().first().unwrap().event;
+        self.engine.execute(Command::DeleteCalendarEvent {
+            id,
+            recurrence_id: instance.map(|seconds| EventTime {
+                seconds,
+                zone: EventZone::Utc,
+                all_day: false,
+            }),
+        })
+    }
+
+    fn respond(&self, message: MessageId, response: InvitationResponse) {
+        respond(&self.engine, self.account, message, response, None).unwrap();
+    }
+
+    fn record(&self) -> InvitationRecord {
+        self.fixture
+            .storage
+            .clone()
+            .invitation(self.account, "weekly@example.org", "")
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[test]
+fn only_the_organizer_cancels_or_changes_an_event() {
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+    let before = (inbox.shown(), inbox.record());
+    assert_eq!(inbox.starts(), [FIRST]);
+
+    inbox.read(EVE, &ics("CANCEL", &[event(1, 2, "20261216T09", "")]));
+    assert_eq!((inbox.shown(), inbox.record()), before);
+
+    let takeover = ics("REQUEST", &[event(u32::MAX, 2, "20261216T15", "")]);
+    for forged in [
+        takeover.clone(),
+        takeover.replace(
+            "ORGANIZER:",
+            &format!("ORGANIZER;SENT-BY=\"mailto:{EVE}\":"),
+        ),
+        takeover.replace(
+            &format!("ORGANIZER:mailto:{GRACE}"),
+            &format!("ORGANIZER:mailto:{EVE}"),
+        ),
+        ics("REQUEST", &[event(0, 2, "20261216T15", SECOND_WEEK)]),
+    ] {
+        inbox.read(EVE, &forged);
+        assert_eq!((inbox.shown(), inbox.record()), before, "{forged}");
+    }
+
+    // The organizer's own update still counts.
+    let update = inbox.read(GRACE, &ics("REQUEST", &[event(1, 3, "20261216T10", "")]));
+    assert!(!update.state.superseded && !update.state.cancelled);
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+    inbox.read(GRACE, &ics("CANCEL", &[event(1, 4, "20261216T10", "")]));
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+}
+
+#[test]
+fn who_sends_for_the_organizer_updates_and_cancels_the_event() {
+    let inbox = Inbox::open();
+    let request = |sequence, stamp, start| {
+        by_assistant(&ics("REQUEST", &[event(sequence, stamp, start, "")]))
+    };
+    inbox.read(ASSISTANT, &request(0, 1, "20261216T09"));
+    inbox.read(ASSISTANT, &request(1, 2, "20261216T10"));
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+    // So does the organizer in person.
+    inbox.read(GRACE, &ics("REQUEST", &[event(2, 3, "20261216T11", "")]));
+    assert_eq!(inbox.starts(), [FIRST + 2 * HOUR]);
+    let cancel = by_assistant(&ics("CANCEL", &[event(2, 4, "20261216T11", "")]));
+    inbox.read(ASSISTANT, &cancel);
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+
+    // Only the first message says who that is.
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+    inbox.read(GRACE, &request(1, 2, "20261216T10"));
+    assert!(inbox.read(ASSISTANT, &cancel).state.refused);
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+}
+
+#[test]
+fn a_forwarded_invitation_is_shown_and_still_follows_its_organizer() {
+    let inbox = Inbox::open();
+    let genuine = ics("REQUEST", &[event(0, 1, "20261216T09", "")]);
+    let forwarded = inbox.read(BOB, &genuine);
+    assert!(!forwarded.state.superseded && !forwarded.state.cancelled);
+    assert_eq!(inbox.starts(), [FIRST]);
+    assert_eq!(inbox.record().organizer.as_deref(), Some(GRACE));
+
+    // Passing it on gives Bob no say in it.
+    inbox.read(BOB, &ics("CANCEL", &[event(1, 2, "20261216T09", "")]));
+    assert_eq!(inbox.starts(), [FIRST]);
+    inbox.read(GRACE, &ics("REQUEST", &[event(1, 3, "20261216T10", "")]));
+    let before = (inbox.shown(), inbox.record());
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+    assert!(inbox.read(BOB, &genuine).state.superseded);
+    assert_eq!((inbox.shown(), inbox.record()), before);
+}
+
+/// Grace's mail as a calendar service sends it when it cannot sign for her
+/// domain, from an address that serves everyone.
+const SERVICE_FOR_GRACE: &str = "\"Grace (Google Calendar)\" <calendar-notification@google.com>\r\n\
+Reply-To: Grace <grace@example.org>";
+
+#[test]
+fn a_calendar_service_updates_and_cancels_what_it_sent_for_the_organizer() {
+    let inbox = Inbox::open();
+    let request = |sequence, stamp, start| ics("REQUEST", &[event(sequence, stamp, start, "")]);
+    inbox.read(SERVICE_FOR_GRACE, &request(0, 1, "20261216T09"));
+    let moved = inbox.read(SERVICE_FOR_GRACE, &request(1, 2, "20261216T10"));
+    assert!(!moved.state.refused);
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+
+    // Neither who passes it on nor who else uses the service has a say.
+    let cancel = ics("CANCEL", &[event(2, 3, "20261216T10", "")]);
+    let before = (inbox.shown(), inbox.record());
+    for other in [
+        BOB.to_owned(),
+        SERVICE_FOR_GRACE.replace(GRACE, EVE),
+        "calendar-notification@google.com".to_owned(),
+    ] {
+        assert!(inbox.read(&other, &cancel).state.refused, "{other}");
+        assert_eq!((inbox.shown(), inbox.record()), before, "{other}");
+    }
+    let renamed = cancel.replace(
+        &format!("ORGANIZER:mailto:{GRACE}"),
+        &format!("ORGANIZER:mailto:{EVE}"),
+    );
+    assert!(inbox.read(SERVICE_FOR_GRACE, &renamed).state.refused);
+    assert_eq!((inbox.shown(), inbox.record()), before);
+    assert!(!inbox.read(SERVICE_FOR_GRACE, &cancel).state.refused);
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+}
+
+#[test]
+fn naming_the_organizer_in_reply_to_gives_no_say_in_a_known_event() {
+    let genuine = ics("REQUEST", &[event(0, 1, "20261216T09", "")]);
+    for first in [GRACE, BOB, SERVICE_FOR_GRACE] {
+        let inbox = Inbox::open();
+        assert!(!inbox.read(first, &genuine).state.refused);
+        let before = (inbox.shown(), inbox.record());
+        for from in [BOB, EVE] {
+            let from = format!("{from}\r\nReply-To: {GRACE}");
+            let cancel = ics("CANCEL", &[event(1, 2, "20261216T09", "")]);
+            assert!(inbox.read(&from, &cancel).state.refused);
+            let moved = ics("REQUEST", &[event(1, 2, "20261216T15", "")]);
+            assert!(inbox.read(&from, &moved).state.refused);
+            // Nothing is refused of a copy of what the calendar has.
+            assert!(!inbox.read(&from, &genuine).state.refused);
+        }
+        assert_eq!((inbox.shown(), inbox.record()), before, "{first}");
+    }
+}
+
+#[test]
+fn a_shared_calendar_follows_who_its_service_sends_for() {
+    let shared = |method, sequence, stamp, start| {
+        ics(method, &[event(sequence, stamp, start, "")]).replace(
+            &format!("ORGANIZER:mailto:{GRACE}"),
+            "ORGANIZER;CN=Team:mailto:team@group.calendar.google.com",
+        )
+    };
+    let through = |from: &str| {
+        format!("{from}\r\nSender: Google Calendar <calendar-notification@google.com>")
+    };
+    let inbox = Inbox::open();
+    let grace = through(GRACE);
+    inbox.read(&grace, &shared("REQUEST", 0, 1, "20261216T09"));
+    inbox.read(&grace, &shared("REQUEST", 1, 2, "20261216T10"));
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+    for other in [BOB.to_owned(), through(EVE)] {
+        let cancel = shared("CANCEL", 2, 3, "20261216T10");
+        assert!(inbox.read(&other, &cancel).state.refused, "{other}");
+        assert_eq!(inbox.starts(), [FIRST + HOUR], "{other}");
+    }
+    inbox.read(&grace, &shared("CANCEL", 2, 4, "20261216T10"));
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+
+    // Who passes the invitation on is not who the service sends for.
+    let inbox = Inbox::open();
+    inbox.read(BOB, &shared("REQUEST", 0, 1, "20261216T09"));
+    let cancel = shared("CANCEL", 1, 2, "20261216T09");
+    assert!(inbox.read(BOB, &cancel).state.refused);
+    assert_eq!(inbox.starts(), [FIRST]);
+}
+
+#[test]
+fn an_old_record_learns_its_sender_from_the_message_of_the_event() {
+    for (first, moves) in [(SERVICE_FOR_GRACE, true), (GRACE, false), (BOB, false)] {
+        let inbox = Inbox::open();
+        inbox.read(first, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+        let old = InvitationRecord {
+            organizer: None,
+            sent_by: None,
+            sender: None,
+            stamp: None,
+            ..inbox.record()
+        };
+        let mut storage = inbox.fixture.storage.clone();
+        assert!(storage.put_invitation(&old).unwrap());
+
+        let update = ics("REQUEST", &[event(1, 2, "20261216T10", "")]);
+        let update = inbox.read(SERVICE_FOR_GRACE, &update);
+        assert_eq!(update.state.refused, !moves, "{first}");
+        let start = if moves { FIRST + HOUR } else { FIRST };
+        assert_eq!(inbox.starts(), [start], "{first}");
+    }
+}
+
+#[test]
+fn an_old_record_whose_message_is_gone_obeys_only_its_organizer() {
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+    let mut storage = inbox.fixture.storage.clone();
+    let old = InvitationRecord {
+        sent_by: None,
+        sender: None,
+        stamp: None,
+        ..inbox.record()
+    };
+    assert!(storage.put_invitation(&old).unwrap());
+    let id = inbox.shown().first().unwrap().event;
+    let mut kept = storage.calendar_event(id).unwrap().unwrap();
+    kept.message = None;
+    assert!(storage.update_calendar_event(&kept).unwrap());
+
+    let before = (inbox.shown(), inbox.record());
+    let bob = format!("{BOB}\r\nReply-To: {GRACE}");
+    let cancel = ics("CANCEL", &[event(1, 3, "20261216T10", "")]);
+    for from in [bob.as_str(), SERVICE_FOR_GRACE] {
+        assert!(inbox.read(from, &cancel).state.refused, "{from}");
+        assert_eq!((inbox.shown(), inbox.record()), before, "{from}");
+    }
+    // Nor does the message of an answered version tell who may.
+    let moved = inbox.deliver(&bob, &ics("REQUEST", &[event(1, 2, "20261216T10", "")]));
+    assert!(invitation_of(&inbox.engine, moved).state.refused);
+    inbox.respond(moved, InvitationResponse::Accepted);
+    assert!(inbox.read(&bob, &cancel).state.refused);
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+    assert!(!inbox.read(GRACE, &cancel).state.refused);
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+}
+
+#[test]
+fn answering_a_refused_version_takes_it_and_gives_its_sender_no_say() {
+    let bob = format!("{BOB}\r\nReply-To: {GRACE}");
+    for from in [bob.as_str(), SERVICE_FOR_GRACE] {
+        for response in [InvitationResponse::Accepted, InvitationResponse::Declined] {
+            let inbox = Inbox::open();
+            inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+            let moved = inbox.deliver(from, &ics("REQUEST", &[event(1, 2, "20261216T10", "")]));
+            assert!(invitation_of(&inbox.engine, moved).state.refused);
+            assert_eq!(inbox.starts(), [FIRST]);
+            inbox.respond(moved, response);
+            assert!(!invitation_of(&inbox.engine, moved).state.refused);
+            assert_eq!(inbox.starts(), [FIRST + HOUR]);
+            for next in [
+                ics("CANCEL", &[event(1, 3, "20261216T10", "")]),
+                ics("REQUEST", &[event(2, 3, "20261216T15", "")]),
+            ] {
+                assert!(inbox.read(from, &next).state.refused, "{from}: {next}");
+                assert_eq!(inbox.starts(), [FIRST + HOUR], "{from}: {next}");
+            }
+        }
+    }
+}
+
+#[test]
+fn answering_a_refused_week_gives_who_it_names_no_say() {
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]),
+    );
+    let of_eve = |method, sequence, stamp| {
+        ics(
+            method,
+            &[event(sequence, stamp, "20261223T15", SECOND_WEEK)],
+        )
+        .replace(
+            &format!("ORGANIZER:mailto:{GRACE}"),
+            &format!("ORGANIZER:mailto:{EVE}"),
+        )
+    };
+    let week = inbox.deliver(EVE, &of_eve("REQUEST", 0, 2));
+    assert!(invitation_of(&inbox.engine, week).state.refused);
+    inbox.respond(week, InvitationResponse::Declined);
+    let weeks = [FIRST, FIRST + WEEK + 6 * HOUR, FIRST + 2 * WEEK];
+    assert_eq!(inbox.starts(), weeks);
+    assert!(inbox.read(EVE, &of_eve("CANCEL", 1, 3)).state.refused);
+    assert_eq!(inbox.starts(), weeks);
+}
+
+#[test]
+fn a_cancellation_that_comes_first_counts_only_from_who_acts_for_the_organizer() {
+    let cancel = ics("CANCEL", &[event(1, 2, "20261216T09", "")]);
+    let request = ics("REQUEST", &[event(0, 1, "20261216T09", "")]);
+    for (from, starts) in [(BOB, vec![FIRST]), (SERVICE_FOR_GRACE, Vec::new())] {
+        let inbox = Inbox::open();
+        inbox.read(from, &cancel);
+        inbox.read(GRACE, &request);
+        assert_eq!(inbox.starts(), starts, "{from}");
+    }
+}
+
+#[test]
+fn a_reply_counts_for_another_only_from_the_service_the_event_came_from() {
+    let request = ics("REQUEST", &[event(0, 1, "20261216T09", "")]);
+    let ada = ics("REPLY", &[answer(2, &[(ADA, "DECLINED")], "")]);
+    let bob = ics("REPLY", &[answer(2, &[(BOB, "ACCEPTED")], "")]);
+    let service = SERVICE_FOR_GRACE.replace(GRACE, BOB);
+    let posing = |from: &str, address: &str| format!("{from}\r\nReply-To: {address}");
+
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &request);
+    let before = (inbox.shown(), inbox.record());
+    for (from, reply) in [
+        (posing(EVE, ADA), &ada),
+        (posing(EVE, BOB), &bob),
+        (service.clone(), &bob),
+    ] {
+        assert!(inbox.read(&from, reply).state.refused, "{from}");
+        assert_eq!((inbox.shown(), inbox.record()), before, "{from}");
+    }
+
+    let inbox = Inbox::open();
+    inbox.read(SERVICE_FOR_GRACE, &request);
+    // Nobody answers for the person, nor someone invited for another.
+    for from in [posing(BOB, ADA), SERVICE_FOR_GRACE.replace(GRACE, ADA)] {
+        assert!(inbox.read(&from, &ada).state.refused, "{from}");
+    }
+    assert!(!inbox.read(ADA, &ada).state.refused);
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::NeedsAction]);
+    assert!(!inbox.read(&service, &bob).state.refused);
+    assert_eq!(inbox.standing(BOB), [ParticipationStatus::Accepted]);
+}
+
+#[test]
+fn a_deleted_invitation_stays_away_until_a_later_version() {
+    let inbox = Inbox::open();
+    let genuine = ics("REQUEST", &[event(0, 1, "20261216T09", "")]);
+    let first = inbox.deliver(BOB, &genuine);
+    invitation_of(&inbox.engine, first);
+    let cancel = ics("CANCEL", &[event(1, 2, "20261216T09", "")]);
+    assert!(inbox.read(BOB, &cancel).state.refused);
+    assert_eq!(inbox.starts(), [FIRST]);
+    inbox.delete(None).unwrap();
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+
+    let gone = |why: &str| assert_eq!(inbox.starts(), [0_i64; 0], "{why}");
+    invitation_of(&inbox.engine, first);
+    gone("read again");
+    inbox.read(GRACE, &genuine);
+    gone("another copy");
+    let bob = format!("{BOB}\r\nReply-To: {GRACE}");
+    let moved = ics("REQUEST", &[event(1, 3, "20261216T10", "")]);
+    assert!(inbox.read(&bob, &moved).state.refused);
+    gone("refused");
+    let old = InvitationRecord {
+        stamp: None,
+        ..inbox.record()
+    };
+    let mut storage = inbox.fixture.storage.clone();
+    assert!(storage.put_invitation(&old).unwrap());
+    invitation_of(&inbox.engine, first);
+    gone("read again with a record of no stamp");
+
+    let moved = inbox.deliver(GRACE, &moved);
+    invitation_of(&inbox.engine, moved);
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+    inbox.delete(None).unwrap();
+    inbox.respond(moved, InvitationResponse::Declined);
+    gone("declined");
+    inbox.respond(moved, InvitationResponse::Accepted);
+    assert_eq!(inbox.starts(), [FIRST + HOUR]);
+}
+
+#[test]
+fn deleting_one_single_week_keeps_the_other_and_a_series_goes_as_a_whole() {
+    let inbox = Inbox::open();
+    let second = inbox.deliver(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261223T09", SECOND_WEEK)]),
+    );
+    invitation_of(&inbox.engine, second);
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261230T09", THIRD_WEEK)]),
+    );
+    inbox.delete(Some(FIRST + WEEK)).unwrap();
+    assert_eq!(inbox.starts(), [FIRST + 2 * WEEK]);
+    invitation_of(&inbox.engine, second);
+    inbox.respond(second, InvitationResponse::Declined);
+    assert_eq!(inbox.starts(), [FIRST + 2 * WEEK]);
+
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]),
+    );
+    assert!(inbox.delete(Some(FIRST + WEEK)).is_err());
+    assert_eq!(inbox.starts().len(), 3);
+    inbox.delete(None).unwrap();
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+}
+
+#[test]
+fn a_series_made_a_single_meeting_keeps_nothing_of_its_weeks() {
+    const FIRST_WEEK: &str = "RECURRENCE-ID:20261216T090000Z\r\n";
+    let series = event(0, 1, "20261216T09", WEEKLY);
+    let cancelled = format!("{FIRST_WEEK}STATUS:CANCELLED\r\n");
+    let answered = answer(2, &[(BOB, "ACCEPTED")], FIRST_WEEK);
+    for (from, changed) in [
+        (
+            GRACE,
+            ics("REQUEST", &[event(0, 2, "20261230T14", THIRD_WEEK)]),
+        ),
+        (
+            GRACE,
+            ics("REQUEST", &[event(0, 2, "20261216T09", &cancelled)]),
+        ),
+        (BOB, ics("REPLY", &[answered])),
+    ] {
+        let inbox = Inbox::open();
+        inbox.read(GRACE, &ics("REQUEST", std::slice::from_ref(&series)));
+        inbox.read(from, &changed);
+        inbox.read(GRACE, &ics("REQUEST", &[event(1, 3, "20261216T09", "")]));
+        let times: Vec<(i64, i64)> = inbox
+            .shown()
+            .iter()
+            .map(|shown| (shown.start, shown.end))
+            .collect();
+        assert_eq!(times, [(FIRST, FIRST + HOUR / 2)], "{changed}");
+    }
+}
+
+#[test]
+fn a_reply_answers_for_its_sender_alone() {
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+    inbox.read(EVE, &ics("REPLY", &[answer(2, &[(BOB, "DECLINED")], "")]));
+    assert_eq!(inbox.standing(BOB), [ParticipationStatus::NeedsAction]);
+
+    let both = answer(3, &[(ADA, "DECLINED"), (BOB, "ACCEPTED")], "");
+    inbox.read(BOB, &ics("REPLY", &[both]));
+    assert_eq!(inbox.standing(BOB), [ParticipationStatus::Accepted]);
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::NeedsAction]);
+}
+
+#[test]
+fn an_answer_for_one_week_leaves_the_others_alone() {
+    use ParticipationStatus::{Accepted, Declined, NeedsAction};
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]),
+    );
+    let reply = answer(2, &[(BOB, "DECLINED")], SECOND_WEEK);
+    inbox.read(BOB, &ics("REPLY", &[reply]));
+    assert_eq!(inbox.standing(BOB), [NeedsAction, Declined, NeedsAction]);
+
+    // So does the person's own answer to an invitation for one week.
+    let third = inbox.deliver(
+        GRACE,
+        &ics("REQUEST", &[event(0, 3, "20261230T09", THIRD_WEEK)]),
+    );
+    respond(
+        &inbox.engine,
+        inbox.account,
+        third,
+        InvitationResponse::Accepted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inbox.standing(ADA), [NeedsAction, NeedsAction, Accepted]);
+    assert_eq!(inbox.starts(), [FIRST, FIRST + WEEK, FIRST + 2 * WEEK]);
+}
+
+#[test]
+fn a_later_stamp_of_the_same_sequence_updates_the_event_and_an_earlier_one_does_not() {
+    let inbox = Inbox::open();
+    let in_room = |stamp, room: &str| {
+        ics(
+            "REQUEST",
+            &[event(
+                0,
+                stamp,
+                "20261216T09",
+                &format!("LOCATION:{room}\r\n"),
+            )],
+        )
+    };
+    let rooms = || -> Vec<Option<String>> {
+        inbox
+            .shown()
+            .into_iter()
+            .map(|shown| shown.location)
+            .collect()
+    };
+    inbox.read(GRACE, &in_room(1, "Room 1"));
+    inbox.read(BOB, &ics("REPLY", &[answer(2, &[(BOB, "ACCEPTED")], "")]));
+    inbox.read(GRACE, &in_room(5, "Room 2"));
+    assert_eq!(rooms(), [Some("Room 2".to_owned())]);
+    assert_eq!(inbox.standing(BOB), [ParticipationStatus::Accepted]);
+    inbox.read(GRACE, &in_room(1, "Room 1"));
+    assert_eq!(rooms(), [Some("Room 2".to_owned())]);
+}
+
+#[test]
+fn invitations_to_single_weeks_show_move_and_go_without_the_series() {
+    let inbox = Inbox::open();
+    let one =
+        |method, sequence, start, week| ics(method, &[event(sequence, sequence + 1, start, week)]);
+    let second = FIRST + WEEK;
+    let third = FIRST + 2 * WEEK;
+    inbox.read(GRACE, &one("REQUEST", 0, "20261223T09", SECOND_WEEK));
+    assert_eq!(inbox.starts(), [second]);
+    inbox.read(GRACE, &one("CANCEL", 1, "20261223T09", SECOND_WEEK));
+    assert_eq!(inbox.starts(), [0_i64; 0]);
+    inbox.read(GRACE, &one("REQUEST", 2, "20261223T11", SECOND_WEEK));
+    assert_eq!(inbox.starts(), [second + 2 * HOUR]);
+    inbox.read(GRACE, &one("REQUEST", 0, "20261230T09", THIRD_WEEK));
+    assert_eq!(inbox.starts(), [second + 2 * HOUR, third]);
+    // Someone else has no more say than in a series.
+    inbox.read(EVE, &one("CANCEL", 9, "20261230T09", THIRD_WEEK));
+    assert_eq!(inbox.starts(), [second + 2 * HOUR, third]);
+    inbox.read(GRACE, &one("CANCEL", 3, "20261223T11", SECOND_WEEK));
+    assert_eq!(inbox.starts(), [third]);
+}
+
+#[test]
+fn exceptions_sent_with_a_series_move_and_cancel_their_weeks() {
+    let inbox = Inbox::open();
+    let cancelled = format!("{THIRD_WEEK}STATUS:CANCELLED\r\n");
+    inbox.read(
+        GRACE,
+        &ics(
+            "REQUEST",
+            &[
+                event(0, 1, "20261216T09", WEEKLY),
+                event(0, 1, "20261223T14", SECOND_WEEK),
+                event(0, 1, "20261230T09", &cancelled),
+            ],
+        ),
+    );
+    assert_eq!(inbox.starts(), [FIRST, FIRST + WEEK + 5 * HOUR]);
+}
+
+#[test]
+fn a_declined_invitation_does_not_remind() {
+    let inbox = Inbox::open();
+    let series = ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]);
+    let declined = inbox.deliver(GRACE, &series);
+    respond(
+        &inbox.engine,
+        inbox.account,
+        declined,
+        InvitationResponse::Declined,
+        None,
+    )
+    .unwrap();
+    let other = series
+        .replace("UID:weekly", "UID:other")
+        .replace("SUMMARY:Weekly", "SUMMARY:Other");
+    inbox.read(GRACE, &other);
+
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    inbox.fixture.clock.set(FIRST - 300);
+    check_reminders(&inbox.engine.shared, &mut storage).unwrap();
+    drop(storage);
+    let reminded: Vec<String> = std::iter::from_fn(|| inbox.events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::CalendarReminder { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminded, ["Other"]);
 }
 
 #[test]

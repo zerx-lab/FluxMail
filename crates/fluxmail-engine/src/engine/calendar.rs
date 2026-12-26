@@ -1,19 +1,22 @@
 //! Calendars: local events, the invitation calendar of each account, and
 //! expanding and reminding what is in them.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fluxmail_proto::{
     AccountId, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
     CalendarKind, CalendarOccurrence, Event, EventOverride, EventStatus, EventTime, EventZone,
-    Invitation, InvitationMethod, KeywordHue, MessageId,
+    Invitation, InvitationMethod, InvitationResponse, KeywordHue, MessageId, Participant,
+    ParticipationStatus,
 };
 use jiff::tz::TimeZone;
 
 use super::Engine;
 use crate::InvitationRecord;
 use crate::error::Error;
-use crate::recurrence;
+use crate::invites;
+use crate::recurrence::{self, same_instance};
 use crate::shared::Locked;
 
 static UID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -234,6 +237,8 @@ impl Engine {
                 description: Some(description.unwrap_or_default()),
                 reminders: Some(reminders),
                 cancelled: false,
+                attendees: Vec::new(),
+                message: None,
             };
             match held
                 .overrides
@@ -304,23 +309,31 @@ impl Engine {
             return Err(Error::CalendarEventNotFound(id));
         };
         let calendars = storage.calendars()?;
-        let calendar = calendars
+        let Some(calendar) = calendars
             .iter()
-            .find(|calendar| calendar.id == event.calendar);
-        if calendar.is_none_or(|calendar| calendar.read_only) {
-            return Err(invalid("this event follows mail and takes no edits"));
+            .find(|calendar| calendar.id == event.calendar)
+        else {
+            return Err(invalid("this event is in no calendar"));
+        };
+        if calendar.read_only {
+            if recurrence_id.is_some() && event.recurrence.is_some() {
+                return Err(invalid("a series that follows mail is deleted as a whole"));
+            }
+            discard(&mut event, recurrence_id.as_ref())?;
+            event.updated = now;
+            if !storage.update_calendar_event(&event)? {
+                return Err(Error::CalendarEventNotFound(id));
+            }
+            storage.publish(Event::CalendarEventsChanged);
+            drop(storage);
+            self.shared.wake_snooze_timer();
+            return Ok(());
         }
         match recurrence_id.filter(|_| event.recurrence.is_some()) {
             Some(instance) => {
                 let cancelled = EventOverride {
-                    recurrence_id: instance.clone(),
-                    start: None,
-                    end: None,
-                    summary: None,
-                    location: None,
-                    description: None,
-                    reminders: None,
                     cancelled: true,
+                    ..unchanged(instance.clone())
                 };
                 match event
                     .overrides
@@ -378,8 +391,20 @@ fn default_end(start: &EventTime) -> EventTime {
     }
 }
 
-fn same_instance(left: &EventTime, right: &EventTime) -> bool {
-    left.seconds == right.seconds && left.all_day == right.all_day
+/// The override of one instance that changes nothing yet.
+fn unchanged(recurrence_id: EventTime) -> EventOverride {
+    EventOverride {
+        recurrence_id,
+        start: None,
+        end: None,
+        summary: None,
+        location: None,
+        description: None,
+        reminders: None,
+        cancelled: false,
+        attendees: Vec::new(),
+        message: None,
+    }
 }
 
 fn normalize_attendees(
@@ -431,13 +456,20 @@ pub(crate) fn ensure_defaults(storage: &mut Locked<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+fn invitation_calendar(
+    storage: &Locked<'_>,
+    account: AccountId,
+) -> Result<Option<Calendar>, Error> {
+    Ok(storage.calendars()?.into_iter().find(|calendar| {
+        calendar.kind == CalendarKind::Invitations && calendar.account == Some(account)
+    }))
+}
+
 fn ensure_invitation_calendar(
     storage: &mut Locked<'_>,
     account: AccountId,
 ) -> Result<Calendar, Error> {
-    if let Some(calendar) = storage.calendars()?.into_iter().find(|calendar| {
-        calendar.kind == CalendarKind::Invitations && calendar.account == Some(account)
-    }) {
+    if let Some(calendar) = invitation_calendar(storage, account)? {
         return Ok(calendar);
     }
     let row = storage.account(account)?;
@@ -461,13 +493,63 @@ fn ensure_invitation_calendar(
     )?)
 }
 
+/// The event `uid` in the account's invitation calendar.
+pub(in crate::engine) fn invitation_event(
+    storage: &Locked<'_>,
+    account: AccountId,
+    uid: &str,
+) -> Result<Option<CalendarEvent>, Error> {
+    let Some(calendar) = invitation_calendar(storage, account)? else {
+        return Ok(None);
+    };
+    Ok(storage.calendar_event_by_uid(calendar.id, uid)?)
+}
+
+/// Whether the person deleted the event `record` is about from the calendar:
+/// it is withdrawn there, though no mail withdrew it.
+pub(in crate::engine) fn deleted_here(
+    storage: &Locked<'_>,
+    account: AccountId,
+    record: &InvitationRecord,
+) -> Result<bool, Error> {
+    if record.cancelled {
+        return Ok(false);
+    }
+    Ok(
+        invitation_event(storage, account, &record.uid)?.is_some_and(|event| {
+            event.status == EventStatus::Cancelled
+                || event.overrides.iter().any(|change| {
+                    change.cancelled
+                        && invites::instance_key(Some(&change.recurrence_id)) == record.instance
+                })
+        }),
+    )
+}
+
+/// One of the instances the account was invited to of the event `uid`, when
+/// it never got the event itself.
+pub(in crate::engine) fn lone_instance(
+    storage: &Locked<'_>,
+    account: AccountId,
+    uid: &str,
+) -> Result<Option<EventTime>, Error> {
+    Ok(invitation_event(storage, account, uid)?
+        .filter(recurrence::holds_lone_instances)
+        .and_then(|event| event.overrides.into_iter().next())
+        .map(|change| change.recurrence_id))
+}
+
 /// Mirrors an iTIP message's event into the account's invitation calendar:
 /// creates it, updates it, marks it cancelled, or changes one instance.
+/// `exceptions` are the instances the message changes along with the event,
+/// each with whether it is cancelled. The caller has checked that the sender
+/// may say all this; of a reply it passes only the sender's own line.
 pub(in crate::engine) fn mirror_invitation(
     storage: &mut Locked<'_>,
     account: AccountId,
     message: Option<MessageId>,
     invitation: &Invitation,
+    exceptions: &[(Invitation, bool)],
     record: &InvitationRecord,
     now: i64,
 ) -> Result<(), Error> {
@@ -476,118 +558,82 @@ pub(in crate::engine) fn mirror_invitation(
     if invitation.method == InvitationMethod::Reply {
         // An answer carries only the answering attendees: fold their status
         // into the held event and never rewrite the event from a reply.
-        let Some(mut updated) = held else {
-            return Ok(());
-        };
-        if merge_reply(&mut updated, invitation) {
-            updated.updated = now;
-            if storage.update_calendar_event(&updated)? {
-                storage.publish(Event::CalendarEventsChanged);
-            }
+        if let Some(mut event) = held
+            && merge_reply(&mut event, invitation)
+        {
+            event.updated = now;
+            save_mirrored(storage, &event)?;
         }
         return Ok(());
     }
     let cancelled = record.cancelled || invitation.method == InvitationMethod::Cancel;
-    if held.is_none()
-        && let Some(instance) = invitation.recurrence_id.clone()
-    {
-        // An instance can arrive before its master (out-of-order mail).
-        // Hold it as a hidden cancelled placeholder carrying the override;
-        // the master folds it in when it arrives.
-        let start = invitation.start.clone().unwrap_or_else(|| instance.clone());
-        let end = invitation
-            .end
-            .clone()
-            .unwrap_or_else(|| default_end(&start));
-        let placeholder_status = if cancelled {
-            EventStatus::Cancelled
-        } else {
-            invitation.status.unwrap_or(EventStatus::Confirmed)
-        };
-        let placeholder = CalendarEvent {
-            id: CalendarEventId::new(0),
-            calendar: calendar.id,
-            uid: invitation.uid.clone(),
-            summary: invitation
-                .summary
-                .clone()
-                .unwrap_or_else(|| "(no title)".to_owned()),
-            description: invitation.description.clone(),
-            location: invitation.location.clone(),
-            start: start.clone(),
-            end,
-            recurrence: None,
-            exdates: Vec::new(),
-            overrides: vec![EventOverride {
-                recurrence_id: instance,
-                start: invitation.start.clone(),
-                end: invitation.end.clone(),
-                summary: invitation.summary.clone(),
-                location: invitation.location.clone(),
-                description: invitation.description.clone(),
-                reminders: None,
-                cancelled,
-            }],
-            status: placeholder_status,
-            organizer: invitation.organizer.clone(),
-            attendees: invitation.attendees.clone(),
-            reminders: vec![fluxmail_proto::EventReminder { minutes_before: 10 }],
-            message,
-            created: now,
-            updated: now,
-        };
-        storage.insert_calendar_event(&placeholder)?;
-        storage.publish(Event::CalendarEventsChanged);
-        storage.wake_snooze();
-        return Ok(());
-    }
-    if let (Some(existing), Some(instance)) = (&held, invitation.recurrence_id.clone()) {
-        let mut updated = existing.clone();
-        match updated
-            .overrides
-            .iter_mut()
-            .find(|change| same_instance(&change.recurrence_id, &instance))
-        {
-            Some(change) => {
-                change.cancelled = cancelled;
-                change.summary = invitation.summary.clone();
-                change.location = invitation.location.clone();
-                change.description = invitation.description.clone();
-                change.start = invitation.start.clone();
-                change.end = invitation.end.clone();
+    if let Some(instance) = invitation.recurrence_id.clone() {
+        // Without the series, which may come later or never, the event
+        // stands for the single instances the account was invited to.
+        let (mut event, lone) = match held {
+            Some(event) => {
+                let lone = recurrence::holds_lone_instances(&event);
+                (event, lone)
             }
-            None => updated.overrides.push(EventOverride {
-                recurrence_id: instance,
-                start: invitation.start.clone(),
-                end: invitation.end.clone(),
-                summary: invitation.summary.clone(),
-                location: invitation.location.clone(),
-                description: invitation.description.clone(),
-                reminders: None,
-                cancelled,
-            }),
+            None => {
+                let start = invitation.start.clone().unwrap_or_else(|| instance.clone());
+                let event = CalendarEvent {
+                    id: CalendarEventId::new(0),
+                    calendar: calendar.id,
+                    uid: invitation.uid.clone(),
+                    summary: invitation
+                        .summary
+                        .clone()
+                        .unwrap_or_else(|| "(no title)".to_owned()),
+                    description: invitation.description.clone(),
+                    location: invitation.location.clone(),
+                    end: invitation
+                        .end
+                        .clone()
+                        .unwrap_or_else(|| default_end(&start)),
+                    start,
+                    recurrence: None,
+                    exdates: Vec::new(),
+                    overrides: Vec::new(),
+                    status: EventStatus::Confirmed,
+                    organizer: invitation.organizer.clone(),
+                    attendees: Vec::new(),
+                    reminders: vec![fluxmail_proto::EventReminder { minutes_before: 10 }],
+                    message,
+                    created: now,
+                    updated: now,
+                };
+                (event, true)
+            }
+        };
+        put_override(&mut event, instance, invitation, cancelled, message);
+        if lone {
+            if !cancelled {
+                event.status = invitation.status.unwrap_or(EventStatus::Confirmed);
+            }
+            span_lone_instances(&mut event);
         }
-        updated.updated = now;
-        if storage.update_calendar_event(&updated)? {
-            storage.publish(Event::CalendarEventsChanged);
-        }
-        storage.wake_snooze();
-        return Ok(());
+        event.updated = now;
+        return save_mirrored(storage, &event);
     }
+    let held = match held {
+        // A cancellation says nothing new of the event it cancels and may
+        // even leave out its time.
+        Some(mut event)
+            if cancelled
+                && (invitation.method == InvitationMethod::Cancel
+                    || invitation.start.is_none()) =>
+        {
+            if event.status == EventStatus::Cancelled {
+                return Ok(());
+            }
+            withdraw(&mut event);
+            event.updated = now;
+            return save_mirrored(storage, &event);
+        }
+        held => held,
+    };
     let Some(start) = invitation.start.clone() else {
-        // A cancellation may leave out the time; the event it cancels is
-        // still the held one.
-        if cancelled
-            && let Some(mut updated) = held
-            && updated.status != EventStatus::Cancelled
-        {
-            updated.status = EventStatus::Cancelled;
-            updated.updated = now;
-            if storage.update_calendar_event(&updated)? {
-                storage.publish(Event::CalendarEventsChanged);
-            }
-        }
-        storage.wake_snooze();
         return Ok(());
     };
     let end = invitation
@@ -610,7 +656,7 @@ pub(in crate::engine) fn mirror_invitation(
         .map(str::to_owned)
         .or_else(|| held.as_ref().map(|event| event.summary.clone()))
         .unwrap_or_else(|| "(no title)".to_owned());
-    let mut event = held.clone().unwrap_or_else(|| CalendarEvent {
+    let mut event = held.unwrap_or_else(|| CalendarEvent {
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: invitation.uid.clone(),
@@ -630,7 +676,6 @@ pub(in crate::engine) fn mirror_invitation(
         created: now,
         updated: now,
     });
-    event.calendar = calendar.id;
     event.summary = summary;
     event.description = invitation.description.clone();
     event.location = invitation.location.clone();
@@ -642,44 +687,265 @@ pub(in crate::engine) fn mirror_invitation(
         .map(str::trim)
         .filter(|rule| !rule.is_empty())
         .map(str::to_owned);
+    if event.recurrence.is_none() {
+        // What was changed of single instances went with the series.
+        event.overrides.clear();
+    }
     event.exdates = invitation.exdates.clone();
     event.status = status;
     event.organizer = invitation.organizer.clone();
     event.attendees = invitation.attendees.clone();
     event.message = message.or(event.message);
     event.updated = now;
-    if held.is_some() {
-        if storage.update_calendar_event(&event)? {
-            storage.publish(Event::CalendarEventsChanged);
+    if !exceptions.is_empty() {
+        let invited: HashSet<String> = event
+            .attendees
+            .iter()
+            .map(|person| person.address.trim().to_ascii_lowercase())
+            .collect();
+        for (exception, cancelled) in exceptions {
+            let Some(instance) = exception.recurrence_id.clone() else {
+                continue;
+            };
+            let mut exception = exception.clone();
+            // Who has not answered for this instance alone stands as in the
+            // series, whose answer covers it.
+            exception.attendees.retain(|person| {
+                person.status != ParticipationStatus::NeedsAction
+                    || !invited.contains(&person.address.trim().to_ascii_lowercase())
+            });
+            put_override(&mut event, instance, &exception, *cancelled, message);
         }
+    }
+    save_mirrored(storage, &event)
+}
+
+/// Stores an event of an invitation calendar, new when it has no id yet.
+fn save_mirrored(storage: &mut Locked<'_>, event: &CalendarEvent) -> Result<(), Error> {
+    let stored = if event.id.get() == 0 {
+        storage.insert_calendar_event(event)?;
+        true
     } else {
-        storage.insert_calendar_event(&event)?;
+        storage.update_calendar_event(event)?
+    };
+    if stored {
         storage.publish(Event::CalendarEventsChanged);
     }
     storage.wake_snooze();
     Ok(())
 }
 
-/// Folds a `REPLY`'s attendee statuses into the held event: only a known
-/// attendee changes, by the address of the person answering.
+/// Puts what `invitation` says of the one instance `instance` into `event`.
+/// A cancellation keeps what was known of the instance.
+fn put_override(
+    event: &mut CalendarEvent,
+    instance: EventTime,
+    invitation: &Invitation,
+    cancelled: bool,
+    message: Option<MessageId>,
+) {
+    let held = event
+        .overrides
+        .iter_mut()
+        .find(|change| same_instance(&change.recurrence_id, &instance));
+    if cancelled && let Some(change) = held {
+        change.cancelled = true;
+        return;
+    }
+    let change = EventOverride {
+        recurrence_id: instance,
+        start: invitation.start.clone(),
+        end: invitation.end.clone(),
+        summary: invitation.summary.clone(),
+        location: invitation.location.clone(),
+        description: invitation.description.clone(),
+        reminders: None,
+        cancelled,
+        attendees: invitation.attendees.clone(),
+        message,
+    };
+    match event
+        .overrides
+        .iter_mut()
+        .find(|held| same_instance(&held.recurrence_id, &change.recurrence_id))
+    {
+        Some(held) => {
+            *held = EventOverride {
+                reminders: held.reminders.take(),
+                message: message.or(held.message),
+                ..change
+            };
+        }
+        None => event.overrides.push(change),
+    }
+}
+
+/// Cancels the event with every instance.
+fn withdraw(event: &mut CalendarEvent) {
+    if recurrence::holds_lone_instances(event) {
+        for change in &mut event.overrides {
+            change.cancelled = true;
+        }
+    }
+    event.status = EventStatus::Cancelled;
+}
+
+/// Deletes an event that follows mail as the person asked: all of it, or
+/// only `instance` where it stands for single instances. It stays stored as
+/// cancelled, for what it tells about who may change it.
+fn discard(event: &mut CalendarEvent, instance: Option<&EventTime>) -> Result<(), Error> {
+    let Some(instance) = instance.filter(|_| recurrence::holds_lone_instances(event)) else {
+        withdraw(event);
+        return Ok(());
+    };
+    let named = recurrence::instant(instance, &TimeZone::UTC);
+    let Some(change) = event
+        .overrides
+        .iter_mut()
+        .find(|change| recurrence::instant(&change.recurrence_id, &TimeZone::UTC) == named)
+    else {
+        return Err(invalid("the event has no such instance"));
+    };
+    change.cancelled = true;
+    span_lone_instances(event);
+    Ok(())
+}
+
+/// Makes the times of an event that stands for single instances reach from
+/// the first to the last of them, as a range is looked up by the event's
+/// times. The event is cancelled once all of them are.
+fn span_lone_instances(event: &mut CalendarEvent) {
+    let mut span: Option<(EventTime, EventTime)> = None;
+    for change in event.overrides.iter().filter(|change| !change.cancelled) {
+        let start = change.start.as_ref().unwrap_or(&change.recurrence_id);
+        let end = change.end.clone().unwrap_or_else(|| default_end(start));
+        span = Some(match span {
+            None => (start.clone(), end),
+            Some((first, last)) => (
+                if start.seconds < first.seconds {
+                    start.clone()
+                } else {
+                    first
+                },
+                if end.seconds > last.seconds {
+                    end
+                } else {
+                    last
+                },
+            ),
+        });
+    }
+    match span {
+        Some((start, end)) => {
+            event.start = start;
+            event.end = end;
+        }
+        None => event.status = EventStatus::Cancelled,
+    }
+}
+
+/// Folds a `REPLY`'s attendee statuses into the held event, or into the one
+/// instance it answers for: only a known attendee changes, by the address of
+/// the person answering.
 fn merge_reply(event: &mut CalendarEvent, invitation: &Invitation) -> bool {
     let mut changed = false;
     for answer in &invitation.attendees {
-        let key = answer.address.trim();
-        if key.is_empty() {
+        if answer.address.trim().is_empty() {
             continue;
         }
-        for held in &mut event.attendees {
-            if held.address.eq_ignore_ascii_case(key)
-                && (held.status != answer.status || held.rsvp != answer.rsvp)
-            {
-                held.status = answer.status;
-                held.rsvp = answer.rsvp;
-                changed = true;
-            }
+        changed |= match &invitation.recurrence_id {
+            None => merge_answer(&mut event.attendees, answer),
+            Some(instance) => merge_instance_answer(event, instance, answer),
+        };
+    }
+    changed
+}
+
+fn is_person(person: &Participant, other: &Participant) -> bool {
+    person
+        .address
+        .trim()
+        .eq_ignore_ascii_case(other.address.trim())
+}
+
+fn merge_answer(attendees: &mut [Participant], answer: &Participant) -> bool {
+    let mut changed = false;
+    for held in attendees.iter_mut().filter(|held| is_person(held, answer)) {
+        if held.status != answer.status || held.rsvp != answer.rsvp {
+            held.status = answer.status;
+            held.rsvp = answer.rsvp;
+            changed = true;
         }
     }
     changed
+}
+
+fn merge_instance_answer(
+    event: &mut CalendarEvent,
+    instance: &EventTime,
+    answer: &Participant,
+) -> bool {
+    let invited = event
+        .attendees
+        .iter()
+        .find(|held| is_person(held, answer))
+        .map(|held| Participant {
+            status: answer.status,
+            rsvp: answer.rsvp,
+            ..held.clone()
+        });
+    let change = event
+        .overrides
+        .iter_mut()
+        .find(|change| same_instance(&change.recurrence_id, instance));
+    match (change, invited) {
+        (Some(change), _) if change.attendees.iter().any(|held| is_person(held, answer)) => {
+            merge_answer(&mut change.attendees, answer)
+        }
+        (Some(change), Some(invited)) => {
+            change.attendees.push(invited);
+            true
+        }
+        (None, Some(invited)) if event.recurrence.is_some() => {
+            event.overrides.push(EventOverride {
+                attendees: vec![invited],
+                ..unchanged(instance.clone())
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the person declined the instance of `event` that `instance` names,
+/// or the whole event without another answer for the instance.
+fn declined(
+    storage: &Locked<'_>,
+    account: AccountId,
+    event: &CalendarEvent,
+    instance: i64,
+    reader: &TimeZone,
+) -> Result<bool, Error> {
+    let own = match event
+        .overrides
+        .iter()
+        .find(|change| recurrence::instant(&change.recurrence_id, reader) == instance)
+    {
+        Some(change) => {
+            let key = invites::instance_key(Some(&change.recurrence_id));
+            storage
+                .invitation(account, &event.uid, &key)?
+                .and_then(|record| record.response)
+        }
+        None => None,
+    };
+    let response = match own {
+        Some(response) => Some(response),
+        None => storage
+            .invitation(account, &event.uid, "")?
+            .and_then(|record| record.response),
+    };
+    Ok(response == Some(InvitationResponse::Declined))
 }
 
 /// The instant the local day of a whole-day event's UTC midnight starts in
@@ -698,12 +964,16 @@ fn local_day_start(midnight: i64, zone: &TimeZone) -> i64 {
 }
 
 /// Fires the calendar reminders that came due and returns when the next one
-/// comes due, `None` when no event has reminders. Runs in the snooze timer.
+/// comes due, `None` when no event has reminders. An invitation the person
+/// declined does not remind. While nobody is subscribed, as when the engine
+/// starts, due reminders wait for the first subscriber. Runs in the snooze
+/// timer.
 pub(crate) fn check_reminders(
     shared: &std::sync::Arc<crate::shared::Shared>,
     storage: &mut Locked<'_>,
 ) -> Result<Option<i64>, Error> {
     let now = shared.clock.now();
+    let heard = shared.subscriber_count() > 0;
     let window_end = now.saturating_add(370 * 86_400);
     let from = now.saturating_sub(2 * 86_400);
     let calendars = storage.calendars()?;
@@ -723,6 +993,9 @@ pub(crate) fn check_reminders(
         if !calendar.enabled || event.status == EventStatus::Cancelled {
             continue;
         }
+        let invited = calendar
+            .account
+            .filter(|_| calendar.kind == CalendarKind::Invitations);
         // A whole-day event's start names its date; its reminders fall at the
         // start of that day where the person is, not at UTC midnight. A
         // timed event's instants are already fixed, whatever the reader.
@@ -750,13 +1023,22 @@ pub(crate) fn check_reminders(
                     next = Some(next.map_or(at, |held: i64| held.min(at)));
                     continue;
                 }
-                if end <= now {
-                    continue;
-                }
                 let key = (event.id.get(), occurrence.start, reminder.minutes_before);
-                if !fired.insert(key) {
+                if !heard || end <= now || fired.contains(&key) {
                     continue;
                 }
+                if let Some(account) = invited
+                    && declined(
+                        storage,
+                        account,
+                        &event,
+                        occurrence.instance,
+                        &reminder_zone,
+                    )?
+                {
+                    continue;
+                }
+                fired.insert(key);
                 if storage.calendar_reminder_fired(
                     event.id,
                     occurrence.start,
@@ -774,6 +1056,8 @@ pub(crate) fn check_reminders(
                     event: event.id,
                     calendar: event.calendar,
                     occurrence: occurrence.start,
+                    start,
+                    all_day: occurrence.all_day,
                     minutes_before: reminder.minutes_before,
                     summary: occurrence.summary.clone(),
                     location: occurrence.location.clone(),
@@ -987,12 +1271,68 @@ mod tests {
             fired,
             Event::CalendarReminder {
                 minutes_before: 10,
+                all_day: false,
+                start,
                 ..
-            }
+            } if start == now + 1200
         ));
         // The same occurrence does not fire again.
         assert_eq!(check_reminders(&engine.shared, &mut storage).unwrap(), None);
         assert!(events.try_recv().is_err());
+    }
+
+    /// A process reads its zone from the `TZ` it starts with, so the check
+    /// runs in a process of its own.
+    #[test]
+    fn a_floating_event_reminds_at_its_time_where_the_person_is() {
+        const INNER: &str = "FLUXMAIL_TEST_IN_SHANGHAI";
+        const NAME: &str =
+            "engine::calendar::tests::a_floating_event_reminds_at_its_time_where_the_person_is";
+        if std::env::var_os(INNER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("TZ", "Asia/Shanghai")
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let (fx, engine) = engine();
+        let now = fx.clock.now();
+        // The wall clock in Shanghai is eight hours ahead of UTC.
+        let floating = |seconds: i64| EventTime {
+            seconds: seconds + 8 * 3600,
+            zone: EventZone::Floating,
+            all_day: false,
+        };
+        engine
+            .execute(Command::SaveCalendarEvent {
+                draft: CalendarEventDraft {
+                    id: None,
+                    recurrence_id: None,
+                    calendar: local_calendar(&engine),
+                    summary: "Standup".to_owned(),
+                    description: None,
+                    location: None,
+                    start: floating(now + 1200),
+                    end: Some(floating(now + 3000)),
+                    recurrence: None,
+                    exdates: Vec::new(),
+                    overrides: Vec::new(),
+                    reminders: vec![EventReminder { minutes_before: 10 }],
+                    attendees: Vec::new(),
+                    message: None,
+                },
+            })
+            .unwrap();
+        let mut storage = engine.shared.lock().unwrap();
+        assert_eq!(
+            check_reminders(&engine.shared, &mut storage).unwrap(),
+            Some(now + 600)
+        );
     }
 
     #[test]
@@ -1004,6 +1344,8 @@ mod tests {
             let invitation = Invitation {
                 method: InvitationMethod::Request,
                 uid: "invite-1@example.org".to_owned(),
+                sent_by: None,
+                exceptions: Vec::new(),
                 sequence: 1,
                 recurrence_id: None,
                 stamp: Some(1),
@@ -1038,6 +1380,9 @@ mod tests {
                 instance: String::new(),
                 sequence: 1,
                 cancelled: false,
+                sent_by: None,
+                sender: None,
+                stamp: Some(1),
                 organizer: Some("ada@example.org".to_owned()),
                 response: None,
                 attendees: Vec::new(),
@@ -1047,6 +1392,7 @@ mod tests {
                 AccountId::new(1),
                 Some(MessageId::new(7)),
                 &invitation,
+                &[],
                 &record,
                 fx.clock.now(),
             )
@@ -1074,6 +1420,8 @@ mod tests {
         let cancelled = Invitation {
             method: InvitationMethod::Cancel,
             uid: "invite-1@example.org".to_owned(),
+            sent_by: None,
+            exceptions: Vec::new(),
             sequence: 2,
             recurrence_id: None,
             stamp: Some(2),
@@ -1093,6 +1441,9 @@ mod tests {
         let record = InvitationRecord {
             account: AccountId::new(1),
             uid: held.uid.clone(),
+            sent_by: None,
+            sender: None,
+            stamp: Some(2),
             instance: String::new(),
             sequence: 2,
             cancelled: true,
@@ -1105,6 +1456,7 @@ mod tests {
             AccountId::new(1),
             None,
             &cancelled,
+            &[],
             &record,
             fx.clock.now(),
         )
@@ -1172,6 +1524,8 @@ mod tests {
             |method: InvitationMethod, start: Option<EventTime>, attendees| Invitation {
                 method,
                 uid: "reply-1@example.org".to_owned(),
+                sent_by: None,
+                exceptions: Vec::new(),
                 sequence: 1,
                 recurrence_id: None,
                 stamp: Some(1),
@@ -1212,6 +1566,9 @@ mod tests {
             let record = InvitationRecord {
                 account: AccountId::new(1),
                 uid: request.uid.clone(),
+                sent_by: None,
+                sender: None,
+                stamp: Some(1),
                 instance: String::new(),
                 sequence: 1,
                 cancelled: false,
@@ -1224,6 +1581,7 @@ mod tests {
                 AccountId::new(1),
                 Some(MessageId::new(9)),
                 &request,
+                &[],
                 &record,
                 fx.clock.now(),
             )
@@ -1240,6 +1598,9 @@ mod tests {
             let reply_record = InvitationRecord {
                 account: AccountId::new(1),
                 uid: reply.uid.clone(),
+                sent_by: None,
+                sender: None,
+                stamp: Some(1),
                 instance: String::new(),
                 sequence: 1,
                 cancelled: false,
@@ -1252,6 +1613,7 @@ mod tests {
                 AccountId::new(1),
                 Some(MessageId::new(10)),
                 &reply,
+                &[],
                 &reply_record,
                 fx.clock.now(),
             )
@@ -1280,6 +1642,9 @@ mod tests {
             let cancel_record = InvitationRecord {
                 account: AccountId::new(1),
                 uid: cancel.uid.clone(),
+                sent_by: None,
+                sender: None,
+                stamp: Some(1),
                 instance: String::new(),
                 sequence: 2,
                 cancelled: true,
@@ -1292,6 +1657,7 @@ mod tests {
                 AccountId::new(1),
                 None,
                 &cancel,
+                &[],
                 &cancel_record,
                 fx.clock.now(),
             )
@@ -1386,6 +1752,8 @@ mod tests {
         let instance = Invitation {
             method: InvitationMethod::Request,
             uid: "order@example.org".to_owned(),
+            sent_by: None,
+            exceptions: Vec::new(),
             sequence: 1,
             recurrence_id: Some(at(1_768_940_000)),
             stamp: Some(1),
@@ -1405,6 +1773,9 @@ mod tests {
         let record = InvitationRecord {
             account: AccountId::new(1),
             uid: instance.uid.clone(),
+            sent_by: None,
+            sender: None,
+            stamp: Some(1),
             instance: "1768940000".to_owned(),
             sequence: 1,
             cancelled: false,
@@ -1420,6 +1791,7 @@ mod tests {
                 AccountId::new(1),
                 Some(MessageId::new(3)),
                 &instance,
+                &[],
                 &record,
                 fx.clock.now(),
             )
@@ -1458,6 +1830,7 @@ mod tests {
                 AccountId::new(1),
                 Some(MessageId::new(2)),
                 &master,
+                &[],
                 &master_record,
                 fx.clock.now(),
             )
@@ -1480,6 +1853,8 @@ mod tests {
             let invitation = Invitation {
                 method: InvitationMethod::Request,
                 uid: "exdate@example.org".to_owned(),
+                sent_by: None,
+                exceptions: Vec::new(),
                 sequence: 1,
                 recurrence_id: None,
                 stamp: Some(1),
@@ -1502,6 +1877,9 @@ mod tests {
                 instance: String::new(),
                 sequence: 1,
                 cancelled: false,
+                sent_by: None,
+                sender: None,
+                stamp: Some(1),
                 organizer: None,
                 response: None,
                 attendees: Vec::new(),
@@ -1511,6 +1889,7 @@ mod tests {
                 AccountId::new(1),
                 None,
                 &invitation,
+                &[],
                 &record,
                 fx.clock.now(),
             )

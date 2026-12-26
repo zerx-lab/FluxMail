@@ -422,8 +422,9 @@ struct Parked {
 
 impl Parked {
     /// Has the worker of `rig` start a second round, which waits before it
-    /// lists the folders. That it started tells the first one is over, its
-    /// address books included.
+    /// lists the folders. That it started tells the first one is over. No
+    /// address book sync is left from it either: `rig` has no server for
+    /// them yet.
     fn new(rig: Rig) -> Self {
         let round = rig.fx.server.hold_next_list();
         rig.drain();
@@ -496,6 +497,7 @@ fn add(rig: &Rig, name: &str, address: &str) -> Contact {
         .execute(Command::AddContact {
             fields: fields(name, address),
             account: None,
+            group: None,
         })
         .unwrap();
     named(rig, name)
@@ -664,6 +666,7 @@ fn a_contact_needs_a_name_or_an_address_and_a_real_one() {
         rig.engine.execute(Command::AddContact {
             fields,
             account: None,
+            group: None,
         })
     };
     assert!(matches!(
@@ -873,6 +876,125 @@ fn a_21_import_decodes_unencoded_legacy_text_and_exports_utf8() {
 }
 
 #[test]
+fn importing_a_file_without_uids_again_adds_nothing_and_says_so() {
+    let rig = rig();
+    let file = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nEMAIL:ada@example.org\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEMAIL:bob@example.org\r\nEND:VCARD\r\n";
+    let reports = |rig: &Rig| {
+        rig.drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ContactsImported(report) => Some((report.added, report.updated)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    import(&rig, file).unwrap();
+    assert_eq!(reports(&rig), [(2, 0)]);
+    import(&rig, file).unwrap();
+    assert_eq!(reports(&rig), [(0, 0)]);
+    assert_eq!(names(&contacts(&rig)), ["Ada", "Bob"]);
+}
+
+#[test]
+fn importing_a_file_without_uids_again_keeps_what_was_edited_since() {
+    let rig = rig();
+    let file = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nEMAIL:ada@example.org\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nKIND:group\r\nFN:Team\r\nEND:VCARD\r\n";
+    import(&rig, file).unwrap();
+    let ada = named(&rig, "Ada");
+    for command in [
+        Command::UpdateContact {
+            id: ada.id,
+            fields: ContactFields {
+                title: "Countess".to_owned(),
+                ..ada.fields.clone()
+            },
+        },
+        Command::AddContactGroupMembers {
+            id: groups(&rig).remove(0).id,
+            members: vec![ada.id],
+        },
+    ] {
+        rig.engine.execute(command).unwrap();
+    }
+    // As saved: an edit also fills in the parts of the name.
+    let edited = named(&rig, "Ada");
+    assert_eq!(edited.fields.title, "Countess");
+    rig.drain();
+    import(&rig, file).unwrap();
+    assert!(rig.drain().contains(&Event::ContactsImported(
+        fluxmail_proto::ContactImport::default()
+    )));
+    assert_eq!(contacts(&rig), [edited]);
+    let groups = groups(&rig);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].members, [ada.id]);
+}
+
+#[test]
+fn a_contact_made_in_a_group_of_the_second_book_is_uploaded_there() {
+    const WORK: &str = "/dav/ada/work/";
+    let rig = rig();
+    dav(&rig);
+    rig.fx.addressbook.add_book(WORK, "Work");
+    rig.fx.addressbook.put(
+        WORK,
+        &format!("{WORK}team.vcf"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Team\r\nEND:VCARD\r\n",
+    );
+    sync(&rig);
+    let group = groups(&rig).remove(0);
+    for (name, address, group) in [
+        ("Ada", "ada@example.org", Some(group.id)),
+        ("Bob", "bob@example.org", None),
+    ] {
+        rig.engine
+            .execute(Command::AddContact {
+                fields: fields(name, address),
+                account: Some(rig.account),
+                group,
+            })
+            .unwrap();
+    }
+    sync(&rig);
+    // Ada beside the group, and Bob in the first book.
+    assert_eq!(rig.fx.addressbook.count(WORK), 2);
+    assert_eq!(rig.fx.addressbook.count(BOOK), 1);
+    let ada = named(&rig, "Ada");
+    assert_eq!(ada.source, group.source);
+    assert_eq!(state_of(&rig, ada.id).unwrap().state, ContactState::Clean);
+    assert_eq!(groups(&rig).remove(0).members, [ada.id]);
+    assert_eq!(named(&rig, "Bob").source.unwrap().addressbook, "Contacts");
+}
+
+#[test]
+fn a_contact_added_with_a_synced_group_joins_it_in_its_own_book() {
+    let rig = rig();
+    dav(&rig);
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("group"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Team\r\nEND:VCARD\r\n",
+    );
+    sync(&rig);
+    let group = groups(&rig).remove(0);
+    let add = |account| {
+        rig.engine.execute(Command::AddContact {
+            fields: fields("Ada", "ada@example.org"),
+            account,
+            group: Some(group.id),
+        })
+    };
+    assert!(matches!(add(None), Err(Error::InvalidContact(_))));
+    assert!(contacts(&rig).is_empty());
+    add(Some(rig.account)).unwrap();
+    let ada = named(&rig, "Ada");
+    assert_eq!(ada.source, group.source);
+    assert_eq!(groups(&rig).remove(0).members, [ada.id]);
+}
+
+#[test]
 fn a_file_without_a_contact_is_refused_and_changes_nothing() {
     let rig = rig();
     assert!(matches!(
@@ -1006,6 +1128,202 @@ fn state_of(rig: &Rig, id: ContactId) -> Option<StoredContact> {
     rig.fx.storage.contact(id).unwrap()
 }
 
+/// An action that tells the test when it began, then waits until the test
+/// lets it go on or is over.
+fn gate() -> (
+    impl FnOnce() + Send + 'static,
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+) {
+    let (begin, began) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let action = move || {
+        let _test_is_over = begin.send(()).is_err() || released.recv().is_err();
+    };
+    (action, began, release)
+}
+
+/// A [`Parked`] rig whose mail goes to a server that keeps it.
+fn sending_rig(fx: crate::testing::Fixture) -> (Parked, crate::engine::rig::Sent) {
+    fx.server
+        .add_mailbox("Sent", Some(fluxmail_proto::MailboxRole::Sent));
+    let (rig, sent) = Rig::sending(fx);
+    (Parked::new(rig), sent)
+}
+
+/// Sends a message and waits until it has left.
+fn send_mail(rig: &Rig) {
+    rig.engine
+        .execute(Command::SendMessage {
+            draft: fluxmail_proto::Draft {
+                compose: fluxmail_proto::ComposeId(1),
+                account: rig.account,
+                identity: None,
+                to: vec![crate::testing::person(None, "grace@example.org")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Hello".to_owned(),
+                text: Some("Hello Grace".to_owned()),
+                html: None,
+                attachments: Vec::new(),
+                reply_of: None,
+                forward_of: None,
+                request_receipt: false,
+                protection: None,
+                dsn: None,
+                require_tls: false,
+                priority: None,
+                sensitivity: None,
+                reply_to: None,
+                headers: Vec::new(),
+                invitation: None,
+                deliver_by: None,
+            },
+            replaces: None,
+        })
+        .unwrap();
+}
+
+fn mail_left(event: &Event) -> bool {
+    matches!(event, Event::MessageSent { .. })
+}
+
+#[test]
+fn mail_leaves_while_the_accounts_address_book_server_does_not_answer() {
+    let (rig, sent) = sending_rig(server());
+    dav(&rig);
+    let books = rig.fx.addressbook.clone();
+    books.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    let (hold, reading, finish) = gate();
+    books.during_next_fetch(hold);
+
+    rig.drain();
+    rig.round.send(()).unwrap();
+    reading.recv().unwrap();
+    send_mail(&rig);
+    rig.until(mail_left);
+    assert_eq!(sent.all().len(), 1);
+
+    // The sync was only waiting, and ends as usual.
+    finish.send(()).unwrap();
+    rig.until(|event| *event == Event::ContactsChanged);
+    assert!(names(&contacts(&rig)).contains(&"Ada"));
+}
+
+#[test]
+fn an_address_book_server_removed_during_its_sync_leaves_nothing_behind() {
+    use crate::Storage as _;
+    type Removal = fn(&Rig);
+    let removals: [(&str, Removal); 2] = [
+        ("the server", |rig| set_dav(rig, None, None).unwrap()),
+        ("the account", |rig| {
+            rig.engine
+                .execute(Command::RemoveAccount { id: rig.account })
+                .unwrap();
+        }),
+    ];
+    for (what, remove) in removals {
+        for by_worker in [true, false] {
+            let rig = rig();
+            dav(&rig);
+            let books = rig.fx.addressbook.clone();
+            books.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+            let (hold, reading, finish) = gate();
+            books.during_next_fetch(hold);
+            std::thread::scope(|scope| {
+                let asked = if by_worker {
+                    rig.round.send(()).unwrap();
+                    None
+                } else {
+                    let (engine, account) = (&rig.engine, rig.account);
+                    Some(scope.spawn(move || engine.execute(Command::SyncContacts { account })))
+                };
+                reading.recv().unwrap();
+                // Does not wait for the sync.
+                remove(&rig);
+                finish.send(()).unwrap();
+                if let Some(asked) = asked {
+                    assert!(matches!(asked.join().unwrap(), Err(Error::SyncStopped)));
+                }
+            });
+            // Free again once the sync is over.
+            drop(Claim::wait(&rig.engine.shared, rig.account));
+
+            assert!(contacts(&rig).is_empty(), "{what}, {by_worker}");
+            let books = rig.fx.storage.address_books(rig.account).unwrap();
+            assert!(books.is_empty(), "{what}, {by_worker}");
+        }
+    }
+}
+
+#[test]
+fn a_sync_asked_for_during_an_address_book_sync_follows_it() {
+    let rig = rig();
+    dav(&rig);
+    let books = rig.fx.addressbook.clone();
+    books.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    let (hold, reading, finish) = gate();
+    books.during_next_fetch(hold);
+    rig.round.send(()).unwrap();
+    reading.recv().unwrap();
+
+    // Too late for the sync under way, which has sent its uploads.
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Ben", "ben@example.org"),
+            account: Some(rig.account),
+            group: None,
+        })
+        .unwrap();
+    rig.sync();
+    let uploaded = || books.log().iter().any(|asked| asked.ends_with(" create"));
+    assert!(!uploaded());
+    finish.send(()).unwrap();
+
+    // Nothing else asks for a sync. A hang here is the lost request.
+    while !uploaded() {
+        rig.until(|event| *event == Event::ContactsChanged);
+    }
+}
+
+#[test]
+fn a_slow_address_book_server_holds_up_no_other_account() {
+    let fx = server();
+    let slow = fx.account("ben@example.com").id;
+    let (rig, sent) = sending_rig(fx);
+    let books = rig.fx.addressbook.clone();
+    books.add_book(BOOK, "Contacts");
+    books.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    for account in [rig.account, slow] {
+        rig.engine
+            .execute(Command::SetCardDav {
+                account,
+                settings: Some(dav_settings()),
+                password: Some("dav password".to_owned()),
+            })
+            .unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        let (hold, reading, finish) = gate();
+        books.during_next_fetch(hold);
+        let engine = &rig.engine;
+        let syncing = scope.spawn(move || engine.execute(Command::SyncContacts { account: slow }));
+        reading.recv().unwrap();
+
+        rig.drain();
+        rig.round.send(()).unwrap();
+        // The other account's own address book, then its mail.
+        rig.until(|event| *event == Event::ContactsChanged);
+        send_mail(&rig);
+        rig.until(mail_left);
+        assert_eq!(sent.all().len(), 1);
+
+        finish.send(()).unwrap();
+        syncing.join().unwrap().unwrap();
+    });
+}
+
 #[test]
 fn a_card_dav_server_needs_a_safe_address_and_the_settings_are_kept_and_forgotten() {
     let rig = rig();
@@ -1080,6 +1398,7 @@ fn an_account_without_a_server_has_nothing_to_sync() {
         rig.engine.execute(Command::AddContact {
             fields: fields("Ada", "ada@example.org"),
             account: Some(rig.account),
+            group: None,
         }),
         Err(Error::InvalidContact(_))
     ));
@@ -1273,6 +1592,7 @@ fn a_contact_made_for_the_account_is_created_in_its_first_address_book() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let grace = named(&rig, "Grace");
@@ -1302,6 +1622,7 @@ fn a_retry_of_an_identical_creation_does_not_overwrite_or_duplicate_it() {
         .execute(Command::AddContact {
             fields: fields("Ada", "ada@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let ada = named(&rig, "Ada");
@@ -1511,6 +1832,7 @@ fn a_new_contact_the_server_refuses_stays_on_this_device_with_its_groups() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let grace = named(&rig, "Grace");
@@ -1827,6 +2149,37 @@ fn without_a_password_of_its_own_the_mail_login_signs_in() {
 }
 
 #[test]
+fn a_password_saved_for_one_server_is_never_sent_to_another() {
+    let rig = rig();
+    dav(&rig);
+    sync(&rig);
+    let slot = SecretSlot::CardDavPassword(rig.account);
+    let at = |url: &str| CardDavSettings {
+        url: url.to_owned(),
+        username: None,
+    };
+
+    // Another path on the same server keeps it.
+    set_dav(&rig, Some(at("http://127.0.0.1:80/other/")), None).unwrap();
+    sync(&rig);
+    assert_eq!(
+        rig.fx.secrets.get(slot).unwrap().as_deref(),
+        Some("dav password")
+    );
+
+    // Another host and another port sign in with the mail password.
+    for url in ["http://localhost/dav/", "http://localhost:8080/dav/"] {
+        rig.fx.secrets.set(slot, "dav password").unwrap();
+        rig.fx
+            .addressbook
+            .require_login("ada@example.com", PASSWORD);
+        set_dav(&rig, Some(at(url)), None).unwrap();
+        assert_eq!(rig.fx.secrets.get(slot).unwrap(), None, "{url}");
+        sync(&rig);
+    }
+}
+
+#[test]
 fn a_refused_login_is_an_error_and_changes_nothing() {
     let rig = rig();
     rig.fx.addressbook.add_book(BOOK, "Contacts");
@@ -1907,6 +2260,7 @@ fn a_mail_servers_address_book_fills_the_contacts_and_a_local_contact_goes_up_un
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     rig.fx.mail_book.clear_log();
@@ -1952,6 +2306,7 @@ fn a_contact_saved_in_part_is_not_made_twice_and_the_rest_goes_up_later() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let grace = named(&rig, "Grace");
@@ -1992,6 +2347,7 @@ fn a_part_the_server_refuses_for_good_is_tried_once_more_and_then_kept_as_a_copy
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let grace = named(&rig, "Grace");
@@ -2035,6 +2391,7 @@ fn a_retried_creation_reads_the_card_back_from_where_the_server_put_it() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let grace = named(&rig, "Grace");
@@ -2069,6 +2426,7 @@ fn a_contact_the_server_names_is_listed_by_that_name_in_every_group() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let opened = named(&rig, "Grace");
@@ -2117,6 +2475,7 @@ fn a_contact_uploaded_under_a_uid_made_here_is_brought_to_the_servers_name() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     let grace = named(&rig, "Grace");
@@ -2180,6 +2539,7 @@ fn a_mail_server_without_address_books_syncs_nothing_and_takes_no_contact() {
     let refused = rig.engine.execute(Command::AddContact {
         fields: fields("Grace", "grace@example.org"),
         account: Some(rig.account),
+        group: None,
     });
     assert!(
         matches!(refused, Err(Error::InvalidContact(_))),
@@ -2256,6 +2616,7 @@ fn a_graph_accounts_contacts_fill_the_address_book_and_local_changes_go_back() {
         .execute(Command::AddContact {
             fields: fields("Grace", "grace@example.org"),
             account: Some(rig.account),
+            group: None,
         })
         .unwrap();
     rig.fx.mail_book.clear_log();
@@ -2699,6 +3060,104 @@ fn a_removed_collected_contact_stays_removed_until_restored_or_saved() {
         addresses_of(&contacts(&rig)),
         ["bob@example.org", "carol@example.org"]
     );
+}
+
+#[test]
+fn generated_addresses_are_not_collected_from_old_or_new_mail() {
+    let fx = server();
+    fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    fx.server.deliver_raw(
+        "Sent",
+        b"From: ada@example.com\r\nTo: 1axcpq7nnr5bmlac4594-ada=example.com@4516m.lists.example\r\nSubject: Bye\r\n\r\n",
+        unseen(),
+    );
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Login <no-reply-MyJu-0hnSTstv9hmBZEs8w@example.org>\r\nTo: ada@example.com\r\nCc: bob@example.org\r\nSubject: Code\r\n\r\nhi",
+        unseen(),
+    );
+    let rig = Rig::new(fx);
+    assert_eq!(addresses_of(&contacts(&rig)), ["bob@example.org"]);
+
+    rig.fx.server.deliver_raw(
+        "Sent",
+        b"From: ada@example.com\r\nTo: unsub+AUVXJ5I2WFV2KCRXYCJC@reply.example\r\nSubject: Bye\r\n\r\n",
+        unseen(),
+    );
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        b"From: Carol <carol@example.org>\r\nTo: ada@example.com, reply+550e8400-e29b-41d4-a716-446655440000@example.org\r\nSubject: Two\r\n\r\nhi",
+        unseen(),
+    );
+    rig.sync();
+    assert_eq!(
+        addresses_of(&contacts(&rig)),
+        ["bob@example.org", "carol@example.org"]
+    );
+}
+
+#[test]
+fn a_request_to_leave_a_list_is_no_correspondence() {
+    let mut fx = server();
+    fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    fx.storage
+        .insert_contact(&stored(0, "Press", "press@example.org", true, 3, Some(7)))
+        .unwrap();
+    let sent = |to: &str, subject: &str| {
+        format!("From: Ada@Example.com\r\nTo: {to}\r\nSubject: {subject}\r\n\r\nhi").into_bytes()
+    };
+    for (to, subject) in [
+        ("weekly@example.org", "unsubscribe"),
+        ("daily@example.org", "Unsubscribe Daily News"),
+        ("help@example.org", "Re: unsubscribe"),
+        ("carol@example.org", "Unsubscribed users"),
+    ] {
+        fx.server.deliver_raw("Sent", &sent(to, subject), unseen());
+    }
+    // Somebody else asking the person is a sender like any other.
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: dave@example.org\r\nTo: ada@example.com\r\nSubject: unsubscribe\r\n\r\nhi",
+        unseen(),
+    );
+    let rig = Rig::new(fx);
+    let expected = [
+        "carol@example.org",
+        "dave@example.org",
+        "help@example.org",
+        "press@example.org",
+    ];
+    assert_eq!(addresses_of(&contacts(&rig)), expected);
+
+    // Nor does it count as mail exchanged with somebody known.
+    rig.fx
+        .server
+        .deliver_raw("Sent", &sent("press@example.org", "unsubscribe"), unseen());
+    rig.sync();
+    assert_eq!(addresses_of(&contacts(&rig)), expected);
+    assert_eq!(named(&rig, "Press").uses, 3);
+}
+
+#[test]
+fn a_generated_address_restored_by_name_is_collected() {
+    let mut fx = server();
+    fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    fx.server.deliver_raw(
+        "Sent",
+        b"From: ada@example.com\r\nTo: unsubscribe@lists.example, unsub+x@lists.example\r\nSubject: unsubscribe\r\n\r\n",
+        unseen(),
+    );
+    fx.storage
+        .forget_addresses(&["unsubscribe@lists.example".to_owned()])
+        .unwrap();
+    let rig = Rig::new(fx);
+    assert!(contacts(&rig).is_empty());
+    rig.engine
+        .execute(Command::RestoreForgottenAddresses {
+            addresses: vec!["unsubscribe@lists.example".to_owned()],
+        })
+        .unwrap();
+    assert_eq!(addresses_of(&contacts(&rig)), ["unsubscribe@lists.example"]);
 }
 
 #[test]

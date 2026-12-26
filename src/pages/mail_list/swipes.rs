@@ -69,7 +69,7 @@ fn look(
         batch::label(
             store,
             prefs,
-            message,
+            std::slice::from_ref(message),
             command(store, prefs, action, message)?,
         )?
     };

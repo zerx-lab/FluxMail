@@ -18,7 +18,10 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    pin::pin,
     rc::Rc,
+    task::Poll,
+    thread::LocalKey,
 };
 
 use fluxmail_proto::{
@@ -30,9 +33,10 @@ use nsh_core::{JsonValue, prelude::*};
 use crate::{
     backend,
     extensions::{
-        ActivityPlacement, CommandRegistration, ExtensionId, ExtensionToken, Extensions,
-        SettingsSectionRegistration, SlotContext, SlotId, SurfaceId, TranslationOutcome,
-        TranslationPayload, TranslatorRegistration, WorkspaceRegistration, ensure_extensions,
+        ActivityPlacement, AttachmentInspectionInput, AttachmentSecurityInspectorRegistration,
+        CommandRegistration, ExtensionId, ExtensionToken, Extensions, SettingsSectionRegistration,
+        SlotContext, SlotId, SurfaceId, TranslationOutcome, TranslationPayload,
+        TranslatorRegistration, WorkspaceRegistration, ensure_extensions,
     },
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     pages,
@@ -42,9 +46,10 @@ use crate::{
     ui::{self, Icon},
 };
 
-mod inspection;
-
 type JsEventListenerList = Rc<RefCell<Vec<(u64, Callback<JsonValue>)>>>;
+
+/// The requests extension components still have to answer, by request id.
+type Unanswered<T> = RefCell<HashMap<u64, async_channel::Sender<Result<T, String>>>>;
 
 #[derive(Clone)]
 struct ActiveApp {
@@ -60,9 +65,58 @@ thread_local! {
     static NEXT_ACTIVE_APP_ID: Cell<u64> = const { Cell::new(1) };
     static ACTIVE_APPS: RefCell<Vec<(u64, ActiveApp)>> = const { RefCell::new(Vec::new()) };
     static NEXT_TRANSLATION_REQUEST_ID: Cell<u64> = const { Cell::new(1) };
-    static PENDING_TRANSLATIONS: RefCell<
-        HashMap<u64, async_channel::Sender<Result<TranslationOutcome, String>>>,
-    > = RefCell::new(HashMap::new());
+    static PENDING_TRANSLATIONS: Unanswered<TranslationOutcome> = RefCell::new(HashMap::new());
+    static NEXT_SECURITY_REQUEST_ID: Cell<u64> = const { Cell::new(1) };
+    static PENDING_SECURITY_INSPECTIONS: Unanswered<fluxmail_proto::AttachmentSecurityReport> =
+        RefCell::new(HashMap::new());
+}
+
+/// Forgets a request once its caller has the answer or gives up.
+struct Forget<T: 'static> {
+    unanswered: &'static LocalKey<Unanswered<T>>,
+    request_id: u64,
+}
+
+impl<T: 'static> Drop for Forget<T> {
+    fn drop(&mut self) {
+        self.unanswered
+            .try_with(|map| map.borrow_mut().remove(&self.request_id))
+            .ok();
+    }
+}
+
+/// Asks an extension component through `emit`, which gets the request's id,
+/// and waits until `ExtensionHost` hands over the answer. None once the
+/// component unmounts, which closes `mounted`.
+async fn ask_component<T: 'static>(
+    unanswered: &'static LocalKey<Unanswered<T>>,
+    next_id: &'static LocalKey<Cell<u64>>,
+    mounted: async_channel::Receiver<()>,
+    emit: impl FnOnce(u64),
+) -> Option<Result<T, String>> {
+    // Its scope is gone: nobody would hear the request.
+    if mounted.is_closed() {
+        return None;
+    }
+    let request_id = next_id.with(|cell| {
+        let current = cell.get();
+        cell.set(current.saturating_add(1));
+        current
+    });
+    let (tx, rx) = async_channel::bounded(1);
+    unanswered.with(|map| map.borrow_mut().insert(request_id, tx));
+    let _forget = Forget {
+        unanswered,
+        request_id,
+    };
+    emit(request_id);
+    let mut answer = pin!(rx.recv());
+    let mut unmounted = pin!(mounted.recv());
+    std::future::poll_fn(|cx| match answer.as_mut().poll(cx) {
+        Poll::Ready(answer) => Poll::Ready(answer.ok()),
+        Poll::Pending => unmounted.as_mut().poll(cx).map(|_| None),
+    })
+    .await
 }
 /// Registers `(store, nav, prefs, extensions)` as the active host on this engine
 /// thread for the lifetime of the current reactive owner, forwarding live
@@ -160,6 +214,9 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     let ephemeral = props.ephemeral.get_untracked();
     let show_notifications = props.notifications;
     let root_provider = use_context::<Nav>().is_none();
+    if root_provider {
+        ui::provide_today();
+    }
     pages::provide_book();
     let existing_store = try_use_store();
     let store = if let Some(existing) = existing_store {
@@ -193,6 +250,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     }
     let nav = ensure_nav();
     pages::ensure_compose_cache(nav);
+    pages::provide_label_dialogs();
     let extensions = ensure_extensions();
     let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {
         existing
@@ -225,6 +283,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         .child(root_provider.then(pages::standalone_mail_pages))
         .child(mobile_root.then(pages::mobile_compose_dialog))
         .child(root_provider.then(pages::contact_editor_overlay))
+        .child(root_provider.then(pages::label_dialogs))
         .child(mobile_root.then(|| {
             when(
                 move || matches!(store.load(), Load::Ready),
@@ -638,7 +697,8 @@ pub enum TranslatorProviderExtEvent {
     /// Emitted when the reader asks this provider to translate a batch of
     /// segments. The payload is `{ requestId, provider, source, target, texts }`.
     /// Finish the request by calling `ExtensionHost.resolveTranslation(requestId, result)`
-    /// or `ExtensionHost.rejectTranslation(requestId, message)`.
+    /// with one translation per text, or `ExtensionHost.rejectTranslation(requestId, message)`.
+    /// It fails after two minutes without an answer, and once the component unmounts.
     #[args(request)]
     Translate(JsonValue),
 }
@@ -652,6 +712,7 @@ pub fn TranslatorProviderExt(
     scope: Scope<TranslatorProviderExtEvent>,
 ) -> impl IntoElement {
     let extensions = ensure_extensions();
+    let (unmount, mounted) = async_channel::bounded::<()>(1);
     let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
     let slot_for_effect = Rc::clone(&token_slot);
     effect(move || {
@@ -660,34 +721,27 @@ pub fn TranslatorProviderExt(
         let label = props.label.get();
         let order = props.order.get();
         let provider_key = id_str.to_string();
+        let mounted = mounted.clone();
         let reg = TranslatorRegistration::new(id, label, move |payload: TranslationPayload| {
             let provider = provider_key.clone();
+            let mounted = mounted.clone();
             async move {
-                let request_id = NEXT_TRANSLATION_REQUEST_ID.with(|cell| {
-                    let current = cell.get();
-                    cell.set(current.saturating_add(1));
-                    current
-                });
-                let (tx, rx) = async_channel::bounded(1);
-                PENDING_TRANSLATIONS.with(|map| {
-                    map.borrow_mut().insert(request_id, tx);
-                });
-                let event_payload = serde_json::json!({
-                    "requestId": request_id,
-                    "provider": provider,
-                    "source": payload.source,
-                    "target": payload.target,
-                    "texts": payload.texts,
-                });
-                scope.emit(TranslatorProviderExtEvent::Translate(event_payload));
-                let result = rx
-                    .recv()
-                    .await
-                    .unwrap_or_else(|_| Err("translation provider did not respond".to_owned()));
-                PENDING_TRANSLATIONS.with(|map| {
-                    map.borrow_mut().remove(&request_id);
-                });
-                result
+                ask_component(
+                    &PENDING_TRANSLATIONS,
+                    &NEXT_TRANSLATION_REQUEST_ID,
+                    mounted,
+                    move |request_id| {
+                        scope.emit(TranslatorProviderExtEvent::Translate(serde_json::json!({
+                            "requestId": request_id,
+                            "provider": provider,
+                            "source": payload.source,
+                            "target": payload.target,
+                            "texts": payload.texts,
+                        })));
+                    },
+                )
+                .await
+                .unwrap_or_else(|| Err(nsh_core::t!("translation.provider.silent")))
             }
         })
         .order(order);
@@ -696,6 +750,7 @@ pub fn TranslatorProviderExt(
     });
     cleanup(move || {
         token_slot.borrow_mut().take();
+        unmount.close();
     });
     view()
 }
@@ -730,6 +785,7 @@ pub fn AttachmentSecurityInspectorExt(
     scope: Scope<AttachmentSecurityInspectorExtEvent>,
 ) -> impl IntoElement {
     let extensions = ensure_extensions();
+    let (unmount, mounted) = async_channel::bounded::<()>(1);
     let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
     let slot_for_effect = Rc::clone(&token_slot);
     effect(move || {
@@ -737,13 +793,49 @@ pub fn AttachmentSecurityInspectorExt(
         let id = ExtensionId::new(id_str.as_ref());
         let label = props.label.get();
         let order = props.order.get();
-        let next = inspection::register(extensions, id, label, order, move |payload| {
-            scope.emit(AttachmentSecurityInspectorExtEvent::Inspect(payload));
-        });
+        let inspector_key = id_str.to_string();
+        let mounted = mounted.clone();
+        let reg = AttachmentSecurityInspectorRegistration::new(
+            id,
+            label,
+            move |input: AttachmentInspectionInput| {
+                let inspector = inspector_key.clone();
+                let mounted = mounted.clone();
+                async move {
+                    ask_component(
+                        &PENDING_SECURITY_INSPECTIONS,
+                        &NEXT_SECURITY_REQUEST_ID,
+                        mounted,
+                        move |request_id| {
+                            scope.emit(AttachmentSecurityInspectorExtEvent::Inspect(
+                                serde_json::json!({
+                                    "requestId": request_id,
+                                    "inspector": inspector,
+                                    "messageId": input.message_id,
+                                    "part": input.part.as_ref(),
+                                    "name": input.name.as_deref(),
+                                    "declaredMime": input.declared_mime.as_ref(),
+                                    "detectedMime": input.detected_mime.as_deref(),
+                                    "sha256": input.sha256.as_deref(),
+                                    "size": input.size,
+                                    "isPartial": input.is_partial,
+                                    "action": input.action,
+                                }),
+                            ));
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|| Err("the inspector was unmounted".to_owned()))
+                }
+            },
+        )
+        .order(order);
+        let next = extensions.register_security_inspector(reg);
         *slot_for_effect.borrow_mut() = Some(next);
     });
     cleanup(move || {
         token_slot.borrow_mut().take();
+        unmount.close();
     });
     view()
 }
@@ -1136,7 +1228,10 @@ impl ExtensionHost {
     ) -> Result<(), String> {
         let parsed: fluxmail_proto::AttachmentSecurityReport = serde_json::from_value(report)
             .map_err(|err| format!("invalid AttachmentSecurityReport JSON: {err}"))?;
-        inspection::finish(request_id, Ok(parsed));
+        let sender = PENDING_SECURITY_INSPECTIONS.with(|map| map.borrow_mut().remove(&request_id));
+        if let Some(tx) = sender {
+            tx.try_send(Ok(parsed)).ok();
+        }
         Ok(())
     }
 
@@ -1145,7 +1240,10 @@ impl ExtensionHost {
         request_id: u64,
         message: SharedString,
     ) -> Result<(), String> {
-        inspection::finish(request_id, Err(message.to_string()));
+        let sender = PENDING_SECURITY_INSPECTIONS.with(|map| map.borrow_mut().remove(&request_id));
+        if let Some(tx) = sender {
+            tx.try_send(Err(message.to_string())).ok();
+        }
         Ok(())
     }
 
@@ -1186,5 +1284,39 @@ impl ExtensionHost {
             tx.try_send(Err(message.to_string())).ok();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Waker};
+
+    use super::*;
+
+    #[test]
+    fn a_request_ends_when_its_component_unmounts() {
+        let (unmount, mounted) = async_channel::bounded(1);
+        let mut cx = Context::from_waker(Waker::noop());
+        let asked = Cell::new(0);
+        let ask = || {
+            ask_component(
+                &PENDING_TRANSLATIONS,
+                &NEXT_TRANSLATION_REQUEST_ID,
+                mounted.clone(),
+                |_| asked.set(asked.get() + 1),
+            )
+        };
+
+        let mut request = pin!(ask());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(asked.get(), 1);
+        unmount.close();
+        assert!(matches!(request.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert!(PENDING_TRANSLATIONS.with_borrow(|map| map.is_empty()));
+
+        // Whoever still holds the registration gets an answer at once.
+        let mut late = pin!(ask());
+        assert!(matches!(late.as_mut().poll(&mut cx), Poll::Ready(None)));
+        assert_eq!(asked.get(), 1);
     }
 }

@@ -1,4 +1,5 @@
-//! Folder-management panel owned by the mail sidebar.
+//! Folder-management panel, shown by the workbench beside its account rail
+//! and by the mail sidebar elsewhere.
 
 mod colors;
 mod quota;
@@ -46,28 +47,25 @@ struct Panel {
 }
 
 pub(super) fn management(store: Store, open: Signal<Option<AccountId>>) -> impl IntoElement {
-    when(
-        move || open.with(Option::is_some),
-        move || {
-            let account = open.get_untracked();
-            account.map(|account| {
-                let panel = Panel {
-                    store,
-                    account,
-                    mode: signal(Mode::Browse),
-                    selected: signal(None),
-                    busy: signal(false),
-                };
-                let close = move || open.set(None);
-                effect(move || {
-                    if store.folder_support(account).is_none() {
-                        close();
-                    }
-                });
-                panel.view(close)
-            })
-        },
-    )
+    dynamic(move || {
+        let account = open.get()?;
+        Some(untracked(|| {
+            let panel = Panel {
+                store,
+                account,
+                mode: signal(Mode::Browse),
+                selected: signal(None),
+                busy: signal(false),
+            };
+            let close = move || open.set(None);
+            effect(move || {
+                if store.folder_support(account).is_none() {
+                    close();
+                }
+            });
+            panel.view(close).into_element()
+        }))
+    })
 }
 
 impl Panel {

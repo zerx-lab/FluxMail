@@ -63,9 +63,9 @@ use fluxmail_engine::{
     JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched,
     MailboxUpdate, MailboxesReplaced, MaildropRename, MessageLocation, MessageRef, MessageText,
     NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry,
-    OutboxPhase, QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord, Storage,
-    StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust,
-    ThreadLinks, Uid,
+    OutboxPhase, QueueImport, QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord,
+    Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork,
+    StoredSmimeTrust, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, AttachmentFilter, AttachmentRef, AttachmentResults, Calendar,
@@ -651,7 +651,31 @@ impl Storage for SqliteStorage {
     ) -> Result<Inserted, StorageError> {
         let copied = copied.clone();
         self.worker
-            .run(move |db| messages::insert(db, mailbox, messages, &copied))
+            .run(move |db| messages::insert(db, mailbox, messages, &copied, |_, _| Ok(())))
+    }
+
+    fn import_messages(
+        &mut self,
+        mailbox: MailboxId,
+        messages: Vec<NewMessage>,
+        texts: Vec<MessageText>,
+        queue: Option<QueueImport>,
+    ) -> Result<Inserted, StorageError> {
+        self.worker.run(move |db| {
+            messages::insert(db, mailbox, messages, &HashSet::new(), |txn, inserted| {
+                for (summary, text) in inserted.added.iter_mut().zip(&texts) {
+                    if let Some(updated) = bodies::set_text_within(txn, summary.id, text)? {
+                        *summary = updated;
+                    }
+                }
+                if let Some(queue) = queue {
+                    let ids: Vec<MessageId> =
+                        inserted.added.iter().map(|summary| summary.id).collect();
+                    queue::enqueue_within(txn, queue(&ids)?)?;
+                }
+                Ok(())
+            })
+        })
     }
 
     fn set_flags(
@@ -713,6 +737,21 @@ impl Storage for SqliteStorage {
         let ids = ids.to_vec();
         self.worker
             .run(move |db| messages::set_snoozed(db, &ids, until))
+    }
+
+    fn end_snoozes(
+        &mut self,
+        ids: &[MessageId],
+        at: i64,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| messages::end_snoozes(db, &ids, at))
+    }
+
+    fn set_saved(&mut self, ids: &[MessageId], at: Option<i64>) -> Result<(), StorageError> {
+        let ids = ids.to_vec();
+        self.worker.run(move |db| messages::set_saved(db, &ids, at))
     }
 
     fn snoozed_until(&self, now: i64) -> Result<Vec<MessageId>, StorageError> {
@@ -1253,6 +1292,17 @@ impl Storage for SqliteStorage {
         let tokens = tokens.to_vec();
         self.worker
             .run(move |db| junk::train(db, account, message, junk, &tokens))
+    }
+
+    fn restore_junk_training(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        earlier: Option<&JunkTraining>,
+    ) -> Result<bool, StorageError> {
+        let earlier = earlier.cloned();
+        self.worker
+            .run(move |db| junk::restore(db, account, message, earlier.as_ref()))
     }
 
     // POP3

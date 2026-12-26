@@ -5,12 +5,12 @@ mod vcard;
 
 pub(super) use vcard::{export_vcard, native_save_dialog};
 
-use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactScope};
+use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactScope, Correspondent};
 use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    nav::ensure_nav,
+    nav::{ComposeRequest, Nav, ensure_nav},
     store::{Message, Store, use_store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
@@ -27,6 +27,47 @@ enum Tool {
     Export(Option<ContactId>),
     Sync(Option<AccountId>),
     Forgotten,
+}
+
+/// What the addresses of several contacts are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Write,
+    Copy,
+}
+
+/// Opens a draft to `people`, or copies their addresses.
+pub(super) fn reach(store: Store, nav: Nav, purpose: Purpose, people: Vec<Correspondent>) {
+    if purpose == Purpose::Write {
+        nav.open_compose(ComposeRequest::NewToMany(people));
+        return;
+    }
+    let text = people
+        .iter()
+        .map(|person| person.address.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    store.run_operation(async move {
+        if set_clipboard_text(text).await == ClipboardWrite::Failed {
+            store.report(
+                "book.batch.copy",
+                Message::Label("contacts.tools.clipboard_failure"),
+            );
+        } else {
+            store.notifications().done(nsh_core::t!("common.copied"));
+        }
+    });
+}
+
+/// Asks for the address of each of `ids` that has several and no default.
+pub(super) fn choose_addresses(
+    store: Store,
+    nav: Nav,
+    purpose: Purpose,
+    ids: Vec<ContactId>,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    groups::preview(store, nav, groups::Audience::People(ids), purpose, close)
 }
 
 /// The header's More menu and the dialogs opened from it.
@@ -260,7 +301,14 @@ pub(super) fn tools(
             Some(Tool::AddMember(id)) => {
                 groups::add_member(store, operation, groups, id, close).into_element()
             }
-            Some(Tool::WriteGroup(id)) => groups::preview(store, nav, id, close).into_element(),
+            Some(Tool::WriteGroup(id)) => groups::preview(
+                store,
+                nav,
+                groups::Audience::Group(id),
+                Purpose::Write,
+                close,
+            )
+            .into_element(),
             Some(Tool::Import) => vcard::import(store, operation, close).into_element(),
             Some(Tool::Sync(account)) => sync(store, operation, account, close).into_element(),
             Some(Tool::Forgotten) => forgotten(store, operation, close).into_element(),

@@ -1,0 +1,429 @@
+//! What the store makes of the engine's events and late answers. The engine
+//! is scripted, and holds some answers back until the test releases them.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    future::ready,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use fluxmail_proto::{
+    Bytes, Contact, ContactFields, ContactId, ContactPhoto, MailboxId, OperationKind, UndoOutcome,
+    UndoneMove,
+};
+use nsh_core::{
+    platform::{Idiom, Os},
+    storage::{StorageBackend, StorageChange},
+};
+use nsh_engine::{Clock, EngineConfig, Root};
+use nsh_testing::Headless;
+
+use super::*;
+use crate::{backend::Backend, nav::Nav, ui};
+
+const ACCOUNT: AccountId = AccountId::new(1);
+const OTHER: AccountId = AccountId::new(2);
+const MESSAGE: MessageId = MessageId::new(42);
+const SECOND: MessageId = MessageId::new(43);
+const INBOX: MailboxId = MailboxId::new(1);
+const ARCHIVE: MailboxId = MailboxId::new(2);
+const GRACE: &str = "grace@example.org";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01";
+const NOT_SAVED: &str = "Couldn’t save settings";
+const WAITING: &str = "Undoing once the server finishes the change";
+const NOT_UNDONE: &str = "Couldn’t undo the mail change";
+const DISMISS: &str = "role:button[Dismiss notification]";
+const LONG: Duration = Duration::from_secs(5);
+
+struct Scripted {
+    sender: Sender<Event>,
+    events: Receiver<Event>,
+    /// Open while the engine holds its answers back.
+    held: (Sender<()>, Receiver<()>),
+    /// The messages a change to the server holds.
+    moving: RefCell<Vec<MessageId>>,
+    /// Grace's photo is gone from the contacts.
+    changed: Cell<bool>,
+    /// The photo lookups since then.
+    lookups: Signal<u32>,
+    undos: Signal<u32>,
+    /// The messages an undo put back.
+    returned: Signal<Vec<i64>>,
+    /// The site icons asked for.
+    icons: Signal<u32>,
+}
+
+impl Scripted {
+    fn emit(&self, event: Event) {
+        self.sender.try_send(event).unwrap();
+    }
+
+    /// The server is moving `moving`, each on its own, and did not take the
+    /// move of those that `failed` names.
+    fn set_moving(&self, moving: &[MessageId], failed: &[MessageId]) {
+        self.moving.replace(moving.to_vec());
+        self.emit(Event::PendingOperationsChanged {
+            account: ACCOUNT,
+            operations: moving
+                .iter()
+                .map(|&message| {
+                    let failed = failed.contains(&message);
+                    PendingOperation {
+                        id: OperationId::new(message.get()),
+                        account: ACCOUNT,
+                        kind: OperationKind::MoveMessages,
+                        messages: vec![message],
+                        mailbox: Some(ARCHIVE),
+                        attempts: u32::from(failed),
+                        failure: failed.then(|| "the connection was lost".to_owned()),
+                    }
+                })
+                .collect(),
+        });
+    }
+}
+
+fn reminder(message: MessageId, account: AccountId) -> ReplyReminder {
+    ReplyReminder {
+        message,
+        account,
+        due: 0,
+        fired: true,
+    }
+}
+
+fn unavailable<T>() -> Result<T, Failure> {
+    Err(Failure::new(FailureKind::Unavailable, "not scripted"))
+}
+
+impl Backend for Scripted {
+    fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        let held = self.held.1.clone();
+        let answer = match query {
+            Query::ReaderBody { id, .. } => {
+                return Box::pin(async move {
+                    held.recv().await.ok();
+                    let body = serde_json::from_value(serde_json::json!({
+                        "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": []
+                    }))
+                    .unwrap();
+                    Ok(Response::ReaderBody(Some(body)))
+                });
+            }
+            // The app asks more than once as it starts.
+            Query::ContactsByEmail { .. } => {
+                let changed = self.changed.get();
+                if changed {
+                    self.lookups.update(|lookups| *lookups += 1);
+                }
+                return Box::pin(async move {
+                    if changed {
+                        held.recv().await.ok();
+                        return Ok(Response::ContactsByEmail(Vec::new()));
+                    }
+                    Ok(Response::ContactsByEmail(vec![Contact {
+                        id: ContactId::new(1),
+                        fields: ContactFields {
+                            photo: Some(ContactPhoto {
+                                media_type: "image/png".to_owned(),
+                                data: Bytes(PNG.to_vec()),
+                            }),
+                            ..ContactFields::default()
+                        },
+                        uid: "grace".to_owned(),
+                        collected: false,
+                        uses: 0,
+                        last_used: None,
+                        source: None,
+                    }]))
+                });
+            }
+            Query::ReplyReminders => Response::ReplyReminders(vec![
+                reminder(MESSAGE, ACCOUNT),
+                reminder(MessageId::new(50), OTHER),
+            ]),
+            Query::Accounts => Response::Accounts(Vec::new()),
+            Query::Outbox => Response::Outbox(Vec::new()),
+            Query::Mailboxes => Response::Mailboxes(Vec::new()),
+            Query::SyncStates => Response::SyncStates(Vec::new()),
+            Query::SenderLogos => Response::SenderLogos(Vec::new()),
+            Query::SiteIcons => Response::SiteIcons(Vec::new()),
+            Query::Tags => Response::Tags(Vec::new()),
+            Query::SavedSearches => Response::SavedSearches(Vec::new()),
+            Query::PendingOperations => Response::PendingOperations(Vec::new()),
+            Query::SenderPolicies => Response::SenderPolicies(Default::default()),
+            Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
+            _ => return Box::pin(ready(unavailable())),
+        };
+        Box::pin(ready(Ok(answer)))
+    }
+
+    fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        let moves = match command {
+            Command::UndoMessageMoves { moves } => moves,
+            Command::FetchSiteIcon { .. } => {
+                self.icons.update(|icons| *icons += 1);
+                return Box::pin(ready(Ok(())));
+            }
+            _ => return Box::pin(ready(unavailable())),
+        };
+        self.undos.update(|undos| *undos += 1);
+        let undone = moves
+            .into_iter()
+            .map(|moved| UndoneMove {
+                message: moved.message,
+                outcome: if self.moving.borrow().contains(&moved.message) {
+                    UndoOutcome::Busy
+                } else {
+                    self.returned
+                        .update(|returned| returned.push(moved.message.get()));
+                    UndoOutcome::Undone
+                },
+            })
+            .collect();
+        self.emit(Event::MessageMovesUndone(undone));
+        Box::pin(ready(Ok(())))
+    }
+
+    fn subscribe(&self) -> Receiver<Event> {
+        self.events.clone()
+    }
+}
+
+thread_local! {
+    /// The store opens its backend through a plain function.
+    static ENGINE: RefCell<Option<Rc<Scripted>>> = const { RefCell::new(None) };
+}
+
+#[component]
+fn Probe() -> impl IntoElement {
+    let (sender, events) = async_channel::unbounded();
+    let lookups = signal(0);
+    let undos = signal(0);
+    let returned = signal(Vec::new());
+    let icons = signal(0);
+    let engine = Rc::new(Scripted {
+        sender,
+        events,
+        held: async_channel::unbounded(),
+        moving: RefCell::default(),
+        changed: Cell::new(false),
+        lookups,
+        undos,
+        returned,
+        icons,
+    });
+    ENGINE.set(Some(Rc::clone(&engine)));
+    let store = Store::start(|| {
+        let engine = ENGINE.with_borrow(Clone::clone).unwrap();
+        Box::pin(ready(Ok(engine as SharedBackend)))
+    });
+    let prefs = Preferences::load();
+    provide_context(store);
+    provide_context(prefs);
+    provide_context(Nav::new());
+    provide_context(crate::extensions::Extensions::new());
+    ui::appearance::apply(prefs);
+
+    let body = signal("unread");
+    on_host_event("read", move |_| {
+        body.set("loading");
+        spawn(async move {
+            let read = store.body(MESSAGE).await;
+            body.set(if read.is_ok() { "loaded" } else { "failed" });
+        });
+    });
+    let undo = move |messages: &[MessageId]| {
+        store.undo_move(&MoveReceipt {
+            moves: messages
+                .iter()
+                .map(|&message| Moved {
+                    message,
+                    from: INBOX,
+                    to: ARCHIVE,
+                    junk_keywords: None,
+                })
+                .collect(),
+            kind: MoveKind::Archived,
+        });
+    };
+    on_host_event("undo", move |_| undo(&[MESSAGE]));
+    on_host_event("undo both", move |_| undo(&[MESSAGE, SECOND]));
+    on_host_event("favorite", move |_| {
+        store.toggle_favorite(ContactId::new(1));
+    });
+    on_host_event("engine", move |what| match what.as_str().unwrap() {
+        "removes the other account" => engine.emit(Event::AccountRemoved { id: OTHER }),
+        "removes the message" => engine.emit(Event::MessagesRemoved { ids: vec![MESSAGE] }),
+        "changes the contacts" => {
+            engine.changed.set(true);
+            engine.emit(Event::ContactsChanged);
+        }
+        "moves the message" => engine.set_moving(&[MESSAGE], &[]),
+        "moves both messages" => engine.set_moving(&[MESSAGE, SECOND], &[]),
+        "loses the second move" => engine.set_moving(&[MESSAGE, SECOND], &[SECOND]),
+        "has moved the message" => engine.set_moving(&[], &[]),
+        "holds the message without a word" => {
+            engine.moving.replace(vec![MESSAGE]);
+        }
+        "answers" => {
+            engine.held.0.close();
+        }
+        other => panic!("{other}"),
+    });
+
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("Reminders: {}", store.fired_reminders())
+        }))
+        .child(text(move || format!("Body: {}", body.get())))
+        .child(text(move || {
+            let shown = store.avatar(GRACE, true, true).is_some();
+            format!("Photo: {}", if shown { "shown" } else { "none" })
+        }))
+        .child(text(move || format!("Icons: {}", icons.get())))
+        .child(text(move || format!("Lookups: {}", lookups.get())))
+        .child(text(move || format!("Undos: {}", undos.get())))
+        .child(text(move || {
+            let returned: Vec<String> = returned.get().iter().map(i64::to_string).collect();
+            if returned.is_empty() {
+                "Returned: none".to_owned()
+            } else {
+                format!("Returned: {}", returned.join("+"))
+            }
+        }))
+        .child(ui::notification_layer(store.notifications(), None))
+}
+
+fn start(storage: Option<Arc<dyn StorageBackend>>) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
+        ..EngineConfig::new(Root::of::<Probe>().translations(crate::i18n::translations()))
+    };
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.storage = storage;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Reminders: 2").unwrap();
+    app
+}
+
+fn tell(app: &mut Headless, name: &str) {
+    app.send_host_event(name, nsh_core::JsonValue::Null)
+        .unwrap();
+}
+
+fn engine(app: &mut Headless, what: &str) {
+    app.send_host_event("engine", serde_json::json!(what))
+        .unwrap();
+}
+
+#[test]
+fn a_body_still_loads_when_another_account_is_removed() {
+    let mut app = start(None);
+    tell(&mut app, "read");
+    app.wait_for("Body: loading").unwrap();
+    engine(&mut app, "removes the other account");
+    app.wait_for("Reminders: 1").unwrap();
+    assert!(app.shows("Body: loading"));
+    engine(&mut app, "answers");
+    app.wait_for("Body: loaded").unwrap();
+}
+
+#[test]
+fn fired_reminders_go_with_their_account_and_their_message() {
+    let mut app = start(None);
+    engine(&mut app, "removes the other account");
+    app.wait_for("Reminders: 1").unwrap();
+    engine(&mut app, "removes the message");
+    app.wait_for("Reminders: 0").unwrap();
+}
+
+#[test]
+fn a_photo_stays_until_the_changed_contacts_answer() {
+    let mut app = start(None);
+    app.wait_for("Photo: shown").unwrap();
+    engine(&mut app, "changes the contacts");
+    app.wait_for("Lookups: 1").unwrap();
+    assert!(app.shows("Photo: shown"));
+    // No site hears of a sender who has a photo.
+    assert!(app.shows("Icons: 0"));
+    engine(&mut app, "answers");
+    app.wait_for("Photo: none").unwrap();
+    app.wait_for("Icons: 1").unwrap();
+}
+
+#[test]
+fn an_undo_waits_for_the_running_move_and_then_says_it_is_done() {
+    let mut app = start(None);
+    engine(&mut app, "moves the message");
+    tell(&mut app, "undo");
+    app.wait_for(WAITING).unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows("Undos: 1"));
+    engine(&mut app, "has moved the message");
+    app.wait_for("Mail change undone").unwrap();
+    assert!(app.shows("Undos: 2"));
+}
+
+#[test]
+fn an_undo_of_a_message_no_listed_change_names_ends() {
+    let mut app = start(None);
+    engine(&mut app, "holds the message without a word");
+    tell(&mut app, "undo");
+    app.wait_for(WAITING).unwrap();
+    app.run_for(LONG).unwrap();
+    app.wait_for(NOT_UNDONE).unwrap();
+    // The first try and six more.
+    assert!(app.shows("Undos: 7"));
+    app.run_for(LONG).unwrap();
+    assert!(app.shows("Undos: 7"));
+}
+
+#[test]
+fn a_move_that_failed_keeps_no_other_message_from_returning() {
+    let mut app = start(None);
+    engine(&mut app, "moves both messages");
+    tell(&mut app, "undo both");
+    app.wait_for(WAITING).unwrap();
+    engine(&mut app, "loses the second move");
+    app.run_for(LONG).unwrap();
+    assert!(app.shows("Returned: none"));
+    engine(&mut app, "has moved the message");
+    app.wait_for("Returned: 42").unwrap();
+    // Why the change failed was told first, and stays until it is dismissed.
+    app.wait_for("Couldn’t sync a mail change").unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for(NOT_UNDONE).unwrap();
+}
+
+/// Device storage that is full.
+struct Full;
+
+impl StorageBackend for Full {
+    fn load(&self) -> Result<BTreeMap<String, String>, String> {
+        Ok(BTreeMap::new())
+    }
+
+    fn write(&self, _: StorageChange) -> Result<(), String> {
+        Err("full".to_owned())
+    }
+}
+
+#[test]
+fn favorites_that_cannot_be_saved_are_reported_once() {
+    let mut app = start(Some(Arc::new(Full)));
+    assert!(!app.shows(NOT_SAVED));
+    tell(&mut app, "favorite");
+    app.wait_for(NOT_SAVED).unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone(DISMISS, LONG).unwrap();
+    tell(&mut app, "favorite");
+    app.settle();
+    assert!(!app.shows(NOT_SAVED));
+}

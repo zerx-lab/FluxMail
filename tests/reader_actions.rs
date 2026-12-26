@@ -17,7 +17,7 @@ use nsh_core::{
     platform::{Idiom, Os},
     prelude::px,
 };
-use nsh_engine::{Clock, EngineConfig};
+use nsh_engine::{CacheLocation, CacheOptions, Clock, EngineConfig};
 use nsh_testing::Headless;
 use tempfile::tempdir;
 
@@ -53,6 +53,7 @@ fn android(data_dir: &Path, width: f32, height: f32) -> Headless {
         ..EngineConfig::new(nsh_app_fluxmail::test_root())
     };
     config.data_dir = Some(data_dir.to_owned());
+    config.cache = CacheOptions::at(CacheLocation::Dir(data_dir.join("cache")));
     config.environment.os = Os::Android;
     Headless::start(config).unwrap()
 }
@@ -167,7 +168,7 @@ fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     let dir = tempdir().unwrap();
     seed_files(dir.path());
     let mut app = android(dir.path(), 390.0, 844.0);
-    app.on_pick_paths(Vec::new()).unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
     app.wait_for(FILES).unwrap();
     app.press(FILES).unwrap();
     app.wait_for(PREVIEW).unwrap();
@@ -178,8 +179,13 @@ fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     app.wait_for(OPEN).unwrap();
     assert_eq!(app.screen().count(SAVE_AS).unwrap(), 0);
     app.press(OPEN).unwrap();
-    app.wait_until("the file handed to another app", GONE, |screen| {
-        matches!(screen.file_requests(), [FileRequest::OpenPath(_)])
+    // The system's temporary folder is closed to apps before Android 13.
+    let cache = dir.path().join("cache");
+    app.wait_until("the file in the app's cache", GONE, |screen| {
+        matches!(
+            screen.file_requests(),
+            [FileRequest::OpenPath(path)] if Path::new(path).starts_with(&cache)
+        )
     })
     .unwrap();
     app.press(CLOSE).unwrap();
@@ -380,6 +386,7 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     const LEFT: &str = "role:button[Scroll message left]";
     const RIGHT: &str = "role:button[Scroll message right]";
     const DRAFT: &str = "label:Quick reply…";
+    const PLAIN: &str = "id:pane-reader >> text:/Visible at sunset/";
     let dir = tempdir().unwrap();
     seed(
         dir.path(),
@@ -478,25 +485,74 @@ fn wide_html_scrolls_independently_and_refits_without_losing_the_reply() {
     let next = bounds(&app, HTML);
     assert!(app.screen().enabled(RIGHT).unwrap());
     assert!(next.left() < narrow.left() && next.left() + narrow.size.width > narrow.left());
-    app.engine().control().dispatch_event(
-        web,
-        EventKind::Error,
-        EventPayload::Map(vec![
-            (
-                "code",
-                PayloadValue::Str("ERR_NSH_WEBVIEW_TERMINATED".into()),
-            ),
-            ("message", PayloadValue::Str("Process ended".into())),
-        ]),
-    );
-    app.wait_for("id:pane-reader >> text:/Visible at sunset/")
-        .unwrap();
+    let end_process = |app: &Headless| {
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Error,
+            EventPayload::Map(vec![
+                (
+                    "code",
+                    PayloadValue::Str("ERR_NSH_WEBVIEW_TERMINATED".into()),
+                ),
+                ("message", PayloadValue::Str("Process ended".into())),
+            ]),
+        );
+    };
+    // The system may take the page's process once: the HTML loads again.
+    end_process(&app);
+    app.settle();
+    assert_eq!(app.screen().id(HTML).unwrap(), web);
+    assert!(!app.screen().matches(PLAIN).unwrap());
+    // Ended again, it gives way to the plain text.
+    end_process(&app);
+    app.wait_for(PLAIN).unwrap();
     assert!(!app.screen().matches(HTML).unwrap());
     assert!(!app.screen().matches(RIGHT).unwrap());
     assert_eq!(
         app.screen().input_text(DRAFT).unwrap(),
         Some("Meet at the observatory")
     );
+}
+
+#[test]
+fn reply_all_shows_when_a_list_is_the_only_recipient() {
+    const REPLY: &str = "role:button[Reply…]";
+    const REPLY_ALL: &str = "role:button[Reply all…]";
+    let person = |address: &str| Correspondent {
+        name: None,
+        address: address.to_owned(),
+    };
+    let dir = tempdir().unwrap();
+    let text = |body: &str| format!("Content-Type: text/plain\r\n\r\n{body}");
+    seed(
+        dir.path(),
+        false,
+        vec![
+            NewMessage {
+                to: vec![person("team@example.org")],
+                ..message(2, "Team plan", &text("For the whole team."))
+            },
+            NewMessage {
+                to: vec![person(EDITOR_ADDRESS)],
+                ..message(1, "Own note", &text("Only for Ada."))
+            },
+        ],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for("For the whole team.").unwrap();
+    app.wait_for(REPLY_ALL).unwrap();
+    app.press("id:pane-mailbox >> text:Own note").unwrap();
+    app.wait_for("id:pane-reader >> role:header[Own note]")
+        .unwrap();
+    app.wait_for_gone(REPLY_ALL, GONE).unwrap();
+    app.wait_for(REPLY).unwrap();
+    drop(app);
+
+    let mut app = android(dir.path(), 390.0, 844.0);
+    app.wait_for("Team plan").unwrap();
+    app.press("Team plan").unwrap();
+    app.wait_for("For the whole team.").unwrap();
+    app.wait_for(REPLY_ALL).unwrap();
 }
 
 #[test]
@@ -736,4 +792,150 @@ fn opening_a_cancellation_updates_the_previously_read_invitation() {
     app.wait_for("Original invitation details").unwrap();
     app.wait_for("Meeting cancelled").unwrap();
     assert!(!app.screen().matches("role:button[Accept]").unwrap());
+}
+
+#[test]
+fn zooming_the_body_keeps_its_focal_point_and_offers_the_way_back() {
+    use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
+
+    const HTML: &str = "id:reader-html";
+    const MORE: &str = "role:button[More reading options]";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(
+            1,
+            "Sky chart",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n<table width=\"800\"><tr><td>Visible at sunset.</td></tr></table>",
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    let web = app.screen().id(HTML).unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::Load, EventPayload::None);
+    let layout = |app: &mut Headless, height: u32, zoom: &str| {
+        let data = format!(
+            r#"{{"type":"layout","width":0,"height":{height},"complete":true,"zoom":{zoom}}}"#
+        );
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))]),
+        );
+        app.settle();
+    };
+    let top = |app: &Headless| app.screen().layout(HTML).unwrap().unwrap().bounds.origin.y;
+    // A step right after another waits for it to land.
+    let wait_posted = |app: &mut Headless, word: &str| {
+        app.wait_until("a zoom step sent to the page", GONE, |screen| {
+            screen.commands().iter().any(|(node, command)| {
+                *node == web
+                    && matches!(command, Command::PostMessage(value) if value.starts_with(word))
+            })
+        })
+        .unwrap();
+    };
+
+    layout(
+        &mut app,
+        2000,
+        r#"{"scale":0.75,"fitted":true,"gesture":0,"x":0,"y":0}"#,
+    );
+    let start = top(&app);
+    app.press(MORE).unwrap();
+    app.wait_for("Actual size").unwrap();
+    app.press("Actual size").unwrap();
+    wait_posted(&mut app, "actual ");
+
+    // One zoom reports how far its focal point moved in all, not per frame.
+    layout(
+        &mut app,
+        2300,
+        r#"{"scale":0.86,"fitted":false,"gesture":1,"x":0,"y":60}"#,
+    );
+    assert_eq!(top(&app), start - px(60.0));
+    layout(
+        &mut app,
+        2667,
+        r#"{"scale":1,"fitted":false,"gesture":1,"x":0,"y":130}"#,
+    );
+    assert_eq!(top(&app), start - px(130.0));
+    // The next one starts from where that left the message.
+    layout(
+        &mut app,
+        2000,
+        r#"{"scale":0.75,"fitted":false,"gesture":2,"x":0,"y":-50}"#,
+    );
+    assert_eq!(top(&app), start - px(80.0));
+
+    // Loaded again while enlarged, the page takes its fitted height back
+    // before its images are there, and the reader stays at the same part.
+    layout(
+        &mut app,
+        4000,
+        r#"{"scale":1.5,"fitted":false,"gesture":3,"x":0,"y":1000}"#,
+    );
+    let above = |app: &Headless| {
+        let pane = app.screen().layout("id:reader-scroll").unwrap().unwrap();
+        pane.bounds.origin.y - top(app)
+    };
+    let part = above(&app).0 / 4000.0;
+    assert!(part > 0.1);
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::LoadStart, EventPayload::None);
+    app.settle();
+    let height = app
+        .screen()
+        .layout(HTML)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .size
+        .height;
+    assert_eq!(height, px(2000.0));
+    assert!((above(&app).0 / 2000.0 - part).abs() < 0.01);
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::Load, EventPayload::None);
+    let kept = top(&app);
+    layout(
+        &mut app,
+        2000,
+        r#"{"scale":0.75,"fitted":true,"gesture":0,"x":0,"y":0}"#,
+    );
+    // A page that opens shrunk has not zoomed: nothing scrolls.
+    assert_eq!(top(&app), kept);
+    layout(
+        &mut app,
+        2667,
+        r#"{"scale":1,"fitted":false,"gesture":1,"x":0,"y":0}"#,
+    );
+
+    app.press(MORE).unwrap();
+    app.wait_for("Fit width").unwrap();
+    assert!(!app.screen().matches("Actual size").unwrap());
+    app.press("Fit width").unwrap();
+    wait_posted(&mut app, "fit ");
+
+    // Wider than the pane it gets paging buttons above it, whose row must
+    // not push away what the zoom is around.
+    let before = top(&app);
+    let data = r#"{"type":"layout","width":2400,"height":8000,"complete":true,"zoom":{"scale":3,"fitted":false,"gesture":2,"x":200,"y":300}}"#;
+    app.engine().control().dispatch_event(
+        web,
+        EventKind::Message,
+        EventPayload::Map(vec![("data", PayloadValue::Str(data.into()))]),
+    );
+    app.settle();
+    assert!(app.screen().matches("id:reader-pager").unwrap());
+    assert_eq!(top(&app), before - px(300.0));
+    let bounds = |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert_eq!(
+        bounds("id:reader-html-viewport").origin.x - bounds(HTML).origin.x,
+        px(200.0)
+    );
 }

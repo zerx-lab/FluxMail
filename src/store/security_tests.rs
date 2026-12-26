@@ -123,7 +123,7 @@ impl Backend for Scripted {
     }
 }
 
-pub(super) fn setup_message() -> MessageSummary {
+pub(crate) fn setup_message() -> MessageSummary {
     MessageSummary {
         id: MessageId::new(7),
         tags: Vec::new(),
@@ -141,6 +141,7 @@ pub(super) fn setup_message() -> MessageSummary {
         has_attachments: None,
         preview: None,
         snoozed_until: None,
+        returned_at: None,
         pinned: false,
         set_aside: false,
         muted: false,

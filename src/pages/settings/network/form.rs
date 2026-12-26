@@ -180,6 +180,7 @@ impl ProxyDraft {
             )
             .child(ui::field_row(
                 ui::text_field("network.proxy.host", self.host)
+                    .code()
                     .placeholder("network.proxy.host_example")
                     .disabled(busy)
                     .on_submit(submit),
@@ -189,6 +190,7 @@ impl ProxyDraft {
             ))
             .child(
                 ui::text_field("network.proxy.username", self.username)
+                    .code()
                     .optional()
                     .disabled(busy)
                     .on_submit(submit),

@@ -4,23 +4,24 @@
 
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 
-use fluxmail_engine::{CertificateFetcher, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{CertificateFetcher, HttpAnswer, RemoteError, RemoteErrorKind};
 use fluxmail_mailauth::Dns;
 use fluxmail_net::{
     Network,
     http::{DirectResolver, restricted_agent, restricted_agent_with_resolver},
 };
 use ureq::{
-    Agent, Error,
+    Agent, Error, ResponseExt,
     http::{Uri, uri::Scheme},
 };
 
 use super::unsubscribe::{is_local_name, is_public_ip, resolve_direct};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// CAs often redirect a distribution point to a mirror; each hop is dialed
-/// through the same address check as the first.
-const MAX_REDIRECTS: u32 = 3;
+/// CAs often redirect a distribution point to a mirror, and a company's home
+/// page may be four hops away; each hop is dialed through the same address
+/// check as the first.
+const MAX_REDIRECTS: u32 = 5;
 /// Large CAs' revocation lists run to megabytes; an issuer certificate or an
 /// OCSP response is kilobytes.
 const MAX_BODY: u64 = 8 * 1024 * 1024;
@@ -62,7 +63,7 @@ enum Request<'a> {
 }
 
 impl CertificateFetcher for HttpCertificates {
-    fn get(&self, url: &str) -> Result<Vec<u8>, RemoteError> {
+    fn fetch(&self, url: &str) -> Result<HttpAnswer, RemoteError> {
         fetch(
             &self.network,
             public_endpoint(url)?,
@@ -81,7 +82,8 @@ impl CertificateFetcher for HttpCertificates {
             Arc::new(is_public_ip),
             Some(Arc::clone(&self.resolver)),
             MAX_BODY,
-        )
+        )?
+        .into_body()
     }
 }
 
@@ -92,8 +94,9 @@ fn fetch(
     allow: Arc<fluxmail_net::Allow>,
     resolver: Option<Arc<DirectResolver>>,
     limit: u64,
-) -> Result<Vec<u8>, RemoteError> {
+) -> Result<HttpAnswer, RemoteError> {
     let config = Agent::config_builder()
+        .http_status_as_error(false)
         .max_redirects(MAX_REDIRECTS)
         .timeout_global(Some(REQUEST_TIMEOUT));
     // A new agent per request cannot carry cookies from another one, even if
@@ -110,12 +113,22 @@ fn fetch(
             .send(*body),
     }
     .map_err(failed)?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(failed)
+    let status = response.status();
+    let body = if status.is_client_error() || status.is_server_error() {
+        Vec::new()
+    } else {
+        response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(failed)?
+    };
+    Ok(HttpAnswer {
+        url: response.get_uri().to_string(),
+        status: status.as_u16(),
+        body,
+    })
 }
 
 /// The URL as a destination a certificate may point to: HTTP or HTTPS, no
@@ -157,10 +170,6 @@ fn unsafe_endpoint() -> RemoteError {
 fn failed(error: Error) -> RemoteError {
     match error {
         Error::Io(error) if error.kind() == ErrorKind::PermissionDenied => unsafe_endpoint(),
-        Error::StatusCode(status) => RemoteError::new(
-            RemoteErrorKind::Protocol,
-            format!("the server answered HTTP {status}"),
-        ),
         Error::BodyExceedsLimit(_) => RemoteError::new(
             RemoteErrorKind::Protocol,
             "the server's answer is larger than certificates and revocation lists are",
@@ -219,10 +228,11 @@ mod tests {
         }
     }
 
-    /// Serves one request on loopback and reports what it read.
+    /// Serves one request on loopback and reports what it read. `status` may
+    /// carry headers after it.
     fn serve_once(
         listener: TcpListener,
-        status: &'static str,
+        status: impl std::fmt::Display + Send + 'static,
         answer: Vec<u8>,
     ) -> thread::JoinHandle<Seen> {
         thread::spawn(move || {
@@ -303,18 +313,24 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = serve_once(listener, "200 OK", vec![1, 2, 3]);
-        let body = fetch(
+        let url = format!("http://localhost:{port}/ca/issuer.cer");
+        let answer = fetch(
             &Network::new(),
-            format!("http://localhost:{port}/ca/issuer.cer")
-                .parse()
-                .unwrap(),
+            url.parse().unwrap(),
             &Request::Get,
             loopback(),
             None,
             1024,
         )
         .unwrap();
-        assert_eq!(body, [1, 2, 3]);
+        assert_eq!(
+            answer,
+            HttpAnswer {
+                url,
+                status: 200,
+                body: vec![1, 2, 3],
+            }
+        );
         let (line, headers, _) = server.join().unwrap();
         assert_eq!(line, "GET /ca/issuer.cer HTTP/1.1");
         assert!(!headers.iter().any(|(name, _)| matches!(
@@ -339,6 +355,8 @@ mod tests {
             None,
             1024,
         )
+        .unwrap()
+        .into_body()
         .unwrap();
         assert_eq!(body, b"answer");
         let (line, headers, sent) = server.join().unwrap();
@@ -348,6 +366,45 @@ mod tests {
             "application/ocsp-request".to_owned()
         )));
         assert_eq!(sent, [0x30, 0x00]);
+    }
+
+    #[test]
+    fn an_answer_names_where_its_redirects_led() {
+        let landed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!(
+            "http://localhost:{}/cn/?from=apex",
+            landed.local_addr().unwrap().port()
+        );
+        let asked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = asked.local_addr().unwrap().port();
+        let servers = [
+            serve_once(
+                asked,
+                format!("301 Moved Permanently\r\nLocation: {url}"),
+                Vec::new(),
+            ),
+            serve_once(landed, "200 OK", b"page".to_vec()),
+        ];
+        let answer = fetch(
+            &Network::new(),
+            format!("http://localhost:{port}/").parse().unwrap(),
+            &Request::Get,
+            loopback(),
+            None,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            HttpAnswer {
+                url,
+                status: 200,
+                body: b"page".to_vec(),
+            }
+        );
+        for server in servers {
+            server.join().unwrap();
+        }
     }
 
     #[test]
@@ -369,8 +426,8 @@ mod tests {
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = serve_once(listener, "404 Not Found", Vec::new());
-        let error = fetch(
+        let server = serve_once(listener, "404 Not Found", b"no such list".to_vec());
+        let answer = fetch(
             &Network::new(),
             format!("http://localhost:{port}/gone.crl").parse().unwrap(),
             &Request::Get,
@@ -378,7 +435,9 @@ mod tests {
             None,
             1024,
         )
-        .unwrap_err();
+        .unwrap();
+        assert_eq!((answer.status, answer.body.as_slice()), (404, &b""[..]));
+        let error = answer.into_body().unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
         assert!(error.message.contains("404"), "{error}");
         server.join().unwrap();

@@ -10,7 +10,7 @@ use super::{
     motion::settle,
     tokens::{
         DISABLED_OPACITY, RING_WIDTH, SWITCH_HEIGHT, SWITCH_INSET, SWITCH_WIDTH, THUMB_SIZE,
-        control_height,
+        TRACK_OPACITY, control_height,
     },
 };
 use crate::i18n::tr;
@@ -98,7 +98,7 @@ fn frame(
                 .p(SWITCH_INSET)
                 .flex_shrink(0.0)
                 .rounded_full()
-                .bg(move || theme().muted_foreground.opacity(0.35))
+                .bg(move || theme().muted_foreground.opacity(TRACK_OPACITY))
                 .checked(|s| s.bg(move || theme().primary));
             settle(track, reduced)
         })

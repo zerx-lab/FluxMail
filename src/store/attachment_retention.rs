@@ -84,8 +84,10 @@ impl RetentionTask {
         self.phase.get()
     }
 
+    /// Whether the batch has the list. One told to stop has not: the file on
+    /// its way settles, or is given up, behind it.
     pub(crate) fn busy(self) -> bool {
-        !matches!(self.phase(), Phase::Idle | Phase::Finished)
+        matches!(self.phase(), Phase::Running | Phase::Error(_))
     }
 
     pub(crate) fn keeping(self) -> bool {

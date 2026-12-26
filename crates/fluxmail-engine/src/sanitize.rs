@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ammonia::Builder;
+use cssparser::{ParseError, Parser, SourcePosition, Token};
 /// What a blocked image becomes: an image of one transparent pixel, so the
 /// page loads nothing.
 pub(crate) use fluxmail_proto::BLOCKED_IMAGE_SRC as PLACEHOLDER;
@@ -35,11 +36,38 @@ pub(crate) enum Remote {
     Strip,
 }
 
-/// Safe HTML, and how many remote resources were left out of it.
+/// Safe HTML, and what was found of remote resources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Clean {
     pub html: String,
+    /// How many were left out until the person allows them.
     pub blocked: u32,
+    /// How many of all found load once the person allows them.
+    pub loadable: u32,
+    /// How many of all found never load: unencrypted ones, style sheets and
+    /// what style sheets name.
+    pub unloadable: u32,
+}
+
+/// The remote resources found while cleaning, whether kept or left out.
+#[derive(Default)]
+struct Found {
+    loadable: AtomicU32,
+    unloadable: AtomicU32,
+}
+
+impl Found {
+    /// Counts what `target` names on `surface`, when it is remote.
+    fn see(&self, surface: Surface, target: Target) {
+        let count = match target {
+            Target::Inline | Target::Other => return,
+            Target::RemoteHttps if !matches!(surface, Surface::Stylesheet) => &self.loadable,
+            Target::RemoteHttps | Target::RemoteInsecure | Target::UnsupportedRemote => {
+                &self.unloadable
+            }
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// `html` made safe, with remote resources handled as `remote` says.
@@ -48,8 +76,8 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
     // CSS function or URL scheme after the resource check.
     let html = strip_dangerous_invisible(html);
     let html = html.as_ref();
-    let counter = Arc::new(AtomicU32::new(0));
-    let seen = Arc::clone(&counter);
+    let found = Arc::new(Found::default());
+    let seen = Arc::clone(&found);
     let mut builder = Builder::default();
     builder
         .add_tags(["font", "section", "main", "center"])
@@ -111,7 +139,7 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
     let combined = if remote == Remote::Strip {
         cleaned_body
     } else {
-        let presentation = css::presentation(html, remote, &counter);
+        let presentation = css::presentation(html, remote, &found);
         if presentation.html.is_none() && presentation.body.is_none() && presentation.css.is_empty()
         {
             cleaned_body
@@ -137,13 +165,20 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
         Cow::Borrowed(_) => combined,
         Cow::Owned(safe) => safe,
     };
-    let mut blocked = counter.load(Ordering::Relaxed);
-    if remote == Remote::Block {
-        blocked = blocked.saturating_add(remote_link_stylesheets(html));
-    }
+    let loadable = found.loadable.load(Ordering::Relaxed);
+    let unloadable = found
+        .unloadable
+        .load(Ordering::Relaxed)
+        .saturating_add(remote_link_stylesheets(html));
     Clean {
         html: safe,
-        blocked,
+        blocked: if remote == Remote::Block {
+            loadable.saturating_add(unloadable)
+        } else {
+            0
+        },
+        loadable,
+        unloadable,
     }
 }
 
@@ -294,33 +329,25 @@ enum Surface {
 enum ResourceAction {
     Keep,
     Placeholder,
-    CountedPlaceholder,
-    CountedDrop,
     Drop,
 }
 
 /// Shared decision for resource-bearing values before they reach the renderer.
 /// Style sheets cannot request remote images, even with consent.
 fn resource_action(surface: Surface, target: Target, remote: Remote) -> ResourceAction {
-    use ResourceAction::{CountedDrop, CountedPlaceholder, Drop, Keep, Placeholder};
+    use ResourceAction::{Drop, Keep, Placeholder};
 
     match target {
         Target::Inline => Keep,
-        Target::Other => Drop,
-        Target::UnsupportedRemote => match remote {
-            Remote::Block => CountedDrop,
-            Remote::Allow | Remote::Strip => Drop,
-        },
+        Target::Other | Target::UnsupportedRemote => Drop,
         Target::RemoteHttps | Target::RemoteInsecure => {
             let https = matches!(target, Target::RemoteHttps);
             if !matches!(surface, Surface::Stylesheet) && load_image(https, remote) {
                 Keep
             } else {
                 match (surface, remote) {
-                    (Surface::Image, Remote::Block) => CountedPlaceholder,
-                    (Surface::Image, Remote::Allow) => Placeholder,
-                    (_, Remote::Block) => CountedDrop,
-                    (_, Remote::Allow | Remote::Strip) => Drop,
+                    (Surface::Image, Remote::Block | Remote::Allow) => Placeholder,
+                    _ => Drop,
                 }
             }
         }
@@ -380,7 +407,7 @@ fn attribute<'u>(
     name: &str,
     value: &'u str,
     remote: Remote,
-    blocked: &AtomicU32,
+    found: &Found,
 ) -> Option<Cow<'u, str>> {
     // Ammonia has resolved HTML entities before calling this filter.
     let value = strip_dangerous_invisible(value);
@@ -401,7 +428,7 @@ fn attribute<'u>(
                 || url.starts_with('#');
             return link.then_some(value);
         }
-        (_, "style") => return style(value, remote, blocked),
+        (_, "style") => return style(value, remote, found),
         (_, "id") => {
             let trimmed = value.trim();
             let collides = trimmed
@@ -411,19 +438,12 @@ fn attribute<'u>(
         }
         _ => return Some(value),
     };
-    let action = resource_action(surface, target(&value), remote);
-    if matches!(
-        action,
-        ResourceAction::CountedDrop | ResourceAction::CountedPlaceholder
-    ) {
-        blocked.fetch_add(1, Ordering::Relaxed);
-    }
-    match action {
+    let target = target(&value);
+    found.see(surface, target);
+    match resource_action(surface, target, remote) {
         ResourceAction::Keep => Some(value),
-        ResourceAction::Placeholder | ResourceAction::CountedPlaceholder => {
-            Some(Cow::Borrowed(PLACEHOLDER))
-        }
-        ResourceAction::Drop | ResourceAction::CountedDrop => None,
+        ResourceAction::Placeholder => Some(Cow::Borrowed(PLACEHOLDER)),
+        ResourceAction::Drop => None,
     }
 }
 
@@ -442,55 +462,50 @@ const LOADING_FUNCTIONS: [&str; 8] = [
 
 /// A `style` attribute without the declarations that load remote content
 /// or cannot be read with certainty (CSS escapes can spell anything).
-fn style<'u>(value: Cow<'u, str>, remote: Remote, blocked: &AtomicU32) -> Option<Cow<'u, str>> {
+fn style<'u>(value: Cow<'u, str>, remote: Remote, found: &Found) -> Option<Cow<'u, str>> {
     let mut kept = Vec::new();
-    let mut changed = false;
     for declaration in declarations(&value) {
-        if declaration.trim().is_empty() {
-            changed = true;
+        // A property the allowlist drops loads nothing, as in a style sheet.
+        let surface = if declaration.split_once(':').is_some_and(|(key, _)| {
+            let key = key.trim();
+            STYLE_PROPERTIES
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key))
+        }) {
+            Surface::StyleAttribute
+        } else {
+            Surface::Stylesheet
+        };
+        if !keep_declaration(&declaration, surface, remote, found) {
             continue;
         }
-        if keep_declaration(declaration, Surface::StyleAttribute, remote, blocked) {
-            // CSS property names are ASCII case-insensitive, but Ammonia's
-            // allowlist is case-sensitive. Values (notably URLs) are not.
-            let decl = declaration.trim();
-            if let Some((key, val)) = decl.split_once(':')
-                && key.bytes().any(|c| c.is_ascii_uppercase())
-            {
-                changed = true;
-                kept.push(Cow::Owned(format!("{}:{val}", key.to_ascii_lowercase())));
-            } else {
-                kept.push(Cow::Borrowed(decl));
+        // CSS property names are ASCII case-insensitive, but Ammonia's
+        // allowlist is case-sensitive. Values (notably URLs) are not.
+        kept.push(match declaration.split_once(':') {
+            Some((key, val)) if key.bytes().any(|c| c.is_ascii_uppercase()) => {
+                format!("{}:{val}", key.to_ascii_lowercase())
             }
-        } else {
-            changed = true;
-        }
+            _ => declaration,
+        });
     }
     if kept.is_empty() {
         return None;
     }
-    if changed {
-        Some(Cow::Owned(kept.join(";")))
-    } else {
+    let kept = kept.join(";");
+    if kept == value {
         Some(value)
+    } else {
+        Some(Cow::Owned(kept))
     }
 }
 
-fn keep_declaration(
-    declaration: &str,
-    surface: Surface,
-    remote: Remote,
-    blocked: &AtomicU32,
-) -> bool {
+fn keep_declaration(declaration: &str, surface: Surface, remote: Remote, found: &Found) -> bool {
     let target = declaration_target(declaration);
-    match resource_action(surface, target, remote) {
-        ResourceAction::Keep => true,
-        ResourceAction::CountedDrop | ResourceAction::CountedPlaceholder => {
-            blocked.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-        ResourceAction::Drop | ResourceAction::Placeholder => false,
-    }
+    found.see(surface, target);
+    matches!(
+        resource_action(surface, target, remote),
+        ResourceAction::Keep
+    )
 }
 
 fn declaration_target(declaration: &str) -> Target {
@@ -516,15 +531,17 @@ fn declaration_target(declaration: &str) -> Target {
     while let Some(at) = rest.find("url(") {
         let after = rest.get(at + "url(".len()..).unwrap_or_default();
         let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let url = match after.chars().next() {
-            Some(quote @ ('"' | '\'')) => after
-                .get(1..)
-                .unwrap_or_default()
-                .split(quote)
-                .next()
-                .unwrap_or_default(),
-            _ => after.split(')').next().unwrap_or_default(),
+        let (url, end) = match after.chars().next() {
+            Some(quote @ ('"' | '\'')) => (after.get(1..).unwrap_or_default(), quote),
+            _ => (after, ')'),
         };
+        // The start of a URL says what it points at. Reading to its end would
+        // take quadratic time when it holds `url(` again, and going on from
+        // there could pass over a URL an engine loads: this `url(` may itself
+        // be text in a string.
+        let url = url.trim_start_matches(|c: char| c <= ' ');
+        let head = url.get(..url.floor_char_boundary(64)).unwrap_or(url);
+        let url = head.split(end).next().unwrap_or_default();
         combined = merge_css_targets(combined, target(url));
         if matches!(combined, Target::Other) {
             break;
@@ -534,31 +551,144 @@ fn declaration_target(declaration: &str) -> Target {
     combined
 }
 
-/// The declarations of a `style` attribute: split at the semicolons that
-/// are neither in a string nor in parentheses (`url(data:image/png;base64,
-/// ...)`).
-fn declarations(style: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    let mut depth = 0u32;
-    let mut quote: Option<char> = None;
-    let mut ends = Vec::new();
-    for (at, ch) in style.char_indices() {
-        match (quote, ch) {
-            (Some(open), _) if ch == open => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '(') => depth = depth.saturating_add(1),
-            (None, ')') => depth = depth.saturating_sub(1),
-            (None, ';') if depth == 0 => ends.push(at),
-            _ => {}
+/// The declarations of a `style` attribute or a rule's block, split where an
+/// engine splits them, without those it would discard for a broken string,
+/// address or bracket. Each stands on its own: nothing in it is left open, so
+/// none can hide another from the checks that follow.
+///
+/// Lengths that follow the viewport (`100vh`) drop their declaration. The
+/// reader makes its web view as large as the message, so such a length would
+/// grow with every layout it causes. A width becomes the same share of its
+/// container instead: mail made for phones sets `100vw`.
+fn declarations(style: &str) -> Vec<String> {
+    let mut input = Parser::new(style);
+    let mut found = Vec::new();
+    let mut declaration = String::new();
+    let mut across = None;
+    let mut sound = true;
+    loop {
+        let start = input.position();
+        let token = input.next_including_whitespace_and_comments().cloned();
+        if matches!(token, Ok(Token::Semicolon) | Err(_)) {
+            let piece = std::mem::take(&mut declaration);
+            if sound && !piece.trim().is_empty() {
+                found.push(piece.trim().to_owned());
+            }
+            if token.is_err() {
+                return found;
+            }
+            across = None;
+            sound = true;
+            continue;
         }
+        let Ok(token) = token else { continue };
+        if across.is_none()
+            && let Token::Ident(property) = &token
+        {
+            across = Some(
+                ["width", "min-width", "max-width"]
+                    .iter()
+                    .any(|width| property.eq_ignore_ascii_case(width)),
+            );
+        }
+        let whole = copy_token(
+            &mut input,
+            start,
+            &token,
+            across == Some(true),
+            0,
+            &mut declaration,
+        );
+        sound &= whole.is_some();
     }
-    ends.push(style.len());
-    ends.into_iter().filter_map(move |end| {
-        let piece = style.get(start..end);
-        start = end.saturating_add(1);
-        piece
-    })
+}
+
+/// Copies `token`, with what it encloses, closing what the text ends inside
+/// of. `None` when an engine discards the declaration, or it follows the
+/// viewport.
+fn copy_token<'i>(
+    input: &mut Parser<'i>,
+    start: SourcePosition,
+    token: &Token<'i>,
+    across: bool,
+    depth: u8,
+    out: &mut String,
+) -> Option<()> {
+    const MAX_DEPTH: u8 = 32;
+    let text = input.slice_from(start);
+    let close = match token {
+        Token::Comment(_) => {
+            out.push(' ');
+            return Some(());
+        }
+        Token::Dimension { unit, .. } => {
+            let unit = unit.to_ascii_lowercase();
+            let plain = match unit.strip_prefix(['s', 'l', 'd']) {
+                Some(plain) if plain.starts_with('v') => plain,
+                _ => unit.as_str(),
+            };
+            match plain {
+                "vw" if across => {
+                    // An escaped unit is longer than its name, and refused
+                    // later for its backslash.
+                    out.push_str(text.get(..text.len().checked_sub(unit.len())?)?);
+                    out.push('%');
+                }
+                "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" => return None,
+                _ => out.push_str(text),
+            }
+            return Some(());
+        }
+        Token::QuotedString(_) => {
+            out.push_str(text);
+            let quote = text.chars().next()?;
+            if text.len() < 2 || !text.ends_with(quote) {
+                out.push(quote);
+            }
+            return Some(());
+        }
+        Token::UnquotedUrl(_) => {
+            out.push_str(text);
+            if !text.ends_with(')') {
+                out.push(')');
+            }
+            return Some(());
+        }
+        Token::BadString(_)
+        | Token::BadUrl(_)
+        | Token::CloseParenthesis
+        | Token::CloseSquareBracket
+        | Token::CloseCurlyBracket
+        | Token::CurlyBracketBlock
+        | Token::CDO
+        | Token::CDC => return None,
+        Token::Function(_) | Token::ParenthesisBlock => ')',
+        Token::SquareBracketBlock => ']',
+        _ => {
+            out.push_str(text);
+            return Some(());
+        }
+    };
+    if depth == MAX_DEPTH {
+        return None;
+    }
+    out.push_str(text);
+    let whole = input
+        .parse_nested_block(|input| {
+            let mut whole = Some(());
+            loop {
+                let start = input.position();
+                let Ok(token) = input.next_including_whitespace_and_comments().cloned() else {
+                    return Ok::<_, ParseError<()>>(whole);
+                };
+                let copied = copy_token(input, start, &token, across, depth + 1, out);
+                whole = whole.and(copied);
+            }
+        })
+        .ok()
+        .flatten();
+    out.push(close);
+    whole
 }
 
 /// How many `<link rel="stylesheet">` tags on remote servers the HTML asks
@@ -783,6 +913,28 @@ mod tests {
         );
     }
 
+    /// Quadratic scanning would take minutes: the test runner's time limit
+    /// fails it.
+    #[test]
+    fn urls_inside_a_css_url_take_linear_time_and_hide_none_after_it() {
+        let nested = format!("background:url(\"{}cid:x\")", "cid:url(".repeat(200_000));
+        assert!(matches!(declaration_target(&nested), Target::Inline));
+        let picture = format!(
+            "background:url( ' data:image/png;base64,{}')",
+            "A".repeat(9000)
+        );
+        assert!(matches!(declaration_target(&picture), Target::Inline));
+        for hidden in [
+            r#"font-family:"url(cid:x",url(https://t.example/a.png)"#,
+            r#"font-family:"url('cid:x",url(https://t.example/a.png),"'""#,
+        ] {
+            assert!(
+                matches!(declaration_target(hidden), Target::RemoteHttps),
+                "{hidden}"
+            );
+        }
+    }
+
     #[test]
     fn remote_images_become_placeholders_and_are_counted() {
         let out = block(
@@ -810,6 +962,22 @@ mod tests {
         assert!(out.html.contains("https://t.example/a.gif"));
         assert!(out.html.contains("https://t.example/b.png"));
         assert!(out.html.contains("color:red"));
+    }
+
+    #[test]
+    fn what_no_consent_can_load_is_counted_apart_with_and_without_it() {
+        let html = r#"<img src="https://t.example/a.png"><img src="http://t.example/b.png">
+<link rel="stylesheet" href="https://t.example/a.css">
+<style>@import "https://t.example/b.css"; p { background: url(https://t.example/c.png) }</style>
+<p style="background:url(https://t.example/d.png)">x</p>"#;
+        for (remote, blocked) in [(Remote::Block, 6), (Remote::Allow, 0)] {
+            let out = clean(html, remote);
+            assert_eq!(
+                (out.blocked, out.loadable, out.unloadable),
+                (blocked, 2, 4),
+                "{remote:?}"
+            );
+        }
     }
 
     #[test]
@@ -942,6 +1110,78 @@ mod tests {
             "\\",
         ] {
             assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+    }
+
+    #[test]
+    fn styles_drop_lengths_that_follow_the_viewport() {
+        let out = block(
+            r#"<style>.a{min-height:100vh;width:50%}.b{height:calc(100DVH - 10px);width:min(80vw, 600px);color:red}</style>
+<p class="a b" style="Max-Width:90VW;font-size:14px;line-height:3vw">a</p>
+<p style="background-image:url(cid:x5vh.png);padding:.5svmin 4px;margin:-2vw">b</p>
+<p style="min-height:1e2vh;font:4vw/1.4 'Helvetica 5vh';font-family:'Face 7vh';color:#5vh">c</p>"#,
+        );
+        let hidden = block(
+            "<p style=\"min-height:/*'*/100vh;color:red\">a</p>\n<p style=\"font-family:'x\n;min-height:100vh;color:blue\">b</p>\n<style>.c{font-family:'x\n;position:fixed;top:0;color:green}</style><p class=\"c\">c</p>",
+        );
+        for gone in ["vh", "position", "font-family"] {
+            assert!(!hidden.html.contains(gone), "{gone} in {}", hidden.html);
+        }
+        for kept in ["color:red", "color:blue", "color:green"] {
+            assert!(
+                hidden.html.contains(kept),
+                "{kept} missing from {}",
+                hidden.html
+            );
+        }
+        // Text that a scanner and an engine could split differently.
+        for css in [
+            "font-family:'a;font-family:\"\n;position:fixed;min-height:100vh;color:\";y:\";font-family:'b\"\n",
+            "font-family:\"a\\\";font-family:\"\n;position:fixed;min-height:100vh;color:\";y:\"",
+            "background:url(cid:x'y);position:fixed;min-height:100vh;color:')",
+        ] {
+            let out = block(&format!("<style>.a{{{css}}}</style><p class=\"a\">a</p>"));
+            for gone in ["position", "vh"] {
+                assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+            }
+        }
+        for css in [
+            "color:\\\";font-family:x/*\"z\";color:b\"}.b{font-family:\"*/;position:fixed;min-height:100vh;color:red\"",
+            "background:1.url(cid:x'y);position:fixed;min-height:100vh;color:')",
+        ] {
+            let out = block(&format!(
+                "<style>.a{{{css}}}</style><p class=\"a\" style='{}'>a</p>",
+                css.replace('\'', "&#39;")
+            ));
+            for gone in ["position", "vh"] {
+                assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+            }
+        }
+        // What the text ends inside of is closed, as engines close it.
+        assert_eq!(
+            declarations("color:red;font-family:'Arial"),
+            ["color:red", "font-family:'Arial'"]
+        );
+        assert_eq!(
+            declarations("width:calc((100VW - 1px"),
+            ["width:calc((100% - 1px))"]
+        );
+        // Neither length nor nesting costs more than one pass.
+        assert_eq!(declarations(&"-5".repeat(200_000)).len(), 1);
+        assert!(declarations(&"a(".repeat(200_000)).is_empty());
+        for gone in ["100vh", "DVH", "vw", "VW", "svmin", "1e2", "Helvetica"] {
+            assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+        for kept in [
+            "width:50%",
+            "width:min(80%, 600px)",
+            "max-width:90%",
+            "color:red",
+            "font-size:14px",
+            "cid:x5vh.png",
+            "Face 7vh",
+        ] {
+            assert!(out.html.contains(kept), "{kept} missing from {}", out.html);
         }
     }
 

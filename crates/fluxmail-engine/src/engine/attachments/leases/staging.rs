@@ -4,6 +4,7 @@
 use std::collections::hash_map::Entry;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -66,6 +67,22 @@ impl Stage {
 }
 
 impl Leases {
+    pub(in crate::engine) fn new(scratch: Option<PathBuf>) -> Self {
+        Self {
+            scratch,
+            ..Self::default()
+        }
+    }
+
+    /// A file without a name, which goes with its last handle.
+    fn unnamed(&self) -> Result<File, Error> {
+        let file = match &self.scratch {
+            Some(folder) => tempfile::tempfile_in(folder),
+            None => tempfile::tempfile(),
+        };
+        Ok(file.map_err(StorageError::backend)?)
+    }
+
     fn register(&self, stage: Stage) -> Result<String, Error> {
         let stage = Arc::new(Mutex::new(stage));
         loop {
@@ -104,7 +121,7 @@ impl Leases {
     }
 
     pub(in crate::engine) fn stage(&self, bytes: &[u8]) -> Result<String, Error> {
-        let mut file = tempfile::tempfile().map_err(StorageError::backend)?;
+        let mut file = self.unnamed()?;
         file.write_all(bytes).map_err(StorageError::backend)?;
         self.register(Stage {
             file,
@@ -114,7 +131,7 @@ impl Leases {
 
     pub(in crate::engine) fn begin_stage(&self, size: u64) -> Result<String, Error> {
         self.register(Stage {
-            file: tempfile::tempfile().map_err(StorageError::backend)?,
+            file: self.unnamed()?,
             state: State::Pending(Upload {
                 expected: size,
                 written: 0,

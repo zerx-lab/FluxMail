@@ -2,7 +2,7 @@ use fluxmail_proto::{
     Command, Event, MailView, MailboxRole, MessageFlags, MessageId, MessageScope, ThreadId,
 };
 
-use crate::engine::rig::{Rig, new_mail, server};
+use crate::engine::rig::{Rig, new_mail, server, undo};
 use crate::testing::{Fixture, seen, unseen};
 use crate::{Error, Storage};
 
@@ -240,14 +240,16 @@ fn archiving_into_all_mail_that_has_the_message_keeps_its_marks_and_so_does_undo
         assert!(archived.pinned && archived.set_aside, "{uidplus}");
         assert_eq!(view(&rig, MailView::SetAside), [archived.id]);
 
-        rig.engine
-            .execute(Command::UndoMessageMove {
+        let undone = undo(
+            &rig.engine,
+            vec![fluxmail_proto::MessageMove {
                 message: archived.id,
                 from: inbox,
                 to: all,
                 junk_keywords: None,
-            })
-            .unwrap();
+            }],
+        );
+        assert_eq!(undone, [fluxmail_proto::UndoOutcome::Undone], "{uidplus}");
         rig.sync();
         rig.sync();
         assert_eq!(rig.fx.server.uids_of("INBOX").len(), 1);
@@ -267,14 +269,16 @@ fn undoing_an_archive_the_server_has_not_heard_of_keeps_the_marks() {
             to: all,
         })
         .unwrap();
-    rig.engine
-        .execute(Command::UndoMessageMove {
+    let undone = undo(
+        &rig.engine,
+        vec![fluxmail_proto::MessageMove {
             message: id,
             from: inbox,
             to: all,
             junk_keywords: None,
-        })
-        .unwrap();
+        }],
+    );
+    assert_eq!(undone, [fluxmail_proto::UndoOutcome::Undone]);
     rig.fx.server.set_unreachable(false);
     rig.sync();
     rig.sync();

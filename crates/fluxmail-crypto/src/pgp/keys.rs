@@ -336,12 +336,17 @@ fn live_binding(subkey: &SignedPublicSubKey) -> Option<&Signature> {
         .max_by_key(|signature| signature.created())
 }
 
-fn subkey_expired(created: Timestamp, binding: &Signature, now: i64) -> bool {
+/// When a subkey made at `created` ends, by its `binding`.
+fn subkey_expiry(created: Timestamp, binding: &Signature) -> Option<i64> {
     binding
         .key_expiration_time()
         .map(|lifetime| lifetime.as_secs())
         .filter(|&lifetime| lifetime > 0)
-        .is_some_and(|lifetime| seconds(created).saturating_add(i64::from(lifetime)) <= now)
+        .map(|lifetime| seconds(created).saturating_add(i64::from(lifetime)))
+}
+
+fn subkey_expired(created: Timestamp, binding: &Signature, now: i64) -> bool {
+    subkey_expiry(created, binding).is_some_and(|expires| expires <= now)
 }
 
 /// What the primary key may do, by its newest self-signature that says.
@@ -430,19 +435,34 @@ pub(crate) fn signing_target<'a>(
     }
 }
 
-/// One component that can check a signature: the primary key or a
-/// signing-capable subkey.
-pub(crate) enum Verifier<'a> {
+enum Component<'a> {
     Primary(&'a pgp::packet::PublicKey),
     Subkey(&'a pgp::packet::PublicSubkey),
 }
 
+/// One component that can check a signature: the primary key or a
+/// signing-capable subkey.
+pub(crate) struct Verifier<'a> {
+    component: Component<'a>,
+    /// Not a subkey that is revoked or no longer bound to sign.
+    usable: bool,
+    /// When a subkey ends.
+    expires: Option<i64>,
+}
+
 impl Verifier<'_> {
+    /// Whether a signature the component made at `at` counts: a revocation
+    /// takes back earlier ones too, an expiry does not. For the primary key
+    /// both are a question about the whole key: see [`usable_at`].
+    pub fn live_at(&self, at: i64) -> bool {
+        self.usable && self.expires.is_none_or(|expires| expires > at)
+    }
+
     /// For checking a signature inside a message.
     pub fn key(&self) -> &dyn VerifyingKey {
-        match self {
-            Verifier::Primary(key) => *key,
-            Verifier::Subkey(key) => *key,
+        match self.component {
+            Component::Primary(key) => key,
+            Component::Subkey(key) => key,
         }
     }
 
@@ -451,30 +471,48 @@ impl Verifier<'_> {
         signature: &pgp::composed::DetachedSignature,
         data: &[u8],
     ) -> bool {
-        match self {
-            Verifier::Primary(key) => signature.verify(*key, data).is_ok(),
-            Verifier::Subkey(key) => signature.verify(*key, data).is_ok(),
+        match self.component {
+            Component::Primary(key) => signature.verify(key, data).is_ok(),
+            Component::Subkey(key) => signature.verify(key, data).is_ok(),
         }
     }
 
-    pub fn verifies_cleartext(&self, message: &pgp::composed::CleartextSignedMessage) -> bool {
-        match self {
-            Verifier::Primary(key) => message.verify(*key).is_ok(),
-            Verifier::Subkey(key) => message.verify(*key).is_ok(),
-        }
+    /// The one of the signatures of a cleartext signed message that is over
+    /// `text`: its text without dash escapes and trailing blanks, with CRLF
+    /// line endings, in the charset it was signed in.
+    pub fn verified_cleartext<'s>(
+        &self,
+        signatures: &'s [Signature],
+        text: &[u8],
+    ) -> Option<&'s Signature> {
+        signatures.iter().find(|signature| match self.component {
+            Component::Primary(key) => signature.verify(key, text).is_ok(),
+            Component::Subkey(key) => signature.verify(key, text).is_ok(),
+        })
     }
 }
 
 /// The components a signature by `key` may come from: the primary key and
-/// its signing-capable subkeys.
+/// its signing-capable subkeys. One that is revoked or expired is among
+/// them, so that its signature is not taken for one over other text.
 pub(crate) fn verifiers(key: &SignedPublicKey) -> Vec<Verifier<'_>> {
-    let mut keys = vec![Verifier::Primary(&key.primary_key)];
+    let mut keys = vec![Verifier {
+        component: Component::Primary(&key.primary_key),
+        usable: true,
+        expires: None,
+    }];
     for subkey in &key.public_subkeys {
         let signs = subkey.signatures.iter().any(|signature| {
             signature.typ() == Some(SignatureType::SubkeyBinding) && signature.key_flags().sign()
         });
         if signs {
-            keys.push(Verifier::Subkey(&subkey.key));
+            let binding = live_binding(subkey).filter(|binding| binding.key_flags().sign());
+            keys.push(Verifier {
+                component: Component::Subkey(&subkey.key),
+                usable: binding.is_some(),
+                expires: binding
+                    .and_then(|binding| subkey_expiry(subkey.key.created_at(), binding)),
+            });
         }
     }
     keys

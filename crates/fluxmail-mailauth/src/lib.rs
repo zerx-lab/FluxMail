@@ -167,21 +167,24 @@ impl MailAuth for Authenticator {
             .unwrap_or_default()
     }
 
-    fn authenticate(&self, raw: &[u8], receiving: &[String]) -> MessageAuthentication {
+    fn authenticate(
+        &self,
+        raw: &[u8],
+        receiving: &[String],
+        arrived_at: Option<i64>,
+    ) -> MessageAuthentication {
         let now = self.now();
         let Some(message) = Message::parse(raw) else {
             return unreadable();
         };
         let block = received::block(&message, receiving, &received::unconfirmed);
-        // A signature has to be valid when the message arrives, not when it
-        // is opened (RFC 6376 section 3.5).
-        let received = block.received_at().unwrap_or(now);
+        let times = block.times(arrived_at, now);
         let mut keys = Keys::new(&*self.dns, dkim::MAX_LOOKUPS);
-        let dkim: Vec<_> = dkim::verify(&message, received, &mut keys, |_| true)
+        let dkim: Vec<_> = dkim::verify(&message, times, &mut keys, |_| true)
             .into_iter()
             .map(|checked| checked.result)
             .collect();
-        let arc = arc::validate(&message, received, &mut keys);
+        let arc = arc::validate(&message, times, &mut keys);
         let reported = results::trusted(&block, receiving);
         // The server's own SPF report outranks a check made from the
         // message, which only approximates the connection it saw.
@@ -266,7 +269,7 @@ fn sender_logo(logo: Logo) -> SenderLogo {
     SenderLogo {
         domain: logo.domain,
         selector: logo.selector,
-        svg: logo.svg.into(),
+        svg: logo.svg.into_bytes().into(),
         verified: certificate.is_some(),
         certificate,
     }
@@ -324,10 +327,16 @@ impl DkimListVerifier {
 }
 
 impl ListVerifier for DkimListVerifier {
-    fn permits_one_click(&self, raw: &[u8], receiving: &[String]) -> Result<bool, RemoteError> {
+    fn permits_one_click(
+        &self,
+        raw: &[u8],
+        receiving: &[String],
+        arrived_at: Option<i64>,
+    ) -> Result<bool, RemoteError> {
         list::permits_one_click(
             raw,
             receiving,
+            arrived_at,
             u64::try_from(self.clock.now()).unwrap_or_default(),
             &*self.dns,
         )

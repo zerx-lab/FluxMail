@@ -62,6 +62,7 @@ pub(super) fn sheet(scope: Scope, import: bool) -> impl IntoElement {
             draft.file.try_set(None);
         });
     });
+    scope.hold(move || draft.typed());
     let identities = resource(
         move || {
             Some(
@@ -167,13 +168,16 @@ pub(super) fn sheet(scope: Scope, import: bool) -> impl IntoElement {
 }
 
 impl Draft {
+    /// Whether anything was typed or picked (tracked).
+    fn typed(self) -> bool {
+        self.new.typed()
+            || self.pasted.with(|text| !text.is_empty())
+            || self.passphrase.with(|text| !text.is_empty())
+            || self.file.with(Option::is_some)
+    }
+
     fn dismiss(self) {
-        let typed = untracked(|| {
-            self.new.typed()
-                || self.pasted.with(|text| !text.is_empty())
-                || self.passphrase.with(|text| !text.is_empty())
-                || self.file.with(Option::is_some)
-        });
+        let typed = untracked(|| self.typed());
         self.scope.leave(typed, move || self.scope.close());
     }
 
@@ -378,7 +382,11 @@ impl Draft {
                                 });
                             }),
                         )
-                        .child(ui::text_field("security.import.paste", self.pasted).multiline())
+                        .child(
+                            ui::text_field("security.import.paste", self.pasted)
+                                .code()
+                                .multiline(),
+                        )
                 }),
             )
             .child(

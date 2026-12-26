@@ -8,24 +8,27 @@ use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, Bytes, CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail,
-    ContactFields, ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource, ContactUrl,
-    EmailAddress, Event, MailboxRole, MessageId, MessageSummary, ServerSettings,
+    ContactFields, ContactGroup, ContactId, ContactImport, ContactPhone, ContactPhoto,
+    ContactSource, ContactUrl, EmailAddress, Event, MailboxRole, MessageId, MessageSummary,
+    ServerSettings,
 };
+use sha2::{Digest, Sha256};
 
 use super::Engine;
+use super::outgoing::made_by_engine;
 use crate::driver;
 use crate::shared::Shared;
 use crate::vcard::{self, VCard};
 use crate::{
-    ContactState, CryptoError, Error, OutboxEntry, RemoteError, RemoteErrorKind, SecretSlot,
-    Storage, StoredContact,
+    ContactState, CryptoError, Error, GeneratedAddress, OutboxEntry, RemoteError, RemoteErrorKind,
+    SecretSlot, Storage, StoredContact,
 };
 
 mod discovery;
 mod queries;
 mod sync;
 
-pub(crate) use sync::sync_account;
+pub(crate) use sync::{Claim, Claims, start_sync, sync_account};
 
 /// How many messages one history scan step reads.
 const CONTACT_SCAN_BATCH: u32 = 200;
@@ -141,21 +144,40 @@ impl Engine {
         Ok(storage.card_dav(account)?)
     }
 
+    /// Adds a contact and returns its UID: `uid`, which no contact or group
+    /// may have yet, else a new one.
     pub(super) fn add_contact(
         &self,
         fields: ContactFields,
         account: Option<AccountId>,
-    ) -> Result<(), Error> {
+        group: Option<ContactId>,
+        uid: Option<String>,
+    ) -> Result<String, Error> {
         let fields = normalize(fields, true)?;
         if fields.name.is_empty() && fields.emails.is_empty() {
             return Err(Error::InvalidContact(
                 "a contact needs a name or an address".to_owned(),
             ));
         }
-        let uid = new_uid()?;
+        let uid = match uid {
+            Some(uid) => uid,
+            None => new_uid()?,
+        };
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        let source = new_source(&*storage, account, false)?;
+        let group = group.map(|id| visible_group(&*storage, id)).transpose()?;
+        let source = match group
+            .as_ref()
+            .and_then(|group| group.contact.source.clone())
+        {
+            Some(source) if Some(source.account) == account => Some(source),
+            Some(_) => {
+                return Err(Error::InvalidContact(
+                    "the group is in another address book".to_owned(),
+                ));
+            }
+            None => new_source(&*storage, account, false)?,
+        };
         let state = if source.is_some() {
             ContactState::Created
         } else {
@@ -181,8 +203,13 @@ impl Engine {
         };
         absorb_collected(&mut *storage, &mut stored)?;
         storage.insert_contact(&stored)?;
+        if let Some(group) = group {
+            let mut keys = group.members.clone().unwrap_or_default();
+            keys.push(vcard::member_key(&stored.contact.uid));
+            write_members(&mut *storage, group, keys, now)?;
+        }
         storage.publish(Event::ContactsChanged);
-        Ok(())
+        Ok(stored.contact.uid)
     }
 
     pub(super) fn update_contact(
@@ -295,10 +322,11 @@ impl Engine {
             if fields.name.is_empty() && (members.is_some() || fields.emails.is_empty()) {
                 continue;
             }
-            if card.uid().is_none() {
-                card.ensure_uid(&new_uid()?);
+            let unnamed = card.uid().is_none();
+            if unnamed {
+                card.ensure_uid(&content_uid(&fields, members.as_deref())?);
             }
-            incoming.push((card, fields, members));
+            incoming.push((card, fields, members, unnamed));
         }
         if incoming.is_empty() {
             return Err(Error::InvalidContact(
@@ -315,10 +343,24 @@ impl Engine {
             .filter(|stored| stored.contact.source.is_none())
             .map(|stored| (stored.contact.uid.clone(), stored))
             .collect();
-        for (card, fields, members) in incoming {
+        let mut report = ContactImport::default();
+        for (card, fields, members, unnamed) in incoming {
             let uid = card.uid().unwrap_or_default();
             let text = card.serialize();
             let mut stored = match by_uid.remove(&uid) {
+                // A card without a UID of its own is found by what it says:
+                // it was imported before and has nothing new, and what
+                // differs here was edited since.
+                Some(held)
+                    if unnamed
+                        || (!held.contact.collected
+                            && held.contact.fields == fields
+                            && held.members == members
+                            && held.vcard.as_deref() == Some(text.as_str())) =>
+                {
+                    by_uid.insert(uid, held);
+                    continue;
+                }
                 Some(mut held) => {
                     held.contact.fields = fields;
                     held.contact.collected = false;
@@ -346,12 +388,15 @@ impl Engine {
             absorb_collected(&mut *storage, &mut stored)?;
             if stored.contact.id == ContactId::new(0) {
                 stored.contact.id = storage.insert_contact(&stored)?;
+                report.added = report.added.saturating_add(1);
             } else {
                 storage.update_contact(&stored)?;
+                report.updated = report.updated.saturating_add(1);
             }
             by_uid.insert(uid, stored);
         }
         storage.publish(Event::ContactsChanged);
+        storage.publish(Event::ContactsImported(report));
         Ok(())
     }
 
@@ -372,6 +417,10 @@ impl Engine {
             ));
         }
         let slot = SecretSlot::CardDavPassword(account);
+        // A sync under way finishes first: it must not pair one server with
+        // the password of the other. A removal does not wait: the sync finds
+        // its server gone and stores nothing more.
+        let _claim = settings.is_some().then(|| Claim::wait(shared, account));
         let held = {
             let storage = shared.lock()?;
             if storage.account(account)?.is_none() {
@@ -396,11 +445,22 @@ impl Engine {
             return Ok(());
         };
         // The password first: a server that is kept without its password
-        // would be signed in to with the mail credentials.
+        // would be signed in to with the mail credentials, and another
+        // server must never be sent the password saved for this one.
+        let same_server = held
+            .as_ref()
+            .is_some_and(|held| same_origin(&held.url, &new.url));
         let previous = match &password {
             Some(password) => {
                 let previous = shared.secrets.get(slot)?;
                 shared.secrets.set(slot, password)?;
+                Some(previous)
+            }
+            None if !same_server => {
+                let previous = shared.secrets.get(slot)?;
+                if previous.is_some() {
+                    shared.secrets.delete(slot)?;
+                }
                 Some(previous)
             }
             None => None,
@@ -499,30 +559,42 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let source = new_source(&*storage, account, true)?;
         let keys = member_keys(&*storage, members, &source)?;
-        let state = if source.is_some() {
-            ContactState::Created
-        } else {
-            ContactState::Clean
-        };
-        let card = VCard::new_group(&uid, &name, &keys, now).serialize();
-        storage.insert_contact(&StoredContact {
-            contact: Contact {
-                id: ContactId::new(0),
-                fields: ContactFields {
-                    name,
-                    ..ContactFields::default()
-                },
-                uid,
-                collected: false,
-                uses: 0,
-                last_used: None,
-                source,
-            },
-            link: None,
-            vcard: Some(card),
-            members: Some(keys),
-            state,
-        })?;
+        storage.insert_contact(&new_group(uid, name, keys, source, now))?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    /// Puts a group of this device back from a backup, its members given as
+    /// [`vcard::member_key`]s: `held`, when it is still here, gets the
+    /// members it lacks; else the group is made.
+    pub(super) fn restore_contact_group(
+        &self,
+        held: Option<ContactId>,
+        name: &str,
+        keys: Vec<String>,
+    ) -> Result<(), Error> {
+        let name = group_name(name)?;
+        let uid = new_uid()?;
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let held = held.map(|id| visible_group(&*storage, id)).transpose()?;
+        let mut members = held
+            .as_ref()
+            .and_then(|group| group.members.clone())
+            .unwrap_or_default();
+        let before = members.len();
+        for key in keys {
+            if !members.contains(&key) {
+                members.push(key);
+            }
+        }
+        match held {
+            Some(_) if members.len() == before => return Ok(()),
+            Some(group) => write_members(&mut *storage, group, members, now)?,
+            None => {
+                storage.insert_contact(&new_group(uid, name, members, None, now))?;
+            }
+        }
         storage.publish(Event::ContactsChanged);
         Ok(())
     }
@@ -590,6 +662,40 @@ impl Engine {
         remove_stored(&mut *storage, group)?;
         storage.publish(Event::ContactsChanged);
         Ok(())
+    }
+}
+
+/// A group to insert, listing `keys`; one of a server's address book waits
+/// for its first upload.
+fn new_group(
+    uid: String,
+    name: String,
+    keys: Vec<String>,
+    source: Option<ContactSource>,
+    now: i64,
+) -> StoredContact {
+    let card = VCard::new_group(&uid, &name, &keys, now).serialize();
+    StoredContact {
+        state: if source.is_some() {
+            ContactState::Created
+        } else {
+            ContactState::Clean
+        },
+        contact: Contact {
+            id: ContactId::new(0),
+            fields: ContactFields {
+                name,
+                ..ContactFields::default()
+            },
+            uid,
+            collected: false,
+            uses: 0,
+            last_used: None,
+            source,
+        },
+        link: None,
+        vcard: Some(card),
+        members: Some(keys),
     }
 }
 
@@ -938,12 +1044,26 @@ fn checked_settings(settings: CardDavSettings) -> Result<CardDavSettings, Error>
     })
 }
 
+/// Whether two CardDAV addresses are on one server: the same scheme, host
+/// and port.
+fn same_origin(one: &str, other: &str) -> bool {
+    let origin = |url: &str| {
+        let uri: http::Uri = url.parse().ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let standard = if scheme == "https" { 443 } else { 80 };
+        let port = uri.port_u16().unwrap_or(standard);
+        Some((scheme, uri.host()?.to_ascii_lowercase(), port))
+    };
+    let first = origin(one);
+    first.is_some() && first == origin(other)
+}
+
 /// `fields` as they are kept: text trimmed, labels lowercase, empty and
 /// repeated entries gone. `strict` refuses what is not an address, a date
 /// or a picture, or is too long, and fills in the given and family name
 /// from a name that has none; the lenient form (a card from a file or a
 /// server) leaves what is wrong out and takes the card as it is.
-fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFields, Error> {
+pub(super) fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFields, Error> {
     let invalid = |message: String| Error::InvalidContact(message);
     let text = |value: &str, limit: usize, what: &str| -> Result<String, Error> {
         let value = value.trim();
@@ -1182,10 +1302,25 @@ fn new_uid() -> Result<String, Error> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|error| CryptoError::Failed(format!("no random numbers: {error}")))?;
+    Ok(uuid_urn(&bytes, 0x40))
+}
+
+/// The UID of an imported card that has none: a UUID (RFC 9562, version 8)
+/// made from what the card says, so the same card has the same one each
+/// time.
+fn content_uid(fields: &ContactFields, members: Option<&[String]>) -> Result<String, Error> {
+    let text = serde_json::to_vec(&(fields, members))
+        .map_err(|error| Error::InvalidContact(error.to_string()))?;
+    Ok(uuid_urn(&Sha256::digest(text), 0x80))
+}
+
+/// The first 16 of `bytes` as the URN of a UUID whose version is the high
+/// nibble `version`.
+fn uuid_urn(bytes: &[u8], version: u8) -> String {
     let mut uid = String::from("urn:uuid:");
-    for (index, byte) in bytes.iter().enumerate() {
+    for (index, byte) in bytes.iter().take(16).enumerate() {
         let byte = match index {
-            6 => (byte & 0x0f) | 0x40,
+            6 => (byte & 0x0f) | version,
             8 => (byte & 0x3f) | 0x80,
             _ => *byte,
         };
@@ -1197,7 +1332,7 @@ fn new_uid() -> Result<String, Error> {
             uid.push(char::from_digit(u32::from(digit), 16).unwrap_or('0'));
         }
     }
-    Ok(uid)
+    uid
 }
 
 // ------------------------------------------------------------------ ranking
@@ -1393,8 +1528,8 @@ fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Re
 /// Records the people in messages that reached the account: the sender,
 /// recipients and copied addresses of each message get a use now. A person
 /// without a contact gets a collected one, then subscribers are notified.
-/// The person's own addresses and messages in junk, trash, drafts,
-/// scheduled and memo folders are not collected.
+/// The person's own addresses, generated ones and messages in junk, trash,
+/// drafts, scheduled and memo folders are not collected.
 pub(crate) fn collect_arrivals(
     shared: &Arc<Shared>,
     account: AccountId,
@@ -1518,8 +1653,24 @@ fn clean_name(name: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether the person sent `summary`, here or with another mail program, to
+/// leave a mailing list. Its recipient is whatever the list named for that,
+/// so the message is no correspondence with anyone.
+fn leaves_list(summary: &MessageSummary, own: &HashSet<String>) -> bool {
+    summary
+        .from
+        .as_ref()
+        .is_some_and(|from| own.contains(&from.address.trim().to_lowercase()))
+        && summary
+            .subject
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|word| !word.is_empty())
+            .is_some_and(|word| word.eq_ignore_ascii_case("unsubscribe"))
+}
+
 /// Records the people of `summaries`, or with `only` just those of its
-/// lowercase addresses. Addresses the person removed are never added.
+/// lowercase addresses. Addresses the person removed are never added, and
+/// generated ones only when `only` asks for them by name.
 fn record_messages(
     storage: &mut dyn Storage,
     summaries: &[MessageSummary],
@@ -1531,7 +1682,7 @@ fn record_messages(
     let forgotten: HashSet<String> = storage.forgotten_addresses()?.into_iter().collect();
     let mut changed = false;
     for summary in summaries {
-        if summary.flags.draft {
+        if summary.flags.draft || (only.is_none() && leaves_list(summary, &own)) {
             continue;
         }
         let at = match collection {
@@ -1573,7 +1724,10 @@ fn record_messages(
                     }
                     storage.update_contact(&stored)?;
                 }
-                (ContactUpdate::Add, None) if !forgotten.contains(&lower) => {
+                (ContactUpdate::Add, None)
+                    if !forgotten.contains(&lower)
+                        && (only.is_some() || GeneratedAddress::of(address).is_none()) =>
+                {
                     let fields = ContactFields {
                         name: name.unwrap_or_default(),
                         emails: vec![ContactEmail {
@@ -1606,16 +1760,29 @@ fn record_messages(
     Ok(changed)
 }
 
+/// Whether the recipient `address` of `entry` is a generated one that came
+/// with the mail. A reply takes its recipients from the message it answers;
+/// in any other message the person named them, as they do to write to the
+/// random address of their task list or board.
+fn made_up_for(entry: &OutboxEntry, address: &str) -> bool {
+    match GeneratedAddress::of(address) {
+        Some(GeneratedAddress::Command) => true,
+        Some(GeneratedAddress::Random) => entry.reply_of.is_some(),
+        None => false,
+    }
+}
+
 /// Records that the person sent `entry`: every recipient, and the sender of
 /// the message it answers, gets a use now. A person without a contact gets
 /// a collected one. Returns whether any contact changed. The person's own
-/// addresses are not collected.
+/// addresses and generated ones are not collected, and mail the engine made
+/// itself is not recorded.
 pub(crate) fn record_sent(
     storage: &mut dyn Storage,
     entry: &OutboxEntry,
     now: i64,
 ) -> Result<bool, Error> {
-    if !storage.remember_recipients()? {
+    if made_by_engine(entry) || !storage.remember_recipients()? {
         return Ok(false);
     }
     let mut people: Vec<(String, Option<String>)> = Vec::new();
@@ -1643,9 +1810,9 @@ pub(crate) fn record_sent(
             .item
             .to
             .iter()
-            .find(|to| to.address.eq_ignore_ascii_case(address))
+            .find(|to| crate::compose::same_address(&to.address, address))
             .and_then(|to| to.name.as_deref());
-        add(address, name);
+        add(&crate::compose::shown_address(address), name);
     }
     if let Some(original) = entry.reply_of
         && let Some(from) = storage
@@ -1689,7 +1856,7 @@ pub(crate) fn record_sent(
                 }
                 storage.update_contact(&stored)?;
             }
-            None if forgotten.contains(&lower) => continue,
+            None if forgotten.contains(&lower) || made_up_for(entry, &address) => continue,
             None => {
                 let fields = ContactFields {
                     name: name.unwrap_or_default(),

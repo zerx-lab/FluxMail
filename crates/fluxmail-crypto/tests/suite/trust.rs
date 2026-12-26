@@ -177,6 +177,30 @@ fn a_certificate_issued_by_an_added_authority_is_valid() {
 }
 
 #[test]
+fn an_added_certificate_that_is_no_authority_vouches_only_for_itself() {
+    const BOB: &str = "bob@example.com";
+    let params = leaf_params(BOB);
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let own = import_one([cert.pem(), key.serialize_pem()].concat().as_bytes(), None);
+    let bob = Ca {
+        der: cert.der().to_vec(),
+        pem: cert.pem(),
+        params,
+        key,
+    };
+    let ring = Ring::new().authority(&bob.der);
+    let found = open(&sign(&own), BOB, &ring);
+    assert_eq!(status(&found), SignatureStatus::Valid, "{}", note(&found));
+
+    // Bob makes a certificate for Alice with the key of his own. His is no
+    // authority's, so a file with both would import as two people's.
+    let forged = issued(&leaf_params(ALICE), Some(&bob), false);
+    let found = open(&sign(&forged), ALICE, &ring);
+    assert_eq!(status(&found), SignatureStatus::Untrusted);
+}
+
+#[test]
 fn a_certificate_valid_for_another_address_is_not_valid_for_the_sender() {
     let ca = ca();
     let message = sign(&person(&leaf_params(ALICE), Some(&ca)));

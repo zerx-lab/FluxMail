@@ -1,6 +1,6 @@
 //! Shared message-scoped attachment preview, inspection and export. Previews and
-//! single files belong to the page owner, not a transient result row, menu, or
-//! preview stage; a batch belongs to the store and outlives the page.
+//! files opened in other apps belong to the page owner, not a transient result
+//! row, menu, or preview stage; saves belong to the store and outlive the page.
 
 mod batch;
 mod export;
@@ -15,7 +15,7 @@ use fluxmail_proto::{
     PartId, Query, Response,
 };
 use nsh_core::element::blocking;
-use nsh_core::prelude::{Owner, SharedString, Signal, Stored, signal, stored};
+use nsh_core::prelude::{Owner, SharedString, Signal, Spawned, Stored, signal, stored};
 
 use crate::attachment_security::inspect_attachment_bytes;
 use crate::extensions::{AttachmentInspectionInput, Extensions, ensure_extensions};
@@ -112,6 +112,9 @@ pub(crate) struct AttachmentActions {
     /// The files being saved or opened one by one.
     busy: Signal<HashSet<(MessageId, PartId)>>,
     preview: Signal<Option<AttachmentPreviewState>>,
+    /// What fills the preview. Another preview takes its place, so that a
+    /// file nobody waits for holds up no other.
+    preview_task: Stored<Option<Spawned<()>>>,
     cache: Stored<PartCache>,
     owner: Owner,
 }
@@ -137,6 +140,7 @@ impl AttachmentActions {
             generation: None,
             busy: signal(HashSet::new()),
             preview: signal(None),
+            preview_task: stored(None),
             cache,
             owner: Owner::current(),
         }
@@ -160,10 +164,13 @@ impl AttachmentActions {
         self.store.saving_attachments()
     }
 
-    /// Printing outlives the page owner. Take the stamped snapshot now and
-    /// check the stamp asynchronously before including an image.
+    /// Printing and saving outlive the page owner. Take the stamped snapshot
+    /// now and check the stamp asynchronously before using the bytes. None
+    /// once the page is gone.
     pub(crate) fn cached(self, message: MessageId, part: &PartId) -> Option<(u64, Arc<Vec<u8>>)> {
-        self.cache.with(|cache| cache.snapshot(message, part))
+        self.cache
+            .try_with(|cache| cache.snapshot(message, part))
+            .flatten()
     }
 
     async fn bind(self, message: MessageId) -> Result<Self, Message> {
@@ -180,7 +187,8 @@ impl AttachmentActions {
     fn cached_part(self, message: MessageId, part: &PartId) -> Option<Arc<Vec<u8>>> {
         let generation = self.generation?;
         self.cache
-            .with(|cache| cache.get(message, generation, part))
+            .try_with(|cache| cache.get(message, generation, part))
+            .flatten()
     }
 
     pub(crate) async fn fetch(
@@ -202,14 +210,15 @@ impl AttachmentActions {
         );
         if let Some(generation) = self.generation {
             self.cache
-                .with(|cache| cache.insert(message, generation, part, &bytes));
+                .try_with(|cache| cache.insert(message, generation, part, &bytes));
         }
         Ok(bytes)
     }
 }
 
 /// A real MIME part can be fetched on demand. An extracted entry is already
-/// complete; its synthetic part id is only for viewers and inspectors.
+/// complete, as is a part the page had read; the synthetic part id of the
+/// former is only for viewers and inspectors.
 enum AttachmentSource {
     Part(Attachment),
     Entry(AttachmentData),

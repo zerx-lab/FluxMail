@@ -4,11 +4,11 @@
 //! the accounts whose mail shows, light/dark toggle pill, appearance palette
 //! and settings).
 
-use std::hash::Hash;
+use std::{hash::Hash, sync::Arc};
 
 use nsh_base::{ButtonElement, button, tab, tabs, theme, title_bar};
 use nsh_core::{
-    RevealOptions,
+    AccessibilityValue, RevealOptions,
     element::{Style, StyleRefinement},
     geometry::Axis,
     prelude::*,
@@ -16,22 +16,21 @@ use nsh_core::{
 
 use super::{
     UiLabel,
-    appearance::{content_surface, sidebar_surface},
     button::{ButtonSize, sized_icon_button},
+    glass,
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     pane::unread_value,
     provider::provider_badge,
+    theme::{primary_hover, primary_pressed},
     tokens::{
-        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, GROUP_BUTTON, GROUP_INSET, HAIRLINE, RING_WIDTH,
-        TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT, small_radius,
+        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, HAIRLINE,
+        RING_WIDTH, TAB_BLEED, TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
+        small_radius,
     },
     tooltip::tip,
 };
-use crate::{
-    i18n::tr,
-    store::{ThemeMode, use_preferences},
-};
+use crate::{i18n::tr, store::ThemeMode};
 
 /// How readily a tab with a fixed label gives up width beside one titled
 /// by its content (which shrinks at 1): too little to move it a pixel
@@ -41,19 +40,15 @@ const LABEL_TAB_SHRINK: f32 = 0.001;
 /// The window's title bar. Reserve a slot for the mailbox sidebar toggle
 /// after the system's window buttons so switching pages leaves the tabs
 /// aligned. Gaps and unused space drag the window. Keep the bar in full
-/// screen too: the tabs live here.
+/// screen too: the tabs live here. The shell under it is its surface.
 pub(crate) fn titlebar(
     leading: impl IntoElement,
     start: impl IntoElement,
     end: impl IntoElement,
 ) -> impl IntoElement {
-    let prefs = use_preferences();
     view()
         .test_id("workbench-titlebar")
         .min_h(TITLE_BAR_HEIGHT)
-        .bg(move || content_surface(prefs))
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
         .child(
             title_bar()
                 .flex_1()
@@ -133,6 +128,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     on_close: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
+    let selection = glass::selection();
     let items = computed(items);
     let count = computed(move || items.with(Vec::len));
     // Track keyboard ownership, not selection: a pointer can close a
@@ -180,7 +176,9 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
             let busy = move || item.with(|tab| tab.busy);
             let row = element_ref();
             let target = element_ref();
-            let reveal = move || row.reveal(RevealOptions::default().animated(false));
+            // The tab with the room its edge and shadow take.
+            let room = element_ref();
+            let reveal = move || room.reveal(RevealOptions::default().animated(false));
             row.on_focus_in(move || {
                 focused_tab.replace(Some(value));
                 reveal();
@@ -308,6 +306,16 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                         .disabled(move || !titled()),
                 )
                 .bind_motion(&entrance)
+                .child(
+                    view()
+                        .element_ref(&room)
+                        .absolute()
+                        .top(px(-TAB_BLEED.0))
+                        .bottom(px(-TAB_BLEED.0))
+                        .left(px(-TAB_BLEED.0))
+                        .right(px(-TAB_BLEED.0))
+                        .pointer_events(PointerEvents::None),
+                )
                 .child(settle(tab, reduced))
                 .child(closable.then(|| {
                     view()
@@ -338,7 +346,10 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     scroll()
         .horizontal()
         .scrollbar(false)
-        .h(TAB_HEIGHT)
+        .test_id("workbench-tabs")
+        .h(px(TAB_HEIGHT.0 + 2.0 * TAB_BLEED.0))
+        // The tabs stay where they were without the room around them.
+        .mx(px(-TAB_BLEED.0))
         .min_w(px(0.0))
         .flex_shrink(1.0)
         .on_layout(move |bounds: &Bounds<Points>| viewport.set(bounds.size.width))
@@ -351,28 +362,46 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .min_w(px(0.0))
                 .flex_shrink(1.0)
                 .gap_1()
-                .indicator_style(|s: StyleRefinement| {
-                    s.top_0()
-                        .bottom_0()
-                        .rounded(move || theme().radius)
-                        .bg(move || theme().sidebar_accent)
+                .p(TAB_BLEED)
+                .indicator_style(move |s: StyleRefinement| {
+                    selection(
+                        s.top(TAB_BLEED)
+                            .bottom(TAB_BLEED)
+                            .rounded(move || theme().radius),
+                    )
                 })
                 .child(strip),
         )
 }
 
+/// The bell's counts as screen readers hear them: none without a task.
+fn bell_value(active: usize, failed: usize) -> Option<AccessibilityValue> {
+    let text = match (active, failed) {
+        (0, 0) => return None,
+        (_, 0) => nsh_core::t!("tasks.bell_count", count = active),
+        _ => nsh_core::t!("tasks.bell_failed", count = active, failed = failed),
+    };
+    Some(AccessibilityValue {
+        text: Some(Arc::from(text)),
+        ..AccessibilityValue::default()
+    })
+}
+
 /// Title-bar bell trigger that opens the background task / outbox queue
-/// popover. Its tooltip stays away while `popup_open` (tracked): the
+/// popover, showing how many tasks are active and whether any of them
+/// failed. Its tooltip stays away while `popup_open` (tracked): the
 /// popover opens where the tooltip shows.
 pub(crate) fn notification_bell_trigger(
     active_count: impl Fn() -> usize + Copy + 'static,
-    has_failed: impl Fn() -> bool + Copy + 'static,
+    failed_count: impl Fn() -> usize + Copy + 'static,
     label: impl Fn() -> String + Copy + 'static,
     popup_open: impl Fn() -> bool + 'static,
 ) -> View {
+    let has_failed = move || failed_count() > 0;
     view()
         .role(AccessibilityRole::Button)
         .label(move || SharedString::from(label()))
+        .accessibility_value(move || bell_value(active_count(), failed_count()))
         .focusable(true)
         .flex_row()
         .items_center()
@@ -581,8 +610,9 @@ const RAIL_COUNT: Points = px(14.0);
 /// rail's one solid fill does not outweigh them.
 const RAIL_PRIMARY: Points = px(32.0);
 
-/// The frame of the rail's account buttons: the places' size and fill,
-/// `mark` on a card tile, the name in a tooltip to the side, and the
+/// The frame of the rail's account buttons: the places' size, `mark` on a
+/// card tile ringed in the accent while its mail shows (the places keep the
+/// rail's one selection fill), the name in a tooltip to the side, and the
 /// unread count on the corner, ringed in the rail's color so it reads
 /// above the tile.
 fn rail_scope(
@@ -601,7 +631,6 @@ fn rail_scope(
             .items_center()
             .justify_center()
             .rounded(move || theme().radius)
-            .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.12)))
             .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
             .active(|s| s.bg(move || theme().sidebar_accent))
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
@@ -619,10 +648,13 @@ fn rail_scope(
             .border(HAIRLINE)
             .border_color(move || {
                 if selected() {
-                    theme().primary.opacity(0.5)
+                    theme().primary
                 } else {
                     theme().border
                 }
+            })
+            .style_when(selected, |s| {
+                s.ring(HAIRLINE).ring_color(move || theme().primary)
             })
             .shadow_xs()
             .accessibility_elements_hidden(true)
@@ -721,8 +753,9 @@ pub(crate) fn rail_primary(
             .justify_center()
             .rounded(move || theme().radius)
             .bg(move || theme().primary)
-            .hover(|s| s.opacity(0.9))
-            .active(|s| s.opacity(0.8))
+            .hover(|s| s.bg(primary_hover))
+            .active(|s| s.bg(primary_pressed))
+            .disabled_style(|s| s.opacity(DISABLED_OPACITY))
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
         reduce_motion(),
     )
@@ -734,16 +767,18 @@ pub(crate) fn rail_primary(
 }
 
 fn rail_tabs(name: &'static str) -> nsh_base::TabsElement {
+    let selection = glass::selection();
     tabs()
         .orientation(Axis::Vertical)
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .w(ACTIVITY_ITEM)
         .gap_1()
-        .indicator_style(|s: StyleRefinement| {
-            s.left(px(0.0))
-                .right(px(0.0))
-                .rounded(move || theme().radius)
-                .bg(move || theme().primary.opacity(0.12))
+        .indicator_style(move |s: StyleRefinement| {
+            selection(
+                s.left(px(0.0))
+                    .right(px(0.0))
+                    .rounded(move || theme().radius),
+            )
         })
 }
 
@@ -784,7 +819,6 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
-    let prefs = use_preferences();
     let make_row = move |entry: ReadSignal<Activity<T>>| {
         let Activity { value, glyph, .. } = entry.get_untracked();
         let current = move || selected() == value;
@@ -800,30 +834,25 @@ pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
             }))
             .into_element()
     };
-    scroll()
-        .w(ACTIVITY_BAR_WIDTH)
-        .bg(move || sidebar_surface(prefs))
-        .border_r(HAIRLINE)
-        .border_color(move || theme().sidebar_border)
-        .child(
-            rail_tabs(name)
-                .self_center()
-                .flex_grow(1.0)
-                .py_3()
-                .child(primary)
-                .child(rail_divider())
-                .child(each(
-                    top,
-                    |item: &Activity<T>| item.value,
-                    move |entry, _| make_row(entry),
-                ))
-                .child(accounts)
-                .child(view().flex_1())
-                .child(tools)
-                .child(each(
-                    bottom,
-                    |item: &Activity<T>| item.value,
-                    move |entry, _| make_row(entry),
-                )),
-        )
+    scroll().w(ACTIVITY_BAR_WIDTH).child(
+        rail_tabs(name)
+            .self_center()
+            .flex_grow(1.0)
+            .py_3()
+            .child(primary)
+            .child(rail_divider())
+            .child(each(
+                top,
+                |item: &Activity<T>| item.value,
+                move |entry, _| make_row(entry),
+            ))
+            .child(accounts)
+            .child(view().flex_1())
+            .child(tools)
+            .child(each(
+                bottom,
+                |item: &Activity<T>| item.value,
+                move |entry, _| make_row(entry),
+            )),
+    )
 }

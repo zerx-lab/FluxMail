@@ -73,6 +73,7 @@ pub(super) fn file(engine: &Engine, data: &[u8], source: Option<AttachmentRef>) 
             size: u64::try_from(data.len()).unwrap(),
             source,
             expected_sender: None,
+            copied_from: None,
         },
     }
 }

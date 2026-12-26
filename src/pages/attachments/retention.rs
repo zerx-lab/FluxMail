@@ -31,10 +31,18 @@ impl Retention {
     }
 
     pub fn completion(self) -> Option<String> {
-        (self.0.phase() == Phase::Finished).then(|| {
-            let (done, total) = self.0.progress();
-            nsh_core::t!("attachments.offline.count", done = done, total = total)
-        })
+        match self.0.phase() {
+            Phase::Stopping => Some(nsh_core::t!("attachments.offline.stopping")),
+            Phase::Finished => {
+                let (done, total) = self.0.progress();
+                Some(nsh_core::t!(
+                    "attachments.offline.count",
+                    done = done,
+                    total = total
+                ))
+            }
+            _ => None,
+        }
     }
 
     pub fn start(self, files: Vec<(MessageId, u64, Attachment)>, keep: bool) {
@@ -89,19 +97,14 @@ impl Retention {
                                         Problem::Failed => "attachments.offline.failed",
                                     }))
                                     .into_element(),
-                                    phase => ui::loading_banner(if phase == Phase::Stopping {
-                                        "attachments.offline.stopping"
-                                    } else {
-                                        "attachments.offline.working"
-                                    })
-                                    .into_element(),
+                                    _ => ui::loading_banner("attachments.offline.working")
+                                        .into_element(),
                                 })),
                         )
                         .child(
                             ui::dialog_footer(
                                 ui::button(ui::Variant::Outline, tr("common.cancel"))
                                     .test_id("attachment-retention-cancel")
-                                    .disabled(move || task.phase() == Phase::Stopping)
                                     .on_press(close),
                             )
                             .child(when(

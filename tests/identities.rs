@@ -163,6 +163,57 @@ fn identity_fields_round_trip_and_removal_is_confirmed_for_the_selected_account(
 }
 
 #[test]
+fn a_typed_signature_is_not_lost_to_escape_or_a_window_shortcut() {
+    const TYPED: &str = "Kind regards";
+    const CLOSE_SETTINGS: &str = "role:button[Close Settings]";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = open_storage(dir.path());
+        let account = add_account(&mut storage, "Ada", ACCOUNT);
+        storage
+            .set_account_settings(account, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+    }
+    let mut app = start(dir.path());
+    settings(&mut app);
+    open_identities(&mut app, ACCOUNT);
+    app.press(&edit(ACCOUNT)).unwrap();
+    app.type_text(SIGNATURE, TYPED).unwrap();
+
+    app.on_dialog(|dialog| {
+        assert_eq!(dialog.title.as_deref(), Some("Discard your changes?"));
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    // Escape asks; the shortcut that closes a tab does nothing under a dialog.
+    for keys in ["Escape", "Meta+w"] {
+        app.press_key(keys).unwrap();
+        assert_eq!(app.screen().dialogs().len(), 1, "{keys}");
+        assert_eq!(app.screen().input_text(SIGNATURE).unwrap(), Some(TYPED));
+    }
+
+    // A new message goes in front; the form waits behind it, not over it.
+    app.press_key("Meta+n").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    app.type_text("label:Subject", "Hello").unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+
+    // Closing the settings from there asks for the form behind it.
+    app.press(CLOSE_SETTINGS).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+    app.press("role:tab[Settings] >> nth=0").unwrap();
+    app.wait_for(SAVE).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 2);
+    assert_eq!(app.screen().input_text(SIGNATURE).unwrap(), Some(TYPED));
+
+    app.press_key("Meta+n").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.press(CLOSE_SETTINGS).unwrap();
+    app.wait_for_gone(CLOSE_SETTINGS, GONE).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 3);
+}
+
+#[test]
 fn recycled_account_rows_open_the_right_mailbox_and_keep_the_selected_tab() {
     let dir = tempdir().unwrap();
     {

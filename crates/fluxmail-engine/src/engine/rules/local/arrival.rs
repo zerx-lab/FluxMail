@@ -655,6 +655,7 @@ impl Run<'_> {
         address: &EmailAddress,
     ) -> Result<NewOutbox, Error> {
         let from = self.default_identity()?;
+        let raw = compose::without_blind(raw);
         let mut outgoing = self.outgoing(
             from,
             address.as_str(),
@@ -667,7 +668,7 @@ impl Run<'_> {
             name: "forwarded.eml".to_owned(),
             mime_type: "message/rfc822".to_owned(),
             content_id: None,
-            data: raw,
+            data: &raw,
         });
         Ok(self.outbox(&outgoing))
     }

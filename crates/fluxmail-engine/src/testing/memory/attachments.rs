@@ -26,6 +26,8 @@ fn contacts_contain<'a>(contacts: impl Iterator<Item = &'a Correspondent>, needl
 pub(super) struct Clock {
     pub(super) source: u64,
     pub(super) revision: u64,
+    /// Moves with every recorded or cleared use.
+    pub(super) recent: u64,
 }
 
 impl Clock {
@@ -79,10 +81,16 @@ impl StoredMessage {
 
 impl StorageData {
     pub(super) fn member(&self, id: MessageId, part: &PartId, generation: u64) -> bool {
+        self.listed(id, part, generation)
+            && self
+                .location(id)
+                .is_some_and(|(message, _)| !message.waiting && self.candidate(message, None))
+    }
+
+    /// Whether that names a file of the current listing, shown or not.
+    fn listed(&self, id: MessageId, part: &PartId, generation: u64) -> bool {
         self.location(id).is_some_and(|(message, _)| {
             message.generation == generation
-                && !message.waiting
-                && self.candidate(message, None)
                 && message
                     .indexed
                     .as_ref()
@@ -97,18 +105,104 @@ impl StorageData {
         }
     }
 
+    /// Drops the uses of files of `id` that are not among `kept`.
+    fn keep_usage(&mut self, id: MessageId, kept: &[PartId]) {
+        let stays = |message: MessageId, part: &PartId| message != id || kept.contains(part);
+        self.recent.retain(|(message, part)| stays(*message, part));
+        for row in &mut self.outbox {
+            row.sources.retain(|(message, part)| stays(*message, part));
+        }
+    }
+
+    /// Gives the files kept, used or on their way out of `from` to `to`,
+    /// another row of the same message. A listing of `to` that names a part
+    /// differently does not get it. One not listed yet gets the listing too,
+    /// for its own to be compared with.
+    pub(super) fn hand_over_files(&mut self, from: MessageId, to: MessageId) {
+        let named = |files: &[Attachment]| -> Vec<_> {
+            files
+                .iter()
+                .map(|file| (file.part.clone(), file.name.clone(), file.mime_type.clone()))
+                .collect()
+        };
+        let Some((source, _)) = self.location(from) else {
+            return;
+        };
+        let Some(listing) = &source.indexed else {
+            return;
+        };
+        let old = named(&listing.files);
+        let listing = AttachmentListing {
+            files: listing.files.clone(),
+            incomplete: false,
+            refused: false,
+        };
+        let pinned: Vec<_> = source
+            .parts
+            .iter()
+            .filter(|cached| cached.retained)
+            .map(|cached| (cached.part.clone(), cached.data.clone()))
+            .collect();
+        let mut seq = self.last_part;
+        let Some(holder) = self.message_mut(to) else {
+            return;
+        };
+        let new = named(&holder.indexed.get_or_insert(listing).files);
+        let same = |part: &PartId| old.iter().any(|file| file.0 == *part && new.contains(file));
+        for (part, data) in pinned.into_iter().filter(|(part, _)| same(part)) {
+            if let Some(cached) = holder.parts.iter_mut().find(|cached| cached.part == part) {
+                cached.retained = true;
+            } else {
+                seq += 1;
+                holder.parts.push(CachedPart {
+                    part,
+                    data,
+                    retained: true,
+                    seq,
+                });
+            }
+        }
+        self.last_part = seq;
+        // The later of two uses of the same file counts.
+        let mut recent = std::mem::take(&mut self.recent);
+        for (message, part) in &mut recent {
+            if *message == from && same(part) {
+                *message = to;
+            }
+        }
+        let mut seen = Vec::new();
+        for used in recent.into_iter().rev() {
+            if !seen.contains(&used) {
+                seen.push(used);
+            }
+        }
+        self.recent = seen.into_iter().rev().collect();
+        for row in &mut self.outbox {
+            for (message, part) in &mut row.sources {
+                if *message == from && same(part) {
+                    *message = to;
+                }
+            }
+        }
+    }
+
     pub(super) fn record_use(&mut self, id: MessageId, part: PartId) {
         self.recent.retain(|(m, p)| *m != id || *p != part);
         self.recent.push_back((id, part));
         if self.recent.len() > 50 {
             self.recent.pop_front();
         }
-        self.catalog.revision += 1;
+        self.catalog.recent += 1;
         self.writes += 1;
     }
 
     pub(super) fn retain_file(&mut self, source: &AttachmentRef, data: Option<&[u8]>) -> bool {
-        if !self.member(source.message, &source.part, source.generation) {
+        let known = if data.is_some() {
+            self.member(source.message, &source.part, source.generation)
+        } else {
+            self.listed(source.message, &source.part, source.generation)
+        };
+        if !known {
             return false;
         }
         let seq = self.last_part + 1;
@@ -194,7 +288,16 @@ impl StorageData {
                 .collect()
         };
         let held = message.indexed.as_ref();
-        let differs = held.is_some_and(|held| named(&held.files) != named(&listing.files));
+        let files = named(&listing.files);
+        let differs = held.is_some_and(|held| named(&held.files) != files);
+        // The files that are what they were, whatever became of the others.
+        let kept: Vec<PartId> = held
+            .map(|held| named(&held.files))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|file| files.contains(file))
+            .map(|file| file.0)
+            .collect();
         // A scan reads its own results; whoever else lists a message has to
         // say so when that shows. A waiting message showed nothing.
         let news = token.is_none()
@@ -211,12 +314,12 @@ impl StorageData {
         if differs {
             message.generation = revision;
             message.token = revision;
-            message.parts.clear();
+            message.parts.retain(|cached| kept.contains(&cached.part));
         }
         message.indexed = Some(listing);
         message.waiting = false;
         if differs {
-            self.forget_usage(id);
+            self.keep_usage(id, &kept);
         }
         self.writes += 1;
         true
@@ -247,7 +350,12 @@ impl StorageData {
         limit: u32,
     ) -> AttachmentResults {
         let mut results = AttachmentResults {
-            revision: self.catalog.revision,
+            revision: self.catalog.revision
+                + if filter.recent {
+                    self.catalog.recent
+                } else {
+                    0
+                },
             ..Default::default()
         };
         let query = filter.query.to_lowercase();

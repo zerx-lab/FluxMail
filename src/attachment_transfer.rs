@@ -99,7 +99,7 @@ struct Item {
 enum Outcome {
     Pending,
     Failed(Problem),
-    Ready { import: Imported, risk: bool },
+    Ready { import: Box<Imported>, risk: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -333,8 +333,8 @@ impl Transfer {
             .fetch_for_compose(source.message, source.part.clone(), Some(source.generation))
             .await
             .map_err(Problem::request)?;
-        let (decision, bytes) = inspect(&file, bytes, self.extensions).await;
-        let risk = match decision {
+        let (verdict, bytes) = inspect(&file, bytes, Some(self.extensions)).await;
+        let risk = match verdict.decision {
             PolicyDecision::Deny => return Err(Problem::Blocked),
             PolicyDecision::Confirm | PolicyDecision::Warn => true,
             // The outgoing filename is already sanitized. Preserve the
@@ -349,11 +349,11 @@ impl Transfer {
         self.validate_one(&source).await?;
         file.content = lease.content();
         Ok(Outcome::Ready {
-            import: Imported {
+            import: Box::new(Imported {
                 file,
                 lease,
                 source_address: origin.address,
-            },
+            }),
             risk,
         })
     }
@@ -485,7 +485,7 @@ impl Transfer {
             .replace(Vec::new())
             .into_iter()
             .filter_map(|item| match item.outcome {
-                Outcome::Ready { import, .. } => Some(import),
+                Outcome::Ready { import, .. } => Some(*import),
                 _ => None,
             })
             .collect::<Vec<_>>();

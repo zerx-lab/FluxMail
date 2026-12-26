@@ -280,6 +280,19 @@ pub struct ContactPage {
     pub items: Vec<ContactSummary>,
     /// All matches within the scope and search, before paging.
     pub total: u32,
+    /// The uppercase letter each of `items` is filed under, `#` for a name
+    /// that starts with none; a Han character files under its pinyin. Only
+    /// [`ContactSort::Name`] has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initials: Vec<char>,
+}
+
+/// What an import of vCard text did, contacts and groups together. A card
+/// this device holds unchanged counts as neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactImport {
+    pub added: u32,
+    pub updated: u32,
 }
 
 /// The CardDAV server of an account (RFC 6352). Its address books sync with

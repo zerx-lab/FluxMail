@@ -123,6 +123,10 @@ impl BlockedResource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkWarning {
     PhishingMessage,
+    /// The message's sender is not who it claims to be.
+    SuspiciousSender,
+    /// Whether the sender is who it claims to be is not known yet.
+    UncheckedSender,
     DisplayMismatch,
     InsecureHttp,
     PunycodeHost,
@@ -134,6 +138,8 @@ impl LinkWarning {
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::PhishingMessage => "mail.reader.link_reason_phishing",
+            Self::SuspiciousSender => "mail.reader.link_reason_suspicious",
+            Self::UncheckedSender => "mail.reader.link_reason_unchecked",
             Self::DisplayMismatch => "mail.reader.link_reason_mismatch",
             Self::InsecureHttp => "mail.reader.link_reason_http",
             Self::PunycodeHost => "mail.reader.link_reason_punycode",
@@ -155,11 +161,30 @@ pub(crate) enum LinkDecision {
         url: String,
         warnings: Vec<LinkWarning>,
     },
+    /// A number to call (`tel:`), which always asks first.
+    Phone {
+        number: String,
+        warnings: Vec<LinkWarning>,
+    },
     /// Dangerous or unsupported scheme (`javascript:`, `file:`, `data:`, etc.).
     Blocked,
 }
 
-/// Messages posted by [`READER_BRIDGE_JS`] through `window.nsh.postMessage`.
+/// How the page is zoomed, sent with the size it has there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ZoomReport {
+    pub scale: f32,
+    /// The page follows the pane's width; the reader chose no scale.
+    pub fitted: bool,
+    /// Counts zooms, so each one's shift starts from the offsets it found.
+    pub gesture: u32,
+    /// How far this zoom has moved its focal point: the native scroll views
+    /// follow by as much, which keeps it under the finger or pointer.
+    pub shift_x: f32,
+    pub shift_y: f32,
+}
+
+/// Messages posted by [`reader_bridge`] through `window.nsh.postMessage`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BridgeMessage {
     /// `complete`: the document and its images finished loading. Before
@@ -168,12 +193,39 @@ pub(crate) enum BridgeMessage {
         width: f32,
         height: f32,
         complete: bool,
+        /// None while the page shows at its own size and never zoomed.
+        zoom: Option<ZoomReport>,
     },
     Link {
         href: String,
         text: String,
     },
     Hover(Option<String>),
+    /// A zoom chord pressed while the page has the keyboard.
+    Zoom(ZoomStep),
+}
+
+/// A change of the body's zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomStep {
+    In,
+    Out,
+    /// Follows the pane's width again.
+    Fit,
+    /// The size the sender gave it.
+    Actual,
+}
+
+impl ZoomStep {
+    /// Its name in the messages to and from [`reader_bridge`].
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Fit => "fit",
+            Self::Actual => "actual",
+        }
+    }
 }
 
 /// Sanitized filename with whether spoofing characters were removed.
@@ -184,11 +236,22 @@ pub(crate) struct SafeFileName {
 }
 
 /// Host-injected script that runs in the WebView to:
-/// 1. Fit the sender's layout and report its rendered size to the native scroll views.
+/// 1. Fit the sender's layout to the pane, zoom it, and report its rendered
+///    size to the native scroll views.
 /// 2. Intercept every link click in the capture phase so the WebView never
 ///    navigates on its own.
 /// 3. Report hovered link destinations for the floating URL preview bar.
-pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
+///
+/// With `touch` the page takes double taps and pinches and pans sideways
+/// itself: its web view stays as wide as the pane, because Android scales a
+/// page anew when its web view grows wider than the page was laid out.
+/// Otherwise a native scroll view pans a web view as wide as the page.
+/// A zoom that is not under a finger takes `motion_ms` (0: none).
+pub(crate) fn reader_bridge(touch: bool, motion_ms: f32) -> String {
+    format!("{READER_BRIDGE_JS}({touch}, {motion_ms});")
+}
+
+const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MOTION) {
   if (window.__fluxmailBridge) return;
   window.__fluxmailBridge = true;
   function post(payload) {
@@ -200,54 +263,343 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
   }
   var root = document.getElementById('fluxmail-root');
   if (!root) return;
+  var box = root.parentElement, pan = box.parentElement;
+  // The least a wide page shrinks to on its own. A phone shows it whole, as
+  // a double tap enlarges it; a desktop keeps it readable and scrolls.
+  var FLOOR = TOUCH ? 0.4 : 0.7;
+  var MOST = 3;
+  var STEPS = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
   // The native viewport stays narrow even when it scrolls a wider WebView.
   // Never feed that expanded WebView width back into the fit calculation.
   var viewport = document.documentElement.clientWidth;
-  var minScale = 'zoom' in root.style ? 0.8 : 1;
-  var extent = 0, scale = 1, lastWidth = -1, lastHeight = 0, lastComplete = false, pending = false;
+  // `chosen` is the reader's own scale (null: fit the pane). `wrapped` is the
+  // scale the text wraps for after a zoom step (null: it wraps at the pane's
+  // width, and a pinch only enlarges it).
+  var natural = 0, fitted = 1, scale = 1, chosen = null, wrapped = null;
+  var start = null, frame = 0, resting = 0, pending = false, lastSent = '';
+  var zoom = { gesture: 0, x: 0, y: 0 };
+  function bodyHeight() {
+    return Math.ceil(Math.max(1, root.getBoundingClientRect().height, root.scrollHeight * scale));
+  }
   function reportSize() {
-    if (pending || !viewport) return;
-    var height = Math.ceil(Math.max(1, root.getBoundingClientRect().height, root.scrollHeight * scale));
-    // Until its images load, the page is shorter than it will be.
-    var complete = document.readyState === 'complete';
-    if (height !== lastHeight || extent !== lastWidth || complete !== lastComplete) {
-      lastHeight = height;
-      lastWidth = extent;
-      lastComplete = complete;
-      post({ type: 'layout', width: extent, height: height, complete: complete });
+    if (!viewport) return;
+    var height = bodyHeight();
+    var width = Math.round(natural * scale);
+    var wide = width > viewport;
+    // The box is what pans: engines count a child's size from before its
+    // transform as overflow too, so the root itself would pan too far.
+    box.style.width = Math.max(width, viewport) + 'px';
+    box.style.height = pan.style.height = height + 'px';
+    pan.style.overflowX = TOUCH && wide ? 'auto' : 'hidden';
+    if (pending) return;
+    var payload = {
+      type: 'layout',
+      width: wide && !TOUCH ? width : 0,
+      height: height,
+      // Until its images load, the page is shorter than it will be.
+      complete: document.readyState === 'complete'
+    };
+    if (scale !== 1 || zoom.gesture) {
+      payload.zoom = {
+        scale: scale, fitted: chosen === null && !start, gesture: zoom.gesture, x: zoom.x, y: zoom.y
+      };
     }
+    var key = JSON.stringify(payload);
+    if (key !== lastSent) {
+      lastSent = key;
+      post(payload);
+    }
+  }
+  // Styles for narrow screens go by the pane's width. The web view's own is
+  // that of a zoomed page, which would switch them back and forth.
+  var queries = [];
+  function collect(rules) {
+    Array.prototype.forEach.call(rules, function (rule) {
+      if (rule.media) queries.push({ media: rule.media, text: rule.media.mediaText });
+      if (rule.cssRules) collect(rule.cssRules);
+    });
+  }
+  // `max-width: 600px`, `width <= 600px`, `400px < width < 700px`.
+  var LENGTH = '([\\d.]+)(px|r?em|pt|pc|in|cm|mm)';
+  var WIDTH_FEATURE = new RegExp(
+    '\\(\\s*(?:(min|max)-width\\s*:\\s*' + LENGTH
+      + '|(?:' + LENGTH + '\\s*([<>]=?)\\s*)?width(?:\\s*([<>]=?)\\s*' + LENGTH + ')?)\\s*\\)',
+    'gi'
+  );
+  var UNITS = { px: 1, em: 16, rem: 16, pt: 4 / 3, pc: 16, 'in': 96, cm: 96 / 2.54, mm: 96 / 25.4 };
+  var TURNED = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
+  function holds(relation, size, unit) {
+    var limit = Number(size) * UNITS[unit.toLowerCase()];
+    switch (relation) {
+      case 'max': case '<=': return viewport <= limit;
+      case 'min': case '>=': return viewport >= limit;
+      case '<': return viewport < limit;
+      default: return viewport > limit;
+    }
+  }
+  function pinQueries() {
+    queries.forEach(function (query) {
+      var text = query.text.replace(
+        WIDTH_FEATURE,
+        function (_, side, size, unit, below, belowUnit, belowSign, sign, above, aboveUnit) {
+          var held = side
+            ? holds(side.toLowerCase(), size, unit)
+            : (!belowSign || holds(TURNED[belowSign], below, belowUnit))
+              && (!sign || holds(sign, above, aboveUnit));
+          return held ? '(min-width: 0px)' : '(max-width: 0px)';
+        }
+      );
+      if (query.media.mediaText !== text) query.media.mediaText = text;
+    });
+  }
+  // Lays the page out for `width` and returns the width it takes.
+  function measure(width) {
+    root.style.width = width + 'px';
+    var taken = root.scrollWidth;
+    if (taken > width) {
+      // Give fixed tables their full background. A percentage wider than
+      // 100% must not recursively enlarge its own containing block.
+      root.style.width = taken + 'px';
+      if (root.scrollWidth > taken) root.style.width = width + 'px';
+    }
+    return taken;
+  }
+  function paint() {
+    // Not CSS `zoom`: that wraps text anew at every scale, and Android
+    // enforces a minimum font size on what it shrinks.
+    root.style.transform = scale === 1 ? '' : 'scale(' + scale + ')';
+  }
+  function layOut() {
+    natural = measure(viewport);
+    fitted = Math.max(FLOOR, Math.min(1, viewport / natural));
+    if (wrapped) natural = measure(Math.floor(viewport / wrapped));
+    if (!start) {
+      if (TOUCH && chosen !== null && chosen <= fitted) chosen = null;
+      scale = chosen === null ? fitted : chosen;
+    }
+    paint();
   }
   function fit() {
     pending = false;
     if (!viewport) return;
-    if (minScale < 1) root.style.zoom = '1';
-    root.style.width = viewport + 'px';
-    var natural = root.scrollWidth;
-    scale = 1;
-    extent = 0;
-    if (natural > viewport) {
-      // Give fixed tables their full background. A percentage wider than
-      // 100% must not recursively enlarge its own containing block.
-      root.style.width = natural + 'px';
-      if (root.scrollWidth > natural) root.style.width = viewport + 'px';
-      scale = Math.max(minScale, viewport / natural);
-      if (scale < 1) root.style.zoom = String(scale);
-      if (natural * minScale > viewport) extent = Math.ceil(natural * minScale);
-    }
+    var left = pan.scrollLeft;
+    layOut();
     reportSize();
+    if (left) pan.scrollLeft = left;
   }
   function scheduleFit() {
     if (pending) return;
     pending = true;
     requestAnimationFrame(fit);
   }
+  // A zoom around `x`, `y` in the page's viewport: `begin`, any number of
+  // `apply`, `end`. Everything is relative to where it began, so the native
+  // side may lag behind without the error adding up.
+  function begin(x, y) {
+    cancelAnimationFrame(frame);
+    clearTimeout(resting);
+    resting = 0;
+    if (pending) fit();
+    start = { scale: scale, left: pan.scrollLeft, x: x, y: y, at: x };
+    zoom = { gesture: zoom.gesture + 1, x: 0, y: 0 };
+  }
+  function apply(next, x) {
+    scale = next;
+    start.at = x;
+    var grown = scale / start.scale;
+    if (!TOUCH) zoom.x = start.x * (grown - 1);
+    zoom.y = start.y * (grown - 1);
+    paint();
+    reportSize();
+    if (TOUCH) pan.scrollLeft = (start.left + start.x) * grown - x;
+  }
+  // Keeps the scale reached, or with `fits` follows the pane again.
+  function end(fits) {
+    cancelAnimationFrame(frame);
+    if (!start) return;
+    var y = start.y, before = bodyHeight(), rewraps = fits && wrapped;
+    start = null;
+    chosen = fits ? null : scale;
+    if (fits) wrapped = null;
+    if (rewraps) {
+      layOut();
+      zoom.y = (y + zoom.y) * bodyHeight() / before - y;
+    }
+    fit();
+  }
+  function endPinch() {
+    if (!start) return;
+    var near = Math.abs(scale / fitted - 1) < 0.03;
+    if (near) apply(fitted, start.at);
+    end(near);
+  }
+  function pinched(factor) {
+    return Math.min(MOST, Math.max(Math.min(fitted, start.scale), start.scale * factor));
+  }
+  // Zooms to `to`, or to the pane's width when null.
+  function glide(to, x, y) {
+    begin(x, y);
+    var from = scale, target = to === null ? fitted : to, began = null;
+    function step(now) {
+      if (began === null) began = now;
+      var t = MOTION > 0 ? Math.min(1, (now - began) / MOTION) : 1;
+      if (t < 1) {
+        apply(from * Math.pow(target / from, 1 - Math.pow(1 - t, 3)), x);
+        frame = requestAnimationFrame(step);
+      } else {
+        apply(target, x);
+        end(to === null);
+      }
+    }
+    frame = requestAnimationFrame(step);
+  }
+  // A desktop zoom step wraps the text anew, as a browser's does.
+  function wrapAt(next, x, y) {
+    begin(x, y);
+    start = null;
+    var height = bodyHeight(), width = natural * scale;
+    chosen = next;
+    wrapped = next;
+    layOut();
+    zoom.x = x * (natural * scale / width - 1);
+    zoom.y = y * (bodyHeight() / height - 1);
+    reportSize();
+  }
+  function zoomStep(up, x, y) {
+    var least = TOUCH ? fitted : STEPS[0];
+    var stops = STEPS.concat(fitted).filter(function (stop) {
+      return stop >= least && (up ? stop > scale + 0.01 : stop < scale - 0.01);
+    });
+    if (!stops.length) return;
+    var next = up ? Math.min.apply(null, stops) : Math.max.apply(null, stops);
+    if (Math.abs(next - fitted) < 0.01) next = null;
+    if (TOUCH) glide(next, x, y);
+    else wrapAt(next, x, y);
+  }
   window.addEventListener('message', function (event) {
-    var width = Math.floor(Number(event.data));
+    var words = String(event.data).split(' ');
+    var x = Number(words[1]) || 0, y = Number(words[2]) || 0;
+    switch (words[0]) {
+      case 'in': zoomStep(true, x, y); return;
+      case 'out': zoomStep(false, x, y); return;
+      case 'actual': glide(1, x, y); return;
+      // A step of a pinch or a turn of the wheel, by the factor `x`.
+      case 'scale':
+        if (!resting) begin(y, Number(words[3]) || 0);
+        clearTimeout(resting);
+        apply(pinched(scale / start.scale * x), start.x);
+        resting = setTimeout(function () {
+          resting = 0;
+          endPinch();
+        }, 200);
+        return;
+      case 'fit':
+        if (wrapped) wrapAt(null, x, y);
+        else glide(null, x, y);
+        return;
+    }
+    var width = Math.floor(Number(words[0]));
     if (Number.isFinite(width) && width > 0 && width !== viewport) {
       viewport = width;
+      pinQueries();
+      // A turned phone starts over; a desktop pane keeps the chosen scale.
+      if (TOUCH) {
+        cancelAnimationFrame(frame);
+        start = chosen = null;
+      }
       scheduleFit();
     }
   });
+  if (TOUCH) {
+    var spread = 0, tap = null, lastTap = null;
+    var between = function (touches) {
+      var a = touches[0], b = touches[1];
+      return {
+        x: (a.clientX + b.clientX) / 2,
+        y: (a.clientY + b.clientY) / 2,
+        spread: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY))
+      };
+    };
+    // Other fingers hold the page now: it goes on from where it is.
+    var regrip = function (touches) {
+      if (!start) return;
+      var fingers = between(touches), grown = scale / start.scale;
+      spread = fingers.spread / grown;
+      start.left = (pan.scrollLeft + fingers.x) / grown - start.x;
+      start.at = fingers.x;
+    };
+    document.addEventListener('touchstart', function (e) {
+      tap = null;
+      if (spread) {
+        regrip(e.touches);
+      } else if (e.touches.length > 1) {
+        var fingers = between(e.touches);
+        lastTap = null;
+        spread = fingers.spread;
+        begin(fingers.x, fingers.y);
+      } else if (e.touches.length === 1) {
+        tap = { x: e.touches[0].clientX, y: e.touches[0].clientY, at: e.timeStamp };
+      }
+    }, { passive: true });
+    document.addEventListener('touchmove', function (e) {
+      if (spread && e.touches.length > 1) {
+        if (e.cancelable) e.preventDefault();
+        var fingers = between(e.touches);
+        if (start) apply(pinched(fingers.spread / spread), fingers.x);
+      } else if (tap && Math.hypot(e.touches[0].clientX - tap.x, e.touches[0].clientY - tap.y) > 10) {
+        tap = null;
+      }
+    }, { passive: false });
+    var lifted = function (e) {
+      if (spread) {
+        if (e.touches.length > 1) {
+          regrip(e.touches);
+        } else {
+          spread = 0;
+          endPinch();
+        }
+        return;
+      }
+      var done = tap;
+      tap = null;
+      // A link opens at its first tap; holding selects text.
+      if (e.type !== 'touchend' || !done || e.timeStamp - done.at > 250 || e.target.closest('a')) {
+        lastTap = null;
+        return;
+      }
+      var twice = lastTap && done.at - lastTap.at < 350
+        && Math.hypot(done.x - lastTap.x, done.y - lastTap.y) < 32;
+      lastTap = twice ? null : done;
+      if (!twice) return;
+      e.preventDefault();
+      glide(scale > fitted * 1.03 ? null : Math.max(1, fitted * 1.5), done.x, done.y);
+    };
+    document.addEventListener('touchend', lifted, { passive: false });
+    document.addEventListener('touchcancel', lifted);
+  } else {
+    // A trackpad's pinch on macOS; elsewhere NSH hears it (`scale` above).
+    document.addEventListener('gesturestart', function (e) {
+      e.preventDefault();
+      begin(e.clientX, e.clientY);
+    });
+    document.addEventListener('gesturechange', function (e) {
+      e.preventDefault();
+      if (start) apply(pinched(e.scale), start.x);
+    });
+    document.addEventListener('gestureend', function (e) {
+      e.preventDefault();
+      endPinch();
+    });
+    // With the keyboard in the page, a browser engine would take these for
+    // a zoom of its own.
+    document.addEventListener('keydown', function (e) {
+      if (!e.ctrlKey || e.metaKey || e.altKey) return;
+      var step = { '+': 'in', '=': 'in', '-': 'out', '_': 'out', '0': 'fit' }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      post({ type: 'zoom', step: step });
+    });
+  }
   // A late image can change scrollWidth without changing the root's height.
   function imageChanged(event) {
     if (event.target.tagName === 'IMG') scheduleFit();
@@ -292,17 +644,25 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
   }
   window.addEventListener('load', reportSize);
   window.addEventListener('resize', function () {
-    if (!viewport) {
-      viewport = document.documentElement.clientWidth;
-      scheduleFit();
-    } else {
+    if (viewport) {
       reportSize();
+      return;
     }
+    viewport = document.documentElement.clientWidth;
+    pinQueries();
+    scheduleFit();
   });
+  // A touch screen's web view is always as wide as the pane.
+  if (!TOUCH) {
+    Array.prototype.forEach.call(document.styleSheets, function (sheet) {
+      collect(sheet.cssRules);
+    });
+    if (viewport) pinQueries();
+  }
   fit();
-})();"#;
+})"#;
 
-/// Parses a JSON payload emitted by [`READER_BRIDGE_JS`].
+/// Parses a JSON payload emitted by [`reader_bridge`].
 pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let kind = value.get("type")?.as_str()?;
@@ -323,6 +683,7 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
                 width: width.min(200_000.0) as f32,
                 height: height.clamp(24.0, 200_000.0) as f32,
                 complete,
+                zoom: value.get("zoom").and_then(parse_zoom),
             };
             Some(layout)
         }
@@ -342,19 +703,81 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
                 .and_then(link_destination);
             Some(BridgeMessage::Hover(href))
         }
+        "zoom" => {
+            let word = value.get("step")?.as_str()?;
+            [ZoomStep::In, ZoomStep::Out, ZoomStep::Fit]
+                .into_iter()
+                .find(|step| step.word() == word)
+                .map(BridgeMessage::Zoom)
+        }
         _ => None,
     }
+}
+
+fn parse_zoom(value: &serde_json::Value) -> Option<ZoomReport> {
+    let number = |key: &str| value.get(key)?.as_f64().filter(|number| number.is_finite());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped scales and offsets fit safely in f32"
+    )]
+    Some(ZoomReport {
+        scale: number("scale")?.clamp(0.1, 10.0) as f32,
+        fitted: value.get("fitted")?.as_bool()?,
+        gesture: u32::try_from(value.get("gesture")?.as_u64()?).ok()?,
+        shift_x: number("x")?.clamp(-200_000.0, 200_000.0) as f32,
+        shift_y: number("y")?.clamp(-200_000.0, 200_000.0) as f32,
+    })
 }
 
 /// Show the actual origin without credentials, tracking parameters or tokens.
 /// Clicks still go through `inspect_link` with the original, unmodified href.
 fn link_destination(href: &str) -> Option<String> {
-    let url = url::Url::parse(href).ok()?;
-    match url.scheme() {
-        "http" | "https" => Some(url.origin().ascii_serialization()),
-        "mailto" if !url.path().is_empty() => Some(format!("mailto:{}", url.path())),
-        _ => None,
+    if let Some(url) = web_url(href) {
+        return Some(url.origin().ascii_serialization());
     }
+    if let Some(number) = phone_number(href) {
+        return Some(format!("tel:{number}"));
+    }
+    let url = url::Url::parse(href).ok()?;
+    (url.scheme() == "mailto" && !url.path().is_empty()).then(|| format!("mailto:{}", url.path()))
+}
+
+/// The web address of `href` as a browser reads it. `//host` takes HTTPS: a
+/// message has no address of its own whose scheme it could share.
+fn web_url(href: &str) -> Option<url::Url> {
+    let href = trim_href(href);
+    let url = if href.starts_with("//") {
+        url::Url::parse(&format!("https:{href}"))
+    } else {
+        url::Url::parse(href)
+    }
+    .ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+fn trim_href(href: &str) -> &str {
+    href.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control())
+}
+
+/// The number a `tel:` link calls, without separators and parameters. `None`
+/// for anything but a number: `*` and `#` spell codes that change a phone's
+/// settings.
+fn phone_number(href: &str) -> Option<String> {
+    let rest = strip_prefix_ignore_ascii_case(trim_href(href), "tel:")?;
+    let decoded = decode_url_segment(rest);
+    let mut number = String::new();
+    for ch in decoded.split([';', ',', '?']).next()?.chars() {
+        match ch {
+            '0'..='9' => number.push(ch),
+            '+' if number.is_empty() => number.push(ch),
+            '-' | '.' | '(' | ')' | '\u{2010}'..='\u{2013}' => {}
+            ch if ch.is_whitespace() => {}
+            _ => return None,
+        }
+    }
+    number
+        .ends_with(|ch: char| ch.is_ascii_digit())
+        .then_some(number)
 }
 
 /// Removes dangerous invisible/spoofing characters (Unicode tags, bidi
@@ -459,8 +882,14 @@ pub(crate) fn sanitize_filename(raw: Option<&str>, fallback: &str) -> SafeFileNa
 
 /// Inspects a clicked link and returns whether to open directly, open in the
 /// composer, block, or ask the user to confirm with concrete risk reasons.
-pub(crate) fn inspect_link(href: &str, display_text: &str, is_phishing: bool) -> LinkDecision {
-    let trimmed = href.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
+/// `sender` is what is wrong with the message as a whole. A web address in
+/// the answer is the parsed one, so what opens is what was checked.
+pub(crate) fn inspect_link(
+    href: &str,
+    display_text: &str,
+    sender: Option<LinkWarning>,
+) -> LinkDecision {
+    let trimmed = trim_href(href);
     if trimmed.is_empty() {
         return LinkDecision::Blocked;
     }
@@ -470,87 +899,50 @@ pub(crate) fn inspect_link(href: &str, display_text: &str, is_phishing: bool) ->
         }
         return LinkDecision::Mailto(trimmed.to_owned());
     }
-    let is_https = strip_prefix_ignore_ascii_case(trimmed, "https://").is_some();
-    let is_http = strip_prefix_ignore_ascii_case(trimmed, "http://").is_some();
-    if !is_https && !is_http {
-        return LinkDecision::Blocked;
+    let mut warnings: Vec<LinkWarning> = sender.into_iter().collect();
+    if let Some(number) = phone_number(trimmed) {
+        return LinkDecision::Phone { number, warnings };
     }
-    let Some(parts) = parse_http_authority(trimmed) else {
+    let Some(url) = web_url(trimmed) else {
         return LinkDecision::Blocked;
     };
-    let mut warnings = Vec::new();
-    if is_phishing {
-        warnings.push(LinkWarning::PhishingMessage);
-    }
-    if is_http {
+    let Some(host) = web_host(&url) else {
+        return LinkDecision::Blocked;
+    };
+    if url.scheme() == "http" {
         warnings.push(LinkWarning::InsecureHttp);
     }
-    if parts.has_userinfo {
+    if !url.username().is_empty() || url.password().is_some() {
         warnings.push(LinkWarning::UserInfo);
     }
-    if parts.host.split('.').any(|label| {
-        label
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
-    }) {
-        warnings.push(LinkWarning::PunycodeHost);
-    }
-    if is_ip_host(&parts.host) {
-        warnings.push(LinkWarning::IpAddressHost);
+    match url.host() {
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
+            warnings.push(LinkWarning::IpAddressHost);
+        }
+        // The parser spells every international name in Punycode.
+        _ if host.split('.').any(|label| label.starts_with("xn--")) => {
+            warnings.push(LinkWarning::PunycodeHost);
+        }
+        _ => {}
     }
     if let Some(claimed_host) = extract_claimed_host(display_text)
-        && !hosts_align(&claimed_host, &parts.host)
+        && !hosts_align(&claimed_host, host)
     {
         warnings.push(LinkWarning::DisplayMismatch);
     }
+    let url = String::from(url);
     if warnings.is_empty() {
-        LinkDecision::Open(trimmed.to_owned())
+        LinkDecision::Open(url)
     } else {
-        LinkDecision::Confirm {
-            url: trimmed.to_owned(),
-            warnings,
-        }
+        LinkDecision::Confirm { url, warnings }
     }
 }
 
-struct AuthorityParts {
-    host: String,
-    has_userinfo: bool,
-}
-
-fn parse_http_authority(url: &str) -> Option<AuthorityParts> {
-    let after_scheme = strip_prefix_ignore_ascii_case(url, "https://")
-        .or_else(|| strip_prefix_ignore_ascii_case(url, "http://"))?;
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    if authority.is_empty() {
-        return None;
-    }
-    let (has_userinfo, host_port) = match authority.rsplit_once('@') {
-        Some((_, right)) => (true, right),
-        None => (false, authority),
-    };
-    let host = if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        host_port.get(1..end)?.to_ascii_lowercase()
-    } else {
-        host_port
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some(AuthorityParts { host, has_userinfo })
-}
-
-fn is_ip_host(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>().is_ok()
+/// The host of a parsed address, in lowercase and Punycode.
+fn web_host(url: &url::Url) -> Option<&str> {
+    url.host_str()
+        .map(|host| host.trim_end_matches('.'))
+        .filter(|host| !host.is_empty())
 }
 
 /// If the link's visible text looks like a URL or bare domain (e.g.
@@ -561,8 +953,14 @@ fn extract_claimed_host(display_text: &str) -> Option<String> {
     if text.is_empty() || text.contains(char::is_whitespace) {
         return None;
     }
-    if let Some(parts) = parse_http_authority(text) {
-        return Some(parts.host);
+    if ["https://", "http://"]
+        .iter()
+        .any(|scheme| strip_prefix_ignore_ascii_case(text, scheme).is_some())
+    {
+        // Text no browser could read as an address still claims to be one,
+        // which no destination matches.
+        let host = web_url(text).and_then(|url| web_host(&url).map(str::to_owned));
+        return Some(host.unwrap_or_else(|| text.to_owned()));
     }
     // Bare domain-like text such as `github.com/org/repo` or `account.google.com`.
     let candidate = text.split(['/', '?', '#']).next().unwrap_or_default();
@@ -621,7 +1019,7 @@ pub(crate) fn build_safe_html_document(
         .collect();
 
     let (processed_body, trackers_blocked, hidden_images_blocked, referenced_parts) =
-        rewrite_html_images(safe_html, &cid_map);
+        rewrite_html_images(safe_html, &cid_map, persistent || one_view);
     let img_src = fluxmail_proto::reader_image_sources(persistent, one_view);
     let csp = format!(
         "default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; \
@@ -638,22 +1036,24 @@ pub(crate) fn build_safe_html_document(
 <html>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no">
 <meta http-equiv="Content-Security-Policy" content="{csp}">
 <style>
 body {{ margin: 0; }}
-#fluxmail-root {{ display: flow-root; }}
+#fluxmail-pan {{ overflow: hidden; touch-action: pan-x pan-y; }}
+#fluxmail-box {{ overflow: hidden; overflow: clip; }}
+#fluxmail-root {{ display: flow-root; transform-origin: 0 0; }}
 fluxmail-html, fluxmail-body {{ display: block; }}
 img[src="{blocked}"]:not([height]) {{ display: none; }}
 </style>
 </head>
 <body>
-<div id="fluxmail-root">"#
+<div id="fluxmail-pan"><div id="fluxmail-box"><div id="fluxmail-root">"#
     );
     let start = document.len();
     document.push_str(&processed_body);
     let message = start..document.len();
-    document.push_str("</div>\n</body>\n</html>");
+    document.push_str("</div></div></div>\n</body>\n</html>");
 
     PreparedHtml {
         document,
@@ -672,9 +1072,12 @@ img[src="{blocked}"]:not([height]) {{ display: none; }}
 ///   sanitizer placeholders).
 /// - Rewrites `cid:` sources to `fluxmail-cid://part/<encoded_part_id>` and
 ///   records which attachment parts are inline-referenced.
+/// - Unless `loads_remote`, puts the sanitizer's placeholder for the remote
+///   images of an allowed sender, which would draw as broken ones.
 fn rewrite_html_images(
     html: &str,
     cid_map: &HashMap<String, String>,
+    loads_remote: bool,
 ) -> (String, u32, u32, HashSet<String>) {
     let mut out = String::with_capacity(html.len());
     let mut trackers = 0u32;
@@ -700,7 +1103,7 @@ fn rewrite_html_images(
                 hidden_images = hidden_images.saturating_add(1);
             }
             None => {
-                let rewritten = rewrite_cid_in_img_tag(tag, cid_map, &mut referenced);
+                let rewritten = rewrite_img_src(tag, cid_map, loads_remote, &mut referenced);
                 out.push_str(&rewritten);
             }
         }
@@ -898,59 +1301,53 @@ fn extract_attr_value(lower_tag: &str, name: &str) -> Option<String> {
     None
 }
 
-fn rewrite_cid_in_img_tag(
+fn rewrite_img_src(
     tag: &str,
     cid_map: &HashMap<String, String>,
+    loads_remote: bool,
     referenced: &mut HashSet<String>,
 ) -> String {
+    let Some((before, value, after)) = split_at_src(tag) else {
+        return tag.to_owned();
+    };
+    let value = value.trim();
+    if let Some(cid) = strip_prefix_ignore_ascii_case(value, "cid:") {
+        let Some(part) = cid_map.get(&normalize_cid(cid)) else {
+            return tag.to_owned();
+        };
+        referenced.insert(part.clone());
+        let part = encode_url_segment(part);
+        return format!("{before}{CID_SCHEME}://part/{part}{after}");
+    }
+    if !loads_remote && is_remote_resource_url(value) {
+        let blocked = fluxmail_proto::BLOCKED_IMAGE_SRC;
+        return format!("{before}{blocked}{after}");
+    }
+    tag.to_owned()
+}
+
+/// The tag up to the value of its `src`, that value without its quotes, and
+/// the rest.
+fn split_at_src(tag: &str) -> Option<(&str, &str, &str)> {
     let lower = tag.to_ascii_lowercase();
-    let Some(src_pos) = find_attr_in_lower(&lower, "src") else {
-        return tag.to_owned();
-    };
-    let after_name = tag.get(src_pos + 3..).unwrap_or_default();
-    let eq_offset = after_name.find('=');
-    let Some(eq_offset) = eq_offset else {
-        return tag.to_owned();
-    };
-    let after_eq = after_name.get(eq_offset + 1..).unwrap_or_default();
-    let ws_len = after_eq.len() - after_eq.trim_start().len();
-    let val_start = after_eq.get(ws_len..).unwrap_or_default();
-    let (quote_len, value, end_len) = match val_start.chars().next() {
-        Some(q @ ('"' | '\'')) => {
-            let inner = val_start.get(1..).unwrap_or_default();
-            let Some(end) = inner.find(q) else {
-                return tag.to_owned();
-            };
-            (1usize, inner.get(..end).unwrap_or_default(), end + 1)
+    let name_end = find_attr_in_lower(&lower, "src")? + "src".len();
+    let after_name = tag.get(name_end..)?;
+    let after_eq = after_name.get(after_name.find('=')? + 1..)?;
+    let quoted = after_eq.trim_start();
+    let (value, len) = match quoted.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let value = quoted.get(1..)?;
+            (value, value.find(quote)?)
         }
         _ => {
-            let end = val_start
+            let len = quoted
                 .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                .unwrap_or(val_start.len());
-            (0usize, val_start.get(..end).unwrap_or_default(), end)
+                .unwrap_or(quoted.len());
+            (quoted, len)
         }
     };
-    let Some(cid_raw) = strip_prefix_ignore_ascii_case(value.trim(), "cid:") else {
-        return tag.to_owned();
-    };
-    let cid_key = normalize_cid(cid_raw);
-    let Some(part_id) = cid_map.get(&cid_key) else {
-        return tag.to_owned();
-    };
-    referenced.insert(part_id.clone());
-    let encoded_part = encode_url_segment(part_id);
-    let replacement = format!("{CID_SCHEME}://part/{encoded_part}");
-    let val_abs_start = src_pos + 3 + eq_offset + 1 + ws_len + quote_len;
-    let val_abs_end = src_pos + 3 + eq_offset + 1 + ws_len + quote_len + end_len - quote_len;
-    let mut rebuilt = String::with_capacity(tag.len() + replacement.len());
-    if let Some(prefix) = tag.get(..val_abs_start) {
-        rebuilt.push_str(prefix);
-    }
-    rebuilt.push_str(&replacement);
-    if let Some(suffix) = tag.get(val_abs_end..) {
-        rebuilt.push_str(suffix);
-    }
-    rebuilt
+    let start = tag.len() - value.len();
+    Some((tag.get(..start)?, value.get(..len)?, value.get(len..)?))
 }
 
 fn find_attr_in_lower(lower_tag: &str, name: &str) -> Option<usize> {
@@ -1201,13 +1598,7 @@ fn combine_reason(base: &str, extra: Option<&str>) -> String {
 }
 
 fn extract_remote_host(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if trimmed.starts_with("//") {
-        let with_scheme = format!("https:{trimmed}");
-        parse_http_authority(&with_scheme).map(|a| a.host)
-    } else {
-        parse_http_authority(trimmed).map(|a| a.host)
-    }
+    web_url(url).and_then(|url| web_host(&url).map(str::to_owned))
 }
 
 fn truncate_snippet(raw: &str) -> String {
@@ -1533,30 +1924,26 @@ mod tests {
     #[test]
     fn link_inspector_catches_phishing_http_punycode_userinfo_and_ip() {
         assert_eq!(
-            inspect_link(
-                "https://github.com/zerx-lab/FluxMail",
-                "View results",
-                false
-            ),
+            inspect_link("https://github.com/zerx-lab/FluxMail", "View results", None),
             LinkDecision::Open("https://github.com/zerx-lab/FluxMail".to_owned())
         );
         assert_eq!(
-            inspect_link("mailto:support@example.org", "support", false),
+            inspect_link("mailto:support@example.org", "support", None),
             LinkDecision::Mailto("mailto:support@example.org".to_owned())
         );
         assert_eq!(
-            inspect_link("javascript:alert(1)", "click", false),
+            inspect_link("javascript:alert(1)", "click", None),
             LinkDecision::Blocked
         );
         assert_eq!(
-            inspect_link("file:///etc/passwd", "file", false),
+            inspect_link("file:///etc/passwd", "file", None),
             LinkDecision::Blocked
         );
 
         let LinkDecision::Confirm { warnings, .. } = inspect_link(
             "http://github.com@xn--pple-43d.com/login",
             "https://github.com/login",
-            true,
+            Some(LinkWarning::PhishingMessage),
         ) else {
             panic!("expected confirm decision");
         };
@@ -1567,11 +1954,94 @@ mod tests {
         assert!(warnings.contains(&LinkWarning::DisplayMismatch));
 
         let LinkDecision::Confirm { warnings, .. } =
-            inspect_link("https://192.168.1.10/admin", "Admin", false)
+            inspect_link("https://192.168.1.10/admin", "Admin", None)
         else {
             panic!("expected confirm for IP host");
         };
         assert_eq!(warnings, vec![LinkWarning::IpAddressHost]);
+    }
+
+    #[test]
+    fn a_link_is_judged_and_opened_by_the_host_a_browser_reads() {
+        let confirm = |url: &str, warning| LinkDecision::Confirm {
+            url: url.to_owned(),
+            warnings: vec![warning],
+        };
+        // The first letter is Cyrillic.
+        assert_eq!(
+            inspect_link("https://\u{430}pple.com/", "Sign in", None),
+            confirm("https://xn--pple-43d.com/", LinkWarning::PunycodeHost)
+        );
+        assert_eq!(
+            inspect_link(r"https://evil.example\.paypal.com/", "paypal.com", None),
+            confirm(
+                "https://evil.example/.paypal.com/",
+                LinkWarning::DisplayMismatch
+            )
+        );
+        assert_eq!(
+            inspect_link("https://0x7f.1/", "Status", None),
+            confirm("https://127.0.0.1/", LinkWarning::IpAddressHost)
+        );
+        // An international path is ordinary.
+        assert_eq!(
+            inspect_link("https://example.org/报价", "https://example.org/报价", None),
+            LinkDecision::Open("https://example.org/%E6%8A%A5%E4%BB%B7".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_link_without_a_scheme_takes_https_and_the_usual_checks() {
+        assert_eq!(
+            inspect_link("//shop.example/x", "Shop", None),
+            LinkDecision::Open("https://shop.example/x".to_owned())
+        );
+        assert_eq!(
+            inspect_link("//shop.example/x", "bank.example", None),
+            LinkDecision::Confirm {
+                url: "https://shop.example/x".to_owned(),
+                warnings: vec![LinkWarning::DisplayMismatch],
+            }
+        );
+        assert_eq!(
+            link_destination("//shop.example/x").as_deref(),
+            Some("https://shop.example")
+        );
+    }
+
+    #[test]
+    fn a_phone_link_asks_with_its_number_and_codes_are_blocked() {
+        assert_eq!(
+            inspect_link("tel:+1%20(555)%20010-0199;ext=7", "Call us", None),
+            LinkDecision::Phone {
+                number: "+15550100199".to_owned(),
+                warnings: Vec::new(),
+            }
+        );
+        assert_eq!(
+            inspect_link(
+                "TEL:5550100",
+                "Call us",
+                Some(LinkWarning::SuspiciousSender)
+            ),
+            LinkDecision::Phone {
+                number: "5550100".to_owned(),
+                warnings: vec![LinkWarning::SuspiciousSender],
+            }
+        );
+        for code in [
+            "tel:*%2306%23",
+            "tel:##002#",
+            "tel:",
+            "tel:+",
+            "tel:alert(1)",
+        ] {
+            assert_eq!(
+                inspect_link(code, "Call us", None),
+                LinkDecision::Blocked,
+                "{code}"
+            );
+        }
     }
 
     #[test]
@@ -1604,7 +2074,12 @@ mod tests {
         assert!(blocked.document.contains("data:image/gif;base64,"));
         assert!(!blocked.document.contains("track.example"));
         assert!(!blocked.document.contains("dark-logo.png"));
-        assert!(blocked.document.contains("visible.png"));
+        // The place of an image that may not load is kept, not its address.
+        assert!(!blocked.document.contains("visible.png"));
+        assert!(blocked.document.contains(&format!(
+            r#"<img src="{}" width="200" height="40">"#,
+            fluxmail_proto::BLOCKED_IMAGE_SRC
+        )));
         assert!(blocked.document.contains("Hi\u{200B} there"));
 
         let allowed = build_safe_html_document(&html, &attachments, true, false);
@@ -1679,6 +2154,7 @@ mod tests {
                 width: 0.0,
                 height: 420.0,
                 complete: false,
+                zoom: None,
             })
         );
         assert_eq!(
@@ -1687,6 +2163,24 @@ mod tests {
                 width: 200_000.0,
                 height: 24.0,
                 complete: true,
+                zoom: None,
+            })
+        );
+        assert_eq!(
+            parse_bridge_message(
+                r#"{"type":"layout","width":0,"height":900,"complete":true,"zoom":{"scale":0.5,"fitted":false,"gesture":2,"x":0,"y":120.5}}"#
+            ),
+            Some(BridgeMessage::Layout {
+                width: 0.0,
+                height: 900.0,
+                complete: true,
+                zoom: Some(ZoomReport {
+                    scale: 0.5,
+                    fitted: false,
+                    gesture: 2,
+                    shift_x: 0.0,
+                    shift_y: 120.5,
+                }),
             })
         );
         assert_eq!(
@@ -1707,6 +2201,10 @@ mod tests {
         assert_eq!(
             parse_bridge_message(r#"{"type":"hover","href":null}"#),
             Some(BridgeMessage::Hover(None))
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"zoom","step":"out"}"#),
+            Some(BridgeMessage::Zoom(ZoomStep::Out))
         );
     }
 

@@ -99,6 +99,51 @@ fn a_name_with_digits_in_the_line_above_is_not_the_code() {
 }
 
 #[test]
+fn a_year_or_a_name_with_a_number_is_a_code_only_where_it_is_called_one() {
+    for (subject, text) in [
+        (
+            "Changes to your account",
+            "From May 2025 you will need a passcode to sign in to Acme.",
+        ),
+        (
+            "You need a passcode from May 2025",
+            "From May 2025 you will need a passcode to sign in to Acme.",
+        ),
+        ("Changes to your account", "Use Auth0 to log in to Acme."),
+        ("", "从 2025年起登录需要验证码"),
+    ] {
+        assert_eq!(plain(subject, text), None, "{subject} / {text}");
+    }
+    for (subject, text, expected) in [
+        ("", "Your verification code is 2026", "2026"),
+        ("", "Your Acme passcode: 2026", "2026"),
+        ("", "2026 is your Acme verification code", "2026"),
+        ("", "验证码 2026，十分钟内有效", "2026"),
+        ("", "認証コードは2026です", "2026"),
+        ("", "Código de verificación: 2026", "2026"),
+        ("", "Your verification code: Abcd12", "Abcd12"),
+        (
+            "Your Acme login code",
+            "Enter this to sign in:\n2026",
+            "2026",
+        ),
+        ("Your Acme login code is 2025", "Your code is 2025", "2025"),
+        // Beside the code, neither makes it doubtful.
+        (
+            "You need a passcode from May 2025",
+            "From May 2025 you will need a passcode to sign in.\nYour verification code is 482913",
+            "482913",
+        ),
+    ] {
+        assert_eq!(
+            plain(subject, text).map(|found| found.code).as_deref(),
+            Some(expected),
+            "{subject} / {text}"
+        );
+    }
+}
+
+#[test]
 fn rejects_ambiguous_history_and_unrelated_numbers() {
     for (subject, text) in [
         ("验证码 010196", "请点击链接"),

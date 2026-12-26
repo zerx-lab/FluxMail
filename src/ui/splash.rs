@@ -13,33 +13,32 @@ use super::{
     titlebar::titlebar,
     tokens::{GUTTER, HAIRLINE, HERO_TILE, WELCOME_MAX_WIDTH, surface_radius},
 };
-use crate::{i18n::tr, store::use_preferences};
+use crate::i18n::tr;
 
 /// The surface of a window with no columns, `content` centered in it, and
 /// `over` the pages pushed above it off the desktops. iOS and Android
 /// title it with the app's name in the system's header.
 pub(crate) fn splash(content: impl IntoElement, over: Option<AnyElement>) -> AnyElement {
-    let prefs = use_preferences();
+    let surface = content_surface();
     window_page(
         view()
             .flex_1()
             .min_h(px(0.0))
-            .bg(move || content_surface(prefs))
+            .bg(surface)
             .child(titlebar())
             .child(centered(content)),
         over,
-        move |page| system_header(page.title(tr("app.name")), move || content_surface(prefs)),
+        move |page| system_header(page.title(tr("app.name")), surface),
     )
 }
 
 /// `content` in a column centered in the space there is, scrolling when it
 /// is taller, on the content's surface: the welcome inside a tab.
 pub(crate) fn centered_panel(content: impl IntoElement) -> impl IntoElement {
-    let prefs = use_preferences();
     view()
         .flex_1()
         .min_h(px(0.0))
-        .bg(move || content_surface(prefs))
+        .bg(content_surface())
         .child(centered(content))
 }
 

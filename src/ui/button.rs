@@ -11,6 +11,7 @@ use super::{
     kbd::kbd,
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     provider::{EmailProvider, provider_mark},
+    theme::{primary_hover, primary_pressed},
     tokens::{
         DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
         TITLE_CONTROL_HEIGHT, control_height, small_radius, touch_slop,
@@ -342,6 +343,22 @@ pub(crate) fn sized_icon_button(
         .child(glyph(Variant::Ghost, size, glyph_icon))
 }
 
+/// The one default command of a strip that has no room for its label: a
+/// square of `size` in the primary color showing `glyph`, named `name`
+/// (tracked) for screen readers and in a tooltip on the desktops.
+pub(crate) fn sized_primary_icon_button(
+    size: ButtonSize,
+    glyph_icon: Icon,
+    name: impl Fn() -> String + Copy + 'static,
+) -> ButtonElement {
+    styled_with(Variant::Primary, size, PRESS_SCALE_ICON)
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .when(is_desktop(), |button| {
+            button.tooltip(tip(name, Placement::Bottom))
+        })
+        .child(glyph(Variant::Primary, size, glyph_icon))
+}
+
 /// Keep focus and the hit target stable while an action reports its result.
 pub(super) fn feedback_icon_button(
     glyph_icon: impl Fn() -> Icon + 'static,
@@ -574,8 +591,8 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
     let button = match variant {
         Variant::Primary => button
             .bg(move || theme().primary)
-            .hover(|s| s.bg(move || theme().primary.opacity(0.9)))
-            .active(|s| s.bg(move || theme().primary.opacity(0.8))),
+            .hover(|s| s.bg(primary_hover))
+            .active(|s| s.bg(primary_pressed)),
         Variant::Outline => button
             .bg(move || theme().card)
             .border(HAIRLINE)

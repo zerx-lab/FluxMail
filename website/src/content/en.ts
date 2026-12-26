@@ -5,14 +5,12 @@ const finish = (credential: string) => ({
   text: `Open “Add account”, choose “Other email”, then enter your full address and the ${credential}.`,
 });
 
-const browserSteps = (name: string) => [
-  {
-    title: "Enter your address",
-    text: `Open “Add account” in FluxMail and enter your ${name} address.`,
-  },
+/** `address` and `signIn` name the app's choices and buttons as `locales/en.json` does. */
+const browserSteps = (address: string, signIn: string, company: string) => [
+  { title: "Enter your address", text: `Open “Add account” in FluxMail, ${address}.` },
   {
     title: "Sign in with your browser",
-    text: `Sign in on ${name}’s own page, including two-step verification.`,
+    text: `Press “${signIn}”, then sign in on ${company}’s own page, including two-step verification.`,
   },
   { title: "Allow access", text: "Return to FluxMail. Your mail starts syncing." },
 ];
@@ -338,7 +336,11 @@ export const en: Copy = {
       title: "Add Gmail",
       metaTitle: "Add Gmail | FluxMail",
       answer: "Enter your Gmail address, sign in on Google’s page and allow access.",
-      steps: browserSteps("Google"),
+      steps: browserSteps(
+        "choose “Google”, then enter your Gmail address",
+        "Sign in with Google",
+        "Google",
+      ),
       notes: ["Your network must be able to reach Google."],
       source: "Gmail Help",
     },
@@ -350,7 +352,11 @@ export const en: Copy = {
       metaTitle: "Add Outlook | FluxMail",
       answer:
         "Enter your Outlook or Hotmail address, sign in on Microsoft’s page and allow access.",
-      steps: browserSteps("Outlook"),
+      steps: browserSteps(
+        "choose “Other email”, enter your Outlook address, then press “Continue”",
+        "Sign in with browser",
+        "Microsoft",
+      ),
       notes: ["Work and school Microsoft 365 accounts may need approval from an administrator."],
       source: "Microsoft Support",
     },
@@ -487,7 +493,8 @@ export const en: Copy = {
         finish("authorization code"),
       ],
       notes: [
-        "These servers are in the Hangzhou region. FluxMail finds the right ones from your domain.",
+        "These servers are for the East China (Hangzhou) region. North China accounts use imap.qiye.163.com:993 and smtp.qiye.163.com:465, both with SSL/TLS.",
+        "FluxMail recognizes the region from your domain’s MX records.",
       ],
       source: "NetEase Business Mail Help (Chinese)",
     },

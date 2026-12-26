@@ -16,7 +16,7 @@ use crate::ops::{self, Op};
 use crate::shared::{Locked, Shared, Signals};
 use crate::{
     Delta, Error, MailboxAccess, MailboxRecord, NewMessage, RemoteError, RemoteErrorKind,
-    RemoteFolder, RemoteItem, StorageError, StoredMailbox, ThreadLinks, Uid, roles,
+    RemoteFolder, RemoteItem, StorageError, StoreSession, StoredMailbox, ThreadLinks, Uid, roles,
 };
 
 // Distinguish a locally wrapped reset checkpoint from an opaque server state.
@@ -26,6 +26,10 @@ const RESET: &str = "\u{1}reset:";
 /// of them at once.
 const CHECKS_PER_ROUND: usize = 500;
 const CHECKS_AT_ONCE: usize = 50;
+
+/// How many followed messages a full round asks for by id, shared among the
+/// folders that have some; each of those gets at least one.
+const FOLLOWS_PER_ROUND: usize = 100;
 
 /// A folder that is being listed anew, or whose listing left messages out.
 #[derive(Default, Deserialize, Serialize)]
@@ -49,6 +53,14 @@ pub(super) struct Reset {
     /// that messages the server cannot answer for do not hold back the rest.
     #[serde(default)]
     asked: Option<MessageId>,
+    /// The stored messages that no delta from `state` tells of, such as a
+    /// search hit older than the synced window. Every full round asks for
+    /// some of them by id, until a listing names them.
+    #[serde(default)]
+    followed: BTreeSet<MessageId>,
+    /// The last of `followed` asked for.
+    #[serde(default)]
+    followed_to: Option<MessageId>,
 }
 
 impl Reset {
@@ -63,6 +75,7 @@ impl Reset {
     pub(super) fn keep(&mut self, ids: impl IntoIterator<Item = MessageId>) {
         for id in ids {
             self.stale.remove(&id);
+            self.followed.remove(&id);
         }
     }
 
@@ -104,35 +117,63 @@ impl Reset {
         mailbox: MailboxId,
         id: MessageId,
     ) -> Result<(), Error> {
-        let Some(state) = storage
-            .mailbox(mailbox)?
-            .and_then(|stored| stored.sync_state)
-        else {
+        let Some(mut reset) = Self::of(storage, mailbox)? else {
             return Ok(());
-        };
-        let mut reset = match Self::decode(Some(&state))? {
-            None => Self {
-                state,
-                listed: true,
-                ..Self::default()
-            },
-            // The listing to come accounts for every message.
-            Some(reset) if reset.catching_up => return Ok(()),
-            Some(reset) => reset,
         };
         reset.stale.insert(id);
         reset.save(storage, mailbox)
     }
 
-    /// The next `limit` messages to ask for by id.
-    fn waiting(&self, limit: usize) -> Vec<MessageId> {
-        let after = self.asked.map_or(Bound::Unbounded, Bound::Excluded);
-        let before = self
-            .asked
-            .into_iter()
-            .flat_map(|asked| self.stale.range(..=asked));
-        self.stale
-            .range((after, Bound::Unbounded))
+    /// Has the messages `ids`, which came to `mailbox` by another way than
+    /// its listing, asked for by id from now on, unless the deltas of the
+    /// folder tell of them.
+    pub(super) fn follow(
+        storage: &mut Locked<'_>,
+        session: &dyn StoreSession,
+        mailbox: MailboxId,
+        ids: HashSet<MessageId>,
+    ) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Some(mut reset) = Self::of(storage, mailbox)? else {
+            return Ok(());
+        };
+        if session.reports_whole_folder(&reset.state) {
+            return Ok(());
+        }
+        reset.followed.extend(ids);
+        reset.save(storage, mailbox)
+    }
+
+    /// What is kept for `mailbox`; `None` when a listing to come accounts
+    /// for every message.
+    fn of(storage: &Locked<'_>, mailbox: MailboxId) -> Result<Option<Self>, Error> {
+        let Some(state) = storage
+            .mailbox(mailbox)?
+            .and_then(|stored| stored.sync_state)
+        else {
+            return Ok(None);
+        };
+        Ok(match Self::decode(Some(&state))? {
+            None => Some(Self {
+                state,
+                listed: true,
+                ..Self::default()
+            }),
+            Some(reset) => Some(reset).filter(|reset| !reset.catching_up),
+        })
+    }
+
+    /// The next `limit` of `ids` to ask for, starting after `asked`.
+    fn waiting(
+        ids: &BTreeSet<MessageId>,
+        asked: Option<MessageId>,
+        limit: usize,
+    ) -> Vec<MessageId> {
+        let after = asked.map_or(Bound::Unbounded, Bound::Excluded);
+        let before = asked.into_iter().flat_map(|asked| ids.range(..=asked));
+        ids.range((after, Bound::Unbounded))
             .chain(before)
             .take(limit)
             .copied()
@@ -140,7 +181,7 @@ impl Reset {
     }
 
     pub(super) fn save(&self, storage: &mut Locked<'_>, mailbox: MailboxId) -> Result<(), Error> {
-        if self.listed && self.stale.is_empty() {
+        if self.listed && self.stale.is_empty() && self.followed.is_empty() {
             storage.set_mailbox_sync_state(mailbox, Some(&self.state))?;
             return Ok(());
         }
@@ -341,7 +382,7 @@ impl Round<'_, '_, '_> {
                                 && u32::try_from(delta.upserted.len()).unwrap_or(u32::MAX) >= limit)
                     })
                 })
-                .filter(|&older| older != current.has_older);
+                .filter(|&older| older != current.mailbox.has_older);
             let listing = reset
                 .as_ref()
                 .is_some_and(|reset| !reset.catching_up && !reset.listed);
@@ -416,23 +457,59 @@ impl Round<'_, '_, '_> {
                 .and_then(|stored| stored.sync_state);
             Reset::decode(state.as_deref())?
                 .filter(|reset| reset.listed)
-                .map(|reset| reset.waiting(CHECKS_PER_ROUND))
+                .map(|reset| Reset::waiting(&reset.stale, reset.asked, CHECKS_PER_ROUND))
                 .unwrap_or_default()
         };
         for ids in waiting.chunks(CHECKS_AT_ONCE) {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
-            if self.check_by_id(mailbox, ids)?.is_break() {
+            if self.check_by_id(mailbox, ids, false)?.is_break() {
                 break;
             }
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Settles those of `ids` the server answers for. Breaks when asking for
-    /// more is of no use in this round.
-    fn check_by_id(&mut self, mailbox: MailboxId, ids: &[MessageId]) -> Step {
+    /// Asks the server for the next of the messages followed in `mailboxes`.
+    pub(super) fn check_followed(&mut self, mailboxes: &[MailboxId]) -> Step {
+        let mut waiting = Vec::new();
+        {
+            let storage = self.ctx.lock()?;
+            for &mailbox in mailboxes {
+                let state = storage
+                    .mailbox(mailbox)?
+                    .and_then(|stored| stored.sync_state);
+                if let Some(reset) = Reset::decode(state.as_deref())?
+                    && reset.listed
+                    && !reset.followed.is_empty()
+                {
+                    waiting.push((mailbox, reset));
+                }
+            }
+        }
+        let share = FOLLOWS_PER_ROUND
+            .checked_div(waiting.len())
+            .unwrap_or_default()
+            .max(1);
+        for (mailbox, reset) in waiting {
+            let next = Reset::waiting(&reset.followed, reset.followed_to, share);
+            for ids in next.chunks(CHECKS_AT_ONCE) {
+                if self.pause() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                if self.check_by_id(mailbox, ids, true)?.is_break() {
+                    break;
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Settles those of `ids`, which are `followed` or left out of a listing,
+    /// that the server answers for. Breaks when asking for more is of no use
+    /// in this round.
+    fn check_by_id(&mut self, mailbox: MailboxId, ids: &[MessageId], followed: bool) -> Step {
         let (folder, rows) = {
             let storage = self.ctx.lock()?;
             let Some(stored) = storage.mailbox(mailbox)? else {
@@ -480,6 +557,7 @@ impl Round<'_, '_, '_> {
         if protected.emptying {
             return Ok(ControlFlow::Break(()));
         }
+        let whole = self.driver.session.reports_whole_folder(&reset.state);
         let asked: HashSet<_> = rows.iter().map(|(id, _)| *id).collect();
         reset.keep(ids.iter().copied().filter(|id| !asked.contains(id)));
         let mut next = ControlFlow::Continue(());
@@ -489,6 +567,9 @@ impl Round<'_, '_, '_> {
             match answer {
                 Ok(Some(item)) => {
                     reset.keep([id]);
+                    if !whole {
+                        reset.followed.insert(id);
+                    }
                     found.push(item);
                 }
                 // A queued operation still needs the row.
@@ -510,7 +591,12 @@ impl Round<'_, '_, '_> {
                 }
             }
         }
-        reset.asked = ids.last().copied();
+        let last = ids.last().copied();
+        if followed {
+            reset.followed_to = last;
+        } else {
+            reset.asked = last;
+        }
         let updated = store_items(&mut storage, &stored, &protected, found)?;
         announce_upserts(&storage, updated.changed);
         if !removed.is_empty() {
@@ -625,8 +711,10 @@ fn apply_delta(
             }
         }
     }
-    if let Some(has_older) = has_older {
-        storage.set_mailbox_has_older(mailbox, has_older)?;
+    if let Some(has_older) = has_older
+        && storage.set_mailbox_has_older(mailbox, has_older)?
+    {
+        announce_mailboxes(storage, stored.mailbox.account)?;
     }
     match reset {
         Some(reset) if reset.catching_up && !delta.more => {

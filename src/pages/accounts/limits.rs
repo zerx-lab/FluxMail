@@ -199,6 +199,10 @@ pub(super) fn limits_dialog(
         error: signal(None),
     };
     let guard = Guard::new(form.error);
+    guard.hold(
+        move || form.dirty.with(Option::is_some),
+        move || form.busy.get(),
+    );
     let load = move || {
         form.typed.set(None);
         roots.set(ServerData::Loading);

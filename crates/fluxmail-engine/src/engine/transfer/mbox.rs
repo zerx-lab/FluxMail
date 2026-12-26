@@ -173,6 +173,24 @@ pub(super) fn read_eml(data: &[u8]) -> Result<Imported, Error> {
     Ok(imported(raw))
 }
 
+/// `raw` with every line ended in CRLF, as a server takes a message.
+pub(super) fn with_crlf(raw: Vec<u8>) -> Vec<u8> {
+    let mut previous = 0;
+    let bare = raw.iter().any(|&byte| {
+        let bare = byte == b'\n' && previous != b'\r';
+        previous = byte;
+        bare
+    });
+    if !bare {
+        return raw;
+    }
+    let mut lines = Vec::with_capacity(raw.len().saturating_add(raw.len() / 32));
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        push_line(&mut lines, without_eol(line));
+    }
+    lines
+}
+
 fn imported(raw: Vec<u8>) -> Imported {
     let flags = flags(&raw);
     Imported { raw, flags }

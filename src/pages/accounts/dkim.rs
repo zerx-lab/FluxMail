@@ -64,6 +64,8 @@ pub(super) fn dkim_dialog(
         error,
         guard: Guard::new(error),
     };
+    form.guard
+        .hold(move || form.dirty.get(), move || form.busy.get());
     let picked = signal(None::<IdentityId>);
     let selected = computed(move || {
         let wanted = picked.get();
@@ -83,7 +85,9 @@ pub(super) fn dkim_dialog(
         }
     };
     let choose = move |id| {
-        if form.busy.get_untracked() {
+        let current =
+            selected.with_untracked(|now| now.as_ref().is_some_and(|identity| identity.id == id));
+        if current || form.busy.get_untracked() {
             return;
         }
         form.leave(move || {

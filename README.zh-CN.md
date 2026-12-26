@@ -7,7 +7,7 @@
 **全平台原生邮件客户端：一个 Rust 引擎，一套协议，外壳中没有 Web 视图。**
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-![NSH 0.10](https://img.shields.io/badge/NSH-0.10-3b5bdb?style=flat-square)
+![NSH 0.11](https://img.shields.io/badge/NSH-0.11-3b5bdb?style=flat-square)
 [![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-native-1f2937?style=flat-square)](#平台)
 ![Status](https://img.shields.io/badge/status-early%20development-f59f00?style=flat-square)
 
@@ -84,7 +84,7 @@ OpenPGP(PGP/MIME、Autocrypt、WKS)与 S/MIME,支持 LDAP 证书查询，全部�
 
 写信时从回形针菜单进入附件中心，可以复用历史附件。也可在附件中心勾选文件，用所选附件新建空白邮件，不带入原信的收件人、主题和正文，不会自动发送。跨账户添加时请核对来源和发件身份。邮件大小以发件服务器的限制为准，包含编码开销；限制未知时，大邮件会先提示再由你决定是否继续。
 
-已缓存的文件可能被自动清理。选择「保留在本地」可避免自动清理，取消保留后文件重新由缓存管理。中途取消会停止后续下载。保留的文件仍属于原信，删除或替换原信、移除账户都可能移除文件。如需独立备份，请另存。
+已缓存的文件可能被自动清理。选择「保留在本地」可避免自动清理，取消保留后文件重新由缓存管理。中途取消会停止后续下载。保留的文件仍属于原信，删除或替换原信、移除账户，或邮件服务器重建文件夹，都可能移除文件。如需独立备份，请另存。
 
 </td>
 </tr>
@@ -104,7 +104,7 @@ CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
 </tr>
 </table>
 
-发件人的 HTML 保持原样：不在邮件上套主题，宽版式自动缩放适配。支持浅色、深色与跟随系统主题及强调色调色板，macOS 与 Windows 11 原生窗口玻璃效果，英文与简体中文界面，所有操作均可通过键盘完成。
+发件人的 HTML 保持原样：不在邮件上套主题，宽版式自动缩放适配。支持浅色、深色与跟随系统主题及强调色调色板，macOS 与 Windows 11 原生窗口玻璃效果，手机上的磨砂菜单与通知，英文与简体中文界面，所有操作均可通过键盘完成。
 
 ## 平台
 
@@ -119,7 +119,7 @@ CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
 
 ## 快速开始
 
-**环境要求:** Rust(edition 2024)、与 `nsh-*` crate 同版本(0.10.1)的 `nsh` CLI,以及 [`cargo-nextest`](https://nexte.st)。Linux 上需安装 GTK 4 开发库。
+**环境要求:** Rust(edition 2024)、与 `nsh-*` crate 同版本(0.11.0)的 `nsh` CLI,以及 [`cargo-nextest`](https://nexte.st)。Linux 上需安装 GTK 4 与 WebKitGTK 6.0 的开发库(Debian 和 Ubuntu 上为 `libgtk-4-dev` 与 `libwebkitgtk-6.0-dev`);应用运行时同样需要 WebKitGTK 6.0。
 
 ```sh
 git clone https://github.com/zerx-lab/FluxMail.git

@@ -6,11 +6,12 @@ use async_channel::Receiver;
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Endpoint, Event, Failure, FailureKind,
     FlagChange, GraphSettings, ImapSettings, Mailbox, MailboxRole, MessageBody, MessageId,
-    MessageScope, MessageSummary, NewAccount, Query, Quota, QuotaResource, Response, Search,
-    SearchCriteria, SearchScope, Security, ServerSettings, SyncState,
+    MessageMove, MessageScope, MessageSummary, NewAccount, Query, Quota, QuotaResource, Response,
+    Search, SearchCriteria, SearchScope, Security, ServerSettings, SyncState, UndoOutcome,
 };
 
 use super::Engine;
+use super::rig::undo;
 use crate::driver::{Job, Request};
 use crate::shared::Control;
 use crate::testing::{
@@ -507,24 +508,27 @@ fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_
     let [batch, entry]: [QueuedOp; 2] = storage.queued_ops(account).unwrap().try_into().unwrap();
     let mut worker_snapshot = ops::Op::decode(&entry).unwrap();
     let mut batch_snapshot = ops::Op::decode(&batch).unwrap();
-    let undo_archive = |message| Command::UndoMessageMove {
+    let undo_archive = |message| MessageMove {
         message,
         from: inbox,
         to: archive,
         junk_keywords: None,
     };
-
-    engine
-        .execute(Command::UndoMessageMove {
-            message: message.id,
-            from: inbox,
-            to: junk,
-            junk_keywords: Some(vec!["$NotJunk".to_owned()]),
-        })
-        .unwrap();
     // One message of a queued batch comes back; the other stays on its way,
     // also for a worker that listed the queue before.
-    engine.execute(undo_archive(other.id)).unwrap();
+    let undone = undo(
+        &engine,
+        vec![
+            MessageMove {
+                message: message.id,
+                from: inbox,
+                to: junk,
+                junk_keywords: Some(vec!["$NotJunk".to_owned()]),
+            },
+            undo_archive(other.id),
+        ],
+    );
+    assert_eq!(undone, [UndoOutcome::Undone, UndoOutcome::Undone]);
     assert!(!worker_snapshot.claim_move(&mut storage, &entry).unwrap());
     assert!(batch_snapshot.claim_move(&mut storage, &batch).unwrap());
     let ops::Op::Move { items, .. } = &batch_snapshot else {
@@ -540,15 +544,19 @@ fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_
         [batch.id]
     );
     // Claimed: the server may have it already.
-    assert!(matches!(
-        engine.execute(undo_archive(third.id)),
-        Err(Error::MessageBusy(id)) if id == third.id
-    ));
+    assert_eq!(
+        undo(&engine, vec![undo_archive(third.id)]),
+        [UndoOutcome::Busy]
+    );
 
     let restored = storage.message_location(message.id).unwrap().unwrap();
     assert_eq!(restored.mailbox, inbox);
-    assert_eq!(restored.uid, original.uid);
     assert_eq!(restored.remote_id, original.remote_id);
+    // Gmail has no uids: storage numbers what comes back in its own order.
+    let beside = storage.message_location(other.id).unwrap().unwrap();
+    assert_eq!(beside.mailbox, inbox);
+    assert_ne!(restored.uid, beside.uid);
+    assert_eq!(restored.saved, original.saved);
     assert_eq!(restored.keywords, ["$NotJunk", "later", "work"]);
     assert!(restored.flags.seen);
     assert!(restored.flags.flagged);
@@ -1592,6 +1600,7 @@ fn a_body_asked_for_during_a_round_is_served_before_the_round_ends() {
             location,
         },
         reply,
+        abandon: crate::Abandon::default(),
     };
     assert!(engine.shared.send(id, Control::Request(Box::new(job))));
     release.send(()).unwrap();

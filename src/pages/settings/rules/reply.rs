@@ -120,6 +120,13 @@ impl ReplyPane {
         if matches!((from, until), (Some(from), Some(until)) if until <= from) {
             return Err("rules.reply.error_range");
         }
+        if enabled
+            && until
+                .zip(ui::now_seconds())
+                .is_some_and(|(until, now)| until <= now)
+        {
+            return Err("rules.reply.error_past");
+        }
         if outlook && from.is_some() != until.is_some() {
             return Err("rules.reply.error_pair");
         }

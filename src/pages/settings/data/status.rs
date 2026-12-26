@@ -207,6 +207,12 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                     nsh_core::t!("data.export.skipped", messages = skipped)
                 }));
             }
+            let unreadable = report.unreadable;
+            if unreadable > 0 {
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.export.unreadable", messages = unreadable)
+                }));
+            }
         }
         TransferOutcome::Imported {
             messages,
@@ -452,6 +458,7 @@ fn item_label(item: BackupItem) -> &'static str {
         BackupItem::Tag => "data.item.tag",
         BackupItem::SavedSearch => "data.item.saved_search",
         BackupItem::Contact => "data.item.contact",
+        BackupItem::ContactGroup => "data.item.contact_group",
         BackupItem::Proxy => "data.item.proxy",
         BackupItem::ProxyMode => "data.item.proxy_mode",
         BackupItem::ProxyBypass => "data.item.proxy_bypass",

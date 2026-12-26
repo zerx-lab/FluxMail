@@ -1,10 +1,6 @@
 //! Saving the settings to a file, and choosing one to restore.
 
-use nsh_core::{
-    element::{pick_paths, pick_save_path},
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
-    prelude::*,
-};
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 
 use super::{Picker, restore};
 use crate::{
@@ -22,15 +18,14 @@ pub(super) fn section(store: Store) -> impl IntoElement {
     let restoring = signal(None::<BackupFile>);
     let choose = move || {
         picker.run(async move {
-            let picked = pick_paths(
-                OpenDialog::files()
-                    .title(nsh_core::t!("data.restore.title"))
-                    .button_label(nsh_core::t!("data.restore.choose"))
-                    .filter(backup_filter()),
-            )
-            .await
-            .map_err(Message::Unavailable)?;
-            if let Some(path) = picked.and_then(|paths| paths.into_iter().next()) {
+            let picked = file_dialog()
+                .title(nsh_core::t!("data.restore.title"))
+                .button_label(nsh_core::t!("data.restore.choose"))
+                .filter(backup_filter())
+                .open_file()
+                .await
+                .map_err(Message::Unavailable)?;
+            if let Some(path) = picked {
                 let backup = store.open_backup(path).await?;
                 restoring.try_set(Some(backup));
             }
@@ -45,7 +40,8 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                 view()
                     .gap_2()
                     .child(ui::note(tr("data.backup.includes")))
-                    .child(ui::note(tr("data.backup.excludes"))),
+                    .child(ui::note(tr("data.backup.excludes")))
+                    .child(ui::note(tr("data.backup.excludes_settings"))),
             )
             .child(if can_save_files() {
                 save_form(store, picker).into_element()
@@ -87,15 +83,14 @@ fn save_form(store: Store, picker: Picker) -> impl IntoElement {
             .get_untracked()
             .then(|| passphrase.get_untracked());
         picker.run(async move {
-            let picked = pick_save_path(
-                SaveDialog::new()
-                    .title(nsh_core::t!("data.backup.title"))
-                    .button_label(nsh_core::t!("data.backup.submit"))
-                    .file_name("fluxmail-backup.json")
-                    .filter(backup_filter()),
-            )
-            .await
-            .map_err(Message::Unavailable)?;
+            let picked = file_dialog()
+                .title(nsh_core::t!("data.backup.title"))
+                .button_label(nsh_core::t!("data.backup.submit"))
+                .file_name("fluxmail-backup.json")
+                .filter(backup_filter())
+                .save_file()
+                .await
+                .map_err(Message::Unavailable)?;
             if let Some(path) = picked {
                 store.back_up(path, secret);
                 batch(|| {

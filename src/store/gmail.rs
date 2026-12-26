@@ -49,6 +49,9 @@ pub(crate) enum SignInStep {
     /// The page is open in the browser; `offers_code` when the provider
     /// takes a device code as well.
     Browser { offers_code: bool },
+    /// No browser could open the page. The provider takes a device code as
+    /// well, so the person can go on with one, try again, or cancel.
+    Unopened,
     /// `code` is to be entered at `uri` before `expires_at` (Unix seconds).
     DeviceCode {
         code: SharedString,
@@ -85,7 +88,7 @@ fn takes_device_code(provider: &OAuthProvider) -> bool {
     }
 }
 
-/// What signs a new account in once the engine added its address.
+/// What signs an account in for the first time.
 pub(crate) enum AccountSetup {
     /// Google's sign-in in the browser, then the Gmail API.
     Gmail,
@@ -97,11 +100,11 @@ pub(crate) enum AccountSetup {
     },
 }
 
-/// How adding an account ended when nothing went wrong.
+/// How setting up an account ended when nothing went wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupEnd {
     Added,
-    /// The person ended the attempt; no account is left of it.
+    /// The person ended the attempt; no account is left of one it added.
     Cancelled,
 }
 
@@ -112,11 +115,13 @@ enum Stage {
     Done,
 }
 
-/// One try at adding an account, which [`Store::cancel_setup`] can end.
+/// One try at setting up an account, which [`Store::cancel_setup`] can end.
 #[derive(Clone)]
 pub(crate) struct Attempt {
     address: EmailAddress,
-    /// The account the engine added for it.
+    /// Whether it adds the account, which then goes with a failed attempt.
+    adds: bool,
+    /// The account the engine added for it, or the one it finishes.
     account: Rc<Cell<Option<AccountId>>>,
     stage: Rc<Cell<Stage>>,
     /// Closed once the attempt is cancelled; nothing is ever sent.
@@ -129,10 +134,20 @@ impl Attempt {
         let (cancel, closed) = async_channel::bounded(1);
         Self {
             address,
+            adds: true,
             account: Rc::default(),
             stage: Rc::new(Cell::new(Stage::Queued)),
             cancel,
             closed,
+        }
+    }
+
+    /// Finishes the account `id`, added before but never set up.
+    pub(crate) fn resuming(id: AccountId, address: EmailAddress) -> Self {
+        Self {
+            adds: false,
+            account: Rc::new(Cell::new(Some(id))),
+            ..Self::new(address)
         }
     }
 
@@ -145,10 +160,17 @@ impl Attempt {
     }
 }
 
-/// One account to add and set up. Requests run one at a time, so two
-/// browser sign-ins never race.
+/// The account a request sets up.
+enum Target {
+    New(NewAccount),
+    /// Added before, but never set up.
+    Unfinished(AccountId),
+}
+
+/// One account to set up. Requests run one at a time, so two browser
+/// sign-ins never race.
 pub(super) struct Request {
-    account: NewAccount,
+    target: Target,
     setup: AccountSetup,
     attempt: Attempt,
     reply: Sender<Result<SetupEnd, Message>>,
@@ -315,7 +337,19 @@ impl Store {
             let mut cancelled_here = false;
             let result = if let Some(backend) = self.backend.get() {
                 let events = backend.subscribe();
-                let show = |step| self.show_sign_in(id, step);
+                let show = |step: SignInStep| {
+                    if step == SignInStep::Unopened {
+                        // Also for a sign-in started from a notice, where
+                        // no panel shows.
+                        self.notifications.answer_sync(
+                            id,
+                            "accounts.auth.failed",
+                            self.account_address(id),
+                            Message::Label("accounts.auth.browser"),
+                        );
+                    }
+                    self.show_sign_in(id, step);
+                };
                 let signing_in = authorize(
                     &*backend,
                     &events,
@@ -351,11 +385,14 @@ impl Store {
             self.end_sign_in(id);
             self.authorizing
                 .update(|pending| pending.retain(|entry| *entry != id));
+            if result.is_ok() && !cancelled_here {
+                self.notifications.clear_sync(id);
+            }
             if let Err(message) = result
                 && message != Message::NotFound
                 && self.uses_oauth(id)
             {
-                self.notifications.push_sync(
+                self.notifications.answer_sync(
                     id,
                     "accounts.auth.failed",
                     self.account_address(id),
@@ -377,7 +414,7 @@ impl Store {
                 && let Some(address) = self.account_address(id)
             {
                 self.notifications
-                    .push_sync(id, "notifications.sync", Some(address), message);
+                    .answer_sync(id, "notifications.sync", Some(address), message);
             }
         });
     }
@@ -390,14 +427,36 @@ impl Store {
         setup: AccountSetup,
         attempt: &Attempt,
     ) -> Result<SetupEnd, Message> {
+        let account = NewAccount {
+            display_name: display_name.trim().to_owned(),
+            address: attempt.address.clone(),
+        };
+        self.set_up(Target::New(account), setup, attempt).await
+    }
+
+    /// Signs in the account `id`, which was added before but never set up:
+    /// the app ended while its sign-in waited. A failed or cancelled one
+    /// leaves the account as it was.
+    pub(crate) async fn resume_setup(
+        self,
+        id: AccountId,
+        setup: AccountSetup,
+        attempt: &Attempt,
+    ) -> Result<SetupEnd, Message> {
+        self.set_up(Target::Unfinished(id), setup, attempt).await
+    }
+
+    async fn set_up(
+        self,
+        target: Target,
+        setup: AccountSetup,
+        attempt: &Attempt,
+    ) -> Result<SetupEnd, Message> {
         let (reply, result) = async_channel::bounded(1);
         self.gmail_requests
             .get()
             .try_send(Request {
-                account: NewAccount {
-                    display_name: display_name.trim().to_owned(),
-                    address: attempt.address.clone(),
-                },
+                target,
                 setup,
                 attempt: attempt.clone(),
                 reply,
@@ -423,15 +482,17 @@ impl Store {
         if attempt.stage.get() == Stage::Done || attempt.is_cancelled() {
             return;
         }
-        self.cancelled_setups
-            .with(|ending| ending.push(attempt.address.clone()));
+        if attempt.adds {
+            self.cancelled_setups
+                .with(|ending| ending.push(attempt.address.clone()));
+        }
         attempt.cancel.close();
     }
 
     // A sign-in survives closing the settings page while the browser is open.
     pub(super) async fn run_gmail(self, jobs: Receiver<Request>) {
         while let Ok(Request {
-            account,
+            target,
             setup,
             attempt,
             reply,
@@ -441,10 +502,13 @@ impl Store {
             let result = if attempt.is_cancelled() {
                 Ok(SetupEnd::Cancelled)
             } else {
-                self.connect(account, setup, &attempt).await
+                match target {
+                    Target::New(account) => self.connect(account, setup, &attempt).await,
+                    Target::Unfinished(id) => self.resume(id, setup, &attempt).await,
+                }
             };
             attempt.stage.set(Stage::Done);
-            if attempt.is_cancelled() {
+            if attempt.adds && attempt.is_cancelled() {
                 self.cancelled_setups.with(|ending| {
                     if let Some(at) = ending.iter().position(|known| *known == attempt.address) {
                         ending.remove(at);
@@ -490,45 +554,12 @@ impl Store {
         };
 
         attempt.account.set(Some(id));
-        let (method, methods) = async_channel::bounded(1);
-        let show = |step| self.show_sign_in(id, step);
-        let steering = Some(Steering {
-            first: SignInMethod::Browser,
-            methods: &methods,
-            show: &show,
-        });
-        let signing_in = async {
-            match setup {
-                AccountSetup::Gmail => sign_in(&*backend, &events, id, open_url, steering).await,
-                AccountSetup::Servers { settings, secret } => {
-                    configure(&*backend, &events, id, settings, secret, open_url, steering).await
-                }
-            }
-        };
-        // Cancelled before the account was there: do not even start.
-        let failure = if attempt.is_cancelled() {
-            None
-        } else {
-            self.sign_ins.with(|controls| {
-                controls.insert(
-                    id,
-                    SignInControl {
-                        method,
-                        cancel: attempt.cancel.clone(),
-                    },
-                )
-            });
-            let outcome = race(signing_in, attempt.cancelled()).await;
-            self.end_sign_in(id);
-            let failure = match outcome {
-                Either::First(Ok(())) => return Ok(SetupEnd::Added),
-                Either::First(Err(message)) => Some(message),
-                Either::Second(()) if finished(&events, id) => return Ok(SetupEnd::Added),
-                Either::Second(()) => None,
-            };
-            end_authorization(&*backend, id).await;
-            failure
-        };
+        let result = self
+            .sign_in_first(&*backend, &events, id, setup, attempt)
+            .await;
+        if result == Ok(SetupEnd::Added) {
+            return result;
+        }
         match self.withdraw(&*backend, &events, id).await {
             Ok(Withdrawal::Removed) => {}
             // The person removed the account from the list meanwhile.
@@ -543,10 +574,78 @@ impl Store {
                 );
             }
         }
-        match failure {
-            Some(message) if !attempt.is_cancelled() => Err(message),
+        match result {
+            Err(message) if !attempt.is_cancelled() => Err(message),
             _ => Ok(SetupEnd::Cancelled),
         }
+    }
+
+    async fn resume(
+        self,
+        id: AccountId,
+        setup: AccountSetup,
+        attempt: &Attempt,
+    ) -> Result<SetupEnd, Message> {
+        let backend = self.backend.get().ok_or(Message::NotReady)?;
+        let events = backend.subscribe();
+        match self
+            .sign_in_first(&*backend, &events, id, setup, attempt)
+            .await
+        {
+            // The person removed the account from the list meanwhile.
+            Err(Message::NotFound) => Ok(SetupEnd::Cancelled),
+            result => result,
+        }
+    }
+
+    /// Signs the account `id` in with `setup` for the first time, until
+    /// `attempt` is cancelled. The account stays, whatever the end.
+    async fn sign_in_first(
+        self,
+        backend: &dyn Backend,
+        events: &Receiver<Event>,
+        id: AccountId,
+        setup: AccountSetup,
+        attempt: &Attempt,
+    ) -> Result<SetupEnd, Message> {
+        // Cancelled before the account was there: do not even start.
+        if attempt.is_cancelled() {
+            return Ok(SetupEnd::Cancelled);
+        }
+        let (method, methods) = async_channel::bounded(1);
+        let show = |step| self.show_sign_in(id, step);
+        let steering = Some(Steering {
+            first: SignInMethod::Browser,
+            methods: &methods,
+            show: &show,
+        });
+        let signing_in = async {
+            match setup {
+                AccountSetup::Gmail => sign_in(backend, events, id, open_url, steering).await,
+                AccountSetup::Servers { settings, secret } => {
+                    configure(backend, events, id, settings, secret, open_url, steering).await
+                }
+            }
+        };
+        self.sign_ins.with(|controls| {
+            controls.insert(
+                id,
+                SignInControl {
+                    method,
+                    cancel: attempt.cancel.clone(),
+                },
+            )
+        });
+        let outcome = race(signing_in, attempt.cancelled()).await;
+        self.end_sign_in(id);
+        let result = match outcome {
+            Either::First(Ok(())) => return Ok(SetupEnd::Added),
+            Either::First(Err(message)) => Err(message),
+            Either::Second(()) if finished(events, id) => return Ok(SetupEnd::Added),
+            Either::Second(()) => Ok(SetupEnd::Cancelled),
+        };
+        end_authorization(backend, id).await;
+        result
     }
 
     /// Removes an account whose setup did not finish, and returns once this
@@ -757,7 +856,10 @@ async fn authorize<F: Future<Output = bool>>(
                     opened = false;
                     continue;
                 }
-                if !shown {
+                if !shown && steering.is_some() && takes_device_code(&provider) {
+                    // The panel stays: a code needs no browser here.
+                    show(SignInStep::Unopened);
+                } else if !shown {
                     return Err(if provider == OAuthProvider::Google {
                         Message::GoogleBrowser
                     } else {

@@ -1,9 +1,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AutocryptPreference, Command, CryptoScheme, EmailAddress, EncryptionRecommendation,
-    Endpoint, Failure, FailureKind, InvitationMethod, KeyGeneration, KeyId, KeyInfo, KeyOrigin,
-    MailboxRole, MessageId, Protection, Query, Response,
+    AccountId, AutocryptPreference, Bytes, Command, CryptoScheme, EmailAddress,
+    EncryptionRecommendation, Endpoint, Failure, FailureKind, InvitationMethod, KeyGeneration,
+    KeyId, KeyImport, KeyInfo, KeyOrigin, KeyRevocationReason, MailboxRole, MessageId, Protection,
+    Query, Response,
 };
 
 use super::super::tests::render_outgoing;
@@ -180,6 +183,163 @@ fn read(engine: &Engine, id: MessageId) {
 
 fn peer_of(fx: &Fixture, account: AccountId, address: &str) -> Option<AutocryptPeer> {
     fx.storage.autocrypt_peer(account, address).unwrap()
+}
+
+#[test]
+fn a_message_that_is_slow_to_open_holds_up_no_other() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    pgp.opens_as(b"Content-Type: text/plain\r\n\r\nhi\r\n");
+    let slow = seed(
+        &fx,
+        account,
+        &[b"From: bob@example.org\r\n".as_slice(), ENCRYPTED].concat(),
+    );
+    let other = seed(
+        &fx,
+        account,
+        b"From: carol@example.org\r\nAutocrypt: addr=carol@example.org; \
+          keydata=carol@example.org\r\n\r\nhi\r\n",
+    );
+    let wait = Duration::from_secs(10);
+    let (began, release) = pgp.hold_next_open();
+    let (reads, was_read) = channel();
+    let engine = &engine;
+    std::thread::scope(|scope| {
+        scope.spawn(move || read(engine, slow));
+        began.recv_timeout(wait).unwrap();
+        scope.spawn(move || {
+            read(engine, other);
+            reads.send(()).ok();
+        });
+        let outcome = was_read.recv_timeout(wait);
+        release.send(()).ok();
+        assert!(outcome.is_ok(), "the other message waited");
+    });
+}
+
+#[test]
+fn an_issuer_that_is_slow_to_answer_holds_up_only_the_message_being_written() {
+    type Work = fn(&Engine, AccountId);
+    let works: [(&str, Work); 3] = [
+        ("the recommendation", |engine, account| {
+            let found = recommend(engine, account, &["bob@example.org"], None);
+            assert_eq!(found, Disable);
+        }),
+        ("the draft", |engine, account| {
+            write_to_bob(engine, account, true);
+        }),
+        ("the message", |engine, account| {
+            write_to_bob(engine, account, false);
+        }),
+    ];
+    for (name, work) in works {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.com").id;
+        let (engine, pgp) = start(&fx);
+        let own = fx
+            .storage
+            .clone()
+            .put_key(NewKey {
+                scheme: CryptoScheme::Smime,
+                fingerprint: "ADA".to_owned(),
+                addresses: vec!["ada@example.com".to_owned()],
+                names: Vec::new(),
+                secret: true,
+                account: Some(account),
+                created: 1,
+                expires: None,
+                origin: KeyOrigin::Imported,
+                protected: false,
+                pending: false,
+                revoked: false,
+                public: b"ada@example.com".to_vec(),
+            })
+            .unwrap();
+        fx.secrets
+            .set(SecretSlot::PrivateKey(own.info.id), "secret")
+            .unwrap();
+        key_of(&fx, "bob@example.org", KeyOrigin::Signature, None);
+        let other = seed(
+            &fx,
+            account,
+            b"From: carol@example.org\r\nAutocrypt: addr=carol@example.org; \
+              keydata=carol@example.org\r\n\r\nhi\r\n",
+        );
+        let wait = Duration::from_secs(10);
+        let (began, release) = pgp.hold_next_trust();
+        let (reads, was_read) = channel();
+        let engine = &engine;
+        std::thread::scope(|scope| {
+            scope.spawn(move || work(engine, account));
+            began.recv_timeout(wait).unwrap();
+            scope.spawn(move || {
+                read(engine, other);
+                reads.send(()).ok();
+            });
+            let outcome = was_read.recv_timeout(wait);
+            release.send(()).ok();
+            assert!(outcome.is_ok(), "{name} held up the other message");
+        });
+    }
+}
+
+/// Encrypts a message to Bob, whose certificate nobody vouches for.
+fn write_to_bob(engine: &Engine, account: AccountId, draft: bool) {
+    let smime = Protection {
+        scheme: CryptoScheme::Smime,
+        sign: true,
+        encrypt: true,
+        inline: false,
+    };
+    let message = outgoing(&["bob@example.org"], &[], &[]);
+    let refused = render_outgoing(&engine.shared, account, &message, Some(smime), draft);
+    assert!(
+        matches!(&refused, Err(Error::Crypto(CryptoError::Unusable(_)))),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn importing_an_older_copy_of_a_key_does_not_undo_its_revocation() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    let own = generate(&engine, account);
+    engine
+        .execute(Command::RevokeKey {
+            id: own.id,
+            reason: KeyRevocationReason::Superseded,
+            description: String::new(),
+        })
+        .unwrap();
+    for (account, copy) in [
+        (Some(account), "secret-key:ada@example.com"),
+        (None, "bob@example.org+revoked"),
+        (None, "bob@example.org"),
+    ] {
+        engine
+            .execute(Command::ImportKey(KeyImport {
+                account,
+                data: Bytes(copy.as_bytes().to_vec()),
+                passphrase: None,
+            }))
+            .unwrap();
+    }
+    let Response::Keys(keys) = engine.query(Query::Keys).unwrap() else {
+        panic!("wrong response")
+    };
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|key| key.revoked), "{keys:?}");
+    // The secret part says the same, so that a backup of it does too.
+    assert_eq!(
+        fx.secrets
+            .get(SecretSlot::PrivateKey(own.id))
+            .unwrap()
+            .as_deref(),
+        Some("secret-key:ada@example.com+revoked")
+    );
 }
 
 #[test]
@@ -545,6 +705,48 @@ fn an_encrypted_message_to_several_people_gossips_the_visible_recipients_keys() 
         },
     );
     assert!(!headers_of(&inline).contains("Autocrypt-Gossip"));
+}
+
+#[test]
+fn a_key_is_found_however_an_international_domain_is_spelled() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    let mail = b"From: bob@xn--bcher-kva.example\r\nTo: ada@example.com\r\n\
+        Date: Sun, 30 Nov 2025 00:00:00 +0000\r\n\
+        Autocrypt: addr=bob@xn--bcher-kva.example; keydata=bob-key\r\n\r\nhi\r\n";
+    super::super::received_headers(&engine.shared, account, mail).unwrap();
+    key_of(&fx, "eve@b\u{fc}cher.example", KeyOrigin::Imported, None);
+
+    for (who, key) in [
+        ("bob@xn--bcher-kva.example", "bob-key"),
+        ("bob@b\u{fc}cher.example", "bob-key"),
+        ("eve@xn--bcher-kva.example", "eve@b\u{fc}cher.example"),
+        ("eve@b\u{fc}cher.example", "eve@b\u{fc}cher.example"),
+    ] {
+        assert_eq!(
+            recommend(&engine, account, &[who], None),
+            Available,
+            "{who}"
+        );
+        // Gossip shows which key each was encrypted to.
+        autocrypt_peer(&fx, account, "carol@example.org", 0, false, None);
+        render_outgoing(
+            &engine.shared,
+            account,
+            &outgoing(&[who, "carol@example.org"], &[], &[]),
+            Some(ENCRYPT),
+            false,
+        )
+        .unwrap();
+        let head = headers_of(&pgp.protected().pop().unwrap());
+        assert!(
+            head.contains(&format!("keydata={key}\r\n")),
+            "{who}: {head}"
+        );
+    }
+    assert!(peer_of(&fx, account, "bob@b\u{fc}cher.example").is_none());
 }
 
 #[test]

@@ -21,8 +21,9 @@
 //!    that imitate Exchange answer: `https://<domain>/autodiscover/autodiscover.xml`,
 //!    `https://autodiscover.<domain>/autodiscover/autodiscover.xml`, the HTTPS
 //!    URL that `http://autodiscover.<domain>/autodiscover/autodiscover.xml`
-//!    redirects to, then the host of the `_autodiscover._tcp.<domain>` SRV
-//!    record;
+//!    redirects to (which must be on the domain's own site, like the servers
+//!    its answer names, as plain HTTP proves nothing), then the host of the
+//!    `_autodiscover._tcp.<domain>` SRV record;
 //! 9. Microsoft Autodiscover v2, which tells whether the domain is on
 //!    Microsoft 365.
 //!

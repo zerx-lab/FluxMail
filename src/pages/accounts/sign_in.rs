@@ -31,10 +31,14 @@ pub(in crate::pages) fn sign_in_panel(
     step: impl Fn() -> Option<(AccountId, SignInStep)> + 'static,
     cancel: Option<Rc<dyn Fn()>>,
 ) -> impl IntoElement {
+    // The steps of every account share one signal: only this one's change
+    // may replace the panel, with what was typed in it.
+    let step = computed(step);
     dynamic(move || {
-        let (id, step) = step()?;
+        let (id, step) = step.get()?;
         let content = match step {
             SignInStep::Browser { offers_code } => browser(store, id, offers_code).into_element(),
+            SignInStep::Unopened => unopened(store, id).into_element(),
             SignInStep::DeviceCode {
                 code,
                 uri,
@@ -64,6 +68,45 @@ pub(in crate::pages) fn sign_in_panel(
             .into_element(),
         )
     })
+}
+
+fn use_code_button(store: Store, id: AccountId) -> impl IntoElement {
+    ui::sized_icon_label_button(
+        Variant::Outline,
+        ui::ButtonSize::Sm,
+        Icon::Code,
+        tr("accounts.device.use_code"),
+    )
+    .self_start()
+    .on_press(move || {
+        store.switch_sign_in(id, SignInMethod::DeviceCode);
+    })
+}
+
+/// No browser opened the page: a code needs none, or it is tried again.
+fn unopened(store: Store, id: AccountId) -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(ui::inline_error(tr("accounts.auth.browser")))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(use_code_button(store, id))
+                .child(
+                    ui::sized_icon_label_button(
+                        Variant::Ghost,
+                        ui::ButtonSize::Sm,
+                        Icon::SignIn,
+                        tr("accounts.device.use_browser"),
+                    )
+                    .on_press(move || {
+                        store.switch_sign_in(id, SignInMethod::Browser);
+                    }),
+                ),
+        )
 }
 
 /// The page is open in the browser: other ways when it does not work here.
@@ -98,18 +141,7 @@ fn browser(store: Store, id: AccountId, offers_code: bool) -> impl IntoElement {
     view()
         .gap_3()
         .child(ui::note(tr("accounts.device.browser_hint")))
-        .child(offers_code.then(|| {
-            ui::sized_icon_label_button(
-                Variant::Outline,
-                ui::ButtonSize::Sm,
-                Icon::Code,
-                tr("accounts.device.use_code"),
-            )
-            .self_start()
-            .on_press(move || {
-                store.switch_sign_in(id, SignInMethod::DeviceCode);
-            })
-        }))
+        .child(offers_code.then(|| use_code_button(store, id)))
         .child(
             ui::disclosure_button(
                 tr("accounts.device.stuck"),

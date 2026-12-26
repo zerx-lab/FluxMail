@@ -1,15 +1,17 @@
-//! Task & outbox center: title-bar bell popover on desktop and modal dialog on
-//! compact screens, showing live outgoing queue items plus recent completed tasks.
+//! The outbox: title-bar bell popover on desktop and modal dialog on compact
+//! screens, showing live outgoing queue items plus recent completed tasks.
 
 use fluxmail_proto::{
-    BlindCopy, BlindCopyState, OperationId, OperationKind, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, PendingOperation,
+    BlindCopy, BlindCopyState, ComposeId, OperationId, OperationKind, OutboxId, OutboxItem,
+    OutboxKind, OutboxState, PendingOperation,
 };
+use nsh_base::PopoverEvent;
 use nsh_core::prelude::*;
 
 use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
+    nav::{Nav, ensure_nav},
     store::{Message, Store, TaskOutcome, TaskRecord, outbox_failure, use_store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
@@ -24,7 +26,7 @@ pub(crate) fn task_bell() -> impl IntoElement {
     let open = signal(false);
     let trigger = ui::notification_bell_trigger(
         move || store.active_task_count(),
-        move || store.has_failed_tasks(),
+        move || store.failed_task_count(),
         tr("tasks.bell"),
         move || open.get(),
     );
@@ -32,10 +34,18 @@ pub(crate) fn task_bell() -> impl IntoElement {
         trigger,
         Align::End,
         POPOVER_WIDTH,
-        extensions.render_surface(SurfaceId::TASKS, move || task_panel(store)),
+        extensions.render_surface(SurfaceId::TASKS, move || {
+            task_panel(store, move || {
+                open.try_set(false);
+            })
+        }),
     )
-    .on_open(move || open.set(true))
-    .on_close(move || open.set(false))
+    .open(move || Some(open.get()))
+    .on_open_change(move |event: &PopoverEvent| {
+        if let PopoverEvent::OpenChange(next, _) = event {
+            open.set(*next);
+        }
+    })
 }
 
 /// Modal outbox/task dialog used on compact/mobile layouts.
@@ -52,12 +62,18 @@ pub(crate) fn outbox_dialog(open: Signal<bool>) -> impl IntoElement {
             close,
             view()
                 .child(ui::dialog_header(title, close))
-                .child(extensions.render_surface(SurfaceId::TASKS, move || task_panel(store))),
+                .child(extensions.render_surface(SurfaceId::TASKS, move || {
+                    task_panel(store, move || {
+                        open.try_set(false);
+                    })
+                })),
         )
     })
 }
 
-fn task_panel(store: Store) -> impl IntoElement {
+/// `leave` closes the panel, for a composer that opens from it.
+fn task_panel(store: Store, leave: impl Fn() + Copy + 'static) -> impl IntoElement {
+    let nav = ensure_nav();
     let items = computed(move || store.outbox());
     let recent = computed(move || store.recent_tasks());
     let changes = computed(move || store.pending_operations());
@@ -68,7 +84,7 @@ fn task_panel(store: Store) -> impl IntoElement {
         let Some(request) = pending.get() else { return };
         store.run_operation(async move {
             let subject = request.subject.clone();
-            if let Err(error) = request.run(store).await {
+            if let Err(error) = request.run(store, nav, leave).await {
                 store.report_for("notifications.outbox_action", subject, error);
             }
             pending.try_set(None);
@@ -198,6 +214,7 @@ fn task_panel(store: Store) -> impl IntoElement {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutboxAction {
     Retry,
+    Edit,
     Cancel,
 }
 
@@ -209,9 +226,10 @@ struct OutboxRequest {
 }
 
 impl OutboxRequest {
-    async fn run(self, store: Store) -> Result<(), Message> {
+    async fn run(self, store: Store, nav: Nav, leave: impl Fn()) -> Result<(), Message> {
         match self.action {
             OutboxAction::Retry => store.retry_outgoing(self.id).await,
+            OutboxAction::Edit => super::edit_outgoing(store, nav, self.id, leave).await,
             OutboxAction::Cancel => {
                 let confirmed = ui::confirm_destructive(
                     nsh_core::t!("compose.outbox.cancel_title", subject = self.subject),
@@ -233,6 +251,15 @@ impl OutboxAction {
     fn available(self, item: &OutboxItem) -> bool {
         match self {
             Self::Retry => matches!(item.state, OutboxState::Failed(_)),
+            // What the engine wrote itself has no compose session. What a
+            // server holds or has taken is not here to change.
+            Self::Edit => {
+                item.compose != ComposeId(0)
+                    && !item.accepted
+                    && !matches!(item.state, OutboxState::Working)
+                    && item.scheduled.is_none_or(|scheduled| !scheduled.on_server)
+                    && item.undo.is_none_or(|undo| !undo.on_server)
+            }
             Self::Cancel => {
                 if let Some(scheduled) = item.scheduled {
                     return scheduled.cancelable && !scheduled.cancellation_requested;
@@ -347,7 +374,15 @@ fn active_task_row(
             move |copy, _| undelivered_row(copy),
         ))
         .child(when(
-            move || available(OutboxAction::Retry) || available(OutboxAction::Cancel),
+            move || {
+                [
+                    OutboxAction::Retry,
+                    OutboxAction::Edit,
+                    OutboxAction::Cancel,
+                ]
+                .into_iter()
+                .any(available)
+            },
             move || {
                 view()
                     .flex_row()
@@ -360,6 +395,18 @@ fn active_task_row(
                             ui::sized_button(Variant::Outline, ButtonSize::Xs, tr("common.retry"))
                                 .disabled(move || pending.with(Option::is_some))
                                 .on_press(move || run(OutboxAction::Retry))
+                        },
+                    ))
+                    .child(when(
+                        move || available(OutboxAction::Edit),
+                        move || {
+                            ui::sized_button(
+                                Variant::Outline,
+                                ButtonSize::Xs,
+                                tr("compose.outbox.edit"),
+                            )
+                            .disabled(move || pending.with(Option::is_some))
+                            .on_press(move || run(OutboxAction::Edit))
                         },
                     ))
                     .child(when(
@@ -630,7 +677,7 @@ fn status_key(item: &OutboxItem) -> &'static str {
     } else {
         match (item.kind, &item.state) {
             (_, OutboxState::Failed(_)) => outbox_failure(item),
-            (OutboxKind::Send, _) if item.accepted => {
+            (OutboxKind::Send, _) if item.accepted && !item.partial => {
                 if item.undelivered.is_empty() {
                     "compose.outbox.filing"
                 } else {
@@ -708,6 +755,21 @@ mod tests {
     }
 
     #[test]
+    fn a_message_some_recipients_have_can_be_retried_or_given_up_but_not_edited() {
+        let item = OutboxItem {
+            state: OutboxState::Failed(Failure::new(FailureKind::InvalidInput, "no")),
+            scheduled: None,
+            accepted: true,
+            partial: true,
+            ..held()
+        };
+        assert_eq!(status_key(&item), "compose.outbox.partly_sent");
+        assert!(OutboxAction::Retry.available(&item));
+        assert!(OutboxAction::Cancel.available(&item));
+        assert!(!OutboxAction::Edit.available(&item));
+    }
+
+    #[test]
     fn a_server_hold_already_canceling_cannot_be_canceled_again() {
         let item = held();
         assert!(!OutboxAction::Cancel.available(&item));
@@ -733,6 +795,7 @@ mod tests {
                 cancellation_requested: true,
             }),
             accepted: false,
+            partial: false,
             undelivered: Vec::new(),
         }
     }

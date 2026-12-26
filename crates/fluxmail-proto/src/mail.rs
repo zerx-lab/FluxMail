@@ -66,6 +66,10 @@ pub struct Mailbox {
     /// that cannot tell without reading every message.
     #[serde(default)]
     pub size: Option<u64>,
+    /// The server holds messages older than the oldest stored one, as last
+    /// recorded.
+    #[serde(default)]
+    pub has_older: bool,
     /// Whether the person subscribes to it (IMAP `LSUB`, JMAP
     /// `isSubscribed`). Folders of protocols without subscriptions are.
     pub subscribed: bool,
@@ -191,6 +195,15 @@ impl Mailbox {
     pub fn name(&self) -> &str {
         self.path.last().map_or("", String::as_str)
     }
+
+    /// Whether the person may choose it as the account's archive: an own
+    /// folder without a role of its own that takes messages.
+    pub fn can_be_archive(&self) -> bool {
+        self.role == MailboxRole::Other
+            && !self.shared
+            && self.selectable
+            && self.rights.is_none_or(|rights| rights.insert)
+    }
 }
 
 /// A sender or recipient as the message names them. The address is kept as
@@ -284,6 +297,11 @@ pub struct MessageSummary {
     /// its folder and of role scopes leave it out until then (seconds since
     /// the Unix epoch).
     pub snoozed_until: Option<i64>,
+    /// When the message last came back from a snooze, by itself or by hand
+    /// (seconds since the Unix epoch): a
+    /// [cleanup rule](crate::RetentionPolicy) counts its days from then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_at: Option<i64>,
     /// Whether Outlook's Focused Inbox files it under Focused (`true`) or
     /// Other (`false`); `None` when the account has no such classification
     /// or the server did not say. Only Microsoft Graph accounts have one.
@@ -430,6 +448,11 @@ pub struct MessageBody {
     /// Inline images it references by `cid:` are among `attachments`.
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// The unnamed calendars sent as another form of the text (iMIP): what
+    /// `invitation` shows, so no files to the reader. A forward carries them.
+    /// Empty when `attachments` has a calendar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendars: Vec<Attachment>,
     /// The message was encrypted or signed, and how that went.
     pub security: Option<MessageSecurity>,
     /// Who asks for a read receipt (`Disposition-Notification-To`, RFC
@@ -470,8 +493,18 @@ pub struct MessageBody {
     /// remote content is allowed for the sender.
     #[serde(default)]
     pub blocked_remote: u32,
-    /// The sender (or the sender's domain) is on the allow list, so
-    /// `safe_html` keeps its remote resources.
+    /// How many remote resources of the HTML load once remote content is
+    /// allowed, whether it is or not.
+    #[serde(default)]
+    pub loadable_remote: u32,
+    /// How many remote resources of the HTML never load, whatever the person
+    /// allows: unencrypted ones, style sheets and what style sheets name,
+    /// and all of a message encrypted with S/MIME.
+    #[serde(default)]
+    pub unloadable_remote: u32,
+    /// The sender (or the sender's domain) is on the allow list and the
+    /// message is neither junk nor phishing nor encrypted, so `safe_html`
+    /// keeps its remote resources.
     #[serde(default)]
     pub remote_allowed: bool,
     /// How urgent the sender calls the message; `None` is normal.
@@ -1106,6 +1139,7 @@ mod tests {
             has_attachments: Some(false),
             preview: None,
             snoozed_until: None,
+            returned_at: None,
             pinned: false,
             set_aside: false,
             muted: false,

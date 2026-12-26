@@ -465,6 +465,60 @@ fn recent_ranks_matching_parts_globally_and_clears_only_the_chosen_account() {
 }
 
 #[test]
+fn kept_files_outlive_a_new_listing_and_go_to_the_copy_that_stays() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let folder = inbox(&store, owner);
+    let archive = store.seed_mailbox(owner, "Archive", MailboxRole::Archive, 1);
+    let message = store.seed_message(folder, 1, "source", 1);
+    let files = [file("1", "logo.png", 4), file("2", "report.pdf", 4)];
+    let image = publish_files(&mut store, &message, &files);
+    let report = AttachmentRef {
+        part: PartId("2".into()),
+        ..image.clone()
+    };
+    for source in [&image, &report] {
+        assert!(store.retain_attachment(source, Some(b"data")).unwrap());
+        store
+            .record_attachment_use(message.id, &source.part, source.generation)
+            .unwrap();
+    }
+    let recent = AttachmentFilter {
+        recent: true,
+        ..Default::default()
+    };
+    let kept = |store: &MemoryStorage| {
+        let page = store.attachment_results(&recent, 0, 10).unwrap();
+        let [group] = page.groups.as_slice() else {
+            panic!("expected one message, found {}", page.groups.len());
+        };
+        assert_eq!(group.matched, std::slice::from_ref(&report.part));
+        assert_eq!(group.retained, std::slice::from_ref(&report.part));
+        group.group.message.id
+    };
+    publish_files(&mut store, &message, &files[1..]);
+    assert_eq!(kept(&store), message.id);
+    assert!(!store.part_cached(message.id, &image.part).unwrap());
+
+    let holder = store.seed_message(archive, 7, "source", 1);
+    let done = store
+        .relocate_messages(&[crate::Relocation {
+            id: message.id,
+            mailbox: archive,
+            uid: Some(7),
+            remote_id: None,
+        }])
+        .unwrap();
+    assert_eq!(done.dropped, [message.id]);
+    publish_files(&mut store, &holder, &files[1..]);
+    assert_eq!(kept(&store), holder.id);
+    assert_eq!(
+        store.message_part(holder.id, &report.part).unwrap(),
+        Some(b"data".to_vec())
+    );
+}
+
+#[test]
 fn replaced_mime_cannot_inherit_an_old_pin_or_history() {
     let mut store = MemoryStorage::default();
     let owner = account(&mut store, "owner@example.com");

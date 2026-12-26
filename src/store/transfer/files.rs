@@ -210,32 +210,21 @@ pub(super) fn size(path: &Path) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Reads a regular file of at most `limit` bytes. `temporary` files are the
-/// app's own copies from a phone's picker and go once read.
-fn read(
-    path: &Path,
-    limit: u64,
-    too_large: &'static str,
-    temporary: bool,
-) -> Result<Vec<u8>, Message> {
-    let read = fs::metadata(path).map_err(failed).and_then(|meta| {
-        // Opening a pipe would wait for a writer.
-        if !meta.is_file() {
-            Err(Message::Label("data.not_a_file"))
-        } else if meta.len() > limit {
-            Err(Message::Label(too_large))
-        } else {
-            fs::read(path).map_err(failed)
-        }
-    });
-    if temporary && let Err(error) = fs::remove_file(path) {
-        log::warn!("cannot remove the picker's copy of a file: {error}");
+/// Reads a regular file of at most `limit` bytes.
+fn read(path: &Path, limit: u64, too_large: &'static str) -> Result<Vec<u8>, Message> {
+    let meta = fs::metadata(path).map_err(failed)?;
+    // Opening a pipe would wait for a writer.
+    if !meta.is_file() {
+        Err(Message::Label("data.not_a_file"))
+    } else if meta.len() > limit {
+        Err(Message::Label(too_large))
+    } else {
+        fs::read(path).map_err(failed)
     }
-    read
 }
 
-pub(super) fn read_mail(path: &Path, temporary: bool) -> Result<MailFile, Message> {
-    let data = read(path, MAX_MAIL_FILE, "data.import.too_large", temporary)?;
+pub(super) fn read_mail(path: &Path) -> Result<MailFile, Message> {
+    let data = read(path, MAX_MAIL_FILE, "data.import.too_large")?;
     let extension = path
         .extension()
         .and_then(OsStr::to_str)
@@ -372,8 +361,8 @@ struct KeyEntry {
     secret: bool,
 }
 
-pub(super) fn read_backup(path: &Path, temporary: bool) -> Result<BackupFile, Message> {
-    let data = read(path, MAX_BACKUP, "data.restore.not_backup", temporary)?;
+pub(super) fn read_backup(path: &Path) -> Result<BackupFile, Message> {
+    let data = read(path, MAX_BACKUP, "data.restore.not_backup")?;
     let not_backup = |_| Message::Label("data.restore.not_backup");
     let version: Version = serde_json::from_slice(&data).map_err(not_backup)?;
     if version.format > BACKUP_FORMAT {

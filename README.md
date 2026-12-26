@@ -7,7 +7,7 @@
 **A native mail client for every platform: one Rust engine, one protocol, no web view in the shell.**
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-![NSH 0.10](https://img.shields.io/badge/NSH-0.10-3b5bdb?style=flat-square)
+![NSH 0.11](https://img.shields.io/badge/NSH-0.11-3b5bdb?style=flat-square)
 [![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-native-1f2937?style=flat-square)](#platforms)
 ![Status](https://img.shields.io/badge/status-early%20development-f59f00?style=flat-square)
 
@@ -77,14 +77,14 @@ Undo send, send later (held by the server when it can), templates, signatures an
 <td valign="top">
 
 ### Organized inbox
-Conversations, full-text search, saved searches and a local junk filter that learns from you. Pin, set aside or mute mail, screen new senders, group by category, sender or domain, and choose who may notify you.
+Conversations, full-text search, saved searches and a local spam filter that learns from you. Pin, set aside or mute mail, screen new senders, group by category, sender or domain, and choose who may notify you.
 Search Attachment Center by filename, contact or subject. Previously indexed attachments remain searchable offline. Refresh to retry missing details. Expand related files from the same message, preview them together, open the original email or save a selection on desktop. Large selections of files that require confirmation are reviewed in batches.
 
 Use the filters or combine terms such as `report type:pdf size:>10MB from:Ada to:Sam after:2026-01-01 is:local`. Recent shows the last 50 files used on this device. Clearing that history leaves the messages and files alone.
 
 In Compose, choose Attachment Center from the attachment menu to reuse files. Or select files in Attachment Center and start a blank email containing just those attachments. Check the sending identity when copying across accounts. Nothing is sent automatically. The sending server sets the message size limit, including encoding. If the limit is unknown, a warning for large messages lets you decide whether to continue.
 
-Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Cancel stops the remaining downloads. Offline files belong to their messages: removing the account or deleting or replacing the original message can remove them. Save a separate copy for an independent backup.
+Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Cancel stops the remaining downloads. Offline files belong to their messages: removing the account, deleting or replacing the original message, or the mail server rebuilding its folder can remove them. Save a separate copy for an independent backup.
 
 </td>
 </tr>
@@ -98,13 +98,13 @@ CardDAV, JMAP Contacts, Google People and Outlook contacts, kept in sync both wa
 <td valign="top">
 
 ### Your data, portable
-Export folders or accounts to mbox or Maildir; import mbox, eml or Maildir. Backups carry settings, rules and contacts, and secret keys only if you ask, under a passphrase. Never passwords or tokens.
+Export folders or accounts to mbox or Maildir; import mbox, eml or Maildir. Backups carry settings, rules and contacts, and private keys only if you ask, under a passphrase. Never passwords or tokens.
 
 </td>
 </tr>
 </table>
 
-The sender's HTML stays intact: no theme painted over the message, wide layouts scale to fit. Light, dark and system themes with accent palettes, native window glass on macOS and Windows 11, English and 简体中文, and every action reachable from the keyboard.
+The sender's HTML stays intact: no theme painted over the message, wide layouts scale to fit. Light, dark and system themes with accent palettes, native window glass on macOS and Windows 11, frosted menus and notices on phones, English and 简体中文, and every action reachable from the keyboard.
 
 ## Platforms
 
@@ -119,7 +119,7 @@ The sender's HTML stays intact: no theme painted over the message, wide layouts 
 
 ## Quick start
 
-**Requirements:** Rust (edition 2024), the `nsh` CLI at the same version as the `nsh-*` crates (0.10.1), and [`cargo-nextest`](https://nexte.st). On Linux, install the GTK 4 development libraries.
+**Requirements:** Rust (edition 2024), the `nsh` CLI at the same version as the `nsh-*` crates (0.11.0), and [`cargo-nextest`](https://nexte.st). On Linux, install the development libraries of GTK 4 and WebKitGTK 6.0 (`libgtk-4-dev` and `libwebkitgtk-6.0-dev` on Debian and Ubuntu); the app needs WebKitGTK 6.0 to run as well.
 
 ```sh
 git clone https://github.com/zerx-lab/FluxMail.git

@@ -17,7 +17,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use fluxmail_engine::{GeneratedAddress, drawable_svg};
+use fluxmail_proto::SenderLogo;
+use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr};
 
@@ -155,6 +158,10 @@ const ATTACHMENT_USAGE_STEP: &str = include_str!("migrate/attachment_usage.sql")
 /// the last sync stands) and `card_dav_settings` (an account's server).
 /// The calendar steps add `calendars`, `calendar_events` and the announced
 /// reminder keys (`calendar_reminder_fires`).
+///
+/// The generated contacts step changes no table: it takes out what mail
+/// collected as contacts before it could tell generated addresses. Nor does
+/// the undrawable logos step, which takes out brand logos stored unchecked.
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -621,8 +628,46 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CALENDAR_STEP,
     CALENDAR_REMINDER_STEP,
     include_str!("migrate/attachment_index.sql"),
+    // Where a cleanup rule archives: the folder the person chose, `NULL` for
+    // the server's own.
+    "ALTER TABLE retention_policies ADD COLUMN archive_id INTEGER
+        REFERENCES mailboxes (id) ON DELETE SET NULL;",
+    // When a message last came back from a snooze: cleanup rules count its
+    // days from then.
+    "ALTER TABLE messages ADD COLUMN returned_at INTEGER;
+    ALTER TABLE parked_messages ADD COLUMN returned_at INTEGER;",
+    ARRIVAL_STEP,
+    GENERATED_CONTACTS_STEP,
+    SITE_ICON_MISSES_STEP,
+    // Who else may change an event an account was invited to (`SENT-BY`), and
+    // the `DTSTAMP` of the version it holds.
+    "ALTER TABLE invitations ADD COLUMN sent_by TEXT;
+    ALTER TABLE invitations ADD COLUMN stamp INTEGER;",
+    INVITATION_SENDER_STEP,
+    COPIED_LOGOS_STEP,
     ATTACHMENT_USAGE_STEP,
 ];
+
+/// [`copy_logos`] is all of this step.
+const COPIED_LOGOS_STEP: &str = "-- Puts copies any thread can draw in place of brand logos.";
+
+/// Schema step of `invitations.sender`, the service an event came from.
+/// Builds that added it in the step before have the column already, so
+/// [`add_invitation_sender`] looks first.
+const INVITATION_SENDER_STEP: &str = "-- invitations.sender, unless it is there";
+
+/// Data step of the site icons not found before the search followed a home
+/// page's redirects and `www`: they are looked for again.
+const SITE_ICON_MISSES_STEP: &str = "DELETE FROM site_icons WHERE data IS NULL;";
+
+/// [`drop_generated_contacts`] is all of this step.
+const GENERATED_CONTACTS_STEP: &str = "-- Drops collected contacts with a generated address.";
+
+/// Schema step of `messages.arrived_at`, when the account's server received
+/// the message, which a move leaves alone while `saved_at` follows it. Of the
+/// messages stored before, the save date is the best that is known.
+const ARRIVAL_STEP: &str = "ALTER TABLE messages ADD COLUMN arrived_at INTEGER;
+    UPDATE messages SET arrived_at = saved_at WHERE saved_at IS NOT NULL;";
 
 /// Schema step of the calendar reminders already announced, so a restart
 /// during an ongoing event does not announce them again.
@@ -1042,7 +1087,10 @@ fn migration_plan(current: i64, supported: i64) -> MigrationPlan {
 /// Sets `connection` up and migrates its database with `steps`.
 ///
 /// `backup_base` is the database file, when there is one: a database with
-/// pending steps is copied next to it first.
+/// pending steps is copied next to it first. Once the steps are done, the
+/// copies of earlier upgrades go: each is as large as the database. When
+/// this upgrade took several attempts, the copy from before the first one
+/// stays too.
 pub(crate) fn prepare(
     connection: &mut Connection,
     steps: &[&str],
@@ -1052,6 +1100,7 @@ pub(crate) fn prepare(
     let current = user_version(connection)?;
     let supported = i64::try_from(steps.len()).unwrap_or(i64::MAX);
     let plan = migration_plan(current, supported);
+    let mut origin = current;
     match plan {
         MigrationPlan::Refuse => {
             return Err(OpenError::TooNew {
@@ -1063,6 +1112,7 @@ pub(crate) fn prepare(
             check_integrity(connection)?;
             if let Some(base) = backup_base {
                 back_up(connection, base, current)?;
+                origin = upgrade_origin(base, current)?;
             }
         }
         MigrationPlan::Open | MigrationPlan::Initialize => {}
@@ -1082,6 +1132,10 @@ pub(crate) fn prepare(
     {
         apply(connection, version, step)
             .map_err(|source| OpenError::Migration { version, source })?;
+    }
+    if let Some(base) = backup_base {
+        drop_older_backups(base, current, origin);
+        remove_leftover(&origin_path(base));
     }
     Ok(())
 }
@@ -1121,6 +1175,9 @@ fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Res
     let backfill: Option<fn(&Connection) -> rusqlite::Result<()>> = match step {
         CONTACT_FIELDS_STEP => Some(backfill_contact_vcards),
         CATEGORY_STEP => Some(categories::backfill),
+        GENERATED_CONTACTS_STEP => Some(drop_generated_contacts),
+        INVITATION_SENDER_STEP => Some(add_invitation_sender),
+        COPIED_LOGOS_STEP => Some(copy_logos),
         ATTACHMENT_USAGE_STEP => Some(crate::attachment_index::backfill_contacts),
         _ => None,
     };
@@ -1134,6 +1191,18 @@ fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Res
         };
         action = after_step(action, backfill.is_some(), result)?;
     }
+}
+
+fn add_invitation_sender(db: &Connection) -> rusqlite::Result<()> {
+    let there: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name = 'sender')",
+        [],
+        |row| row.get(0),
+    )?;
+    if there {
+        return Ok(());
+    }
+    db.execute_batch("ALTER TABLE invitations ADD COLUMN sender TEXT;")
 }
 
 /// Older releases stored the full card even when its fields were hidden.
@@ -1170,6 +1239,67 @@ fn backfill_contact_vcards(db: &Connection) -> rusqlite::Result<()> {
             search,
             row.get::<_, i64>(0)?
         ])?;
+    }
+    Ok(())
+}
+
+/// Removes the contacts collected for addresses that mailing software made
+/// up; contacts the person saved stay. So does one with a random identifier
+/// that was used more than once: the person may keep writing to it.
+fn drop_generated_contacts(db: &Connection) -> rusqlite::Result<()> {
+    let mut select = db.prepare(
+        "SELECT id, uses, json_extract(emails, '$[0].address') FROM contacts
+         WHERE collected = 1 AND json_valid(emails)",
+    )?;
+    let mut generated = Vec::new();
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(address) = row.get_ref(2)?.as_str_or_null()? else {
+            continue;
+        };
+        let drop = match GeneratedAddress::of(address) {
+            Some(GeneratedAddress::Command) => true,
+            Some(GeneratedAddress::Random) => row.get::<_, i64>(1)? <= 1,
+            None => false,
+        };
+        if drop {
+            generated.push(row.get::<_, i64>(0)?);
+        }
+    }
+    let mut delete = db.prepare("DELETE FROM contacts WHERE id = ?1")?;
+    for id in generated {
+        delete.execute([id])?;
+    }
+    Ok(())
+}
+
+/// Puts its [`drawable_svg`] in place of each brand logo stored as it was
+/// published, or removes it. The app draws all it knows whenever it starts:
+/// one made to overflow the stack would end it each time. The next message
+/// of its domain has a removed one checked again.
+fn copy_logos(db: &Connection) -> rusqlite::Result<()> {
+    let copied = |stored: &str| {
+        let mut logo: SenderLogo = serde_json::from_str(stored).ok()?;
+        let copy = drawable_svg(std::str::from_utf8(&logo.svg.0).ok()?)?;
+        logo.svg = copy.into_bytes().into();
+        serde_json::to_string(&logo).ok()
+    };
+    let mut select = db.prepare("SELECT domain, logo FROM sender_logos WHERE logo IS NOT NULL")?;
+    let mut copies = Vec::new();
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        // Neither has to be UTF-8 in a damaged database.
+        let domain = row.get_ref(0)?.as_bytes()?.to_vec();
+        copies.push((domain, row.get_ref(1)?.as_str().ok().and_then(copied)));
+    }
+    let mut update = db.prepare("UPDATE sender_logos SET logo = ?2 WHERE domain = ?1")?;
+    let mut delete = db.prepare("DELETE FROM sender_logos WHERE domain = ?1")?;
+    for (domain, copy) in copies {
+        let domain = ToSqlOutput::Borrowed(ValueRef::Text(&domain));
+        match copy {
+            Some(copy) => update.execute(params![domain, copy])?,
+            None => delete.execute([domain])?,
+        };
     }
     Ok(())
 }
@@ -1214,6 +1344,62 @@ pub(crate) fn backup_path(base: &Path, version: i64) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The file a backup is written to until it is complete.
+fn partial_path(backup: &Path) -> PathBuf {
+    let mut name = OsString::from(backup.as_os_str());
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+/// The file that names the version an unfinished upgrade of `base` started
+/// from.
+fn origin_path(base: &Path) -> PathBuf {
+    let mut name = OsString::from(base.as_os_str());
+    name.push(".upgrade");
+    PathBuf::from(name)
+}
+
+/// The version the upgrade of `base` started from: each step commits on its
+/// own, so after a failed attempt that is before `current`. Notes it for the
+/// next attempt when this is the first.
+fn upgrade_origin(base: &Path, current: i64) -> Result<i64, OpenError> {
+    let path = origin_path(base);
+    let noted = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        // A later one is of a database that was replaced since.
+        .filter(|version| (1..=current).contains(version));
+    if let Some(version) = noted {
+        return Ok(version);
+    }
+    match fs::write(&path, current.to_string()) {
+        Ok(()) => Ok(current),
+        Err(error) => Err(OpenError::Backup {
+            path,
+            source: Box::new(error),
+        }),
+    }
+}
+
+/// Removes the backups of versions before `newest`, except that of `origin`.
+fn drop_older_backups(base: &Path, newest: i64, origin: i64) {
+    for version in (1..newest).filter(|version| *version != origin) {
+        let backup = backup_path(base, version);
+        remove_leftover(&partial_path(&backup));
+        remove_leftover(&backup);
+    }
+}
+
+/// Removes a file of an earlier upgrade, if it is there. One that cannot be
+/// removed is left for the next upgrade: the database itself is fine.
+fn remove_leftover(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => log::warn!("cannot remove {}: {error}", path.display()),
+    }
+}
+
 /// Copies the database to `<base>.v<version>.bak`, replacing the backup of an
 /// earlier attempt only once the new copy is complete.
 fn back_up(connection: &Connection, base: &Path, version: i64) -> Result<(), OpenError> {
@@ -1222,9 +1408,7 @@ fn back_up(connection: &Connection, base: &Path, version: i64) -> Result<(), Ope
         path: target.clone(),
         source,
     };
-    let mut partial = OsString::from(target.as_os_str());
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
+    let partial = partial_path(&target);
     let text = partial
         .to_str()
         .ok_or_else(|| fail("the path is not valid UTF-8".into()))?;
