@@ -37,10 +37,11 @@ use crate::{i18n::tr, store::ThemeMode};
 /// while a titled tab still can, and its whole share once none can.
 const LABEL_TAB_SHRINK: f32 = 0.001;
 
-/// The window's title bar. Reserve a slot for the mailbox sidebar toggle
-/// after the system's window buttons so switching pages leaves the tabs
-/// aligned. Gaps and unused space drag the window. Keep the bar in full
-/// screen too: the tabs live here. The shell under it is its surface.
+/// The window's title bar. `leading` (the sidebar toggle) keeps its room
+/// after the system's window buttons also while it holds nothing, so
+/// switching pages leaves the tabs where they are. Gaps and unused space
+/// drag the window. Keep the bar in full screen too: the tabs live here.
+/// The shell under it is its surface.
 pub(crate) fn titlebar(
     leading: impl IntoElement,
     start: impl IntoElement,
@@ -64,6 +65,7 @@ pub(crate) fn titlebar(
                         .child(
                             view()
                                 .flex_shrink(0.0)
+                                .min_w(ButtonSize::Sm.height())
                                 .flex_row()
                                 .items_center()
                                 .child(leading),
@@ -83,17 +85,17 @@ pub(crate) fn titlebar(
         )
 }
 
-/// The mailbox sidebar's disclosure stays mounted while the dock opens
-/// and closes. Its label and tooltip name the next action.
+/// The sidebar's disclosure stays mounted while the sidebar opens and
+/// closes. Its label and tooltip name the next action.
 pub(crate) fn sidebar_toggle(
     open: impl Fn() -> bool + Copy + 'static,
     toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label = move || {
         tr(if open() {
-            "mail.hide_sidebar"
+            "workbench.hide_sidebar"
         } else {
-            "mail.show_sidebar"
+            "workbench.show_sidebar"
         })()
     };
     sized_icon_button(ButtonSize::Sm, Icon::PanelLeft, label)

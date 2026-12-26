@@ -1,5 +1,6 @@
-//! Address book workspace. Navigation and draft triggers outlive tab changes;
-//! queries and focus bindings live only while the workspace is visible.
+//! Address book workspace. It stays mounted behind other tabs until its own
+//! closes; its keys are bound only while it shows. Navigation and draft
+//! triggers outlive it.
 
 mod detail;
 mod select;
@@ -10,7 +11,10 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
-    store::{ColumnLayout, Load, Message, Store, use_preferences, use_store},
+    store::{
+        ColumnLayout, Load, Message, Store, shown_revision, surface_shown, use_preferences,
+        use_store,
+    },
     ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
 use fluxmail_proto::{
@@ -267,10 +271,10 @@ fn contacts_view() -> impl IntoElement {
     });
     let list = move || directory(store, book, scope.read_only(), groups);
     let columns = if is_desktop() {
-        let layout = use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load);
+        let nav = ensure_nav();
         ui::desktop_columns(
-            layout,
-            || true,
+            ColumnLayout::current(),
+            move || nav.sidebar_open(),
             move || sidebar(store, book),
             list,
             move || {
@@ -521,8 +525,9 @@ fn directory(
                 .collect::<Vec<_>>()
         })
     });
+    let mail = shown_revision(move || store.mail_revision());
     let activity = resource(
-        move || people.get().map(|people| (people, store.mail_revision())),
+        move || people.get().map(|people| (people, mail.get())),
         move |(people, _), _| async move {
             let (ids, addresses): (Vec<ContactId>, Vec<Vec<String>>) = people.into_iter().unzip();
             let stats = store.correspondence_stats(addresses).await?;
@@ -663,8 +668,12 @@ fn directory(
                 }
             }
         };
+        let shown = surface_shown();
         effect(move || {
-            if book.draft.with(Option::is_none) && (list_focused.get() || search_focused.get()) {
+            if shown()
+                && book.draft.with(Option::is_none)
+                && (list_focused.get() || search_focused.get())
+            {
                 let options = KeyOptions {
                     when: nsh_core::keymap::When::Always,
                     repeat: true,

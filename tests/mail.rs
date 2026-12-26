@@ -35,8 +35,8 @@ const PALETTE_SEARCH: &str = "text:Type a command";
 const SEARCH: &str = "role:button[Search commands]";
 const GONE: Duration = Duration::from_secs(5);
 const COLUMN_HANDLE: &str = "role:adjustable[Column width]";
-const HIDE_SIDEBAR: &str = "role:button[Hide mailbox sidebar]";
-const SHOW_SIDEBAR: &str = "role:button[Show mailbox sidebar]";
+const HIDE_SIDEBAR: &str = "role:button[Hide sidebar]";
+const SHOW_SIDEBAR: &str = "role:button[Show sidebar]";
 
 /// The app on a desktop of `os`, its window `width` wide.
 fn desktop(os: Os, width: f32, data_dir: &Path) -> Headless {
@@ -168,7 +168,7 @@ fn an_account_turns_the_welcome_into_the_mail() {
     let toggle = bounds(app.screen(), HIDE_SIDEBAR);
     let search = bounds(app.screen(), SEARCH);
     let mail_tab_now = bounds(app.screen(), MAIL_TAB);
-    assert!(mail_tab_now.origin.x >= mail_tab.origin.x);
+    assert_eq!(mail_tab_now.origin.x, mail_tab.origin.x);
     assert_eq!(toggle.size.width, toggle.size.height);
     assert_eq!(toggle.center().y, mail_tab_now.center().y);
     assert_eq!(toggle.center().y, search.center().y);
@@ -468,7 +468,7 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
     assert!(app.screen().shows("Messages you send show up here."));
 
     app.hover(SHOW_SIDEBAR).unwrap();
-    app.wait_for("text:Show mailbox sidebar").unwrap();
+    app.wait_for("text:Show sidebar").unwrap();
 
     app.press_key("space").unwrap();
 
@@ -487,9 +487,8 @@ fn the_settings_open_as_a_tab_and_close_with_it() {
 
     app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
-    assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
-    assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
-    assert!(bounds(app.screen(), MAIL_TAB).origin.x <= mail_tab.origin.x);
+    assert!(app.screen().matches(HIDE_SIDEBAR).unwrap());
+    assert_eq!(bounds(app.screen(), MAIL_TAB).origin.x, mail_tab.origin.x);
     assert_eq!(
         app.screen().press_target(MAIL_TAB).unwrap(),
         Some(mail_target)
@@ -528,10 +527,10 @@ fn closing_from_the_keyboard_returns_focus_to_the_active_tab() -> Result<(), Str
     app.wait_for(INBOX)?;
     app.press_key("Meta+,")?;
     app.wait_for(CLOSE_SETTINGS)?;
-    // Settings is the strip's single tab stop, then its close button. One
-    // key at a time: focus moves are heard once a frame, not between keys
-    // sent together.
-    for key in ["tab", "tab", "enter"] {
+    // After the sidebar toggle Settings is the strip's single tab stop, then
+    // its close button. One key at a time: focus moves are heard once a
+    // frame, not between keys sent together.
+    for key in ["tab", "tab", "tab", "enter"] {
         app.press_key(key)?;
     }
     app.wait_for_gone(CLOSE_SETTINGS, GONE)?;
@@ -636,8 +635,6 @@ fn the_command_palette_runs_a_command_and_closes() {
     app.wait_for("No contacts yet").unwrap();
     app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
     app.wait_for("role:button[Close Contacts]").unwrap();
-    assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
-    assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
 
     // Escape on an empty query closes it without running anything.
     app.press_key("Meta+k").unwrap();
@@ -813,6 +810,99 @@ fn the_columns_open_again_at_the_widths_they_were_dragged_to() {
         handles_at(s, dragged)
     })
     .unwrap();
+}
+
+#[test]
+fn the_tabs_share_one_sidebar_and_switching_between_them_moves_nothing() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    let strip = |name: &str| format!("role:tablist[Open tabs] >> role:tab[{name}]");
+    let sheet = "id:content-sheet";
+    let mail_tab = bounds(app.screen(), &strip("Mail"));
+
+    // Each tab with a sidebar, resized in the one before: the others follow.
+    let mut edge = bounds(app.screen(), sheet).origin.x;
+    for (name, ready) in [
+        ("Calendar", "role:switch[Personal]"),
+        ("Contacts", "id:pane-sidebar >> role:button[Favorites]"),
+        ("Settings", "role:tab[Accounts]"),
+    ] {
+        app.press(&format!("role:tablist[Places] >> role:tab[{name}]"))
+            .unwrap();
+        app.wait_for(ready).unwrap();
+        assert_eq!(bounds(app.screen(), sheet).origin.x, edge, "{name}");
+        assert_eq!(bounds(app.screen(), &strip("Mail")), mail_tab, "{name}");
+
+        app.drag(
+            &format!("{COLUMN_HANDLE} >> nth=0"),
+            point(px(-20.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        edge -= px(20.0);
+        app.wait_until("the sidebar narrower", GONE, |s| {
+            bounds(s, sheet).origin.x == edge
+        })
+        .unwrap();
+
+        app.press(HIDE_SIDEBAR).unwrap();
+        app.wait_for_gone(ready, GONE).unwrap();
+        assert!(bounds(app.screen(), sheet).origin.x < edge, "{name}");
+        app.press(SHOW_SIDEBAR).unwrap();
+        app.wait_for(ready).unwrap();
+        assert_eq!(bounds(app.screen(), sheet).origin.x, edge, "{name}");
+    }
+
+    // Hidden in one tab, it is hidden in all.
+    app.press(HIDE_SIDEBAR).unwrap();
+    let hidden = bounds(app.screen(), sheet).origin.x;
+    for name in ["Mail", "Calendar", "Contacts", "Settings"] {
+        app.press(&strip(name)).unwrap();
+        app.wait_for(SHOW_SIDEBAR).unwrap();
+        assert_eq!(bounds(app.screen(), sheet).origin.x, hidden, "{name}");
+    }
+
+    // The attachments have no sidebar: no toggle, and the tabs stay put.
+    app.press("role:tablist[Places] >> role:tab[Attachment Center]")
+        .unwrap();
+    app.wait_for_gone(SHOW_SIDEBAR, GONE).unwrap();
+    assert_eq!(bounds(app.screen(), &strip("Mail")), mail_tab);
+}
+
+#[test]
+fn a_tab_behind_another_stays_as_it_was_and_leaves_the_keys_alone() {
+    let dir = tempdir().unwrap();
+    add_first_account(dir.path());
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(INBOX).unwrap();
+    let strip = |name: &str| format!("role:tablist[Open tabs] >> role:tab[{name}]");
+    app.press("role:tablist[Places] >> role:tab[Calendar]")
+        .unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    let calendar = app
+        .screen()
+        .press_target("role:switch[Personal]")
+        .unwrap()
+        .unwrap();
+    app.press_key("y").unwrap();
+    app.wait_for("id:calendar-year").unwrap();
+    app.press("role:tablist[Places] >> role:tab[Contacts]")
+        .unwrap();
+    app.wait_for("id:pane-sidebar >> role:button[Favorites]")
+        .unwrap();
+    // The calendar's key for its month does nothing from here.
+    app.press_key("m").unwrap();
+    app.press(&strip("Calendar")).unwrap();
+    // There at once, the same views as before.
+    assert!(app.screen().matches("id:calendar-year").unwrap());
+    assert_eq!(
+        app.screen().press_target("role:switch[Personal]").unwrap(),
+        Some(calendar)
+    );
 }
 
 #[test]

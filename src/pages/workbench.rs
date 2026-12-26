@@ -1,5 +1,5 @@
 //! The main window on the desktops: the borderless title bar holds the
-//! mailbox sidebar toggle, the open workspace tabs, and the compact command
+//! sidebar toggle, the open workspace tabs, and the compact command
 //! search button. The slim activity rail down the start edge holds
 //! mail, contacts and attachments, every account's mail and each account's own
 //! (folded past a few), a light/dark theme toggle pill, appearance shortcut
@@ -68,6 +68,12 @@ fn workbench_view() -> impl IntoElement {
     provide_planner();
     let shell = ui::appearance::shell();
     bind_command_keys(cx, move || nav.active() == Tab::Contacts);
+    // The attachments, a draft or an extension fill the whole sheet.
+    let has_sidebar = computed(move || match nav.active() {
+        Tab::Mail => store.has_accounts(),
+        Tab::Calendar | Tab::Contacts | Tab::Settings => true,
+        Tab::Attachments | Tab::MailPage(_) | Tab::Compose(_) | Tab::Extension(_) => false,
+    });
     let rail_tools = view()
         .items_center()
         .gap_1()
@@ -120,12 +126,9 @@ fn workbench_view() -> impl IntoElement {
         .min_h(px(0.0))
         .child(ui::window_titlebar(
             when(
-                move || nav.active() == Tab::Mail && store.has_accounts(),
+                move || has_sidebar.get(),
                 move || {
-                    ui::sidebar_toggle(
-                        move || nav.mail_sidebar_open(),
-                        move || nav.toggle_mail_sidebar(),
-                    )
+                    ui::sidebar_toggle(move || nav.sidebar_open(), move || nav.toggle_sidebar())
                 },
             ),
             view()
@@ -134,6 +137,9 @@ fn workbench_view() -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .min_w(px(0.0))
+                // The clip leaves the strip the room its tabs' shadow takes.
+                .mx(px(-ui::TAB_BLEED.0))
+                .px(ui::TAB_BLEED)
                 .overflow_hidden()
                 .child(extensions.render_slot(SlotId::TitlebarStart))
                 .child(ui::tab_strip(
@@ -408,6 +414,28 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
     }
 }
 
+/// The page of `tab`, kept as it is behind the other tabs until its own
+/// closes: coming back to it loads and moves nothing.
+fn kept_page<E: IntoElement>(
+    nav: Nav,
+    tab: Tab,
+    page: impl Fn() -> E + 'static,
+) -> impl IntoElement {
+    when(
+        move || nav.tab_open(tab),
+        move || {
+            let hidden = move || nav.active() != tab;
+            provide_surface_shown(move || !hidden());
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .style_when(hidden, |style| style.hidden())
+                .accessibility_elements_hidden(hidden)
+                .child(page())
+        },
+    )
+}
+
 /// The active tab's body. The mail shows the welcome until there is an account.
 /// Replace the body in place so its paper never fades toward the window glass.
 /// Pages with a sidebar place their own [`ui::sheet`] beside it; the others
@@ -417,8 +445,6 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     enum Shown {
         Welcome,
         Mounted,
-        Calendar,
-        Contacts,
         Compose(u64),
         Extension(ExtensionId),
     }
@@ -437,9 +463,12 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     super::contacts::provide_book();
     let shown = computed(move || match nav.active() {
         Tab::Mail if !store.has_accounts() => Shown::Welcome,
-        Tab::Mail | Tab::MailPage(_) | Tab::Settings | Tab::Attachments => Shown::Mounted,
-        Tab::Calendar => Shown::Calendar,
-        Tab::Contacts => Shown::Contacts,
+        Tab::Mail
+        | Tab::MailPage(_)
+        | Tab::Settings
+        | Tab::Attachments
+        | Tab::Calendar
+        | Tab::Contacts => Shown::Mounted,
         Tab::Compose(id) => Shown::Compose(id),
         Tab::Extension(id) => Shown::Extension(id),
     });
@@ -463,19 +492,11 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
                     .child(mail_surface())
             },
         ))
-        .child(when(
-            move || nav.tab_open(Tab::Attachments),
-            move || {
-                let hidden = move || nav.active() != Tab::Attachments;
-                provide_surface_shown(move || !hidden());
-                view()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .style_when(hidden, |style| style.hidden())
-                    .accessibility_elements_hidden(hidden)
-                    .child(ui::sheet(super::attachment_center()))
-            },
-        ))
+        .child(kept_page(nav, Tab::Attachments, || {
+            ui::sheet(super::attachment_center())
+        }))
+        .child(kept_page(nav, Tab::Calendar, calendar_surface))
+        .child(kept_page(nav, Tab::Contacts, contacts_surface))
         .child(super::correspondence::mail_pages(store, nav, true))
         .child(when(keep_settings, move || {
             provide_surface_shown(move || !settings_hidden());
@@ -491,8 +512,6 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
             untracked(move || match active {
                 Shown::Welcome => ui::sheet(welcome_panel_surface()).into_element(),
                 Shown::Mounted => view().hidden().into_element(),
-                Shown::Calendar => calendar_surface().into_element(),
-                Shown::Contacts => contacts_surface().into_element(),
                 Shown::Compose(id) => ui::sheet(compose_tab(id, cache)).into_element(),
                 Shown::Extension(id) => ui::sheet(
                     extensions

@@ -9,6 +9,7 @@ use crate::ui::{
     button::{ButtonSize, sized_icon_button},
     glide::Glide,
     icon::Icon,
+    layout::while_laid_out,
     motion::settle,
     tokens::{HAIRLINE, RING_WIDTH, small_radius},
 };
@@ -34,7 +35,7 @@ pub(crate) fn year_grid(
             view()
                 .flex_row()
                 .flex_wrap()
-                .on_layout(move |bounds: &Bounds<Points>| on_width(bounds.size.width))
+                .on_layout(while_laid_out(move |bounds| on_width(bounds.size.width)))
                 .child(months),
         ),
     )

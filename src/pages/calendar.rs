@@ -1,6 +1,7 @@
 //! The calendar workspace: a small month and the calendars beside a day, a
-//! week, a month, a year or an agenda. What it shows and its dialogs outlive
-//! tab changes; queries and keys live only while the tab shows.
+//! week, a month, a year or an agenda. It stays mounted behind other tabs
+//! until its own closes; its keys are bound only while it shows. What it
+//! shows and its dialogs outlive it.
 
 mod agenda;
 mod cursor;
@@ -37,7 +38,10 @@ use self::{
 use crate::{
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
-    store::{CalendarLook, Load, Message, Preferences, Store, use_preferences, use_store},
+    store::{
+        CalendarLook, ColumnLayout, Load, Message, Preferences, Store, surface_shown,
+        use_preferences, use_store,
+    },
     ui::{self, ButtonSize, Icon, Turn, Variant},
 };
 
@@ -363,7 +367,7 @@ impl Planner {
     fn pressing(self) {
         self.peeks.pressing();
         self.dismisses.replace(self.menus.get_untracked() > 0);
-        self.drags.begin();
+        self.drags.clear();
     }
 
     /// Whether the press under way closes a card or a menu, and is spent on
@@ -593,7 +597,16 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     let ready = move || matches!(store.load(), Load::Ready);
     planner.tick();
     set_interval(Duration::from_secs(30), move || planner.tick());
-    // A card belongs to what is on screen, which goes with the tab.
+    // A card and a drag belong to what is on screen, which goes with the
+    // tab, be it closed or behind another.
+    let shown = surface_shown();
+    effect(move || {
+        if !shown() {
+            untracked(|| planner.put_away_with_days());
+            planner.drags.clear();
+            planner.awaiting.replace(false);
+        }
+    });
     cleanup(move || {
         peek::leave(planner);
         let _ = planner.awaiting.try_with(|awaiting| *awaiting = false);
@@ -700,8 +713,11 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
                 .min_h(px(0.0))
             })
         }));
+    let nav = ensure_nav();
     ui::nav_columns(
-        manage::sidebar(planner),
+        ColumnLayout::current(),
+        move || nav.sidebar_open(),
+        move || manage::sidebar(planner).into_element(),
         view()
             .flex_1()
             .min_h(px(0.0))

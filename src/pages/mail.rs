@@ -58,8 +58,7 @@ pub(crate) fn mail_sidebar_surface() -> AnyElement {
 fn mail_view() -> impl IntoElement {
     let nav = ensure_nav();
     let store = use_store();
-    let layout =
-        is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
+    let layout = is_desktop().then(ColumnLayout::current);
     let ws = provide_mail_workspace(layout);
     let outbox = ws.outbox;
     // Behind another tab the dialog is hidden and holds no keys.
@@ -75,7 +74,7 @@ fn mail_view() -> impl IntoElement {
     let columns = if let Some(layout) = layout {
         ui::desktop_mail_columns(
             layout,
-            move || nav.mail_sidebar_open(),
+            move || nav.sidebar_open(),
             mail_sidebar_surface,
             mail_list_surface,
             split_reader_surface,

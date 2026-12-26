@@ -153,10 +153,10 @@ impl Drags {
         }
     }
 
-    /// A press begins: nothing is held until what it is on says so. What
-    /// takes a press and is not dragged itself (an invitation, a day's
-    /// number) lies in a day that is.
-    pub(super) fn begin(self) {
+    /// Nothing is held any more: another tab came to the front, or a press
+    /// begins, until what it is on says so. What takes a press and is not
+    /// dragged itself (an invitation, a day's number) lies in a day that is.
+    pub(super) fn clear(self) {
         batch(|| {
             if self.hold.with_untracked(Option::is_some) {
                 self.hold.set(None);

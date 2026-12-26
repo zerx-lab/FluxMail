@@ -678,7 +678,7 @@ pub(crate) struct Nav {
     attachment_account: Signal<Option<AccountId>>,
     attachment_page: Signal<bool>,
     pub(crate) attachment_selecting: Signal<bool>,
-    mail_sidebar_open: Signal<bool>,
+    sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     /// Whether `columns` was last chosen for a compact window.
     columns_compact: Stored<bool>,
@@ -723,7 +723,7 @@ impl Nav {
             attachment_account: signal(None),
             attachment_page: signal(false),
             attachment_selecting: signal(false),
-            mail_sidebar_open: signal(true),
+            sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
             // list, the sidebar a back away.
             columns: signal(if crate::ui::is_compact() {
@@ -1100,14 +1100,15 @@ impl Nav {
         });
     }
 
-    /// Whether the desktop mail sidebar is expanded (tracked).
-    pub(crate) fn mail_sidebar_open(self) -> bool {
-        self.mail_sidebar_open.get()
+    /// Whether the desktops' sidebar is expanded, in every tab that has one
+    /// (tracked).
+    pub(crate) fn sidebar_open(self) -> bool {
+        self.sidebar_open.get()
     }
 
-    /// Toggles the desktop sidebar without changing the current mailbox.
-    pub(crate) fn toggle_mail_sidebar(self) {
-        self.mail_sidebar_open.update(|open| *open = !*open);
+    /// Toggles the desktops' sidebar without changing what is chosen in it.
+    pub(crate) fn toggle_sidebar(self) {
+        self.sidebar_open.update(|open| *open = !*open);
     }
 
     /// Opens the drawer of mailboxes over the list, where one column shows

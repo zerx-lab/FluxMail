@@ -23,7 +23,7 @@ use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, SettingsSection, ensure_nav},
-    store::provide_surface_shown,
+    store::{ColumnLayout, provide_surface_shown},
     ui::{self, Icon, TabItem, TabsVariant, UiLabel, tab_item},
 };
 
@@ -86,26 +86,31 @@ fn settings_tab_view() -> impl IntoElement {
     let nav = ensure_nav();
     let extensions = ensure_extensions();
     ui::nav_columns(
-        view()
-            .px_3()
-            .pt_3()
-            .pb_2()
-            .gap_4()
-            .child(
-                view().px_2().child(
-                    text(tr("settings.title"))
-                        .text_size(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || nsh_base::theme().foreground),
-                ),
-            )
-            .child(ui::tab_list(
-                TabsVariant::Sidebar,
-                "settings.title",
-                move || sections(extensions),
-                move || nav.settings_section(),
-                move |section| nav.select_settings_section(section),
-            )),
+        ColumnLayout::current(),
+        move || nav.sidebar_open(),
+        move || {
+            view()
+                .px_3()
+                .pt_3()
+                .pb_2()
+                .gap_4()
+                .child(
+                    view().px_2().child(
+                        text(tr("settings.title"))
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || nsh_base::theme().foreground),
+                    ),
+                )
+                .child(ui::tab_list(
+                    TabsVariant::Sidebar,
+                    "settings.title",
+                    move || sections(extensions),
+                    move || nav.settings_section(),
+                    move |section| nav.select_settings_section(section),
+                ))
+                .into_element()
+        },
         section_body(nav, extensions, true),
     )
 }

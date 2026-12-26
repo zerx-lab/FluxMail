@@ -507,8 +507,8 @@ fn the_rail_manages_folders_without_the_sidebar_or_the_mail() {
     }
     let mut app = desktop(dir.path());
     app.wait_for(ADA).unwrap();
-    app.press("role:button[Hide mailbox sidebar]").unwrap();
-    app.wait_for("role:button[Show mailbox sidebar]").unwrap();
+    app.press("role:button[Hide sidebar]").unwrap();
+    app.wait_for("role:button[Show sidebar]").unwrap();
     app.right_click(ADA).unwrap();
     app.press("text:Manage folders…").unwrap();
     app.wait_for("id:folder-management-list").unwrap();

@@ -7,6 +7,7 @@ use nsh_core::{geometry::Axis, prelude::*};
 use crate::ui::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button},
     icon::Icon,
+    layout::while_laid_out,
     motion::settle,
     tokens::{
         GROUP_INSET, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, control_height,
@@ -32,7 +33,7 @@ pub(crate) fn calendar_toolbar(
         .py_2()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
-        .on_layout(move |bounds: &Bounds<Points>| on_width(bounds.size.width))
+        .on_layout(while_laid_out(move |bounds| on_width(bounds.size.width)))
         .child(
             view()
                 .flex_1()

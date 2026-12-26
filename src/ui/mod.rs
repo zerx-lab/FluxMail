@@ -188,7 +188,8 @@ pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab
 pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, tag_glyph};
 pub(crate) use today::{date_group, list_date, provide_today};
 pub(crate) use tokens::{
-    DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, TITLE_BAR_HEIGHT, sidebar_row_height,
+    DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, TAB_BLEED, TITLE_BAR_HEIGHT,
+    sidebar_row_height,
 };
 pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{

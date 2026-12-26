@@ -19,7 +19,7 @@ use nsh_core::{
 use super::{
     appearance::{content_surface, on_shell, sidebar_surface},
     button::{ButtonSize, icon_button},
-    columns::clear_column_sides,
+    columns::{clear_column_sides, desktop_shell},
     glass,
     glide::Glide,
     icon::{Icon, IconSize, icon},
@@ -28,11 +28,12 @@ use super::{
     motion::settle,
     phone::{bar_button, bar_title, foot_room, in_phone_shell, native_bars, place_title, top_bar},
     tokens::{
-        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, SHELL_INSET,
-        sidebar_row_height, surface_radius,
+        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SHELL_INSET, sidebar_row_height,
+        surface_radius,
     },
     tooltip::tip,
 };
+use crate::store::ColumnLayout;
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
@@ -684,27 +685,30 @@ pub(crate) fn unread_value(count: u32) -> Option<AccessibilityValue> {
     })
 }
 
-/// Two fixed columns for a tab of the workbench (the settings): `side`, a
-/// sidebar of sections at a fixed width, and `main` taking the rest.
-pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> impl IntoElement {
-    view()
-        .flex_1()
-        .flex_row()
-        .min_h(px(0.0))
-        .child(
-            paint(
-                PaneSurface::Sidebar,
-                view().w(SETTINGS_NAV_WIDTH).min_h(px(0.0)),
-            )
-            .child(side),
+/// Two columns for a tab of the workbench (the settings, the calendar):
+/// `side`, a sidebar the person resizes and hides as the mail's, and `main`
+/// taking the rest.
+pub(crate) fn nav_columns(
+    layout: ColumnLayout,
+    sidebar_open: impl Fn() -> bool + Copy + 'static,
+    side: impl Fn() -> AnyElement + 'static,
+    main: impl IntoElement,
+) -> AnyElement {
+    desktop_shell(
+        layout,
+        sidebar_open,
+        move || {
+            paint(PaneSurface::Sidebar, view().flex_1().min_h(px(0.0)))
+                .child(side())
+                .into_element()
+        },
+        || true,
+        paint(
+            PaneSurface::Mailbox,
+            view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
         )
-        .child(sheet(
-            paint(
-                PaneSurface::Mailbox,
-                view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
-            )
-            .child(main),
-        ))
+        .child(main),
+    )
 }
 
 /// A muted disclosure chevron that turns from right (collapsed) to down

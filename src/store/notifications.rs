@@ -27,6 +27,26 @@ pub(crate) fn provide_surface_shown(shown: impl Fn() -> bool + 'static) {
     provide_context(SurfaceShown(computed(shown)));
 }
 
+/// Whether the surface around the current scope shows (tracked): always,
+/// where none said otherwise.
+pub(crate) fn surface_shown() -> impl Fn() -> bool + Copy + 'static {
+    let surface = use_context::<SurfaceShown>();
+    move || surface.is_none_or(|SurfaceShown(shown)| shown.get())
+}
+
+/// `revision` (tracked) as the surface around the current scope last showed
+/// it: one behind another tab asks for nothing until it is back in front.
+pub(crate) fn shown_revision(revision: impl Fn() -> u64 + 'static) -> Memo<u64> {
+    let shown = surface_shown();
+    let last = stored(untracked(&revision));
+    computed(move || {
+        if shown() {
+            last.replace(revision());
+        }
+        last.get()
+    })
+}
+
 #[derive(PartialEq)]
 pub(crate) struct Notice {
     pub(crate) id: u64,

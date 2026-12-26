@@ -424,38 +424,50 @@ pub(super) fn controls(
         when: When::NotEditing,
         ..KeyOptions::default()
     };
+    // Bound only while the contacts show: a bound key is taken from the tab
+    // in front even where its handler does nothing.
+    let shown = computed(move || !is_desktop() || nav.active() == Tab::Contacts);
     let can_act = move || {
-        (!is_desktop() || nav.active() == Tab::Contacts)
-            && !nav.modal_owns_keyboard()
+        !nav.modal_owns_keyboard()
             && !book.editing()
             && !selection.picking_group.get_untracked()
             && addressing.with_untracked(Option::is_none)
             && !selection.busy.get_untracked()
     };
-    on_key_with("mod+a", hotkey, move |_| {
-        if can_act()
-            && !selection.stale.get_untracked()
-            && !selection.rows.with_untracked(Vec::is_empty)
-        {
-            batch(|| {
-                selection.ids.update(|ids| ids.extend(selection.page_ids()));
-                selection.active.set(true);
-            });
+    effect(move || {
+        if !shown.get() {
+            return;
         }
-    });
-    let bar = move || {
-        on_key_with("escape", hotkey, move |_| {
-            if can_act() {
-                selection.clear();
+        on_key_with("mod+a", hotkey, move |_| {
+            if can_act()
+                && !selection.stale.get_untracked()
+                && !selection.rows.with_untracked(Vec::is_empty)
+            {
+                batch(|| {
+                    selection.ids.update(|ids| ids.extend(selection.page_ids()));
+                    selection.active.set(true);
+                });
             }
         });
-        for key in ["delete", "backspace"] {
-            on_key_with(key, hotkey, move |_| {
-                if can_act() && count.get_untracked() > 0 {
-                    delete();
+    });
+    let bar = move || {
+        effect(move || {
+            if !shown.get() {
+                return;
+            }
+            on_key_with("escape", hotkey, move |_| {
+                if can_act() {
+                    selection.clear();
                 }
             });
-        }
+            for key in ["delete", "backspace"] {
+                on_key_with(key, hotkey, move |_| {
+                    if can_act() && count.get_untracked() > 0 {
+                        delete();
+                    }
+                });
+            }
+        });
         let summary = view()
             .flex_row()
             .flex_wrap()

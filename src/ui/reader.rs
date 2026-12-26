@@ -23,6 +23,7 @@ use super::{
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     glass::floating_mark,
     icon::{Icon, IconSize, icon},
+    layout::while_laid_out,
     menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
         BASE_MS, FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
@@ -704,7 +705,9 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
         .flex_row()
         .justify_end()
         .gap_2()
-        .on_layout(move |bounds: &Bounds<Points>| narrow.set(bounds.size.width < px(400.0)))
+        .on_layout(while_laid_out(move |bounds| {
+            narrow.set(bounds.size.width < px(400.0));
+        }))
         .child(super::verification::card(code, narrow))
 }
 

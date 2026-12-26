@@ -68,13 +68,10 @@ pub(crate) fn main_min_size() -> Size<Points> {
     Size::new(px(900.0), px(560.0))
 }
 
-/// The mail's sidebar and message list as they first open, before the
+/// The tabs' sidebar and the message list as they first open, before the
 /// person drags them wider or narrower.
 pub(crate) const SIDEBAR_WIDTH: Points = px(248.0);
 pub(crate) const LIST_WIDTH: Points = px(380.0);
-
-/// The settings' column of sections.
-pub(crate) const SETTINGS_NAV_WIDTH: Points = px(220.0);
 
 /// How wide a dialog's panel grows: a short form, and the command palette.
 pub(crate) const DIALOG_WIDTH: Points = px(440.0);

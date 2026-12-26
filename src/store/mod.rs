@@ -96,7 +96,8 @@ pub(crate) use mail_alerts::{
 pub(crate) use message::{Message, failure as describe, outbox_failure, outbox_reason};
 pub(crate) use network::{CertificateCheck, Server};
 pub(crate) use notifications::{
-    MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown,
+    MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown, shown_revision,
+    surface_shown,
 };
 pub(crate) use preferences::{
     Blur, CalendarLook, CalendarPeriod, CloseAction, Glass, InboxLayout, Language,

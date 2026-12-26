@@ -7,6 +7,7 @@ use jiff::{ToSpan, civil::Date};
 use nsh_core::{keymap::When, prelude::*};
 
 use super::{Planner, counted, model};
+use crate::store::surface_shown;
 
 /// The keyboard in a grid of days. Each view with one makes its own.
 #[derive(Clone, Copy)]
@@ -72,10 +73,11 @@ impl DayCursor {
         // Counted, as another grid may have the keyboard already when this
         // one says that it left.
         let tell = counted(planner.in_days);
+        let shown = surface_shown();
         effect(move || {
             let inside = inside.get();
             tell(inside);
-            if !inside || planner.menus.get() > 0 {
+            if !inside || !shown() || planner.menus.get() > 0 {
                 return;
             }
             let options = KeyOptions {

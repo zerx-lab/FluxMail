@@ -37,6 +37,12 @@ pub(crate) struct ColumnLayout {
 }
 
 impl ColumnLayout {
+    /// The window's own, which its tabs share, or the saved one for a page
+    /// mounted outside the workbench.
+    pub(crate) fn current() -> Self {
+        use_context::<Self>().unwrap_or_else(Self::load)
+    }
+
     /// The saved widths and mail layout. An unset layout opens split.
     pub(crate) fn load() -> Self {
         let saved = Storage::get_item(KEY)
