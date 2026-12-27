@@ -358,6 +358,7 @@ fn fetch_one(session: &mut dyn AddressBookSession, id: &str) -> RemoteCard {
     session
         .fetch(&book(), &[id.to_owned()])
         .unwrap()
+        .cards
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("no card {id}"))
@@ -495,6 +496,7 @@ fn contacts_read_while_listing_are_not_read_again_for_the_cards() {
         session
             .fetch(&book(), &["nobody".to_owned()])
             .unwrap()
+            .cards
             .is_empty()
     );
     assert_clean(&fake);
@@ -581,6 +583,41 @@ fn a_delta_link_graph_no_longer_knows_starts_the_book_over() {
         session.changes(&book(), &fresh).unwrap(),
         BookChanges::Unchanged
     );
+}
+
+#[test]
+fn one_picture_that_cannot_be_read_does_not_hold_the_other_contacts_back() {
+    let fake = FakeGraph::start();
+    let ids: Vec<String> = ["Ada", "Bob", "Cyd"]
+        .iter()
+        .map(|name| add(&fake, json!({ "displayName": name })))
+        .collect();
+    fake.state().contacts.photo_get_status = Some((vec![ids[1].clone()], 500));
+    let mut session = open(&fake);
+    let found = session.fetch(&book(), &ids).unwrap();
+    let read: Vec<&str> = found.cards.iter().map(|card| card.href.as_str()).collect();
+    assert_eq!(read, [ids[0].as_str(), ids[2].as_str()]);
+    assert_eq!(found.unread, [ids[1].clone()]);
+
+    // A permission or a server that is away is about all of them.
+    for status in [403, 503] {
+        fake.state().contacts.photo_get_status = Some((vec![ids[1].clone()], status));
+        assert!(session.fetch(&book(), &ids).is_err(), "{status}");
+    }
+}
+
+#[test]
+fn contacts_after_any_number_that_fail_are_still_read() {
+    let fake = FakeGraph::start();
+    let ids: Vec<String> = (0..7)
+        .map(|n| add(&fake, json!({ "displayName": format!("C{n}") })))
+        .collect();
+    fake.state().contacts.photo_get_status = Some((ids[..5].to_vec(), 500));
+    let mut session = open(&fake);
+    let found = session.fetch(&book(), &ids).unwrap();
+    let read: Vec<&str> = found.cards.iter().map(|card| card.href.as_str()).collect();
+    assert_eq!(read, [ids[5].as_str(), ids[6].as_str()]);
+    assert_eq!(found.unread, ids[..5]);
 }
 
 #[test]
@@ -990,11 +1027,15 @@ fn an_edit_whose_picture_could_not_be_sent_reports_the_tag_its_fields_got() {
         panic!("not saved in part: {stored:?}");
     };
     assert_eq!(etag, change_key(&fake, &id));
-    // With only the picture left, nothing is saved.
-    let error = session
-        .put(&id, &card_of(&fields), &Condition::Match(etag))
-        .unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    // With only the picture left, nothing is saved. A timeout (408) is no
+    // more a refusal of the picture than a failing server.
+    for status in [503, 408] {
+        fake.state().contacts.photo_put_status = Some(status);
+        let error = session
+            .put(&id, &card_of(&fields), &Condition::Match(etag.clone()))
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+    }
 }
 
 // ---- shared mailboxes ----------------------------------------------------------

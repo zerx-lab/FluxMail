@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use fluxmail_engine::vcard::member_key;
 use fluxmail_engine::{
     AddressBookSession, BookChanges, BookState, Condition, RemoteAddressBook, RemoteCard,
     RemoteEntry, RemoteError, RemoteErrorKind, Removed, Stored,
@@ -69,6 +70,7 @@ fn subscribed() -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdList {
+    query_state: String,
     ids: Vec<String>,
     #[serde(default)]
     total: Option<u64>,
@@ -178,6 +180,24 @@ impl ContactSession {
         Ok(got.list.into_iter().next().map(|card| (got.state, card)))
     }
 
+    /// Runs `list` until the pages it reads are all of one list: it gives
+    /// `None` when the query state moved between two of them, as a card that
+    /// moved up a position would then be passed over.
+    fn settled<T>(
+        &mut self,
+        mut list: impl FnMut(&mut Self) -> Result<Option<T>, RemoteError>,
+    ) -> Result<T, RemoteError> {
+        for _ in 0..ATTEMPTS {
+            if let Some(listed) = list(self)? {
+                return Ok(listed);
+            }
+        }
+        Err(RemoteError::new(
+            RemoteErrorKind::Unreachable,
+            "the address book kept changing while it was listed",
+        ))
+    }
+
     /// The state of the cards, and the ids of the cards in book `book`.
     fn book_ids(&mut self, book: &str) -> Result<(String, Vec<String>), RemoteError> {
         let account = self.account()?;
@@ -189,32 +209,40 @@ impl ContactSession {
                 "calculateTotal": true,
             })
         };
-        let mut batch = Batch::new();
-        // The state comes first: a card changed while the pages are read
-        // shows up in the changes after it.
-        let state = batch.call(
-            "ContactCard/get",
-            &account,
-            json!({ "ids": [], "properties": ["id"] }),
-        );
-        let first = batch.call("ContactCard/query", &account, query(0));
-        let reply = self.client.run(&batch)?;
-        let state: GetResult<Value> = reply.require(&state)?;
-        let mut page: IdList = reply.require(&first)?;
-        let mut ids = Vec::new();
-        loop {
-            let listed = page.ids.len();
-            let total = page.total;
-            ids.append(&mut page.ids);
-            let done = listed == 0
-                || total.is_some_and(|total| u64::try_from(ids.len()).is_ok_and(|n| n >= total));
-            if done {
-                return Ok((state.state, ids));
-            }
+        // A card passed over would be taken for removed.
+        self.settled(|session| {
             let mut batch = Batch::new();
-            let next = batch.call("ContactCard/query", &account, query(ids.len()));
-            page = self.client.run(&batch)?.require(&next)?;
-        }
+            // The state comes first: a card changed while the pages are read
+            // shows up in the changes after it.
+            let state = batch.call(
+                "ContactCard/get",
+                &account,
+                json!({ "ids": [], "properties": ["id"] }),
+            );
+            let first = batch.call("ContactCard/query", &account, query(0));
+            let reply = session.client.run(&batch)?;
+            let state: GetResult<Value> = reply.require(&state)?;
+            let mut page: IdList = reply.require(&first)?;
+            let query_state = std::mem::take(&mut page.query_state);
+            let mut ids = Vec::new();
+            loop {
+                let listed = page.ids.len();
+                let total = page.total;
+                ids.append(&mut page.ids);
+                let done = listed == 0
+                    || total
+                        .is_some_and(|total| u64::try_from(ids.len()).is_ok_and(|n| n >= total));
+                if done {
+                    return Ok(Some((state.state, ids)));
+                }
+                let mut batch = Batch::new();
+                let next = batch.call("ContactCard/query", &account, query(ids.len()));
+                page = session.client.run(&batch)?.require(&next)?;
+                if page.query_state != query_state {
+                    return Ok(None);
+                }
+            }
+        })
     }
 
     /// Every card of book `book`.
@@ -312,13 +340,79 @@ impl ContactSession {
         Ok(found.ids.into_iter().next())
     }
 
+    /// The `uid`s `card` is to list the members of `wanted` by, by member
+    /// key, and whether a member it does not list yet has no card. A member
+    /// key is a `uid` normalized, which no filter of the server's finds, so
+    /// the account's cards are listed until all are found.
+    fn member_uids(
+        &mut self,
+        card: &Object,
+        wanted: &Card,
+    ) -> Result<(BTreeMap<String, String>, bool), RemoteError> {
+        let find = jscontact::members_to_find(card, wanted);
+        if find.is_empty() {
+            return Ok((BTreeMap::new(), false));
+        }
+        let account = self.account()?;
+        let limit = self.client.chunk().min(CARD_CHUNK);
+        // A card passed over would leave a member that has one without it.
+        let found = self.settled(|session| {
+            let mut found = BTreeMap::new();
+            let mut position = 0;
+            let mut query_state = None;
+            while found.len() < find.len() {
+                let mut batch = Batch::new();
+                let query = batch.call(
+                    "ContactCard/query",
+                    &account,
+                    json!({ "position": position, "limit": limit }),
+                );
+                let get = batch.call(
+                    "ContactCard/get",
+                    &account,
+                    json!({ "#ids": query.reference("/ids"), "properties": ["uid"] }),
+                );
+                let reply = session.client.run(&batch)?;
+                let page: IdList = reply.require(&query)?;
+                match &query_state {
+                    None => query_state = Some(page.query_state),
+                    Some(first) if *first != page.query_state => return Ok(None),
+                    Some(_) => {}
+                }
+                if page.ids.is_empty() {
+                    break;
+                }
+                position += page.ids.len();
+                let got: GetResult<Object> = reply.require(&get)?;
+                for card in &got.list {
+                    // A card without a `uid` goes by its id, as
+                    // `jscontact::read` has it.
+                    let uid = card.get("uid").or_else(|| card.get("id"));
+                    let Some(uid) = uid.and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let key = member_key(uid);
+                    if find.contains_key(&key) {
+                        found.entry(key).or_insert_with(|| uid.to_owned());
+                    }
+                }
+            }
+            Ok(Some(found))
+        })?;
+        let missing = find
+            .iter()
+            .any(|(member, listed)| !listed && !found.contains_key(member));
+        Ok((found, missing))
+    }
+
     fn create(&mut self, book: &str, wanted: &Card) -> Result<Stored, RemoteError> {
         let account = self.account()?;
+        let (uids, missing) = self.member_uids(&Object::new(), wanted)?;
         let mut batch = Batch::new();
         let set = batch.call(
             "ContactCard/set",
             &account,
-            json!({ "create": { "new": jscontact::create(wanted, book) } }),
+            json!({ "create": { "new": jscontact::create(wanted, book, &uids) } }),
         );
         let reply = self.client.run(&batch)?;
         let result: SetResult = reply.require(&set)?;
@@ -330,10 +424,7 @@ impl ContactSession {
             .ok_or_else(|| protocol("the server did not create the contact"))?
             .to_owned();
         let etag = self.load(&id)?.map(|(_, card)| jscontact::etag(&card));
-        Ok(Stored::Saved {
-            href: Some(id),
-            etag,
-        })
+        Ok(saved(Some(id), etag, missing))
     }
 
     fn update(&mut self, id: &str, wanted: &Card, expected: &str) -> Result<Stored, RemoteError> {
@@ -345,8 +436,14 @@ impl ContactSession {
             if !expected.is_empty() && expected != jscontact::etag(&card) {
                 return Ok(Stored::Conflict { href: None });
             }
-            let patch = jscontact::patch(&card, wanted);
+            let (uids, missing) = self.member_uids(&card, wanted)?;
+            let patch = jscontact::patch(&card, wanted, &uids);
             if patch.is_empty() {
+                // Nothing to write and a member still without a card: the
+                // engine keeps the edit as a copy rather than try for ever.
+                if missing {
+                    return Err(member_missing());
+                }
                 return Ok(Stored::Saved {
                     href: None,
                     etag: Some(jscontact::etag(&card)),
@@ -376,9 +473,45 @@ impl ContactSession {
                 .ok()
                 .and_then(|got| got.list.into_iter().next())
                 .map(|card| jscontact::etag(&card));
-            return Ok(Stored::Saved { href: None, etag });
+            return Ok(saved(None, etag, missing));
         }
         Ok(Stored::Conflict { href: None })
+    }
+}
+
+/// Whether `card` says what `wanted` does but for members of it that it does
+/// not list, as an upload leaves a group whose members had no card.
+fn lacks_only_members(card: &Object, wanted: &Card) -> bool {
+    let Some(listed) = jscontact::read(card, "").members else {
+        return false;
+    };
+    let mut made = wanted.clone();
+    let Some(members) = &mut made.members else {
+        return false;
+    };
+    members.retain(|member| listed.contains(member));
+    jscontact::patch(card, &made, &BTreeMap::new()).is_empty()
+}
+
+/// A group with a member no card of the account stands for.
+fn member_missing() -> RemoteError {
+    RemoteError::new(
+        RemoteErrorKind::InvalidInput,
+        "the address book has no card for a member of the group",
+    )
+}
+
+/// How a write ended: with `missing`, the group went up without a member,
+/// which the next sync uploads once it has a card.
+fn saved(href: Option<String>, etag: Option<String>, missing: bool) -> Stored {
+    if missing {
+        Stored::Partial {
+            href,
+            etag,
+            error: member_missing(),
+        }
+    } else {
+        Stored::Saved { href, etag }
     }
 }
 
@@ -456,7 +589,11 @@ impl AddressBookSession for ContactSession {
         }
     }
 
-    fn fetch(&mut self, _book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
+    fn fetch(
+        &mut self,
+        _book: &str,
+        hrefs: &[String],
+    ) -> Result<fluxmail_engine::Fetched, RemoteError> {
         Ok(self
             .take_cards(hrefs)?
             .into_iter()
@@ -468,7 +605,8 @@ impl AddressBookSession for ContactSession {
                     vcard: jscontact::to_vcard(&card, id),
                 })
             })
-            .collect())
+            .collect::<Vec<_>>()
+            .into())
     }
 
     fn put(
@@ -489,17 +627,30 @@ impl AddressBookSession for ContactSession {
                 };
                 // An earlier upload whose answer was lost made it. Somebody
                 // may have changed it since, so it is only taken as saved
-                // when it says what this upload does.
-                let same = self
-                    .load(&id)?
-                    .filter(|(_, card)| jscontact::patch(card, &wanted).is_empty());
-                Ok(match same {
-                    Some((_, card)) => Stored::Saved {
-                        href: Some(id),
-                        etag: Some(jscontact::etag(&card)),
-                    },
-                    None => Stored::Conflict { href: Some(id) },
-                })
+                // when it says what this upload does, and only written to
+                // when all it lacks is members that had no card then.
+                if let Some((_, card)) = self.load(&id)? {
+                    let (uids, missing) = self.member_uids(&card, &wanted)?;
+                    let etag = jscontact::etag(&card);
+                    if jscontact::patch(&card, &wanted, &uids).is_empty() {
+                        return Ok(saved(Some(id), Some(etag), missing));
+                    }
+                    if lacks_only_members(&card, &wanted) {
+                        return Ok(match self.update(&id, &wanted, &etag)? {
+                            Stored::Saved { etag, .. } => Stored::Saved {
+                                href: Some(id),
+                                etag,
+                            },
+                            Stored::Partial { etag, error, .. } => Stored::Partial {
+                                href: Some(id),
+                                etag,
+                                error,
+                            },
+                            Stored::Conflict { .. } => Stored::Conflict { href: Some(id) },
+                        });
+                    }
+                }
+                Ok(Stored::Conflict { href: Some(id) })
             }
         }
     }

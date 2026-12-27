@@ -3,13 +3,13 @@
 //! like a CardDAV server with `sync-collection` does, or, switched to
 //! [`legacy`](FakeAddressBook::legacy), like one that only has a change tag.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use super::engine::{
-    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential, Login,
-    RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind, Removed,
-    StoreConnector, StoreSession, Stored,
+    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential,
+    Fetched, Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind,
+    Removed, StoreConnector, StoreSession, Stored,
 };
 use super::locked;
 
@@ -49,6 +49,8 @@ struct Data {
     /// URLs that refuse before the login check, and why.
     failures: BTreeMap<String, (RemoteErrorKind, String)>,
     during_fetch: Option<Box<dyn FnOnce() + Send>>,
+    /// Cards the server has and cannot give.
+    unreadable: BTreeSet<String>,
 }
 
 /// Address books by URL. Clones share state.
@@ -133,6 +135,16 @@ impl FakeAddressBook {
         book.revision += 1;
         if book.cards.remove(href).is_some() {
             book.removed.push((href.to_owned(), book.revision));
+        }
+    }
+
+    /// Fetching the card at `href` fails for that card alone, or works again.
+    pub(crate) fn set_unreadable(&self, href: &str, unreadable: bool) {
+        let mut data = locked(&self.0);
+        if unreadable {
+            data.unreadable.insert(href.to_owned());
+        } else {
+            data.unreadable.remove(href);
         }
     }
 
@@ -317,17 +329,19 @@ impl AddressBookSession for Session {
         })
     }
 
-    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
+    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Fetched, RemoteError> {
         let action = locked(&self.0).during_fetch.take();
         if let Some(action) = action {
             action();
         }
         let mut data = locked(&self.0);
-        let mut found = Vec::new();
+        let mut found = Fetched::default();
         for href in hrefs {
             data.log.push(format!("fetch {href}"));
-            if let Some(card) = data.book_mut(book).cards.get(href) {
-                found.push(RemoteCard {
+            if data.unreadable.contains(href) {
+                found.unread.push(href.clone());
+            } else if let Some(card) = data.book_mut(book).cards.get(href) {
+                found.cards.push(RemoteCard {
                     href: href.clone(),
                     etag: card.etag.clone(),
                     vcard: card.vcard.clone(),

@@ -6,7 +6,9 @@ use fluxmail_net::Network;
 use fluxmail_proto::Security;
 
 use super::paging::page_done;
-use super::{BASE, READER, bind_done, connector, directory, entry, message, search_done};
+use super::{
+    BASE, READER, address_search, bind_done, connector, directory, entry, message, search_done,
+};
 use crate::ber::{ENUMERATED, constructed, integer, octet_string};
 use crate::fake::{FakeServer, Silent, Transport, expect, self_signed};
 use crate::filter::Filter;
@@ -98,6 +100,38 @@ fn addresses(records: &[DirectoryRecord]) -> Vec<&str> {
         .iter()
         .flat_map(|record| record.addresses.iter().map(String::as_str))
         .collect()
+}
+
+/// A directory of many partitions, each with several replicas, refers a
+/// search to more places than are kept: what it found is still the answer.
+#[test]
+fn a_search_referred_to_more_places_than_the_limit_still_gives_what_it_found() {
+    // Not LDAP URLs, so that nothing is connected to for them.
+    let long = format!("http://other.example.com/{}", "a".repeat(40 * 1024));
+    let many = [
+        vec![reference(2, &["http://other.example.com/"]); 101],
+        vec![reference(2, &[long.as_str()]); 2],
+    ];
+    for references in many {
+        let mut replies = vec![person(2, "ada@example.com")];
+        replies.extend(references);
+        replies.push(search_done(2, 0));
+        let server = FakeServer::start(
+            Transport::Plain,
+            vec![
+                expect(bind_request(1, "", ""), vec![bind_done(1, 0)]),
+                expect(address_search(2, "ada@example.com"), replies),
+                expect(unbind_request(3), vec![]),
+            ],
+        );
+        let records = ask(
+            Network::new(),
+            &directory(server.port(), Security::Plain, None),
+            DirectoryAuth::Anonymous,
+        );
+        assert_eq!(addresses(&records), ["ada@example.com"]);
+        server.finish();
+    }
 }
 
 #[test]

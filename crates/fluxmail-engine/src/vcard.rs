@@ -1428,9 +1428,13 @@ fn line_of(property: &Property) -> String {
 
 /// Appends `line` folded so that no physical line is over [`FOLD_AT`]
 /// octets, never inside a UTF-8 sequence, and ends it with CRLF.
+///
+/// Control characters but tab are dropped: not every value is escaped (a web
+/// address, a picture's media type, a member), and a line break in one, as a
+/// server or another card may give it, would start a property of its own.
 fn fold(line: &str, out: &mut String) {
     let mut width = 0;
-    for ch in line.chars() {
+    for ch in line.chars().filter(|&ch| ch == '\t' || !ch.is_control()) {
         let length = ch.len_utf8();
         if width + length > FOLD_AT {
             out.push_str("\r\n ");

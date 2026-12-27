@@ -61,8 +61,8 @@ mod worker;
 pub use clock::{Clock, SystemClock};
 pub use contacts::{
     AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, ContactCandidate,
-    ContactLink, ContactState, RemoteAddressBook, RemoteCard, RemoteEntry, Removed, Stored,
-    StoredAddressBook, StoredContact, contact_search_text, saved_vcard_details,
+    ContactLink, ContactState, Fetched, RemoteAddressBook, RemoteCard, RemoteEntry, Removed,
+    Stored, StoredAddressBook, StoredContact, contact_search_text, saved_vcard_details,
 };
 pub use crypto::{
     AutocryptHeader, AutocryptSetupKey, CertificateTrust, CertificateUsage, Crypto, CryptoError,

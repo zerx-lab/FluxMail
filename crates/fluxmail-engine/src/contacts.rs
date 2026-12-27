@@ -142,6 +142,26 @@ pub struct RemoteCard {
     pub vcard: String,
 }
 
+/// What [`AddressBookSession::fetch`] got of the cards asked for. A card in
+/// neither list does not exist.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Fetched {
+    pub cards: Vec<RemoteCard>,
+    /// The `href`s of cards the server has but failed to give. The copy held
+    /// here stays as it is, and the next sync asks for them again.
+    pub unread: Vec<String>,
+}
+
+impl From<Vec<RemoteCard>> for Fetched {
+    /// Cards of a server that gives all it has.
+    fn from(cards: Vec<RemoteCard>) -> Self {
+        Self {
+            cards,
+            unread: Vec::new(),
+        }
+    }
+}
+
 /// What changed in an address book since a [`BookState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookChanges {
@@ -219,8 +239,9 @@ pub trait AddressBookSession: Send {
     /// What changed in the address book at `book` since `state`.
     fn changes(&mut self, book: &str, state: &BookState) -> Result<BookChanges, RemoteError>;
 
-    /// The cards at `hrefs`; one that does not exist is left out.
-    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError>;
+    /// The cards at `hrefs`. A failure about one card alone goes in
+    /// [`Fetched::unread`]; an `Err` is one of the connection or the login.
+    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Fetched, RemoteError>;
 
     /// The `UID` of the card at `href` on a server that names cards itself
     /// and keeps no other `UID` (Google, Microsoft Graph); `None` when the

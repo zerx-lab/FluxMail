@@ -845,7 +845,11 @@ impl AddressBookSession for ContactSession {
         })
     }
 
-    fn fetch(&mut self, _book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
+    fn fetch(
+        &mut self,
+        _book: &str,
+        hrefs: &[String],
+    ) -> Result<fluxmail_engine::Fetched, RemoteError> {
         let mut cards = Vec::with_capacity(hrefs.len());
         let mut people = Vec::new();
         let mut groups = Vec::new();
@@ -863,7 +867,7 @@ impl AddressBookSession for ContactSession {
         for group in self.groups(&groups)? {
             cards.extend(self.card(&Held::Group(group))?);
         }
-        Ok(cards)
+        Ok(cards.into())
     }
 
     /// A resource's name is its card's `UID` (see [`ContactSession::card`]).

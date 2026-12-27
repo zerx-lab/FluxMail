@@ -28,6 +28,9 @@ impl Engine {
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?
         };
+        // The lookups and the probes, which sign in with the mail password,
+        // go the account's way through the network: its proxy and all.
+        let _scope = self.shared.network.enter(account.id);
         let given_username = username
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty());
@@ -105,11 +108,9 @@ fn mail_host(settings: &ServerSettings) -> Option<String> {
 mod tests {
     use fluxmail_proto::{CardDavSettings, GraphSettings, Query, Response, ServerSettings};
 
-    use crate::Error;
-    use crate::RemoteErrorKind;
-    use crate::Storage;
     use crate::engine::rig::{Rig, server};
-    use crate::testing::{FakeDiscovery, PASSWORD};
+    use crate::testing::{FakeDiscovery, PASSWORD, manual_sync};
+    use crate::{Engine, Error, RemoteErrorKind, Storage};
 
     fn rig_with_candidates(urls: &[&str]) -> Rig {
         let mut fx = server();
@@ -153,6 +154,26 @@ mod tests {
             rig.fx.addressbook.sessions(),
             [(url.to_owned(), "ada@example.com".to_owned())]
         );
+    }
+
+    /// The probes sign in with a password: outside the account's scope they
+    /// would pass its proxy by.
+    #[test]
+    fn card_dav_discovery_runs_in_the_accounts_network_scope() {
+        let mut fx = server();
+        fx.discovery = FakeDiscovery::for_card_dav(vec!["https://carddav.example.com".to_owned()]);
+        // An account without settings has no sync thread, which would enter
+        // the scope itself.
+        let account = fx.account("ada@example.com").id;
+        let engine = Engine::new(fx.services(), manual_sync(10));
+        engine
+            .query(Query::DiscoverCardDav {
+                account,
+                username: None,
+                password: Some(PASSWORD.to_owned()),
+            })
+            .unwrap();
+        assert_eq!(fx.network.entered(), [account]);
     }
 
     #[test]

@@ -42,6 +42,11 @@ const MAX_HOPS: u8 = 3;
 const MAX_FOLLOWED: usize = 10;
 /// How long the filter of a referral may be.
 const MAX_REFERRAL_FILTER: usize = 1024;
+/// URLs kept of those one search is referred to, over all its pages: far
+/// more than are followed, and than a directory has partitions to name.
+const MAX_LISTED: usize = 100;
+/// Bytes those URLs may hold together.
+const MAX_LISTED_BYTES: usize = 64 * 1024;
 
 /// Searches LDAP directories (RFC 4511): over TLS from the first byte
 /// (LDAPS), upgraded with the StartTLS operation, or, when the person
@@ -478,7 +483,7 @@ impl Connection {
         let size_limit =
             u32::try_from(plan.limit.saturating_sub(entries.len())).unwrap_or(u32::MAX);
         let mut cookie = Vec::new();
-        let mut referrals = Vec::new();
+        let mut referrals = Referrals::default();
         loop {
             let remaining = plan.limit.saturating_sub(entries.len());
             if remaining == 0 {
@@ -503,8 +508,8 @@ impl Connection {
                 )
             })?;
             let before = entries.len();
-            let (result, next) = self.collect(id, plan.limit, entries, &mut referrals)?;
-            referrals.extend(result.referrals.iter().cloned());
+            let (mut result, next) = self.collect(id, plan.limit, entries, &mut referrals)?;
+            referrals.add(std::mem::take(&mut result.referrals));
             match result.code {
                 SUCCESS => {}
                 SIZE_LIMIT_EXCEEDED | REFERRAL => break,
@@ -517,7 +522,7 @@ impl Connection {
                 _ => break,
             }
         }
-        Ok(referrals)
+        Ok(referrals.urls)
     }
 
     /// Reads the answers to search `id` up to its result: entries go to
@@ -528,7 +533,7 @@ impl Connection {
         id: u32,
         limit: usize,
         entries: &mut Vec<Entry>,
-        referrals: &mut Vec<String>,
+        referrals: &mut Referrals,
     ) -> Result<(LdapResult, Option<Vec<u8>>), RemoteError> {
         loop {
             let message = self.receive()?;
@@ -544,7 +549,7 @@ impl Connection {
                         entries.push(entry);
                     }
                 }
-                Operation::Reference(urls) => referrals.extend(urls),
+                Operation::Reference(urls) => referrals.add(urls),
                 Operation::Done(result) => return Ok((result, next)),
                 _ => {
                     return Err(protocol(
@@ -560,5 +565,31 @@ impl Connection {
     fn close(&mut self) {
         drop(self.send(unbind_request));
         self.transport.close();
+    }
+}
+
+/// The referrals of one search, of which a server may send any number: those
+/// past the limits are dropped, and what the search found stands.
+#[derive(Default)]
+struct Referrals {
+    urls: Vec<String>,
+    bytes: usize,
+    dropped: bool,
+}
+
+impl Referrals {
+    fn add(&mut self, urls: Vec<String>) {
+        for url in urls {
+            let bytes = self.bytes.saturating_add(url.len());
+            if self.urls.len() >= MAX_LISTED || bytes > MAX_LISTED_BYTES {
+                if !self.dropped {
+                    log::warn!("the directory refers the search to too many places; some are left");
+                    self.dropped = true;
+                }
+                continue;
+            }
+            self.bytes = bytes;
+            self.urls.push(url);
+        }
     }
 }

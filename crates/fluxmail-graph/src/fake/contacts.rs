@@ -119,6 +119,8 @@ pub(crate) struct Contacts {
     pub(crate) photo_puts: Vec<(String, String, usize)>,
     /// The next picture uploads fail with this status.
     pub(crate) photo_put_status: Option<u16>,
+    /// Reading the picture of one of these contacts fails with this status.
+    pub(crate) photo_get_status: Option<(Vec<String>, u16)>,
     /// Every request that writes is refused with 403, as for a folder
     /// shared read-only.
     pub(crate) read_only: bool,
@@ -475,6 +477,11 @@ fn remove(state: &mut State, id: &str) -> Response {
 }
 
 fn photo(state: &State, id: &str) -> Response {
+    if let Some((failing, status)) = &state.contacts.photo_get_status
+        && failing.iter().any(|failing| failing == id)
+    {
+        return Response::error(*status, "ErrorInternalServerError", "no picture today");
+    }
     match state.contacts.photos.get(id) {
         Some((media_type, bytes)) if state.contacts.item(id).is_some() => Response {
             status: 200,

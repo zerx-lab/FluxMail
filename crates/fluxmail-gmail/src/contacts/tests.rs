@@ -311,7 +311,8 @@ fn the_first_sync_lists_every_contact_and_only_the_users_groups() {
             "contacts/",
             &["people/c1".to_owned(), "contactGroups/g1".to_owned()],
         )
-        .unwrap();
+        .unwrap()
+        .cards;
     assert_eq!(cards.len(), 2);
     let person = card_of(&cards[0].vcard);
     let fields = person.fields();
@@ -397,7 +398,8 @@ fn a_later_sync_sends_the_token_and_reads_removals_of_contacts_and_groups() {
     );
     let cards = session
         .fetch("contacts/", &["people/c1".to_owned()])
-        .unwrap();
+        .unwrap()
+        .cards;
     assert_eq!(card_of(&cards[0].vcard).fields().family_name, "King");
     server.join().unwrap();
 }
@@ -690,7 +692,8 @@ fn a_contacts_picture_is_downloaded_without_the_credential_and_a_default_one_is_
             "contacts/",
             &["people/c1".to_owned(), "people/c2".to_owned()],
         )
-        .unwrap();
+        .unwrap()
+        .cards;
     let photo = card_of(&cards[0].vcard).fields().photo.unwrap();
     assert_eq!(photo.media_type, "image/png");
     assert_eq!(photo.data.0, PNG);
