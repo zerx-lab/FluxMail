@@ -206,8 +206,9 @@ fn ios_previews_attachments_and_says_which_it_cannot_open() {
                 Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n\
                 Calibration readings\r\n\
                 --files\r\nContent-Type: application/octet-stream; name=\"readings.bin\"\r\n\
-                Content-Disposition: attachment; filename=\"readings.bin\"\r\n\r\n\
-                raw\r\n--files--\r\n";
+                Content-Disposition: attachment; filename=\"readings.bin\"\r\n\
+                Content-Transfer-Encoding: base64\r\n\r\n\
+                AAEC\r\n--files--\r\n";
     seed(dir.path(), false, vec![message(1, FILES, mime)]);
     // Headless draws iOS's split view with its columns over each other, so
     // the message is opened before the platform changes.

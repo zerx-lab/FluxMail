@@ -25,7 +25,7 @@ use fluxmail_proto::{
     SavedSearchId, Screening, SearchCursor, SyncState,
 };
 use nsh_base::ColumnVisibility;
-use nsh_core::{element::StyleRefinement, prelude::*};
+use nsh_core::{TouchEvent, TouchPhase, element::StyleRefinement, prelude::*};
 
 use crate::{
     commands::{ListTarget, MailTargets, TriageAction, TriageTarget},
@@ -35,7 +35,7 @@ use crate::{
     store::{
         ColumnLayout, InboxLayout, Load, Message, Store, text_search, use_preferences, use_store,
     },
-    ui::{self, ButtonSize, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
+    ui::{self, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
 };
 
 const PAGE_SIZE: u32 = 50;
@@ -95,6 +95,8 @@ impl ArchiveSource {
 #[derive(PartialEq)]
 struct Page {
     source: Source,
+    /// How many rows were asked for. Changes since may have taken some away.
+    limit: u32,
     rows: Vec<Rc<MessageSummary>>,
     more: bool,
     next: Option<SearchCursor>,
@@ -258,6 +260,7 @@ impl Page {
         }
         Some(Self {
             source: self.source.clone(),
+            limit: self.limit,
             rows,
             more: self.more,
             next: self.next.clone(),
@@ -498,6 +501,20 @@ pub(super) struct MailList {
     /// The messages the groups show, in their order.
     grouped_rows: Signal<Vec<Rc<MessageSummary>>>,
     batch: batch::Selection,
+    /// The message the first click of a double click hit.
+    first_click: Stored<Option<MessageId>>,
+}
+
+/// What a press on a message row is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowPress {
+    /// A first click, or a key.
+    Single,
+    /// The second click of a double click on one message.
+    Double,
+    /// A second click that found another message under the pointer, the
+    /// rows having moved after the first: it does nothing.
+    Stray,
 }
 
 /// Shared reactive coordination handle for the 3-column mail workspace
@@ -827,6 +844,7 @@ impl MailList {
                         {
                             Rc::new(Page {
                                 source: page.source.clone(),
+                                limit: PAGE_SIZE,
                                 rows: page.rows.iter().take(PREFIX).cloned().collect(),
                                 more: true,
                                 next: None,
@@ -1017,6 +1035,7 @@ impl MailList {
             grouped,
             grouped_rows,
             batch: selection_batch,
+            first_click: stored(None),
         };
         // A row removed from the current page (moved, deleted, or gone with
         // its account) must not leave the reader pointing at a stale id. One
@@ -1204,6 +1223,24 @@ impl MailList {
         list
     }
 
+    /// Reads a press on the row of message `id`, the `clicks`th in a row.
+    /// Phones and tablets count taps too; there each is its own.
+    fn row_press(self, id: MessageId, clicks: u32) -> RowPress {
+        if !is_desktop() {
+            return RowPress::Single;
+        }
+        if clicks < 2 {
+            self.first_click.replace(Some(id));
+            RowPress::Single
+        } else if self.first_click.get() != Some(id) {
+            RowPress::Stray
+        } else if clicks == 2 {
+            RowPress::Double
+        } else {
+            RowPress::Single
+        }
+    }
+
     fn mail_list_only(self) -> bool {
         self.layout.is_some_and(ColumnLayout::mail_list_only)
     }
@@ -1305,11 +1342,18 @@ impl MailList {
     fn can_load_more(self) -> bool {
         self.with_page(|page| {
             page.is_some_and(|page| {
-                page.more
-                    && (!self.page.loading()
-                        || u32::try_from(page.rows.len()) == Ok(self.limit.get()))
+                page.more && (!self.page.loading() || page.limit == self.limit.get())
             })
         })
+    }
+
+    /// Whether the rows after the displayed ones are on their way, which a
+    /// refresh of the displayed ones is not.
+    fn loading_more(self) -> bool {
+        self.page.loading()
+            && self.with_page(|page| {
+                page.is_some_and(|page| page.more && page.limit < self.limit.get())
+            })
     }
 
     fn load_more(self) {
@@ -1390,6 +1434,7 @@ async fn load(
     limit: u32,
     previous: Option<&Page>,
 ) -> Result<Page, Message> {
+    let asked = limit;
     let mut rows = previous.map_or_else(Vec::new, |page| page.rows.clone());
     let prefix = rows.len();
     let remaining = limit
@@ -1405,6 +1450,7 @@ async fn load(
                 rows.truncate(limit);
                 return Ok(Page {
                     source,
+                    limit: asked,
                     rows,
                     more: next.is_some(),
                     next,
@@ -1418,6 +1464,7 @@ async fn load(
             let Some(mut search) = search else {
                 return Ok(Page {
                     source,
+                    limit: asked,
                     rows: Vec::new(),
                     more: false,
                     next: None,
@@ -1431,6 +1478,7 @@ async fn load(
             if prefix > 0 && cursor.is_none() {
                 return Ok(Page {
                     source,
+                    limit: asked,
                     rows,
                     more: false,
                     next: None,
@@ -1459,6 +1507,7 @@ async fn load(
             rows.truncate(limit);
             return Ok(Page {
                 source,
+                limit: asked,
                 rows,
                 more,
                 next,
@@ -1490,6 +1539,7 @@ async fn load(
     rows.truncate(limit);
     Ok(Page {
         source,
+        limit: asked,
         rows,
         more,
         next: None,
@@ -1897,6 +1947,12 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .relative()
             .flex_1()
             .min_h(px(0.0))
+            // Select All is the list's again.
+            .on_touch(move |event: &TouchEvent| {
+                if event.phase == TouchPhase::Start {
+                    nav.set_pressed_in_reader(false);
+                }
+            })
             .child(above)
             .child(super::mail::screening::review_dialog(store, nav, reviewing))
             .child((!phone).then(|| batch::controls(store, nav, list)))
@@ -1936,8 +1992,8 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 },
                 move || {
                     ui::foot_bar(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
-                            .disabled(move || !list.can_load_more())
+                        ui::more_button("mail.load_more", move || list.loading_more())
+                            .disabled(move || !list.can_load_more() && !list.loading_more())
                             .on_press(move || list.load_more()),
                     )
                 },
@@ -1955,10 +2011,12 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 },
                 move || {
                     ui::foot_bar(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.fetch_older"))
-                            .busy(backfill_busy)
-                            .disabled(move || backfill_busy.get() || list.page.loading())
+                        ui::more_button("mail.fetch_older", move || backfill_busy.get())
+                            .disabled(move || !backfill_busy.get() && list.page.loading())
                             .on_press(move || {
+                                if backfill_busy.get_untracked() {
+                                    return;
+                                }
                                 let Some(id) = list.folder.with_untracked(|folder| {
                                     folder.as_ref().map(|folder| folder.id)
                                 }) else {
@@ -2618,6 +2676,22 @@ fn build_message_row_data(
     }
 }
 
+/// Where a key takes the current row: from it, among so many rows with so
+/// many to a screen; `None` stays.
+type Go = fn(usize, usize, usize) -> Option<usize>;
+
+/// The keys that move the current message.
+const MOVES: [(&str, Go); 6] = [
+    ("up", |from, _, _| from.checked_sub(1)),
+    ("down", |from, _, _| from.checked_add(1)),
+    ("home", |_, _, _| Some(0)),
+    ("end", |_, rows, _| rows.checked_sub(1)),
+    ("pageup", |from, _, page| Some(from.saturating_sub(page))),
+    ("pagedown", |from, rows, page| {
+        Some(from.saturating_add(page).min(rows.saturating_sub(1)))
+    }),
+];
+
 fn rows(
     store: Store,
     nav: Nav,
@@ -2674,33 +2748,22 @@ fn rows(
             })
         })
     };
-    // The arrow keys move through the rows while one has the keyboard, and
-    // open each where the reader shows beside the list.
+    // The keys move through the rows while one has the keyboard, and open
+    // each where the reader shows beside the list.
     let focused = signal(None::<MessageId>);
     let focus_target = signal(None::<MessageId>);
     let list_focused = signal(false);
     let viewable = stored(None::<(usize, usize)>);
-    // The row the keyboard went to when its own left, and the step that
-    // would have led there: that step opens it rather than pass it by.
-    let carried = stored(None::<(MessageId, isize)>);
-    let step = move |delta: isize| {
-        let opens = !compact && !list.batch.active.get_untracked();
-        let open = untracked(|| list.open()).map(|message| message.id);
-        let next = list.visible.with_untracked(|rows| {
-            let place = |id: Option<MessageId>| rows.iter().position(|row| Some(row.id) == id);
-            let from =
-                place(focused.get_untracked()).or_else(|| place(list.selection.get_untracked()))?;
-            let unopened = rows.get(from).is_some_and(|row| {
-                opens && open != Some(row.id) && carried.get() == Some((row.id, delta))
-            });
-            let to = if unopened {
-                from
-            } else {
-                from.checked_add_signed(delta)?
-            };
-            rows.get(to).map(|row| (to, row.id))
-        });
-        let Some((to, id)) = next else { return };
+    // The row the keyboard went to when its own left, and the key that
+    // would have led there: that key opens it rather than pass it by.
+    let carried = stored(None::<(MessageId, &'static str)>);
+    // The row the keys go on from, among `rows`.
+    let current = move |rows: &[Rc<MessageSummary>]| {
+        let place = |id: Option<MessageId>| rows.iter().position(|row| Some(row.id) == id);
+        place(focused.get_untracked()).or_else(|| place(list.selection.get_untracked()))
+    };
+    // Gives the keyboard to message `id`, the row at `to`, in view.
+    let go_to = move |to: usize, id: MessageId| {
         carried.replace(None);
         focused.set(Some(id));
         focus_target.set(Some(id));
@@ -2710,6 +2773,27 @@ fn rows(
         if !in_view && let Ok(index) = u32::try_from(to) {
             list_ref.scroll_to_index(index, nsh_core::geometry::percentage(0.5), px(0.0), false);
         }
+    };
+    let step = move |key: &'static str, go: Go| {
+        let opens = !compact && !list.batch.active.get_untracked();
+        let open = untracked(|| list.open()).map(|message| message.id);
+        let page = viewable
+            .get()
+            .map_or(1, |(first, last)| last.saturating_sub(first).max(1));
+        let next = list.visible.with_untracked(|rows| {
+            let from = current(rows)?;
+            let unopened = rows.get(from).is_some_and(|row| {
+                opens && open != Some(row.id) && carried.get() == Some((row.id, key))
+            });
+            let to = if unopened {
+                from
+            } else {
+                go(from, rows.len(), page)?
+            };
+            rows.get(to).map(|row| (to, row.id))
+        });
+        let Some((to, id)) = next else { return };
+        go_to(to, id);
         if opens {
             list.open_row(store, nav, id);
             if let Some(split) = split {
@@ -2717,8 +2801,23 @@ fn rows(
             }
         }
     };
+    // Shift and an arrow take the selection on from its anchor, a row at a
+    // time.
+    let extend = move |delta: isize| {
+        let next = list.visible.with_untracked(|rows| {
+            let from = current(rows)?;
+            let to = from.checked_add_signed(delta)?;
+            Some((rows.get(from)?.id, to, rows.get(to)?.id))
+        });
+        let Some((from, to, id)) = next else { return };
+        list.batch.extend(list, from, id);
+        go_to(to, id);
+    };
     if is_desktop() {
-        list_ref.on_focus_in(move || list_focused.set(true));
+        list_ref.on_focus_in(move || {
+            list_focused.set(true);
+            nav.set_pressed_in_reader(false);
+        });
         list_ref.on_focus_out(move || list_focused.set(false));
         effect(move || {
             if list_focused.get() {
@@ -2728,8 +2827,11 @@ fn rows(
                     for_focus: true,
                     ..Default::default()
                 };
-                on_key_with("down", options, move |_| step(1));
-                on_key_with("up", options, move |_| step(-1));
+                for (key, go) in MOVES {
+                    on_key_with(key, options, move |_| step(key, go));
+                }
+                on_key_with("shift+down", options, move |_| extend(1));
+                on_key_with("shift+up", options, move |_| extend(-1));
             }
         });
     }
@@ -2760,11 +2862,11 @@ fn rows(
                 .iter()
                 .skip(1)
                 .find(stays)
-                .map(|id| (*id, 1))
-                .or_else(|| earlier.iter().rev().find(stays).map(|id| (*id, -1)));
-            let Some((id, step)) = next else { return };
+                .map(|id| (*id, "down"))
+                .or_else(|| earlier.iter().rev().find(stays).map(|id| (*id, "up")));
+            let Some((id, key)) = next else { return };
             focused.set(Some(id));
-            carried.replace(Some((id, step)));
+            carried.replace(Some((id, key)));
             // The cells show their new rows only after this change rendered.
             pane.run(|| {
                 after_answer(move || {
@@ -2832,19 +2934,27 @@ fn rows(
                 ui::message_row(data, selected, separated, drag)
             };
             let opened = opened.flex_1().min_w(px(0.0)).element_ref(&handle);
-            let opened = opened.on_press(move || {
+            let opened = opened.on_press(move |press: &PressEvent| {
                 let Some(message) = row.get_untracked() else {
                     return;
                 };
+                let pressed = list.row_press(message.id, press.clicks);
+                if pressed == RowPress::Stray {
+                    return;
+                }
                 if let Some(pointer) = pointer {
                     if pointer.click(message.id, false) {
+                        // The keys go on from a picked row too.
+                        handle.focus();
                         return;
                     }
                 } else if multi.get_untracked() {
                     list.batch.toggle(list, message.id);
                     return;
                 }
-                if compact {
+                // A double click's first click showed the message in the
+                // reading pane; its second opens it in its own tab.
+                if compact || pressed == RowPress::Double {
                     nav.open_reader(message.id, message_subject(&message));
                 } else {
                     list.open_row(store, nav, message.id);

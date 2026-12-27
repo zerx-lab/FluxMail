@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, hash::Hash};
 
-use nsh_base::{ButtonElement, checkbox, theme};
+use nsh_base::{checkbox, theme};
 use nsh_core::{TouchEvent, TouchPhase, input::PRESS_SLOP, keymap::Modifiers, prelude::*};
 
 use super::{Icon, IconSize, icon, tokens::RING_WIDTH};
@@ -310,7 +310,7 @@ fn selection_box(rect: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
 
 /// Adds a semantic checkbox, named `label`, beside the row while `active`.
 pub(crate) fn row_selection(
-    row: ButtonElement,
+    row: impl IntoElement,
     label: impl Fn() -> Option<SharedString> + 'static,
     active: Signal<bool>,
     checked: impl Fn() -> bool + Copy + 'static,

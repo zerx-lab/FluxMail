@@ -696,6 +696,7 @@ pub(crate) struct Nav {
     mobile_compose: Signal<Vec<MobileCompose>>,
     composer_hold: Signal<Option<u64>>,
     outbox_open: Signal<bool>,
+    pressed_in_reader: Signal<bool>,
     mail_requests: Signal<u64>,
     pending_message: Signal<Option<MessageId>>,
     mail_routes: Signal<Vec<MailRoute>>,
@@ -745,6 +746,7 @@ impl Nav {
             mobile_compose: signal(Vec::new()),
             composer_hold: signal(None),
             outbox_open: signal(false),
+            pressed_in_reader: signal(false),
             mail_requests: signal(0),
             pending_message: signal(None),
             mail_routes: signal(Vec::new()),
@@ -1059,6 +1061,17 @@ impl Nav {
     /// Mirrors the outbox dialog's open state from the mail workspace.
     pub(crate) fn set_outbox_dialog_open(self, open: bool) {
         self.outbox_open.set(open);
+    }
+
+    /// Whether the pointer was last pressed in the message being read rather
+    /// than in the mail list (tracked): Select All is then its text's.
+    pub(crate) fn pressed_in_reader(self) -> bool {
+        self.pressed_in_reader.get()
+    }
+
+    /// Records where the pointer was last pressed, for the window's keys.
+    pub(crate) fn set_pressed_in_reader(self, pressed: bool) {
+        self.pressed_in_reader.set(pressed);
     }
 
     /// Target message requested by a notification or external jump (tracked).

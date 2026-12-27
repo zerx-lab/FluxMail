@@ -22,6 +22,7 @@ use fluxmail_proto::{
     TranslationRequest, attachment_kind,
 };
 use nsh_core::{
+    TouchEvent, TouchPhase,
     element::{blocking, open_url, set_clipboard_text},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
@@ -51,7 +52,7 @@ use crate::{
         inspect_link, is_dangerous_attachment, parse_bridge_message, sanitize_filename,
         truncate_source_preview, visible_attachments,
     },
-    nav::{ComposeRequest, Nav, ensure_nav},
+    nav::{ComposeRequest, Nav, Tab, ensure_nav},
     store::{
         Message, MoveKind, MoveReceipt, Moved, Store,
         folders::{ArchiveTarget, archive_target},
@@ -1423,6 +1424,8 @@ fn selected_message(
         )
     };
 
+    // The next message's text has not been pressed.
+    cleanup(move || nav.set_pressed_in_reader(false));
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -1434,66 +1437,74 @@ fn selected_message(
         // Unkeyed, the next message reuses these native nodes: its HTML loads
         // into the warm WebView instead of a new one (process, data store and
         // a few frames). `styled::message` resets the scroll offset.
-        .child(styled::message(
-            zoom,
-            hovered_link,
-            extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
-                dynamic(move || {
-                    envelope.with(|envelope| {
-                        envelope.as_ref().map_or_else(
-                            || view().into_element(),
-                            |envelope| envelope.view(store, trust),
-                        )
+        .child(
+            styled::message(
+                zoom,
+                hovered_link,
+                extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
+                    dynamic(move || {
+                        envelope.with(|envelope| {
+                            envelope.as_ref().map_or_else(
+                                || view().into_element(),
+                                |envelope| envelope.view(store, trust),
+                            )
+                        })
                     })
-                })
-            }),
-            view()
-                .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
-                .child(notices),
-            focus.body(
-                move || show_loading.get(),
-                styled::body_slot(
+                }),
+                view()
+                    .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                    .child(notices),
+                focus.body(
                     move || show_loading.get(),
-                    view()
-                        .gap_4()
-                        .child(dynamic(move || {
-                            message_content(ReaderContentCtx {
+                    styled::body_slot(
+                        move || show_loading.get(),
+                        view()
+                            .gap_4()
+                            .child(dynamic(move || {
+                                message_content(ReaderContentCtx {
+                                    id,
+                                    body,
+                                    prepared_html,
+                                    shows_html,
+                                    translated,
+                                    show_translated,
+                                    web_unavailable,
+                                    actions,
+                                })
+                            }))
+                            // Outside the region above: the pane's next message
+                            // reconciles onto this web view and only loads its HTML.
+                            .child(message_web(MessageWeb {
+                                store,
+                                nav,
                                 id,
-                                body,
                                 prepared_html,
                                 shows_html,
-                                translated,
-                                show_translated,
+                                link_risk,
                                 web_unavailable,
-                                actions,
-                            })
-                        }))
-                        // Outside the region above: the pane's next message
-                        // reconciles onto this web view and only loads its HTML.
-                        .child(message_web(MessageWeb {
-                            store,
-                            nav,
-                            id,
-                            prepared_html,
-                            shows_html,
-                            link_risk,
-                            web_unavailable,
-                            web_height,
-                            zoom,
-                            web_ready,
-                            hovered_link,
-                            pending_link,
-                            cid_route,
-                        })),
+                                web_height,
+                                zoom,
+                                web_ready,
+                                hovered_link,
+                                pending_link,
+                                cid_route,
+                            })),
+                    ),
                 ),
-            ),
-            // Fetch history in parallel, but don't let it flash in the empty
-            // body slot and jump down when the first HTML height arrives.
-            view()
-                .style_when(move || body_loading.get(), |style| style.hidden())
-                .child(super::mail_list::conversation(store, nav, id, selected)),
-            remote_content,
-        ))
+                // Fetch history in parallel, but don't let it flash in the empty
+                // body slot and jump down when the first HTML height arrives.
+                view()
+                    .style_when(move || body_loading.get(), |style| style.hidden())
+                    .child(super::mail_list::conversation(store, nav, id, selected)),
+                remote_content,
+            )
+            // A tab's reader hides the list: nothing there contends for the key.
+            .on_touch(move |event: &TouchEvent| {
+                if is_desktop() && event.phase == TouchPhase::Start && nav.active() == Tab::Mail {
+                    nav.set_pressed_in_reader(true);
+                }
+            }),
+        )
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
         // appear: they keep above it, and above the mark in the corner.

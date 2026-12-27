@@ -15,7 +15,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{
-    MailList, Patch, RowChange, Source,
+    MailList, Patch, RowChange, RowPress, Source,
     batch::{self, Action},
     empty_results, message_subject, retry_strip, row_data, swipes,
 };
@@ -989,9 +989,14 @@ fn message(
     } else {
         ui::message_row(data, selected, || false, None)
     };
-    let opened = opened.on_press(move || {
-        if let Some(message) = row.get_untracked() {
-            place.open(message);
+    let opened = opened.on_press(move |press: &PressEvent| {
+        let Some(message) = row.get_untracked() else {
+            return;
+        };
+        match list.row_press(message.id, press.clicks) {
+            RowPress::Single => place.open(message),
+            RowPress::Double => nav.open_reader(message.id, message_subject(&message)),
+            RowPress::Stray => {}
         }
     });
     let targets: crate::pages::message_actions::Targets =

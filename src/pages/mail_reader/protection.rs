@@ -426,7 +426,7 @@ fn unlock_dialog(
         ui::ModalPlacement::Center,
         dismiss,
         view()
-            .child(ui::dialog_header_with_disabled_close(
+            .child(ui::dialog_title_with_disabled_close(
                 tr("mail.reader.protection.unlock_title"),
                 busy,
                 dismiss,

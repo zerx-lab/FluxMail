@@ -8,7 +8,7 @@ use nsh_core::{AccessibilityValue, TouchEvent, TouchPhase, drag::DragValue, prel
 use super::{
     avatar::list_avatar,
     icon::{Icon, IconSize, icon},
-    list::selectable_row,
+    list::selectable_view,
     motion::{FAST_MS, RISE_SM, rise_in, settle},
     split::drag_card,
     tag_color::TagChip,
@@ -104,7 +104,7 @@ pub(crate) fn message_row(
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
     drag: Option<RowDrag>,
-) -> ButtonElement {
+) -> View {
     let desktop = is_desktop();
     let name = move || data.with(|data| data.correspondent.clone());
     let unread = move || data.with(|data| data.unread);
@@ -465,7 +465,7 @@ pub(crate) fn date_band(label: impl IntoReactive<SharedString>) -> impl IntoElem
 /// Adds a semantic checkbox, named after the message, beside the row during
 /// batch selection.
 pub(crate) fn mail_row_selection(
-    row: ButtonElement,
+    row: View,
     data: Memo<MessageRowData>,
     active: Signal<bool>,
     checked: impl Fn() -> bool + Copy + 'static,
@@ -494,7 +494,7 @@ pub(crate) fn compact_message_row(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
-) -> ButtonElement {
+) -> View {
     column_message_row(data, selected, separated, false)
 }
 
@@ -503,7 +503,7 @@ pub(crate) fn search_message_row(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
-) -> ButtonElement {
+) -> View {
     column_message_row(data, selected, separated, true)
 }
 
@@ -512,7 +512,7 @@ fn column_message_row(
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
     with_preview: bool,
-) -> ButtonElement {
+) -> View {
     let preview = move || data.with(|data| data.preview.clone().unwrap_or_default());
     // Use the same constrained first column on both lines. Status slots stay
     // put even when a recycled row has neither an attachment nor a star.
@@ -578,7 +578,7 @@ fn column_message_row(
         .gap(COLUMN_GAP)
         .min_h(row_min_height(px(if with_preview { 56.0 } else { 36.0 })))
         .py_2()
-        .accessibility_label(move || data.with(column_row_label))
+        .optional_label(move || data.with(column_row_label))
         .when(with_preview, |row| row.accessibility_description(preview))
         .child(
             view()
@@ -623,8 +623,8 @@ fn column_row_label(data: &MessageRowData) -> Option<SharedString> {
 fn mail_row_button(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
-) -> ButtonElement {
-    selectable_row(selected)
+) -> View {
+    selectable_view(selected)
         .relative()
         .mx(ROW_INSET)
         .my(ROW_GAP)

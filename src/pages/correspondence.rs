@@ -278,6 +278,9 @@ fn results(store: Store, nav: Nav, addresses: Rc<[String]>) -> impl IntoElement 
         })
     };
     let failed = move || history.with_error(|error| error.is_some());
+    let loading_more = move || {
+        history.loading() && u32::try_from(count.get()).is_ok_and(|count| count < limit.get())
+    };
     let filters = [
         (CorrespondenceDirection::All, "contacts.correspondence_all"),
         (
@@ -338,11 +341,12 @@ fn results(store: Store, nav: Nav, addresses: Rc<[String]>) -> impl IntoElement 
         ))
         .child(when(more, move || {
             ui::foot_bar(
-                ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
-                    .busy(move || history.loading())
-                    .disabled(move || history.loading() || failed())
+                ui::more_button("mail.load_more", loading_more)
+                    .disabled(move || !loading_more() && (history.loading() || failed()))
                     .on_press(move || {
-                        limit.update(|limit| *limit = limit.saturating_add(PAGE_SIZE))
+                        if !untracked(loading_more) {
+                            limit.update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
+                        }
                     }),
             )
         }))
@@ -356,6 +360,46 @@ fn history_rows(
     count: Memo<usize>,
     direction: Signal<CorrespondenceDirection>,
 ) -> impl IntoElement {
+    // The arrow keys move through the rows while one has the keyboard; Return
+    // presses the focused one.
+    let list_ref = element_ref();
+    let focused = stored(None::<usize>);
+    let focus_target = signal(None::<usize>);
+    if is_desktop() {
+        let list_focused = signal(false);
+        list_ref.on_focus_in(move || list_focused.set(true));
+        list_ref.on_focus_out(move || list_focused.set(false));
+        let step = move |delta: isize| {
+            let Some(to) = focused
+                .get()
+                .and_then(|from| from.checked_add_signed(delta))
+                .filter(|to| *to < count.get_untracked())
+            else {
+                return;
+            };
+            focus_target.set(Some(to));
+            if let Ok(index) = u32::try_from(to) {
+                list_ref.scroll_to_index(
+                    index,
+                    nsh_core::geometry::percentage(0.5),
+                    px(0.0),
+                    false,
+                );
+            }
+        };
+        effect(move || {
+            if list_focused.get() {
+                let options = KeyOptions {
+                    when: nsh_core::keymap::When::NotEditing,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                };
+                on_key_with("down", options, move |_| step(1));
+                on_key_with("up", options, move |_| step(-1));
+            }
+        });
+    }
     nsh_core::element::list(
         move || count.get(),
         move |at| {
@@ -381,13 +425,35 @@ fn history_rows(
             } else {
                 ui::message_row(data, || false, divider, None)
             };
-            button.on_press(move || {
+            let open = move || {
                 if let Some(message) = row.get_untracked() {
                     nav.open_reader(message.id, message_subject(&message));
                 }
-            })
+            };
+            let button = button.on_press(open);
+            if !is_desktop() {
+                return button.into_element();
+            }
+            let handle = element_ref();
+            handle.on_focus_in(move || {
+                focused.replace(Some(at.index()));
+            });
+            effect(move || {
+                if focus_target.get() == Some(at.index()) {
+                    handle.focus();
+                    focus_target.set(None);
+                }
+            });
+            ui::context_menu(view().child(button.element_ref(&handle)))
+                .child(ui::menu_item(
+                    Some(Icon::MailOpen),
+                    tr("contacts.correspondence_open"),
+                    open,
+                ))
+                .into_element()
         },
     )
+    .element_ref(&list_ref)
     .keys(move || {
         history.with(|page| {
             page.filter(|page| page.direction == direction.get())

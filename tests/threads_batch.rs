@@ -9,12 +9,12 @@ use fluxmail_proto::{
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
-    Size,
+    Command, Size,
     platform::{Idiom, Os},
     prelude::{point, px},
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DialogAnswer, DragOptions, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless, TouchAction, TouchPointer};
 use tempfile::tempdir;
 
 const GONE: Duration = Duration::from_secs(3);
@@ -157,6 +157,83 @@ fn select_both(app: &mut Headless) {
 fn wait_for_inbox(app: &mut Headless) {
     app.wait_for(FIRST).unwrap();
     app.wait_for(SECOND).unwrap();
+}
+
+#[test]
+fn the_keyboard_picks_every_message_from_rest_and_extends_a_row_at_a_time() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press_key("Meta+a").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for(SELECT).unwrap();
+
+    // The newer message is on top: a press gives its row the keyboard.
+    app.press(&format!("id:pane-mailbox >> text:{SECOND}"))
+        .unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    app.press_key("shift+down").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    // The message read stays the one the range began at.
+    assert!(app.shows("Results from night two."));
+    app.press_key("shift+up").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+
+    // Picking begun from the header has no anchor: the range starts at the
+    // row the keyboard is on, not at the message read.
+    app.press_key("escape").unwrap();
+    app.wait_for(SELECT).unwrap();
+    app.press(SELECT).unwrap();
+    app.wait_for("text:0 selected").unwrap();
+    // Tab into the list; Page Down then goes to the older row.
+    let older = format!("id:pane-mailbox >> text:{FIRST}");
+    let focused = |app: &Headless| {
+        let row = app.screen().press_target(&older).unwrap();
+        app.screen()
+            .commands()
+            .iter()
+            .rfind(|(_, command)| matches!(command, Command::Focus))
+            .is_some_and(|(target, _)| Some(*target) == row)
+    };
+    let reached = (0..80).any(|_| {
+        app.press_key("tab").unwrap();
+        app.press_key("pagedown").unwrap();
+        focused(&app)
+    });
+    assert!(reached, "Tab never reached the list");
+    app.press_key("shift+up").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn select_all_is_the_lists_again_after_reading_in_a_tab() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    let row = format!("id:pane-mailbox >> text:{SECOND}");
+    app.press(&row).unwrap();
+    app.press(&row).unwrap();
+    app.wait_for(&format!("role:tab[{SECOND}]")).unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    // A finger on the subject, which is no control.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("id:reader-scroll >> text:{SECOND} >> nth=0"),
+                position: None,
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    wait_for_inbox(&mut app);
+    app.press_key("Meta+a").unwrap();
+    app.wait_for("text:2 selected").unwrap();
 }
 
 #[test]
@@ -955,6 +1032,7 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
 #[test]
 fn a_search_pages_through_every_match() -> Result<(), String> {
     const MORE: &str = "id:pane-mailbox >> role:button[Load more]";
+    const LOADING: &str = "id:pane-mailbox >> role:button[Loading…]";
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
     {
@@ -973,7 +1051,8 @@ fn a_search_pages_through_every_match() -> Result<(), String> {
     app.wait_for("On this device · all accounts")?;
     for _ in 0..5 {
         app.wait_until("a settled page", GONE, |screen| {
-            screen.enabled(MORE) == Ok(true) || screen.matches(MORE) == Ok(false)
+            screen.enabled(MORE) == Ok(true)
+                || screen.matches(MORE) == Ok(false) && screen.matches(LOADING) == Ok(false)
         })?;
         if !app.screen().matches(MORE)? {
             break;

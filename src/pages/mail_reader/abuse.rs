@@ -134,7 +134,7 @@ pub(super) fn abuse_dialog(
         dismiss,
         view()
             .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
-            .child(ui::dialog_header_with_disabled_close(
+            .child(ui::dialog_title_with_disabled_close(
                 tr("mail.reader.abuse.title"),
                 busy,
                 dismiss,

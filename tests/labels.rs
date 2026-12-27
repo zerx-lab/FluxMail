@@ -196,6 +196,35 @@ fn unified_sidebar_shows_the_new_sections_and_rows() -> Result<(), String> {
 }
 
 #[test]
+fn a_folded_sidebar_group_stays_folded_after_a_restart() -> Result<(), String> {
+    const HEADING: &str = "id:pane-sidebar >> role:button[Mailboxes]";
+    const SENT: &str = "id:pane-sidebar >> role:tab[Sent]";
+    const NEW_TAG: &str = "id:pane-sidebar >> role:button[New tag]";
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(SENT)?;
+    // The group of the place that shows folds as well.
+    app.press(SENT)?;
+    app.press(HEADING)?;
+    app.wait_for_gone(SENT, GONE)?;
+    app.press("id:pane-sidebar >> role:button[Tags]")?;
+    app.wait_for_gone(NEW_TAG, GONE)?;
+    app.wait_for(INBOX)?;
+    drop(app);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.wait_for("id:pane-sidebar >> role:button[New smart folder]")?;
+    if app.screen().matches(SENT)? || app.screen().matches(NEW_TAG)? {
+        return Err("A folded group opened again with the app".into());
+    }
+    app.press(HEADING)?;
+    app.wait_for(SENT)?;
+    Ok(())
+}
+
+#[test]
 fn phone_tag_editor_keeps_create_above_the_keyboard() {
     let dir = tempdir().unwrap();
     seed(dir.path());

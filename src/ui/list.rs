@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use nsh_base::{ButtonElement, button, theme};
-use nsh_core::prelude::*;
+use nsh_core::{AccessibilityState, prelude::*};
 
 use super::{
     motion::settle,
@@ -12,25 +12,44 @@ use super::{
 
 /// The same row keeps its selection under the pointer and keyboard focus.
 /// Hovering a selected row deepens the fill instead of replacing it with gray.
-pub(super) fn selectable_row(selected: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
-    settle(
-        button()
-            .selected(selected)
-            .rounded(move || theme().radius)
-            .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.10)))
-            .hover(move |s| {
-                s.bg(move || {
-                    if selected() {
-                        theme().primary.opacity(0.14)
-                    } else {
-                        theme().foreground.opacity(0.045)
-                    }
+/// A macro, as a `Button` and a view take these styles through different
+/// traits.
+macro_rules! selectable_look {
+    ($row:expr, $selected:ident) => {
+        settle(
+            $row.rounded(move || theme().radius)
+                .style_when($selected, |s| s.bg(move || theme().primary.opacity(0.10)))
+                .hover(move |s| {
+                    s.bg(move || {
+                        if $selected() {
+                            theme().primary.opacity(0.14)
+                        } else {
+                            theme().foreground.opacity(0.045)
+                        }
+                    })
                 })
-            })
-            .active(|s| s.bg(move || theme().primary.opacity(0.18)))
-            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
-        reduce_motion(),
-    )
+                .active(|s| s.bg(move || theme().primary.opacity(0.18)))
+                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring)),
+            reduce_motion(),
+        )
+    };
+}
+
+pub(super) fn selectable_row(selected: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
+    selectable_look!(button().selected(selected), selected)
+}
+
+/// [`selectable_row`] on a view that acts as a button, for a row whose press
+/// reads the click count: a `Button`'s press says nothing of it.
+pub(super) fn selectable_view(selected: impl Fn() -> bool + Copy + 'static) -> View {
+    let row = view()
+        .role(AccessibilityRole::Button)
+        .focusable(true)
+        .accessibility_state(move || AccessibilityState {
+            selected: selected(),
+            ..AccessibilityState::default()
+        });
+    selectable_look!(row, selected)
 }
 
 /// Horizontal insets align the dividers with the row content.

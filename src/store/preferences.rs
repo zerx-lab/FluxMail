@@ -6,7 +6,7 @@
 //! [`Preferences`] owns the values; `ui::appearance` applies them to the
 //! surface (color scheme, locale, tokens, window attributes).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fluxmail_proto::{AccountId, KeywordHue, MailboxId};
 use nsh_core::{element::os, platform::Os, prelude::*, storage::Storage};
@@ -401,6 +401,19 @@ pub(crate) enum InboxLayout {
     Domains,
 }
 
+/// A group of the mail sidebar the person can fold away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SidebarGroup {
+    SplitInbox,
+    Mailboxes,
+    /// The accounts' own folders.
+    Folders,
+    Tags,
+    SmartFolders,
+    Workspaces,
+}
+
 /// How much of the calendar shows at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -453,6 +466,7 @@ struct Saved {
     swipes: Swipes,
     inbox_layout: InboxLayout,
     pinned_folded: bool,
+    folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
 }
 
@@ -476,6 +490,7 @@ pub(crate) struct Preferences {
     swipes: Signal<Swipes>,
     inbox_layout: Signal<InboxLayout>,
     pinned_folded: Signal<bool>,
+    folded_groups: Signal<BTreeSet<SidebarGroup>>,
     calendar: Signal<CalendarLook>,
     notifications: Option<super::Notifications>,
     save_failed: Stored<bool>,
@@ -521,6 +536,7 @@ impl Preferences {
             swipes: signal(saved.swipes),
             inbox_layout: signal(saved.inbox_layout),
             pinned_folded: signal(saved.pinned_folded),
+            folded_groups: signal(saved.folded_groups),
             calendar: signal(saved.calendar),
             notifications: super::try_use_store().map(super::Store::notifications),
             save_failed: stored(false),
@@ -605,6 +621,20 @@ impl Preferences {
 
     pub(crate) fn set_pinned_folded(self, folded: bool) {
         self.change(self.pinned_folded, folded);
+    }
+
+    /// Whether a group of the mail sidebar is folded away.
+    pub(crate) fn group_folded(self, group: SidebarGroup) -> bool {
+        self.folded_groups.with(|folded| folded.contains(&group))
+    }
+
+    pub(crate) fn toggle_group(self, group: SidebarGroup) {
+        self.folded_groups.update(|folded| {
+            if !folded.remove(&group) {
+                folded.insert(group);
+            }
+        });
+        self.save();
     }
 
     /// Whether senders' website icons are fetched and shown.
@@ -795,6 +825,7 @@ impl Preferences {
             swipes: self.swipes.get_untracked(),
             inbox_layout: self.inbox_layout.get_untracked(),
             pinned_folded: self.pinned_folded.get_untracked(),
+            folded_groups: self.folded_groups.get_untracked(),
             calendar: self.calendar.get_untracked(),
         };
         let result = serde_json::to_string(&saved)
