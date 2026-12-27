@@ -60,14 +60,10 @@ pub(super) struct RemoteContent {
 }
 
 impl RemoteContent {
-    /// Floats over the message while something is blocked or was stripped,
-    /// which the memo tells.
-    pub(super) fn mark(self, focus: Focus) -> (Memo<bool>, impl IntoElement) {
+    /// Floats over the message while something is blocked or was stripped.
+    pub(super) fn mark(self, focus: Focus) -> impl IntoElement {
         let blocked = computed(move || self.blocked());
-        (
-            computed(move || blocked.with(Option::is_some)),
-            dynamic(move || Some(self.styled_mark(focus, blocked.get()?).into_element())),
-        )
+        dynamic(move || Some(self.styled_mark(focus, blocked.get()?).into_element()))
     }
 
     fn blocked(self) -> Option<Blocked> {

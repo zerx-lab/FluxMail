@@ -405,8 +405,14 @@ pub(crate) fn list_tools() -> View {
         .border_color(move || theme().border)
 }
 
-/// A band at a column's foot, a hairline over it, holding one centered
-/// command that reaches past what the column shows (loading more of a list).
+/// The centered command after a list's last row, scrolling with the rows: it
+/// shows once the end is reached.
+pub(crate) fn list_end(command: impl IntoElement) -> View {
+    view().items_center().py_1p5().child(command)
+}
+
+/// A band at a column's foot, a hairline over it, holding centered commands
+/// that stay in view (turning the pages of a list).
 pub(crate) fn foot_bar(command: impl IntoElement) -> View {
     let room = foot_room();
     view()

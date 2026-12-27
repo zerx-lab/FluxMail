@@ -99,11 +99,12 @@ mod verification;
 mod workbench;
 
 pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field, record_status};
-pub(crate) use band::{BandRows, PointerSelection, row_selection};
+pub(crate) use band::{BandRows, ClickRows, PointerSelection, row_selection};
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button,
-    compact_disclosure_button, disclosure_button, header_button, icon_label_button, more_button,
-    option_button, search_button, sized_button, sized_icon_label_button, sized_primary_icon_button,
+    compact_disclosure_button, disclosure_button, header_button, icon_label_button,
+    load_more_button, more_button, option_button, search_button, sized_button,
+    sized_icon_label_button, sized_primary_icon_button,
 };
 pub(crate) use calendar::{
     AgendaDate, BAND_TOP, BarPlace, CardPlace, CardStage, DAY_NUMBER_LINE, DayLook, Drops,
@@ -168,8 +169,8 @@ pub(crate) use notifications::notification_layer;
 pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
-    PaneSurface, count_badge, disclosure_chevron, foot_bar, list_tools, nav_columns, pane,
-    row_menu_space, sheet, sidebar_group, sidebar_heading, sidebar_nested, sidebar_path_row,
+    PaneSurface, count_badge, disclosure_chevron, foot_bar, list_end, list_tools, nav_columns,
+    pane, row_menu_space, sheet, sidebar_group, sidebar_heading, sidebar_nested, sidebar_path_row,
     sidebar_places, sidebar_row, sidebar_row_with_leading, sidebar_row_with_menu, unread_value,
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};

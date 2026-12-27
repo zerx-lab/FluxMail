@@ -1969,6 +1969,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                             scope,
                             layout,
                             compact,
+                            fetching: backfill_busy,
                         },
                         pulling,
                         on_pull,
@@ -1978,61 +1979,18 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                         .flex_1()
                         .min_h(px(0.0))
                         .child((!floats).then(|| pins::heading(list, prefs)))
-                        .child(results(store, nav, list, compact, pulling, on_pull))
+                        .child(results(
+                            store,
+                            nav,
+                            list,
+                            compact,
+                            backfill_busy,
+                            pulling,
+                            on_pull,
+                        ))
                         .into_element(),
                 }))
             }))
-            .child(when(
-                move || {
-                    // Reaching the end loads more by itself where nothing
-                    // is filtered out; a phone has no room to say so.
-                    (!phone || list.filter.get() != Filter::All)
-                        && list.grouped.with(Option::is_none)
-                        && list.with_page(|page| page.is_some_and(|page| page.more))
-                },
-                move || {
-                    ui::foot_bar(
-                        ui::more_button("mail.load_more", move || list.loading_more())
-                            .disabled(move || !list.can_load_more() && !list.loading_more())
-                            .on_press(move || list.load_more()),
-                    )
-                },
-            ))
-            .child(when(
-                move || {
-                    list.folder
-                        .with(|folder| folder.as_ref().is_some_and(|folder| folder.has_older))
-                        && list.with_page(|page| {
-                            page.is_some_and(|page| {
-                                matches!(page.source, Source::Mailbox(MessageScope::Mailbox(_)))
-                                    && !page.more
-                            })
-                        })
-                },
-                move || {
-                    ui::foot_bar(
-                        ui::more_button("mail.fetch_older", move || backfill_busy.get())
-                            .disabled(move || !backfill_busy.get() && list.page.loading())
-                            .on_press(move || {
-                                if backfill_busy.get_untracked() {
-                                    return;
-                                }
-                                let Some(id) = list.folder.with_untracked(|folder| {
-                                    folder.as_ref().map(|folder| folder.id)
-                                }) else {
-                                    return;
-                                };
-                                backfill_busy.set(true);
-                                store.run_operation(async move {
-                                    if let Err(error) = store.fetch_older(id, PAGE_SIZE).await {
-                                        store.report("notifications.fetch_older", error);
-                                    }
-                                    backfill_busy.try_set(false);
-                                });
-                            }),
-                    )
-                },
-            ))
             .child(floating)
             .child(phone.then(|| {
                 when(
@@ -2295,11 +2253,71 @@ fn filter_pills(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     )
 }
 
+/// What follows the last row: the next cached rows, then the older mail the
+/// server still holds. `fetching` holds while that is on its way.
+fn list_end(store: Store, list: MailList, fetching: Signal<bool>) -> View {
+    let phone = ui::phone::in_phone_shell();
+    view()
+        .child(when(
+            move || {
+                // Reaching the end loads more by itself where nothing is
+                // filtered out.
+                (!phone || list.filter.get() != Filter::All)
+                    && list.grouped.with(Option::is_none)
+                    && list.with_page(|page| page.is_some_and(|page| page.more))
+            },
+            move || {
+                ui::list_end(ui::load_more_button(
+                    move || list.loading_more(),
+                    move || !list.can_load_more(),
+                    move || list.load_more(),
+                ))
+            },
+        ))
+        .child(when(
+            move || {
+                list.folder
+                    .with(|folder| folder.as_ref().is_some_and(|folder| folder.has_older))
+                    && list.with_page(|page| {
+                        page.is_some_and(|page| {
+                            matches!(page.source, Source::Mailbox(MessageScope::Mailbox(_)))
+                                && !page.more
+                        })
+                    })
+            },
+            move || {
+                ui::list_end(
+                    ui::more_button("mail.fetch_older", move || fetching.get())
+                        .disabled(move || !fetching.get() && list.page.loading())
+                        .on_press(move || {
+                            if fetching.get_untracked() {
+                                return;
+                            }
+                            let Some(id) = list
+                                .folder
+                                .with_untracked(|folder| folder.as_ref().map(|folder| folder.id))
+                            else {
+                                return;
+                            };
+                            fetching.set(true);
+                            store.run_operation(async move {
+                                if let Err(error) = store.fetch_older(id, PAGE_SIZE).await {
+                                    store.report("notifications.fetch_older", error);
+                                }
+                                fetching.try_set(false);
+                            });
+                        }),
+                )
+            },
+        ))
+}
+
 fn results(
     store: Store,
     nav: Nav,
     list: MailList,
     compact: bool,
+    fetching: Signal<bool>,
     pulling: Signal<bool>,
     on_pull: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -2309,7 +2327,7 @@ fn results(
         .min_h(px(0.0))
         .child(
             when(populated, move || {
-                rows(store, nav, list, compact, pulling, on_pull)
+                rows(store, nav, list, compact, fetching, pulling, on_pull)
             })
             .otherwise(move || {
                 let scroller = element_ref();
@@ -2318,6 +2336,7 @@ fn results(
                     .refreshing(pulling)
                     .on_refresh(on_pull)
                     .child(view().flex_grow(1.0).child(empty_results(store, nav, list)))
+                    .child(list_end(store, list, fetching))
             }),
         )
         .child(when(
@@ -2697,6 +2716,7 @@ fn rows(
     nav: Nav,
     list: MailList,
     compact: bool,
+    fetching: Signal<bool>,
     pulling: Signal<bool>,
     on_pull: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -3046,7 +3066,7 @@ fn rows(
             .with(|rows| rows.iter().map(|row| row.id.get()).collect::<Vec<_>>())
     })
     // Reaching the end of the whole mailbox's rows shows the next ones. A
-    // filter that hides most rows keeps to the command under the list:
+    // filter that hides most rows keeps to the command after the last row:
     // its few rows always sit at the end, and would walk the whole cache.
     // A fling glides on for several screens while the next page loads; one
     // asked for three screens ahead arrives before the glide meets the end,
@@ -3057,6 +3077,7 @@ fn rows(
             list.load_more();
         }
     })
+    .footer(list_end(store, list, fetching))
     .flex_1()
     .element_ref(&list_ref);
     let rows = if phone {

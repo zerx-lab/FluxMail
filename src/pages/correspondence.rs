@@ -315,7 +315,19 @@ fn results(store: Store, nav: Nav, addresses: Rc<[String]>) -> impl IntoElement 
         .child(
             when(
                 move || count.get() > 0,
-                move || history_rows(store, nav, Rc::clone(&addresses), history, count, direction),
+                move || {
+                    let end = view().pb(ui::phone::foot_room()).child(when(more, move || {
+                        ui::list_end(ui::load_more_button(
+                            loading_more,
+                            move || history.loading() || failed(),
+                            move || {
+                                limit.update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
+                            },
+                        ))
+                    }));
+                    history_rows(store, nav, Rc::clone(&addresses), history, count, direction)
+                        .footer(end)
+                },
             )
             .otherwise(move || {
                 dynamic(move || {
@@ -339,17 +351,6 @@ fn results(store: Store, nav: Nav, addresses: Rc<[String]>) -> impl IntoElement 
             move || count.get() > 0 && failed(),
             move || ui::retry_state("contacts.correspondence_failed", move || history.refetch()),
         ))
-        .child(when(more, move || {
-            ui::foot_bar(
-                ui::more_button("mail.load_more", loading_more)
-                    .disabled(move || !loading_more() && (history.loading() || failed()))
-                    .on_press(move || {
-                        if !untracked(loading_more) {
-                            limit.update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
-                        }
-                    }),
-            )
-        }))
 }
 
 fn history_rows(
@@ -359,7 +360,7 @@ fn history_rows(
     history: Resource<Rc<History>, Message>,
     count: Memo<usize>,
     direction: Signal<CorrespondenceDirection>,
-) -> impl IntoElement {
+) -> List {
     // The arrow keys move through the rows while one has the keyboard; Return
     // presses the focused one.
     let list_ref = element_ref();

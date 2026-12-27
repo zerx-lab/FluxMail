@@ -950,7 +950,7 @@ fn selected_message(
                 .and_then(|body| body.verification_code.as_deref().cloned())
         })
     };
-    let (remote_marked, remote_content) = notices::RemoteContent {
+    let remote_content = notices::RemoteContent {
         store,
         owner: message_owner,
         id,
@@ -1221,14 +1221,7 @@ fn selected_message(
     };
     let keep_notices_clear = store.notifications().pin_bottom_bar();
     let reply_height = signal(0.0);
-    effect(move || {
-        let mark = if remote_marked.get() {
-            styled::corner_mark_clearance().0
-        } else {
-            0.0
-        };
-        keep_notices_clear(reply_height.get() + mark);
-    });
+    effect(move || keep_notices_clear(reply_height.get()));
     let extension_actions = extensions.render_slot_with(SlotId::ReaderActions, message_ctx);
     let reading_options = reading_options.into_element();
     if let Some(bars) = ui::phone::Bars::current() {
@@ -1507,7 +1500,7 @@ fn selected_message(
         )
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
-        // appear: they keep above it, and above the mark in the corner.
+        // appear: they keep above it.
         .child(if phone {
             phone_commands().into_element()
         } else {

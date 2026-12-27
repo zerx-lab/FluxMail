@@ -1321,7 +1321,13 @@ fn load_more_in_a_phones_correspondence_clears_the_navigation_bar() -> Result<()
     show_navigation_bar(&mut app)?;
     open_standalone_correspondence(&mut app)?;
     app.wait_for("role:button[Load more]")?;
+    // Rows are measured on the way, so the end moves on.
+    while app.scroll("role:button[Load more]", px(20_000.0)).is_ok() {}
     clears_the_navigation_bar(&app, "role:button[Load more]");
+    app.press("role:button[Load more]")?;
+    app.wait_for("role:button[Loading…]")?;
+    app.wait_for_gone("role:button[Load more]", GONE)?;
+    app.wait_for_gone("role:button[Loading…]", GONE)?;
     Ok(())
 }
 

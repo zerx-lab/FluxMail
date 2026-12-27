@@ -859,7 +859,10 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() {
         let ada = account(&mut storage, "Ada", "ada@example.org");
         let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
         let messages = (1..=51)
-            .map(|uid| cached_message(uid, &format!("Dispatch {uid:02}"), &format!("Body {uid}.")))
+            .map(|uid| NewMessage {
+                flags: MessageFlags::default(),
+                ..cached_message(uid, &format!("Dispatch {uid:02}"), &format!("Body {uid}."))
+            })
             .collect();
         storage.insert_messages(inbox, messages).unwrap();
     }
@@ -871,13 +874,33 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() {
         screen.enabled(LOAD_MORE) == Ok(true)
     })
     .unwrap();
-    app.press(LOAD_MORE).unwrap();
-    app.wait_for_gone(LOAD_MORE, GONE).unwrap();
-    app.wait_for("Dispatch 51").unwrap();
     const TOP: &str = "role:button[Back to top]";
     const NEWEST: &str = "id:pane-mailbox >> text:Dispatch 51";
     const OLDEST: &str = "id:pane-mailbox >> text:Dispatch 01";
-    assert!(!app.screen().matches(TOP).unwrap());
+    const UNREAD: &str = "id:pane-mailbox >> role:button[/^Unread/]";
+    const LOADING: &str = "id:pane-mailbox >> role:button[Loading…]";
+    // The command waits after the last row, out of view.
+    let bottom = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap().unwrap();
+        layout.bounds.bottom()
+    };
+    assert!(bottom(&app, LOAD_MORE) > bottom(&app, "id:pane-mailbox"));
+    // Under a filter only a press loads more, and it shows that it does.
+    app.press(UNREAD).unwrap();
+    app.settle();
+    // Rows are measured on the way, so the end moves on.
+    while app.scroll(LOAD_MORE, px(5000.0)).is_ok() {}
+    assert!(bottom(&app, LOAD_MORE) <= bottom(&app, "id:pane-mailbox"));
+    app.press(LOAD_MORE).unwrap();
+    app.wait_for(LOADING).unwrap();
+    app.wait_for_gone(LOADING, GONE).unwrap();
+    app.wait_for_gone(LOAD_MORE, GONE).unwrap();
+    app.press("id:pane-mailbox >> role:button[/^All/]").unwrap();
+    if app.screen().matches(TOP).unwrap() {
+        app.press(TOP).unwrap();
+    }
+    app.wait_for(NEWEST).unwrap();
+    app.wait_for_gone(TOP, GONE).unwrap();
     app.scroll(NEWEST, px(5000.0)).unwrap();
     app.press(OLDEST).unwrap();
     app.wait_for("id:pane-reader >> text:Body 1.").unwrap();

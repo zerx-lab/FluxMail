@@ -1057,10 +1057,12 @@ fn a_search_pages_through_every_match() -> Result<(), String> {
         if !app.screen().matches(MORE)? {
             break;
         }
-        app.press(MORE)?;
+        // Reaching the end asks for the next page.
+        app.scroll(MORE, px(20_000.0))?;
+        app.settle();
     }
     app.wait_for_gone(MORE, GONE)?;
-    app.scroll("id:pane-mailbox >> text:Gallery 130", px(20_000.0))?;
+    while app.scroll("id:pane-mailbox", px(20_000.0)).is_ok() {}
     app.wait_for("id:pane-mailbox >> text:Gallery 001")
 }
 

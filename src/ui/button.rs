@@ -203,6 +203,39 @@ pub(crate) fn more_button(
         }))
 }
 
+/// How long a pressed [`load_more_button`] turns before it asks for the rows:
+/// cached ones come within a frame and push the button away, which would
+/// leave the press without an answer.
+const LOAD_MORE_FEEDBACK: Duration = Duration::from_millis(300);
+
+/// The [`more_button`] that calls `load` for the next rows of a list. It
+/// turns from the press on, and for as long as `loading` holds.
+pub(crate) fn load_more_button(
+    loading: impl Fn() -> bool + Copy + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    load: impl Fn() + Copy + 'static,
+) -> ButtonElement {
+    let asked = signal(false);
+    let busy = move || asked.get() || loading();
+    more_button("mail.load_more", busy)
+        .disabled(move || !busy() && disabled())
+        .on_press(move || {
+            if untracked(busy) {
+                return;
+            }
+            asked.set(true);
+            spawn(async move {
+                timer(LOAD_MORE_FEEDBACK).await;
+                batch(|| {
+                    // Gone with its list, there is nothing to load for.
+                    if asked.try_set(false) {
+                        load();
+                    }
+                });
+            });
+        })
+}
+
 /// How long a copy button keeps its success/failure state before resetting.
 pub(crate) const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 

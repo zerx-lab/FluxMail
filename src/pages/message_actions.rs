@@ -325,7 +325,9 @@ fn tag_items(store: Store, targets: Targets) -> Vec<AnyElement> {
             .into_element()
         })
         .collect();
-    rows.push(ui::menu_separator().into_element());
+    if !rows.is_empty() {
+        rows.push(ui::menu_separator().into_element());
+    }
     let dialogs = LabelDialogs::ensure();
     rows.push(
         ui::menu_item(Some(Icon::Plus), tr("mail.action.new_tag"), move || {

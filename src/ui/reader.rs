@@ -24,7 +24,7 @@ use super::{
     glass::floating_mark,
     icon::{Icon, IconSize, icon},
     layout::while_laid_out,
-    menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
+    menu::{check_menu_item, hover_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
         BASE_MS, FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
@@ -188,7 +188,7 @@ fn reading_column() -> View {
 /// the history below it use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents,
 /// also when it reuses the previous message's scroll view. `corner` floats
-/// over the end of the message, which scrolls clear of it. `zoom` moves the
+/// at the pane's top, over the message scrolling by. `zoom` moves the
 /// message along as its body grows around a focal point.
 pub(crate) fn message(
     zoom: BodyZoom,
@@ -224,12 +224,12 @@ pub(crate) fn message(
                 .gap_4()
                 .px(GUTTER)
                 .when(floats.is_none(), |column| {
-                    column.pt_4().pb_safe_area_plus(corner_mark_clearance())
+                    column.pt_4().pb_safe_area_plus(GUTTER)
                 })
                 .when(floats.is_some(), |column| {
                     column
                         .pt_safe_area_plus(px(12.0))
-                        .pb(move || room() + corner_mark_clearance())
+                        .pb(move || room() + GUTTER)
                 })
                 .when(!reduce_motion(), |column| {
                     column.bind_motion(&motion().entering(fade_in(FAST_MS)))
@@ -314,6 +314,7 @@ pub(crate) fn envelope(
         .gap_3()
         .child(
             text(subject)
+                .pr(corner_mark_room())
                 .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
                 .role(AccessibilityRole::Header)
@@ -691,10 +692,11 @@ pub(crate) fn phishing_banner() -> impl IntoElement {
         )
 }
 
-/// How far above the message's bottom edge things stay clear of
-/// [`remote_content_mark`]: the end of the text, and notifications.
-pub(crate) fn corner_mark_clearance() -> Points {
-    GUTTER + control_height() + px(8.0)
+/// What the subject and the pager leave free at the column's trailing edge,
+/// where [`remote_content_mark`] floats. Always kept, so that the subject
+/// does not wrap anew when the mark appears.
+fn corner_mark_room() -> Points {
+    control_height() + px(8.0)
 }
 
 /// The sign-in code the message carries, at the end of its own line.
@@ -710,11 +712,12 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
         .child(super::verification::card(code, narrow))
 }
 
-/// The mark floating in the message's bottom trailing corner while remote
+/// The mark floating in the message's top trailing corner while remote
 /// content is blocked or tracking pixels were stripped: an icon in the color
-/// of the risk, and a menu that says what they are, loads them once or
-/// always for this sender, and shows the blocked source without loading
-/// anything. Without `can_load`, none of the `blocked` items can ever load.
+/// of the risk, and a menu, open while the pointer is on it, that says what
+/// they are, loads them once or always for this sender, and shows the
+/// blocked source without loading anything. Without `can_load`, none of the
+/// `blocked` items can ever load.
 /// Red is a `suspicious` message, orange blocked tracking pixels, gray other
 /// blocked content, green nothing left to block.
 #[expect(
@@ -819,9 +822,6 @@ pub(crate) fn remote_content_mark(
         .active(|s| s.bg(move || theme().secondary))
         .expanded_style(Style::from(StyleRefinement::default().bg(mark_hover)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .when(is_desktop(), |mark| {
-            mark.tooltip(tip(description, Placement::Top))
-        })
         .child(dynamic(move || {
             let loading = loading();
             let glyph = if loading {
@@ -839,34 +839,64 @@ pub(crate) fn remote_content_mark(
                     glyph.animation(spinner_animation())
                 })
         }));
-    let menu =
-        corner_menu(trigger)
-            .child(
-                text(description)
-                    .px_2()
-                    .py_1p5()
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(can_load.then(move || {
-                menu_item(Some(Icon::Eye), once_label, on_load_once).disabled(loading)
-            }))
-            .child((can_load && can_allow_sender).then(move || {
+    let on_load_once: Rc<dyn Fn()> = Rc::new(on_load_once);
+    let on_always_allow: Rc<dyn Fn()> = Rc::new(on_always_allow);
+    let on_inspect: Rc<dyn Fn()> = Rc::new(on_inspect);
+    let menu = hover_menu(trigger, move || {
+        let mut rows = vec![
+            text(description)
+                .px_2()
+                .py_1p5()
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+                .into_element(),
+        ];
+        if can_load {
+            let load = Rc::clone(&on_load_once);
+            rows.push(
+                menu_item(Some(Icon::Eye), once_label, move || load())
+                    .disabled(loading)
+                    .into_element(),
+            );
+        }
+        if can_load && can_allow_sender {
+            let allow = Rc::clone(&on_always_allow);
+            rows.push(
                 menu_item(
                     Some(Icon::ShieldCheck),
                     tr("mail.reader.always_allow_sender"),
-                    on_always_allow,
+                    move || allow(),
                 )
                 .disabled(loading)
-            }))
-            .child(can_inspect.then(move || {
+                .into_element(),
+            );
+        }
+        if can_inspect {
+            let inspect = Rc::clone(&on_inspect);
+            rows.push(
                 menu_item(
                     Some(Icon::Code),
                     tr("mail.reader.inspect_blocked"),
-                    on_inspect,
+                    move || inspect(),
                 )
-            }));
-    view().absolute().right(GUTTER).bottom(GUTTER).child(menu)
+                .into_element(),
+            );
+        }
+        rows
+    });
+    // Beside the subject's first line, below a phone's floating bars.
+    let below_bars = Bars::current().is_some();
+    view()
+        .absolute()
+        .right(GUTTER)
+        .top(move || {
+            if below_bars {
+                safe_area().top + px(12.0)
+            } else {
+                px(12.0)
+            }
+        })
+        .child(menu)
 }
 
 pub(crate) fn reading_options_trigger() -> View {
@@ -1611,7 +1641,7 @@ pub(crate) fn html_body(
             .child(
                 floating_mark(toolbar_group(), false)
                     .test_id("reader-pager")
-                    .mr_2()
+                    .mr(corner_mark_room())
                     .rounded(small_radius)
                     .when(!reduced, |pager| {
                         pager.bind_motion(&motion().entering(fade_in(FAST_MS)))
@@ -1665,10 +1695,6 @@ pub(crate) fn html_body(
     )
 }
 
-/// What the link preview leaves free at the pane's trailing edge, where
-/// [`remote_content_mark`] floats.
-const CORNER_MARK_ROOM: Points = px(56.0);
-
 /// Subtle floating URL preview pill shown while hovering a link in the reader.
 fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
     dynamic(move || {
@@ -1677,7 +1703,7 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                 .absolute()
                 .pointer_events(PointerEvents::None)
                 .left(GUTTER)
-                .right(GUTTER + CORNER_MARK_ROOM)
+                .right(GUTTER)
                 .bottom(px(4.0))
                 .child(
                     view().w_full().flex_row().items_center().child(

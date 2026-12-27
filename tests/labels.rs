@@ -276,6 +276,51 @@ fn creating_a_tag_and_tagging_a_message_lists_it_under_the_tag() -> Result<(), S
 }
 
 #[test]
+fn the_tags_submenu_draws_a_separator_only_below_tags() -> Result<(), String> {
+    /// The heights of the rows in the open submenu, whose last is "New tag…".
+    fn row_heights(app: &Headless) -> Vec<f32> {
+        let screen = app.screen();
+        let item = screen
+            .press_target("role:menuitem[New tag…] >> nth=1")
+            .unwrap()
+            .unwrap();
+        let nodes = screen.layout_nodes();
+        let parent = nodes.iter().find(|node| node.id == item).unwrap().parent;
+        nodes
+            .iter()
+            .filter(|node| node.parent == parent)
+            .map(|node| f32::from(node.bounds.size.height))
+            .collect()
+    }
+
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Tags]")?;
+    app.wait_for("role:menuitem[New tag…] >> nth=1")?;
+    let rows = row_heights(&app);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    drop(app);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[New tag]")?;
+    app.wait_for("role:button[Create tag]")?;
+    app.type_text("label:Name", "Work")?;
+    app.press("role:button[Create tag]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Tags]")?;
+    app.wait_for("role:menuitemradio[Work]")?;
+    let rows = row_heights(&app);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().any(|height| *height <= 1.0), "{rows:?}");
+    Ok(())
+}
+
+#[test]
 fn a_new_tag_from_a_message_tab_goes_on_that_message_only() -> Result<(), String> {
     const CREATE: &str = "role:button[Create tag]";
     let dir = tempdir().unwrap();

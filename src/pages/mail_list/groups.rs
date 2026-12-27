@@ -17,7 +17,7 @@ use nsh_core::prelude::*;
 use super::{
     MailList, Patch, RowChange, RowPress, Source,
     batch::{self, Action},
-    empty_results, message_subject, retry_strip, row_data, swipes,
+    empty_results, list_end, message_subject, retry_strip, row_data, swipes,
 };
 use crate::{
     i18n::tr,
@@ -67,6 +67,8 @@ pub(super) struct Place {
     pub(super) scope: MessageScope,
     pub(super) layout: InboxLayout,
     pub(super) compact: bool,
+    /// Whether older mail is being fetched from the server.
+    pub(super) fetching: Signal<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -672,7 +674,11 @@ pub(super) fn groups(
     on_pull: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let Place {
-        store, nav, list, ..
+        store,
+        nav,
+        list,
+        fetching,
+        ..
     } = place;
     let groups = Groups::new(place);
     let Groups {
@@ -770,6 +776,7 @@ pub(super) fn groups(
                     .update(|limit| *limit = limit.saturating_add(PAGE));
             }
         })
+        .footer(list_end(store, list, fetching))
         .test_id("grouped-inbox")
         .element_ref(&scroller)
         .flex_1();
@@ -796,6 +803,7 @@ pub(super) fn groups(
                             .refreshing(pulling)
                             .on_refresh(on_pull)
                             .child(view().flex_grow(1.0).child(empty_results(store, nav, list)))
+                            .child(list_end(store, list, fetching))
                             .into_element()
                     })
                 })

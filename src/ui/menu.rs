@@ -2,13 +2,13 @@
 //! holds. Every menu shares one popup surface and one motion: it grows out
 //! of the side its trigger is on, and leaves the same way.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{
-    ContextMenuElement, MenuElement, MenuItemElement, MenuSeparatorElement, PopoverElement,
-    SubmenuElement, context_menu as base_context_menu, menu as base_menu,
-    menu_item as base_menu_item, menu_separator as base_menu_separator, popover as base_popover,
-    submenu as base_submenu, theme,
+    ContextMenuElement, MenuElement, MenuEvent, MenuItemElement, MenuSeparatorElement,
+    OpenChangeReason, PopoverElement, SubmenuElement, context_menu as base_context_menu,
+    menu as base_menu, menu_item as base_menu_item, menu_separator as base_menu_separator,
+    popover as base_popover, submenu as base_submenu, theme,
 };
 use nsh_core::{
     element::{IntoChild, Style, StyleRefinement},
@@ -88,10 +88,104 @@ pub(crate) fn trailing_menu(trigger: impl IntoElement) -> MenuElement {
     anchored(trigger, false, Align::End)
 }
 
-/// A menu opening above `trigger` with its trailing edge on the trigger's:
-/// the menu of a trigger floating in a pane's bottom trailing corner.
-pub(crate) fn corner_menu(trigger: impl IntoElement) -> MenuElement {
-    anchored(trigger, true, Align::End)
+/// How long the pointer rests on a [`hover_menu`]'s trigger before it opens:
+/// passing over it opens nothing.
+const HOVER_OPEN_DELAY: Duration = Duration::from_millis(120);
+
+/// How long a [`hover_menu`] waits for the pointer to come back, or to cross
+/// the gap between the trigger and the rows.
+const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(250);
+
+/// What keeps a [`hover_menu`] open.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    trigger: bool,
+    rows: bool,
+    /// Opened or pressed on purpose: the pointer leaving does not close it.
+    pinned: bool,
+}
+
+/// A [`trailing_menu`] that also opens while the pointer rests on `trigger`
+/// and closes once it left both the trigger and the rows. A press or the
+/// keyboard opens it as any menu, and a press while it is open by hover
+/// keeps it open. Without a mouse only a press opens it. `rows` are made
+/// afresh on each opening.
+pub(crate) fn hover_menu(
+    trigger: View,
+    rows: impl Fn() -> Vec<AnyElement> + 'static,
+) -> MenuElement {
+    let open = signal(false);
+    let held = stored(Held::default());
+    let pending = stored(None::<Spawned<()>>);
+    let stop = move || {
+        if let Some(task) = pending.replace(None) {
+            task.cancel();
+        }
+    };
+    let entered = move || {
+        stop();
+        if !open.get_untracked() {
+            pending.replace(Some(set_timeout(HOVER_OPEN_DELAY, move || {
+                pending.replace(None);
+                held.with(|held| held.pinned = false);
+                open.set(true);
+            })));
+        }
+    };
+    let left = move || {
+        stop();
+        let holds = held.with(|held| held.trigger || held.rows || held.pinned);
+        if open.get_untracked() && !holds {
+            pending.replace(Some(set_timeout(HOVER_CLOSE_DELAY, move || {
+                pending.replace(None);
+                open.set(false);
+            })));
+        }
+    };
+    let trigger = trigger.when(is_desktop(), |trigger| {
+        trigger
+            .on_mouse_enter(move |_: &MouseEvent| {
+                held.with(|held| held.trigger = true);
+                entered();
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                held.with(|held| held.trigger = false);
+                left();
+            })
+    });
+    trailing_menu(trigger)
+        .open(move || Some(open.get()))
+        .on_open_change(move |event: &MenuEvent| {
+            let MenuEvent::OpenChange(next, reason) = event else {
+                return;
+            };
+            stop();
+            let pressed = *reason == OpenChangeReason::TriggerPress;
+            let was_pinned = held.with(|held| std::mem::replace(&mut held.pinned, pressed));
+            // Pressing what the hover just opened must not close it.
+            if !*next && pressed && !was_pinned {
+                return;
+            }
+            open.set(*next);
+        })
+        .child(dynamic(move || {
+            // Rows that go with the pointer on them hear no leave.
+            cleanup(move || held.with(|held| held.rows = false));
+            Some(
+                view()
+                    .gap(HAIRLINE)
+                    .on_mouse_enter(move |_: &MouseEvent| {
+                        held.with(|held| held.rows = true);
+                        stop();
+                    })
+                    .on_mouse_leave(move |_: &MouseEvent| {
+                        held.with(|held| held.rows = false);
+                        left();
+                    })
+                    .children(rows())
+                    .into_element(),
+            )
+        }))
 }
 
 fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElement {

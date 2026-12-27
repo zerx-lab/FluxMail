@@ -19,7 +19,7 @@ use crate::{
     i18n::tr,
     nav::{Nav, Tab},
     store::{Message, Store, fits_group},
-    ui::{self, ButtonSize, Icon, Variant},
+    ui::{self, BandRows, ButtonSize, ClickRows, Icon, Variant},
 };
 
 #[derive(Clone, Copy)]
@@ -146,7 +146,7 @@ impl Selection {
     }
 }
 
-impl ui::BandRows for Selection {
+impl BandRows for Selection {
     type Id = ContactId;
 
     fn id_at(self, index: usize) -> Option<ContactId> {
@@ -156,14 +156,6 @@ impl ui::BandRows for Selection {
 
     fn busy(self) -> bool {
         self.held()
-    }
-
-    fn checking(self) -> bool {
-        self.explicit.get()
-    }
-
-    fn active(self) -> bool {
-        self.active.get_untracked()
     }
 
     fn base(self, additive: bool) -> HashSet<ContactId> {
@@ -186,6 +178,16 @@ impl ui::BandRows for Selection {
                 self.active.set(true);
             }
         });
+    }
+}
+
+impl ClickRows for Selection {
+    fn checking(self) -> bool {
+        self.explicit.get()
+    }
+
+    fn active(self) -> bool {
+        self.active.get_untracked()
     }
 
     fn toggle(self, id: ContactId) {

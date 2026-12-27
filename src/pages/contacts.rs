@@ -780,7 +780,7 @@ fn directory(
                         Some(pointer) => {
                             pointer.click(id, true);
                         }
-                        None => ui::BandRows::toggle(selection, id),
+                        None => ui::ClickRows::toggle(selection, id),
                     }
                 }
             };
@@ -827,7 +827,7 @@ fn directory(
                     match pointer {
                         Some(pointer) if pointer.click(current, false) => return,
                         None if selection.active.get_untracked() => {
-                            ui::BandRows::toggle(selection, current);
+                            ui::ClickRows::toggle(selection, current);
                             return;
                         }
                         _ => {}

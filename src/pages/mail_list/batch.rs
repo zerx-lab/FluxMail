@@ -259,20 +259,22 @@ impl ui::BandRows for MailList {
         self.batch.busy.get_untracked()
     }
 
-    fn checking(self) -> bool {
-        self.batch.check_mode()
-    }
-
-    fn active(self) -> bool {
-        self.batch.active.get_untracked()
-    }
-
     fn base(self, additive: bool) -> HashSet<MessageId> {
         self.batch.base(self, additive)
     }
 
     fn select(self, ids: HashSet<MessageId>, anchor: Option<MessageId>) {
         self.batch.select(ids, anchor);
+    }
+}
+
+impl ui::ClickRows for MailList {
+    fn checking(self) -> bool {
+        self.batch.check_mode()
+    }
+
+    fn active(self) -> bool {
+        self.batch.active.get_untracked()
     }
 
     fn toggle(self, id: MessageId) {
