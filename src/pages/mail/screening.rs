@@ -305,7 +305,7 @@ pub(in crate::pages) fn strip(
                 .rounded(move || theme().radius)
                 .bg(move || theme().muted)
                 .child(
-                    ui::icon(Icon::Contacts, IconSize::Sm)
+                    ui::icon(Icon::ShieldAlert, IconSize::Sm)
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(

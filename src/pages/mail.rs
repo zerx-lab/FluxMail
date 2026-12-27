@@ -551,16 +551,7 @@ fn gmail_row(
     all: MailboxId,
     filter: GmailView,
 ) -> AnyElement {
-    let glyph = match filter {
-        GmailView::Archive => Icon::Archive,
-        GmailView::Important => Icon::CircleAlert,
-        GmailView::Starred => Icon::Star,
-        GmailView::Personal => Icon::Account,
-        GmailView::Social => Icon::Contacts,
-        GmailView::Promotions => Icon::AtSign,
-        GmailView::Updates => Icon::Bell,
-        GmailView::Forums => Icon::Quote,
-    };
+    let glyph = crate::nav::gmail_view_glyph(filter);
     let row = ui::sidebar_row(glyph, tr(crate::nav::gmail_view_label(filter)), move || {
         selected.get() == Some(all) && nav.gmail_view() == Some(filter)
     })
@@ -594,7 +585,7 @@ fn gmail_categories(
     });
     view()
         .child(
-            ui::sidebar_row(Icon::List, tr("mail.gmail.categories"), || false)
+            ui::sidebar_row(Icon::LayoutGrid, tr("mail.gmail.categories"), || false)
                 .expanded(move || Some(expanded.get()))
                 .child(ui::disclosure_chevron(move || expanded.get()))
                 .on_press(move || expanded.update(|open| *open = !*open)),

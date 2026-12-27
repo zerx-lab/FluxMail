@@ -1104,7 +1104,7 @@ fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<
     if app.screen().matches(CURRENT)? {
         return Err("Gmail archive included a message still in Inbox".into());
     }
-    app.press("role:button[All Mail]")?;
+    app.press("id:pane-sidebar >> role:button[All Mail]")?;
     app.wait_for(CURRENT)?;
     app.wait_for(SAVED)?;
     app.press("role:button[Categories]")?;

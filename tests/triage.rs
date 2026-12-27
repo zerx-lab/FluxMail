@@ -511,35 +511,88 @@ fn lay_out(app: &mut Headless, layout: &str) -> Result<(), String> {
 }
 
 #[test]
-fn categories_share_the_screen_and_lead_to_their_own_list() -> Result<(), String> {
+fn inbox_categories_filter_the_list_in_place() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let mut messages = vec![message(1, "ada@friends.example", "Personal letter")];
     messages.extend(
         (2..=7).map(|uid| message(uid, "noreply@bank.example", &format!("Statement {uid}"))),
     );
     seed(dir.path(), messages);
-    let mut app = start(dir.path(), false);
+    let mut config = config(dir.path(), false);
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+    let mut app = Headless::start(config).unwrap();
     app.wait_for(&row("Statement 7"))?;
     lay_out(&mut app, "By category")?;
-    app.wait_for("id:grouped-inbox >> text:Personal letter")?;
-    app.wait_for("id:grouped-inbox >> text:Statement 4")?;
-    absent(&app, "id:grouped-inbox >> text:Statement 3")?;
 
-    app.press("id:grouped-inbox >> text:Statement 5")?;
+    // While all mail is chosen every category shows in the one list.
+    let all_mail = "id:pane-mailbox >> role:button[All Mail]";
+    app.wait_until("all mail chosen", GONE, |screen| {
+        screen.selected(all_mail) == Ok(true)
+    })?;
+    app.wait_for(&row("Personal letter"))?;
+    app.wait_for(&row("Statement 7"))?;
+    absent(&app, "id:grouped-inbox")?;
+
+    // Updates keeps only its own mail and says it is chosen.
+    let updates = "id:pane-mailbox >> role:button[Updates]";
+    app.press(updates)?;
+    app.wait_for(&row("Statement 7"))?;
+    app.wait_for(&row("Statement 2"))?;
+    app.wait_for_gone(&row("Personal letter"), GONE)?;
+    app.wait_until("only updates chosen", GONE, |screen| {
+        screen.selected(updates) == Ok(true) && screen.selected(all_mail) == Ok(false)
+    })?;
+
+    // A sideways two-finger swipe steps to the neighbouring category.
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wheel("id:inbox-categories", point(px(80.0), px(0.0)))
+        .unwrap();
+    let promotions = "id:pane-mailbox >> role:button[Promotions]";
+    app.wait_until("the next category chosen", GONE, |screen| {
+        screen.selected(promotions) == Ok(true)
+    })?;
+    app.run_for(Duration::from_millis(400)).unwrap();
+    app.wheel("id:inbox-categories", point(px(-80.0), px(0.0)))
+        .unwrap();
+    app.wait_until("the previous category chosen", GONE, |screen| {
+        screen.selected(updates) == Ok(true)
+    })?;
+    app.wait_for(&row("Statement 7"))?;
+
+    app.press(&row("Statement 5"))?;
     app.wait_for("Body of Statement 5.")?;
 
-    app.press("role:button[View all in Updates]")?;
+    // All mail brings the whole inbox back.
+    app.press(all_mail)?;
+    app.wait_for(&row("Personal letter"))?;
+    app.wait_until("all mail chosen again", GONE, |screen| {
+        screen.selected(all_mail) == Ok(true)
+    })
+}
+
+#[test]
+fn a_category_opened_from_the_sidebar_has_no_inbox_chips() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        vec![
+            message(1, "ada@friends.example", "Personal letter"),
+            message(2, "noreply@bank.example", "Statement 2"),
+        ],
+    );
+    let mut app = start(dir.path(), false);
     app.wait_for(&row("Statement 2"))?;
+    lay_out(&mut app, "By category")?;
+    app.wait_for("id:inbox-categories")?;
+
+    app.press("role:tab[Updates]")?;
+    app.wait_for_gone(&row("Personal letter"), GONE)?;
+    app.wait_for(&row("Statement 2"))?;
+    absent(&app, "id:inbox-categories")?;
+
     app.press("role:tab[Inbox]")?;
-    app.wait_for("role:button[Actions for Updates]")?;
-    app.press("role:button[Actions for Updates]")?;
-    // The one that opened by itself is read by now.
-    app.wait_for("id:grouped-inbox >> text:6 · 5 unread")?;
-    app.press("role:menuitem[Archive all 6 messages]")?;
-    app.wait_for("6 messages archived")?;
-    app.wait_for_gone(&row("Statement 7"), GONE)?;
-    undo(&mut app)?;
-    app.wait_for(&row("Statement 7"))?;
+    app.wait_for(&row("Personal letter"))?;
+    app.wait_for("id:inbox-categories")?;
     Ok(())
 }
 

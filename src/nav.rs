@@ -369,7 +369,7 @@ impl Mailbox {
             Self::Inbox => Icon::Inbox,
             Self::Drafts => Icon::Drafts,
             Self::Sent => Icon::Send,
-            Self::Archive => Icon::CheckCircle,
+            Self::Archive => Icon::Archive,
             Self::Junk => Icon::Junk,
             Self::Trash => Icon::Trash,
             Self::Starred => Icon::Star,
@@ -377,11 +377,11 @@ impl Mailbox {
             Self::Snoozed => Icon::Clock,
             Self::Pinned => Icon::Pin,
             Self::Aside => Icon::Layers,
-            Self::Screened => Icon::Contacts,
+            Self::Screened => Icon::ShieldAlert,
             Self::Reminders => Icon::Bell,
             Self::AllMail => Icon::Mail,
             Self::Category(category) => match category {
-                MailCategory::Primary => Icon::Inbox,
+                MailCategory::Primary => Icon::Account,
                 MailCategory::Updates => Icon::Bell,
                 MailCategory::Promotions => Icon::Megaphone,
                 MailCategory::Social => Icon::Users,
@@ -420,6 +420,21 @@ fn mail_category_empty_hint(category: MailCategory) -> &'static str {
         MailCategory::Promotions => "mailbox.category.promotions.empty",
         MailCategory::Social => "mailbox.category.social.empty",
         MailCategory::Forums => "mailbox.category.forums.empty",
+    }
+}
+
+/// The icon of a Gmail view, shared by the sidebar's category rows and the
+/// list's category chips.
+pub(crate) fn gmail_view_glyph(view: GmailView) -> Icon {
+    match view {
+        GmailView::Archive => Icon::Archive,
+        GmailView::Important => Icon::Bookmark,
+        GmailView::Starred => Icon::Star,
+        GmailView::Personal => Icon::Account,
+        GmailView::Social => Icon::Users,
+        GmailView::Promotions => Icon::Megaphone,
+        GmailView::Updates => Icon::Bell,
+        GmailView::Forums => Icon::MessagesSquare,
     }
 }
 

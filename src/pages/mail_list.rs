@@ -20,12 +20,12 @@ pub(super) use split::{reader_handle, reader_in_front, split_options, split_read
 pub(super) use swipes::action_label as swipe_label;
 
 use fluxmail_proto::{
-    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
+    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailCategory, MailView,
     Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
     SavedSearchId, Screening, SearchCursor, SyncState,
 };
 use nsh_base::ColumnVisibility;
-use nsh_core::{TouchEvent, TouchPhase, element::StyleRefinement, prelude::*};
+use nsh_core::{TouchEvent, TouchPhase, prelude::*};
 
 use crate::{
     commands::{ListTarget, MailTargets, TriageAction, TriageTarget},
@@ -33,9 +33,10 @@ use crate::{
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{
-        ColumnLayout, InboxLayout, Load, Message, Store, text_search, use_preferences, use_store,
+        ColumnLayout, InboxLayout, Load, Message, Preferences, Store, text_search, use_preferences,
+        use_store,
     },
-    ui::{self, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
+    ui::{self, Icon, PaneSurface, RING_WIDTH, Variant},
 };
 
 const PAGE_SIZE: u32 = 50;
@@ -483,6 +484,9 @@ pub(super) struct MailList {
     source: Memo<Source>,
     search: Signal<Option<SharedString>>,
     filter: Signal<Filter>,
+    /// The split-inbox category the unified inbox shows while it is laid out
+    /// by category; `None` shows the whole inbox.
+    inbox_category: Signal<Option<MailCategory>>,
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
     auto_selected: Signal<bool>,
@@ -582,17 +586,26 @@ impl MailList {
         let search = signal(None::<SharedString>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
+        let inbox_category = signal(None::<MailCategory>);
+        let prefs = use_preferences();
         let mailbox_scope = computed(move || {
             if let Some(id) = folder_id.get() {
                 return nav.gmail_view().map_or(MessageScope::Mailbox(id), |view| {
                     MessageScope::Gmail { all: id, view }
                 });
             }
-            nav.unified_mailbox()
+            let scope = nav
+                .unified_mailbox()
                 .and_then(Mailbox::scope)
-                .unwrap_or(MessageScope::Role(MailboxRole::Inbox))
+                .unwrap_or(MessageScope::Role(MailboxRole::Inbox));
+            if prefs.inbox_layout() == InboxLayout::Categories
+                && scope == MessageScope::Role(MailboxRole::Inbox)
+                && let Some(category) = inbox_category.get()
+            {
+                return MessageScope::View(MailView::Category(category));
+            }
+            scope
         });
-        let prefs = use_preferences();
         let source = computed(move || {
             if let Some(term) = search.get() {
                 return Source::Search(term, if scoped_search { account.get() } else { None });
@@ -961,10 +974,10 @@ impl MailList {
             };
             // The categories are every account's together, so one account's
             // inbox stays a list, and a category itself needs no groups.
+            // Categories are chips over one list, not groups of their own.
             let fits = match layout {
-                InboxLayout::List => false,
-                InboxLayout::Categories => scope == MessageScope::Role(MailboxRole::Inbox),
                 InboxLayout::Senders | InboxLayout::Domains => inbox.get(),
+                InboxLayout::List | InboxLayout::Categories => false,
             };
             (fits && filter.get() == Filter::All).then_some((scope, layout))
         });
@@ -1021,6 +1034,7 @@ impl MailList {
             source,
             search,
             filter,
+            inbox_category,
             limit,
             selection,
             auto_selected,
@@ -1361,6 +1375,20 @@ impl MailList {
             self.limit
                 .update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
         }
+    }
+
+    /// Chooses the split-inbox category the unified inbox lists; `None`
+    /// returns to the whole inbox.
+    fn set_inbox_category(self, category: Option<MailCategory>) {
+        if self.inbox_category.get_untracked() == category {
+            return;
+        }
+        batch(|| {
+            self.set_selection(None);
+            self.batch.clear();
+            self.limit.set(PAGE_SIZE);
+            self.inbox_category.set(category);
+        });
     }
 
     fn set_filter(self, kind: Filter) {
@@ -1897,13 +1925,17 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .back("nav.back", move || list.back_to_mailboxes(nav))
     };
     let above = view()
-        .child(when(
-            move || gmail_categories_available(store, list),
-            move || category_bar(store, nav, list),
-        ))
         .child(
             ui::list_tools()
                 .child(search)
+                .child(when(
+                    move || gmail_categories_available(store, list),
+                    move || category_bar(store, nav, list),
+                ))
+                .child(when(
+                    move || inbox_categories_available(nav, list, prefs),
+                    move || inbox_category_bar(list),
+                ))
                 .child(filter_pills(store, nav, list)),
         )
         .child(
@@ -2137,62 +2169,213 @@ fn gmail_categories_available(store: Store, list: MailList) -> bool {
     })
 }
 
-/// The Gmail category chips: the server's inbox tabs. None is current while
-/// the list shows all mail.
+/// One category chip: the quiet pill, or the current one filled solid.
+fn category_chip(
+    glyph: Icon,
+    label: &'static str,
+    current: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let reduced = reduce_motion();
+    let ink = move || {
+        if current() {
+            nsh_base::theme().background
+        } else {
+            nsh_base::theme().muted_foreground
+        }
+    };
+    let chip = nsh_base::button()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .h(px(30.0))
+        .min_w(px(30.0))
+        .rounded_full()
+        .selected(current)
+        .accessibility_label(move || Some(SharedString::from(tr(label)())))
+        .focus_visible(|s| {
+            s.ring(RING_WIDTH)
+                .ring_color(move || nsh_base::theme().ring)
+        })
+        .style_when(current, |s| s.px_3())
+        .bg(move || {
+            if current() {
+                nsh_base::theme().foreground
+            } else {
+                nsh_base::theme()
+                    .color("pill")
+                    .unwrap_or(nsh_base::theme().muted)
+            }
+        })
+        .hover(|s| {
+            s.bg(move || {
+                if current() {
+                    nsh_base::theme().foreground.opacity(0.9)
+                } else {
+                    nsh_base::theme().secondary
+                }
+            })
+        })
+        .active(|s| {
+            s.bg(move || {
+                if current() {
+                    nsh_base::theme().foreground.opacity(0.8)
+                } else {
+                    nsh_base::theme().secondary
+                }
+            })
+        })
+        .on_press(on_press)
+        .child(ui::icon(glyph, ui::IconSize::Sm).text_color(ink))
+        .child(when(current, move || {
+            let label = text(tr(label))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink);
+            if reduced {
+                label.into_element()
+            } else {
+                ui::cross_fade(label).into_element()
+            }
+        }));
+    ui::settle(chip, reduced)
+}
+
+/// The strip a category bar sits in: a narrow column scrolls the chips
+/// instead of cutting the last ones; the bar hides the scroll gesture.
+fn category_shelf(bar: impl IntoElement) -> impl IntoElement {
+    scroll().horizontal().scrollbar(false).child(bar)
+}
+
+/// The Gmail category chips: the server's inbox tabs, ending with all mail.
 fn category_bar(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     let folder = move || list.folder.with(|folder| folder.as_ref().map(|f| f.id));
     let chips = [
-        GmailView::Personal,
-        GmailView::Updates,
-        GmailView::Promotions,
-        GmailView::Social,
-        GmailView::Forums,
+        (Some(GmailView::Personal), "mail.gmail.personal"),
+        (Some(GmailView::Updates), "mail.gmail.updates"),
+        (Some(GmailView::Promotions), "mail.gmail.promotions"),
+        (Some(GmailView::Social), "mail.gmail.social"),
+        (Some(GmailView::Forums), "mail.gmail.forums"),
+        (None, "mailbox.all"),
     ];
+    let order = chips.map(|(view, _)| view);
     let bar = view()
         .flex_row()
         .items_center()
         .gap_1()
-        .p_1()
-        .rounded_full()
-        .border(HAIRLINE)
-        .border_color(move || nsh_base::theme().border)
-        .children(chips.into_iter().map(|view| {
+        .children(chips.into_iter().map(|(view, label)| {
             let current = move || {
-                folder().is_some_and(|id| nav.folder(store) == Some(id))
-                    && nav.gmail_view() == Some(view)
+                folder().is_some_and(|id| nav.folder(store) == Some(id)) && nav.gmail_view() == view
             };
-            let label = tr(crate::nav::gmail_view_label(view));
-            ui::button(Variant::Ghost, label)
-                .h(px(30.0))
-                .px_3()
-                .rounded_full()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if current() {
-                        nsh_base::theme().foreground
-                    } else {
-                        nsh_base::theme().muted_foreground
-                    }
-                })
-                .style_with(move |s: StyleRefinement| {
-                    if current() {
-                        s.bg(move || nsh_base::theme().card).shadow_xs()
-                    } else {
-                        s
-                    }
-                })
-                .on_press(move || {
-                    if let Some(id) = folder() {
-                        nav.select_folder_view(id, Some(view));
-                    }
-                })
+            let glyph = view.map_or(Icon::Mail, crate::nav::gmail_view_glyph);
+            category_chip(glyph, label, current, move || {
+                ui::unfold_rows();
+                if let Some(id) = folder() {
+                    nav.select_folder_view(id, view);
+                }
+            })
         }));
-    // A narrow column scrolls the chips instead of cutting the last ones.
-    view()
-        .px(GUTTER)
-        .pt_1()
-        .pb_2()
-        .child(scroll().horizontal().child(bar))
+    // A sideways wheel or two-finger swipe steps to the neighbouring view.
+    ui::turnable(
+        view()
+            .test_id("gmail-categories")
+            .child(category_shelf(bar)),
+        true,
+        move |way, _| {
+            let Some(current) = order.iter().position(|view| *view == nav.gmail_view()) else {
+                return;
+            };
+            let last = order.len().saturating_sub(1);
+            let next = if way < 0 {
+                current.saturating_sub(1)
+            } else if way > 0 {
+                current.saturating_add(1).min(last)
+            } else {
+                current
+            };
+            if next != current
+                && let Some(id) = folder()
+                && let Some(target) = order.get(next)
+            {
+                ui::unfold_rows();
+                nav.select_folder_view(id, *target);
+            }
+        },
+    )
+}
+
+/// Whether the unified inbox lays its categories out as chips over one
+/// list. A category opened as its own place has none: the chips choose
+/// within the inbox only.
+fn inbox_categories_available(nav: Nav, list: MailList, prefs: Preferences) -> bool {
+    prefs.inbox_layout() == InboxLayout::Categories
+        && nav.unified_mailbox() == Some(Mailbox::Inbox)
+        && list.source.with(|source| {
+            matches!(
+                source,
+                Source::Mailbox(
+                    MessageScope::Role(MailboxRole::Inbox)
+                        | MessageScope::View(MailView::Category(_))
+                )
+            )
+        })
+}
+
+/// The unified inbox's category chips: the split inbox's categories and all
+/// mail, each filtering the same list.
+fn inbox_category_bar(list: MailList) -> impl IntoElement {
+    let chips = [
+        (Some(MailCategory::Primary), "mail.gmail.primary"),
+        (Some(MailCategory::Updates), "mail.gmail.updates"),
+        (Some(MailCategory::Promotions), "mail.gmail.promotions"),
+        (Some(MailCategory::Social), "mail.gmail.social"),
+        (Some(MailCategory::Forums), "mail.gmail.forums"),
+        (None, "mailbox.all"),
+    ];
+    let order = chips.map(|(category, _)| category);
+    let bar = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children(chips.into_iter().map(|(category, label)| {
+            let current = move || list.inbox_category.get() == category;
+            let glyph =
+                category.map_or(Icon::Inbox, |category| Mailbox::Category(category).glyph());
+            category_chip(glyph, label, current, move || {
+                ui::unfold_rows();
+                list.set_inbox_category(category);
+            })
+        }));
+    // A sideways wheel or two-finger swipe steps to the neighbouring category.
+    ui::turnable(
+        view()
+            .test_id("inbox-categories")
+            .child(category_shelf(bar)),
+        true,
+        move |way, _| {
+            let Some(current) = order
+                .iter()
+                .position(|category| *category == list.inbox_category.get())
+            else {
+                return;
+            };
+            let last = order.len().saturating_sub(1);
+            let next = if way < 0 {
+                current.saturating_sub(1)
+            } else if way > 0 {
+                current.saturating_add(1).min(last)
+            } else {
+                current
+            };
+            if next != current
+                && let Some(target) = order.get(next)
+            {
+                ui::unfold_rows();
+                list.set_inbox_category(*target);
+            }
+        },
+    )
 }
 
 fn filter_pills(store: Store, nav: Nav, list: MailList) -> impl IntoElement {

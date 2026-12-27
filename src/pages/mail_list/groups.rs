@@ -1,5 +1,5 @@
-//! The inbox laid out in groups: a few messages of each category, or one
-//! group per sender or domain that opens in place.
+//! The inbox laid out in groups: one group per sender or domain that opens
+//! in place.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -8,8 +8,8 @@ use std::{
 };
 
 use fluxmail_proto::{
-    CorrespondenceCursor, Event, MailCategory, MailView, MessageId, MessageScope, MessageSummary,
-    ScopeCounts, ScopePageRequest, ScopePick, SenderGroupCursor, SenderGrouping,
+    CorrespondenceCursor, Event, MessageId, MessageScope, MessageSummary, ScopeCounts,
+    ScopePageRequest, ScopePick, SenderGroupCursor, SenderGrouping,
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -21,15 +21,11 @@ use super::{
 };
 use crate::{
     i18n::tr,
-    nav::{Mailbox, Nav},
+    nav::Nav,
     store::{InboxLayout, Load, Message, Preferences, Store, triage::senders_of},
     ui::{self, ButtonSize, Icon, Variant},
 };
 
-/// The messages a category shows before "View all".
-const SHOWN: usize = 4;
-/// The messages of a category kept, to fill the place of those that go.
-const SPARE: u32 = 8;
 /// The groups one page of senders holds.
 const PAGE: u32 = 50;
 /// The messages an open group takes at a time.
@@ -39,14 +35,6 @@ const LARGEST: u32 = 500;
 /// How long an answer stands before mail that changed is read again, so that
 /// the many events of a sync share one reading.
 const GATHER: Duration = Duration::from_secs(1);
-
-const CATEGORIES: [MailCategory; 5] = [
-    MailCategory::Primary,
-    MailCategory::Updates,
-    MailCategory::Promotions,
-    MailCategory::Social,
-    MailCategory::Forums,
-];
 
 /// The layouts to choose from, as the menu and the settings list them.
 pub(in crate::pages) const LAYOUTS: [(InboxLayout, &str); 4] = [
@@ -73,7 +61,6 @@ pub(super) struct Place {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Category(MailCategory),
     /// A sender's address or a domain, as the engine compares them.
     Sender(String),
 }
@@ -81,7 +68,6 @@ enum Key {
 impl Key {
     fn id(&self) -> String {
         match self {
-            Self::Category(category) => Mailbox::Category(*category).key(),
             Self::Sender(key) => format!("sender.{key}"),
         }
     }
@@ -97,7 +83,6 @@ struct Head {
 impl Head {
     fn title(&self) -> String {
         match &self.key {
-            Key::Category(category) => nsh_core::t!(Mailbox::Category(*category).label()),
             Key::Sender(key) if key.is_empty() => nsh_core::t!("triage.group.no_sender"),
             Key::Sender(_) => self.name.clone(),
         }
@@ -109,8 +94,6 @@ impl Head {
 enum Entry {
     Head(Rc<Head>),
     Message(Rc<MessageSummary>),
-    /// "View all" under a category.
-    All(MailCategory),
     /// The end of an open group that goes on after the `after` rows it shows.
     More {
         key: String,
@@ -123,7 +106,6 @@ impl Entry {
         match self {
             Self::Head(head) => format!("head.{}", head.key.id()),
             Self::Message(message) => format!("message.{}", message.id.get()),
-            Self::All(category) => format!("all.{}", Mailbox::Category(*category).key()),
             Self::More { key, .. } => format!("more.{key}"),
         }
     }
@@ -133,7 +115,6 @@ impl Entry {
 enum Kind {
     Head,
     Message,
-    All,
     More,
 }
 
@@ -185,13 +166,6 @@ impl Loaded {
         for group in &self.groups {
             entries.push(Entry::Head(Rc::clone(&group.head)));
             match &group.head.key {
-                Key::Category(category) => {
-                    let shown = group.rows.iter().take(SHOWN);
-                    entries.extend(shown.map(|row| Entry::Message(Rc::clone(row))));
-                    if usize::try_from(group.head.counts.total).is_ok_and(|total| total > SHOWN) {
-                        entries.push(Entry::All(*category));
-                    }
-                }
                 Key::Sender(key) if open.contains(key) => {
                     entries.extend(group.rows.iter().map(|row| Entry::Message(Rc::clone(row))));
                     // A group just opened has nothing read yet.
@@ -211,10 +185,7 @@ impl Loaded {
 
 impl Group {
     fn apply(&self, place: Place, patch: &Patch<'_>) -> Option<Self> {
-        let source = Source::Mailbox(match self.head.key {
-            Key::Category(category) => category_scope(category),
-            Key::Sender(_) => place.scope,
-        });
+        let source = Source::Mailbox(place.scope);
         let mut counts = self.head.counts;
         let mut changed = false;
         let mut rows = Vec::with_capacity(self.rows.len());
@@ -246,10 +217,6 @@ impl Group {
             next: self.next,
         })
     }
-}
-
-fn category_scope(category: MailCategory) -> MessageScope {
-    MessageScope::View(MailView::Category(category))
 }
 
 fn grouping(layout: InboxLayout) -> SenderGrouping {
@@ -412,47 +379,7 @@ impl Groups {
             .shown
             .get_untracked()
             .filter(|shown| shown.revision == revision);
-        if self.place.layout == InboxLayout::Categories {
-            return match known {
-                Some(known) => Ok((*known).clone()),
-                None => self.categories(revision).await,
-            };
-        }
         self.senders(revision, known).await
-    }
-
-    async fn categories(self, revision: u64) -> Result<Loaded, Message> {
-        let mut groups = Vec::new();
-        for category in CATEGORIES {
-            let page = self
-                .place
-                .store
-                .scope_page(ScopePageRequest {
-                    scope: category_scope(category),
-                    pick: ScopePick::All,
-                    after: None,
-                    limit: SPARE,
-                    counted: true,
-                })
-                .await?;
-            if page.messages.is_empty() {
-                continue;
-            }
-            groups.push(Rc::new(Group {
-                head: Rc::new(Head {
-                    key: Key::Category(category),
-                    name: String::new(),
-                    counts: page.counts.unwrap_or_default(),
-                }),
-                rows: page.messages.into_iter().map(Rc::new).collect(),
-                next: page.next,
-            }));
-        }
-        Ok(Loaded {
-            revision,
-            groups,
-            next: None,
-        })
     }
 
     async fn senders(self, revision: u64, known: Option<Rc<Loaded>>) -> Result<Loaded, Message> {
@@ -509,9 +436,7 @@ impl Groups {
         }
         let open = self.open.get_untracked();
         for group in &mut loaded.groups {
-            let Key::Sender(key) = &group.head.key else {
-                continue;
-            };
+            let Key::Sender(key) = &group.head.key;
             if !open.contains(key) {
                 if !group.rows.is_empty() {
                     *group = Rc::new(Group {
@@ -578,14 +503,6 @@ impl Place {
     /// none that came after `head` was counted.
     fn run(self, head: &Head, busy: Signal<bool>, command: Command) {
         let (scope, pick) = match &head.key {
-            Key::Category(category) => {
-                let scope = category_scope(*category);
-                if matches!(command, Command::Read) {
-                    crate::pages::mark_all_read(self.store, vec![scope]);
-                    return;
-                }
-                (scope, ScopePick::All)
-            }
             Key::Sender(key) => {
                 if matches!(command, Command::Block) && self.layout == InboxLayout::Senders {
                     self.store.ask_block(vec![key.clone()]);
@@ -747,7 +664,6 @@ pub(super) fn groups(
                     entry.as_ref().map(|entry| match entry {
                         Entry::Head(_) => Kind::Head,
                         Entry::Message(_) => Kind::Message,
-                        Entry::All(_) => Kind::All,
                         Entry::More { .. } => Kind::More,
                     })
                 })
@@ -757,7 +673,6 @@ pub(super) fn groups(
                 Some(untracked(|| match kind {
                     Kind::Head => heading(place, entry, open, busy).into_element(),
                     Kind::Message => message(place, swipe, entry).into_element(),
-                    Kind::All => all(nav, entry).into_element(),
                     Kind::More => more(groups, entry).into_element(),
                 }))
             }))
@@ -831,7 +746,6 @@ fn heading(
         head.with(|head| head.as_ref().map(|head| head.title()))
             .unwrap_or_default()
     };
-    let sender = place.layout != InboxLayout::Categories;
     let opened = move || {
         head.with(|head| match head.as_ref().map(|head| &head.key) {
             Some(Key::Sender(key)) => open.with(|open| open.contains(key)),
@@ -858,43 +772,24 @@ fn heading(
             place.run(&head, busy, command);
         }
     };
-    let name = view().flex_1().min_w(px(0.0));
-    let name = if sender {
-        name.child(
-            ui::button(Variant::Ghost, title)
-                .justify_start()
-                .expanded(move || Some(opened()))
-                .on_press(move || {
-                    let Some(head) = head.get_untracked() else {
-                        return;
-                    };
-                    if let Key::Sender(key) = &head.key {
-                        open.update(|open| {
-                            if !open.remove(key) {
-                                open.insert(key.clone());
-                            }
-                        });
+    let name = view().flex_1().min_w(px(0.0)).child(
+        ui::button(Variant::Ghost, title)
+            .justify_start()
+            .expanded(move || Some(opened()))
+            .on_press(move || {
+                let Some(head) = head.get_untracked() else {
+                    return;
+                };
+                let Key::Sender(key) = &head.key;
+                open.update(|open| {
+                    if !open.remove(key) {
+                        open.insert(key.clone());
                     }
-                })
-                .child(count)
-                .child(ui::disclosure_chevron(opened)),
-        )
-    } else {
-        name.flex_row()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .child(
-                text(title)
-                    .role(AccessibilityRole::Header)
-                    .flex_shrink(1.0)
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
-            )
+                });
+            })
             .child(count)
-    };
+            .child(ui::disclosure_chevron(opened)),
+    );
     let nameless = move || {
         head.with(|head| {
             matches!(head.as_ref().map(|head| &head.key), Some(Key::Sender(key)) if key.is_empty())
@@ -924,7 +819,7 @@ fn heading(
         )
         .disabled(busy),
     )
-    .child(sender.then(|| {
+    .child(
         view()
             .child(
                 ui::menu_item(Some(Icon::Ban), tr("triage.block"), move || {
@@ -940,8 +835,8 @@ fn heading(
                     move || run(Command::Trash),
                 )
                 .disabled(busy),
-            )
-    }));
+            ),
+    );
     view()
         .flex_row()
         .items_center()
@@ -1030,29 +925,6 @@ fn message(
         ))
 }
 
-fn all(nav: Nav, entry: Memo<Option<Entry>>) -> impl IntoElement {
-    let category = move || {
-        entry.with(|entry| match entry {
-            Some(Entry::All(category)) => Some(Mailbox::Category(*category)),
-            _ => None,
-        })
-    };
-    view().px_2().pb_2().flex_row().child(
-        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("triage.group.all"))
-            .accessibility_label(move || {
-                category().map(|category| {
-                    nsh_core::t!("triage.group.all_of", name = nsh_core::t!(category.label()))
-                        .into()
-                })
-            })
-            .on_press(move || {
-                if let Some(category) = untracked(category) {
-                    nav.select_mailbox(category);
-                }
-            }),
-    )
-}
-
 /// The end of what an open group shows; coming near the screen, it reads on.
 fn more(groups: Groups, entry: Memo<Option<Entry>>) -> impl IntoElement {
     effect(move || {
@@ -1074,7 +946,7 @@ pub(super) fn layout_menu(list: MailList, prefs: Preferences) -> impl IntoElemen
         move || {
             ui::trailing_menu(ui::menu_trigger(
                 ButtonSize::Md,
-                Icon::Rows,
+                Icon::LayoutList,
                 tr("triage.layout.title"),
             ))
             .children(layout_items(prefs))

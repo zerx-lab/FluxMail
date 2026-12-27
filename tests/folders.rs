@@ -1126,6 +1126,11 @@ fn a_gmail_category_chip_opens_its_category_and_shows_it_in_the_sidebar() {
         app.press(CATEGORIES).unwrap();
         app.wait_for_gone(&row, GONE).unwrap();
     }
+    app.press("id:pane-mailbox >> role:button[All Mail]")
+        .unwrap();
+    let all = "id:pane-sidebar >> role:button[All Mail]";
+    app.wait_for(all).unwrap();
+    assert!(app.screen().accessibility_state(all).unwrap().selected);
 }
 fn phone_with_root(dir: &Path, root: Root) -> Headless {
     let mut config = EngineConfig {

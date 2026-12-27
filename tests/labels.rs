@@ -277,8 +277,9 @@ fn creating_a_tag_and_tagging_a_message_lists_it_under_the_tag() -> Result<(), S
 
 #[test]
 fn the_tags_submenu_draws_a_separator_only_below_tags() -> Result<(), String> {
-    /// The heights of the rows in the open submenu, whose last is "New tag…".
-    fn row_heights(app: &Headless) -> Vec<f32> {
+    /// The open submenu, whose last row is "New tag…", has `count` rows, and
+    /// a separator among them or not.
+    fn expect_rows(app: &Headless, count: usize, separated: bool) {
         let screen = app.screen();
         let item = screen
             .press_target("role:menuitem[New tag…] >> nth=1")
@@ -286,11 +287,14 @@ fn the_tags_submenu_draws_a_separator_only_below_tags() -> Result<(), String> {
             .unwrap();
         let nodes = screen.layout_nodes();
         let parent = nodes.iter().find(|node| node.id == item).unwrap().parent;
-        nodes
+        let rows: Vec<f32> = nodes
             .iter()
             .filter(|node| node.parent == parent)
             .map(|node| f32::from(node.bounds.size.height))
-            .collect()
+            .collect();
+        assert_eq!(rows.len(), count, "{rows:?}");
+        let separator = rows.iter().any(|height| *height <= 1.0);
+        assert_eq!(separator, separated, "{rows:?}");
     }
 
     let dir = tempdir().unwrap();
@@ -300,8 +304,7 @@ fn the_tags_submenu_draws_a_separator_only_below_tags() -> Result<(), String> {
     open_reader(&mut app, "Alpha report")?;
     app.press("role:menuitem[Tags]")?;
     app.wait_for("role:menuitem[New tag…] >> nth=1")?;
-    let rows = row_heights(&app);
-    assert_eq!(rows.len(), 1, "{rows:?}");
+    expect_rows(&app, 1, false);
     drop(app);
 
     let mut app = desktop(dir.path());
@@ -314,9 +317,7 @@ fn the_tags_submenu_draws_a_separator_only_below_tags() -> Result<(), String> {
     open_reader(&mut app, "Alpha report")?;
     app.press("role:menuitem[Tags]")?;
     app.wait_for("role:menuitemradio[Work]")?;
-    let rows = row_heights(&app);
-    assert_eq!(rows.len(), 3, "{rows:?}");
-    assert!(rows.iter().any(|height| *height <= 1.0), "{rows:?}");
+    expect_rows(&app, 3, true);
     Ok(())
 }
 
