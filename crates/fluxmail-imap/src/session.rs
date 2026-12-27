@@ -473,7 +473,9 @@ so mailbox names cannot be exchanged with it",
         merged
     }
 
-    /// `UID SEARCH` of the uids in `uids`, compact when the server can.
+    /// `UID SEARCH` of the uids in `uids`, compact when the server can. A
+    /// range without an end is sent as `n:*`: QQ Mail refuses the largest
+    /// uid as a number.
     fn search_range(
         &mut self,
         uids: &RangeInclusive<Uid>,
@@ -482,9 +484,18 @@ so mailbox names cannot be exchanged with it",
         if self.features.esearch {
             command = command.arg("RETURN (ALL)");
         }
-        let command = command.arg(&format!("UID {}:{}", uids.start(), uids.end()));
-        let answer = self.exec(&command)?;
-        Ok(Self::ranges_of(&answer))
+        let set = if *uids.end() == Uid::MAX {
+            format!("UID {}:*", uids.start())
+        } else {
+            format!("UID {}:{}", uids.start(), uids.end())
+        };
+        let answer = self.exec(&command.arg(&set))?;
+        // `n:*` names the newest message even when its uid is below `n`.
+        Ok(Self::ranges_of(&answer)
+            .into_iter()
+            .map(|found| *found.start().max(uids.start())..=*found.end().min(uids.end()))
+            .filter(|found| !found.is_empty())
+            .collect())
     }
 
     /// `COPYUID` of an answer: the code of an untagged `OK` (what `MOVE`

@@ -1768,7 +1768,7 @@ mod messages {
             1,
             vec![
                 expect(
-                    "UID SEARCH UID 1:4294967295",
+                    "UID SEARCH UID 1:*",
                     "* ESEARCH UID ALL 1:4294967295\r\n<TAG> OK Search completed\r\n",
                 ),
                 expect(
@@ -1780,6 +1780,27 @@ mod messages {
                 let error = session.search_uids(1..=u32::MAX).unwrap_err();
                 assert_eq!(error.kind, RemoteErrorKind::Protocol);
                 assert_eq!(session.search_uids(7..=7).unwrap(), [7]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_search_without_an_end_leaves_out_the_newest_message_below_its_start() {
+        in_inbox(
+            1,
+            vec![
+                expect(
+                    "UID SEARCH UID 200:*",
+                    "* SEARCH 101\r\n<TAG> OK Search completed\r\n",
+                ),
+                expect(
+                    "UID SEARCH UID 100:*",
+                    "* SEARCH 101 103\r\n<TAG> OK Search completed\r\n",
+                ),
+            ],
+            |session| {
+                assert!(session.search_uids(200..=u32::MAX).unwrap().is_empty());
+                assert_eq!(session.search_uids(100..=u32::MAX).unwrap(), [101, 103]);
             },
         );
     }
