@@ -537,6 +537,7 @@ fn directory(
         },
     );
     let selection = select::Selection::new(book.selected, stale);
+    let commands = select::Commands::new(store, ensure_nav(), book, selection);
     let pointer = is_desktop().then(|| ui::PointerSelection::new(selection));
     let last = stored(book.search.get_untracked());
     effect(move || {
@@ -670,10 +671,10 @@ fn directory(
         };
         let shown = surface_shown();
         effect(move || {
-            if shown()
-                && book.draft.with(Option::is_none)
-                && (list_focused.get() || search_focused.get())
-            {
+            if !shown() || book.draft.with(Option::is_some) {
+                return;
+            }
+            if list_focused.get() || search_focused.get() {
                 let options = KeyOptions {
                     when: nsh_core::keymap::When::Always,
                     repeat: true,
@@ -682,6 +683,27 @@ fn directory(
                 };
                 on_key_with("down", options, move |_| step(1));
                 on_key_with("up", options, move |_| step(-1));
+            }
+            // In a selection the bar's own keys delete what is chosen. A
+            // dialog can be up while the row under it keeps the focus.
+            if list_focused.get()
+                && !selection.active.get()
+                && store.notifications().open_dialogs() == 0
+            {
+                let options = KeyOptions {
+                    when: nsh_core::keymap::When::NotEditing,
+                    for_focus: true,
+                    ..Default::default()
+                };
+                for key in ["delete", "backspace"] {
+                    on_key_with(key, options, move |_| {
+                        if !nav.modal_owns_keyboard()
+                            && let Some(id) = book.selected.get_untracked()
+                        {
+                            commands.delete_one(id);
+                        }
+                    });
+                }
             }
         });
     }
@@ -790,6 +812,44 @@ fn directory(
                     (previous != Some(&current)).then(|| current.to_string())
                 })
             });
+            let line = ui::row_selection(
+                ui::contacts::row(title, secondary, meta, picture, checked, move || {
+                    id().is_some_and(|id| store.favorite(id))
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .element_ref(&handle)
+                .on_press(move || {
+                    let Some(current) = untracked(id) else { return };
+                    if stale.get_untracked() {
+                        return;
+                    }
+                    match pointer {
+                        Some(pointer) if pointer.click(current, false) => return,
+                        None if selection.active.get_untracked() => {
+                            ui::BandRows::toggle(selection, current);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if !is_desktop() {
+                        search_handle.blur();
+                    }
+                    book.selected.set(Some(current));
+                }),
+                move || Some(SharedString::from(title())),
+                selection.active,
+                checked,
+                selection.busy,
+                toggle,
+            );
+            let line = if is_desktop() {
+                ui::context_menu(line)
+                    .child(commands.row_menu(row))
+                    .into_element()
+            } else {
+                line.into_element()
+            };
             let cell = view()
                 .px_2()
                 .child(when(
@@ -804,39 +864,7 @@ fn directory(
                             }))
                     },
                 ))
-                .child(
-                    view().py_0p5().child(ui::row_selection(
-                        ui::contacts::row(title, secondary, meta, picture, checked, move || {
-                            id().is_some_and(|id| store.favorite(id))
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .element_ref(&handle)
-                        .on_press(move || {
-                            let Some(current) = untracked(id) else { return };
-                            if stale.get_untracked() {
-                                return;
-                            }
-                            match pointer {
-                                Some(pointer) if pointer.click(current, false) => return,
-                                None if selection.active.get_untracked() => {
-                                    ui::BandRows::toggle(selection, current);
-                                    return;
-                                }
-                                _ => {}
-                            }
-                            if !is_desktop() {
-                                search_handle.blur();
-                            }
-                            book.selected.set(Some(current));
-                        }),
-                        move || Some(SharedString::from(title())),
-                        selection.active,
-                        checked,
-                        selection.busy,
-                        toggle,
-                    )),
-                )
+                .child(view().py_0p5().child(line))
                 .child(when(
                     move || {
                         results().is_some_and(|r| at.index().saturating_add(1) < r.page.items.len())
@@ -945,14 +973,7 @@ fn directory(
         .flex_1()
         .min_h(px(0.0))
         .child(ui::list_tools().child(search))
-        .child(select::controls(
-            store,
-            ensure_nav(),
-            book,
-            selection,
-            total,
-            every,
-        ))
+        .child(select::controls(commands, total, every))
         .child(when(
             move || book.place.get() == Place::Collected,
             move || history_settings(store),

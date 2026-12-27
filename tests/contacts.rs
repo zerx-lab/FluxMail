@@ -163,6 +163,28 @@ fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
 }
 
 #[test]
+fn a_rows_context_menu_favorites_and_deletes_that_contact() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    // Friend 000 is shown; the menu is about the row under the pointer.
+    let other = "id:pane-mailbox >> text:Friend 001";
+    app.right_click(other)?;
+    app.press("role:menuitem[Add to favorites]")?;
+    app.press("role:button[Favorites]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Friend 000", GONE)?;
+    app.wait_for(other)?;
+    // The question comes once the card it is about has been read.
+    app.answer_dialogs_myself();
+    app.right_click(other)?;
+    app.press("role:menuitem[Delete contact]")?;
+    app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())?;
+    app.answer_dialog(DialogAnswer::Press("Delete contact".to_owned()))?;
+    app.wait_for("No favorites yet")
+}
+
+#[test]
 fn saving_reveals_a_collapsed_invalid_birthday_without_losing_the_edit() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path(), false);

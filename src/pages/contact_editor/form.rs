@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    rc::Rc,
+};
 
 use fluxmail_proto::{
     ContactAddress, ContactDate, ContactEmail, ContactFields, ContactPhone, ContactUrl,
@@ -145,12 +148,15 @@ impl Form {
         self,
         locked: impl Fn() -> bool + Copy + 'static,
         edited: impl Fn() + Copy + 'static,
+        submit: Rc<dyn Fn()>,
     ) -> impl IntoElement {
         let extra = self.extra;
+        let submit = stored(submit);
         let field = move |label, value| {
             ui::text_field(label, value)
                 .disabled(locked)
                 .on_edit(edited)
+                .on_submit(move || (submit.get())())
         };
         view()
             .gap_5()
@@ -196,7 +202,13 @@ impl Form {
                     )
                 },
             ))
-            .child(field("contact_editor.notes", self.notes).multiline())
+            // Return breaks the line here, so it does not save.
+            .child(
+                ui::text_field("contact_editor.notes", self.notes)
+                    .disabled(locked)
+                    .on_edit(edited)
+                    .multiline(),
+            )
             .child(
                 view()
                     .gap_4()

@@ -158,6 +158,7 @@ pub(crate) fn identity(
             .child(
                 text(move || address.get())
                     .truncate()
+                    .selectable(is_desktop())
                     .text_sm()
                     .text_color(move || theme().muted_foreground),
             )
@@ -418,6 +419,7 @@ pub(crate) fn field(
                     text(value)
                         .flex_auto()
                         .basis(move || px(160.0 * font_scale()))
+                        .selectable(is_desktop())
                         .text_sm()
                         .when(!is_desktop(), |value| value.text_base())
                         .text_color(move || theme().card_foreground),

@@ -2707,6 +2707,7 @@
   "contacts.loading": "Loading contacts…",
   "contacts.correspondence_recent": "Recent correspondence",
   "contacts.correspondence_show_all": "View all",
+  "contacts.correspondence_open": "Open message",
   "contacts.correspondence_all": "All",
   "contacts.correspondence_from": "From this contact",
   "contacts.correspondence_to": "To this contact",

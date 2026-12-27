@@ -2706,6 +2706,7 @@
   "compose.picker_add": "添加到邮件（%{count}）",
   "contacts.loading": "正在加载联系人…",
   "contacts.correspondence_recent": "最近往来",
+  "contacts.correspondence_open": "打开邮件",
   "contacts.correspondence_show_all": "查看全部",
   "contacts.correspondence_all": "全部",
   "contacts.correspondence_from": "来自此联系人",

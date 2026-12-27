@@ -177,7 +177,7 @@ fn session(
                 }) && store.accounts().iter().any(|account| account.id == id)
             })
     };
-    let submit = {
+    let submit: Rc<dyn Fn()> = Rc::new({
         let shown = Rc::clone(&shown);
         move || {
             if work.get_untracked() != Work::Idle || !untracked(available) {
@@ -219,7 +219,7 @@ fn session(
                 }
             });
         }
-    };
+    });
 
     let book_section = if fixed_destination {
         let book = existing_book
@@ -242,7 +242,7 @@ fn session(
         destination_picker(store, destination, catalog, load_books, locked, edited).into_element()
     };
     let body = view()
-        .child(ui::dialog_header(title, request_close.clone()))
+        .child(ui::dialog_title(title, request_close.clone()))
         .child(
             scroll()
                 .flex_1()
@@ -251,7 +251,7 @@ fn session(
                 .child(
                     ui::dialog_body()
                         .gap_5()
-                        .child(form.content(locked, edited))
+                        .child(form.content(locked, edited, Rc::clone(&submit)))
                         .child(book_section),
                 ),
         )
@@ -275,7 +275,7 @@ fn session(
                         .justify_end()
                         .gap_2()
                         .child(
-                            ui::button(Variant::Ghost, tr("common.cancel"))
+                            ui::button(Variant::Outline, tr("common.cancel"))
                                 .disabled(locked)
                                 .on_press(request_close.clone()),
                         )
@@ -283,7 +283,7 @@ fn session(
                             ui::button(Variant::Primary, tr("contact_editor.save"))
                                 .busy(move || work.get() == Work::Saving)
                                 .disabled(move || locked() || !available())
-                                .on_press(submit),
+                                .on_press(move || submit()),
                         ),
                 ),
         ));

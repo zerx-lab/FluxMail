@@ -407,7 +407,7 @@ fn write_action(
     })
 }
 
-fn confirm_delete(store: Store, card: Rc<Contact>, name: String, action: &'static str) {
+pub(super) fn confirm_delete(store: Store, card: Rc<Contact>, name: String, action: &'static str) {
     let (title, why) = if card.collected {
         (
             nsh_core::t!("book.forget_title", name = &name),
