@@ -194,17 +194,17 @@ impl Answer {
     }
 
     /// Whether the session cannot go on with this: no answer at all, a
-    /// refused token, throttling or a failing server. Other failures are the
-    /// request's own.
+    /// refused token, a timeout, throttling or a failing server. Other
+    /// failures are the request's own.
     fn is_transient(&self) -> bool {
-        matches!(self.status, 0 | 401 | 429 | 500..=599)
+        matches!(self.status, 0 | 401 | 408 | 429 | 500..=599)
     }
 
-    /// Whether the request may have run though it failed: no answer at all,
-    /// or a failing server. Throttling and a refused token come before
-    /// anything runs.
+    /// Whether the request may have run though it failed: no answer at all, a
+    /// timeout or a failing server. Throttling and a refused token come
+    /// before anything runs.
     pub(crate) fn outcome_unknown(&self) -> bool {
-        self.status == 0 || self.status >= 500
+        matches!(self.status, 0 | 408 | 500..)
     }
 
     /// `self` when the status says success, else the error it means.
@@ -235,7 +235,7 @@ impl Answer {
     fn repeatable(&self, call: &Call) -> bool {
         match self.status {
             401 | 429 => true,
-            500..=599 => call.idempotent,
+            408 | 500..=599 => call.idempotent,
             _ => false,
         }
     }
@@ -258,8 +258,8 @@ struct Response {
 
 impl Http {
     /// Runs `calls` in as few batches as Graph allows, and returns one answer
-    /// per call, in order. A refused token, throttling or a failing server
-    /// in any answer that still stands after the repetitions
+    /// per call, in order. A refused token, throttling, a timeout or a failing
+    /// server in any answer that still stands after the repetitions
     /// ([`Self::batch_settled`]) fails the whole call: the session is of no
     /// further use. Other failures are the answer's to report.
     pub(crate) fn batch(&self, calls: &[Call]) -> Result<Vec<Answer>, RemoteError> {
@@ -274,11 +274,11 @@ impl Http {
     /// ended with, a failure of the session's kind included: the caller
     /// keeps the results of the requests that succeeded.
     ///
-    /// A request that was throttled (429), refused for its token (401) or
-    /// failed on the server (5xx) is sent again, alone, after the wait Graph
-    /// asked for (or a doubling one), at most [`ATTEMPTS`] times in all. A
-    /// request that is not idempotent is repeated only where Graph says it
-    /// did not run. A request that succeeded is never sent again, so its
+    /// A request that was throttled (429), refused for its token (401), timed
+    /// out (408) or failed on the server (5xx) is sent again, alone, after the
+    /// wait Graph asked for (or a doubling one), at most [`ATTEMPTS`] times in
+    /// all. A request that is not idempotent is repeated only where Graph says
+    /// it did not run. A request that succeeded is never sent again, so its
     /// answer stands whatever happens to the rest. A batch that could not be
     /// sent or read leaves its requests unanswered, with its error as the
     /// cause, and they are not repeated: what ran is unknown.
@@ -540,6 +540,21 @@ mod tests {
         );
         assert_eq!(asked(&http), [Duration::from_secs(2)]);
         assert!(fake.state().messages.iter().all(|m| m.read));
+    }
+
+    #[test]
+    fn a_request_that_timed_out_is_sent_again() {
+        let fake = FakeGraph::start();
+        let id = fake.state().message(INBOX, "a", T0);
+        fake.state()
+            .batch_faults
+            .push(fault("PATCH", &id, 408, None));
+        let http = http(&fake);
+
+        let answers = http.batch(&[read(&http, &id)]).unwrap();
+
+        assert!(answers.iter().all(Answer::is_success));
+        assert_eq!(requests(&fake).len(), 2);
     }
 
     #[test]

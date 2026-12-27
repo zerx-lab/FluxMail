@@ -13,7 +13,9 @@
 //! - The reply is HTML: `html` is sent as it is; without it the `text` is
 //!   escaped, its lines joined by `<br>`. The same message goes to the
 //!   inside and the outside; a reply reads back as `html` with the text
-//!   made from it (the inside reply, else the outside one).
+//!   made from it (the inside reply, else the outside one). Outlook can
+//!   hold another message for the outside: saving the reply as it was read
+//!   (to turn it on or off, or to move its schedule) leaves both.
 //! - Outlook has no subject line for the reply, so a `subject` is refused.
 //! - Nor does it have a waiting period before a sender is answered again or
 //!   a choice of the address the reply goes out as, so `days` and `identity`
@@ -45,6 +47,15 @@ struct Setting {
 
 const TARGET: &str = "/mailboxSettings/automaticRepliesSetting";
 
+/// The message a reply reads back as, of the one for the inside and the one
+/// for the outside: the first that says something.
+fn read_message(inside: Option<String>, outside: Option<String>) -> Option<String> {
+    [inside, outside]
+        .into_iter()
+        .flatten()
+        .find(|message| !message.trim().is_empty())
+}
+
 fn setting(http: &Http) -> Result<Setting, RemoteError> {
     http.get(&http.under(TARGET), None)?.ok()?.json()
 }
@@ -63,13 +74,10 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
             "Graph answered an unknown automatic reply status {status}"
         )));
     };
-    let html = [
+    let html = read_message(
         setting.internal_reply_message,
         setting.external_reply_message,
-    ]
-    .into_iter()
-    .flatten()
-    .find(|message| !message.trim().is_empty());
+    );
     let (from, until) = match (scheduled, &setting.scheduled_start_date_time) {
         (true, Some(start)) => (
             Some(start.seconds()?),
@@ -157,9 +165,18 @@ pub(crate) fn set_vacation(http: &Http, vacation: &Vacation) -> Result<(), Remot
         .as_deref()
         .filter(|html| !html.trim().is_empty())
         .map_or_else(|| html_of(&vacation.text), str::to_owned);
-    reply.insert("internalReplyMessage".to_owned(), json!(message));
-    reply.insert("externalReplyMessage".to_owned(), json!(message));
-    let audience = setting(http)?
+    let current = setting(http)?;
+    // Unless the reply is as it was read: the side that was not read may say
+    // something else, or nothing on purpose.
+    let read = read_message(
+        current.internal_reply_message,
+        current.external_reply_message,
+    );
+    if read.as_deref() != Some(message.as_str()) {
+        reply.insert("internalReplyMessage".to_owned(), json!(message));
+        reply.insert("externalReplyMessage".to_owned(), json!(message));
+    }
+    let audience = current
         .external_audience
         .unwrap_or_else(|| "all".to_owned());
     reply.insert("externalAudience".to_owned(), json!(audience));
@@ -272,6 +289,75 @@ mod tests {
         assert!(!read.enabled);
         assert_eq!((read.from, read.until), (None, None));
         assert!(read.text.contains("Back on Monday"));
+    }
+
+    #[test]
+    fn saving_the_reply_as_read_keeps_another_message_for_the_outside() {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        session.set_vacation(&away()).unwrap();
+        // Written in Outlook.
+        fake.state().automatic_replies["externalReplyMessage"] = json!("<p>Away</p>");
+
+        let read = session.vacation().unwrap();
+        session
+            .set_vacation(&Vacation {
+                enabled: false,
+                from: None,
+                until: None,
+                ..read.clone()
+            })
+            .unwrap();
+        {
+            let state = fake.state();
+            assert_eq!(state.automatic_replies["status"], "disabled");
+            assert_eq!(
+                state.automatic_replies["externalReplyMessage"],
+                "<p>Away</p>"
+            );
+        }
+
+        // A new message is the reply for both again.
+        session
+            .set_vacation(&Vacation {
+                html: None,
+                text: "Gone".to_owned(),
+                ..read
+            })
+            .unwrap();
+        let state = fake.state();
+        assert_eq!(
+            state.automatic_replies["externalReplyMessage"],
+            state.automatic_replies["internalReplyMessage"]
+        );
+    }
+
+    #[test]
+    fn saving_the_reply_as_read_leaves_the_side_without_a_message_empty() {
+        for (inside, outside) in [("<p>Inside only</p>", ""), ("", "<p>Outside only</p>")] {
+            let fake = FakeGraph::start();
+            let mut session = open(&fake);
+            // Written in Outlook.
+            fake.state().automatic_replies = json!({
+                "status": "disabled",
+                "externalAudience": "all",
+                "internalReplyMessage": inside,
+                "externalReplyMessage": outside,
+            });
+
+            let read = session.vacation().unwrap();
+            session
+                .set_vacation(&Vacation {
+                    enabled: true,
+                    ..read
+                })
+                .unwrap();
+
+            let state = fake.state();
+            assert_eq!(state.automatic_replies["status"], "alwaysEnabled");
+            assert_eq!(state.automatic_replies["internalReplyMessage"], inside);
+            assert_eq!(state.automatic_replies["externalReplyMessage"], outside);
+        }
     }
 
     #[test]

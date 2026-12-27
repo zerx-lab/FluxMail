@@ -17,7 +17,9 @@
 //! and a delta's filter cannot be changed. So a second, wider delta is then
 //! started and listed page by page beside the first, which it replaces once
 //! it has been listed. It reaches back over twice as many messages as are
-//! loaded, so that paging on does not start another one each time. Whatever
+//! loaded, so that paging on does not start another one each time. As it
+//! cannot say which messages are new, it only goes on when the first has told
+//! all there is. Whatever
 //! a delta says of a message beyond the history boundary is left out: that
 //! message comes with its page of history. A message moved into the folder
 //! that arrived before the boundary is thus not reported until then.
@@ -184,6 +186,9 @@ enum Extent<'a> {
 /// One page of a delta round.
 struct DeltaPage {
     messages: Vec<WireMessage>,
+    /// How many of the first of `messages` a wider delta lists again: the
+    /// folder held them before, so none of them arrived.
+    relisted: usize,
     /// Where the round goes on, or the next one starts.
     state: String,
     more: bool,
@@ -211,20 +216,30 @@ impl GraphSession {
 
         // The wider delta first: where both name a message, the page read
         // last is the one that counts.
-        let mut messages = Vec::new();
-        if let Some(wider) = checkpoint.wider.as_mut().filter(|wider| !wider.listed) {
+        let mut again = None;
+        if let Some(wider) = checkpoint.wider.as_ref().filter(|wider| !wider.listed) {
             let Some(page) = self.next_page(&wider.delta, limit)? else {
                 return self.first_sync(folder, limit, true);
             };
-            wider.delta = page.state;
-            wider.listed = !page.more;
-            messages = page.messages;
+            again = Some(page);
         }
         let Some(page) = self.next_page(&checkpoint.delta, limit)? else {
             return self.first_sync(folder, limit, true);
         };
-        messages.extend(page.messages);
         checkpoint.delta = page.state;
+        let mut messages = page.messages;
+        let mut relisted = 0;
+        // While the narrow delta has more to tell, the wider page may hold
+        // mail that it has yet to report as arrived. That page is read again
+        // once it is through.
+        if !page.more
+            && let Some((again, wider)) = again.zip(checkpoint.wider.as_mut())
+        {
+            wider.delta = again.state;
+            wider.listed = !again.more;
+            relisted = again.messages.len();
+            messages.splice(0..0, again.messages);
+        }
         // The narrow delta has now told all there was up to the end of the
         // wider one's listing, and is of no more use.
         if !page.more
@@ -235,6 +250,7 @@ impl GraphSession {
         }
         let page = DeltaPage {
             messages,
+            relisted,
             more: page.more || checkpoint.wider.is_some() || !checkpoint.covers_loaded(),
             state: checkpoint.encode()?,
         };
@@ -380,6 +396,7 @@ impl GraphSession {
         };
         Ok(DeltaPage {
             messages: page.value,
+            relisted: 0,
             state,
             more,
         })
@@ -399,31 +416,30 @@ impl GraphSession {
         let mut seen = HashSet::with_capacity(page.messages.len());
         let mut upserted = Vec::new();
         let mut removed = Vec::new();
-        for message in page.messages.into_iter().rev() {
+        let mut stayed = HashSet::new();
+        for (at, message) in page.messages.into_iter().enumerate().rev() {
             if !seen.insert(message.id.clone()) {
                 continue;
             }
             if message.is_removed() {
                 removed.push(message.id);
             } else {
+                // Graph names a message that came to the folder with all its
+                // properties, one that changed with those that did.
+                if at < page.relisted || message.is_partial() {
+                    stayed.insert(message.id.clone());
+                }
                 upserted.push(message);
             }
         }
         upserted.reverse();
         removed.reverse();
-        // Graph names a message that came to the folder with all its
-        // properties, one that changed with those that did.
-        let changed: HashSet<String> = upserted
-            .iter()
-            .filter(|message| message.is_partial())
-            .map(|message| message.id.clone())
-            .collect();
         self.complete(&mut upserted, &mut removed)?;
         upserted.retain(|message| history.is_none_or(|history| history.has_loaded(message)));
         Ok(Delta {
             arrived: upserted
                 .iter()
-                .filter(|message| !changed.contains(&message.id))
+                .filter(|message| !stayed.contains(&message.id))
                 .map(|message| message.id.clone())
                 .collect(),
             upserted: upserted

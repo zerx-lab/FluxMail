@@ -6,6 +6,8 @@
 //! blurs) is checked on the results; a search without text is an exact,
 //! newest-first `$filter`.
 
+use std::borrow::Cow;
+
 use fluxmail_engine::RemoteItem;
 use fluxmail_proto::SearchCriteria;
 
@@ -63,8 +65,10 @@ fn keywords(criteria: &SearchCriteria) -> Option<String> {
     Some(terms.join(" AND "))
 }
 
-/// A KQL term for `text`: several words must all occur. KQL's own syntax
-/// characters are not passed through.
+/// A KQL term for `text`: several words must all occur. KQL's own syntax is
+/// not passed through: its characters, a leading `-` or `+` (which would
+/// exclude or require a word) and its operators, which it reads in capitals
+/// only.
 fn term(text: &str) -> Option<String> {
     let cleaned: String = text
         .chars()
@@ -76,10 +80,18 @@ fn term(text: &str) -> Option<String> {
             }
         })
         .collect();
-    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let words: Vec<Cow<'_, str>> = cleaned
+        .split_whitespace()
+        .map(|word| word.trim_start_matches(['-', '+']))
+        .filter(|word| !word.is_empty())
+        .map(|word| match word {
+            "AND" | "OR" | "NOT" | "NEAR" | "ONEAR" => Cow::Owned(word.to_ascii_lowercase()),
+            _ => Cow::Borrowed(word),
+        })
+        .collect();
     match words.as_slice() {
         [] => None,
-        [word] => Some((*word).to_owned()),
+        [word] => Some(word.to_string()),
         words => Some(format!("({})", words.join(" "))),
     }
 }
@@ -198,6 +210,18 @@ mod tests {
             filter,
             "receivedDateTime ge 1900-01-01T00:00:00Z and isRead eq true"
         );
+    }
+
+    #[test]
+    fn words_kql_would_read_as_operators_are_searched_for() {
+        let Plan::Keywords(query) = plan(&SearchCriteria {
+            subject: Some("Do NOT -reply OR else".into()),
+            from: Some("NEAR".into()),
+            ..criteria()
+        }) else {
+            panic!("expected a $search");
+        };
+        assert_eq!(query, "from:near AND subject:(Do not reply or else)");
     }
 
     #[test]

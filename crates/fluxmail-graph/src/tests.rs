@@ -979,6 +979,74 @@ fn messages_paged_back_to_are_followed_from_then_on() {
 }
 
 #[test]
+fn what_a_wider_delta_lists_again_did_not_arrive() {
+    let fake = FakeGraph::start();
+    for n in 0..30 {
+        add(&fake, INBOX, &format!("p{n}"), T0 + n * 60);
+    }
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 3).unwrap();
+    let page = session.older(INBOX, &first.state, 5).unwrap();
+    let new = add(&fake, INBOX, "new", T0 + 3600);
+
+    let mut state = page.state.unwrap();
+    let (mut listed, mut arrived) = (0, Vec::new());
+    loop {
+        let round = session.changes(INBOX, Some(&state), 3).unwrap();
+        listed += round.upserted.len();
+        arrived.extend(round.arrived);
+        state = round.state;
+        if !round.more {
+            break;
+        }
+    }
+
+    assert!(listed > 1, "the wider delta lists the loaded messages");
+    assert_eq!(arrived, [new]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn new_mail_is_never_first_seen_in_what_a_wider_delta_lists_again() {
+    let fake = FakeGraph::start();
+    for n in 0..30 {
+        add(&fake, INBOX, &format!("p{n}"), T0 + n * 60);
+    }
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 3).unwrap();
+    let page = session.older(INBOX, &first.state, 5).unwrap();
+    // More than a page of it.
+    let mut new: Vec<String> = (0..60)
+        .map(|n| add(&fake, INBOX, &format!("new{n}"), T0 + 3600 + n * 60))
+        .collect();
+
+    let mut state = page.state.unwrap();
+    let (mut arrived, mut pages) = (Vec::new(), 0);
+    loop {
+        let round = session.changes(INBOX, Some(&state), 3).unwrap();
+        for item in round.upserted.iter().filter(|item| new.contains(&item.id)) {
+            assert!(
+                round.arrived.contains(&item.id) || arrived.contains(&item.id),
+                "{} was first listed without having arrived",
+                item.id
+            );
+        }
+        arrived.extend(round.arrived);
+        state = round.state;
+        pages += 1;
+        if !round.more {
+            break;
+        }
+    }
+
+    assert!(pages > 2, "the new mail takes several pages");
+    arrived.sort();
+    new.sort();
+    assert_eq!(arrived, new);
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_message_beyond_the_history_boundary_is_only_followed_by_id() {
     let fake = FakeGraph::start();
     let all: Vec<String> = (0..4)
@@ -2542,29 +2610,31 @@ fn an_upload_resumes_at_the_byte_the_server_holds_after_a_failed_range() {
 
 #[test]
 fn an_upload_sends_a_lost_range_again() {
-    let fake = FakeGraph::start();
-    let mut session = open(&fake);
-    let big = pattern(7_000_000);
-    let raw = with_attachments(&[("big.bin", &big)]);
-    fake.state().put_faults.push(PutFault {
-        status: 503,
-        kept: false,
-        retry_after: None,
-    });
+    for status in [503, 408] {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        let big = pattern(7_000_000);
+        let raw = with_attachments(&[("big.bin", &big)]);
+        fake.state().put_faults.push(PutFault {
+            status,
+            kept: false,
+            retry_after: None,
+        });
 
-    session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
+        session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
 
-    assert_eq!(
-        fake.state().uploads[0].puts,
-        [
-            (0, CHUNK),
-            (0, CHUNK),
-            (CHUNK, CHUNK),
-            (2 * CHUNK, 7_000_000 - 2 * CHUNK)
-        ]
-    );
-    assert_eq!(uploaded(&fake), [("big.bin".to_owned(), big)]);
-    assert_clean(&fake);
+        assert_eq!(
+            fake.state().uploads[0].puts,
+            [
+                (0, CHUNK),
+                (0, CHUNK),
+                (CHUNK, CHUNK),
+                (2 * CHUNK, 7_000_000 - 2 * CHUNK)
+            ]
+        );
+        assert_eq!(uploaded(&fake), [("big.bin".to_owned(), big)]);
+        assert_clean(&fake);
+    }
 }
 
 #[test]
@@ -2723,6 +2793,7 @@ fn a_draft_graph_refuses_to_send_is_removed_and_one_in_doubt_stays() {
         (429, RemoteErrorKind::RateLimited, false),
         (400, RemoteErrorKind::Protocol, false),
         (503, RemoteErrorKind::Unreachable, true),
+        (408, RemoteErrorKind::Unreachable, true),
         (0, RemoteErrorKind::Unreachable, true),
     ] {
         let fake = FakeGraph::start();
