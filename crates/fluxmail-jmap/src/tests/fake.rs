@@ -569,6 +569,9 @@ pub(super) struct Model {
     pub(super) identities: BTreeMap<String, Identity>,
     /// The principals `Principal/get` lists, as JMAP objects.
     pub(super) principals: Vec<Value>,
+    /// Somebody else shares this mailbox with this principal just before the
+    /// next `Mailbox/set`: the mailbox's name, the principal and its rights.
+    pub(super) share_before_set: Option<(String, String, Value)>,
     /// The account's contacts (RFC 9610).
     pub(super) contacts: contacts::Contacts,
     /// The properties of the account's one `VacationResponse`.
@@ -667,6 +670,7 @@ impl Model {
             bodies: HashMap::new(),
             identities: BTreeMap::new(),
             principals: Vec::new(),
+            share_before_set: None,
             contacts: contacts::Contacts::default(),
             vacation: Map::from_iter([
                 ("isEnabled".to_owned(), json!(false)),
@@ -1128,7 +1132,20 @@ impl Model {
     }
 
     fn mailbox_set(&mut self, args: &Value) -> Result<Value, Fault> {
+        if let Some((name, principal, rights)) = self.share_before_set.take() {
+            let id = self.mailbox(&name);
+            if let Some(mailbox) = self.mailboxes.get_mut(&id) {
+                mailbox.share_with.insert(principal, rights);
+                self.mailboxes_log.record(&id, Kind::Updated);
+            }
+        }
         let old = self.mailbox_state();
+        if args
+            .get("ifInState")
+            .is_some_and(|wanted| *wanted != old.as_str())
+        {
+            return Err(fault("stateMismatch", "the state moved"));
+        }
         let (mut created, mut updated, mut destroyed) = (Map::new(), Map::new(), Vec::new());
         let (mut not_created, mut not_updated, mut not_destroyed) =
             (Map::new(), Map::new(), Map::new());
@@ -1183,6 +1200,25 @@ impl Model {
                     not_updated.insert(id.clone(), json!({"type": "notFound"}));
                     continue;
                 };
+                // A patch cannot reach into a `null` (RFC 8620 §5.3).
+                if mailbox.share_with.is_empty()
+                    && patch
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .any(|(key, _)| key.starts_with("shareWith/"))
+                {
+                    not_updated.insert(id.clone(), json!({"type": "invalidPatch"}));
+                    continue;
+                }
+                if let Some(shared) = patch.get("shareWith") {
+                    mailbox.share_with = shared
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(principal, rights)| (principal.clone(), rights.clone()))
+                        .collect();
+                }
                 for (key, value) in patch.as_object().into_iter().flatten() {
                     let Some(principal) = key.strip_prefix("shareWith/") else {
                         continue;

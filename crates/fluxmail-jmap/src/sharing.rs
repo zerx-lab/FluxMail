@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, RemoteErrorKind};
 use fluxmail_proto::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -34,6 +34,10 @@ use crate::api::{
     Batch, GetResult, SetResult, nullable, pointer_escape, protocol, single, unsupported,
 };
 use crate::client::JmapSession;
+
+/// How many times a mailbox is read again when the mailboxes changed between
+/// the read and a write that would replace its whole `shareWith`.
+const ATTEMPTS: usize = 4;
 
 /// Groups of RFC 4314 letters and the JMAP rights each stands for, in the
 /// order a server lists letters (`lrswipkxtea`).
@@ -78,12 +82,18 @@ impl PrincipalDoc {
     }
 }
 
+/// Which JMAP rights of a mailbox somebody has, by name.
+type Rights = BTreeMap<String, bool>;
+
+/// A mailbox's `shareWith`: the rights of each principal, by id.
+type ShareWith = BTreeMap<String, Rights>;
+
 /// A mailbox as far as its sharing goes.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareDoc {
     #[serde(default, deserialize_with = "nullable")]
-    share_with: BTreeMap<String, BTreeMap<String, bool>>,
+    share_with: ShareWith,
 }
 
 /// The letters, in the server's order, of the rights in `rights`: a group
@@ -220,7 +230,7 @@ impl JmapSession {
     /// per principal that has any right.
     pub(crate) fn folder_acl(&mut self, folder: &str) -> Result<Vec<AclEntry>, RemoteError> {
         self.principals_account()?;
-        let shared = self.share_with(folder)?;
+        let (_, shared) = self.share_with(folder)?;
         Ok(shared
             .into_iter()
             .map(|(identifier, rights)| AclEntry {
@@ -263,15 +273,46 @@ impl JmapSession {
                 "a JMAP server has no entries that take rights away",
             ));
         }
-        let mut shared = self.share_with(folder)?;
         let path = format!("shareWith/{}", pointer_escape(identifier));
-        let Some(mut current) = shared.remove(identifier) else {
+        for _ in 0..ATTEMPTS {
+            let (state, mut shared) = self.share_with(folder)?;
+            let unshared = shared.is_empty();
+            if let Some(current) = shared.remove(identifier) {
+                return self.change_rights(folder, &path, current, rights);
+            }
             let granted = changes(&BTreeMap::new(), rights)?;
             if granted.is_empty() {
                 return Ok(());
             }
-            return self.update_sharing(folder, single(&path, share_rights(&granted)));
-        };
+            let granted = share_rights(&granted);
+            // A mailbox shared with nobody has a `null` `shareWith`, which a
+            // patch cannot reach into (RFC 8620 §5.3): it is set whole, and
+            // only in the state it was read in, so that what somebody else
+            // shared meanwhile is not wiped out.
+            let written = if unshared {
+                let whole = single("shareWith", single(identifier, granted));
+                self.update_sharing(folder, Some(&state), whole)?
+            } else {
+                self.update_sharing(folder, None, single(&path, granted))?
+            };
+            if written {
+                return Ok(());
+            }
+        }
+        Err(RemoteError::new(
+            RemoteErrorKind::Unreachable,
+            "the mailboxes kept changing while the folder was being shared",
+        ))
+    }
+
+    /// Changes the rights of somebody who has `current`, at `path`.
+    fn change_rights(
+        &mut self,
+        folder: &str,
+        path: &str,
+        mut current: Rights,
+        rights: &str,
+    ) -> Result<(), RemoteError> {
         let changed = changes(&current, rights)?;
         if changed.is_empty() && !rights.is_empty() {
             return Ok(());
@@ -282,7 +323,7 @@ impl JmapSession {
                 .map(|(right, granted)| ((*right).to_owned(), *granted)),
         );
         let patch = if rights.is_empty() || !current.values().any(|granted| *granted) {
-            single(&path, Value::Null)
+            single(path, Value::Null)
         } else {
             changed
                 .into_iter()
@@ -290,7 +331,7 @@ impl JmapSession {
                 .collect::<Map<_, _>>()
                 .into()
         };
-        self.update_sharing(folder, patch)
+        self.update_sharing(folder, None, patch).map(drop)
     }
 
     /// Stops sharing `folder` with `identifier`.
@@ -300,14 +341,19 @@ impl JmapSession {
         identifier: &str,
     ) -> Result<(), RemoteError> {
         self.principals_account()?;
+        // Somebody else may have stopped it already, and a mailbox shared
+        // with nobody has nothing a patch could reach into.
+        if !self.share_with(folder)?.1.contains_key(identifier) {
+            return Ok(());
+        }
         let path = format!("shareWith/{}", pointer_escape(identifier));
-        self.update_sharing(folder, single(&path, Value::Null))
+        self.update_sharing(folder, None, single(&path, Value::Null))
+            .map(drop)
     }
 
-    fn share_with(
-        &mut self,
-        folder: &str,
-    ) -> Result<BTreeMap<String, BTreeMap<String, bool>>, RemoteError> {
+    /// The `shareWith` of `folder`, and the state of the mailboxes it was
+    /// read in.
+    fn share_with(&mut self, folder: &str) -> Result<(String, ShareWith), RemoteError> {
         let account = self.account();
         let mut batch = Batch::new();
         batch.uses_sharing();
@@ -321,24 +367,35 @@ impl JmapSession {
         got.list
             .into_iter()
             .next()
-            .map(|doc| doc.share_with)
+            .map(|doc| (got.state, doc.share_with))
             .ok_or_else(|| protocol(format!("the server has no mailbox {folder}")))
     }
 
-    fn update_sharing(&mut self, folder: &str, patch: Value) -> Result<(), RemoteError> {
+    /// Applies `patch` to `folder`, with `state` only while the mailboxes are
+    /// in it: `false` when they have moved on, and nothing was written.
+    fn update_sharing(
+        &mut self,
+        folder: &str,
+        state: Option<&str>,
+        patch: Value,
+    ) -> Result<bool, RemoteError> {
         let account = self.account();
+        let mut args = single("update", single(folder, patch));
+        if let (Some(state), Value::Object(args)) = (state, &mut args) {
+            args.insert("ifInState".to_owned(), state.into());
+        }
         let mut batch = Batch::new();
         batch.uses_sharing();
-        let call = batch.call(
-            "Mailbox/set",
-            &account,
-            single("update", single(folder, patch)),
-        );
+        let call = batch.call("Mailbox/set", &account, args);
         let reply = self.run(&batch)?;
-        let set: SetResult = reply.require(&call)?;
+        let set: SetResult = match reply.get(&call) {
+            Ok(set) => set,
+            Err(error) if state.is_some() && error.is("stateMismatch") => return Ok(false),
+            Err(error) => return Err(error.into_remote("Mailbox/set")),
+        };
         match set.not_updated.get(folder) {
             Some(error) => Err(error.describe(&format!("cannot share folder {folder}"))),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 }

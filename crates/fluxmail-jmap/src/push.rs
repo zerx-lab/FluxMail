@@ -301,6 +301,10 @@ pub(crate) fn read_events(
                         data.push('\n');
                     }
                     data.push_str(value);
+                    // Lines are bounded one by one; so is what they add up to.
+                    if u64::try_from(data.len()).is_ok_and(|n| n > MAX_LINE) {
+                        break "an event is too long".to_owned();
+                    }
                 }
                 "id" if !value.contains('\0') => {
                     id.clear();
@@ -378,6 +382,13 @@ mod tests {
         let long = format!("data: {}", "x".repeat(2 * 1024 * 1024));
         let (frames, _) = frames(&long);
         assert_eq!(frames, [Frame::End("an event line is too long".into())]);
+    }
+
+    #[test]
+    fn an_endless_event_ends_the_stream() {
+        let line = format!("data: {}\n", "x".repeat(64 * 1024));
+        let (frames, _) = frames(&line.repeat(32));
+        assert_eq!(frames, [Frame::End("an event is too long".into())]);
     }
 
     #[test]
