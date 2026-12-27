@@ -9,6 +9,7 @@ publish.workspace = true
 # server, and is tested on its own with `cargo nt -p fluxmail-engine`.
 [dependencies]
 fluxmail-proto.workspace = true
+fluxmail-rtf.workspace = true
 ammonia.workspace = true
 async-channel.workspace = true
 base64.workspace = true

@@ -215,6 +215,21 @@ pub(crate) fn sniff_magic_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"7z\xBC\xAF\x27\x1C") {
         return Some("application/x-7z-compressed");
     }
+    if bytes.starts_with(b"BZh") && bytes.get(4..10) == Some(b"1AY&SY") {
+        return Some("application/x-bzip2");
+    }
+    if bytes.starts_with(b"\xFD7zXZ\0") {
+        return Some("application/x-xz");
+    }
+    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Some("application/zstd");
+    }
+    if bytes.starts_with(b"8BPS\0\x01") {
+        return Some("image/vnd.adobe.photoshop");
+    }
+    if bytes.starts_with(b"qoif") {
+        return Some("image/qoi");
+    }
     if bytes.starts_with(b"Rar!\x1A\x07") {
         return Some("application/vnd.rar");
     }

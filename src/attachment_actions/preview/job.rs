@@ -15,9 +15,9 @@ use nsh_core::prelude::{IntoElement, SharedString, spawn, view};
 use super::super::{AttachmentActions, AttachmentData, history_source, record_use};
 use super::{AttachmentPreviewState, PreviewRequest};
 use crate::attachment_preview::{
-    ArchiveFormat, AttachmentFormat, FetchStrategy, ParsedPreview, PreviewLabels, classify_format,
-    extract_archive_entry, parse_attachment_preview, parse_zip_central_directory_from_tail,
-    plan_fetch_strategy,
+    FetchStrategy, ParsedPreview, PreviewLabels, archive_kind, extract_archive_entry,
+    parse_attachment_preview, parse_zip_central_directory_from_tail, plan_fetch_strategy,
+    shows_from_prefix,
 };
 use crate::attachment_security::{
     PolicyDecision, evaluate_action, finding_text, inspect_attachment_metadata,
@@ -48,7 +48,9 @@ pub(super) fn open_preview(
     };
     actions.cancel_preview_task();
     let seq = next_preview_request();
-    let strategy = plan_fetch_strategy(&attachment, request == PreviewRequest::Full);
+    // A draft's files are here already, and only come whole.
+    let whole = request == PreviewRequest::Full || actions.draft.is_some();
+    let strategy = plan_fetch_strategy(&attachment, whole);
     let metadata_only =
         strategy == FetchStrategy::MetadataOnly && !matches!(request, PreviewRequest::Entry(_));
     let stage = if metadata_only {
@@ -123,7 +125,7 @@ impl PreviewJob {
 
     async fn load(
         self,
-        attachment: Attachment,
+        mut attachment: Attachment,
         strategy: FetchStrategy,
         request: PreviewRequest,
     ) -> Result<(), Message> {
@@ -152,7 +154,12 @@ impl PreviewJob {
                     )
                     .await?;
                 partial = u64::try_from(bytes.len()).unwrap_or(0) < attachment.size;
-                Arc::new(bytes)
+                if partial && !shows_from_prefix(&attachment, &bytes) {
+                    partial = false;
+                    actions.full(message, attachment.part.clone()).await?
+                } else {
+                    Arc::new(bytes)
+                }
             }
             (_, FetchStrategy::ZipTailRange(window))
                 if !matches!(request, PreviewRequest::Entry(_)) =>
@@ -177,6 +184,17 @@ impl PreviewJob {
             }
             _ => actions.full(message, attachment.part.clone()).await?,
         };
+        if actions.draft.is_some() {
+            // A quoted file has no known size until it is read.
+            attachment.size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            self.update(|state| {
+                let mut files = state.attachments.to_vec();
+                if let Some(file) = files.get_mut(state.index) {
+                    file.size = attachment.size;
+                }
+                state.attachments = files.into();
+            });
+        }
         let mut data = AttachmentData {
             source: history_source(message, actions.generation, &attachment),
             attachment,
@@ -269,7 +287,9 @@ impl PreviewJob {
                 record_use(self.actions.store, source);
             }
             state.security = report;
-            state.can_load_full = is_partial;
+            // More of a file that shows nothing would not show either.
+            state.can_load_full =
+                is_partial && !matches!(parsed, ParsedPreview::Unsupported { .. });
             state.stage = Rc::new(PreviewStage::Parsed(Box::new(parsed)));
         });
     }
@@ -362,21 +382,17 @@ async fn extract_entry(
     entry_path: String,
 ) -> Result<AttachmentData, Message> {
     let parent = data.attachment;
-    let archive_kind = match classify_format(&parent, None) {
-        AttachmentFormat::Archive { kind } => kind,
-        _ => ArchiveFormat::Zip,
-    };
+    let kind = archive_kind(&parent, &data.bytes);
     let entry_name = entry_path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
         .to_owned();
     let part = PartId(format!("{}!{entry_path}", parent.part.0));
-    let entry_bytes =
-        blocking(move || extract_archive_entry(&data.bytes, archive_kind, &entry_path))
-            .await
-            .map_err(|e| Message::Internal(e.to_string()))?
-            .map_err(Message::Unavailable)?;
+    let entry_bytes = blocking(move || extract_archive_entry(&data.bytes, kind, &entry_path))
+        .await
+        .map_err(|e| Message::Internal(e.to_string()))?
+        .map_err(Message::Unavailable)?;
     Ok(AttachmentData {
         source: None,
         attachment: Attachment {

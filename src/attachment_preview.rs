@@ -1,6 +1,10 @@
 //! Multi-format attachment preview parser, on-demand fetch planner, charset
 //! decoder, image dimension guard, and `${cacheDir}/preview` LRU cache.
 
+mod archives;
+mod images;
+mod office;
+
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -10,12 +14,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fluxmail_proto::{Attachment, AttachmentLocation};
+use fluxmail_proto::{Attachment, AttachmentLocation, AttachmentThreatKind};
 
+use self::archives::Codec;
 use crate::{
     attachment_security::{
-        MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, is_traversal_path, sanitize_svg, sha256_hex,
-        sniff_magic_mime,
+        MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, inspect_attachment_metadata,
+        is_traversal_path, sanitize_svg, sha256_hex, sniff_magic_mime,
     },
     mail_security::{clean_invisible_text, format_file_size, sanitize_filename},
 };
@@ -40,24 +45,43 @@ const MAX_TREE_NODES: usize = 1_500;
 /// High-level format bucket driving both fetch strategy and viewer selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttachmentFormat {
-    Image { mime: String },
+    Image {
+        mime: String,
+    },
     Svg,
     Markdown,
-    Code { language: String },
+    Code {
+        language: String,
+    },
     Json,
     Xml,
     Diff,
-    Csv { delimiter: u8 },
+    Csv {
+        delimiter: u8,
+    },
     Spreadsheet,
     Document,
     Presentation,
+    /// The binary formats Office wrote until 2007.
+    LegacySpreadsheet,
+    LegacyDocument,
+    LegacyPresentation,
+    Rtf,
+    Iwork,
+    OutlookMessage,
     Epub,
     Ofd,
-    Archive { kind: ArchiveFormat },
+    Archive {
+        kind: ArchiveFormat,
+    },
     Pdf,
     Html,
-    Video { mime: String },
-    Audio { mime: String },
+    Video {
+        mime: String,
+    },
+    Audio {
+        mime: String,
+    },
     Email,
     Calendar,
     Contact,
@@ -67,9 +91,11 @@ pub(crate) enum AttachmentFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArchiveFormat {
     Zip,
-    Tar,
-    TarGz,
-    Gzip,
+    Tar(Option<Codec>),
+    /// One compressed file.
+    Packed(Codec),
+    SevenZip,
+    Rar,
 }
 
 /// The words the parser adds to a file's own content. It runs off the UI
@@ -309,14 +335,24 @@ pub(crate) fn classify_format(
     if ext.as_deref() == Some("ofd") || effective_mime == "application/ofd" {
         return AttachmentFormat::Ofd;
     }
-    if effective_mime == "image/svg+xml" || ext.as_deref() == Some("svg") {
+    if effective_mime == "image/svg+xml" || matches!(ext.as_deref(), Some("svg" | "svgz")) {
         return AttachmentFormat::Svg;
     }
     if effective_mime == "application/pdf" || ext.as_deref() == Some("pdf") {
         return AttachmentFormat::Pdf;
     }
-    if effective_mime == "message/rfc822" || ext.as_deref() == Some("eml") {
+    // A saved web page is a MIME message as well.
+    if matches!(
+        effective_mime,
+        "message/rfc822" | "multipart/related" | "application/x-mimearchive"
+    ) || matches!(ext.as_deref(), Some("eml" | "mht" | "mhtml"))
+    {
         return AttachmentFormat::Email;
+    }
+    if effective_mime == "application/vnd.ms-outlook"
+        || matches!(ext.as_deref(), Some("msg" | "oft"))
+    {
+        return AttachmentFormat::OutlookMessage;
     }
     if matches!(effective_mime, "text/calendar" | "application/ics")
         || ext.as_deref() == Some("ics")
@@ -345,63 +381,69 @@ pub(crate) fn classify_format(
     if matches!(ext.as_deref(), Some("tsv")) || effective_mime == "text/tab-separated-values" {
         return AttachmentFormat::Csv { delimiter: b'\t' };
     }
-    if matches!(ext.as_deref(), Some("xlsx" | "xlsm" | "ods"))
-        || matches!(
-            effective_mime,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                | "application/vnd.ms-excel.sheet.macroenabled.12"
-                | "application/vnd.oasis.opendocument.spreadsheet"
-        )
-    {
+    if matches!(
+        ext.as_deref(),
+        Some("xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb" | "ods" | "ots")
+    ) || matches!(
+        effective_mime,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.ms-excel.sheet.macroenabled.12"
+            | "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+    ) {
         return AttachmentFormat::Spreadsheet;
     }
-    if matches!(ext.as_deref(), Some("docx" | "docm" | "odt"))
-        || matches!(
-            effective_mime,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                | "application/vnd.ms-word.document.macroenabled.12"
-                | "application/vnd.oasis.opendocument.text"
-        )
-    {
+    if matches!(
+        ext.as_deref(),
+        Some("docx" | "docm" | "dotx" | "dotm" | "odt" | "ott")
+    ) || matches!(
+        effective_mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.ms-word.document.macroenabled.12"
+            | "application/vnd.oasis.opendocument.text"
+    ) {
         return AttachmentFormat::Document;
     }
-    if matches!(ext.as_deref(), Some("pptx" | "pptm"))
+    if matches!(
+        ext.as_deref(),
+        Some("pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "odp" | "otp")
+    ) || matches!(
+        effective_mime,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+            | "application/vnd.ms-powerpoint.presentation.macroenabled.12"
+            | "application/vnd.oasis.opendocument.presentation"
+    ) {
+        return AttachmentFormat::Presentation;
+    }
+    if ext.as_deref() == Some("rtf") || matches!(effective_mime, "application/rtf" | "text/rtf") {
+        return AttachmentFormat::Rtf;
+    }
+    if matches!(ext.as_deref(), Some("pages" | "numbers" | "key"))
         || matches!(
             effective_mime,
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                | "application/vnd.ms-powerpoint.presentation.macroenabled.12"
+            "application/vnd.apple.pages"
+                | "application/vnd.apple.numbers"
+                | "application/vnd.apple.keynote"
         )
     {
-        return AttachmentFormat::Presentation;
+        return AttachmentFormat::Iwork;
+    }
+    // `wps`, `et` and `dps` are WPS Office's names for the same formats.
+    if matches!(ext.as_deref(), Some("doc" | "dot" | "wps")) {
+        return AttachmentFormat::LegacyDocument;
+    }
+    if matches!(ext.as_deref(), Some("xls" | "xlt" | "et")) {
+        return AttachmentFormat::LegacySpreadsheet;
+    }
+    if matches!(ext.as_deref(), Some("ppt" | "pps" | "pot" | "dps")) {
+        return AttachmentFormat::LegacyPresentation;
     }
     if ext.as_deref() == Some("epub") || effective_mime == "application/epub+zip" {
         return AttachmentFormat::Epub;
     }
-    if safe.name.to_ascii_lowercase().ends_with(".tar.gz") || matches!(ext.as_deref(), Some("tgz"))
-    {
-        return AttachmentFormat::Archive {
-            kind: ArchiveFormat::TarGz,
-        };
-    }
-    if ext.as_deref() == Some("tar") || effective_mime == "application/x-tar" {
-        return AttachmentFormat::Archive {
-            kind: ArchiveFormat::Tar,
-        };
-    }
-    if ext.as_deref() == Some("gz") || effective_mime == "application/gzip" {
-        return AttachmentFormat::Archive {
-            kind: ArchiveFormat::Gzip,
-        };
-    }
-    if ext.as_deref() == Some("zip")
-        || matches!(
-            effective_mime,
-            "application/zip" | "application/x-zip-compressed"
-        )
-    {
-        return AttachmentFormat::Archive {
-            kind: ArchiveFormat::Zip,
-        };
+    if let Some(kind) = archive_format(&safe.name, ext.as_deref(), effective_mime) {
+        return AttachmentFormat::Archive { kind };
     }
     if is_raster_image(effective_mime, ext.as_deref()) {
         // Any other type is the sender's own text, which would become part
@@ -429,20 +471,34 @@ pub(crate) fn classify_format(
         };
         return AttachmentFormat::Audio { mime };
     }
-    if ext.as_deref() == Some("json")
-        || matches!(
-            effective_mime,
-            "application/json" | "text/json" | "application/ld+json"
-        )
-    {
+    if matches!(
+        ext.as_deref(),
+        Some("json" | "geojson" | "ipynb" | "webmanifest" | "har")
+    ) || matches!(
+        effective_mime,
+        "application/json" | "text/json" | "application/ld+json"
+    ) {
         return AttachmentFormat::Json;
     }
-    if ext.as_deref() == Some("xml")
-        || matches!(
-            effective_mime,
-            "application/xml" | "text/xml" | "application/rss+xml" | "application/atom+xml"
+    if matches!(
+        ext.as_deref(),
+        Some(
+            "xml"
+                | "xsd"
+                | "xsl"
+                | "xslt"
+                | "rss"
+                | "atom"
+                | "kml"
+                | "gpx"
+                | "plist"
+                | "xaml"
+                | "wsdl"
         )
-    {
+    ) || matches!(
+        effective_mime,
+        "application/xml" | "text/xml" | "application/rss+xml" | "application/atom+xml"
+    ) {
         return AttachmentFormat::Xml;
     }
     if let Some(lang) = code_language_for(ext.as_deref(), effective_mime) {
@@ -455,20 +511,169 @@ pub(crate) fn classify_format(
             language: "plaintext".to_owned(),
         };
     }
-    AttachmentFormat::Unsupported
+    match effective_mime {
+        "application/msword" => return AttachmentFormat::LegacyDocument,
+        "application/vnd.ms-excel" => return AttachmentFormat::LegacySpreadsheet,
+        "application/vnd.ms-powerpoint" => return AttachmentFormat::LegacyPresentation,
+        _ => {}
+    }
+    // Neither the name nor the declared type is known: go by the content.
+    match sniffed_mime {
+        Some(magic) if magic != effective_mime => classify_format(
+            &Attachment {
+                name: None,
+                mime_type: magic.to_owned(),
+                ..attachment.clone()
+            },
+            Some(magic),
+        ),
+        _ => AttachmentFormat::Unsupported,
+    }
+}
+
+fn archive_format(name: &str, ext: Option<&str>, mime: &str) -> Option<ArchiveFormat> {
+    let name = name.to_ascii_lowercase();
+    let codec = match ext {
+        Some("gz") => Some(Codec::Gzip),
+        Some("bz2") => Some(Codec::Bzip2),
+        Some("xz") => Some(Codec::Xz),
+        Some("zst") => Some(Codec::Zstd),
+        _ => None,
+    };
+    if let Some(codec) = codec {
+        let inner = name.rsplit_once('.').map_or("", |(inner, _)| inner);
+        return Some(if inner.ends_with(".tar") {
+            ArchiveFormat::Tar(Some(codec))
+        } else {
+            ArchiveFormat::Packed(codec)
+        });
+    }
+    Some(match (ext, mime) {
+        (Some("tgz"), _) => ArchiveFormat::Tar(Some(Codec::Gzip)),
+        (Some("tbz" | "tbz2"), _) => ArchiveFormat::Tar(Some(Codec::Bzip2)),
+        (Some("txz"), _) => ArchiveFormat::Tar(Some(Codec::Xz)),
+        (Some("tzst"), _) => ArchiveFormat::Tar(Some(Codec::Zstd)),
+        (Some("tar"), _) | (_, "application/x-tar") => ArchiveFormat::Tar(None),
+        (Some("7z"), _) | (_, "application/x-7z-compressed") => ArchiveFormat::SevenZip,
+        (Some("rar"), _)
+        | (_, "application/vnd.rar" | "application/x-rar-compressed" | "application/x-rar") => {
+            ArchiveFormat::Rar
+        }
+        (Some("zip"), _) | (_, "application/zip" | "application/x-zip-compressed") => {
+            ArchiveFormat::Zip
+        }
+        (_, "application/gzip" | "application/x-gzip") => ArchiveFormat::Packed(Codec::Gzip),
+        (_, "application/x-bzip2") => ArchiveFormat::Packed(Codec::Bzip2),
+        (_, "application/x-xz") => ArchiveFormat::Packed(Codec::Xz),
+        (_, "application/zstd") => ArchiveFormat::Packed(Codec::Zstd),
+        _ => return None,
+    })
+}
+
+/// What `bytes` are, given what the name and type say. Reports and old
+/// programs name HTML, RTF or tab-separated text after an Office format, and a
+/// file of an unknown type may still be text.
+fn detect_format(attachment: &Attachment, bytes: &[u8]) -> AttachmentFormat {
+    use AttachmentFormat as Format;
+
+    let sniffed = sniff_magic_mime(bytes);
+    let named = classify_format(attachment, sniffed);
+    let office = matches!(
+        named,
+        Format::LegacyDocument
+            | Format::LegacySpreadsheet
+            | Format::LegacyPresentation
+            | Format::OutlookMessage
+            | Format::Rtf
+            | Format::Iwork
+    );
+    let modern = matches!(
+        named,
+        Format::Document | Format::Spreadsheet | Format::Presentation
+    );
+    match (sniffed, &named) {
+        (Some("application/x-ole-storage"), _)
+            if office || modern || named == Format::Unsupported =>
+        {
+            office::compound_format(bytes)
+        }
+        (Some("application/rtf"), _) if office || modern => Format::Rtf,
+        (Some("application/pdf"), _) if office => Format::Pdf,
+        (Some("text/html"), _) if office => Format::Html,
+        (Some("application/zip"), Format::LegacyDocument) => Format::Document,
+        (Some("application/zip"), Format::LegacySpreadsheet) => Format::Spreadsheet,
+        (Some("application/zip"), Format::LegacyPresentation) => Format::Presentation,
+        (Some("application/zip"), _) => named,
+        (None, _) if (office || named == Format::Unsupported) && !bytes.is_empty() => {
+            text_format(bytes, &named)
+        }
+        _ if office => Format::Unsupported,
+        _ => named,
+    }
+}
+
+/// How to show a file without a signature that is not what its name says.
+fn text_format(bytes: &[u8], named: &AttachmentFormat) -> AttachmentFormat {
+    if looks_binary(bytes) {
+        return AttachmentFormat::Unsupported;
+    }
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = text.trim_ascii_start();
+    if text
+        .get(..13)
+        .is_some_and(|start| start.eq_ignore_ascii_case(b"MIME-Version:"))
+    {
+        return AttachmentFormat::Email;
+    }
+    if text.starts_with(b"<?xml") {
+        return AttachmentFormat::Xml;
+    }
+    if *named == AttachmentFormat::LegacySpreadsheet {
+        let first = text.split(|byte| *byte == b'\n').next().unwrap_or_default();
+        let delimiter = if first.contains(&b'\t') { b'\t' } else { b',' };
+        return AttachmentFormat::Csv { delimiter };
+    }
+    AttachmentFormat::Code {
+        language: "plaintext".to_owned(),
+    }
+}
+
+/// Whether `prefix`, the start of a file, is all its preview needs. Only then
+/// may the rest stay on the server.
+pub(crate) fn shows_from_prefix(attachment: &Attachment, prefix: &[u8]) -> bool {
+    // What a compound file holds is only known from all of it.
+    sniff_magic_mime(prefix) != Some("application/x-ole-storage")
+        && matches!(
+            detect_format(attachment, prefix),
+            AttachmentFormat::Markdown
+                | AttachmentFormat::Code { .. }
+                | AttachmentFormat::Diff
+                | AttachmentFormat::Csv { .. }
+                | AttachmentFormat::Json
+                | AttachmentFormat::Xml
+                | AttachmentFormat::Unsupported
+        )
 }
 
 /// Chooses the minimal fetch strategy for previewing `attachment`.
 pub(crate) fn plan_fetch_strategy(attachment: &Attachment, force_full: bool) -> FetchStrategy {
     let format = classify_format(attachment, None);
-    if matches!(format, AttachmentFormat::Unsupported) {
+    // A program has nothing to show. The start of any other unknown file
+    // tells whether it has.
+    if format == AttachmentFormat::Unsupported
+        && inspect_attachment_metadata(attachment)
+            .findings
+            .iter()
+            .any(|finding| finding.kind == AttachmentThreatKind::ExecutableOrScript)
+    {
         return FetchStrategy::MetadataOnly;
     }
     if force_full {
         return FetchStrategy::Full;
     }
     match format {
-        AttachmentFormat::Markdown
+        AttachmentFormat::Unsupported
+        | AttachmentFormat::Markdown
         | AttachmentFormat::Code { .. }
         | AttachmentFormat::Diff
         | AttachmentFormat::Csv { .. }
@@ -496,6 +701,16 @@ pub(crate) fn plan_fetch_strategy(attachment: &Attachment, force_full: bool) -> 
 }
 
 fn svg_preview(bytes: &[u8], is_partial: bool) -> Result<ParsedPreview, String> {
+    let mut unpacked = Vec::new();
+    let bytes = if bytes.starts_with(&[0x1F, 0x8B]) {
+        archives::unpack(bytes, Codec::Gzip)?
+            .take(MAX_ARCHIVE_ENTRY_BYTES)
+            .read_to_end(&mut unpacked)
+            .map_err(|e| e.to_string())?;
+        &unpacked
+    } else {
+        bytes
+    };
     let (markup, _) = decode_text_bytes(bytes, is_partial);
     Ok(ParsedPreview::Svg {
         sanitized_markup: sanitize_svg(&markup)?,
@@ -507,6 +722,53 @@ fn svg_preview(bytes: &[u8], is_partial: bool) -> Result<ParsedPreview, String> 
 fn may_be_svg(bytes: &[u8]) -> bool {
     let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     bytes.starts_with(&[0x1F, 0x8B]) || text.trim_ascii_start().starts_with(b"<")
+}
+
+/// An image as a file of the preview cache, or in memory without one.
+fn image_preview(
+    bytes: &[u8],
+    mime: String,
+    ext: &str,
+    dimensions: Option<(u32, u32)>,
+    cache_root: Option<&Path>,
+) -> ParsedPreview {
+    if let Some(root) = cache_root
+        && let Ok(path) = write_preview_cache_file(root, bytes, ext)
+    {
+        return ParsedPreview::ImageFile {
+            uri: path_to_file_uri(&path),
+            mime,
+            dimensions,
+        };
+    }
+    ParsedPreview::ImageInline {
+        bytes: bytes.to_vec(),
+        mime,
+        dimensions,
+    }
+}
+
+fn pdf_preview(bytes: Vec<u8>) -> ParsedPreview {
+    let summary = parse_pdf_summary(&bytes);
+    ParsedPreview::Pdf { bytes, summary }
+}
+
+/// HTML that runs nothing and loads nothing but what a person follows.
+fn clean_html(html: &str) -> String {
+    ammonia::Builder::default()
+        .url_schemes(std::collections::HashSet::from(["https", "mailto"]))
+        .clean(html)
+        .to_string()
+}
+
+fn has_zip_entry(bytes: &[u8], name: &str) -> bool {
+    zip::ZipArchive::new(Cursor::new(bytes))
+        .is_ok_and(|archive| archive.index_for_name(name).is_some())
+}
+
+/// OpenDocument files keep their content in one place, whatever their kind.
+fn is_open_document(bytes: &[u8]) -> bool {
+    has_zip_entry(bytes, "content.xml")
 }
 
 /// Checks image headers to reject pixel-flood bombs before UI rendering.
@@ -763,8 +1025,7 @@ pub(crate) fn parse_attachment_preview(
     cache_root: Option<&Path>,
     labels: &PreviewLabels,
 ) -> Result<ParsedPreview, String> {
-    let sniffed = sniff_magic_mime(bytes);
-    let format = classify_format(attachment, sniffed);
+    let format = detect_format(attachment, bytes);
     let safe = sanitize_filename(attachment.name.as_deref(), "attachment");
     let ext = extension_of(&safe.name).unwrap_or_default();
     let truncated_note =
@@ -773,21 +1034,13 @@ pub(crate) fn parse_attachment_preview(
     match format {
         AttachmentFormat::Image { .. } if may_be_svg(bytes) => svg_preview(bytes, is_partial),
         AttachmentFormat::Image { mime } => {
-            let dimensions = check_image_dimensions(bytes)?;
-            if let Some(root) = cache_root
-                && let Ok(path) = write_preview_cache_file(root, bytes, &ext)
-            {
-                return Ok(ParsedPreview::ImageFile {
-                    uri: path_to_file_uri(&path),
-                    mime,
-                    dimensions,
-                });
+            if let Some(convert) = images::conversion(&mime) {
+                let (png, size) = images::to_png(bytes, convert)?;
+                let mime = "image/png".to_owned();
+                return Ok(image_preview(&png, mime, "png", Some(size), cache_root));
             }
-            Ok(ParsedPreview::ImageInline {
-                bytes: bytes.to_vec(),
-                mime,
-                dimensions,
-            })
+            let dimensions = check_image_dimensions(bytes)?;
+            Ok(image_preview(bytes, mime, &ext, dimensions, cache_root))
         }
         AttachmentFormat::Svg => svg_preview(bytes, is_partial),
         AttachmentFormat::Markdown => {
@@ -887,9 +1140,13 @@ pub(crate) fn parse_attachment_preview(
                 truncated: truncated_note,
             })
         }
-        AttachmentFormat::Spreadsheet => {
-            let sheets = if ext == "ods" {
+        AttachmentFormat::Spreadsheet | AttachmentFormat::LegacySpreadsheet => {
+            let sheets = if format == AttachmentFormat::LegacySpreadsheet {
+                office::excel_sheets(bytes)?
+            } else if is_open_document(bytes) {
                 parse_ods_sheets(bytes, labels)?
+            } else if has_zip_entry(bytes, "xl/workbook.bin") {
+                office::binary_sheets(bytes)?
             } else {
                 parse_xlsx_sheets(bytes, labels)?
             };
@@ -901,8 +1158,10 @@ pub(crate) fn parse_attachment_preview(
                 truncated: None,
             })
         }
-        AttachmentFormat::Document => {
-            let md = if ext == "odt" {
+        AttachmentFormat::Document | AttachmentFormat::LegacyDocument => {
+            let md = if format == AttachmentFormat::LegacyDocument {
+                office::word_markdown(bytes, labels)?
+            } else if is_open_document(bytes) {
                 parse_odt_markdown(bytes)?
             } else {
                 parse_docx_markdown(bytes, labels)?
@@ -913,14 +1172,31 @@ pub(crate) fn parse_attachment_preview(
                 note: None,
             })
         }
-        AttachmentFormat::Presentation => {
-            let md = parse_pptx_markdown(bytes, labels)?;
+        AttachmentFormat::Presentation | AttachmentFormat::LegacyPresentation => {
+            let md = if format == AttachmentFormat::LegacyPresentation {
+                office::powerpoint_markdown(bytes, labels)?
+            } else if is_open_document(bytes) {
+                office::open_document_slides(bytes, labels)?
+            } else {
+                parse_pptx_markdown(bytes, labels)?
+            };
             Ok(ParsedPreview::RichDocument {
                 title: Some(safe.name),
                 markdown: md,
                 note: Some(labels.slides_note.clone()),
             })
         }
+        AttachmentFormat::Rtf => Ok(office::rtf_preview(bytes, safe.name, labels)),
+        AttachmentFormat::Iwork => match office::iwork_likeness(bytes) {
+            Some(office::Likeness::Pdf(pdf)) => Ok(pdf_preview(pdf)),
+            Some(office::Likeness::Jpeg(jpeg)) => {
+                let dimensions = check_image_dimensions(&jpeg)?;
+                let mime = "image/jpeg".to_owned();
+                Ok(image_preview(&jpeg, mime, "jpg", dimensions, cache_root))
+            }
+            None => parse_archive_listing(bytes, ArchiveFormat::Zip, &safe.name),
+        },
+        AttachmentFormat::OutlookMessage => office::outlook_message(bytes),
         AttachmentFormat::Epub => {
             let (title, md) = parse_epub_markdown(bytes, labels)?;
             Ok(ParsedPreview::RichDocument {
@@ -930,22 +1206,12 @@ pub(crate) fn parse_attachment_preview(
             })
         }
         AttachmentFormat::Ofd => parse_ofd_preview(bytes, &safe.name, labels),
-        AttachmentFormat::Archive { kind } => parse_archive_listing(bytes, kind),
-        AttachmentFormat::Pdf => {
-            let summary = parse_pdf_summary(bytes);
-            Ok(ParsedPreview::Pdf {
-                bytes: bytes.to_vec(),
-                summary,
-            })
-        }
+        AttachmentFormat::Archive { kind } => parse_archive_listing(bytes, kind, &safe.name),
+        AttachmentFormat::Pdf => Ok(pdf_preview(bytes.to_vec())),
         AttachmentFormat::Html => {
             let (raw, _) = decode_text_bytes(bytes, is_partial);
-            let safe_html = ammonia::Builder::default()
-                .url_schemes(std::collections::HashSet::from(["https", "mailto"]))
-                .clean(&raw)
-                .to_string();
             Ok(ParsedPreview::Html {
-                sanitized_html: safe_html,
+                sanitized_html: clean_html(&raw),
             })
         }
         AttachmentFormat::Video { mime } => {
@@ -1174,8 +1440,26 @@ fn has_common_chinese(mut raw: &[u8]) -> bool {
     false
 }
 
-/// Safely extracts one entry from a ZIP, TAR, or TAR.GZ archive for recursive
-/// in-app preview, enforcing path-traversal and size caps.
+/// How to open the archive in `bytes`.
+pub(crate) fn archive_kind(attachment: &Attachment, bytes: &[u8]) -> ArchiveFormat {
+    match detect_format(attachment, bytes) {
+        AttachmentFormat::Archive { kind } => kind,
+        _ => ArchiveFormat::Zip,
+    }
+}
+
+fn tar_archive(
+    bytes: &[u8],
+    codec: Option<Codec>,
+) -> Result<tar::Archive<Box<dyn Read + '_>>, String> {
+    Ok(tar::Archive::new(match codec {
+        Some(codec) => archives::unpack(bytes, codec)?,
+        None => Box::new(bytes),
+    }))
+}
+
+/// Safely extracts one entry from an archive for recursive in-app preview,
+/// enforcing path-traversal and size caps.
 pub(crate) fn extract_archive_entry(
     archive_bytes: &[u8],
     kind: ArchiveFormat,
@@ -1209,13 +1493,10 @@ pub(crate) fn extract_archive_entry(
             }
             Ok(out)
         }
-        ArchiveFormat::Tar | ArchiveFormat::TarGz => {
-            let reader: Box<dyn Read> = if kind == ArchiveFormat::TarGz {
-                Box::new(flate2::read::GzDecoder::new(Cursor::new(archive_bytes)))
-            } else {
-                Box::new(Cursor::new(archive_bytes))
-            };
-            let mut archive = tar::Archive::new(reader);
+        ArchiveFormat::SevenZip => archives::extract_seven_zip(archive_bytes, entry_path),
+        ArchiveFormat::Rar => archives::extract_rar(archive_bytes, entry_path),
+        ArchiveFormat::Tar(codec) => {
+            let mut archive = tar_archive(archive_bytes, codec)?;
             let entries = archive.entries().map_err(|e| e.to_string())?;
             for entry in entries {
                 let entry = entry.map_err(|e| e.to_string())?;
@@ -1240,23 +1521,26 @@ pub(crate) fn extract_archive_entry(
             }
             Err("Archive entry not found.".to_owned())
         }
-        ArchiveFormat::Gzip => {
-            let mut decoder = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
+        ArchiveFormat::Packed(codec) => {
             let mut out = Vec::new();
-            decoder
-                .by_ref()
+            archives::unpack(archive_bytes, codec)?
                 .take(MAX_ARCHIVE_ENTRY_BYTES.saturating_add(1))
                 .read_to_end(&mut out)
                 .map_err(|e| e.to_string())?;
             if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_ENTRY_BYTES {
-                return Err("Decompressed gzip stream exceeds safety limit.".to_owned());
+                return Err("Decompressed stream exceeds safety limit.".to_owned());
             }
             Ok(out)
         }
     }
 }
 
-fn parse_archive_listing(bytes: &[u8], kind: ArchiveFormat) -> Result<ParsedPreview, String> {
+/// The entries of the archive called `archive_name`.
+fn parse_archive_listing(
+    bytes: &[u8],
+    kind: ArchiveFormat,
+    archive_name: &str,
+) -> Result<ParsedPreview, String> {
     let mut entries = Vec::new();
     let mut truncated = false;
     match kind {
@@ -1284,13 +1568,10 @@ fn parse_archive_listing(bytes: &[u8], kind: ArchiveFormat) -> Result<ParsedPrev
                 });
             }
         }
-        ArchiveFormat::Tar | ArchiveFormat::TarGz => {
-            let reader: Box<dyn Read> = if kind == ArchiveFormat::TarGz {
-                Box::new(flate2::read::GzDecoder::new(Cursor::new(bytes)))
-            } else {
-                Box::new(Cursor::new(bytes))
-            };
-            let mut archive = tar::Archive::new(reader);
+        ArchiveFormat::SevenZip => (entries, truncated) = archives::list_seven_zip(bytes)?,
+        ArchiveFormat::Rar => (entries, truncated) = archives::list_rar(bytes)?,
+        ArchiveFormat::Tar(codec) => {
+            let mut archive = tar_archive(bytes, codec)?;
             let iter = archive.entries().map_err(|e| e.to_string())?;
             for item in iter {
                 if entries.len() >= MAX_ARCHIVE_ENTRIES {
@@ -1298,6 +1579,7 @@ fn parse_archive_listing(bytes: &[u8], kind: ArchiveFormat) -> Result<ParsedPrev
                     break;
                 }
                 let Ok(entry) = item else {
+                    truncated = true;
                     break;
                 };
                 let path = entry
@@ -1316,22 +1598,27 @@ fn parse_archive_listing(bytes: &[u8], kind: ArchiveFormat) -> Result<ParsedPrev
                 });
             }
         }
-        ArchiveFormat::Gzip => {
-            let mut decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
-            let name = decoder
-                .header()
-                .and_then(|h| h.filename())
-                .map(|b| String::from_utf8_lossy(b).into_owned())
+        ArchiveFormat::Packed(codec) => {
+            let stored = (codec == Codec::Gzip)
+                .then(|| flate2::read::GzDecoder::new(bytes))
+                .and_then(|decoder| {
+                    let name = decoder.header()?.filename()?;
+                    Some(String::from_utf8_lossy(name).into_owned())
+                })
+                .filter(|name| !name.is_empty() && !is_traversal_path(name));
+            // `report.csv.xz` holds `report.csv`.
+            let path = stored
+                .or_else(|| Some(archive_name.rsplit_once('.')?.0.to_owned()))
+                .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "content".to_owned());
-            let mut buf = Vec::new();
-            decoder
-                .by_ref()
-                .take(MAX_ARCHIVE_ENTRY_BYTES)
-                .read_to_end(&mut buf)
-                .ok();
+            let size = std::io::copy(
+                &mut archives::unpack(bytes, codec)?.take(MAX_ARCHIVE_ENTRY_BYTES),
+                &mut std::io::sink(),
+            )
+            .map_err(|e| e.to_string())?;
             entries.push(ArchiveEntry {
-                path: name,
-                size: u64::try_from(buf.len()).unwrap_or(u64::MAX),
+                path,
+                size,
                 compressed_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 is_dir: false,
                 encrypted: false,
@@ -1662,7 +1949,6 @@ fn parse_xlsx_worksheet(
 ) -> Result<SheetData, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut max_cols = 0usize;
     let mut truncated = false;
 
     for row_node in doc.descendants().filter(|n| n.has_tag_name("row")) {
@@ -1716,11 +2002,15 @@ fn parse_xlsx_worksheet(
                 *slot = value;
             }
         }
-        max_cols = max_cols.max(row.len());
         rows.push(row);
     }
+    Ok(shape_sheet(name, rows, truncated))
+}
 
-    let col_count = max_cols.max(1);
+/// A sheet as a table: its first row names the columns, by letter where it
+/// leaves one empty, and every row is as long as the longest.
+fn shape_sheet(name: &str, mut rows: Vec<Vec<String>>, truncated: bool) -> SheetData {
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let headers = if !rows.is_empty() {
         let first = rows.remove(0);
         (0..col_count)
@@ -1739,12 +2029,12 @@ fn parse_xlsx_worksheet(
     for row in &mut rows {
         row.resize(col_count, String::new());
     }
-    Ok(SheetData {
+    SheetData {
         name: name.to_owned(),
         headers,
         rows,
         truncated,
-    })
+    }
 }
 
 fn xlsx_col_index(cell_ref: &str) -> Option<usize> {
@@ -2807,12 +3097,7 @@ fn parse_eml_preview(bytes: &[u8]) -> Result<ParsedPreview, String> {
     let to = format_mp_addresses(msg.to());
     let date = msg.date().map(|d| d.to_rfc3339());
     let text_body = msg.body_text(0).map(|s| clean_invisible_text(&s));
-    let sanitized_html = msg.body_html(0).map(|html| {
-        ammonia::Builder::default()
-            .url_schemes(std::collections::HashSet::from(["https", "mailto"]))
-            .clean(&html)
-            .to_string()
-    });
+    let sanitized_html = msg.body_html(0).map(|html| clean_html(&html));
     let inner_attachments = msg
         .attachments()
         .map(|part| {
@@ -3181,6 +3466,11 @@ fn is_raster_image(mime: &str, ext: Option<&str>) -> bool {
             | "image/tiff"
             | "image/x-icon"
             | "image/vnd.microsoft.icon"
+            | "image/x-tga"
+            | "image/x-portable-anymap"
+            | "image/qoi"
+            | "image/vnd.ms-dds"
+            | "image/vnd.adobe.photoshop"
     ) || matches!(
         ext,
         Some(
@@ -3196,6 +3486,14 @@ fn is_raster_image(mime: &str, ext: Option<&str>) -> bool {
                 | "tif"
                 | "tiff"
                 | "ico"
+                | "tga"
+                | "pbm"
+                | "pgm"
+                | "ppm"
+                | "pnm"
+                | "qoi"
+                | "dds"
+                | "psd"
         )
     )
 }
@@ -3211,13 +3509,33 @@ fn raster_mime_from_ext(ext: Option<&str>) -> &'static str {
         Some("avif") => "image/avif",
         Some("tif" | "tiff") => "image/tiff",
         Some("ico") => "image/x-icon",
+        Some("tga") => "image/x-tga",
+        Some("pbm" | "pgm" | "ppm" | "pnm") => "image/x-portable-anymap",
+        Some("qoi") => "image/qoi",
+        Some("dds") => "image/vnd.ms-dds",
+        Some("psd") => "image/vnd.adobe.photoshop",
         _ => "image/png",
     }
 }
 
 fn is_video(mime: &str, ext: Option<&str>) -> bool {
     mime.starts_with("video/")
-        || matches!(ext, Some("mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi"))
+        || matches!(
+            ext,
+            Some(
+                "mp4"
+                    | "m4v"
+                    | "mov"
+                    | "webm"
+                    | "mkv"
+                    | "avi"
+                    | "3gp"
+                    | "3g2"
+                    | "mpg"
+                    | "mpeg"
+                    | "ogv"
+            )
+        )
 }
 
 fn video_mime_from_ext(ext: Option<&str>) -> &'static str {
@@ -3226,6 +3544,10 @@ fn video_mime_from_ext(ext: Option<&str>) -> &'static str {
         Some("webm") => "video/webm",
         Some("mkv") => "video/x-matroska",
         Some("avi") => "video/x-msvideo",
+        Some("3gp") => "video/3gpp",
+        Some("3g2") => "video/3gpp2",
+        Some("mpg" | "mpeg") => "video/mpeg",
+        Some("ogv") => "video/ogg",
         _ => "video/mp4",
     }
 }
@@ -3234,7 +3556,20 @@ fn is_audio(mime: &str, ext: Option<&str>) -> bool {
     mime.starts_with("audio/")
         || matches!(
             ext,
-            Some("mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" | "opus")
+            Some(
+                "mp3"
+                    | "m4a"
+                    | "aac"
+                    | "wav"
+                    | "ogg"
+                    | "oga"
+                    | "flac"
+                    | "opus"
+                    | "aif"
+                    | "aiff"
+                    | "caf"
+                    | "amr"
+            )
         )
 }
 
@@ -3243,8 +3578,11 @@ fn audio_mime_from_ext(ext: Option<&str>) -> &'static str {
         Some("mp3") => "audio/mpeg",
         Some("m4a" | "aac") => "audio/mp4",
         Some("wav") => "audio/wav",
-        Some("ogg" | "opus") => "audio/ogg",
+        Some("ogg" | "oga" | "opus") => "audio/ogg",
         Some("flac") => "audio/flac",
+        Some("aif" | "aiff") => "audio/aiff",
+        Some("caf") => "audio/x-caf",
+        Some("amr") => "audio/amr",
         _ => "audio/mpeg",
     }
 }
@@ -3395,6 +3733,142 @@ mod tests {
         assert_eq!(extracted, b"# Hello Zip");
     }
 
+    fn shown(name: &str, mime: &str, bytes: &[u8]) -> Result<ParsedPreview, String> {
+        let size = u64::try_from(bytes.len()).unwrap();
+        let file = make_att(name, mime, size, AttachmentLocation::Cached);
+        parse_attachment_preview(&file, bytes, false, None, &labels("en"))
+    }
+
+    #[test]
+    fn an_office_name_over_other_content_shows_the_content() {
+        let ParsedPreview::Table { sheets, .. } = shown(
+            "export.xls",
+            "application/vnd.ms-excel",
+            b"Name\tCity\nAda\tLondon\n",
+        )
+        .unwrap() else {
+            panic!("expected a table");
+        };
+        assert_eq!(sheets[0].headers, ["Name", "City"]);
+        assert_eq!(sheets[0].rows, [["Ada", "London"]]);
+
+        let html = shown(
+            "report.xls",
+            "application/vnd.ms-excel",
+            b"<html><body><table><tr><td>42</td></tr></table></body></html>",
+        );
+        assert!(matches!(html, Ok(ParsedPreview::Html { sanitized_html })
+            if sanitized_html.contains("42")));
+
+        let rtf = shown(
+            "letter.doc",
+            "application/msword",
+            br"{\rtf1\ansi\ansicpg936 \'c4\'fa\'ba\'c3 *all*\par}",
+        );
+        assert!(
+            matches!(rtf, Ok(ParsedPreview::RichDocument { markdown, .. })
+            if markdown == "\u{60a8}\u{597d} \\*all\\*\n\n")
+        );
+
+        // A private key shares its extension with Keynote.
+        let key = shown("server.key", "", b"-----BEGIN PRIVATE KEY-----\n");
+        assert!(matches!(key, Ok(ParsedPreview::Code { .. })));
+    }
+
+    #[test]
+    fn an_unknown_type_shows_as_text_only_when_it_is_text() {
+        let octets = "application/octet-stream";
+        assert!(matches!(
+            shown("settings.unknownext", octets, "配置 = 1\n".as_bytes()),
+            Ok(ParsedPreview::Code { source, .. }) if source == "配置 = 1\n"
+        ));
+        assert!(matches!(
+            shown("firmware.unknownext", octets, &[0, 1, 2, 3]),
+            Ok(ParsedPreview::Unsupported { .. })
+        ));
+
+        let file = |name, size| make_att(name, octets, size, AttachmentLocation::Remote);
+        let large = 10 * 1024 * 1024;
+        assert_eq!(
+            plan_fetch_strategy(&file("dump.unknownext", large), false),
+            FetchStrategy::PrefixRange(TEXT_PREFIX_BYTES)
+        );
+        assert_eq!(
+            plan_fetch_strategy(&file("setup.exe", large), false),
+            FetchStrategy::MetadataOnly
+        );
+        assert!(shows_from_prefix(&file("dump", large), b"plain text"));
+        assert!(!shows_from_prefix(&file("scan", large), b"%PDF-1.7\n"));
+    }
+
+    #[test]
+    fn compressed_files_and_tars_open_with_every_codec() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_cksum();
+        tar.append_data(&mut header, "docs/a.txt", &b"hello"[..])
+            .unwrap();
+        let tar = tar.into_inner().unwrap();
+
+        let bzip = |data: &[u8]| {
+            let mut out = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        };
+        let gzip = |data: &[u8]| {
+            let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        };
+        let zstd = |data: &[u8]| {
+            ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+        };
+        // "hello\n", made by `xz`.
+        let xz = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(
+                    "/Td6WFoAAATm1rRGBMAKBiEBFgAAAAAAAAAAAKowjqYBAAVoZWxsbwoAAAClYJfxlPb94AABJgY6\
+                     kzsKH7bzfQEAAAAABFla",
+                )
+                .unwrap()
+        };
+
+        for (name, bytes) in [
+            ("files.tar.gz", gzip(&tar)),
+            ("files.tar.bz2", bzip(&tar)),
+            ("files.tzst", zstd(&tar)),
+        ] {
+            let Ok(ParsedPreview::Archive { entries, .. }) = shown(name, "", &bytes) else {
+                panic!("{name} did not open");
+            };
+            assert_eq!(entries[0].path, "docs/a.txt", "{name}");
+            let file = make_att(name, "", 1, AttachmentLocation::Cached);
+            let kind = archive_kind(&file, &bytes);
+            let entry = extract_archive_entry(&bytes, kind, "docs/a.txt").unwrap();
+            assert_eq!(entry, b"hello", "{name}");
+        }
+        for (name, bytes, content) in [
+            ("a.txt.gz", gzip(b"hello"), &b"hello"[..]),
+            ("a.txt.bz2", bzip(b"hello"), b"hello"),
+            ("a.txt.zst", zstd(b"hello"), b"hello"),
+            ("a.txt.xz", xz, b"hello\n"),
+        ] {
+            let Ok(ParsedPreview::Archive { entries, .. }) = shown(name, "", &bytes) else {
+                panic!("{name} did not open");
+            };
+            assert_eq!(entries[0].path, "a.txt", "{name}");
+            assert_eq!(entries[0].size, u64::try_from(content.len()).unwrap());
+            let file = make_att(name, "", 1, AttachmentLocation::Cached);
+            let kind = archive_kind(&file, &bytes);
+            assert_eq!(
+                extract_archive_entry(&bytes, kind, "a.txt").unwrap(),
+                content
+            );
+        }
+    }
+
     #[test]
     fn decodes_gb18030_chinese_text_without_mojibake() {
         let (encoded, _, _) = encoding_rs::GB18030.encode("附件预览测试内容");
@@ -3528,7 +4002,7 @@ mod tests {
         }
         assert_eq!(replaced, 2);
         let size = u64::try_from(bytes.len()).unwrap();
-        let whole = parse_archive_listing(&bytes, ArchiveFormat::Zip).unwrap();
+        let whole = parse_archive_listing(&bytes, ArchiveFormat::Zip, "names.zip").unwrap();
         for listing in [
             parse_zip_central_directory_from_tail(&bytes[10..], size).unwrap(),
             whole,
@@ -3678,8 +4152,13 @@ mod tests {
         assert!(sanitized_markup.contains("<rect"));
 
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gzip.write_all(svg.as_bytes()).unwrap();
-        assert!(parse(&gzip.finish().unwrap()).is_none());
+        gzip.write_all(svg.replace("<rect", "<script>x()</script><rect").as_bytes())
+            .unwrap();
+        let Some(ParsedPreview::Svg { sanitized_markup }) = parse(&gzip.finish().unwrap()) else {
+            panic!("expected an SVG");
+        };
+        assert!(sanitized_markup.contains("<rect"));
+        assert!(!sanitized_markup.contains("script"));
 
         // The type may hold one too, which `data:{type};base64,` would open.
         let typed = make_att(

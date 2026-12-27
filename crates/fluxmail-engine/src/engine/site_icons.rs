@@ -742,11 +742,17 @@ fn draw(svg: &[u8]) -> Option<DynamicImage> {
         .map(DynamicImage::ImageRgba8)
 }
 
-/// A raster image of any decoded format.
+/// A raster image of a format sites use. The app's attachment previews link
+/// decoders for more, which a site has no use for.
 fn raster(body: &[u8]) -> Option<DynamicImage> {
+    use image::ImageFormat::{Bmp, Gif, Ico, Jpeg, Png, WebP};
+
     let mut reader = image::ImageReader::new(std::io::Cursor::new(body))
         .with_guessed_format()
         .ok()?;
+    if !matches!(reader.format()?, Bmp | Gif | Ico | Jpeg | Png | WebP) {
+        return None;
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODED_SIDE);
     limits.max_image_height = Some(MAX_DECODED_SIDE);

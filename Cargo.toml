@@ -33,6 +33,7 @@ fluxmail-carddav = { path = "crates/fluxmail-carddav" }
 fluxmail-mailauth = { path = "crates/fluxmail-mailauth" }
 fluxmail-translate = { path = "crates/fluxmail-translate" }
 fluxmail-host = { path = "crates/fluxmail-host" }
+fluxmail-rtf = { path = "crates/fluxmail-rtf" }
 async-channel = "2.5"
 base64 = "0.22"
 rusqlite = { version = "0.38", features = ["bundled"] }
@@ -72,6 +73,15 @@ csv = "1"
 encoding_rs = "0.8"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# App attachment previews: older Office files, further archives and images.
+# Pure Rust and read-only, so every target builds them without a C toolchain.
+calamine = "0.41"
+cfb = "0.17"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+ruzstd = "0.9"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
+rars = { version = "0.13", default-features = false }
 md-5 = "0.10"
 # fluxmail-engine: the NT hash of NTLMv2 (MD4), pure Rust on the same digest generation as md-5.
 md4 = "0.10"
@@ -166,6 +176,7 @@ workspace = true
 
 [dependencies]
 fluxmail-proto.workspace = true
+fluxmail-rtf.workspace = true
 async-channel.workspace = true
 base64.workspace = true
 serde.workspace = true
@@ -182,6 +193,14 @@ csv.workspace = true
 encoding_rs.workspace = true
 tar.workspace = true
 zip.workspace = true
+calamine.workspace = true
+cfb.workspace = true
+bzip2.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
+sevenz-rust2.workspace = true
+rars.workspace = true
+image = { workspace = true, features = ["dds", "pnm", "qoi", "tga", "tiff"] }
 mail-parser.workspace = true
 log = "0.4"
 nsh-core = "0.11"

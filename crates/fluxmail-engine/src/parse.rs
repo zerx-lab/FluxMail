@@ -41,7 +41,6 @@ pub(crate) mod ical;
 mod protected;
 pub(crate) mod receipt;
 mod report;
-mod rtf;
 mod spam;
 mod tnef;
 pub(crate) mod wks;

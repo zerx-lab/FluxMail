@@ -16,8 +16,9 @@
 use std::borrow::Cow;
 
 use fluxmail_proto::Correspondent;
+use fluxmail_rtf as rtf;
 
-use super::{charsets, rtf};
+use super::charsets;
 use crate::compose::{self, Outgoing, mime_type_for};
 
 /// The first four bytes of every TNEF stream, little-endian.
@@ -257,7 +258,9 @@ impl Tnef<'_> {
         if self.html.is_some() {
             return;
         }
-        let Some(shown) = rtf::decompress(compressed).and_then(|rtf| rtf::body(&rtf)) else {
+        let Some(shown) =
+            rtf::decompress(compressed).and_then(|rtf| rtf::body(&rtf, charsets::decode_code_page))
+        else {
             return;
         };
         match shown {
@@ -973,9 +976,20 @@ mod tests {
         assert_eq!(tnef.files[0].name.as_deref(), Some("notes.txt"));
     }
 
+    /// `rtf` in the container of a compressed body, stored as it is.
+    fn rtf_stream(rtf: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(rtf.len()).unwrap();
+        let mut stream = (size + 12).to_le_bytes().to_vec();
+        stream.extend(size.to_le_bytes());
+        stream.extend(b"MELA");
+        stream.extend(0_u32.to_le_bytes());
+        stream.extend(rtf);
+        stream
+    }
+
     #[test]
     fn a_body_that_is_only_compressed_rtf_is_read() {
-        let plain = rtf::build::compress(
+        let plain = rtf_stream(
             br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}\pard Quarterly numbers\par See you}",
         );
         let bytes = stream(&[attribute_bytes(
@@ -993,9 +1007,8 @@ See you"
         );
         assert_eq!(tnef.html, None);
 
-        let encapsulated = rtf::build::compress(
-            br"{\rtf1\ansi\fromhtml1 {\*\htmltag64 <p>}Hi{\*\htmltag72 </p>}}",
-        );
+        let encapsulated =
+            rtf_stream(br"{\rtf1\ansi\fromhtml1 {\*\htmltag64 <p>}Hi{\*\htmltag72 </p>}}");
         let bytes = stream(&[attribute_bytes(
             LEVEL_MESSAGE,
             ATT_MAPI_PROPS,
@@ -1008,7 +1021,7 @@ See you"
 
     #[test]
     fn a_body_the_stream_already_has_is_not_replaced_by_its_rtf() {
-        let rtf = rtf::build::compress(br"{\rtf1\ansi Rich words}");
+        let rtf = rtf_stream(br"{\rtf1\ansi Rich words}");
         let bytes = stream(&[
             attribute_bytes(LEVEL_MESSAGE, ATT_BODY, b"Plain words\0"),
             attribute_bytes(

@@ -20,7 +20,11 @@ use nsh_base::{
 use nsh_core::{
     LineHeight,
     audio::{AudioEvent, PlayerSettings},
-    element::{AudioPlayer, ImageSrc, WebView, audio_player, image, video, web_view_html},
+    element::{
+        AudioPlayer, ImageSrc, KeyOptions, WebView, audio_player, image, on_key_with, video,
+        web_view_html,
+    },
+    keymap::{OverFocused, When},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -164,6 +168,9 @@ pub(crate) fn attachment_preview_modal(
         } else {
             nsh_core::t!("mail.reader.attachment_remote")
         };
+        if snap.size_text.is_empty() {
+            return location.to_string();
+        }
         format!("{} · {location}", snap.size_text)
     };
 
@@ -293,6 +300,15 @@ pub(crate) fn attachment_preview_modal(
 
     let on_load_full_stage = Rc::clone(&on_load_full);
     let stage_memo = computed(move || snapshot().stage);
+    if is_desktop() {
+        quick_look_keys(
+            stage_memo,
+            has_multi_attachments,
+            Rc::clone(&on_prev),
+            Rc::clone(&on_next),
+            Rc::clone(&on_close),
+        );
+    }
     let stage_view = shrinks(view())
         .w_full()
         .h(px(PREVIEW_STAGE_HEIGHT))
@@ -450,6 +466,47 @@ pub(crate) fn attachment_preview_modal(
         move || modal_close(),
         panel,
     )
+}
+
+/// Quick Look's keys on a desktop: Space closes the preview, Left and Right
+/// move between its siblings. A player keeps all three for itself, as a
+/// text field does, and a control the keyboard is on keeps Space.
+fn quick_look_keys(
+    stage: Memo<Rc<PreviewStage>>,
+    siblings: Memo<bool>,
+    on_prev: Rc<dyn Fn()>,
+    on_next: Rc<dyn Fn()>,
+    on_close: Rc<dyn Fn()>,
+) {
+    let plays = computed(move || {
+        matches!(stage.get().as_ref(), PreviewStage::Parsed(parsed)
+            if matches!(**parsed, ParsedPreview::Video { .. } | ParsedPreview::Audio { .. }))
+    });
+    effect(move || {
+        if plays.get() {
+            return;
+        }
+        let options = KeyOptions {
+            when: When::NotEditing,
+            ..Default::default()
+        };
+        let close = Rc::clone(&on_close);
+        let space = KeyOptions {
+            over_focused: OverFocused::Pointer,
+            ..options
+        };
+        on_key_with("space", space, move |_| close());
+        if siblings.get() {
+            let arrows = KeyOptions {
+                repeat: true,
+                ..options
+            };
+            let prev = Rc::clone(&on_prev);
+            on_key_with("left", arrows, move |_| prev());
+            let next = Rc::clone(&on_next);
+            on_key_with("right", arrows, move |_| next());
+        }
+    });
 }
 
 fn render_security_banner(

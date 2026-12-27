@@ -189,6 +189,22 @@ impl Store {
         .await
     }
 
+    /// The bytes of a file attached to a message being written.
+    pub(crate) async fn draft_file(self, content: AttachmentContent) -> Result<Vec<u8>, Message> {
+        let query = match content {
+            AttachmentContent::Bytes(bytes) => return Ok(bytes.0),
+            AttachmentContent::Part { message, part } => {
+                return self.attachment(message, part, None, None).await;
+            }
+            AttachmentContent::Staged { token, .. } => Query::StagedAttachment { token },
+            AttachmentContent::Message(id) => Query::ForwardedMessage { id },
+        };
+        match self.request(query).await? {
+            Response::StagedAttachment(bytes) | Response::ForwardedMessage(bytes) => Ok(bytes.0),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     pub(crate) async fn begin_attachment_stage(self, size: u64) -> Result<PendingStage, Message> {
         self.acquire_attachment_resource(Query::BeginAttachmentStage { size }, move |reply| {
             let Response::BeginAttachmentStage(token) = reply else {

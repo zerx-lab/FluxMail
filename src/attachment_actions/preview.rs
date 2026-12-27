@@ -172,7 +172,13 @@ impl AttachmentActions {
                                         .map_or(att, |file| &file.attachment);
                                     Some(PreviewSnapshot {
                                         name: SharedString::from(safe.name),
-                                        size_text: format_file_size(displayed.size).into(),
+                                        size_text: if displayed.size == 0
+                                            && matches!(*state.stage, PreviewStage::Loading)
+                                        {
+                                            SharedString::default()
+                                        } else {
+                                            format_file_size(displayed.size).into()
+                                        },
                                         location: displayed.location,
                                         index: state.index,
                                         total: state.attachments.len(),

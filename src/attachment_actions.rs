@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use fluxmail_proto::{
-    Attachment, AttachmentAction, AttachmentRef, AttachmentSecurityReport, Command, MessageId,
-    PartId, Query, Response,
+    Attachment, AttachmentAction, AttachmentContent, AttachmentRef, AttachmentSecurityReport,
+    Command, MessageId, PartId, Query, Response,
 };
 use nsh_core::element::blocking;
 use nsh_core::prelude::{Owner, SharedString, Signal, Spawned, Stored, signal, stored};
@@ -103,9 +103,14 @@ fn record_use(store: Store, source: Option<AttachmentRef>) {
     }
 }
 
+/// Where the files of a message being written are, by the part ids its editor
+/// gave them. `None` once a file was removed.
+type DraftFiles = Rc<dyn Fn(&PartId) -> Option<AttachmentContent>>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct AttachmentActions {
     store: Store,
+    draft: Option<Stored<DraftFiles>>,
     generation: Option<u64>,
     extensions: Extensions,
     original: Option<Nav>,
@@ -128,6 +133,19 @@ impl AttachmentActions {
         Self::create(store, None, Some(message))
     }
 
+    /// For the files of a message being written. They belong to no stored
+    /// message, so nothing is cached or recorded as used.
+    pub(crate) fn for_draft(
+        store: Store,
+        files: impl Fn(&PartId) -> Option<AttachmentContent> + 'static,
+    ) -> Self {
+        let files: DraftFiles = Rc::new(files);
+        Self {
+            draft: Some(stored(files)),
+            ..Self::create(store, None, None)
+        }
+    }
+
     fn create(store: Store, original: Option<Nav>, message: Option<MessageId>) -> Self {
         let cache = stored(PartCache {
             message,
@@ -135,6 +153,7 @@ impl AttachmentActions {
         });
         Self {
             store,
+            draft: None,
             extensions: ensure_extensions(),
             original,
             generation: None,
@@ -174,7 +193,7 @@ impl AttachmentActions {
     }
 
     async fn bind(self, message: MessageId) -> Result<Self, Message> {
-        if self.original.is_some() {
+        if self.original.is_some() || self.draft.is_some() {
             return Ok(self);
         }
         let generation = reader_generation(self.store, message).await;
@@ -200,6 +219,13 @@ impl AttachmentActions {
     }
 
     async fn full(self, message: MessageId, part: PartId) -> Result<Arc<Vec<u8>>, Message> {
+        if let Some(files) = self.draft {
+            let content = files
+                .try_with(|files| files(&part))
+                .flatten()
+                .ok_or(Message::MailOperation)?;
+            return self.store.draft_file(content).await.map(Arc::new);
+        }
         if let Some(bytes) = self.cached_part(message, &part) {
             return Ok(bytes);
         }
