@@ -344,6 +344,25 @@ struct BodyValueDoc {
     is_truncated: bool,
 }
 
+/// An `Email` asked for nothing but its attachments.
+#[derive(Debug, Deserialize)]
+pub(crate) struct EmailFilesDoc {
+    pub(crate) id: String,
+    #[serde(default, deserialize_with = "nullable")]
+    attachments: Vec<BodyPartDoc>,
+}
+
+impl EmailFilesDoc {
+    /// The files, without the images shown in the text.
+    pub(crate) fn files(&self) -> Vec<Attachment> {
+        self.attachments
+            .iter()
+            .map(|part| part.to_attachment(part.blob_id.clone().unwrap_or_default(), &[]))
+            .filter(|file| !file.inline)
+            .collect()
+    }
+}
+
 /// An `Email` as `Email/get` returns it for [`BODY_PROPERTIES`].
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

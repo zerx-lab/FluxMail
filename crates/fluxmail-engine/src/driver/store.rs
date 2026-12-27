@@ -10,6 +10,7 @@ use crate::ops::{self, Op};
 use crate::shared::{Ctx, Locked, Signals};
 use crate::{Error, OpId, RemoteError, RemoteErrorKind, Storage, StoreSession, StoredMailbox};
 
+mod archive;
 mod content;
 mod replay;
 mod sync;

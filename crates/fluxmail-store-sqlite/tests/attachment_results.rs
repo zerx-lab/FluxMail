@@ -1,8 +1,10 @@
 #![cfg(test)]
 
-use fluxmail_engine::{AttachmentListing, MailboxRecord, NewMessage, Storage};
+use fluxmail_engine::{
+    ArchiveCoverage, ArchivedFiles, AttachmentListing, MailboxRecord, NewMessage, Storage,
+};
 use fluxmail_proto::{
-    AccountId, Attachment, AttachmentCategory, AttachmentFilter, AttachmentLocation,
+    AccountId, ArchivedId, Attachment, AttachmentCategory, AttachmentFilter, AttachmentLocation,
     AttachmentOrder, AttachmentRef, AttachmentResults, Correspondent, EmailAddress, MailboxId,
     MailboxRole, MessageId, NewAccount, PartId,
 };
@@ -97,6 +99,201 @@ fn index(
 
 fn ids(page: &AttachmentResults) -> Vec<MessageId> {
     page.groups.iter().map(|g| g.group.message.id).collect()
+}
+
+#[test]
+fn archived_files_are_filtered_ordered_and_paged_among_stored_ones() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (account, inbox, sent) = folders(&mut db, "one@example.com");
+    let person = |address: &str| Correspondent {
+        name: None,
+        address: address.to_owned(),
+    };
+    let old = |remote: &str, date, files: Vec<Attachment>| ArchivedFiles {
+        remote: remote.to_owned(),
+        date,
+        subject: "Überblick".to_owned(),
+        from: Some(person("ada@example.com")),
+        to: vec![person("bob@example.com")],
+        files,
+    };
+    let coverage = ArchiveCoverage::default();
+    let received = vec![
+        old("1", 10, vec![file("2", "a.pdf", 5), file("3", "b.zip", 50)]),
+        old("2", 20, vec![file("2", "c.pdf", 7)]),
+    ];
+    assert!(db.archive_attachments(inbox, &coverage, received).unwrap());
+    assert!(
+        db.archive_attachments(
+            sent,
+            &coverage,
+            vec![old("1", 30, vec![file("2", "d.pdf", 1)])]
+        )
+        .unwrap()
+    );
+    // One of stored mail, between them by date and by size.
+    let stored = index(&mut db, inbox, 9, 25, &[file("2", "e.pdf", 6)], false);
+    let base = AttachmentFilter {
+        account: Some(account),
+        ..AttachmentFilter::default()
+    };
+    let dates = |filter: &AttachmentFilter, offset, limit| {
+        let page = db.attachment_results(filter, offset, limit).unwrap();
+        let dates: Vec<_> = page
+            .groups
+            .iter()
+            .map(|hit| hit.group.message.date)
+            .collect();
+        (dates, page.total, page.next)
+    };
+    assert_eq!(dates(&base, 0, 2), (vec![30, 25], 5, Some(2)));
+    assert_eq!(dates(&base, 2, 2), (vec![20, 10], 5, None));
+    let everywhere = AttachmentFilter::default();
+    assert_eq!(dates(&everywhere, 1, 2), (vec![25, 20], 5, Some(3)));
+    for (sort, order) in [
+        (AttachmentOrder::Oldest, [10, 20, 25, 30]),
+        (AttachmentOrder::Largest, [10, 20, 25, 30]),
+        (AttachmentOrder::Smallest, [30, 25, 20, 10]),
+    ] {
+        let sorted = AttachmentFilter {
+            sort,
+            ..base.clone()
+        };
+        assert_eq!(dates(&sorted, 0, 9), (order.to_vec(), 5, None));
+    }
+    let narrow = AttachmentFilter {
+        query: "über ADA@ .pdf".to_owned(),
+        kind: AttachmentCategory::Document,
+        sent: Some(false),
+        to: Some("Bob".to_owned()),
+        max_size: Some(6),
+        ..base.clone()
+    };
+    assert_eq!(dates(&narrow, 0, 9), (vec![10], 1, None));
+    let page = db.attachment_results(&narrow, 0, 9).unwrap();
+    let hit = page.groups.first().unwrap();
+    assert_eq!((hit.group.attachments.len(), hit.matched.len()), (2, 1));
+    assert!(!hit.sent);
+    let zip = AttachmentFilter {
+        extension: Some("ZIP".to_owned()),
+        from: Some("Ada@".to_owned()),
+        ..base.clone()
+    };
+    assert_eq!(dates(&zip, 0, 9), (vec![10], 1, None));
+    let sent_only = AttachmentFilter {
+        sent: Some(true),
+        dates: Some((30, 30)),
+        ..base.clone()
+    };
+    assert_eq!(dates(&sent_only, 0, 9), (vec![30], 1, None));
+    // Nothing of old mail is here, or was ever used.
+    for (local_only, recent) in [(true, false), (false, true)] {
+        let filter = AttachmentFilter {
+            local_only,
+            recent,
+            ..base.clone()
+        };
+        assert_eq!(dates(&filter, 0, 9), (vec![], 0, None));
+    }
+
+    let id = hit.group.message.id;
+    assert_eq!(ArchivedId::of(stored), None);
+    let id = ArchivedId::of(id).unwrap();
+    let place = db.archived_place(id).unwrap();
+    assert_eq!(place, Some((inbox, "1".to_owned())));
+    // Offsets of an earlier page hold no more, and nothing needs indexing.
+    let source = db.attachment_revision().unwrap();
+    db.forget_archived(id).unwrap();
+    assert_eq!(db.archived_place(id).unwrap(), None);
+    assert!(db.attachment_results(&base, 0, 9).unwrap().revision > page.revision);
+    assert_eq!(db.attachment_revision().unwrap(), source);
+}
+
+#[test]
+fn archived_files_go_with_their_epoch_their_account_and_a_stored_message() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (account, inbox, _) = folders(&mut db, "one@example.com");
+    let (other, other_inbox, _) = folders(&mut db, "two@example.com");
+    let coverage = |epoch: &str, examined| ArchiveCoverage {
+        epoch: epoch.to_owned(),
+        position: Some("5".to_owned()),
+        examined,
+        ..ArchiveCoverage::default()
+    };
+    let old = |remote: &str| ArchivedFiles {
+        remote: remote.to_owned(),
+        date: 1,
+        subject: "Old".to_owned(),
+        from: None,
+        to: Vec::new(),
+        files: vec![file("2", "old.pdf", 1)],
+    };
+    assert_eq!(db.archive_coverage(inbox).unwrap(), None);
+    let first = coverage("1", 2);
+    // Finding a message again does not count it twice.
+    for found in [vec![old("7"), old("6")], vec![old("6")]] {
+        assert!(db.archive_attachments(inbox, &first, found).unwrap());
+    }
+    assert!(
+        db.archive_attachments(other_inbox, &first, vec![old("7")])
+            .unwrap()
+    );
+    assert_eq!(db.archive_coverage(inbox).unwrap(), Some(first));
+    assert_eq!(db.archive_len(account).unwrap(), 2);
+
+    // Synced meanwhile: it is listed as any stored message, and only there.
+    index(&mut db, inbox, 7, 1, &[], false);
+    assert_eq!(db.archive_len(account).unwrap(), 1);
+    let again = coverage("1", 3);
+    assert!(
+        db.archive_attachments(inbox, &again, vec![old("7")])
+            .unwrap()
+    );
+    assert_eq!(db.archive_len(account).unwrap(), 1);
+
+    let renumbered = coverage("2", 1);
+    assert!(
+        db.archive_attachments(inbox, &renumbered, vec![old("3")])
+            .unwrap()
+    );
+    assert_eq!(db.archive_len(account).unwrap(), 1);
+
+    db.clear_archive(Some(account)).unwrap();
+    assert_eq!(db.archive_len(account).unwrap(), 0);
+    assert_eq!(db.archive_coverage(inbox).unwrap(), None);
+    assert_eq!(db.archive_len(other).unwrap(), 1);
+}
+
+#[test]
+fn an_archive_lists_a_message_of_many_folders_once_and_stops_at_its_limit() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (account, inbox, sent) = folders(&mut db, "one@example.com");
+    let old = |remote: String| ArchivedFiles {
+        remote,
+        date: 1,
+        subject: String::new(),
+        from: None,
+        to: Vec::new(),
+        files: vec![file("0", "old.pdf", 1)],
+    };
+    let by_date = |examined| ArchiveCoverage {
+        epoch: fluxmail_engine::ARCHIVED_BY_DATE.to_owned(),
+        examined,
+        ..ArchiveCoverage::default()
+    };
+    for folder in [inbox, sent] {
+        let found = vec![old("shared".to_owned())];
+        assert!(db.archive_attachments(folder, &by_date(1), found).unwrap());
+    }
+    assert_eq!(db.archive_len(account).unwrap(), 1);
+
+    // A batch that does not fit leaves everything as it was.
+    let many = (0..fluxmail_engine::ARCHIVE_LIMIT)
+        .map(|n| old(n.to_string()))
+        .collect();
+    assert!(!db.archive_attachments(inbox, &by_date(9), many).unwrap());
+    assert_eq!(db.archive_len(account).unwrap(), 1);
+    assert_eq!(db.archive_coverage(inbox).unwrap(), Some(by_date(1)));
 }
 
 #[test]

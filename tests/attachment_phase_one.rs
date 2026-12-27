@@ -476,6 +476,85 @@ fn center_rows_select_as_a_file_list_does_and_space_previews() {
     app.wait_for("role:button[Preview chart.txt]").unwrap();
 }
 
+/// Draws a band from the middle of `from` to the height of `to`, checks that
+/// nothing is selected before it is let go, and lets it go.
+fn band(app: &mut Headless, from: &str, to: &str, not_yet: &str) {
+    app.wait_for(from).unwrap();
+    let start = app.screen().layout(from).unwrap().unwrap().bounds.center();
+    let end = app.screen().layout(to).unwrap().unwrap().bounds.center();
+    app.drag_and_hold(
+        from,
+        point(px(20.0), end.y - start.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("id:selection-box").unwrap();
+    assert!(!app.shows(not_yet));
+    app.drop_held().unwrap();
+    app.wait_for_gone("id:selection-box", GONE).unwrap();
+}
+
+#[test]
+fn dragging_across_files_selects_them_without_opening_one() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North chart"), ("notes.txt", "South notes")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("plan.txt", "East plan")],
+    );
+    let (chart, notes, plan) = (
+        "role:button[Preview chart.txt]",
+        "role:button[Preview notes.txt]",
+        "role:button[Preview plan.txt]",
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    band(&mut app, chart, notes, "2 selected");
+    app.wait_for("2 selected").unwrap();
+    assert!(!app.shows("North chart"));
+    // Upwards as well, and Control keeps what was selected.
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("2 selected", GONE).unwrap();
+    band(&mut app, notes, chart, "2 selected");
+    app.wait_for("2 selected").unwrap();
+    app.hold_keys("Control", true).unwrap();
+    band(&mut app, plan, plan, "3 selected");
+    app.hold_keys("Control", false).unwrap();
+    app.wait_for("3 selected").unwrap();
+    // Without it a band starts over, and the keyboard goes on from its start.
+    band(&mut app, chart, chart, "1 selected");
+    app.wait_for("1 selected").unwrap();
+    assert!(!app.shows("North chart"));
+    app.press_key("shift+down").unwrap();
+    app.wait_for("2 selected").unwrap();
+}
+
+#[test]
+fn dragging_in_the_picker_adds_to_what_is_checked() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    app.press_key("Control+n").unwrap();
+    picker(&mut app);
+    click(&mut app, FIRST);
+    app.wait_for("1 selected").unwrap();
+    let notes = "id:attachment-choose >> nth=1";
+    band(&mut app, notes, notes, "2 selected");
+    app.wait_for("2 selected").unwrap();
+}
+
 #[test]
 fn saving_a_filtered_selection_records_only_the_exported_part() {
     let dir = tempdir().unwrap();

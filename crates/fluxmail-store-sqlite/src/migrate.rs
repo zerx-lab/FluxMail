@@ -646,6 +646,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     INVITATION_SENDER_STEP,
     COPIED_LOGOS_STEP,
     ATTACHMENT_USAGE_STEP,
+    include_str!("migrate/attachment_archive.sql"),
+    include_str!("migrate/attachment_archive_files.sql"),
 ];
 
 /// [`copy_logos`] is all of this step.

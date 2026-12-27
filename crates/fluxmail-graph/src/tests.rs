@@ -791,6 +791,41 @@ fn older_messages_come_newest_first_and_skip_the_one_given() {
 }
 
 #[test]
+fn old_mail_with_files_is_paged_by_date_and_lists_no_content() {
+    let fake = FakeGraph::start();
+    add(&fake, INBOX, "no file", T0 + 500);
+    let all: Vec<String> = [T0, T0 + 60, T0 + 60, T0 + 120]
+        .into_iter()
+        .enumerate()
+        .map(|(n, at)| {
+            let id = add(&fake, INBOX, &format!("f{n}"), at);
+            fake.state().update(&id, |m| {
+                m.attachments = vec![(format!("f{n}.pdf"), b"content".to_vec())];
+            });
+            id
+        })
+        .collect();
+    let mut session = open(&fake);
+    let names = |page: &fluxmail_engine::ArchivePage| -> Vec<String> {
+        page.messages
+            .iter()
+            .flatten()
+            .flat_map(|found| found.files.iter().filter_map(|file| file.name.clone()))
+            .collect()
+    };
+    let first = session.archive_page(INBOX, None, 0, 2).unwrap();
+    assert!(first.more);
+    assert_eq!(first.messages[0].as_ref().unwrap().remote, all[3]);
+    // One of the two of the same second was read.
+    let rest = session.archive_page(INBOX, Some(T0 + 60), 1, 5).unwrap();
+    assert!(!rest.more);
+    let mut seen = [names(&first), names(&rest)].concat();
+    seen.sort_unstable();
+    assert_eq!(seen, ["f0.pdf", "f1.pdf", "f2.pdf", "f3.pdf"]);
+    assert_clean(&fake);
+}
+
+#[test]
 fn older_messages_follow_the_pages() {
     let fake = FakeGraph::start();
     fake.state().page_cap = 1;

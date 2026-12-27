@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, QuotaRoot};
 
-use super::{structure, sync};
+use super::{archive, structure, sync};
 use crate::driver::{Reply, Request, StructureOf, Structures, keep_body, text_of};
 use crate::engine::keys;
 use crate::shared::Ctx;
@@ -48,6 +48,12 @@ pub(super) fn answer(
         }
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count).map(|()| Reply::Done)
+        }
+        Request::Archive { mailbox, count } => {
+            archive::batch(session, ctx, *mailbox, *count).map(Reply::Archived)
+        }
+        Request::OpenArchived { mailbox, remote } => {
+            open_archived(session, ctx, *mailbox, remote).map(Reply::Found)
         }
         Request::Search {
             mailboxes,
@@ -710,6 +716,40 @@ fn search(
     }
     found.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
     found.truncate(keep);
+    Ok(found)
+}
+
+/// Stores the message an archive batch found under the uid `remote`.
+fn open_archived(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    mailbox: MailboxId,
+    remote: &str,
+) -> Result<Vec<MessageSummary>, Error> {
+    let (stored, coverage) = {
+        let storage = ctx.lock()?;
+        let Some(stored) = storage.mailbox(mailbox)? else {
+            return Err(Error::MailboxNotFound(mailbox));
+        };
+        (stored, storage.archive_coverage(mailbox)?)
+    };
+    let uid_validity = session.enter(&stored.remote)?;
+    let numbered = |epoch: Option<String>| epoch == Some(uid_validity.to_string());
+    let mut found = Vec::new();
+    // Under another numbering the uid names another message, or none.
+    if stored.uid_validity != Some(uid_validity) || !numbered(coverage.map(|known| known.epoch)) {
+        return Ok(found);
+    }
+    let uid = remote
+        .parse()
+        .map_err(|_| protocol(format!("{remote} is no uid")))?;
+    let hits = Hits {
+        uid_validity,
+        uids: vec![uid],
+        chained: None,
+        selected: true,
+    };
+    store_hits(session, ctx, &stored, hits, &mut found, &mut None)?;
     Ok(found)
 }
 

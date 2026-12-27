@@ -73,9 +73,9 @@ pub use account::{Account, AccountId, JmapAccount, NewAccount};
 pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
 pub use attachment_catalog::{
-    ATTACHMENT_CHUNK_BYTES, AttachmentCategory, AttachmentChange, AttachmentFilter, AttachmentKind,
-    AttachmentMatch, AttachmentOrder, AttachmentProgress, AttachmentRef, AttachmentResults,
-    StagedProbe, attachment_kind,
+    ATTACHMENT_CHUNK_BYTES, ArchiveProgress, ArchiveState, ArchivedId, AttachmentCategory,
+    AttachmentChange, AttachmentFilter, AttachmentKind, AttachmentMatch, AttachmentOrder,
+    AttachmentProgress, AttachmentRef, AttachmentResults, StagedProbe, attachment_kind,
 };
 pub use attachment_security::{
     AttachmentAction, AttachmentFinding, AttachmentLocation, AttachmentRiskLevel,

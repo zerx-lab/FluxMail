@@ -109,6 +109,13 @@ pub(crate) enum Request {
     /// Up to `count` messages older than the oldest stored one of the
     /// mailbox, stored and announced.
     Older { mailbox: MailboxId, count: u32 },
+    /// Looks through up to `count` messages of the mailbox that are older
+    /// than what is stored, and keeps what files they hold without storing
+    /// them; answered with [`Reply::Archived`].
+    Archive { mailbox: MailboxId, count: u32 },
+    /// Stores the message of the mailbox that a [`Request::Archive`] found as
+    /// `remote`; answered with [`Reply::Found`], empty when it is gone.
+    OpenArchived { mailbox: MailboxId, remote: String },
     /// The newest `limit` messages of each of `mailboxes` (all of one
     /// account) that match `criteria` on the server. Those not stored yet
     /// are stored and announced; every hit comes back as stored.
@@ -206,9 +213,24 @@ pub(crate) enum Structures {
     Dropped,
 }
 
+/// What became of a [`Request::Archive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Archived {
+    /// There is more to look through.
+    Advanced,
+    /// The mailbox was looked through to its oldest message.
+    Complete,
+    /// The mailbox has to be synced first.
+    Waiting,
+    /// The account holds as many as [`ARCHIVE_LIMIT`](crate::ARCHIVE_LIMIT)
+    /// allows.
+    Full,
+}
+
 /// The answer to a [`Request`].
 #[derive(Debug)]
 pub(crate) enum Reply {
+    Archived(Archived),
     Body(Box<MessageBody>),
     Source(Vec<u8>),
     Part(Vec<u8>),
@@ -274,6 +296,14 @@ impl Reply {
     pub(crate) fn done(self) -> Result<(), Error> {
         match self {
             Self::Done => Ok(()),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// What this answers a [`Request::Archive`] with.
+    pub(crate) fn archived(self) -> Result<Archived, Error> {
+        match self {
+            Self::Archived(outcome) => Ok(outcome),
             other => Err(other.mismatch()),
         }
     }
@@ -728,6 +758,8 @@ pub(crate) fn stored_reply(
         }
         Request::Structures { .. }
         | Request::Older { .. }
+        | Request::Archive { .. }
+        | Request::OpenArchived { .. }
         | Request::Search { .. }
         | Request::Quota
         | Request::QuotaRoots

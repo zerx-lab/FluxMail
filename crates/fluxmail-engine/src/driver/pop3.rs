@@ -365,6 +365,8 @@ impl Transaction<'_> {
             // The engine refuses these before they reach POP3 (`driver::lacks`,
             // and the rules of a POP3 account are kept by the engine).
             Request::Structures { .. }
+            | Request::Archive { .. }
+            | Request::OpenArchived { .. }
             | Request::Rules
             | Request::SetRules(_)
             | Request::Vacation

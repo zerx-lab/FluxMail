@@ -8,6 +8,7 @@
 //! definitions into the database, see [`SchemaMode`].
 
 mod accounts;
+mod attachment_archive;
 mod attachment_index;
 mod attachment_results;
 mod attachment_usage;
@@ -58,14 +59,14 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    AttachmentListing, Authority, AutocryptPeer, BodyState, ContactCandidate, CopyState,
-    DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel,
-    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxSwitched,
-    MailboxUpdate, MailboxesReplaced, MaildropRename, MessageLocation, MessageRef, MessageText,
-    NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry,
-    OutboxPhase, QueueImport, QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord,
-    Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork,
-    StoredSmimeTrust, ThreadLinks, Uid,
+    ArchiveCoverage, ArchivedFiles, AttachmentListing, Authority, AutocryptPeer, BodyState,
+    ContactCandidate, CopyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted,
+    InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
+    MailboxStatus, MailboxSwitched, MailboxUpdate, MailboxesReplaced, MaildropRename,
+    MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey, NewMessage,
+    NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, Relocated,
+    Relocation, SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredAddressBook,
+    StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, AttachmentFilter, AttachmentRef, AttachmentResults, Calendar,
@@ -521,6 +522,47 @@ impl Storage for SqliteStorage {
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {
         self.worker.run(attachment_index::source)
+    }
+
+    fn archive_coverage(
+        &self,
+        mailbox: MailboxId,
+    ) -> Result<Option<ArchiveCoverage>, StorageError> {
+        self.worker
+            .run(move |db| attachment_archive::coverage(db, mailbox))
+    }
+
+    fn archive_attachments(
+        &mut self,
+        mailbox: MailboxId,
+        coverage: &ArchiveCoverage,
+        found: Vec<ArchivedFiles>,
+    ) -> Result<bool, StorageError> {
+        let coverage = coverage.clone();
+        self.worker
+            .run(move |db| attachment_archive::keep(db, mailbox, coverage, found))
+    }
+
+    fn archived_place(
+        &self,
+        id: fluxmail_proto::ArchivedId,
+    ) -> Result<Option<(MailboxId, String)>, StorageError> {
+        self.worker.run(move |db| attachment_archive::place(db, id))
+    }
+
+    fn forget_archived(&mut self, id: fluxmail_proto::ArchivedId) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| attachment_archive::forget(db, id))
+    }
+
+    fn archive_len(&self, account: AccountId) -> Result<u32, StorageError> {
+        self.worker
+            .run(move |db| attachment_archive::len(db, account))
+    }
+
+    fn clear_archive(&mut self, account: Option<AccountId>) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| attachment_archive::clear(db, account))
     }
 
     fn attachment_member(&self, source: &AttachmentRef) -> Result<bool, StorageError> {

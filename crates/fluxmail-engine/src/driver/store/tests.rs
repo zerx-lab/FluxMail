@@ -32,6 +32,12 @@ pub(crate) enum Action {
     Delta(&'static str, Option<&'static str>, Delta),
     PageFailure(RemoteError),
     Older(&'static str, &'static str, Vec<RemoteItem>),
+    /// A page of old mail with files: folder, position, answer.
+    Files(
+        &'static str,
+        (Option<i64>, u32),
+        Result<crate::ArchivePage, RemoteError>,
+    ),
     Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
     /// A search answered with the excerpts the server marked: `(item id, excerpt)`.
@@ -309,6 +315,24 @@ impl StoreSession for Script {
 
     fn reports_whole_folder(&self, state: &str) -> bool {
         !state.starts_with("partial-")
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted archive request"
+    )]
+    fn archive_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        _count: u32,
+    ) -> Result<crate::ArchivePage, RemoteError> {
+        let Some(Action::Files(expected, position, answer)) = self.next() else {
+            panic!("expected a page of files");
+        };
+        assert_eq!((folder, (until, skip)), (expected, position));
+        answer
     }
 
     #[expect(
@@ -1932,6 +1956,106 @@ fn checkpoint_backfill_ignores_search_and_survives_reconnect_and_history() {
     assert_eq!(rig.message(inbox, "next"), next);
     assert_eq!(rig.message(inbox, "last"), last);
     driver.serve(&rig.ctx(), &older).unwrap();
+    script.assert_done();
+}
+
+#[test]
+fn old_mail_is_examined_from_where_it_was_left_and_stored_only_when_opened() {
+    use crate::driver::Archived;
+
+    let rig = Rig::new(Placement::Direct);
+    let held = |id: &str, date: i64, files: usize| {
+        let file = |n: usize| fluxmail_proto::Attachment {
+            part: PartId(String::new()),
+            name: Some(format!("{id}-{n}.pdf")),
+            mime_type: "application/pdf".to_owned(),
+            size: 1,
+            content_id: None,
+            inline: false,
+            location: fluxmail_proto::AttachmentLocation::Remote,
+        };
+        Some(crate::ArchivedFiles::of(
+            item(id, date),
+            (0..files).map(file).collect(),
+        ))
+    };
+    let page = |messages, more| Ok(crate::ArchivePage { messages, more });
+    let script = Script::new([
+        Action::Folders(vec![folder("root", "Inbox", None, 9)]),
+        Action::Delta(
+            "root",
+            None,
+            delta(vec![item("new", 300)], "i", false, false),
+        ),
+        Action::Files(
+            "root",
+            (None, 0),
+            page(vec![held("a", 200, 1), held("b", 100, 2)], true),
+        ),
+        // A page that is lost is asked for again as it was.
+        Action::Files(
+            "root",
+            (Some(100), 1),
+            Err(RemoteError::new(RemoteErrorKind::RateLimited, "slow down")),
+        ),
+        // One of the same second, one that cannot be read, one without files.
+        Action::Files(
+            "root",
+            (Some(100), 1),
+            page(vec![held("c", 100, 1), None, held("d", 100, 0)], true),
+        ),
+        Action::Files("root", (Some(100), 4), page(vec![held("e", 50, 1)], false)),
+        Action::Item("root", "b", Ok(Some(item("b", 100)))),
+        Action::Item("root", "c", Ok(None)),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("root").mailbox.id;
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    let request = Request::Archive {
+        mailbox: inbox,
+        count: 100,
+    };
+    let coverage = || {
+        let storage = rig.shared.lock().unwrap();
+        storage.archive_coverage(inbox).unwrap().unwrap()
+    };
+    let mut examine = || driver.serve(&ctx, &request).and_then(Reply::archived);
+    assert_eq!(examine().unwrap(), Archived::Advanced);
+    let first = coverage();
+    assert!(examine().is_err());
+    assert_eq!(coverage(), first);
+    assert_eq!(examine().unwrap(), Archived::Advanced);
+    assert_eq!(examine().unwrap(), Archived::Complete);
+    // Nothing is asked once all was examined.
+    assert_eq!(examine().unwrap(), Archived::Complete);
+    let whole = coverage();
+    assert_eq!(
+        (whole.examined, whole.missed, whole.oldest),
+        (6, 1, Some(50))
+    );
+    let account = rig.mailbox("root").mailbox.account;
+    let stored = |remote: &str| {
+        let storage = rig.shared.lock().unwrap();
+        !storage
+            .refs_by_remote(inbox, &[remote.to_owned()])
+            .unwrap()
+            .is_empty()
+    };
+    assert_eq!(rig.shared.lock().unwrap().archive_len(account).unwrap(), 4);
+    assert!(stored("new") && !stored("a") && !stored("b"));
+
+    let mut open = |remote: &str| {
+        let request = Request::OpenArchived {
+            mailbox: inbox,
+            remote: remote.to_owned(),
+        };
+        let reply = driver.serve(&ctx, &request).unwrap();
+        reply.hits().unwrap().0.len()
+    };
+    assert_eq!(open("b"), 1);
+    assert_eq!(open("c"), 0);
+    assert!(stored("b") && !stored("a") && !stored("c"));
     script.assert_done();
 }
 
@@ -6709,6 +6833,72 @@ fn a_heavy_message_is_listed_when_opened_even_while_it_is_snoozed() {
         panic!("{found:?}");
     };
     assert_eq!(listed.part.0, "blob-pdf");
+    script.assert_done();
+}
+
+#[test]
+fn undescribed_messages_are_downloaded_for_their_files_only_when_asked() {
+    let ids = ["f", "e", "d", "c", "b", "a"];
+    let items = ids.into_iter().zip((10..16).rev()).map(|(id, date)| {
+        let metadata = item(id, date);
+        RemoteItem {
+            has_attachments: None,
+            ..metadata
+        }
+    });
+    let broken = |id| Action::RawFailure(id, RemoteError::new(RemoteErrorKind::Protocol, "broken"));
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 6)]),
+        Action::Delta("in", None, delta(items.collect(), "i", false, false)),
+        // The first page: one broken message does not end it.
+        Action::Raw("f", RAW.to_vec()),
+        broken("e"),
+        Action::Raw("d", RAW.to_vec()),
+        Action::Raw("c", RAW.to_vec()),
+        // The second: the server answers for the account.
+        Action::RawFailure("b", RemoteError::new(RemoteErrorKind::Denied, "no")),
+        // Asked again: two broken ones in a row.
+        broken("e"),
+        broken("b"),
+    ]);
+    let (_fx, engine, _, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let scan = |before, download| {
+        let response = engine
+            .query(Query::RefreshAttachmentIndex {
+                account: Some(account),
+                before,
+                limit: 100,
+                cached_only: Vec::new(),
+                download,
+            })
+            .unwrap();
+        let Response::RefreshAttachmentIndex(page) = response else {
+            panic!("{response:?}")
+        };
+        (page.listed, page.unavailable, page.next, page.cached_only)
+    };
+    assert_eq!(scan(None, false), (0, 6, None, vec![account]));
+
+    let (listed, unavailable, next, cached_only) = scan(None, true);
+    assert_eq!((listed, unavailable, cached_only), (3, 1, vec![]));
+    assert!(next.is_some());
+    assert_eq!(scan(next, true), (0, 2, None, vec![account]));
+    let response = engine
+        .query(Query::AttachmentResults {
+            filter: Default::default(),
+            offset: 0,
+            limit: 20,
+        })
+        .unwrap();
+    let Response::AttachmentResults(results) = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!((results.total, results.incomplete), (3, 0));
+
+    assert_eq!(scan(None, true), (0, 3, None, vec![account]));
     script.assert_done();
 }
 

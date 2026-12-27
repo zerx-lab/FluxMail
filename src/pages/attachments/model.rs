@@ -18,6 +18,25 @@ mod tests;
 
 const FOLDED_FILES: usize = 3;
 
+/// Where the archived file `files[index]` is among those of its message once
+/// that is stored: only then its server's own part ids are known.
+pub(super) fn counterpart(
+    files: &[Attachment],
+    index: usize,
+    stored: &[Attachment],
+) -> Option<usize> {
+    let wanted = files.get(index)?;
+    let earlier = files.iter().take(index);
+    let nth = earlier.filter(|file| file.name == wanted.name).count();
+    stored
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.name == wanted.name)
+        .map(|(index, _)| index)
+        .nth(nth)
+        .or_else(|| (files.len() == stored.len()).then_some(index))
+}
+
 #[derive(Clone)]
 pub(super) struct Group {
     pub id: MessageId,
@@ -151,26 +170,32 @@ impl Group {
         }
     }
 
-    fn check_rows(&mut self, selection: &Selection) {
+    /// Whether `selection` holds all `row` stands for, or else a part of it.
+    fn marks(&self, row: &Row, selection: &Selection) -> (bool, bool) {
         let parts = selection.parts(self.id, self.generation);
         let selected = parts.map_or(0, HashMap::len);
-        let mut in_sight = 0;
-        for row in &mut self.rows {
-            match &row.line {
-                Line::File { files, index, .. } => {
-                    row.selected = files
-                        .get(*index)
-                        .is_some_and(|file| parts.is_some_and(|s| s.contains_key(&file.part)));
-                    in_sight += usize::from(row.selected);
-                }
-                Line::Header => {
-                    row.selected = selected == row.count;
-                    row.partial = selected != 0 && !row.selected;
-                }
-                // It comes last and stands for the files that are not shown.
-                Line::More { count, .. } => row.selected = selected - in_sight == *count,
+        let holds = |file: &Attachment| parts.is_some_and(|s| s.contains_key(&file.part));
+        match &row.line {
+            Line::File { files, index, .. } => (files.get(*index).is_some_and(holds), false),
+            Line::Header => {
+                let all = selected == row.count;
+                (all, selected != 0 && !all)
+            }
+            // It stands for the files that are not shown.
+            Line::More { count, .. } => {
+                let shown = self.targets(false).take(FOLDED_FILES);
+                let in_sight = shown.filter(|file| holds(file)).count();
+                (selected - in_sight == *count, false)
             }
         }
+    }
+
+    fn check_rows(&mut self, selection: &Selection) {
+        let mut rows = std::mem::take(&mut self.rows);
+        for row in &mut rows {
+            (row.selected, row.partial) = self.marks(row, selection);
+        }
+        self.rows = rows;
     }
 
     fn rebuild(&mut self, choices: &Choices) {
@@ -191,7 +216,7 @@ pub(super) struct Selected {
 
 type Parts = HashMap<PartId, Selected>;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Selection {
     parts: HashMap<MessageId, (u64, Parts)>,
     pub count: usize,
@@ -204,6 +229,13 @@ impl Selection {
     pub fn parts(&self, id: MessageId, generation: u64) -> Option<&Parts> {
         let (selected, parts) = self.parts.get(&id)?;
         (*selected == generation).then_some(parts)
+    }
+
+    /// Every selected file, those on pages that are not loaded included.
+    pub fn places(&self) -> impl Iterator<Item = Place> {
+        self.parts.iter().flat_map(|(id, (_, parts))| {
+            parts.keys().map(move |part| Place::File(*id, part.clone()))
+        })
     }
 
     fn remove(&mut self, id: MessageId) {
@@ -372,10 +404,7 @@ impl Rows for Display {
     }
 
     fn get(&self, index: usize) -> Option<&Row> {
-        let group = self
-            .groups
-            .get(self.groups.partition_point(|g| g.end <= index))?;
-        group.rows.get(index - (group.end - group.rows.len()))
+        self.at(index).map(|(_, row)| row)
     }
 
     fn position(&self, place: &Place) -> Option<usize> {
@@ -386,6 +415,21 @@ impl Rows for Display {
 }
 
 impl Display {
+    fn at(&self, index: usize) -> Option<(&Group, &Row)> {
+        let group = self
+            .groups
+            .get(self.groups.partition_point(|g| g.end <= index))?;
+        let row = group.rows.get(index - (group.end - group.rows.len()))?;
+        Some((group, row))
+    }
+
+    /// Whether the row at `index` would be selected, or else partly, if
+    /// `selection` were the list's.
+    pub fn marks(&self, index: usize, selection: &Selection) -> Option<(bool, bool)> {
+        self.at(index)
+            .map(|(group, row)| group.marks(row, selection))
+    }
+
     pub fn selected_bytes(&self) -> u64 {
         u64::try_from(self.choices.selection.bytes).unwrap_or(u64::MAX)
     }
@@ -501,6 +545,57 @@ impl Display {
     pub fn replace(&mut self, groups: Vec<Group>) {
         self.groups.clear();
         self.append(groups);
+    }
+
+    /// Puts a message that is stored now in the place of the archived one it
+    /// was, with what was chosen of it.
+    pub fn adopt(&mut self, old: MessageId, hit: AttachmentMatch) {
+        let mut group = Group::new(hit);
+        let Some(index) = self.groups.iter().position(|g| g.id == old) else {
+            return;
+        };
+        // Without files it has no rows. The next answer says what it holds,
+        // and may have been here already.
+        if group.files.is_empty() || self.group(group.id).is_some() {
+            return;
+        }
+        let Some(slot) = self.groups.get_mut(index) else {
+            return;
+        };
+        let same = |part: &PartId| {
+            let at = slot.files.iter().position(|file| file.part == *part)?;
+            let at = counterpart(&slot.files, at, &group.files)?;
+            group.files.get(at).map(|file| file.part.clone())
+        };
+        let matched: HashSet<PartId> = slot.matched.iter().filter_map(same).collect();
+        let choices = &mut self.choices;
+        let chosen: HashSet<PartId> = choices
+            .selection
+            .parts(old, slot.generation)
+            .map(|parts| parts.keys().filter_map(same).collect())
+            .unwrap_or_default();
+        group.matched = matched;
+        choices.selection.remove(old);
+        let files = Rc::clone(&group.files);
+        let files = files.iter().filter(|file| chosen.contains(&file.part));
+        choices.selection.select_files(&group, files);
+        if choices.collapsed.remove(&old) {
+            choices.collapsed.insert(group.id);
+        }
+        if choices.expanded.remove(&old).is_some() {
+            let extra = group.files.len() - group.matched.len();
+            choices.expanded.insert(group.id, extra);
+        }
+        if choices.anchor.as_ref().is_some_and(|a| a.message() == old) {
+            choices.anchor = None;
+        }
+        group.rebuild(choices);
+        *slot = group;
+        let mut end = 0;
+        for group in &mut self.groups {
+            end += group.rows.len();
+            group.end = end;
+        }
     }
 
     pub fn remove(&mut self, ids: &[MessageId]) {
@@ -659,6 +754,49 @@ impl Display {
         }
         self.choices.anchor = Some(anchor);
         self.set_selection(selection);
+    }
+
+    /// The files a band across the rows at `places` selects. Unlike a range,
+    /// it takes only what it touches: an open letter's row stands for none of
+    /// the files listed under it, a folded one for all of them.
+    pub fn banded(&self, places: &HashSet<Place>) -> Selection {
+        let mut touched: HashMap<MessageId, Vec<&Place>> = HashMap::new();
+        for place in places {
+            touched.entry(place.message()).or_default().push(place);
+        }
+        let mut selection = Selection::default();
+        for group in &self.groups {
+            let Some(places) = touched.remove(&group.id) else {
+                continue;
+            };
+            let collapsed = self.choices.collapsed.contains(&group.id);
+            let files = group
+                .targets(self.choices.expanded(group.id))
+                .enumerate()
+                .filter(|(index, file)| {
+                    places.iter().any(|place| match place {
+                        Place::File(_, part) => *part == file.part,
+                        Place::Group(_) => collapsed,
+                        Place::More(_) => *index >= FOLDED_FILES,
+                    })
+                })
+                .map(|(_, file)| file);
+            selection.select_files(group, files);
+        }
+        // Only the selection knows the files of pages that are not loaded.
+        for (id, places) in touched {
+            let Some((generation, parts)) = self.choices.selection.parts.get(&id) else {
+                continue;
+            };
+            for place in places {
+                if let Place::File(_, part) = place
+                    && let Some(file) = parts.get(part)
+                {
+                    selection.insert(id, *generation, part.clone(), file.bytes, file.retained);
+                }
+            }
+        }
+        selection
     }
 
     /// Adds the row's files to the selection, or takes them out.

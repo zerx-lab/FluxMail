@@ -1,19 +1,24 @@
 //! A file-oriented view of mail. Pagination is by source message so a group
 //! cannot be split at a page boundary, even when a search matches one file.
+mod band;
 mod catalog;
 mod model;
+mod older;
 mod retention;
 
 use std::rc::Rc;
+use std::time::Duration;
 
-use fluxmail_proto::{AccountId, AttachmentFilter, Command, Event, MessageId, PartId};
+use fluxmail_proto::{AccountId, ArchivedId, AttachmentFilter, Command, Event, MessageId, PartId};
 use nsh_core::element::{KeyOptions, on_key_with};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use self::{
+    band::Band,
     catalog::PAGE,
-    model::{Display, Question, Selection},
+    model::{Display, Question, Selection, counterpart},
+    older::Older,
 };
 use crate::{
     attachment_actions::AttachmentActions,
@@ -24,7 +29,9 @@ use crate::{
     store::{Store, use_store},
     ui::{
         self,
-        attachments::{self as styled, Action, Cursor, Filters, Note, Place, Rows, Status},
+        attachments::{
+            self as styled, Action, Cursor, Filters, LookStep, Note, Place, Rows, Status,
+        },
     },
 };
 
@@ -120,14 +127,40 @@ enum Pending {
     Retain(bool),
 }
 
+/// What a person asks of a scan; one that catches up with the mailbox does
+/// none of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Ask again for what servers refused.
+    Retry,
+    /// That, and download the messages no server describes.
+    Download,
+    /// Download no more of them.
+    Stop,
+}
+
+/// How long the page catches up with the mailbox before it says so, and how
+/// long after the last time it stops saying so. The bodies of older mail come
+/// in one by one, each with a scan of a moment: telling of every one would
+/// make the indicators flash for minutes.
+const CATCHING_UP: Duration = Duration::from_millis(600);
+
 #[derive(Clone, Copy)]
 struct Center {
     store: Store,
     nav: Nav,
     display: Signal<Display>,
     filters: Signal<Filters>,
+    /// Messages the last whole scan could not tell the files of.
     unresolved: Signal<u32>,
-    refresh: Signal<u64>,
+    /// How many messages a download has yet to deal with, while one runs.
+    fetching: Signal<Option<u32>>,
+    /// The last download left messages out.
+    missed: Signal<bool>,
+    /// Counts what was asked for by hand, with the last of it.
+    refresh: Signal<(u64, Ask)>,
+    /// A person waits for the work under way.
+    awaited: Signal<bool>,
     dirty: Signal<bool>,
     depth: Stored<u32>,
     request: Signal<(u64, bool)>,
@@ -139,6 +172,12 @@ struct Center {
     cursor: Cursor,
     /// The row the preview was opened from, which gets the focus back.
     opened: Stored<Option<Place>>,
+    /// Looks through mail that is only on the servers. The picker shows what
+    /// they found, and starts none.
+    older: Option<Older>,
+    /// An archived message being stored, as its row names it. The list is
+    /// not read again before its files are in its place.
+    opening: Signal<Option<MessageId>>,
     transfer: Transfer,
     retention: retention::Retention,
     account: Memo<Option<AccountId>>,
@@ -146,8 +185,18 @@ struct Center {
 
 impl Center {
     fn load_results(self, more: bool) {
-        self.dirty.set(false);
-        self.request.update(|r| *r = (r.0.wrapping_add(1), more));
+        batch(|| {
+            self.dirty.set(false);
+            self.request.update(|r| *r = (r.0.wrapping_add(1), more));
+        });
+    }
+
+    fn ask(self, ask: Ask) {
+        self.select_failed.set(false);
+        self.refresh
+            .update(|(turn, last)| (*turn, *last) = (turn.wrapping_add(1), ask));
+        // Only now there is work under way to wait for.
+        self.awaited.set(ask != Ask::Stop);
     }
 
     /// Changes which rows there are. If the row with the focus goes, or the
@@ -196,6 +245,83 @@ impl Center {
         }
     }
 
+    /// Stores the message of an archived row, then does `wanted` with it.
+    fn fetch(self, id: ArchivedId, wanted: Action) {
+        let old = id.stand_in();
+        if self.opening.get_untracked().is_some() {
+            return;
+        }
+        let Some((files, targets)) = self.display.with_untracked(|d| {
+            let group = d.group(old)?;
+            let targets: Vec<_> = group
+                .targets(d.choices.expanded(old))
+                .map(|file| file.part.clone())
+                .collect();
+            Some((Rc::clone(&group.files), targets))
+        }) else {
+            return;
+        };
+        self.opening.set(Some(old));
+        spawn(async move {
+            let opened = self.store.open_archived(id).await;
+            let report = |message| self.store.report("notifications.attachment", message);
+            let hit = match opened {
+                Ok(Some(hit)) => hit,
+                Ok(None) => {
+                    report(crate::store::Message::Label("attachments.older.gone"));
+                    self.change_rows(|d| d.remove(&[old]));
+                    self.opening.set(None);
+                    self.dirty.set(true);
+                    return;
+                }
+                Err(_) => {
+                    report(crate::store::Message::MailOperation);
+                    self.opening.set(None);
+                    return;
+                }
+            };
+            let (new, generation) = (hit.group.message.id, hit.generation);
+            let stored: Rc<[_]> = hit.group.attachments.clone().into();
+            self.change_rows(|d| d.adopt(old, hit));
+            self.opening.set(None);
+            self.dirty.set(true);
+            let find = |part: &PartId| {
+                let index = files.iter().position(|file| file.part == *part)?;
+                counterpart(&files, index, &stored)
+            };
+            let actions = self.actions.indexed(generation);
+            match wanted {
+                Action::Original(_) => self.nav.open_attachment_message(new),
+                Action::Preview(_, part) => match find(&part) {
+                    Some(index) => {
+                        let place = stored
+                            .get(index)
+                            .map(|file| Place::File(new, file.part.clone()));
+                        self.opened.replace(place);
+                        actions.preview(new, stored, index);
+                    }
+                    None => report(crate::store::Message::MailOperation),
+                },
+                Action::Save(_, Some(part)) => {
+                    match find(&part).and_then(|index| stored.get(index)) {
+                        Some(file) => actions.save(new, file.clone()),
+                        None => report(crate::store::Message::MailOperation),
+                    }
+                }
+                Action::Save(_, None) => {
+                    let found: Vec<_> = targets
+                        .iter()
+                        .filter_map(|part| stored.get(find(part)?))
+                        .map(|file| (new, generation, file.clone()))
+                        .collect();
+                    let missing = targets.len() - found.len();
+                    self.actions.save_indexed_batch(found, missing);
+                }
+                _ => {}
+            }
+        });
+    }
+
     fn save(self, id: MessageId, part: Option<PartId>) {
         let mut files: Vec<_> = self.display.with_untracked(|d| {
             let Some(group) = d.group(id) else {
@@ -215,6 +341,12 @@ impl Center {
     }
 
     fn handle(self, action: Action) {
+        if let Action::Original(id) | Action::Preview(id, _) | Action::Save(id, _) = &action
+            && let Some(id) = ArchivedId::of(*id)
+        {
+            self.fetch(id, action);
+            return;
+        }
         match action {
             Action::ToggleGroup(id) => {
                 ui::unfold_rows();
@@ -297,9 +429,19 @@ impl Center {
             Action::Reset => self.filters.set(Filters::default()),
             Action::Refresh => {
                 self.pending.set(None);
-                self.select_failed.set(false);
-                self.refresh.update(|n| *n = n.wrapping_add(1));
+                self.ask(Ask::Retry);
                 self.load_results(false);
+            }
+            Action::FetchMissing => self.ask(Ask::Download),
+            Action::StopFetching => self.ask(Ask::Stop),
+            Action::Look(step) => {
+                if let Some(older) = self.older {
+                    match step {
+                        LookStep::Start | LookStep::Resume => older.start(),
+                        LookStep::Stop => older.stop(),
+                        LookStep::Clear => older.clear(),
+                    }
+                }
             }
             Action::LoadMore => self.load_results(true),
         }
@@ -376,9 +518,10 @@ fn center(
     let filters = signal(Filters::default());
     let display = signal_with(Display::default(), SignalEquals::Never);
     let actions = AttachmentActions::new();
-    let refresh = signal(0_u64);
+    let refresh = signal((0_u64, Ask::Retry));
     let search = element_ref();
     let cursor = Cursor::new(search);
+    let older = (!picker).then(|| Older::new(store, account));
     let center = Center {
         store,
         nav,
@@ -391,6 +534,9 @@ fn center(
         refresh,
         cursor,
         unresolved: signal(0),
+        fetching: signal(None),
+        missed: signal(false),
+        awaited: signal(false),
         dirty: signal(false),
         depth: stored(PAGE),
         request: signal((0, false)),
@@ -398,6 +544,8 @@ fn center(
         select_failed: signal(false),
         gone: signal_with(None, SignalEquals::Never),
         opened: stored(None),
+        older,
+        opening: signal(None),
     };
     // Include membership even in the unified view: account removal must
     // cancel both requests and clear all displayed names immediately.
@@ -450,9 +598,12 @@ fn center(
     let settled = signal(false);
     let scan = resource(
         move || Some((scope.get(), revision.get(), refresh.get())),
-        move |(scope, _, refresh), _| {
+        move |(scope, _, (turn, ask)), _| {
             let account = scope.0;
-            let retry = asked.replace(refresh) != refresh;
+            let ask = (asked.replace(turn) != turn).then_some(ask);
+            if ask.is_some() {
+                center.missed.set(false);
+            }
             if previous.with(|old| old.as_ref() != Some(&scope)) {
                 // Adding an account can expand the list without invalidating
                 // an ongoing transfer. Switching or losing its scope cannot.
@@ -466,13 +617,21 @@ fn center(
                 }
                 previous.replace(Some(scope));
                 center.unresolved.set(0);
+                center.missed.set(false);
                 scanned.replace(false);
                 settled.set(false);
             }
+            // A new scan ends the download of the one it takes the place of.
+            center.fetching.set(
+                (ask == Some(Ask::Download)).then(|| center.unresolved.get_untracked().max(1)),
+            );
             async move {
-                let result = center.scan(account, retry).await;
+                let result = center.scan(account, ask).await;
                 scanned.replace(true);
-                center.dirty.set(true);
+                batch(|| {
+                    center.fetching.set(None);
+                    center.dirty.set(true);
+                });
                 result
             }
         },
@@ -534,10 +693,24 @@ fn center(
         },
     );
     effect(move || {
-        if center.dirty.get() && !results.loading() && !center.retention.busy() {
+        if center.dirty.get()
+            && !results.loading()
+            && !center.retention.busy()
+            && center.opening.get().is_none()
+        {
             center.load_results(false);
         }
     });
+    if let Some(older) = older {
+        let grown = computed(move || older.grown());
+        let shown = stored(grown.get_untracked());
+        effect(move || {
+            let grown = grown.get();
+            if shown.replace(grown) != grown {
+                center.dirty.set(true);
+            }
+        });
+    }
     // The task may finish after the initiating page has gone. Every open
     // catalog observes the same revision, including cross-account evictions.
     let last = stored(untracked(move || store.attachment_results_revision()));
@@ -637,6 +810,17 @@ fn center(
             center.handle(action);
         }
     };
+    let pointer = is_desktop().then(|| ui::PointerSelection::new(Band::new(center, stale, picker)));
+    // What the band in progress would select. The selection itself, and the
+    // bar that counts it, change once it is let go.
+    let banded =
+        computed(move || pointer?.preview_with(|places| display.with(|d| d.banded(places))));
+    let preview = move |index| {
+        banded.with(|selection| {
+            let selection = selection.as_ref()?;
+            display.with(|d| d.marks(index, selection))
+        })
+    };
     let count = computed(move || display.with(|d| d.total));
     let present = computed(move || display.with(|d| d.len() > 0));
     let unready = computed(move || {
@@ -700,7 +884,33 @@ fn center(
             });
         }
     });
-    let loading = computed(move || scan.loading() || results.loading() || center.dirty.get());
+    let look = computed(move || older.and_then(Older::look));
+    let more = computed(move || display.with(|d| d.next.is_some()));
+    let loading_more = computed(move || {
+        results.loading() && !stale.get() && center.request.with(|(_, more)| *more)
+    });
+    let working = computed(move || scan.loading() || results.loading() || center.dirty.get());
+    effect(move || {
+        if !working.get() {
+            center.awaited.set(false);
+        }
+    });
+    let lasting = signal(false);
+    effect(move || {
+        let working = working.get();
+        if working != lasting.get_untracked() {
+            // Dropped when that changes first.
+            spawn(async move {
+                timer(CATCHING_UP).await;
+                lasting.set(working);
+            });
+        }
+    });
+    // What a person waits for shows at once, the rest once it takes time.
+    let loading = computed(move || {
+        let awaited = center.awaited.get() || !settled.get() || stale.get() || loading_more.get();
+        lasting.get() || working.get() && awaited
+    });
     let failed = computed(move || {
         (scan.with_error(|e| e.is_some()) && !scan.loading())
             || (results.with_error(|e| e.is_some()) && !results.loading())
@@ -721,27 +931,29 @@ fn center(
         })
     });
     let note = computed(move || {
-        let unavailable = center
-            .unresolved
-            .get()
-            .saturating_add(display.with(|d| d.incomplete));
+        let unresolved = center.unresolved.get();
+        let unavailable = unresolved.saturating_add(display.with(|d| d.incomplete));
         if center.select_failed.get() {
             Note::Failed("attachments.selection_failed")
         } else if present.get() && failed.get() {
             Note::Failed("attachments.scan_failed")
+        } else if let Some(left) = center.fetching.get() {
+            Note::Fetching(left)
         } else if present.get() && loading.get() {
             Note::Scanning
+        } else if unresolved > 0 && center.missed.get() {
+            Note::Missed(unresolved)
         } else if unavailable > 0 {
-            Note::Incomplete(unavailable)
+            Note::Incomplete {
+                count: unavailable,
+                // The others were read, and are encrypted or damaged.
+                fetch: unresolved > 0,
+            }
         } else if present.get() {
             Note::Scope
         } else {
             Note::Quiet
         }
-    });
-    let more = computed(move || display.with(|d| d.next.is_some()));
-    let loading_more = computed(move || {
-        results.loading() && !stale.get() && center.request.with(|(_, more)| *more)
     });
     styled::page()
         .test_id("attachment-center")
@@ -771,7 +983,7 @@ fn center(
                 // Refresh must be available after an initial load failure,
                 // even though there are no selectable results yet.
                 computed(move || {
-                    loading.get() || operating.get() || center.pending.get().is_some()
+                    working.get() || operating.get() || center.pending.get().is_some()
                 }),
                 move || act(Action::Refresh),
             )
@@ -792,7 +1004,13 @@ fn center(
                         display,
                         status,
                         cursor,
-                        move |id, part| actions.busy(id, part) || center.retention.busy(),
+                        pointer,
+                        preview,
+                        move |id, part| {
+                            actions.busy(id, part)
+                                || center.retention.busy()
+                                || center.opening.get() == Some(id)
+                        },
                         act,
                     )
                 },
@@ -808,6 +1026,7 @@ fn center(
                 more,
                 loading_more,
                 move || results.loading() || stale.get() || results.with_error(|e| e.is_some()),
+                look,
                 cursor,
                 act,
             )

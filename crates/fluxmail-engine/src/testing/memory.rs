@@ -25,15 +25,15 @@ use super::locked;
 use crate::category;
 use crate::threading::{SUBJECT_WINDOW, SubjectKey, subject_key};
 use crate::{
-    AttachmentListing, Authority, AutocryptPeer, BodyState, ContactCandidate, ContactState,
-    CopyState, DirectoryFields, DirtyMessage, DkimSetup, FlagEdits, HeldKey, HiddenCopy, Inserted,
-    InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
-    MailboxStatus, MailboxUpdate, MailboxesReplaced, MaildropRename, MessageLocation, MessageRef,
-    MessageText, NetworkOptions, NewCopy, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind,
-    OutboxEntry, OutboxPhase, QueueImport, QueuedOp, Relocated, Relocation, SenderLogoRecord,
-    SiteIconRecord, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox,
-    StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, Uid, accepted, contact_search_text,
-    partial, undelivered,
+    ARCHIVE_LIMIT, ArchiveCoverage, ArchivedFiles, AttachmentListing, Authority, AutocryptPeer,
+    BodyState, ContactCandidate, ContactState, CopyState, DirectoryFields, DirtyMessage, DkimSetup,
+    FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationRecord, JunkModel, JunkTraining,
+    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
+    MaildropRename, MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey,
+    NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueueImport,
+    QueuedOp, Relocated, Relocation, SenderLogoRecord, SiteIconRecord, Storage, StorageError,
+    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
+    TokenCounts, Uid, accepted, contact_search_text, partial, undelivered,
 };
 use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
@@ -41,12 +41,30 @@ use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, Te
 #[derive(Clone, Default)]
 pub(crate) struct MemoryStorage(Arc<Mutex<StorageData>>);
 
+/// An id for an archived message, from what names it on the server.
+fn archived_id(mailbox: MailboxId, remote: &str) -> fluxmail_proto::ArchivedId {
+    let uid = remote.parse::<i64>().unwrap_or_default();
+    fluxmail_proto::ArchivedId(mailbox.get() * 1_000_000 + uid)
+}
+
+impl MemoryStorage {
+    /// What a look through old mail found in the mailbox.
+    pub(crate) fn archived(&self, mailbox: MailboxId) -> Vec<ArchivedFiles> {
+        locked(&self.0)
+            .archive
+            .get(&mailbox)
+            .map(|(_, files)| files.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 struct StorageData {
     accounts: Vec<Account>,
     mailboxes: Vec<StoredMailbox>,
     messages: Vec<StoredMessage>,
     catalog: attachments::Clock,
+    archive: HashMap<MailboxId, (ArchiveCoverage, Vec<ArchivedFiles>)>,
     recent: VecDeque<(MessageId, PartId)>,
     identities: Vec<Identity>,
     dkim_setups: Vec<DkimSetup>,
@@ -2005,6 +2023,85 @@ impl Storage for MemoryStorage {
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {
         Ok(locked(&self.0).catalog.source)
+    }
+
+    fn archive_coverage(
+        &self,
+        mailbox: MailboxId,
+    ) -> Result<Option<ArchiveCoverage>, StorageError> {
+        Ok(locked(&self.0)
+            .archive
+            .get(&mailbox)
+            .map(|(coverage, _)| coverage.clone()))
+    }
+
+    fn archive_attachments(
+        &mut self,
+        mailbox: MailboxId,
+        coverage: &ArchiveCoverage,
+        found: Vec<ArchivedFiles>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let (known, files) = data.archive.entry(mailbox).or_default();
+        let mut kept = if known.epoch == coverage.epoch {
+            files.clone()
+        } else {
+            Vec::new()
+        };
+        kept.retain(|old| !found.iter().any(|new| new.remote == old.remote));
+        kept.extend(found);
+        if kept.len() > usize::try_from(ARCHIVE_LIMIT).unwrap_or(usize::MAX) {
+            return Ok(false);
+        }
+        *known = coverage.clone();
+        *files = kept;
+        Ok(true)
+    }
+
+    fn archived_place(
+        &self,
+        id: fluxmail_proto::ArchivedId,
+    ) -> Result<Option<(MailboxId, String)>, StorageError> {
+        Ok(locked(&self.0)
+            .archive
+            .iter()
+            .flat_map(|(&mailbox, (_, held))| held.iter().map(move |one| (mailbox, &one.remote)))
+            .find(|(mailbox, remote)| archived_id(*mailbox, remote) == id)
+            .map(|(mailbox, remote)| (mailbox, remote.clone())))
+    }
+
+    fn forget_archived(&mut self, id: fluxmail_proto::ArchivedId) -> Result<(), StorageError> {
+        for (&mailbox, (_, held)) in &mut locked(&self.0).archive {
+            held.retain(|one| archived_id(mailbox, &one.remote) != id);
+        }
+        Ok(())
+    }
+
+    fn archive_len(&self, account: AccountId) -> Result<u32, StorageError> {
+        let data = locked(&self.0);
+        let held: usize = data
+            .mailboxes
+            .iter()
+            .filter(|stored| stored.mailbox.account == account)
+            .filter_map(|stored| data.archive.get(&stored.mailbox.id))
+            .map(|(_, files)| files.len())
+            .sum();
+        Ok(u32::try_from(held).unwrap_or(u32::MAX))
+    }
+
+    fn clear_archive(&mut self, account: Option<AccountId>) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let StorageData {
+            archive, mailboxes, ..
+        } = &mut *data;
+        archive.retain(|id, _| {
+            account.is_some_and(|account| {
+                !mailboxes
+                    .iter()
+                    .any(|stored| stored.mailbox.id == *id && stored.mailbox.account == account)
+            })
+        });
+        Ok(())
     }
 
     fn attachment_member(

@@ -224,6 +224,51 @@ fn older_messages_follow_an_anchor_in_one_request() {
 }
 
 #[test]
+fn old_mail_with_files_is_paged_by_date_without_images_of_the_text() {
+    let fake = Fake::start();
+    let ids: Vec<String> = [100, 200, 200, 300]
+        .into_iter()
+        .enumerate()
+        .map(|(n, at)| {
+            fake.with(|model| {
+                let mail = Mail::new(&format!("f{n}")).at(1_700_000_000 + at);
+                let id = model.add_email(&["Inbox"], mail.attachment());
+                model.bodies.insert(
+                    id.clone(),
+                    json!({ "attachments": [
+                        { "blobId": "B1", "type": "application/pdf", "name": format!("f{n}.pdf"),
+                          "size": 7, "disposition": "attachment" },
+                        { "blobId": "B2", "type": "image/png", "name": "logo.png",
+                          "size": 7, "disposition": "inline", "cid": "logo" },
+                    ] }),
+                );
+                id
+            })
+        })
+        .collect();
+    fake.with(|model| model.add_email(&["Inbox"], Mail::new("none").at(1_700_000_900)));
+    let mut session = connect(&fake);
+    let folder = inbox(&fake);
+    assert_eq!(session.archive_total(&folder).unwrap(), Some(4));
+    let first = session.archive_page(&folder, None, 0, 2).unwrap();
+    assert!(first.more);
+    assert_eq!(first.messages[0].as_ref().unwrap().remote, ids[3]);
+    let rest = session
+        .archive_page(&folder, Some(1_700_000_200), 1, 5)
+        .unwrap();
+    assert!(!rest.more);
+    let mut names: Vec<String> = first
+        .messages
+        .iter()
+        .chain(&rest.messages)
+        .flat_map(|found| &found.as_ref().unwrap().files)
+        .filter_map(|file| file.name.clone())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["f0.pdf", "f1.pdf", "f2.pdf", "f3.pdf"]);
+}
+
+#[test]
 fn an_anchor_that_left_the_folder_still_orders_by_arrival() {
     let fake = Fake::start();
     let ids = seed(&fake, 5);

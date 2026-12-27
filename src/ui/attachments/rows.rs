@@ -21,8 +21,8 @@ use crate::ui::button::sized_icon_button;
 use crate::ui::tokens::{DISABLED_OPACITY, RING_WIDTH, control_height};
 use crate::ui::tooltip::tip;
 use crate::ui::{
-    ButtonSize, GUTTER, Icon, IconSize, Variant, context_menu, disclosure_chevron, icon, list_date,
-    menu_item, settle, sized_button,
+    BandRows, ButtonSize, GUTTER, Icon, IconSize, PointerSelection, Variant, context_menu,
+    disclosure_chevron, icon, list_date, menu_item, settle, sized_button,
 };
 use details::{availability, detail_modal};
 
@@ -102,7 +102,7 @@ fn needs_caution(file: &Attachment) -> bool {
     is_dangerous_attachment(file) || inspect_attachment_metadata(file).has_warnings()
 }
 
-fn file_icon(file: &Attachment, dangerous: bool) -> Svg {
+pub(super) fn file_icon(file: &Attachment, dangerous: bool) -> Svg {
     let glyph = match attachment_kind(file) {
         AttachmentKind::Pdf | AttachmentKind::Document => Icon::FileText,
         AttachmentKind::Image => Icon::Image,
@@ -142,7 +142,7 @@ const FOLD: Points = px(30.0);
 /// A row's main control. Its press washes the whole row, `before` and
 /// `after` being what the row has on either side of it. It is a view rather
 /// than a `Button`, whose press says nothing of clicks or modifier keys.
-fn row_button(before: Points, after: Points) -> View {
+pub(super) fn row_button(before: Points, after: Points) -> View {
     view()
         .role(AccessibilityRole::Button)
         .group_named(PRESS)
@@ -917,10 +917,15 @@ fn item(
     with_menu(line, row.place(), marks, status, cursor, act)
 }
 
+/// `pointer` selects with a band drawn across the rows. While one is drawn,
+/// `preview` says whether the row at an index would be selected, or else
+/// partly.
 pub(crate) fn results(
     rows: Signal<impl Rows + 'static>,
     status: Status,
     cursor: Cursor,
+    pointer: Option<PointerSelection<impl BandRows>>,
+    preview: impl Fn(usize) -> Option<(bool, bool)> + Copy + 'static,
     saving: impl Fn(MessageId, &PartId) -> bool + Copy + 'static,
     act: impl Fn(Action) + Copy + 'static,
 ) -> impl IntoElement {
@@ -948,27 +953,35 @@ pub(crate) fn results(
             });
             let marks = computed(move || {
                 let index = at.index();
+                let preview = preview(index);
                 rows.with(|items| {
-                    items.get(index).map_or_else(Marks::default, |row| Marks {
-                        first: index == 0,
-                        last: items.get(index + 1).is_none_or(|next| next.id != row.id),
-                        selected: row.selected,
-                        partial: row.partial,
-                        open: !row.collapsed,
-                        way: match pointed.get() {
-                            Some((id, at)) if id == row.id && index < at => Way::Through,
-                            Some((id, at)) if id == row.id && index == at => Way::Here,
-                            _ => Way::Elsewhere,
-                        },
+                    items.get(index).map_or_else(Marks::default, |row| {
+                        let (selected, partial) = preview.unwrap_or((row.selected, row.partial));
+                        Marks {
+                            first: index == 0,
+                            last: items.get(index + 1).is_none_or(|next| next.id != row.id),
+                            selected,
+                            partial,
+                            open: !row.collapsed,
+                            way: match pointed.get() {
+                                Some((id, at)) if id == row.id && index < at => Way::Through,
+                                Some((id, at)) if id == row.id && index == at => Way::Here,
+                                _ => Way::Elsewhere,
+                            },
+                        }
                     })
                 })
             });
-            dynamic(move || {
+            let row = dynamic(move || {
                 content.with(|row| match row {
                     Some(row) => item(row, marks, status, cursor, saving, act, details),
                     None => view(),
                 })
-            })
+            });
+            match pointer {
+                Some(pointer) => pointer.cell(view().child(row), at).into_element(),
+                None => row.into_element(),
+            }
         },
     )
     .key_at(move |index| rows.with(|items| items.get(index).map(Row::key)))
@@ -978,7 +991,10 @@ pub(crate) fn results(
     .element_ref(&cursor.list)
     .flex_1();
     subdued(status.stale)
-        .child(list)
+        .child(match pointer {
+            Some(pointer) => pointer.wrap(list).into_element(),
+            None => list.into_element(),
+        })
         .child((!is_desktop()).then(|| detail_modal(rows, details, status.controls.selecting)))
 }
 

@@ -25,7 +25,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
-use fluxmail_engine::{BackfillPage, Delta, Lookup, RemoteError, RemoteItem};
+use fluxmail_engine::{
+    ArchivePage, ArchivedFiles, BackfillPage, Delta, Lookup, RemoteError, RemoteErrorKind,
+    RemoteItem,
+};
 use fluxmail_proto::{MessageBody, MessageId, SearchCriteria};
 use serde::{Deserialize, Serialize};
 
@@ -658,6 +661,87 @@ impl GraphSession {
                 self.collect(&target, owner, limit, &|_| true)
             }
         }
+    }
+
+    /// How many messages of `folder` have attachments, if Graph tells.
+    pub(crate) fn count_with_files(&self, folder: &str) -> Result<Option<u32>, RemoteError> {
+        #[derive(Deserialize)]
+        struct Counted {
+            #[serde(rename = "@odata.count")]
+            count: Option<u32>,
+        }
+        let target = self.http.under(&format!(
+            "/mailFolders/{}/messages?$filter={}&$select=id&$count=true&$top=1",
+            segment(folder),
+            value("hasAttachments eq true"),
+        ));
+        Ok(self.http.get(&target, None)?.ok()?.json::<Counted>()?.count)
+    }
+
+    /// A page of messages with attachments; each one's are listed without
+    /// their content.
+    pub(crate) fn files_page(
+        &self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        count: u32,
+    ) -> Result<ArchivePage, RemoteError> {
+        let criteria = SearchCriteria {
+            has_attachments: Some(true),
+            before: until.map(|until| until.saturating_add(1)),
+            ..SearchCriteria::default()
+        };
+        let wanted = skip.saturating_add(count);
+        let mut items = self.search(Some(folder), &criteria, wanted)?;
+        let more = u32::try_from(items.len()).is_ok_and(|read| read >= wanted);
+        let skip = usize::try_from(skip).unwrap_or(usize::MAX).min(items.len());
+        items.drain(..skip);
+        let calls: Vec<Call> = items
+            .iter()
+            .map(|item| {
+                Call::get(self.http.under(&format!(
+                    "/messages/{}/attachments?{}",
+                    segment(&item.id),
+                    attachments_options()
+                )))
+            })
+            .collect();
+        let messages = self
+            .http
+            .batch_settled(&calls)?
+            .into_iter()
+            .zip(items)
+            .map(|(answer, item)| {
+                let listed = answer
+                    .ok()
+                    .and_then(|answer| answer.json::<Page<WireAttachment>>());
+                match listed {
+                    Ok(page) => Ok(Some(ArchivedFiles::of(
+                        item,
+                        page.value
+                            .into_iter()
+                            .filter_map(WireAttachment::listed)
+                            .collect(),
+                    ))),
+                    // The whole page would fail the same way.
+                    Err(error)
+                        if matches!(
+                            error.kind,
+                            RemoteErrorKind::RateLimited
+                                | RemoteErrorKind::Paced
+                                | RemoteErrorKind::Unreachable
+                                | RemoteErrorKind::Rejected
+                        ) =>
+                    {
+                        Err(error)
+                    }
+                    // Counted as missed.
+                    Err(_) => Ok(None),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ArchivePage { messages, more })
     }
 
     /// The ids of the unread messages of `folder` received before `before`

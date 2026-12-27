@@ -12,6 +12,7 @@ mod account_tools_tests;
 mod alert_rules;
 #[cfg(test)]
 mod alert_tests;
+mod archive;
 mod attachment_leases;
 pub(crate) mod attachment_retention;
 pub(crate) use attachment_leases::{RetentionLease, StagedFile};
@@ -258,6 +259,7 @@ pub(crate) struct Store {
     mail_burst: Stored<Option<u32>>,
     attachment_revision: Signal<u64>,
     attachment_saves: attachments::AttachmentSaves,
+    archive_scans: archive::ArchiveScans,
     contacts_revision: Signal<u64>,
     calendar_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
@@ -347,6 +349,7 @@ impl Store {
             mail_burst: stored(None),
             attachment_revision: signal(0),
             attachment_saves: attachments::AttachmentSaves::new(),
+            archive_scans: archive::ArchiveScans::new(),
             contacts_revision: signal(0),
             calendar_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),

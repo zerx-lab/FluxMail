@@ -6,7 +6,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
-use fluxmail_engine::{RemoteError, RemoteItem, parse};
+use fluxmail_engine::{ArchivedFiles, RemoteError, RemoteErrorKind, RemoteItem, parse};
 use fluxmail_proto::{
     Attachment, AttachmentLocation, MessageBody, MessageFlags, MessageId, PartId,
 };
@@ -288,6 +288,117 @@ pub(crate) fn get_many(
             Err(error) => Err(error),
         })
         .collect())
+}
+
+/// How deep a message's parts are asked for. Gmail cannot leave the content
+/// out at every depth with one mask, so each level is named.
+const PART_LEVELS: usize = 6;
+
+/// The mask for a message's structure without the content of its texts.
+fn structure_fields() -> String {
+    let part = "mimeType,filename,headers,body/size";
+    let mut fields = part.to_owned();
+    for _ in 1..PART_LEVELS {
+        fields = format!("{part},parts({fields})");
+    }
+    format!("id,internalDate,payload({fields})")
+}
+
+impl MimePart {
+    /// Adds the parts that are files to `out`; `false` when some may lie
+    /// deeper than was asked for.
+    fn files<'a>(&'a self, related: bool, out: &mut Vec<&'a Self>) -> bool {
+        let Some(subtype) = self
+            .mime_type
+            .split_once('/')
+            .filter(|(media, _)| media.eq_ignore_ascii_case("multipart"))
+            .map(|(_, subtype)| subtype)
+        else {
+            if self.has_files(related) {
+                out.push(self);
+            }
+            return true;
+        };
+        if subtype.eq_ignore_ascii_case("encrypted") {
+            return true;
+        }
+        if self.parts.is_empty() {
+            return false;
+        }
+        let related = related || subtype.eq_ignore_ascii_case("related");
+        self.parts.iter().all(|part| part.files(related, out))
+    }
+}
+
+/// The files of each message, in the order of `ids`; `None` for one that is
+/// gone or that Gmail cannot give.
+pub(crate) fn archived_files(
+    http: &Http,
+    ids: &[String],
+) -> Result<Vec<Option<ArchivedFiles>>, RemoteError> {
+    let fields = structure_fields();
+    let paths: Vec<_> = ids
+        .iter()
+        .map(|id| format!("/messages/{}?format=full&fields={fields}", segment(id)))
+        .collect();
+    crate::batch::request(http, ureq::http::Method::GET, &paths)?
+        .into_iter()
+        .map(|part| match part.optional::<Message>() {
+            Ok(Some(message)) => archived(message),
+            Ok(None) => Ok(None),
+            // The whole page would fail the same way.
+            Err(error)
+                if matches!(
+                    error.kind,
+                    RemoteErrorKind::RateLimited
+                        | RemoteErrorKind::Paced
+                        | RemoteErrorKind::Unreachable
+                        | RemoteErrorKind::Rejected
+                ) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                log::warn!("Gmail: the files of a message cannot be read: {error}");
+                Ok(None)
+            }
+        })
+        .collect()
+}
+
+fn archived(message: Message) -> Result<Option<ArchivedFiles>, RemoteError> {
+    let date = epoch_millis(&message.internal_date)?.div_euclid(1_000);
+    let Some(payload) = &message.payload else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    if !payload.files(false, &mut parts) {
+        return Ok(None);
+    }
+    let listing = payload.listing();
+    Ok(Some(ArchivedFiles {
+        date,
+        subject: listing.subject,
+        from: listing.from,
+        to: listing.to,
+        files: parts
+            .into_iter()
+            .enumerate()
+            .map(|(index, part)| Attachment {
+                // Gmail's own ids are long and change with each answer.
+                part: PartId(index.to_string()),
+                name: Some(part.filename.trim())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                mime_type: part.mime_type.to_ascii_lowercase(),
+                size: part.body.size,
+                content_id: None,
+                inline: false,
+                location: AttachmentLocation::Remote,
+            })
+            .collect(),
+        remote: message.id,
+    }))
 }
 
 /// Loads the account's user label names when a message carries one the
@@ -679,6 +790,63 @@ mod tests {
             .into_item(true, &HashMap::new())
             .unwrap();
         assert_eq!(item.has_attachments, Some(true));
+    }
+
+    #[test]
+    fn a_structure_names_nested_files_and_never_asks_for_content() {
+        assert!(!structure_fields().contains("data"));
+        let part = |mime: &str, name: &str, size: u64, headers: serde_json::Value| json!({"mimeType": mime, "filename": name, "headers": headers, "body": {"size": size}});
+        let read = |payload: serde_json::Value| {
+            archived(
+                serde_json::from_value(json!({
+                    "id": "m", "internalDate": "1700000000999", "payload": payload,
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let found = read(json!({
+            "mimeType": "multipart/mixed",
+            "headers": [{"name": "Subject", "value": "Report"}],
+            "parts": [
+                {"mimeType": "multipart/related", "parts": [
+                    part("text/html", "", 9, json!([])),
+                    part("image/png", "logo.png", 5, json!([
+                        {"name": "Content-ID", "value": "<logo>"},
+                    ])),
+                ]},
+                {"mimeType": "multipart/mixed", "parts": [
+                    part("application/pdf", "a.pdf", 11, json!([])),
+                ]},
+                part("message/rfc822", "", 13, json!([])),
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            (found.date, found.subject.as_str()),
+            (1_700_000_000, "Report")
+        );
+        let files: Vec<_> = found
+            .files
+            .iter()
+            .map(|file| (file.name.as_deref(), file.mime_type.as_str(), file.size))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (Some("a.pdf"), "application/pdf", 11),
+                (None, "message/rfc822", 13)
+            ]
+        );
+        // Parts deeper than the mask reaches are unknown, not absent.
+        assert_eq!(read(json!({"mimeType": "multipart/mixed"})), None);
+        // A link to a file elsewhere is no file of the message.
+        assert!(
+            read(part("text/html", "", 9, json!([])))
+                .unwrap()
+                .files
+                .is_empty()
+        );
     }
 
     #[test]

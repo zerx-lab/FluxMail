@@ -301,6 +301,15 @@ pub struct RemoteReceipt<'a> {
     pub reporting_ua: Option<&'a str>,
 }
 
+/// What [`StoreSession::archive_page`] found.
+#[derive(Debug, Default)]
+pub struct ArchivePage {
+    /// `None` for a message the server lists and cannot give.
+    pub messages: Vec<Option<crate::ArchivedFiles>>,
+    /// Whether there are older ones.
+    pub more: bool,
+}
+
 /// One signed-in connection to an object-store mail server. Calls block on
 /// the network; a call that fails with
 /// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable)
@@ -383,6 +392,25 @@ pub trait StoreSession: Send {
     /// engine lists the whole folder anew instead.
     fn items(&mut self, _folder: &str, _ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
         Err(unsupported("the server cannot list single messages"))
+    }
+
+    /// How many messages of `folder` the server says hold files; `None` when
+    /// it does not tell.
+    fn archive_total(&mut self, _folder: &str) -> Result<Option<u32>, RemoteError> {
+        Ok(None)
+    }
+
+    /// Up to `count` messages of `folder` that hold files, newest first:
+    /// those received at `until` (Unix seconds) or before, without the first
+    /// `skip`. No content is downloaded.
+    fn archive_page(
+        &mut self,
+        _folder: &str,
+        _until: Option<i64>,
+        _skip: u32,
+        _count: u32,
+    ) -> Result<ArchivePage, RemoteError> {
+        Err(unsupported("the server cannot list old files"))
     }
 
     /// The id of a message of `folder` whose `Message-ID` header is

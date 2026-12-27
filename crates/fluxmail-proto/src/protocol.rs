@@ -64,9 +64,32 @@ pub enum Query {
         /// with an empty list so a recovered account can be queried again.
         #[serde(default)]
         cached_only: Vec<AccountId>,
+        /// Also download the messages whose server does not tell what files
+        /// they hold. It costs a request each, and all but the heaviest are
+        /// transferred whole.
+        #[serde(default)]
+        download: bool,
     },
-    /// A page of complete groups in a stable order. Restart at zero if the
-    /// revision differs from the preceding page.
+    /// How far the account's old mail was looked through. Asks no server.
+    AttachmentArchive {
+        account: AccountId,
+    },
+    /// Looks through one batch of the account's mail that is older than what
+    /// is stored, and answers how far that came. The messages are not stored,
+    /// only the names and sizes of their files. Ask again to go on.
+    ScanAttachmentArchive {
+        account: AccountId,
+    },
+    /// Stores one message of the archive and lists its files, so that they
+    /// can be read like any other's. The answer has no files when they could
+    /// not be listed. `None` when its server has the message no more: the
+    /// archive has forgotten it then.
+    OpenArchived {
+        id: crate::ArchivedId,
+    },
+    /// A page of complete groups in a stable order, of stored mail and of
+    /// the files found in old mail. Restart at zero if the revision differs
+    /// from the preceding page.
     AttachmentResults {
         filter: crate::AttachmentFilter,
         offset: u32,
@@ -673,6 +696,9 @@ pub enum Response {
     Mailboxes(Vec<Mailbox>),
     Messages(Vec<MessageSummary>),
     RefreshAttachmentIndex(crate::AttachmentProgress),
+    AttachmentArchive(crate::ArchiveProgress),
+    ScanAttachmentArchive(crate::ArchiveProgress),
+    OpenArchived(Option<crate::AttachmentMatch>),
     AttachmentResults(crate::AttachmentResults),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
@@ -1057,6 +1083,11 @@ pub enum Command {
     /// Answered with [`Event::AttachmentIndexChanged`] when there are any;
     /// [`Query::RefreshAttachmentIndex`] then does the asking.
     RetryAttachments {
+        account: Option<AccountId>,
+    },
+    /// Forgets the files found in old mail that is only on the servers, and
+    /// how far it was looked through.
+    ClearAttachmentArchive {
         account: Option<AccountId>,
     },
     /// Appends the messages of `data` to the folder, with the read, answered,
@@ -4383,6 +4414,7 @@ mod tests {
             before: None,
             limit: 50,
             cached_only: vec![AccountId::new(1)],
+            download: true,
         });
         round_trip(&Response::AttachmentResults(crate::AttachmentResults {
             revision: 42,

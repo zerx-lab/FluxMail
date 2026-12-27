@@ -49,6 +49,19 @@ impl GraphSession {
 }
 
 impl StoreSession for GraphSession {
+    fn archive_total(&mut self, folder: &str) -> Result<Option<u32>, RemoteError> {
+        self.count_with_files(folder)
+    }
+
+    fn archive_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        count: u32,
+    ) -> Result<fluxmail_engine::ArchivePage, RemoteError> {
+        self.files_page(folder, until, skip, count)
+    }
     fn features(&self) -> StoreFeatures {
         // No push (change notifications need a public endpoint), no
         // subscriptions, no quota resource. A draft carries a deferred send

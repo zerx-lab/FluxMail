@@ -1455,6 +1455,7 @@ fn refresh_page(
             before,
             limit,
             cached_only,
+            download: false,
         })
         .unwrap();
     let Response::RefreshAttachmentIndex(progress) = response else {
@@ -1478,6 +1479,68 @@ fn indexed_files(engine: &Engine, account: AccountId) -> fluxmail_proto::Attachm
         panic!("{response:?}")
     };
     results
+}
+
+#[test]
+fn a_check_of_old_mail_adds_to_the_list_once_and_opening_gives_files_to_read() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["a", "b", "c", "d"] {
+        let uid = fx.server.deliver("INBOX", subject, seen());
+        fx.server
+            .set_structure("INBOX", uid, catalog_file("1"), Vec::new());
+    }
+    let (engine, _, account) = synced(&fx, manual_sync(2));
+    refresh_index(&engine, account, None, Vec::new());
+    assert_eq!(indexed_files(&engine, account).total, 2);
+    let check = || {
+        let response = engine
+            .query(Query::ScanAttachmentArchive { account })
+            .unwrap();
+        let Response::ScanAttachmentArchive(progress) = response else {
+            panic!("{response:?}")
+        };
+        progress
+    };
+    let first = check();
+    assert_eq!(first.state, fluxmail_proto::ArchiveState::Complete);
+    assert_eq!((first.examined, first.found), (2, 2));
+    let listed = indexed_files(&engine, account);
+    assert_eq!(listed.total, 4);
+
+    // Checked again: what is known is not asked for.
+    fx.server.clear_calls();
+    assert_eq!(check(), first);
+    assert!(fx.server.calls().is_empty());
+
+    let old = listed
+        .groups
+        .iter()
+        .find_map(|hit| {
+            let id = fluxmail_proto::ArchivedId::of(hit.group.message.id)?;
+            (hit.group.message.subject == "a").then_some(id)
+        })
+        .unwrap();
+    let response = engine.query(Query::OpenArchived { id: old }).unwrap();
+    let Response::OpenArchived(Some(opened)) = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!(opened.group.message.subject, "a");
+    assert_eq!(
+        fluxmail_proto::ArchivedId::of(opened.group.message.id),
+        None
+    );
+    let names: Vec<_> = opened.group.attachments.iter().map(|f| &f.name).collect();
+    assert_eq!(names, [&Some("same.pdf".to_owned())]);
+    let generation = engine
+        .query(Query::AttachmentGeneration {
+            message: opened.group.message.id,
+        })
+        .unwrap();
+    assert_eq!(
+        generation,
+        Response::AttachmentGeneration(Some(opened.generation))
+    );
 }
 
 #[test]
@@ -1580,6 +1643,7 @@ fn attachment_index_asks_in_bounded_batches_and_a_refused_message_fails_alone() 
             before: Some(MessageId::new(9999)),
             limit: 1,
             cached_only: Vec::new(),
+            download: false,
         }),
         Err(Error::MessageNotFound(_))
     ));

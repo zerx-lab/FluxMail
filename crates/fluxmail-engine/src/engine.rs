@@ -186,9 +186,17 @@ impl Engine {
                 before,
                 limit,
                 cached_only,
+                download,
             } => self
-                .refresh_attachment_index(account, before, limit, cached_only)
+                .refresh_attachment_index(account, before, limit, cached_only, download)
                 .map(Response::RefreshAttachmentIndex),
+            Query::AttachmentArchive { account } => self
+                .attachment_archive(account)
+                .map(Response::AttachmentArchive),
+            Query::ScanAttachmentArchive { account } => self
+                .scan_attachment_archive(account)
+                .map(Response::ScanAttachmentArchive),
+            Query::OpenArchived { id } => self.open_archived(id).map(Response::OpenArchived),
             Query::AttachmentResults {
                 filter,
                 offset,
@@ -624,6 +632,9 @@ impl Engine {
             Command::DecideSenders { senders, decision } => self.decide_senders(&senders, decision),
             Command::ForgetSenders { senders } => self.forget_senders(&senders),
             Command::RetryAttachments { account } => self.retry_attachments(account),
+            Command::ClearAttachmentArchive { account } => {
+                Ok(self.shared.lock()?.clear_archive(account)?)
+            }
             Command::ImportMessages {
                 mailbox,
                 format,

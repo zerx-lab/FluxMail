@@ -511,6 +511,26 @@ impl StorageData {
                 sent,
             });
         }
+        // Archived files follow whatever the filter and the order: those are
+        // the database's to tell.
+        if !filter.local_only && !filter.recent && results.next.is_none() {
+            for stored in &self.mailboxes {
+                let mailbox = &stored.mailbox;
+                let held = self.archive.get(&mailbox.id).map(|(_, held)| held);
+                if filter.account.is_some_and(|id| id != mailbox.account) {
+                    continue;
+                }
+                for message in held.into_iter().flatten() {
+                    results.total += u32::try_from(message.files.len()).unwrap();
+                    results.groups.push(message.clone().listed(
+                        super::archived_id(mailbox.id, &message.remote),
+                        mailbox.account,
+                        mailbox.id,
+                        mailbox.role == MailboxRole::Sent,
+                    ));
+                }
+            }
+        }
         results
     }
 }

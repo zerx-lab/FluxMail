@@ -19,6 +19,7 @@ use super::{Between, Driver, Listen, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared};
 use crate::{Error, Login, MailSession, RemoteError};
 
+mod archive;
 pub(crate) mod listen;
 mod prefetch;
 mod serve;

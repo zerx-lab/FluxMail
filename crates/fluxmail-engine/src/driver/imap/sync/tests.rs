@@ -4,7 +4,7 @@ use fluxmail_proto::{AccountId, Mailbox, MailboxRole, MessageId, MessageSummary}
 use super::super::prefetch::{self, BATCH, PASS};
 use super::super::serve;
 use super::*;
-use crate::driver::Request;
+use crate::driver::{Archived, Request};
 use crate::shared::{Shared, Signals};
 use crate::testing::{Call, Fixture, PASSWORD, imap_settings, manual_sync, person, seen, unseen};
 use crate::{Connector, Credential, EngineOptions, Login, Storage};
@@ -117,6 +117,24 @@ impl Rig {
         .unwrap();
     }
 
+    /// Looks through `count` messages older than what is stored for files.
+    fn archive(&mut self, name: &str, count: u32) -> Archived {
+        let mailbox = self.mailbox(name).id;
+        let ctx = Ctx {
+            shared: &self.shared,
+            account: self.account,
+            signals: &self.signals,
+        };
+        serve::answer(
+            self.session.as_mut(),
+            &ctx,
+            &Request::Archive { mailbox, count },
+        )
+        .unwrap()
+        .archived()
+        .unwrap()
+    }
+
     /// Stores one message of the server's mailbox by its uid alone, as a
     /// search hit or an answered move does.
     fn store_alone(&mut self, name: &str, uid: Uid) {
@@ -210,6 +228,116 @@ impl Rig {
             .find(|message| message.subject == subject)
             .unwrap_or_else(|| panic!("no stored message {subject}"))
     }
+}
+
+/// Makes the message one file of this name.
+fn attach(rig: &Rig, uid: Uid, name: &str) {
+    let file = crate::BodyPart {
+        section: "1".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        params: Vec::new(),
+        disposition: Some(crate::Disposition {
+            kind: "attachment".to_owned(),
+            params: vec![("filename".to_owned(), name.to_owned())],
+        }),
+        content_id: None,
+        encoding: crate::PartEncoding::SevenBit,
+        size: 4,
+        parts: Vec::new(),
+    };
+    rig.fx.server.set_structure("INBOX", uid, file, Vec::new());
+}
+
+#[test]
+fn a_look_through_old_mail_outlives_refusals_lost_connections_and_renumbering() {
+    let mut rig = Rig::new(1);
+    inbox_with(&rig, &["a", "b", "c", "d"]);
+    for (uid, name) in [(1, "a.pdf"), (2, "b.pdf"), (3, "c.pdf")] {
+        attach(&rig, uid, name);
+    }
+    rig.sync().unwrap();
+    let mailbox = rig.mailbox("INBOX").id;
+
+    // A lost connection leaves what was recorded as it was.
+    rig.fx
+        .server
+        .drop_on(|call| matches!(call, Call::FetchStructures(_)));
+    let request = Request::Archive { mailbox, count: 3 };
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    assert!(serve::answer(rig.session.as_mut(), &ctx, &request).is_err());
+    assert_eq!(rig.fx.storage.archive_coverage(mailbox).unwrap(), None);
+
+    // One message the server will not describe costs only itself.
+    let mut rig = Rig::new(1);
+    inbox_with(&rig, &["a", "b", "c", "d"]);
+    for (uid, name) in [(1, "a.pdf"), (2, "b.pdf"), (3, "c.pdf")] {
+        attach(&rig, uid, name);
+    }
+    rig.sync().unwrap();
+    let mailbox = rig.mailbox("INBOX").id;
+    rig.fx
+        .server
+        .refuse(|call| matches!(call, Call::FetchStructures(uids) if uids.contains(&2)));
+    assert_eq!(rig.archive("INBOX", 3), Archived::Complete);
+    let coverage = rig.fx.storage.archive_coverage(mailbox).unwrap().unwrap();
+    assert_eq!((coverage.examined, coverage.missed), (3, 1));
+    assert_eq!(rig.fx.storage.archived(mailbox).len(), 2);
+
+    // The numbers mean other messages now: once a sync has seen it, the look
+    // starts over and keeps nothing found by the old ones.
+    rig.fx.server.renumber("INBOX", 99);
+    for subject in ["x", "y"] {
+        rig.fx.server.deliver("INBOX", subject, seen());
+    }
+    attach(&rig, 1, "x.pdf");
+    rig.sync().unwrap();
+    let mailbox = rig.mailbox("INBOX").id;
+    assert_eq!(rig.archive("INBOX", 3), Archived::Complete);
+    let coverage = rig.fx.storage.archive_coverage(mailbox).unwrap().unwrap();
+    assert_eq!((coverage.epoch.as_str(), coverage.examined), ("99", 1));
+    assert_eq!(rig.fx.storage.archived(mailbox).len(), 1);
+}
+
+#[test]
+fn old_mail_is_looked_through_in_batches_without_being_stored() {
+    let mut rig = Rig::new(2);
+    inbox_with(&rig, &["a", "b", "c", "d", "e", "f"]);
+    attach(&rig, 1, "report.pdf");
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["f", "e"]);
+    rig.events();
+
+    let mailbox = rig.mailbox("INBOX").id;
+    let coverage = |rig: &Rig| rig.fx.storage.archive_coverage(mailbox).unwrap().unwrap();
+    assert_eq!(rig.archive("INBOX", 2), Archived::Advanced);
+    let first = coverage(&rig);
+    assert_eq!((first.examined, first.total), (2, Some(4)));
+    assert!(!first.complete);
+
+    // What is asked next goes on from what was recorded, not from the start.
+    assert_eq!(rig.archive("INBOX", 2), Archived::Complete);
+    let last = coverage(&rig);
+    assert_eq!((last.examined, last.total), (4, Some(4)));
+    assert!(last.complete);
+    assert_eq!(last.missed, 0);
+    let names: Vec<_> = rig
+        .fx
+        .storage
+        .archived(mailbox)
+        .into_iter()
+        .flat_map(|message| message.files)
+        .map(|file| file.name.unwrap())
+        .collect();
+    assert_eq!(names, ["report.pdf"]);
+
+    assert_eq!(rig.archive("INBOX", 2), Archived::Complete);
+    assert_eq!(coverage(&rig), last);
+    assert_eq!(rig.subjects("INBOX"), ["f", "e"]);
+    assert!(rig.events().is_empty());
 }
 
 fn upserted(events: &[Event]) -> Vec<MessageSummary> {

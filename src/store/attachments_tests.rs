@@ -20,7 +20,7 @@ use nsh_core::{
     platform::{Idiom, Os},
 };
 use nsh_engine::{Clock, EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
 use super::*;
@@ -43,6 +43,8 @@ const CENTER: &str = "role:tab[Attachment Center]";
 const PROGRESS: &str = "id:attachment-save-progress";
 const UNRESOLVED: &str =
     "Attachment details unavailable for 1 message, such as encrypted or not yet downloaded mail";
+const SCOPE: &str = "Synced mail · Excludes spam, trash and snoozed messages";
+const SCANNING: &str = "Finding attachments · Results are still loading";
 
 /// What a file holds, so a test can tell whose bytes were written.
 fn content(name: &str) -> Vec<u8> {
@@ -54,6 +56,8 @@ struct Catalog {
     /// Messages by id, newest first, with the names of their files.
     messages: Vec<(i64, Vec<String>)>,
     revision: u64,
+    /// Messages whose files only a download tells, newest first.
+    undescribed: Vec<(i64, Vec<String>)>,
     cached: Vec<(i64, String)>,
     offline: bool,
     modern: bool,
@@ -62,6 +66,8 @@ struct Catalog {
     other_account_message: Option<i64>,
     results: usize,
     scans: usize,
+    /// How long the engine takes over a page of the scan.
+    scan_time: Duration,
     delay_next_page: bool,
     fail_results: bool,
     /// Mail arrives after this many more answers, between two pages.
@@ -158,6 +164,10 @@ impl Catalog {
                 })
             })
             .collect();
+        let mut hits = hits;
+        if scope.is_none_or(|wanted| wanted == ACCOUNT) {
+            hits.extend(OLD_MAIL.with_borrow(|old| old.listed(self, query)));
+        }
         let end = offset + limit;
         AttachmentResults {
             total: u32::try_from(hits.iter().map(|hit| hit.matched.len()).sum::<usize>()).unwrap(),
@@ -167,10 +177,106 @@ impl Catalog {
                 .skip(offset as usize)
                 .take(limit as usize)
                 .collect(),
-            revision: self.revision,
+            revision: self.revision
+                + OLD_MAIL.with_borrow(|old| {
+                    u64::from(old.done) + u64::try_from(old.opened.len()).unwrap()
+                }),
             ..Default::default()
         }
     }
+}
+
+const OLD_BATCH: Duration = Duration::from_millis(400);
+/// The old message its server has no more, and the id others get when stored.
+const OLD_GONE: i64 = 2;
+const OLD_STORED: i64 = 500;
+
+/// Old mail of the account: a hundred messages a batch, one with a file.
+#[derive(Default)]
+struct OldMail {
+    batches: u32,
+    done: u32,
+    /// How many of the next batches fail, as when the connection is lost.
+    failures: u32,
+    /// Those that were opened: stored now, or found to be gone.
+    opened: Vec<i64>,
+}
+
+impl OldMail {
+    fn progress(&self) -> fluxmail_proto::ArchiveProgress {
+        fluxmail_proto::ArchiveProgress {
+            state: if self.done < self.batches {
+                fluxmail_proto::ArchiveState::Partial
+            } else {
+                fluxmail_proto::ArchiveState::Complete
+            },
+            examined: self.done * 100,
+            total: self.batches * 100,
+            found: self.done,
+            ..Default::default()
+        }
+    }
+
+    fn listed(&self, catalog: &Catalog, query: &str) -> Vec<AttachmentMatch> {
+        (1..=i64::from(self.done))
+            .filter(|id| !self.opened.contains(id))
+            .map(|id| {
+                let name = format!("old-{id}.txt");
+                // Numbered otherwise than once it is stored.
+                let file = Attachment {
+                    part: PartId("listed".to_owned()),
+                    ..catalog.file(-id, 0, &name)
+                };
+                old_letter(fluxmail_proto::ArchivedId(id).stand_in(), id, file)
+            })
+            .filter(|hit| {
+                let file = hit.group.attachments.first().unwrap();
+                file.name.as_ref().unwrap().contains(query)
+            })
+            .collect()
+    }
+
+    /// Stores the message, unless its server has it no more.
+    fn open(&mut self, id: i64) -> Option<AttachmentMatch> {
+        self.opened.push(id);
+        if id == OLD_GONE {
+            return None;
+        }
+        let name = format!("old-{id}.txt");
+        let stored = OLD_STORED + id;
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.messages.push((stored, vec![name.clone()]));
+            catalog.revision += 1;
+            Some(old_letter(
+                MessageId::new(stored),
+                id,
+                catalog.file(stored, 0, &name),
+            ))
+        })
+    }
+}
+
+fn old_letter(id: MessageId, number: i64, file: Attachment) -> AttachmentMatch {
+    AttachmentMatch {
+        generation: 1,
+        matched: vec![file.part.clone()],
+        group: AttachmentGroup {
+            message: serde_json::from_value(serde_json::json!({
+                "id": id, "account": ACCOUNT, "mailbox": 1, "thread": id,
+                "subject": format!("Old letter {number}"), "to": [], "cc": [], "date": -number,
+                "flags": fluxmail_proto::MessageFlags::default(), "keywords": [],
+                "size": 42
+            }))
+            .unwrap(),
+            attachments: vec![file],
+        },
+        retained: Vec::new(),
+        sent: false,
+    }
+}
+
+thread_local! {
+    static OLD_MAIL: std::cell::RefCell<OldMail> = std::cell::RefCell::default();
 }
 
 struct Scripted {
@@ -292,20 +398,78 @@ impl Backend for Scripted {
             } => {
                 return self.download(message, part, range, Response::Attachment);
             }
+            Query::ScanAttachmentArchive { .. } => {
+                return Box::pin(async move {
+                    timer(OLD_BATCH).await;
+                    OLD_MAIL.with_borrow_mut(|old| {
+                        if old.failures > 0 {
+                            old.failures -= 1;
+                            return Err(Failure::new(FailureKind::Unavailable, "offline"));
+                        }
+                        old.done = (old.done + 1).min(old.batches);
+                        Ok(Response::ScanAttachmentArchive(old.progress()))
+                    })
+                });
+            }
+            // An account the page calls offline is not asked, as in the engine.
+            Query::RefreshAttachmentIndex {
+                cached_only,
+                download,
+                ..
+            } => {
+                let events = self.sender.clone();
+                return Box::pin(async move {
+                    let time = CATALOG.with_borrow_mut(|catalog| {
+                        catalog.scans += 1;
+                        catalog.scan_time
+                    });
+                    if !time.is_zero() {
+                        timer(time).await;
+                    }
+                    let held =
+                        !cached_only.is_empty() || CATALOG.with_borrow(|catalog| catalog.offline);
+                    // One message a page.
+                    if download && !held {
+                        let (next, listed) = CATALOG.with_borrow_mut(|catalog| {
+                            if catalog.undescribed.is_empty() {
+                                return (None, 0);
+                            }
+                            let message = catalog.undescribed.remove(0);
+                            let id = MessageId::new(message.0);
+                            catalog.messages.push(message);
+                            catalog.revision += 1;
+                            ((!catalog.undescribed.is_empty()).then_some(id), 1)
+                        });
+                        drop(events.try_send(Event::AttachmentIndexChanged));
+                        return Ok(Response::RefreshAttachmentIndex(AttachmentProgress {
+                            next,
+                            listed,
+                            ..Default::default()
+                        }));
+                    }
+                    let undescribed = CATALOG.with_borrow(|catalog| catalog.undescribed.len());
+                    Ok(Response::RefreshAttachmentIndex(AttachmentProgress {
+                        unavailable: u32::try_from(undescribed).unwrap() + u32::from(held),
+                        cached_only: if held { vec![ACCOUNT] } else { Vec::new() },
+                        ..Default::default()
+                    }))
+                });
+            }
             _ => {}
         }
         Box::pin(ready(match query {
-            // An account the page calls offline is not asked, as in the engine.
-            Query::RefreshAttachmentIndex { cached_only, .. } => {
-                CATALOG.with_borrow_mut(|catalog| catalog.scans += 1);
-                let held =
-                    !cached_only.is_empty() || CATALOG.with_borrow(|catalog| catalog.offline);
-                Ok(Response::RefreshAttachmentIndex(AttachmentProgress {
-                    next: None,
-                    unavailable: u32::from(held),
-                    cached_only: if held { vec![ACCOUNT] } else { Vec::new() },
-                }))
+            Query::AttachmentArchive { .. } => {
+                Ok(Response::AttachmentArchive(OLD_MAIL.with_borrow(|old| {
+                    if old.batches == 0 {
+                        Default::default()
+                    } else {
+                        old.progress()
+                    }
+                })))
             }
+            Query::OpenArchived { id } => Ok(Response::OpenArchived(
+                OLD_MAIL.with_borrow_mut(|old| old.open(id.0)),
+            )),
             Query::Accounts => Ok(Response::Accounts(vec![Account {
                 id: ACCOUNT,
                 display_name: "Example".to_owned(),
@@ -335,7 +499,10 @@ impl Backend for Scripted {
         }))
     }
 
-    fn send(&self, _: Command) -> BoxFuture<Result<(), Failure>> {
+    fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if matches!(command, Command::ClearAttachmentArchive { .. }) {
+            OLD_MAIL.with_borrow_mut(|old| old.done = 0);
+        }
         Box::pin(ready(Ok(())))
     }
 
@@ -389,6 +556,15 @@ fn Fixture() -> impl IntoElement {
             catalog.revision += 1;
         });
         store.apply(Event::AttachmentIndexChanged);
+    });
+    on_host_event("old-mail", move |batches| {
+        let batches = u32::try_from(batches.as_u64().unwrap()).unwrap();
+        OLD_MAIL.with_borrow_mut(|old| old.batches = batches);
+        spawn(store.load_archive_progress(vec![ACCOUNT]));
+    });
+    on_host_event("old-mail-failures", move |count| {
+        let count = u32::try_from(count.as_u64().unwrap()).unwrap();
+        OLD_MAIL.with_borrow_mut(|old| old.failures = count);
     });
     let counts = signal(SharedString::default());
     on_host_event("count-queries", move |_| {
@@ -503,6 +679,19 @@ fn Fixture() -> impl IntoElement {
         import.replace(None).unwrap().cancel();
     });
     on_host_event("arrive", move |_| CATALOG.with_borrow_mut(Catalog::arrive));
+    on_host_event("undescribed", move |letters| {
+        let messages = serde_json::from_str(letters.as_str().unwrap()).unwrap();
+        CATALOG.with_borrow_mut(|catalog| catalog.undescribed = messages);
+        store.apply(Event::AttachmentIndexChanged);
+    });
+    on_host_event("scan-time", move |millis| {
+        let time = Duration::from_millis(millis.as_i64().unwrap().try_into().unwrap());
+        CATALOG.with_borrow_mut(|catalog| catalog.scan_time = time);
+    });
+    on_host_event("body-stored", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.revision += 1);
+        store.apply(Event::AttachmentIndexChanged);
+    });
     on_host_event("arrive-between-pages", move |_| {
         CATALOG.with_borrow_mut(|catalog| catalog.arrivals = vec![1, 1]);
     });
@@ -1178,6 +1367,172 @@ fn a_scan_asks_again_an_account_the_last_one_found_offline() {
     send(&mut app, "online").unwrap();
     app.send_host_event("mail", mail.into()).unwrap();
     app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+/// After older mail was listed, its bodies come in one by one, and each of
+/// them starts a scan.
+#[test]
+fn the_line_under_the_list_is_steady_while_bodies_come_in() {
+    let step = Duration::from_millis(25);
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.wait_for(SCOPE).unwrap();
+    app.send_host_event("scan-time", 100.into()).unwrap();
+    for _ in 0..20 {
+        send(&mut app, "body-stored").unwrap();
+        for _ in 0..6 {
+            app.run_for(step).unwrap();
+            assert!(app.shows(SCOPE));
+            assert!(!app.shows(SCANNING));
+        }
+    }
+    // One that takes its time is told of, once and without a break.
+    app.send_host_event("scan-time", 2000.into()).unwrap();
+    send(&mut app, "body-stored").unwrap();
+    app.wait_for(SCANNING).unwrap();
+    app.send_host_event("scan-time", 100.into()).unwrap();
+    app.wait_for_gone(SCANNING, GONE).unwrap();
+    app.wait_for(SCOPE).unwrap();
+}
+
+#[test]
+fn files_of_undescribed_mail_are_fetched_step_by_step_until_stopped() {
+    const FETCH: &str = "id:attachment-fetch";
+    let left = |count| format!("Downloading messages for attachment details · {count} left");
+    let unknown = |count| {
+        format!(
+            "Attachment details unavailable for {count} messages, such as encrypted or not yet downloaded mail"
+        )
+    };
+    let mut app = center(&[(9, &["note.txt"])]).unwrap();
+    let letters: &[(i64, &[&str])] = &[(3, &["c.txt"]), (2, &["b.txt"]), (1, &["a.txt"])];
+    app.send_host_event(
+        "undescribed",
+        serde_json::to_string(letters).unwrap().into(),
+    )
+    .unwrap();
+    app.wait_for(&unknown(3)).unwrap();
+    app.send_host_event("scan-time", 900.into()).unwrap();
+    app.press(FETCH).unwrap();
+    app.wait_for(&left(3)).unwrap();
+    app.wait_for(&left(2)).unwrap();
+    app.wait_for(&preview("c.txt")).unwrap();
+
+    app.press(FETCH).unwrap();
+    app.wait_for(&unknown(2)).unwrap();
+    app.run_for(GONE).unwrap();
+    assert!(app.shows(&unknown(2)));
+    assert!(!app.shows("b.txt"));
+
+    // A server that is away leaves them for another time.
+    send(&mut app, "offline").unwrap();
+    app.press(FETCH).unwrap();
+    app.wait_for("Couldn’t get attachment details for 3 messages")
+        .unwrap();
+    send(&mut app, "online").unwrap();
+    app.press(FETCH).unwrap();
+    app.wait_for(&preview("b.txt")).unwrap();
+    app.wait_for(&preview("a.txt")).unwrap();
+    app.wait_for(SCOPE).unwrap();
+    app.wait_for_gone(FETCH, GONE).unwrap();
+}
+
+const OLD_SCAN: &str = "id:attachment-older-scan";
+const OLD_INTRO: &str = "Synced mail · Older mail has not been checked for attachments";
+const OLD_DONE: &str = "All mail checked · Excludes spam, trash and snoozed messages";
+
+#[test]
+fn old_mail_is_looked_through_only_when_asked_and_goes_on_after_a_stop() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.wait_for(SCOPE).unwrap();
+    assert_eq!(app.screen().count(OLD_SCAN).unwrap(), 0);
+    app.send_host_event("old-mail", 5.into()).unwrap();
+    app.wait_for("Check older mail").unwrap();
+    app.run_for(GONE).unwrap();
+    assert!(app.shows(OLD_INTRO));
+
+    // What is found joins the list the page shows already.
+    app.press(OLD_SCAN).unwrap();
+    app.wait_for(&preview("old-1.txt")).unwrap();
+    assert_eq!(app.screen().count(&preview("note.txt")).unwrap(), 1);
+    app.press(OLD_SCAN).unwrap();
+    app.run_for(GONE).unwrap();
+    // The batch under way when it was stopped is the last one.
+    assert!(app.shows("Continue"));
+    assert_eq!(app.screen().count(&preview("old-5.txt")).unwrap(), 0);
+
+    // A connection lost for a moment ends nothing.
+    app.send_host_event("old-mail-failures", 1.into()).unwrap();
+    app.press(OLD_SCAN).unwrap();
+    app.run_for(Duration::from_secs(12)).unwrap();
+    app.wait_for(OLD_DONE).unwrap();
+    app.wait_for(&preview("old-5.txt")).unwrap();
+    app.wait_for_gone(OLD_SCAN, GONE).unwrap();
+
+    app.answer_dialogs_myself();
+    app.press("id:attachment-older-clear").unwrap();
+    app.answer_dialog(DialogAnswer::Press("Clear".to_owned()))
+        .unwrap();
+    app.wait_for(OLD_INTRO).unwrap();
+    app.wait_for_gone(&preview("old-1.txt"), GONE).unwrap();
+    app.wait_for(&preview("note.txt")).unwrap();
+}
+
+#[test]
+fn a_file_found_in_old_mail_is_read_once_its_message_is_stored() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.send_host_event("old-mail", 3.into()).unwrap();
+    app.press(OLD_SCAN).unwrap();
+    app.wait_for(OLD_DONE).unwrap();
+    app.wait_for(&preview("old-3.txt")).unwrap();
+
+    // A double click: the first selects the row, the second opens it.
+    app.press(&preview("old-1.txt")).unwrap();
+    app.press(&preview("old-1.txt")).unwrap();
+    app.wait_for("Contents of old-1.txt").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Contents of old-1.txt", GONE).unwrap();
+    // It is listed once, in the place it had.
+    app.run_for(GONE).unwrap();
+    assert_eq!(app.screen().count(&preview("old-1.txt")).unwrap(), 1);
+
+    app.press(&preview("old-2.txt")).unwrap();
+    app.press(&preview("old-2.txt")).unwrap();
+    app.wait_for("This message is no longer on the server")
+        .unwrap();
+    app.wait_for_gone(&preview("old-2.txt"), GONE).unwrap();
+}
+
+#[test]
+fn old_files_are_saved_together_with_the_others() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.send_host_event("old-mail", 3.into()).unwrap();
+    app.press(OLD_SCAN).unwrap();
+    app.wait_for(OLD_DONE).unwrap();
+    app.wait_for(&preview("old-3.txt")).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("4 selected").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_until("the files to be saved", Duration::from_secs(10), |_| {
+        names(output.path()).len() == 3
+    })
+    .unwrap();
+    // The one its server has no more is left out.
+    assert_eq!(names(output.path()), ["note.txt", "old-1.txt", "old-3.txt"]);
+}
+
+#[test]
+fn a_look_through_old_mail_gives_up_after_repeated_failures_and_can_go_on() {
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.send_host_event("old-mail", 1.into()).unwrap();
+    app.send_host_event("old-mail-failures", 4.into()).unwrap();
+    app.press(OLD_SCAN).unwrap();
+    app.run_for(Duration::from_secs(90)).unwrap();
+    app.wait_for("Interrupted after 0 messages, 0 with attachments. You can continue")
+        .unwrap();
+    app.press(OLD_SCAN).unwrap();
+    app.wait_for(OLD_DONE).unwrap();
 }
 
 #[test]

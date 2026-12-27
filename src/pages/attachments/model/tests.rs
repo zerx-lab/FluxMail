@@ -355,6 +355,50 @@ fn showing_more_names_the_first_new_file_and_finds_every_row_again() {
 }
 
 #[test]
+fn a_band_takes_only_the_files_it_touches_and_keeps_those_off_the_page() {
+    let mut display = Display {
+        total: 7,
+        revision: Some(1),
+        ..Display::default()
+    };
+    let far = group(3, &["far.pdf"]);
+    display.append([
+        group(1, &["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"]),
+        group(2, &["f.pdf"]),
+        far,
+    ]);
+    let (letter, other) = (MessageId::new(1), MessageId::new(3));
+    let file = |part: &str| Place::File(letter, PartId(part.into()));
+    let count = |display: &Display, places: &[Place]| {
+        display.banded(&places.iter().cloned().collect()).count
+    };
+    // An open letter's row stands for nothing, "more" for what it hides.
+    assert_eq!(count(&display, &[Place::Group(letter)]), 0);
+    assert_eq!(count(&display, &[Place::Group(letter), file("0")]), 1);
+    assert_eq!(count(&display, &[file("2"), Place::More(letter)]), 3);
+
+    let banded = display.banded(&HashSet::from([file("2"), Place::More(letter)]));
+    assert_eq!(display.marks(0, &banded), Some((false, true)));
+    assert_eq!(display.marks(1, &banded), Some((false, false)));
+    assert_eq!(display.marks(3, &banded), Some((true, false)));
+    assert_eq!(display.marks(4, &banded), Some((true, false)));
+
+    display.toggle(letter);
+    assert_eq!(count(&display, &[Place::Group(letter)]), 5);
+
+    // The last letter goes to a page that is not loaded, still selected.
+    display.select(other, None);
+    display.next = Some(1);
+    display.replace(vec![group(2, &["f.pdf"])]);
+    let mut places: HashSet<_> = display.choices.selection.places().collect();
+    places.insert(Place::File(MessageId::new(2), PartId("0".into())));
+    let banded = display.banded(&places);
+    display.set_selection(banded);
+    assert_eq!(display.choices.selection.count, 2);
+    assert_eq!(display.selected_bytes(), 200);
+}
+
+#[test]
 fn another_order_keeps_the_choices_and_another_search_does_not() {
     let question = |query: &str, sort| {
         (

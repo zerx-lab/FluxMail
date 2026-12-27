@@ -1,4 +1,5 @@
 //! Page the matching messages, then expand just those messages into MIME siblings.
+//! Messages that are only on their server are among them, under negative ids.
 
 use fluxmail_engine::StorageError;
 use fluxmail_proto::{
@@ -7,6 +8,7 @@ use fluxmail_proto::{
 };
 use sea_orm::{DatabaseConnection, QueryResult, TransactionTrait, Value};
 
+use crate::attachment_archive;
 use crate::convert::{Refused, encode, role_text};
 use crate::db::{backend, column, query};
 use crate::messages::summaries_of;
@@ -22,8 +24,12 @@ pub(crate) fn attachment_results(
 ) -> Result<AttachmentResults, StorageError> {
     // Keep the summaries and the versioned page in the same read snapshot.
     let tx = db.begin_with_options(Default::default()).map_err(backend)?;
-    let (sql, values) = page_statement(filter, offset, limit)?;
-    let rows = query(&tx, &sql, values)?;
+    let Statements {
+        page,
+        archived,
+        values,
+    } = page_statement(filter, offset, limit)?;
+    let rows = query(&tx, &page, values.clone())?;
     let stats = rows
         .first()
         .ok_or_else(|| StorageError::backend(Refused("missing attachment revision")))?;
@@ -46,10 +52,16 @@ pub(crate) fn attachment_results(
                 ids.push(id);
             }
         }
-        let mut summaries = summaries_of(&tx, &ids)?;
         result.groups.reserve(ids.len());
+        let (old, ids): (Vec<_>, Vec<_>) = ids.into_iter().partition(|&id| id < 0);
+        let mut old = attachment_archive::groups(&tx, &archived, values, &old)?;
+        let mut summaries = summaries_of(&tx, &ids)?;
         for row in &rows {
             let id = MessageId::new(column(row, "message_id")?);
+            if id.get() < 0 {
+                result.groups.extend(old.remove(&id));
+                continue;
+            }
             if let Some(message) = summaries.remove(&id) {
                 result.groups.push(AttachmentMatch {
                     generation: u64::try_from(column::<i64>(row, "generation")?)
@@ -101,11 +113,18 @@ pub(crate) fn attachment(row: &QueryResult) -> Result<Attachment, StorageError> 
     })
 }
 
+struct Statements {
+    page: String,
+    /// Reads the files of archived messages, given their ids after `values`.
+    archived: String,
+    values: Vec<Value>,
+}
+
 fn page_statement(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
-) -> Result<(String, Vec<Value>), StorageError> {
+) -> Result<Statements, StorageError> {
     // Number the bindings so the same predicates can both select groups and
     // mark their matching files without duplicating the search text.
     let mut values = Vec::new();
@@ -114,11 +133,11 @@ fn page_statement(
         format!("?{}", values.len())
     };
     let sent = bind(role_text(MailboxRole::Sent).into());
-    let mut scope = String::from("i.eligible = 1 AND i.pending = 0");
-    if let Some(account) = filter.account {
-        scope.push_str(" AND i.account_id = ");
-        scope.push_str(&bind(account.get().into()));
-    }
+    let account = filter
+        .account
+        .map(|account| format!(" AND i.account_id = {}", bind(account.get().into())))
+        .unwrap_or_default();
+    let scope = format!("i.eligible = 1 AND i.pending = 0{account}");
     let mut criteria = String::new();
     if let Some((start, end)) = filter.dates {
         criteria.push_str(&format!(
@@ -127,11 +146,18 @@ fn page_statement(
             bind(end.into())
         ));
     }
+    // The archive names its columns like the index: what is said of `i` and
+    // `f` below holds for both, except where a message is and who wrote it.
+    let mut old_criteria = format!("{account}{criteria}");
     if let Some(outgoing) = filter.sent {
         let op = if outgoing { "=" } else { "<>" };
         criteria.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
                           WHERE m.id = i.message_id AND b.role {op} {sent})"
+        ));
+        old_criteria.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM mailboxes b
+                          WHERE b.id = i.mailbox_id AND b.role {op} {sent})"
         ));
     }
     if filter.from.is_some() || filter.to.is_some() {
@@ -142,6 +168,7 @@ fn page_statement(
             if let Some(needle) = needle {
                 let pattern = bind(needle.to_lowercase().into());
                 criteria.push_str(&format!(" AND instr(a.{field}, {pattern}) > 0"));
+                old_criteria.push_str(&format!(" AND instr(i.{field}_search, {pattern}) > 0"));
             }
         }
         criteria.push(')');
@@ -233,12 +260,34 @@ fn page_statement(
     // the CTE and walk the ready index in either direction; only the returned
     // groups need a join to individual files. Other orders share one aggregate
     // between the count and the page, including only matching sibling sizes.
+    // Nothing of an archived message was ever downloaded or used. Its files
+    // have the size the server told.
+    let old_matched = matched.replace(SIZE, "f.size");
+    let old_rank = rank.replace(SIZE, "f.size");
+    let old_hits = if filter.recent || filter.local_only {
+        String::new()
+    } else if matched.is_empty() && rank.is_empty() {
+        format!(
+            "UNION ALL
+                SELECT -i.id AS message_id, i.date, i.file_count AS files
+                FROM attachment_archive i WHERE TRUE{old_criteria}"
+        )
+    } else {
+        format!(
+            "UNION ALL
+                SELECT -i.id AS message_id, i.date, COUNT(*) AS files{old_rank}
+                FROM attachment_archive_files f JOIN attachment_archive i ON i.id = f.archive_id
+                WHERE TRUE{old_criteria}{old_matched}
+                GROUP BY f.archive_id"
+        )
+    };
     let hits = if matched.is_empty() && rank.is_empty() {
         format!(
             "hits AS NOT MATERIALIZED (
                 SELECT i.message_id, i.date, i.file_count AS files
                 FROM attachment_index i
                 WHERE {scope} AND i.file_count > 0{criteria}
+                {old_hits}
             )"
         )
     } else {
@@ -249,6 +298,7 @@ fn page_statement(
                 {cache}
                 WHERE {scope}{criteria}{matched}
                 GROUP BY f.message_id
+                {old_hits}
             )"
         )
     };
@@ -276,5 +326,21 @@ fn page_statement(
          LEFT JOIN attachment_pins pin ON pin.message_id = c.message_id AND pin.part = c.part
          ORDER BY {order}, f.ordinal"
     );
-    Ok((sql, values))
+    let archived = format!(
+        "WITH {terms} wanted AS (SELECT value AS id FROM json_each(?{}))
+         SELECT i.id, i.account_id, i.mailbox_id, i.date, i.subject, i.sender, i.recipients,
+             b.role = {sent} AS sent, (1{old_matched}) AS matched,
+             f.part, f.name, f.mime_type, f.size,
+             NULL AS content_id, 0 AS inline, 0 AS local, 0 AS cached
+         FROM wanted w JOIN attachment_archive i ON i.id = w.id
+         JOIN mailboxes b ON b.id = i.mailbox_id
+         JOIN attachment_archive_files f ON f.archive_id = i.id
+         ORDER BY i.id, f.ordinal",
+        values.len() + 1
+    );
+    Ok(Statements {
+        page: sql,
+        archived,
+        values,
+    })
 }

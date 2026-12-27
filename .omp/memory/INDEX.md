@@ -6,7 +6,7 @@
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target;nsh 自动选最新 NDK 并覆盖 CC_*,装坏的 NDK 须移出 sdk/ndk
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH split_view 可用 sidebar_width/content_width 设 min/ideal/max,但不报告用户拖动后的宽度;桌面仍用受控 dock_area 保存和恢复列宽,用 window().restore_bounds(true) 恢复窗口位置;用户嫌切标签抖动:各标签共用侧栏宽度与收起状态并保持挂载,隐藏标签的 on_layout 会报零尺寸,存尺寸须经 while_laid_out
 - [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH(0.11.0 仍在)在 macOS/Windows 默认给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃,可用 content_background(false) 关掉;桌面主窗口表面仍不用 nav_stack/nav_page
-- [cn-imap-quirks](entries/cn-imap-quirks.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 就拒绝 SELECT(Unsafe Login);QQ 邮箱声明 IDLE 但实测不推送 EXISTS,新邮件到达后 SELECT 的 UIDNEXT 可能滞后,无 CONDSTORE/UNSELECT
+- [cn-imap-quirks](entries/cn-imap-quirks.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 就拒绝 SELECT(Unsafe Login);QQ 邮箱声明 IDLE 但实测不推送 EXISTS,新邮件到达后 SELECT 的 UIDNEXT 可能滞后,无 CONDSTORE/UNSELECT;疑似拒绝 UID SEARCH 里的 4294967295,无上界区间发 n:*
 - [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID;FETCH 漏答不代表邮件已删
 - [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已启动已配置账户的同步线程。Store 先订阅，再取全部启动快照(含 Tags、SavedSearches、ReplyReminders)，随后消费事件；测试假后端漏答任一快照查询则整个 Store 不加载
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
@@ -41,5 +41,6 @@
 - [fake-ip-dual-stack](entries/fake-ip-dual-stack.md) · gotcha · 本机代理(Surge/Clash TUN)Fake-IP 同时返回 198.18.0.0/15 与 IPv6 2001:2::/48;限制公网的 HTTP(证书、网站图标、一键退订)必须走 resolve_direct 的 DoH 复查，否则全部被判为非公网
 - [desktop-account-settings](entries/desktop-account-settings.md) · preference · 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
 - [calendar-local-first](entries/calendar-local-first.md) · decision · 日历本地优先:事件存 SQLite,iTIP 邀请按 uid 镜像到账户只读邀请日历;RRULE 按事件时区墙钟展开(DST 不变),floating 按查询 zone;提醒挂 snooze 计时线程,已发键持久化;单实例编辑/删除写 override(含时间/文本/提醒),邀请支持 EXDATE 与先实例后主事件
+- [attachment-archive](entries/attachment-archive.md) · decision · 更早邮件的附件只存精简目录(attachment_archive，每账户上限 20,000 封)，不写 messages；用户要求不多占存储、即用即走，扫描由页面驱动、关页即停；结果并入附件中心主列表，用户嫌单独页面多余；Gmail 只扫“所有邮件”，续查位置用日期而非翻页令牌
 - [glass-shell-and-sheet](entries/glass-shell-and-sheet.md) · preference · 用户嫌整窗铺玻璃发灰不好看；桌面玻璃只作外壳(标题栏、活动栏、侧栏共用一层底色、无分隔线)，列表与阅读栏放在一张实色圆角卡片里；macOS 窗口底用侧栏材质，不用 Liquid Glass
 - [nsh-svg-untrusted](entries/nsh-svg-untrusted.md) · gotcha · NSH 0.11.0 在应用进程内画 SVG,按字节识别(不看文件名与 MIME,含 svgz);三个 mask/pattern 互相引用或嵌套过深会撑爆 512 KB 工作线程栈,直接终止应用。陌生人的 SVG 只画 fluxmail_engine::drawable_svg 给出的抄写件,或在锁死的 WebView 里以 <img> 显示;text_view 的 Markdown 默认加载远程图片,附件须设 images: false

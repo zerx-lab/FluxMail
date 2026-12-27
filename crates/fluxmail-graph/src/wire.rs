@@ -411,6 +411,33 @@ pub(crate) struct WireAttachment {
 }
 
 impl WireAttachment {
+    /// The file as a listing shows it; `None` for an image shown in the text.
+    pub(crate) fn listed(self) -> Option<Attachment> {
+        let shown = self.is_inline.unwrap_or(false)
+            && self
+                .content_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        if shown {
+            return None;
+        }
+        Some(Attachment {
+            part: PartId(self.id.unwrap_or_default()),
+            name: self
+                .name
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty()),
+            mime_type: self
+                .content_type
+                .map(|kind| kind.trim().to_ascii_lowercase())
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            size: u64::try_from(self.size.unwrap_or(0)).unwrap_or(0),
+            content_id: None,
+            inline: false,
+            location: AttachmentLocation::Remote,
+        })
+    }
     pub(crate) fn is_unsupported_or_protected(&self) -> bool {
         if let Some(kind) = self.odata_type.as_deref()
             && !kind.eq_ignore_ascii_case("#microsoft.graph.fileAttachment")

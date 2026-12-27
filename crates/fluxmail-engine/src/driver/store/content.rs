@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
 use super::{
-    Protected, Reply, Request, announce_mailboxes, announce_upserts, protocol,
+    Protected, Reply, Request, announce_mailboxes, announce_upserts, archive, protocol,
     sync::{Reset, store_items},
     throttled, unsupported, usable,
 };
@@ -23,6 +23,10 @@ pub(super) fn answer(
 ) -> Result<Reply, Error> {
     match request {
         Request::Structures { .. } => Err(unsupported("only IMAP serves BODYSTRUCTURE")),
+        Request::Archive { mailbox, count } => {
+            archive::batch(session, ctx, *mailbox, *count).map(Reply::Archived)
+        }
+        Request::OpenArchived { mailbox, remote } => archive::open(session, ctx, *mailbox, remote),
         Request::Body { id, location } => body(session, ctx, *id, location),
         Request::Source { id, location } => {
             let generation = generation_of(ctx, *id)?;

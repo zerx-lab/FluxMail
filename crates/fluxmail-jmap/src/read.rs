@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fluxmail_engine::{BackfillPage, Delta, Lookup, RemoteError, RemoteItem, parse};
+use fluxmail_engine::{
+    ArchivePage, ArchivedFiles, BackfillPage, Delta, Lookup, RemoteError, RemoteItem, parse,
+};
 use fluxmail_proto::{Invitation, MessageBody, MessageId, Quota, QuotaResource, SearchCriteria};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,7 +14,9 @@ use crate::api::{
     Batch, CallError, GetResult, QueryChangesResult, QueryResult, nullable, protocol, unsupported,
 };
 use crate::client::JmapSession;
-use crate::email::{BODY_PROPERTIES, EmailBodyDoc, EmailDoc, LIST_PROPERTIES, QuotaDoc};
+use crate::email::{
+    BODY_PROPERTIES, EmailBodyDoc, EmailDoc, EmailFilesDoc, LIST_PROPERTIES, QuotaDoc,
+};
 use crate::email::{format_utc, parse_date};
 use crate::filter::{email_filter, outside, sort};
 use crate::session::expand;
@@ -664,6 +668,68 @@ impl JmapSession {
             return Ok(filter);
         }
         Ok(outside(filter, &self.discarded_folders()?))
+    }
+
+    /// How many emails of mailbox `folder` have attachments, counted by id:
+    /// a server may refuse to calculate a total.
+    pub(crate) fn count_with_files(&mut self, folder: &str) -> Result<u32, RemoteError> {
+        let account = self.account();
+        let filter = json!({
+            "operator": "AND",
+            "conditions": [{ "inMailbox": folder }, { "hasAttachment": true }],
+        });
+        let ids = self.query_all("Email/query", &account, &filter, &sort())?;
+        Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    }
+
+    /// A page of emails with attachments; those are listed without their
+    /// content.
+    pub(crate) fn files_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        count: u32,
+    ) -> Result<ArchivePage, RemoteError> {
+        let criteria = SearchCriteria {
+            has_attachments: Some(true),
+            before: until.map(|until| until.saturating_add(1)),
+            ..SearchCriteria::default()
+        };
+        let wanted = skip.saturating_add(count);
+        let mut items = self.search(Some(folder), &criteria, wanted)?;
+        let more = u32::try_from(items.len()).is_ok_and(|read| read >= wanted);
+        items.drain(..usize_of(skip).min(items.len()));
+        if items.is_empty() {
+            return Ok(ArchivePage::default());
+        }
+        let account = self.account();
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        let mut batch = Batch::new();
+        let get = batch.call(
+            "Email/get",
+            &account,
+            json!({
+                "ids": ids,
+                "properties": ["id", "attachments"],
+                "bodyProperties": ["blobId", "size", "name", "type", "disposition", "cid"],
+            }),
+        );
+        let reply = self.run(&batch)?;
+        let got: GetResult<EmailFilesDoc> = reply.require(&get)?;
+        let mut files: HashMap<_, _> = got
+            .list
+            .iter()
+            .map(|email| (email.id.as_str(), email.files()))
+            .collect();
+        let messages = items
+            .into_iter()
+            .map(|item| {
+                let files = files.remove(item.id.as_str())?;
+                Some(ArchivedFiles::of(item, files))
+            })
+            .collect();
+        Ok(ArchivePage { messages, more })
     }
 
     /// The ids of the unread emails of mailbox `folder` that arrived before

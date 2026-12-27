@@ -106,19 +106,20 @@ pub use services::{
 pub use shared::Abandon;
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
-    AttachmentListing, AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage,
-    DkimSetup, Filing, FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee,
-    InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
-    MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId, OpKind,
-    OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, Relocated, Relocation, Schedule,
-    SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredMailbox, StoredNetwork,
-    StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial, undelivered,
+    ARCHIVE_LIMIT, ARCHIVED_BY_DATE, ArchiveCoverage, ArchivedFiles, AttachmentListing,
+    AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage, DkimSetup, Filing,
+    FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee, InvitationRecord, JunkModel,
+    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxSwitched, MailboxUpdate,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewCopy, NewKey,
+    NewMessage, NewOp, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase,
+    QueueImport, QueuedOp, Relocated, Relocation, Schedule, SenderLogoRecord, SiteIconRecord,
+    Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
+    TokenCounts, accepted, partial, undelivered,
 };
 pub use store_remote::{
-    BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem, RemoteReceipt,
-    SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession,
-    SubmissionStatus,
+    ArchivePage, BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem,
+    RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures,
+    StoreSession, SubmissionStatus,
 };
 pub use submit::{
     Envelope, FutureRelease, SmtpFinalReply, SmtpTransfer, StoredPart, Submission,
